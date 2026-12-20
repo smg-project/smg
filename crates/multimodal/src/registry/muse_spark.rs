@@ -193,7 +193,7 @@ impl MuseSparkSpec {
         stamps
     }
 
-    /// Rounds half to even on the exact binary value, as the Python interpreter does; a bare
+    /// `{timestamp:.Nf}` rounds half to even on the exact binary value, as Python does; a bare
     /// `{timestamp}` writes the float's shortest repr.
     fn format_timestamp(format: &str, seconds: f64) -> RegistryResult<String> {
         let invalid = |reason: &str| ModelRegistryError::InvalidConfigField {

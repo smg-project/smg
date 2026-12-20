@@ -39,8 +39,8 @@ const DEFAULT_AUDIO_MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 static AUDIO_PROCESS_TIMEOUT: OnceLock<Duration> = OnceLock::new();
 static AUDIO_MAX_DECODED_BYTES: OnceLock<usize> = OnceLock::new();
 
-/// One second of mono `f32` at this rate fills the decoded-size cap; a header rate above it is a
-/// corrupt field, refused before a decoder is built.
+/// One second of mono `f32` at this rate fills the default decoded-size cap; a header rate above
+/// it is a corrupt field, refused before a decoder is built.
 const MAX_AUDIO_SAMPLE_RATE_HZ: usize = DEFAULT_AUDIO_MAX_DECODED_BYTES / size_of::<f32>();
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +49,8 @@ pub struct DecodedAudio {
     pub sample_rate: usize,
 }
 
+/// Decodes the clip to mono `f32` samples in process, falling back to ffmpeg on failure, unless
+/// `SMG_AUDIO_DECODE_BACKEND` names one decoder.
 pub async fn decode_audio_mono_f32(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
     decode_audio_mono_f32_for_backend(bytes, audio_decode_backend_override()).await
 }
@@ -342,8 +344,8 @@ enum DirectWavLayout {
     Float32Stereo,
 }
 
-/// Returns `None` for any WAV outside the closed list (PCM16 or float32, mono/stereo, one exact
-/// `data` chunk ending at `riff_size + 8`), so Symphonia decodes it.
+/// Returns `None` for any WAV outside the closed list (PCM16 or float32, mono/stereo, optional
+/// `fact`, one exact `data` chunk ending at `riff_size + 8`), so Symphonia decodes it.
 fn try_decode_wav_pcm_mono_f32(
     bytes: &[u8],
     max_decoded_bytes: usize,

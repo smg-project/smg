@@ -124,7 +124,6 @@ impl Qwen3OmniVisionProcessor {
         self.inner.validate()
     }
 
-    /// Configs overriding default normalization validate the `float16` formula twice.
     pub(crate) fn from_config_for(config: &PreProcessorConfig, modality: Modality) -> Self {
         if modality == Modality::Video && !config.is_image_only_processor_type() {
             Self::from_video_preprocessor_config(config)

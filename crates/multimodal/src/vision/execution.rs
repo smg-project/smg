@@ -17,8 +17,10 @@ const DEFAULT_POOL_THREADS: usize = 8;
 /// Overrides the dedicated pool's size (a positive thread count): threads one image may use.
 /// Not a CPU cap under load: an operation that finds the pool busy runs on its caller's thread.
 pub const POOL_THREADS_ENV: &str = "SMG_MM_THREADS";
+/// Prefix of the dedicated pool's thread names.
 pub const POOL_THREAD_NAME_PREFIX: &str = "smg-mm-";
 
+/// Where preprocessing tasks run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Parallelism {
     Pool(NonZeroUsize),
@@ -26,6 +28,8 @@ pub enum Parallelism {
 }
 
 impl Parallelism {
+    /// The pool the crate uses when the host names none: `SMG_MM_THREADS` when set to a positive
+    /// count, else the smaller of the machine's parallelism and eight.
     pub fn default_pool() -> Self {
         let from_env = std::env::var(POOL_THREADS_ENV)
             .ok()
@@ -74,6 +78,7 @@ pub fn configure_parallelism(mode: Parallelism) -> Result<(), Parallelism> {
     }
 }
 
+/// The mode in force (the default pool when the host chose none).
 pub fn parallelism() -> Parallelism {
     *PARALLELISM.get_or_init(Parallelism::default_pool)
 }
@@ -158,8 +163,9 @@ thread_local! {
     static ON_CALLER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The flag is thread-local: a task spawned elsewhere does not carry it, and `operation` enters no
-/// [`scope`] on the pool, where a waiting worker would run other operations' tasks under it.
+/// Every [`task_count`] inside `operation` reads one task. The flag is thread-local: a task spawned
+/// elsewhere does not carry it, and `operation` enters no [`scope`] on the pool, where a waiting
+/// worker would run other operations' tasks under it.
 pub(crate) fn on_caller<R>(operation: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
@@ -249,7 +255,8 @@ pub(crate) fn scopes_entered() -> usize {
     SCOPES_ENTERED.get()
 }
 
-/// Tests elsewhere in the binary spawn on the pool too, so their counts are read with slack.
+/// Taken by the tests that hold the shared pool; tests elsewhere spawn on it too, so counts are
+/// read with slack.
 #[cfg(test)]
 pub(crate) static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

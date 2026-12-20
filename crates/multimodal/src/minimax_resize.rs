@@ -13,19 +13,25 @@ use crate::{
     MediaConnectorError,
 };
 
+/// Short side an image is scaled up to when its aligned size is refused and its long side is
+/// within the cap.
 pub const MIN_SHORT_SIDE: u32 = 112;
 const ALIGNED_FLOOR: u32 = 168;
+/// Hard limit on aligned image pixels, checked before decoding.
 pub const IMAGE_MAX_TOTAL_PIXELS: u64 = 12_845_056;
 /// Hard limit on temporal-merged video pixels per request (MiniMax-M3 / M3.1-Flash API spec):
 /// `scaled_width * scaled_height * ceil(frames / 2)`, as `temporal_patch_size = 2` merges pairs.
 pub const VIDEO_MAX_TOTAL_PIXELS: u64 = 301_056_000;
 pub const IMAGE_DEFAULT_LONG_SIDE: u32 = 2016;
 pub(crate) const VIDEO_DEFAULT_LONG_SIDE: u32 = 672;
+/// Preprocessor-config key whose `true` says the images were already resized to MiniMax's grid.
 pub const RESIZED_KEY: &str = "minimax_media_resized";
+/// Preprocessor-config key whose `true` selects SGLang's MiniMax M3.1 resize rules.
 pub const SGLANG_RESIZE_KEY: &str = "minimax_sglang_resize";
 const IMAGE_DETAIL_LONG_SIDE: [u32; 3] = [672, IMAGE_DEFAULT_LONG_SIDE, 3584];
 const VIDEO_DETAIL_LONG_SIDE: [u32; 3] = [504, VIDEO_DEFAULT_LONG_SIDE, 1288];
 
+/// Long-side pixel cap of an image [`ImageDetail`] tier.
 pub const fn image_detail_long_side(detail: ImageDetail) -> u32 {
     match detail {
         ImageDetail::Low => IMAGE_DETAIL_LONG_SIDE[0],
@@ -34,6 +40,7 @@ pub const fn image_detail_long_side(detail: ImageDetail) -> u32 {
     }
 }
 
+/// Per-frame long-side pixel cap of a video [`ImageDetail`] tier.
 pub const fn video_detail_long_side(detail: ImageDetail) -> u32 {
     match detail {
         ImageDetail::Low => VIDEO_DETAIL_LONG_SIDE[0],

@@ -244,7 +244,7 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
 /// The decoded picture buffer bounds the reorder delay (16 in H.264, 15 in HEVC).
 const MAX_REORDER_FRAMES: u64 = 16;
 
-/// A negative start is neither: `-1` is an empty edit, which presents nothing for its duration.
+/// A negative start is no reorder delay: `-1` is an empty edit, which presents nothing.
 fn is_codec_reorder_delay(media_time: i64, delta: u64) -> bool {
     let Ok(media_time) = u64::try_from(media_time) else {
         return false;

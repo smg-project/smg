@@ -37,6 +37,7 @@ const LOG_ZERO_GUARD: f32 = 1.0 / (1u32 << 24) as f32;
 const NORM_EPSILON: f32 = 1e-5;
 const SUBSAMPLING_STAGES: usize = 3;
 
+/// Names the model config field that is missing or holds a value this processor does not support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParakeetConfigError {
     Missing(&'static str),
@@ -144,6 +145,7 @@ impl ParakeetAudioProcessor {
         }
     }
 
+    /// Standardized log-mel frames and encoder token counts for `audios`.
     pub fn preprocess_decoded_clips(
         &self,
         audios: &[&DecodedAudio],
@@ -301,7 +303,8 @@ impl AudioPreProcessor for ParakeetAudioProcessor {
     }
 }
 
-/// `torch.hann_window(WIN_LENGTH, periodic=False)` centered in an `N_FFT` frame, as `torch.stft` pads it.
+/// `torch.hann_window(WIN_LENGTH, periodic=False)` centered in an `N_FFT` frame, as `torch.stft`
+/// pads it.
 fn centered_window() -> Vec<f32> {
     let mut window = vec![0.0_f32; N_FFT];
     let offset = (N_FFT - WIN_LENGTH) / 2;

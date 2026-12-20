@@ -242,7 +242,8 @@ pub(crate) mod avx2 {
     use multiversion::multiversion;
 
     /// With AVX2 on for the whole build, `multiversion` runs the clone without `target_feature`,
-    /// where `match_target!` still takes the AVX2 arm, so both clones take `$plain`.
+    /// where `match_target!` still takes the AVX2 arm but a kernel call would need `unsafe`, so
+    /// both clones take `$plain`.
     macro_rules! kernel_or_plain {
         ($kernel:expr, $plain:expr $(,)?) => {{
             #[cfg(target_feature = "avx2")]

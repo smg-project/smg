@@ -126,6 +126,7 @@ impl Inkling2ImageProcessor {
             && !Self::has_generic_override(config)
     }
 
+    /// The reference's three separate f32 steps, which a fused form could round differently.
     fn normalized(raw: f32, channel: usize) -> f32 {
         let scaled = raw / 255.0_f32;
         (scaled - MEAN[channel]) / STD[channel]

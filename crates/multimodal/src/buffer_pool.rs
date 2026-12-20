@@ -1,5 +1,5 @@
 //! Process-wide pool of large per-request buffers; a producer that may leave a byte unwritten uses
-//! `take_zeroed`, and a take's bytes are otherwise a previous request's.
+//! `take_zeroed`, as any other take may hand back a previous request's bytes.
 
 use std::{
     collections::TryReserveError,
@@ -12,8 +12,13 @@ use image::DynamicImage;
 
 use crate::vision::scratch;
 
+/// The shortest buffer the pool serves from a class; a shorter one is allocated directly, except
+/// that `take_kept` and `take_kept_plain` round it up to this length.
 pub const SMALLEST: usize = 256 << 10;
+/// The longest buffer the pool serves; a longer one is allocated directly.
 pub const LARGEST: usize = 128 << 20;
+/// Most idle bytes the pool holds across the classes between the lowest and the top one, plus a
+/// waiting buffer beyond the top class.
 pub const BOUND: usize = 256 << 20;
 /// Fills a plain take in a debug build instead of a previous request's bytes, so an unwritten byte
 /// shows in tests that compare with a reference; a cleared take reads zero in every build.
@@ -25,6 +30,7 @@ const LOWEST_BOUND: usize = 64 << 20;
 // lets at most one of them wait.
 const _: () = assert!(2 * LARGEST >= BOUND);
 
+/// Upper bound on idle capacity in the process-wide byte pool and float shelf.
 pub const fn idle_capacity_bytes() -> usize {
     LOWEST_BOUND + BOUND + LARGEST + scratch::SHELF_BOUND
 }
@@ -85,8 +91,8 @@ fn class_capacity(len: usize) -> Option<usize> {
         .then(|| len.next_power_of_two())
 }
 
-/// The capacity a buffer of `len` bytes will retain. A kept take under [`SMALLEST`] (see the
-/// module doc) is the exception: it retains [`SMALLEST`], not the `len` this returns.
+/// The capacity a buffer of `len` bytes will retain. A kept take under [`SMALLEST`] (`take_kept`,
+/// `take_kept_plain`) is the exception: it retains [`SMALLEST`], not the `len` this returns.
 pub fn allocation_capacity(len: usize) -> usize {
     class_capacity(len).unwrap_or(len)
 }
@@ -143,8 +149,8 @@ impl BufferPool {
         self.infallible(len, class, |capacity| vec![0u8; capacity])
     }
 
-    /// Asked zeroed, an allocator that clears a region it hands out again by giving its pages back
-    /// has the producer fault each of them in anew.
+    /// A fresh buffer is allocated plain: asked zeroed, an allocator that clears a region it hands
+    /// out again by giving its pages back has the producer fault each of them in anew.
     pub(crate) fn take_kept_plain(&self, len: usize) -> Vec<u8> {
         let class = class_capacity(len.max(SMALLEST));
         self.infallible(len, class, Vec::with_capacity)
@@ -381,12 +387,14 @@ pub(crate) fn take_empty(len: usize) -> Result<Vec<u8>, TryReserveError> {
     shared().take_empty(len)
 }
 
+/// Returns a buffer to the process's pool, which keeps it for a later take of its class (beyond the
+/// top class, only while another such buffer is out) and frees it when it has no room.
 pub fn recycle(buf: Vec<u8>) {
     shared().recycle(buf);
 }
 
-/// Frees idle buffers no take needed since the previous call; two calls in a row are read as a
-/// period apart whoever makes them, so call this from one place.
+/// Frees the idle buffers the previous call set aside that no take needed since, and sets the idle
+/// ones aside; two calls in a row are read as a period apart, so call this from one place.
 pub fn trim_if_quiet() -> usize {
     shared().trim_if_quiet() + scratch::trim_shelf_if_quiet()
 }

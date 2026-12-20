@@ -71,10 +71,12 @@ fn webp() -> Option<&'static WebP> {
     LIB.get_or_init(load_webp).as_ref()
 }
 
+/// Whether libwebp was found, so WebP files decode through it.
 pub fn webp_available() -> bool {
     webp().is_some()
 }
 
+/// The loaded libwebp's version as `major.minor.patch`, or `None` when libwebp was not found.
 pub fn webp_version() -> Option<String> {
     webp().map(|lib| {
         let v = lib.version;
@@ -82,6 +84,7 @@ pub fn webp_version() -> Option<String> {
     })
 }
 
+/// True if `bytes` carry the WebP container signature.
 pub fn is_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
 }

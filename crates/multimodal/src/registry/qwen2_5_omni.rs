@@ -100,8 +100,8 @@ impl ModelProcessorSpec for Qwen25OmniSpec {
         ]))
     }
 
-    /// The family's composite processor hands its video processor its own size (128 to 768 merged
-    /// patches of 28 x 28 pixels per frame) over what the file gives.
+    /// Given only the image processor's config, the family's composite processor hands its video
+    /// processor its own size (128 to 768 merged patches of 28 x 28 pixels per frame).
     fn vision_processor(
         &self,
         _model_config: &Value,

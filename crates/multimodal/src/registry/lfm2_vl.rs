@@ -21,8 +21,7 @@ const IMAGE_START: &str = "<|image_start|>";
 const IMAGE_END: &str = "<|image_end|>";
 const THUMBNAIL: &str = "<|img_thumbnail|>";
 
-/// The chat template writes one image token, which the serving engine expands in place to the start
-/// marker, tile row/column markers with tokens, thumbnail, and end marker.
+/// The chat template writes one image token, which the serving engine expands in place.
 pub(super) struct Lfm2VlSpec;
 
 impl Lfm2VlSpec {

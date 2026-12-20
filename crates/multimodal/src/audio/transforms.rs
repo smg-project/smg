@@ -433,8 +433,6 @@ const _: () = assert!(
         && RESAMPLE_ROW_BLOCKS.is_multiple_of(RESAMPLE_TILE_BLOCKS)
 );
 
-/// Ratios `<= 16` keep strands within L1d; larger ones use 64-block rows so the table stays
-/// L2-resident.
 #[cfg(target_arch = "x86_64")]
 const RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ: usize = 16;
 

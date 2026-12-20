@@ -148,6 +148,7 @@ fn resize_rgb_with(
         (true, false) => horizontal_pass(data, in_w, in_h, out_w, &width_axis(), path),
         (false, true) => vertical_pass(data, out_w, out_h, &height_axis(), path),
         (true, true) => {
+            // Width first, rounded to bytes, as torch does; the other order can give other bytes.
             let mid = horizontal_pass(data, in_w, in_h, out_w, &width_axis(), path);
             vertical_pass(&mid, out_w, out_h, &height_axis(), path)
         }

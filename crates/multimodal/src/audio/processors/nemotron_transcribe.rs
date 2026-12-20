@@ -18,6 +18,7 @@ pub const NEMOTRON_AUDIO_LENGTH_KEY: &str = "audio_signal_length";
 /// decoded inputs and resampling scratch are additional memory.
 pub const NEMOTRON_MAX_PADDED_AUDIO_BYTES: usize = 256 * 1024 * 1024;
 
+/// A required geometry field is absent, or a supplied value is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NemotronTranscribeConfigError {
     #[error("missing {field}")]
@@ -26,6 +27,8 @@ pub enum NemotronTranscribeConfigError {
     Invalid { field: String, reason: String },
 }
 
+/// Geometry consumed by vLLM's native audio tower, resolved from either its normalized config or
+/// the published NeMo checkpoint's perception config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NemotronTranscribeAudioParams {
     pub sample_rate: usize,
@@ -173,6 +176,7 @@ impl NemotronTranscribeAudioProcessor {
         &self.params
     }
 
+    /// Resamples each clip to the model's rate and right-pads the batch to its longest clip.
     pub fn preprocess_decoded(
         &self,
         clips: &[DecodedAudio],

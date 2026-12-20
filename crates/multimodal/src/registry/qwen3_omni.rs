@@ -67,8 +67,8 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
         "qwen3_omni"
     }
 
-    /// These pads are the single-token targets the serving engine's prompt updates expand, so a
-    /// worker can expand them itself.
+    /// The image, video and audio pads are the single-token targets the serving engine's prompt
+    /// updates expand, so a worker can expand them itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(
             modality,

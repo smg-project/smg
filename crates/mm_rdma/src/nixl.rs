@@ -14,6 +14,7 @@ use crate::{slot_pool::SlotPool, RdmaConfig, DESCRIPTOR_MAGIC, GEN_BYTES};
 
 const REAPER_TICK: Duration = Duration::from_millis(20);
 
+/// Failure constructing a [`RdmaExporter`].
 #[derive(Debug)]
 pub enum RdmaError {
     Nixl(NixlError),
@@ -71,6 +72,7 @@ struct SlotArena {
     _handle: RegistrationHandle,
 }
 
+/// Only init and the reaper lock this; the hot path (`export_slice`) must stay agent-free.
 struct GatewayRdma {
     agent: Agent,
     // Passed explicitly to register_memory (OptArgs) so the arena gets a UCX/rc rkey:
@@ -84,11 +86,13 @@ struct ExporterInner {
     arena: SlotArena,
 }
 
+/// Construct once per process: each one leaks its arena and spawns a reaper that never exits.
 pub struct RdmaExporter {
     inner: Arc<ExporterInner>,
 }
 
 impl RdmaExporter {
+    /// Build the NIXL agent (UCX backend), register the slot arena, and spawn the reaper.
     pub fn new(cfg: RdmaConfig) -> Result<Self, RdmaError> {
         let gw = init_agent(&cfg)?;
         let agent = Mutex::new(gw);
@@ -110,6 +114,8 @@ impl RdmaExporter {
         self.export_slice(slot_key, &bytes).ok_or(bytes)
     }
 
+    /// Copies `bytes` into a free arena slot and returns its descriptor; `None` when no listen IP
+    /// is set, no slot is free, or the bytes do not fit a slot.
     pub fn export_slice(&self, slot_key: i64, bytes: &[u8]) -> Option<Vec<u8>> {
         let inner = &self.inner;
         if inner.cfg.listen_ip.is_empty() {
@@ -155,6 +161,7 @@ fn init_agent(cfg: &RdmaConfig) -> Result<GatewayRdma, NixlError> {
 
 fn build_arena(agent: &Mutex<GatewayRdma>, cfg: &RdmaConfig) -> Result<SlotArena, NixlError> {
     let total = cfg.pool_slots.saturating_mul(cfg.slot_bytes);
+    // Leaked as raw memory, never a live Box: the per-slot copies through `base` rely on it.
     let boxed = vec![0u8; total].into_boxed_slice();
     let base = Box::into_raw(boxed) as *mut u8 as usize;
     let region = ArenaRegion { base, size: total };

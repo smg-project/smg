@@ -46,6 +46,7 @@ pub fn rgb_bytes(image: &DynamicImage) -> (usize, usize, std::borrow::Cow<'_, [u
     }
 }
 
+/// Background pattern composited underneath a transparent image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransparentBgPattern {
@@ -100,6 +101,7 @@ pub enum TransparentBgFillStage {
     AfterResize,
 }
 
+/// A model's complete alpha-flattening behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TransparentBg {
     pub config: TransparentBgConfig,
@@ -395,6 +397,8 @@ fn build_planar_tensor_by_table(
     Array3::from_shape_vec((3, h, w), data).expect("shape matches pre-allocated buffer")
 }
 
+/// Paints interleaved RGB bytes onto the top-left of `planes`, the canvas's R, G and B planes back
+/// to back, mapping each byte to `byte * scale[c] + bias[c]` and filling the rest with `bias[c]`.
 pub fn paint_rgb_onto_planes(
     rgb: &[u8],
     image_size: (usize, usize),
@@ -415,6 +419,8 @@ pub fn paint_rgb_onto_planes(
     );
 }
 
+/// [`paint_rgb_onto_planes`] through a per-channel table instead of a scale and a bias: every
+/// painted byte maps to `table[c][byte]`, and the margin holds the mapped black, `table[c][0]`.
 pub fn paint_rgb_onto_planes_by_table(
     rgb: &[u8],
     image_size: (usize, usize),
@@ -467,6 +473,7 @@ fn paint_onto_planes(
     }
 }
 
+/// Converts an image to an RGB tensor of shape `(3, H, W)` with values scaled to `0..=1`.
 pub fn to_tensor(image: &DynamicImage) -> Array3<f32> {
     let (w, h, raw) = rgb_bytes(image);
     let s = 1.0 / 255.0;
@@ -526,6 +533,7 @@ pub fn to_tensor_no_norm(image: &DynamicImage) -> Array3<f32> {
     build_planar_tensor(&raw, w, h, [1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
 }
 
+/// Normalize tensor per channel: (x - mean) / std.
 pub fn normalize(tensor: &mut Array3<f32>, mean: &[f64; 3], std: &[f64; 3]) {
     let [h, w] = [tensor.shape()[1], tensor.shape()[2]];
     let pixels = h * w;
@@ -597,6 +605,7 @@ pub(crate) fn buffer_over_decoder_limit(
 pub(crate) fn round_half_to_even(x: f64) -> f64 {
     let rounded = x.round();
     if (x - x.floor() - 0.5).abs() < 1e-9 {
+        // Halfway between two integers: take the even one.
         if rounded as i64 % 2 != 0 {
             return rounded - 1.0;
         }
@@ -950,8 +959,8 @@ pub(super) enum KernelQuantization {
     TorchUint8,
 }
 
-/// Taps and sums fit 32 bits: a tap is below 2^23 in magnitude, a pixel below 2^8, so `half + Σ
-/// pixel · tap` stays below 2^31.
+/// Sums fit 32 bits: a pixel is below 2^8 and one output's Σ|tap| is at most twice the scale, so
+/// `half + Σ pixel · tap` stays below 2^31.
 pub(super) struct FixedKernel {
     pub(super) bounds: Vec<(usize, usize)>,
     pub(super) taps: KernelTaps,
@@ -4750,6 +4759,7 @@ impl<const C: usize> BandedPasses<'_, C> {
     }
 }
 
+/// The width pass runs first and rounds to bytes before the height pass, as Pillow and torch do.
 fn pil_resample_both_into<const C: usize>(
     src: &[u8],
     (in_w, in_h): (usize, usize),
@@ -4792,6 +4802,7 @@ fn pil_resample_both_into<const C: usize>(
     });
 }
 
+/// Pillow-exact BICUBIC resize (RGB8), matching `PIL.Image.resize(.., BICUBIC)`.
 pub fn resize_bicubic_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
     resize_pil_image(
         image,
@@ -4959,6 +4970,7 @@ fn mul_div_255(value: u8, alpha: u8) -> u8 {
     (((product >> 8) + product) >> 8) as u8
 }
 
+/// Pillow-exact LANCZOS resize (RGB8), matching `PIL.Image.resize(.., LANCZOS)`.
 pub fn resize_lanczos_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
     resize_pil_image(
         image,
@@ -4969,6 +4981,7 @@ pub fn resize_lanczos_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dynam
     )
 }
 
+/// Pillow-exact BILINEAR resize (RGB8), matching `PIL.Image.resize(.., BILINEAR)`.
 pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
     resize_pil_image(
         image,
@@ -5449,6 +5462,8 @@ fn resize_torch_uint8_rgb(
     }
 }
 
+/// Resizes packed RGB bytes as `torch.nn.functional.interpolate(mode="bicubic", antialias=True)`
+/// does on a CPU `uint8` tensor; errs when `data` is not `width * height * 3` bytes or a size is 0.
 pub fn resize_bicubic_torch_aa_rgb(
     data: &[u8],
     width: u32,
@@ -6160,6 +6175,7 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
     Ok(())
 }
 
+/// The width pass runs first, as torch's does; the other order can differ in the last bit.
 fn torch_aa_resize<F: FnMut(&[f32])>(
     data: &[u8],
     in_w: usize,
@@ -6804,6 +6820,7 @@ fn torch_cubic_axis(in_size: usize, out_size: usize) -> Vec<([usize; 4], [f32; 4
     let last = in_size as i64 - 1;
     (0..out_size)
         .map(|i| {
+            // One fused multiply-add, as in torch's kernel: two roundings can move it one ULP.
             let position = scale.mul_add(i as f32 + 0.5, -0.5);
             let index = (position.floor() as i64).min(last);
             let fraction = (position - index as f32).clamp(0.0, 1.0);
@@ -9475,8 +9492,8 @@ mod tests {
             }
         }
 
-        // No real `FixedKernel` produces a zero-count output, so a synthetic kernel exercises the
-        // `g == 0` guards.
+        // No real `FixedKernel` of a non-empty source produces a zero-count output, so a synthetic
+        // kernel exercises the `g == 0` guards.
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             let mut k_zero_tap = FixedKernel::new(

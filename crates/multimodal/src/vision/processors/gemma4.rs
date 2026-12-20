@@ -24,7 +24,7 @@ use crate::{
 const DEFAULT_PATCH_SIZE: usize = 16;
 const DEFAULT_POOLING_KERNEL_SIZE: usize = 3;
 const DEFAULT_IMAGE_SOFT_TOKENS: usize = 280;
-/// The engine applies this per-frame video budget and does not read it from the config.
+/// The reference video processor's per-frame budget, which the engine applies to frames.
 const DEFAULT_VIDEO_SOFT_TOKENS: usize = 70;
 /// The budgets the reference processor accepts (`_SUPPORTED_SOFT_TOKENS`).
 const SUPPORTED_SOFT_TOKENS: [usize; 5] = [70, 140, 280, 560, 1120];
@@ -41,8 +41,8 @@ impl Params {
     fn from_config(config: &PreProcessorConfig, video: bool) -> Result<Self, TransformError> {
         let patch = config.get_patch_size(DEFAULT_PATCH_SIZE);
         let pool = extra_usize(config, "pooling_kernel_size", DEFAULT_POOLING_KERNEL_SIZE)?;
-        // The engine feeds frames at the video processor's default budget whatever the configs say;
-        // the image config's budget is not applied to frames.
+        // Frames take a video processor config's budget, else the video default; an image
+        // config's budget never applies to frames.
         let max_soft_tokens = if video && !config.extra.contains_key("video_processor_type") {
             DEFAULT_VIDEO_SOFT_TOKENS
         } else {
@@ -520,6 +520,7 @@ fn refused(error: std::collections::TryReserveError) -> TransformError {
     TransformError::ReserveRefused(format!("cannot reserve Gemma 4 patch output: {error}"))
 }
 
+/// Gemma 4 image and video preprocessor.
 #[derive(Debug, Clone)]
 pub struct Gemma4Processor {
     modality: Modality,
@@ -535,6 +536,7 @@ impl Default for Gemma4Processor {
 }
 
 impl Gemma4Processor {
+    /// The image processor of the default preprocessor config.
     #[expect(
         clippy::expect_used,
         reason = "the default config pins a supported geometry and an identity normalization"
@@ -544,6 +546,8 @@ impl Gemma4Processor {
             .expect("the default preprocessor config is valid")
     }
 
+    /// The processor of `config` for `modality`; an error for a modality other than image or
+    /// video, or a config the processor cannot serve for it.
     pub fn from_config_for(
         config: &PreProcessorConfig,
         modality: Modality,

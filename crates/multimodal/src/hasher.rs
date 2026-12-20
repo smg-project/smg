@@ -14,6 +14,7 @@ fn write_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
+/// Blake3 hex digest of an image's raw bytes.
 pub fn hash_image(raw_bytes: &[u8]) -> String {
     blake3::hash(raw_bytes).to_hex().to_string()
 }
@@ -153,6 +154,8 @@ pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -
     hasher.finalize().to_hex().to_string()
 }
 
+/// Blake3 hex digest of an audio payload's raw bytes, with the modality folded in under
+/// `MEDIA_PARAM_DOMAIN`.
 pub fn hash_audio(raw_bytes: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(MEDIA_PARAM_DOMAIN);

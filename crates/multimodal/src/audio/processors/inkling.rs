@@ -148,6 +148,7 @@ impl InklingAudioProcessor {
         Self::with_params(InklingAudioEncoderParams::from_model_config(config))
     }
 
+    /// The dMel bin ids of a batch of decoded clips, `[tokens, n_mels]` over the clips in order.
     pub fn preprocess_decoded_clips(
         &self,
         clips: &[&DecodedAudio],
@@ -244,7 +245,6 @@ impl InklingAudioProcessor {
         }
     }
 
-    /// The parameters are checked on every call until a build succeeds.
     fn frontend(&self) -> Result<&Arc<DmelFrontend>, TransformError> {
         if let Some(frontend) = self.frontend.get() {
             return Ok(frontend);

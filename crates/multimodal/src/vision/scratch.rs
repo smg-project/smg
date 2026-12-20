@@ -78,7 +78,7 @@ impl<T> Shelf<T> {
         Some(buffer)
     }
 
-    /// Dropped after the lock is released.
+    /// A buffer the shelf turns away is dropped after the lock is released.
     fn give(&self, buffer: Vec<T>) {
         let bytes = Self::bytes(buffer.capacity());
         if bytes < SHELF_FLOOR {
@@ -162,12 +162,14 @@ macro_rules! pool_impl {
             kept.unwrap_or_else(|| $shelf.take(cap).unwrap_or_default())
         }
 
+        /// Take an empty `Vec` with at least `cap` capacity, reusing pooled storage.
         pub fn $take_cap(cap: usize) -> Vec<$ty> {
             let mut v = $take_kept(cap);
             v.reserve_exact(cap);
             v
         }
 
+        /// Return a buffer for reuse by a later take.
         pub fn $give(v: Vec<$ty>) {
             if v.capacity() == 0 {
                 return;
@@ -211,6 +213,7 @@ pool_impl!(
     F32_SHELF
 );
 
+/// Take a zero-filled `Vec<f32>` of exactly `len`, reusing pooled storage.
 pub fn take_f32(len: usize) -> Vec<f32> {
     let mut v = take_f32_cap(len);
     v.resize(len, 0.0);

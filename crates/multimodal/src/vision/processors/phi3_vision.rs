@@ -138,7 +138,8 @@ impl Phi3VisionProcessor {
         [images, self.num_crops.saturating_add(1), 3, tile, tile]
     }
 
-    /// Both sides must have a pixel: the scale loop does not end on a zero side.
+    /// `height` must not exceed `width`, and both sides must have a pixel: the scale loop does not
+    /// end on a zero side.
     fn hd_target(&self, width: u32, height: u32) -> (u32, u32) {
         let ratio = width as f64 / height as f64;
         let mut scale = 1.0f64;
@@ -260,8 +261,6 @@ impl Phi3VisionProcessor {
         let target_h = ((height as f64 / TILE_SIZE as f64).ceil() * TILE_SIZE as f64) as u32;
         let top_padding = (target_h - height) / 2;
 
-        // The canvas is a buffer of the pool, so its bytes are a previous request's and every one
-        // of them is written here: the image's rows in the middle, the bands above and below white.
         let top = top_padding as usize * width as usize * 3;
         let mut canvas = buffer_pool::take(width as usize * target_h as usize * 3);
         let (above, rest) = canvas.split_at_mut(top);
@@ -310,6 +309,7 @@ impl Phi3VisionProcessor {
         transforms::resize_bicubic_torch_f32(tensor, TILE_SIZE as usize, TILE_SIZE as usize)
     }
 
+    /// Calculate number of image tokens for given HD size.
     #[expect(
         clippy::unused_self,
         reason = "method logically belongs to the processor; keeps API consistent"

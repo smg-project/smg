@@ -141,6 +141,7 @@ impl<K: Eq + Hash> FirstSlots<K> {
     }
 }
 
+/// Where a fetched item's bytes come from, for a [`FetchReport`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchSourceKind {
     Url,
@@ -159,6 +160,7 @@ impl FetchSourceKind {
         }
     }
 
+    /// The kind a URL part is fetched as: `DataUrl` for any `data:` scheme, else `Url`.
     #[must_use]
     pub fn of_url(url: &str) -> Self {
         if is_data_url(url, "data:") {
@@ -168,6 +170,7 @@ impl FetchSourceKind {
         }
     }
 
+    /// The label value: `url`, `data_url`, `inline` or `file`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -179,6 +182,7 @@ impl FetchSourceKind {
     }
 }
 
+/// How a fetch ended, for a [`FetchReport`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchOutcome {
     Ok,
@@ -204,6 +208,7 @@ impl FetchOutcome {
         }
     }
 
+    /// The label value: `ok`, `too_large`, `client_fault` or `host_fault`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -215,6 +220,7 @@ impl FetchOutcome {
     }
 }
 
+/// One fetch as the tracker reports it when the fetch ends; `bytes` is zero when the fetch failed.
 #[derive(Clone, Copy, Debug)]
 pub struct FetchReport {
     pub modality: Modality,
@@ -280,16 +286,20 @@ impl AsyncMultiModalTracker {
         self
     }
 
+    /// Plan MiniMax-M3 image geometry from source headers and resize once at lazy decode, and carry
+    /// the aligned size of a clip's frames in its identity.
     pub fn with_minimax_image_resize(mut self, enabled: bool) -> Self {
         self.minimax_image_resize = enabled;
         self
     }
 
+    /// Select SGLang's MiniMax image geometry and Pillow resize kernel.
     pub fn with_minimax_sglang_resize(mut self, enabled: bool) -> Self {
         self.minimax_sglang_resize = enabled;
         self
     }
 
+    /// Report every fetch to `observer` under `label` (see [`FetchReport`]).
     #[must_use]
     pub fn with_fetch_observer(mut self, label: Arc<str>, observer: FetchObserver) -> Self {
         self.fetch_observer = Some((label, observer));
@@ -303,11 +313,14 @@ impl AsyncMultiModalTracker {
         self
     }
 
+    /// Place sampled video frames the way the model's reference does.
     pub fn with_video_frame_sampling(mut self, sampling: FrameSampling) -> Self {
         self.video_frame_sampling = sampling;
         self
     }
 
+    /// Enqueue one normalized content part for concurrent fetching, validating any per-part video
+    /// parameters and applying model-specific detail/cap sizing.
     pub fn push_part(&mut self, part: MediaContentPart) -> MultiModalResult<()> {
         match part {
             MediaContentPart::Text { .. } => {}
@@ -406,6 +419,7 @@ impl AsyncMultiModalTracker {
         Ok(())
     }
 
+    /// Collect fetched media, optionally draining siblings before returning an error.
     pub async fn finalize(mut self) -> MultiModalResult<TrackerOutput> {
         let mut data = MultiModalData::new();
         let mut first_error = None;

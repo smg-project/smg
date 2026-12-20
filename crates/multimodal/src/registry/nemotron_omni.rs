@@ -1,5 +1,4 @@
-//! Nemotron VL / Omni prompt contract, mirroring the serving engine's Nemotron-Omni processor;
-//! `<video>` is several tokens, so the gateway rewrites it to a reserved token as the anchor.
+//! Nemotron VL / Omni prompt contract, mirroring the serving engine's Nemotron-Omni processor.
 
 use std::collections::HashMap;
 

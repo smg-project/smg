@@ -218,8 +218,8 @@ impl WireWriter {
         }
     }
 
-    /// Above this the fused twin writer loses its win once its dual strided write streams spill L3,
-    /// so large images take the write-then-copy path.
+    /// The fused twin writer loses its win once its dual strided write streams spill L3, so images
+    /// above this, a margin below that point, take the write-then-copy path.
     pub(crate) const BF16_AFFINE_TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
 
     #[inline]
@@ -608,6 +608,7 @@ impl PatchGrid {
         self.image.0.checked_mul(self.image.1)?.checked_mul(3)
     }
 
+    /// `run(cells, pixels)` takes one patch row on the image; `pixels` may run past its cells.
     #[cfg(target_arch = "x86_64")]
     #[inline]
     fn rows<const N: usize>(

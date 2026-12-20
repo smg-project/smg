@@ -38,6 +38,7 @@ pub(crate) const DEFAULT_MERGE_SIZE: usize = 2;
 
 pub(crate) const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
 
+/// Qwen3-VL image processor.
 #[derive(Debug, Clone)]
 pub struct Qwen3VLProcessor {
     inner: QwenVLProcessorBase,
@@ -50,6 +51,7 @@ impl Default for Qwen3VLProcessor {
 }
 
 impl Qwen3VLProcessor {
+    /// Create a new Qwen3-VL processor with default settings.
     pub fn new() -> Self {
         Self::with_limits(
             DEFAULT_MIN_PIXELS,
@@ -175,6 +177,8 @@ impl Qwen3VLProcessor {
         .with_transform_config(config)
     }
 
+    /// The `(height, width)` an image is resized to: sides multiples of `get_factor`, area within
+    /// the pixel bounds; an error for a zero side or an aspect ratio past 200:1.
     pub fn smart_resize(
         &self,
         height: usize,
@@ -461,8 +465,9 @@ mod tests {
         assert_eq!(grid(&batched), expected_grid);
     }
 
-    /// The reference rounds the frame count half to even to the temporal patch, so 5, 9, 13, 17 and
-    /// 25 frames count as 4, 8, 12, 16 and 24; sizes are the reference's `smart_resize`.
+    /// The reference tests a clip's volume with the frame count rounded half to even to the
+    /// temporal patch, so 5, 9, 13, 17 and 25 frames count as 4, 8, 12, 16 and 24; sizes are the
+    /// reference's `smart_resize`.
     #[test]
     fn a_frame_count_one_above_a_multiple_of_four_takes_the_references_volume() {
         let processor = Qwen3VLProcessor::new();
@@ -495,8 +500,9 @@ mod tests {
         );
     }
 
-    /// The reference scales both sides by the larger of `factor / height` and `factor / width`,
-    /// truncated; sizes are the reference's own `smart_resize`.
+    /// The reference scales a clip with a side under the factor, both sides by the larger of
+    /// `factor / height` and `factor / width`, truncated; sizes are the reference's own
+    /// `smart_resize`.
     #[test]
     fn a_clip_with_a_side_under_the_factor_takes_the_references_size() {
         let processor = Qwen3VLProcessor::new();

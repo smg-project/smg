@@ -30,22 +30,28 @@ fn dim_for_ndim(
 }
 
 impl PreprocessedEncoderInputs {
+    /// The processed images' height; an error unless the encoder input is a 4D or 5D tensor.
     pub fn height(&self) -> Result<usize, TransformError> {
         dim_for_ndim(self.encoder_input.ndim(), 2, 3, self.encoder_input.shape())
     }
 
+    /// The processed images' width; an error unless the encoder input is a 4D or 5D tensor.
     pub fn width(&self) -> Result<usize, TransformError> {
         dim_for_ndim(self.encoder_input.ndim(), 3, 4, self.encoder_input.shape())
     }
 }
 
+/// Request-scoped inputs to one image preprocessing call, beside the configuration the processor
+/// resolved at construction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VisionPreprocessingContext {
     /// Context tokens left for the call's images: context length less prompt text tokens; `None`
-    /// sizes each image as if it were alone.
+    /// sizes each image as if it were alone. The call's images share it, so a caller that sets it
+    /// passes all of a request's images in one call.
     pub token_budget: Option<usize>,
 }
 
+/// What a video preprocessor reads about one clip besides its frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoClipOptions {
     pub sample_fps: f64,
@@ -54,6 +60,7 @@ pub struct VideoClipOptions {
 }
 
 impl VideoClipOptions {
+    /// A clip sampled at `sample_fps` with no long-side cap.
     pub fn sampled_at(sample_fps: f64) -> Self {
         Self {
             sample_fps,
@@ -62,12 +69,14 @@ impl VideoClipOptions {
     }
 }
 
+/// A video processor allocation to admit before its memory is used.
 pub enum VideoBuffer {
     /// Scalar elements in the patch tensor. The caller accounts for wire and assembly copies.
     OutputElements(usize),
     ScratchBytes(usize),
 }
 
+/// A caller's reservation for additional memory held during video preprocessing.
 pub type VideoMemoryReservation = Arc<dyn Fn(VideoBuffer) -> Result<(), String> + Send + Sync>;
 
 struct VideoMemory {
@@ -133,10 +142,14 @@ pub trait VisionPreProcessor: Send + Sync {
         false
     }
 
+    /// Whether this processor can split a BF16 batch into independently preprocessed images with
+    /// their metadata.
     fn supports_bf16_batch_cache(&self) -> bool {
         false
     }
 
+    /// Whether this processor emits raw pixel bytes rather than normalized floats
+    /// ([`EncoderInput::U8`](crate::encoder_inputs::EncoderInput::U8)).
     fn emits_pixel_bytes(&self) -> bool {
         false
     }
@@ -147,15 +160,19 @@ pub trait VisionPreProcessor: Send + Sync {
         false
     }
 
+    /// Default normalization mean for this model family.
     fn default_mean(&self) -> [f64; 3];
 
+    /// Default normalization std for this model family.
     fn default_std(&self) -> [f64; 3];
 
+    /// Preprocess a batch of images.
     fn preprocess(
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError>;
 
+    /// [`preprocess`](Self::preprocess) under a request's context.
     fn preprocess_with_context(
         &self,
         images: &[&DynamicImage],
@@ -164,8 +181,8 @@ pub trait VisionPreProcessor: Send + Sync {
         self.preprocess(images)
     }
 
-    /// `None` when it cannot; the bytes a `Wire` carries are those `preprocess` followed by a write
-    /// in `dtype` would produce.
+    /// `None` when the processor cannot write `dtype` in one pass, leaving the caller `preprocess`;
+    /// a `Wire` carries the bytes `preprocess` followed by a write in `dtype` would produce.
     fn preprocess_wire(
         &self,
         _images: &[&DynamicImage],
@@ -174,6 +191,7 @@ pub trait VisionPreProcessor: Send + Sync {
         None
     }
 
+    /// Preprocess one decoded video clip represented as sampled frames.
     fn preprocess_video(
         &self,
         _frames: &[DynamicImage],
@@ -185,6 +203,7 @@ pub trait VisionPreProcessor: Send + Sync {
         )))
     }
 
+    /// Preprocess one decoded video clip represented as borrowed RGB frame buffers.
     fn preprocess_video_rgb(
         &self,
         _frames: &[RgbFrameRef<'_>],
@@ -196,6 +215,8 @@ pub trait VisionPreProcessor: Send + Sync {
         )))
     }
 
+    /// [`preprocess_video_rgb`](Self::preprocess_video_rgb) given how the clip's frames were
+    /// sampled from the source, for a processor whose outputs carry their source indices or times.
     fn preprocess_video_rgb_sampled(
         &self,
         frames: &[RgbFrameRef<'_>],
@@ -223,8 +244,10 @@ pub trait VisionPreProcessor: Send + Sync {
         None
     }
 
+    /// Get the model family name for identification.
     fn model_name(&self) -> &'static str;
 
+    /// The one size every image is resized to, or `None` when the size depends on the image.
     fn get_processed_size(&self) -> Option<(u32, u32)> {
         None
     }

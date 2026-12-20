@@ -17,6 +17,7 @@ use crate::{
     WireBytes,
 };
 
+/// The dtypes an encoder input is written in for the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderDtype {
     Float32,
@@ -77,6 +78,7 @@ impl FromStr for EncoderDtype {
     }
 }
 
+/// Round an `f32` to the nearest `bfloat16` (ties to even), as the bits.
 #[inline]
 pub fn f32_to_bf16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -85,6 +87,7 @@ pub fn f32_to_bf16_bits(value: f32) -> u16 {
     (bits.wrapping_add(rounding_bias) >> 16) as u16
 }
 
+/// Round an `f32` to the nearest `float16` (ties to even), as the bits.
 #[inline]
 pub fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -154,6 +157,7 @@ impl PixelNorm {
     }
 }
 
+/// The primary encoder input, in the form its processor produced it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EncoderInput {
     F32(ArrayD<f32>),
@@ -211,6 +215,8 @@ impl EncoderInput {
         self.len() == 0
     }
 
+    /// Builds a [`Wire`](Self::Wire); an error when the byte count does not fit `shape` in
+    /// `dtype`.
     pub fn wire(
         bytes: Vec<u8>,
         dtype: EncoderDtype,
@@ -244,6 +250,8 @@ impl EncoderInput {
         self.len() * self.element_size()
     }
 
+    /// The normalization to apply to the input's bytes; `None` for `f32` values, already
+    /// normalized.
     pub fn pixel_norm(&self) -> Option<PixelNorm> {
         match self {
             Self::F32(_) => None,
@@ -253,6 +261,8 @@ impl EncoderInput {
         }
     }
 
+    /// The input as normalized `f32`: borrowed when it is `f32`, normalized when it is bytes, and
+    /// widened when it is a wire.
     pub fn as_f32(&self) -> Cow<'_, ArrayD<f32>> {
         match self {
             Self::F32(array) => Cow::Borrowed(array),
@@ -302,6 +312,8 @@ impl EncoderInput {
         }
     }
 
+    /// The input as little-endian bytes of `dtype`, consuming it; bytes already in `dtype` move
+    /// out, others are written, and fail, as [`EncoderInputView::try_write_as`] does.
     pub fn into_bytes_as(self, dtype: EncoderDtype) -> Result<Vec<u8>, String> {
         match self {
             Self::Wire {
@@ -336,6 +348,8 @@ impl EncoderInput {
         }
     }
 
+    /// The input as wire bytes of `dtype`, consuming it; an `f32` tensor or shared wire already in
+    /// `dtype` moves out without a copy.
     pub fn into_wire_bytes_as(self, dtype: EncoderDtype) -> Result<WireBytes, String> {
         match self {
             Self::F32(array)
@@ -366,6 +380,8 @@ impl EncoderInput {
         }
     }
 
+    /// Turns a wire of at most `max_capacity` bytes into a shared one whose rows other entries can
+    /// view; returns whether the input is now shared.
     pub fn share_wire(&mut self, max_capacity: usize) -> bool {
         match self {
             Self::Wire {
@@ -409,6 +425,7 @@ impl EncoderInput {
         }
     }
 
+    /// This input, borrowed: what the per-destination writers take.
     pub fn view(&self) -> EncoderInputView<'_> {
         match self {
             Self::F32(array) => EncoderInputView::F32(array.view()),
@@ -441,6 +458,7 @@ impl EncoderInput {
         }
     }
 
+    /// [`EncoderInputView::write_as`] for the whole input.
     pub fn write_as(&self, dtype: EncoderDtype) -> Vec<u8> {
         self.view().write_as(dtype)
     }
@@ -450,6 +468,8 @@ impl EncoderInput {
         Ok(self.view().slice_axis0(start, len)?.to_owned())
     }
 
+    /// Splits the input along axis zero into consecutive pieces of `lengths` rows, which must cover
+    /// it exactly.
     pub fn split_axis0(&self, lengths: &[usize]) -> AnyhowResult<Vec<Self>> {
         let input = self.view();
         let mut start = 0;
@@ -666,6 +686,7 @@ fn concat_byte_slices(slices: &[&[u8]], len: usize) -> AnyhowResult<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A borrowed [`EncoderInput`]: the whole, or rows of it.
 #[derive(Debug, Clone)]
 pub enum EncoderInputView<'a> {
     F32(ArrayViewD<'a, f32>),
@@ -719,6 +740,7 @@ impl<'a> EncoderInputView<'a> {
         }
     }
 
+    /// Rows `[start, start + len)` along the first axis, still borrowed.
     pub fn slice_axis0(&self, start: usize, len: usize) -> AnyhowResult<Self> {
         let rows = self.shape().first().copied().unwrap_or(0);
         anyhow::ensure!(
@@ -767,6 +789,8 @@ impl<'a> EncoderInputView<'a> {
         })
     }
 
+    /// The input as little-endian bytes of `dtype` in row-major order; empty, with an error logged,
+    /// when [`Self::try_write_as`] fails.
     pub fn write_as(&self, dtype: EncoderDtype) -> Vec<u8> {
         // A wire that cannot be written in the dtype asked for leaves an empty tensor the
         // destination rejects; request-building paths use `try_write_as`.
@@ -776,6 +800,8 @@ impl<'a> EncoderInputView<'a> {
         })
     }
 
+    /// The input as little-endian bytes of `dtype`; an error for a wire in another dtype (only
+    /// `float32` narrows to a half width) or a wire whose bytes do not fit its shape.
     pub fn try_write_as(&self, dtype: EncoderDtype) -> Result<Vec<u8>, String> {
         // A pooled buffer: `write_into` covers it or writes nothing.
         let mut out = buffer_pool::take(self.len() * dtype.element_size());
@@ -786,6 +812,8 @@ impl<'a> EncoderInputView<'a> {
         Ok(out)
     }
 
+    /// Whether [`write_into`](Self::write_into) can write this input in `dtype`, decided before a
+    /// destination (a shared-memory segment) is prepared for it.
     pub fn writable_as(&self, dtype: EncoderDtype) -> Result<(), String> {
         match self {
             Self::Wire { dtype: own, .. }
@@ -801,6 +829,8 @@ impl<'a> EncoderInputView<'a> {
         }
     }
 
+    /// [`write_as`](Self::write_as) into a buffer the caller owns (a shared-memory mapping), which
+    /// must hold exactly `len() * dtype.element_size()` bytes.
     pub fn write_into(&self, dtype: EncoderDtype, out: &mut [u8]) -> Result<(), String> {
         let expected = self.len() * dtype.element_size();
         if out.len() != expected {
@@ -1215,6 +1245,7 @@ fn fill_rows_bytes<S: Copy + Send + Sync>(
     });
 }
 
+/// A model-specific side value sent beside the main encoder input: a tensor, a scalar or a list.
 #[derive(Debug, Clone)]
 pub enum ModelSpecificValue {
     Tensor { data: Vec<f32>, shape: Vec<usize> },
@@ -1254,6 +1285,7 @@ impl ModelSpecificValue {
         }
     }
 
+    /// This value as per-item flat sizes; an error for a negative entry or a non-integer value.
     pub fn as_flat_sizes(&self) -> AnyhowResult<Vec<usize>> {
         match self {
             Self::IntTensor { data, .. } => data
@@ -1270,6 +1302,7 @@ impl ModelSpecificValue {
         }
     }
 
+    /// A copy of rows `start..start + len` along the first dimension; a scalar comes back whole.
     pub fn slice_first_dim(&self, start: usize, len: usize) -> AnyhowResult<Self> {
         match self {
             Self::Tensor { data, shape } => {
@@ -1292,6 +1325,8 @@ impl ModelSpecificValue {
         }
     }
 
+    /// Where rows `start..start + len` along the first dimension lie in the data, and their shape;
+    /// `None` for a scalar.
     pub fn first_dim_span(&self, start: usize, len: usize) -> AnyhowResult<Option<FirstDimSpan>> {
         let span = match self {
             Self::Tensor { data, shape } => tensor_first_dim_span(data.len(), shape, start, len)?,
@@ -1456,6 +1491,8 @@ fn concat_vecs<'a, T: Clone + 'a>(
     Ok(joined)
 }
 
+/// The rows of a value along its first dimension: the range of its data they hold and the shape
+/// they make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirstDimSpan {
     pub elements: Range<usize>,
@@ -1535,6 +1572,7 @@ fn range_1d(values_len: usize, start: usize, len: usize) -> AnyhowResult<Range<u
     Ok(start..end)
 }
 
+/// Preprocessed encoder inputs ready for model consumption.
 #[derive(Debug, Clone)]
 pub struct PreprocessedEncoderInputs {
     pub encoder_input: EncoderInput,
@@ -1547,6 +1585,7 @@ pub struct PreprocessedEncoderInputs {
 }
 
 impl PreprocessedEncoderInputs {
+    /// Create encoder inputs backed by a tensor of any dimensionality.
     pub fn new(
         encoder_input: impl Into<EncoderInput>,
         feature_token_counts: Vec<usize>,
@@ -1565,14 +1604,17 @@ impl PreprocessedEncoderInputs {
         self
     }
 
+    /// Get the number of media items represented by this preprocessed batch.
     pub fn batch_size(&self) -> usize {
         self.item_sizes.len()
     }
 
+    /// Get total number of encoder feature tokens across all media items.
     pub fn total_feature_tokens(&self) -> usize {
         self.feature_token_counts.iter().sum()
     }
 
+    /// Get the primary encoder input as a flat f32 slice without copying if possible.
     pub fn encoder_input_flat(&self) -> Cow<'_, [f32]> {
         self.encoder_input.flat_f32()
     }
@@ -1591,6 +1633,7 @@ impl PreprocessedEncoderInputs {
         Self::concat_refs(&parts.iter().collect::<Vec<_>>(), layouts)
     }
 
+    /// Joins borrowed batches into one, in order, without cloning each part first.
     pub fn concat_refs(
         parts: &[&Self],
         layouts: &HashMap<String, FieldLayout>,
@@ -1667,6 +1710,7 @@ impl PreprocessedEncoderInputs {
         })
     }
 
+    /// The keys whose layout is [`FieldLayout::Batched`].
     pub fn batched_keys(layouts: &HashMap<String, FieldLayout>) -> Vec<String> {
         layouts
             .iter()
@@ -1675,6 +1719,7 @@ impl PreprocessedEncoderInputs {
             .collect()
     }
 
+    /// Each key whose layout is [`FieldLayout::Flat`], mapped to its `sizes_key`.
     pub fn flat_keys(layouts: &HashMap<String, FieldLayout>) -> HashMap<String, String> {
         layouts
             .iter()

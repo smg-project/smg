@@ -63,6 +63,8 @@ fn same_config_value(actual: &Value, expected: &Value) -> bool {
     }
 }
 
+/// A geometry field a config lacks, or holds with a value the engine would refuse; each names the
+/// field, as a JSON pointer into the model config or as a key of the processor config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NemotronConfigError {
     Missing(&'static str),
@@ -75,6 +77,7 @@ pub enum VideoFrameSize {
     Patches { patches: usize, keep_aspect: bool },
 }
 
+/// The checkpoint fields the engine's processor reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NemotronGeometry {
     pub patch_size: usize,
@@ -91,6 +94,7 @@ pub struct NemotronGeometry {
 }
 
 impl NemotronGeometry {
+    /// Read the geometry from a model config.
     pub fn from_model_config(config: &Value) -> Result<Self, NemotronConfigError> {
         use NemotronConfigError::{Invalid, Missing};
         let field = |ptr: &'static str| config.pointer(ptr).filter(|v| !v.is_null());
@@ -201,15 +205,19 @@ impl NemotronGeometry {
         Ok(self)
     }
 
+    /// The pixel-shuffle factor per side, `round(1 / downsample_ratio)`; the patch grids are kept
+    /// multiples of it.
     pub fn shuffle(&self) -> usize {
         (1.0 / self.downsample_ratio).round() as usize
     }
 
+    /// Tokens of one `force_image_size` tile or square frame (`num_image_token`).
     pub fn tile_tokens(&self) -> usize {
         let side = self.image_size / self.patch_size;
         ((side * side) as f64 * self.downsample_ratio * self.downsample_ratio) as usize
     }
 
+    /// Tokens of one video frame (one tubelet) of `rows x cols` patches.
     pub fn frame_tokens(&self, rows: usize, cols: usize) -> usize {
         match self.video_frame_size {
             VideoFrameSize::Square => self.tile_tokens(),
@@ -1064,6 +1072,7 @@ mod avx2 {
     }
 }
 
+/// C-RADIO image and video preprocessor for the Nemotron VL / Omni family.
 #[derive(Debug, Clone)]
 pub struct NemotronOmniProcessor {
     geometry: NemotronGeometry,
@@ -1078,8 +1087,8 @@ impl Default for NemotronOmniProcessor {
 }
 
 impl NemotronOmniProcessor {
-    /// Its write path is tuned for the checkpoint's 16-pixel patch, so the geometry is not a
-    /// parameter.
+    /// Nemotron 3 Nano Omni in the packed layout; the write path is tuned for its 16-pixel patch,
+    /// so the geometry is not a parameter.
     pub fn new() -> Self {
         let geometry = NemotronGeometry {
             patch_size: PATCH_SIZE,
@@ -1104,6 +1113,7 @@ impl NemotronOmniProcessor {
         }
     }
 
+    /// The processor of a checkpoint's geometry, in the reference processor's output layout.
     pub fn reference(geometry: NemotronGeometry) -> Self {
         Self {
             geometry,
@@ -1252,6 +1262,8 @@ impl NemotronOmniProcessor {
         )))
     }
 
+    /// The `(columns, rows)` tile grid whose aspect is closest to the image's; of equally close
+    /// grids, a later one wins when the image covers more than half its tiles.
     pub fn plan_tiles(&self, width: u32, height: u32) -> (usize, usize) {
         let aspect = f64::from(width) / f64::from(height);
         let area = f64::from(width) * f64::from(height);
@@ -1273,6 +1285,8 @@ impl NemotronOmniProcessor {
         tiles + usize::from(self.geometry.use_thumbnail && tiles != 1)
     }
 
+    /// The `(height, width)` in pixels a clip's frames are resized to
+    /// (`get_video_target_size_and_feature_size`).
     pub fn plan_video_size(&self, width: u32, height: u32) -> (usize, usize) {
         let p = self.geometry.patch_size;
         let divisor = self.geometry.shuffle();

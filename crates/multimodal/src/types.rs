@@ -20,6 +20,7 @@ use crate::{
     vision::{execution, transforms::resize_bicubic_pil},
 };
 
+/// Supported multimodal modalities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Modality {
@@ -40,6 +41,7 @@ impl fmt::Display for Modality {
     }
 }
 
+/// Detail level passed by OpenAI style APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageDetail {
@@ -50,6 +52,8 @@ pub enum ImageDetail {
 }
 
 impl ImageDetail {
+    /// Parse an OpenAI or MiniMax detail string (`auto`, `default`, `low`, or `high`)
+    /// case-insensitively, mapping `"default"` to [`ImageDetail::Auto`].
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") {
             Some(Self::Auto)
@@ -63,6 +67,7 @@ impl ImageDetail {
     }
 }
 
+/// A normalized content part understood by the tracker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MediaContentPart {
@@ -140,6 +145,7 @@ pub enum MediaContentPart {
     },
 }
 
+/// Where an image's bytes came from: a URL, a data URL, inline bytes or a file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ImageSource {
@@ -149,6 +155,7 @@ pub enum ImageSource {
     File { path: PathBuf },
 }
 
+/// Where an audio clip's bytes came from: a URL, a data URL, inline bytes or a file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AudioSource {
@@ -158,6 +165,7 @@ pub enum AudioSource {
     File { path: PathBuf },
 }
 
+/// Where a video's bytes came from: a URL, a data URL, inline bytes or a file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VideoSource {
@@ -193,6 +201,8 @@ impl TransparencyPolicy {
     }
 }
 
+/// One image with its bytes, hash and size; its pixels are given at construction or decoded on
+/// first use.
 #[derive(Debug, Clone)]
 pub struct ImageFrame {
     decoded: OnceCell<DynamicImage>,
@@ -210,6 +220,7 @@ pub struct ImageFrame {
     pub(crate) header_orientation: Option<image::metadata::Orientation>,
 }
 
+/// Decoded audio payload captured by the media connector.
 #[derive(Debug, Clone)]
 pub struct AudioClip {
     pub raw_bytes: bytes::Bytes,
@@ -218,6 +229,7 @@ pub struct AudioClip {
     pub hash: String,
 }
 
+/// How the decoded frames of a clip were sampled from the source stream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoSamplingInfo {
     pub source_fps: f64,
@@ -225,6 +237,7 @@ pub struct VideoSamplingInfo {
     pub frame_indices: Vec<usize>,
 }
 
+/// Decoded video payload captured by the media connector.
 #[derive(Debug, Clone)]
 pub struct VideoClip {
     pub frames: Vec<DynamicImage>,
@@ -238,6 +251,7 @@ pub struct VideoClip {
     pub max_long_side_pixel: Option<u32>,
 }
 
+/// Borrowed RGB frame data for video preprocessors.
 #[derive(Debug, Clone, Copy)]
 pub struct RgbFrameRef<'a> {
     pub width: u32,
@@ -245,6 +259,7 @@ pub struct RgbFrameRef<'a> {
     pub data: &'a [u8],
 }
 
+/// One decoded RGB frame inside a shared decoded-video byte buffer.
 #[derive(Debug, Clone)]
 pub struct DecodedRgbFrame {
     pub width: u32,
@@ -253,6 +268,7 @@ pub struct DecodedRgbFrame {
     pub len: usize,
 }
 
+/// Decoded RGB video frames backed by one shared byte buffer.
 #[derive(Debug, Clone)]
 pub struct DecodedRgbVideo {
     pub data: bytes::Bytes,
@@ -371,6 +387,7 @@ impl VideoClip {
         self
     }
 
+    /// Record the long-side cap the frames were decoded under.
     pub fn with_max_long_side_pixel(mut self, max_long_side_pixel: Option<u32>) -> Self {
         self.max_long_side_pixel = max_long_side_pixel;
         self
@@ -396,6 +413,8 @@ impl VideoClip {
         self.sampling.as_ref()
     }
 
+    /// The clip's frames: lent when the decode produced them, materialised from the RGB video
+    /// otherwise.
     pub fn materialized_frames(&self) -> Result<Cow<'_, [DynamicImage]>, String> {
         if !self.frames.is_empty() {
             return Ok(Cow::Borrowed(&self.frames));
@@ -445,6 +464,7 @@ impl Drop for ImageFrame {
 }
 
 impl ImageFrame {
+    /// A frame from pixels already decoded.
     pub fn new(
         image: DynamicImage,
         raw_bytes: bytes::Bytes,
@@ -469,6 +489,8 @@ impl ImageFrame {
         }
     }
 
+    /// A frame from encoded bytes whose header gave `size` (after the cap); the pixels are decoded,
+    /// and capped, when first asked for.
     pub fn encoded(
         raw_bytes: bytes::Bytes,
         detail: ImageDetail,
@@ -511,6 +533,7 @@ impl ImageFrame {
         self
     }
 
+    /// The decoded pixels, decoding on the first call.
     pub fn image(&self) -> Result<&DynamicImage, MediaConnectorError> {
         self.decoded.get_or_try_init(|| {
             let image = decode_frame_bytes(
@@ -533,6 +556,7 @@ impl ImageFrame {
         })
     }
 
+    /// The transparency policy the decode applies (see [`TransparencyPolicy`]).
     pub fn transparency(&self) -> TransparencyPolicy {
         self.transparency
     }
@@ -616,6 +640,7 @@ impl ImageFrame {
     }
 }
 
+/// One fetched media item: an image, an audio clip, a video clip or embeddings.
 #[derive(Debug, Clone)]
 pub enum TrackedMedia {
     Image(Arc<ImageFrame>),
@@ -629,6 +654,7 @@ pub type MultiModalUUIDs = HashMap<Modality, Vec<Option<String>>>;
 
 pub type TokenId = i32;
 
+/// Declares how a multimodal tensor's first dimension maps to media items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldLayout {
     Batched,
@@ -643,6 +669,7 @@ impl FieldLayout {
     }
 }
 
+/// Layout contract for one modality's encoder inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderFieldLayouts {
     pub encoder_input: FieldLayout,
@@ -698,7 +725,8 @@ pub struct PromptReplacement {
     /// A spec whose fill token is also a structural token sets explicit ranges so the header is not
     /// mistaken for an encoder position.
     pub feature_ranges: Option<Vec<PlaceholderRange>>,
-    /// vLLM's video mrope walks each frame from `<|vision_start|>` at the range offset, so the
+    /// Template tokens just before the placeholder, outside `tokens`, that the reported range takes
+    /// in; vLLM's video mrope walks each frame from `<|vision_start|>` at the range offset, so the
     /// offset must sit on or before the first marker.
     pub structural_prefix: usize,
 }
@@ -719,6 +747,8 @@ impl PromptReplacement {
         }
     }
 
+    /// One replacement per media item, in batch order: `token_id` repeated as many times as the
+    /// item's entry in `counts`.
     pub fn repeated_per_item(
         modality: Modality,
         placeholder_token: &str,
@@ -748,6 +778,7 @@ impl PromptReplacement {
         self
     }
 
+    /// Declare one contiguous encoder-feature span inside the replacement.
     #[must_use]
     pub fn with_feature_span(self, offset: usize, length: usize) -> Self {
         self.with_feature_ranges(vec![PlaceholderRange { offset, length }])

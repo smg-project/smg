@@ -4,6 +4,7 @@ use thiserror::Error;
 
 pub type MultiModalResult<T> = Result<T, MultiModalError>;
 
+/// Errors that can occur while transforming media into encoder inputs.
 #[derive(Debug, Error)]
 pub enum TransformError {
     #[error("Invalid tensor shape: expected {expected}, got {actual:?}")]
@@ -169,6 +170,8 @@ pub enum MultiModalError {
     Validation(String),
 }
 
+/// Whose fault a [`MediaConnectorError`] is (the client's, a passing one, or this process's), which
+/// decides how the request is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaFault {
     /// A broken resolver, proxy or trust store here makes every fetch look like the request's
@@ -199,6 +202,7 @@ impl MediaErrorCode {
         }
     }
 
+    /// The code spelled `code`, if it is one.
     pub fn parse(code: &str) -> Option<Self> {
         [Self::InvalidRequest, Self::FetchFailed, Self::TooLarge]
             .into_iter()
@@ -207,6 +211,7 @@ impl MediaErrorCode {
 }
 
 impl MediaConnectorError {
+    /// How the public API names this error; see [`MediaErrorCode`].
     pub fn code(&self) -> MediaErrorCode {
         match self {
             Self::PixelBudgetExceeded { .. }
@@ -279,6 +284,8 @@ impl MediaConnectorError {
         }
     }
 
+    /// Builds [`Self::DecoderUnavailable`] for a decoder this process cannot run, with `message`
+    /// saying why.
     pub fn decoder_unavailable(message: String) -> Self {
         Self::DecoderUnavailable(std::io::Error::new(
             std::io::ErrorKind::Unsupported,

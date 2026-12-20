@@ -82,9 +82,9 @@ impl Qwen3VLVisionSpec {
             .unwrap_or(2.0)
     }
 
-    /// As the reference processor computes them: a frame's time is its source index over the source
-    /// rate, a group gets the mean of its first and last frame's time, and a trailing partial group
-    /// repeats its last frame.
+    /// Stamps groups as the reference processor does: a frame's time is its source index over the
+    /// source rate, a group gets the mean of its first and last frame's time, and a trailing
+    /// partial group repeats its last frame.
     fn group_timestamps(
         sampling: Option<&VideoSamplingInfo>,
         grid_t: usize,

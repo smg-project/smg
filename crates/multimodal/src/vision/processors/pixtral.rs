@@ -107,17 +107,18 @@ impl Default for PixtralProcessor {
 }
 
 impl PixtralProcessor {
+    /// Creates a new Pixtral processor with default settings.
     pub fn new() -> Self {
         Self::from_preprocessor_config(&PreProcessorConfig::default())
     }
 
+    /// Creates a processor from a HuggingFace preprocessor config.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
         // The reference's reading of `size`: a bare number, which the config reader hands on as a
         // lone `shortest_edge`, bounds both sides.
         let side = |key: &str| config.size.as_ref().and_then(|s| s.get(key).copied());
         let square = |edge: u32| (edge, edge);
-        // A zero side in `height`, `width` or `shortest_edge` names no box:
-        // the stock bound stands for it, as before these were read.
+        // A zero side in `height`, `width` or `shortest_edge` names no box: the stock bound stands.
         let stock = (DEFAULT_LONGEST_EDGE, DEFAULT_LONGEST_EDGE);
         let or_stock = |(height, width): (u32, u32)| {
             if height == 0 || width == 0 {
@@ -166,8 +167,8 @@ impl PixtralProcessor {
         }
     }
 
-    /// A merged patch larger than a side of the box is refused, so a resized side stays under its
-    /// bound plus one merged patch.
+    /// A merged patch larger than a side of the box is refused: a resized side, rounded up to whole
+    /// merged patches, stays under its bound plus one merged patch, so under twice the box.
     pub(crate) fn with_patch_merge(mut self, merge: u32) -> Result<Self, TransformError> {
         let (max_height, max_width) = self.max_size;
         match self.patch_size.checked_mul(merge) {

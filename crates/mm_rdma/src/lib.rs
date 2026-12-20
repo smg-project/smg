@@ -7,10 +7,14 @@ pub const DESCRIPTOR_MAGIC: &[u8; 8] = b"SMGRDMA1";
 /// Width of the per-lease generation stamp. A slot is framed `[gen u64 LE][payload][gen u64 LE]`
 /// and the descriptor carries the same `gen`, so the worker can reject a recycled or torn slot.
 pub const GEN_BYTES: usize = 8;
+/// Bytes a slot spends on the two generation stamps around its payload.
 pub const FRAME_OVERHEAD: usize = 2 * GEN_BYTES;
 
+/// Whether this build stages pixels over RDMA: `true` under the `nixl` feature, `false` for the
+/// no-op [`RdmaExporter`], which constructs but exports nothing (callers ship bytes inline).
 pub const STAGES_OVER_RDMA: bool = cfg!(feature = "nixl");
 
+/// Everything the exporter needs; the gateway parses env and flags and fills it in.
 #[derive(Debug, Clone)]
 pub struct RdmaConfig {
     pub listen_ip: String,

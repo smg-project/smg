@@ -13,6 +13,8 @@ use crate::{
     vision::{PreProcessorConfig, VisionPreProcessor},
 };
 
+/// The format of the encoder inputs a spec's processors emit, which decides the engines whose
+/// models can read them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderInputFormat {
     Reference,
@@ -134,15 +136,18 @@ pub enum MediaPartOrder {
     Authored,
 }
 
+/// The tokenizer calls the registry needs: token ids by name and back, and the encoding of short
+/// text fragments some families splice around their media.
 pub trait Tokenizer: Send + Sync {
     fn token_to_id(&self, token: &str) -> Option<u32>;
 
     fn id_to_token(&self, id: u32) -> Option<String>;
 
-    /// `None` when the text cannot be encoded.
+    /// Adds no special tokens (no BOS); `None` when the text cannot be encoded.
     fn encode_text(&self, text: &str) -> Option<Vec<u32>>;
 }
 
+/// The model a request is for, as the registry reads it: its id, tokenizer and config.
 pub struct ModelMetadata<'a> {
     pub model_id: &'a str,
     pub tokenizer: &'a dyn Tokenizer,
@@ -218,11 +223,14 @@ impl<'a> ModelMetadata<'a> {
     }
 }
 
+/// Decoder-side facts about one media item that prompt replacements may need.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MediaItemInfo {
     pub video_sampling: Option<VideoSamplingInfo>,
 }
 
+/// Builds the prompt replacements of a preprocessed batch of one modality from its items' facts
+/// and the config the batch was preprocessed with.
 pub type ReplacementsHook = fn(
     &ModelMetadata,
     &PreprocessedEncoderInputs,
@@ -230,6 +238,8 @@ pub type ReplacementsHook = fn(
     &PreProcessorConfig,
 ) -> RegistryResult<Vec<PromptReplacement>>;
 
+/// What one spec knows about one modality: the anchor its template writes and the id behind it, how
+/// its replacements are built, and how its tensors are laid out.
 pub struct ModalityHooks {
     pub placeholder: fn(&ModelMetadata) -> RegistryResult<String>,
     pub placeholder_id: fn(&ModelMetadata) -> RegistryResult<TokenId>,
@@ -237,6 +247,7 @@ pub struct ModalityHooks {
     pub layouts: fn() -> EncoderFieldLayouts,
     pub keep_on_cpu: &'static [&'static str],
     pub encoder_input_key: Option<&'static str>,
+    /// True only when the rendered anchor is the single token the engine's prompt update targets.
     pub worker_expandable: bool,
 }
 
@@ -250,10 +261,14 @@ pub trait ModelProcessorSpec: Send + Sync {
         None
     }
 
+    /// Where this model's media parts go relative to its text when its template takes one string
+    /// per message: media first unless the spec overrides it.
     fn media_part_order(&self) -> MediaPartOrder {
         MediaPartOrder::MediaFirst
     }
 
+    /// Whether the anchor rendered for `modality` is exactly the single token the serving engine's
+    /// prompt updates target, so a worker can expand it itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         self.hooks(modality)
             .is_some_and(|hooks| hooks.worker_expandable)
@@ -316,6 +331,8 @@ pub trait ModelProcessorSpec: Send + Sync {
     fn modality_limits(&self, metadata: &ModelMetadata)
         -> RegistryResult<HashMap<Modality, usize>>;
 
+    /// Checks each requested modality and its item count against what the spec serves; an error
+    /// when one is refused.
     fn validate_media_request(
         &self,
         metadata: &ModelMetadata,
@@ -361,11 +378,14 @@ pub trait ModelProcessorSpec: Send + Sync {
         Ok(None)
     }
 
+    /// The prompt replacement tokens of each image, computed from the whole preprocessed output.
     fn prompt_replacements(
         &self,
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
     ) -> RegistryResult<Vec<PromptReplacement>>;
+    /// The replacements for one modality without the items' facts: a hooked modality gets no items
+    /// and the default config; without hooks only images are served.
     fn prompt_replacements_for(
         &self,
         metadata: &ModelMetadata,
@@ -381,6 +401,8 @@ pub trait ModelProcessorSpec: Send + Sync {
         }
     }
 
+    /// The replacements for one modality given one [`MediaItemInfo`] per item in batch order and
+    /// the preprocessing config; only a hooked modality reads them.
     fn prompt_replacements_with_media(
         &self,
         metadata: &ModelMetadata,
@@ -401,6 +423,8 @@ pub trait ModelProcessorSpec: Send + Sync {
         HashMap::from([("pixel_values".to_string(), FieldLayout::Batched)])
     }
 
+    /// How the encoder tensors of one modality are laid out: from its hooks, else from
+    /// [`Self::field_layouts`].
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
         match self.hooks(modality) {
             Some(hooks) => (hooks.layouts)(),
@@ -413,6 +437,8 @@ pub trait ModelProcessorSpec: Send + Sync {
         vec![]
     }
 
+    /// Tensor keys that stay on the CPU for one modality: from [`ModelProcessorSpec::hooks`] for a
+    /// hooked modality, else [`Self::keep_on_cpu_keys`].
     fn keep_on_cpu_keys_for(&self, modality: Modality) -> Vec<String> {
         match self.hooks(modality) {
             Some(hooks) => hooks
@@ -424,6 +450,8 @@ pub trait ModelProcessorSpec: Send + Sync {
         }
     }
 
+    /// The engine's name for the primary encoder input of one modality; `None` for the usual
+    /// `pixel_values` / `audio_features`.
     fn encoder_input_key_for(&self, modality: Modality) -> Option<String> {
         self.hooks(modality)
             .and_then(|hooks| hooks.encoder_input_key.map(str::to_string))
@@ -435,10 +463,14 @@ pub trait ModelProcessorSpec: Send + Sync {
         None
     }
 
+    /// [`Self::default_video_sample_fps`] for a family that reads the rate from the video
+    /// processor's config; the default ignores the config.
     fn default_video_sample_fps_with(&self, _config: &PreProcessorConfig) -> Option<f64> {
         self.default_video_sample_fps()
     }
 
+    /// Where a video's sampled frames sit: evenly spread, or one per interval from the start with
+    /// the last frame kept, as the model's reference does.
     fn video_frame_sampling(&self) -> FrameSampling {
         FrameSampling::Even
     }

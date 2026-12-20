@@ -93,17 +93,23 @@ use super::{
     },
 };
 
+/// Default timeout of one image or audio fetch by URL.
 pub const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// The serving engine's loader gives a video 30 s against 5 s for an image: under an image-sized
 /// budget a clip the engine's own server answers times out here.
 pub const DEFAULT_VIDEO_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default number of retries of a transient HTTP media fetch failure; `0` retries none.
 pub const DEFAULT_FETCH_MAX_RETRIES: u32 = 0;
+/// Default initial backoff delay before the first retry, in milliseconds.
 pub const DEFAULT_FETCH_INITIAL_BACKOFF_MS: u64 = 50;
+/// Default upper bound on the exponential backoff delay, in milliseconds.
 pub const DEFAULT_FETCH_MAX_BACKOFF_MS: u64 = 5_000;
+/// Default exponential backoff multiplier applied per retry attempt.
 pub const DEFAULT_FETCH_BACKOFF_MULTIPLIER: f32 = 1.5;
 /// Default symmetric jitter factor (`D' = D * (1 + U[-j, +j])`).
 pub const DEFAULT_FETCH_JITTER_FACTOR: f32 = 0.2;
 
+/// Retry policy for transient HTTP media URL fetch failures.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MediaFetchRetryConfig {
     pub max_retries: u32,
@@ -126,6 +132,7 @@ impl Default for MediaFetchRetryConfig {
 }
 
 impl MediaFetchRetryConfig {
+    /// Compute the backoff wait before retry `retry_index` (0-based).
     pub fn backoff_delay(&self, retry_index: u32) -> Duration {
         let max_ms = self.max_backoff_ms;
         if self.initial_backoff_ms == 0 || max_ms == 0 {
@@ -207,6 +214,7 @@ impl Default for ImageFetchConfig {
     }
 }
 
+/// Where the sampled frames sit within a clip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FrameSampling {
     #[default]
@@ -215,9 +223,11 @@ pub enum FrameSampling {
     /// apply; a clip whose rate is unknown falls back to `Even`.
     Interval,
     /// `trunc(duration x rate)` frames, at least `min_frames`, at most `max_frames` and never more
-    /// than the clip has, each the
+    /// than the clip has, each the nearest frame of `linspace(0, n - 1, count)` (ties to even, as
+    /// numpy rounds).
     EvenRounded,
-    /// Every frame of a clip with at most `max_frames`
+    /// Every frame of a clip with at most `max_frames`; a longer clip gives `max_frames` spread
+    /// evenly from the first frame to the last.
     UpTo { max_frames: usize },
     UpToThenRate {
         max_frames: usize,
@@ -238,7 +248,8 @@ pub enum FrameSampling {
 }
 
 impl FrameSampling {
-    /// `0` is every frame, as vLLM reads a non-positive count; `None` leaves the spec's choice.
+    /// Only the `UpTo` samplings take the budget; `0` there is every frame, as vLLM reads a
+    /// non-positive count.
     pub fn with_frame_budget(self, budget: Option<usize>) -> Self {
         match (self, budget) {
             (Self::UpTo { .. }, Some(0)) => Self::UpTo {
@@ -306,6 +317,7 @@ impl Default for VideoFetchConfig {
     }
 }
 
+/// Fetched media bytes, still encoded, with the source they came from.
 #[derive(Debug, Clone)]
 pub struct RawMedia<S> {
     pub bytes: Bytes,
@@ -493,6 +505,8 @@ impl MediaConnector {
         })
     }
 
+    /// A copy of this connector that calls `reserve` for request memory before buffering image and
+    /// video bytes and before decoding their pixels.
     pub fn with_byte_reservation(
         &self,
         reserve: impl Fn(usize) -> Result<(), String> + Send + Sync + 'static,
@@ -507,6 +521,7 @@ impl MediaConnector {
         self.reserve_bytes.as_deref().filter(|_| media != "audio")
     }
 
+    /// Fetch encoded image bytes without parsing the image header or pixels.
     pub async fn fetch_image_bytes(
         &self,
         source: MediaSource,
@@ -523,6 +538,7 @@ impl MediaConnector {
         Ok(RawMedia { bytes, source })
     }
 
+    /// Fetch encoded video bytes without decoding or sampling its frames.
     pub async fn fetch_video_bytes(
         &self,
         source: MediaSource,
@@ -544,6 +560,7 @@ impl MediaConnector {
         Ok(RawMedia { bytes, source })
     }
 
+    /// Fetch encoded audio bytes without decoding its samples.
     pub async fn fetch_audio_bytes(
         &self,
         source: MediaSource,
@@ -1381,6 +1398,7 @@ fn env_byte_limit(cache: &'static OnceLock<usize>, env_var: &str, default: usize
     })
 }
 
+/// Most encoded bytes one image input may have (`SMG_IMAGE_MAX_INPUT_BYTES`).
 pub fn image_max_input_bytes() -> usize {
     env_byte_limit(
         &IMAGE_MAX_INPUT_BYTES,
@@ -1389,6 +1407,7 @@ pub fn image_max_input_bytes() -> usize {
     )
 }
 
+/// Most encoded bytes one video input may have (`SMG_VIDEO_MAX_INPUT_BYTES`).
 pub fn video_max_input_bytes() -> usize {
     env_byte_limit(
         &VIDEO_MAX_INPUT_BYTES,
@@ -1397,6 +1416,7 @@ pub fn video_max_input_bytes() -> usize {
     )
 }
 
+/// Most encoded bytes one audio input may have (`SMG_AUDIO_MAX_INPUT_BYTES`).
 pub fn audio_max_input_bytes() -> usize {
     env_byte_limit(
         &AUDIO_MAX_INPUT_BYTES,
@@ -2231,6 +2251,8 @@ fn adaptive_decoder_threads(available_cpus: usize, active_decodes: usize) -> i32
     (decoder_budget.max(1) / active_decodes).clamp(1, max_threads) as i32
 }
 
+/// The source index of each output frame of a clip of `total_frames` at `fps` under `cfg`, in
+/// order, with repeats kept.
 pub fn sampled_frame_indices(total_frames: usize, fps: f64, cfg: VideoFetchConfig) -> Vec<usize> {
     match cfg.sampling {
         FrameSampling::UpTo { max_frames } => up_to_frame_indices(
@@ -2727,8 +2749,7 @@ fn interval_walk_rate(fps: f64, cfg: VideoFetchConfig) -> Option<f64> {
         .then_some(cfg.sample_fps)
 }
 
-/// Must match the number the walk's select filter states
-/// ([`FrameSelection::interval_walk_filter`]).
+/// The engine loader's own allowance, in seconds, for a frame's timestamp landing a hair late.
 const INTERVAL_WALK_EPS: f64 = 1e-4;
 
 fn interval_walk(total_frames: usize, fps: f64, rate: f64) -> impl Iterator<Item = usize> {
@@ -4872,6 +4893,7 @@ impl FrameSelection {
             let nearest_to_even = |step: f64| (step * stride).round_ties_even() as usize;
             let floored_expr =
                 format!("eq(n\\,floor(round(n*{denom}/{last})*{last}/{denom})){bound}");
+            // As `stride` is parenthesised: `(step * last) / denom` can land across a tie.
             let x = format!("round(n*{denom}/{last})*({last}/{denom})");
             let nearest_expr = format!(
                 "eq(n\\,floor({x})+gt({x}-floor({x})\\,0.5)+eq({x}-floor({x})\\,0.5)*mod(floor({x})\\,2)){bound}"
@@ -5646,7 +5668,7 @@ fn gif_by_palette_indices(
         rows: usize::from(frame.height),
     };
     let transparent = frame.transparent;
-    // That decoder reads a frame of no pixels into an empty buffer, which its `gif` decoder
+    // The `image` crate reads a frame of no pixels into an empty buffer, which its `gif` decoder
     // refuses, except an interlaced frame of no rows: no row is read and the screen stays blank.
     if (place.width == 0 || place.rows == 0) && !(frame.interlaced && place.rows == 0) {
         return match gif_empty_read() {
@@ -7092,8 +7114,8 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                 });
             }
             let length = usize::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
-            // That parse reads five bytes of an `APP0` body once the length passes five, so at a
-            // length of 6 it reads one byte past the segment.
+            // The `image` crate's header parse reads five bytes of an `APP0` body once the length
+            // passes five, so at a length of 6 it reads one byte past the segment.
             if byte == 0xE0 && length == 6 {
                 return None;
             }

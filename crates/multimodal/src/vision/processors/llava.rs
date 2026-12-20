@@ -75,6 +75,7 @@ fn take_wire_road_counts() -> WireRoadCounts {
 const DEFAULT_GRID_PINPOINTS: [(u32, u32); 5] =
     [(672, 336), (336, 672), (672, 672), (336, 1008), (1008, 336)];
 
+/// Image aspect ratio handling mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ImageAspectRatio {
     #[default]
@@ -149,6 +150,7 @@ fn center_crop_sides(config: &PreProcessorConfig) -> Option<(u32, u32)> {
     }
 }
 
+/// LLaVA 1.5 image processor.
 #[derive(Debug, Clone)]
 pub struct LlavaProcessor {
     transforms: LlavaTransforms,
@@ -164,6 +166,7 @@ impl Default for LlavaProcessor {
 }
 
 impl LlavaProcessor {
+    /// Create a new LLaVA 1.5 processor with default settings.
     pub fn new() -> Self {
         Self {
             transforms: LlavaTransforms::new(&PreProcessorConfig::default()),
@@ -173,6 +176,7 @@ impl LlavaProcessor {
         }
     }
 
+    /// Create a processor with "pad" aspect ratio mode.
     pub fn new_with_pad() -> Self {
         Self {
             transforms: LlavaTransforms::new(&PreProcessorConfig::default()),
@@ -211,10 +215,14 @@ impl LlavaProcessor {
         }
     }
 
+    /// The processor with its geometry from `model_config` and its image transforms and patch size
+    /// from `config`.
     pub fn from_configs(model_config: &Value, config: &PreProcessorConfig) -> Self {
         Self::from_config(model_config).with_preprocessor_config(config)
     }
 
+    /// Resolve the image transforms and the token patch size from `config`, keeping this
+    /// processor's model geometry otherwise.
     pub fn with_preprocessor_config(mut self, config: &PreProcessorConfig) -> Self {
         self.patch_size = config.get_patch_size(self.patch_size as usize) as u32;
         self.transforms = LlavaTransforms::new(config);
@@ -242,7 +250,8 @@ impl LlavaProcessor {
             .map_or(kept, |(height, width)| (width, height))
     }
 
-    /// With the center crop on the square stays: this mode applies no crop.
+    /// With the center crop on the square stays: the pad mode applies no crop, and the reference
+    /// cuts the exact pair to its crop.
     fn padded_size(&self, target: u32) -> (u32, u32) {
         if self.transforms.do_center_crop {
             (target, target)
@@ -337,13 +346,8 @@ impl LlavaProcessor {
             ImageAspectRatio::Square | ImageAspectRatio::Anyres => {
                 let resized_dims = if transforms.do_resize {
                     let (new_w, new_h) = self.resized_size(shortest_edge_size((w, h), target_size));
-                    // The whole resize is held to the limit on every target,
-                    // ahead of both paths: the crop path builds the kernels of
-                    // the whole output axis before it keeps the crop's part.
-                    // The bicubic resize builds RGB and the other filters keep
-                    // the pixel layout of the source; with the crop off the
-                    // float tensor of the whole resize is built too. The
-                    // largest of these buffers is the one held.
+                    // The whole resize is held to the limit on every target: the crop path
+                    // builds the kernels of the whole output axis before it keeps the crop's part.
                     let resize_pixel_bytes = if filter == FilterType::CatmullRom {
                         RGB_PIXEL_BYTES
                     } else {
@@ -432,12 +436,8 @@ impl LlavaProcessor {
                         && new_h >= crop_h
                         && (new_w > crop_w || new_h > crop_h)
                     {
-                        // The crop's pixels alone on x86-64 (the columns a
-                        // center crop discards are never resampled, and of the
-                        // rows only the ones its height taps read are); the
-                        // whole and a crop elsewhere. The same bytes as the
-                        // resize followed by `center_crop`. A side under the
-                        // crop is filled below, behind the whole resize.
+                        // On x86-64 only the crop's pixels are resampled, elsewhere the whole
+                        // resize is cut; both give the bytes of the resize then `center_crop`.
                         let crop = (crop_w, crop_h);
                         let origin = ((new_w - crop_w) / 2, (new_h - crop_h) / 2);
                         let cropped =
@@ -833,6 +833,7 @@ impl VisionPreProcessor for LlavaProcessor {
     }
 }
 
+/// LLaVA-NeXT image processor with anyres (multi-crop) support.
 #[derive(Debug, Clone)]
 pub struct LlavaNextProcessor {
     pub base: LlavaProcessor,
@@ -1262,8 +1263,8 @@ fn select_best_resolution(
     best_fit
 }
 
-/// The reference's `int(round(x, 7))`: a product one ulp under an integer counts as that integer,
-/// anything else rounds down.
+/// The reference's `int(round(x, 7))`: a value under half of 1e-7 below an integer counts as that
+/// integer, anything else rounds down.
 fn unpadded_side(value: f64) -> f64 {
     ((value * 1e7).round() / 1e7).floor()
 }
@@ -1334,12 +1335,8 @@ fn shortest_edge_size((width, height): (u32, u32), size: u32) -> (u32, u32) {
     }
 }
 
-/// The reference's resize of a decoded image to `width` x `height`: the image
-/// itself when it already has that size (the reference returns it untouched),
-/// the torchvision `uint8` antialiased bicubic for a bicubic `filter` (the
-/// kernel the family's reference processors run on the bytes, which the SIMD
-/// Catmull-Rom parts from by one to ten levels on a tenth of the pixels) and
-/// the SIMD resizer for the other filters.
+/// The reference's bicubic is torchvision's `uint8` antialiased kernel, which the SIMD Catmull-Rom
+/// does not reproduce.
 fn resize_as_reference(
     image: &DynamicImage,
     width: u32,

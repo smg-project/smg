@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// A `patch_size` given as `{"height": H, "width": W}`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PatchSize {
     pub height: Option<u32>,
@@ -143,6 +144,7 @@ where
     deserializer.deserialize_any(PatchSizeVisitor)
 }
 
+/// HuggingFace `preprocessor_config.json`: the fields common to vision processors.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PreProcessorConfig {
     #[serde(default)]
@@ -236,6 +238,7 @@ pub struct PreProcessorConfig {
 }
 
 impl PreProcessorConfig {
+    /// Parse from a JSON string; see [`from_value`](Self::from_value).
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let raw: serde_json::Value = serde_json::from_str(json)?;
         Self::from_value(raw)
@@ -387,6 +390,7 @@ impl PreProcessorConfig {
         self.rescale_factor.unwrap_or(1.0 / 255.0)
     }
 
+    /// The unknown config field `key` read as a `T`; `None` when it is missing or not a `T`.
     pub fn get_extra<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         self.extra
             .get(key)

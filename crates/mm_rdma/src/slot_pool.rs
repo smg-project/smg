@@ -21,6 +21,7 @@ pub(crate) struct SlotPool {
     /// widening the window for a slow worker READ.
     free: Mutex<VecDeque<u32>>,
     occupied: DashMap<i64, OccSlot>,
+    /// Starts at 1, so a never-written slot (gen 0 in the zeroed arena) matches no descriptor.
     gen: AtomicU64,
 }
 
@@ -48,6 +49,7 @@ impl SlotPool {
         }
         let slot = self.free.lock().pop_front()?;
         let addr = self.base + slot as usize * self.slot_bytes;
+        // Relaxed: only uniqueness counts; the descriptor ship orders the write for the worker.
         let gen = self.gen.fetch_add(1, Ordering::Relaxed);
         let gen_le = gen.to_le_bytes();
         // SAFETY: `slot` is exclusively leased, its frame lies within the arena and no other leased

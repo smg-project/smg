@@ -57,6 +57,8 @@ impl InklingImageProcessor {
         }
     }
 
+    /// The processor of `config` over the defaults; an error when the processor cannot serve the
+    /// config's geometry or rescale.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Result<Self, TransformError> {
         let processor = Self::new().with_preprocessor_config(config);
         processor.validate()?;
@@ -284,7 +286,7 @@ impl InklingImageProcessor {
         }
 
         // Enforce the patch budget before reserving: a small crafted image can decode to huge
-        // dimensions, and the reservation's allocation failure aborts the process uncatchably.
+        // dimensions.
         self.ensure_patch_budget(total_patches)?;
         let mut patches = take(C::CHANNEL * total_patches * self.num_patch_features())?;
         for image in images {

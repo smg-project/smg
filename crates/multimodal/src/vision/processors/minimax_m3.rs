@@ -40,6 +40,7 @@ pub(crate) const DEFAULT_VIDEO_MAX_PIXELS: usize = 768 * 28 * 28;
 
 const COMPRESSION_CONFIG_KEY: &str = "img_token_compression_config";
 
+/// MiniMax-M3 image/video processor.
 #[derive(Clone)]
 pub struct MiniMaxM3VisionProcessor {
     inner: QwenVLProcessorBase,
@@ -136,6 +137,8 @@ impl MiniMaxM3VisionProcessor {
         Ok(Self::declared_temporal_patch_size(config)?.unwrap_or(DEFAULT_TEMPORAL_PATCH_SIZE))
     }
 
+    /// Build a processor from a preprocessor config, falling back to MiniMax-M3's defaults for
+    /// anything the config does not specify.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Result<Self, TransformError> {
         Self::new().layered_over(config)
     }

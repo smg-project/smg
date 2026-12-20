@@ -13,6 +13,8 @@ use crate::{
     vision::PreProcessorConfig,
 };
 
+/// Qwen3-ASR's implementation of [`crate::registry::transcription`]: its model names, languages,
+/// prompt sanitizing and output framing.
 pub mod transcription {
     use crate::registry::transcription::{PromptTooLong, TranscriptionFamily, UnsupportedLanguage};
 
@@ -47,6 +49,7 @@ pub mod transcription {
     /// between the language header and the transcript body.
     pub(crate) const ASR_TEXT_TAG: &str = "<asr_text>";
 
+    /// Most bytes a caller's prompt may have, checked before sanitizing; a longer one is refused.
     pub const MAX_PROMPT_BYTES: usize = 4096;
 
     pub(crate) const SUPPORTED_LANGUAGES: &[(&str, &str)] = &[

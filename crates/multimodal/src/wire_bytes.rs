@@ -11,6 +11,7 @@ use bytes::Bytes;
 
 use crate::{buffer_pool, vision::scratch};
 
+/// Wire bytes that can be handed to a transport or viewed by a cache entry.
 #[derive(Clone, Debug)]
 pub struct WireBytes(Storage);
 
@@ -89,6 +90,7 @@ impl Deref for WireBytes {
 }
 
 impl WireBytes {
+    /// View the logical bytes, without unused allocation capacity.
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
             Storage::Owned(bytes) => bytes,
@@ -97,6 +99,7 @@ impl WireBytes {
         }
     }
 
+    /// Turns the bytes into a `Bytes` payload without copying them, whatever storage holds them.
     pub fn into_payload(self) -> Bytes {
         match self.0 {
             Storage::Owned(bytes) => buffer_pool::recycled_bytes(bytes),
@@ -105,6 +108,8 @@ impl WireBytes {
         }
     }
 
+    /// Returns an owned buffer to the buffer pool now; a shared view or float storage is dropped,
+    /// and its drop recycles the memory once nothing else holds it.
     pub fn recycle(self) {
         if let Storage::Owned(bytes) = self.0 {
             buffer_pool::recycle(bytes);

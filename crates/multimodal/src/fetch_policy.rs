@@ -1,5 +1,6 @@
 //! Every hop's host is checked, and the checked addresses are pinned for the HTTP client's resolver
-//! so a DNS answer cannot change between the check and the connect.
+//! so a DNS answer cannot change between the check and the connect; behind an egress proxy the
+//! proxy resolves the name again.
 
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},

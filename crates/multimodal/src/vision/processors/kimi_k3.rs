@@ -78,8 +78,8 @@ impl KimiK3Processor {
         }
     }
 
-    /// An absent or malformed key keeps K3's shipped board, unlike the reference, which drops
-    /// alpha; a checkpoint wanting that must set `"transparent_bg_config": null` explicitly.
+    /// An absent or malformed key keeps K3's shipped board, where the reference drops alpha for an
+    /// absent key; a checkpoint wanting that must set `"transparent_bg_config": null` explicitly.
     fn resolved_transparent_bg(&self, config: &PreProcessorConfig) -> Option<TransparentBg> {
         if config
             .extra
@@ -102,7 +102,7 @@ impl KimiK3Processor {
 
 impl VisionPreProcessor for KimiK3Processor {
     /// The serving engines' loaders keep the original image mode for this model, so the reference
-    /// receives alpha and composites it after the resize.
+    /// receives alpha and composites it at its configured stage.
     fn keeps_alpha(&self) -> bool {
         true
     }

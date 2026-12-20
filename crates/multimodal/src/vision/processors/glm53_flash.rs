@@ -658,8 +658,8 @@ fn write_image_wire_in_bands_twin14(
     )
 }
 
-/// Never inlined so the table strip loop does not share register pressure with the inlined vector
-/// `bfloat16` writer.
+/// Table-only writers go to their own function so the table strip loop does not share register
+/// pressure with the inlined vector `bfloat16` writer.
 #[inline(never)]
 fn write_image_wire_in_bands_short_rows(
     rgb: &[u8],
@@ -1091,6 +1091,8 @@ impl Glm53FlashProcessor {
             .expect("the default preprocessor config is valid")
     }
 
+    /// The processor of `config` for `modality`; an error for a modality other than image or
+    /// video, or a config the processor cannot serve for it.
     pub fn from_config_for(
         config: &PreProcessorConfig,
         modality: Modality,

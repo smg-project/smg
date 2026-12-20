@@ -1,7 +1,7 @@
 use crate::error::MediaConnectorError;
 
-/// Follows the servicer's rule; length is UTF-8 bytes, the unit of the cap, and must match the
-/// other places that enforce the cap.
+/// Mirrors the servicer's `data_url_payload_bytes`, which enforces the same cap, but counts UTF-8
+/// bytes where it counts code points; the two agree on base64 and percent-encoded payloads.
 pub fn data_url_payload_bytes(url: &str) -> Option<usize> {
     let rest = url
         .get(..5)

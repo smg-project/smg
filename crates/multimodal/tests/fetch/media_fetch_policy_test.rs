@@ -60,8 +60,8 @@ fn serve_png() -> (u16, Arc<AtomicUsize>) {
     serve_png_on("127.0.0.1:0").expect("bind loopback")
 }
 
-/// A name resolves to either family first, and `[::1]:port` can be held while `127.0.0.1:port` is
-/// free, so the pair is drawn again until both bind.
+/// A name resolves to either family first, so the origin serves both loopbacks on one port;
+/// `[::1]:port` can be held while `127.0.0.1:port` is free, so the port is drawn again.
 fn serve_png_on_both_loopbacks() -> (u16, Arc<AtomicUsize>, Option<Arc<AtomicUsize>>) {
     if TcpListener::bind("[::1]:0").is_err() {
         let (port, hits) = serve_png();

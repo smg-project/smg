@@ -35,6 +35,7 @@ pub(crate) const PATCH_SIZE: usize = 14;
 
 pub(crate) const DEFAULT_TOKENS_PER_TILE: usize = (TILE_SIZE as usize / PATCH_SIZE).pow(2) / 4;
 
+/// LLaMA 4 Vision image processor.
 #[derive(Debug, Clone)]
 pub struct Llama4VisionProcessor {
     tile_size: u32,
@@ -67,6 +68,7 @@ impl Llama4VisionProcessor {
         }
     }
 
+    /// The processor of `config`: its typed keys, then the canvas keys it carries in `extra`.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
         Self::from_typed_keys(config).with_canvas_keys(config)
     }
@@ -455,8 +457,9 @@ impl Plan {
     }
 }
 
-/// Matches torchvision's `uint8` BILINEAR, except for an empty side and a colour image of over four
-/// megapixels where AVX2 rows trail ([`transforms::bilinear_torch_aa_trails_generic`]).
+/// Matches torchvision's `uint8` BILINEAR, except that an empty side, and a colour image of over
+/// four megapixels where the width pass runs AVX2 rows, take the generic resizer
+/// ([`transforms::bilinear_torch_aa_trails_generic`]).
 fn resized_rgb<const N: usize>(image: &DynamicImage, targets: [(u32, u32); N]) -> [Vec<u8>; N] {
     let empty = image.width() == 0 || image.height() == 0;
     if empty || transforms::bilinear_torch_aa_trails_generic(image) {

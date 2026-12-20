@@ -99,8 +99,9 @@ impl ModelRegistry {
         }
     }
 
-    /// For `Reference` it also holds the Nemotron VL / Omni specs, which `new` leaves out because
-    /// it serves that family through the Packed Nemotron-H Omni spec.
+    /// The specs of `new` that emit `format`; for `Reference` also the Nemotron VL / Omni specs,
+    /// which `new` leaves out because it serves that family through the Packed Nemotron-H Omni
+    /// spec.
     pub fn for_format(format: EncoderInputFormat) -> Self {
         let mut registry = Self::new();
         registry
@@ -129,6 +130,8 @@ impl ModelRegistry {
         None
     }
 
+    /// The names of the model families this registry has a spec for, in lookup order: what a
+    /// refusal can list for the operator.
     pub fn spec_names(&self) -> Vec<&'static str> {
         self.specs.iter().map(|spec| spec.get().name()).collect()
     }

@@ -18,19 +18,26 @@ use crate::vision::{
 pub(crate) const IMAGE_SIZE: u32 = 728;
 pub(crate) const PATCH_SIZE: u32 = 504;
 const MAX_IMAGE_SIZE: u32 = 3024;
+/// The feature tokens of the global view.
 pub const IMAGE_FEATURE_TOKENS: usize = 169;
 pub const PATCH_FEATURE_TOKENS: usize = 81;
 /// The per-image maximum the serving engine publishes for the family: the prompt layout of a 3024 x
-/// 3024 image, structural tokens included; a plan past it is refused.
+/// 3024 image, structural tokens included. A plan past it is refused: the engine admits one only
+/// within its batched-token budget, and under a smaller budget it never schedules, a stall the
+/// gateway cannot see.
 pub(crate) const MAX_IMAGE_TOKENS: usize = 3164;
 /// Selects the inclusive crop window boundary: a 728 px long side keeps the small-image rule; the
 /// gateway sets it for a worker whose engine reads the rule so.
 pub const INCLUSIVE_WINDOW_KEY: &str = "step3_vl_inclusive_window";
 
+/// The crops, flat across the batch: `[P, 3, 504, 504]`.
 pub const PATCH_PIXEL_VALUES: &str = "patch_pixel_values";
+/// The crop count per image: `[N]`.
 pub const NUM_PATCHES: &str = "num_patches";
+/// One flag per crop, set after every crop row but the last: `[P]`.
 pub const PATCH_NEWLINE_MASK: &str = "patch_newline_mask";
 
+/// The crop window of one image and the grid it cuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropGrid {
     pub window: u32,
@@ -39,6 +46,7 @@ pub struct CropGrid {
     pub rows: usize,
 }
 
+/// The padding, global view and crop grid the family's rule plans for one decoded image size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropPlan {
     pub square: Option<u32>,
@@ -47,6 +55,7 @@ pub struct CropPlan {
 }
 
 impl CropPlan {
+    /// The number of crops of the image; zero when the plan has no crop grid.
     pub fn num_patches(&self) -> usize {
         self.crops.map_or(0, |grid| grid.columns * grid.rows)
     }
@@ -55,6 +64,8 @@ impl CropPlan {
         self.crops.map_or(0, |grid| grid.rows - 1)
     }
 
+    /// The tokens one image expands to: every crop between its start and end tokens, a newline
+    /// after every row but the last, the view between its own start and end tokens.
     pub fn num_tokens(&self) -> usize {
         self.num_patches() * (PATCH_FEATURE_TOKENS + 2)
             + IMAGE_FEATURE_TOKENS
@@ -125,6 +136,7 @@ fn window_starts(length: u32, window: u32) -> Vec<u32> {
     starts
 }
 
+/// The Step3-VL image processor.
 #[derive(Debug, Clone)]
 pub struct Step3VLProcessor {
     enable_patch: bool,
@@ -139,6 +151,7 @@ impl Default for Step3VLProcessor {
 }
 
 impl Step3VLProcessor {
+    /// The processor as the reference builds it from its constants, crops on.
     pub fn new() -> Self {
         Self::with_crops(true)
     }
@@ -167,6 +180,8 @@ impl Step3VLProcessor {
         }
     }
 
+    /// The plan of a `width` x `height` image: the pad, the view and the crop grid the reference's
+    /// rule derives from the size alone.
     pub fn plan(&self, width: u32, height: u32) -> CropPlan {
         let square = square_side(width, height);
         let (padded_w, padded_h) = square.map_or((width, height), |side| (side, side));

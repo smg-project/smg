@@ -277,6 +277,7 @@ impl HubFetchError {
         }
     }
 
+    /// Whether `error` is, or wraps, a file the Hub failed to serve.
     pub fn is(error: &anyhow::Error) -> bool {
         error.chain().any(|cause| cause.is::<HubFetchError>())
     }
@@ -294,6 +295,8 @@ impl fmt::Display for HubFetchError {
 
 impl std::error::Error for HubFetchError {}
 
+/// Error for a source that names a local path, not a repository id, where this host finds no
+/// `config.json`.
 #[derive(Debug)]
 pub struct LocalSourceWithoutConfig {
     source: String,
@@ -301,6 +304,7 @@ pub struct LocalSourceWithoutConfig {
 }
 
 impl LocalSourceWithoutConfig {
+    /// Whether `error` is, or wraps, a local source without `config.json`.
     pub fn is(error: &anyhow::Error) -> bool {
         error
             .chain()

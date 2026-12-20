@@ -650,6 +650,7 @@ fn a_refusal_of_a_frame_of_no_pixels_is_the_same_on_every_thread() {
 #[test]
 fn every_policy_leaves_its_own_output_as_it_is() {
     for policy in POLICIES {
+        // Exhaustive on purpose: a new policy breaks the build here, by the `POLICIES` it joins.
         match policy {
             TransparencyPolicy::KeepAlpha
             | TransparencyPolicy::CompositeOverWhite

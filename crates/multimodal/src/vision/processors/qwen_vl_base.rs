@@ -522,6 +522,7 @@ fn resize_dynamic_frame_to_raw(
     (width, height, resized.into_rgb8().into_raw())
 }
 
+/// Generic Qwen VL image processor.
 #[derive(Debug, Clone)]
 pub struct QwenVLProcessorBase {
     config: QwenVLConfig,
@@ -799,6 +800,7 @@ impl QwenVLProcessorBase {
         ))
     }
 
+    /// The multiple every resized side is rounded to: the patch size times the merge size.
     #[inline]
     pub fn get_factor(&self) -> usize {
         self.config.patch_size * self.config.merge_size
@@ -983,6 +985,7 @@ impl QwenVLProcessorBase {
         Ok((h_bar, w_bar))
     }
 
+    /// Calculate the grid dimensions (T, H, W) for an image.
     pub fn calculate_grid_thw(
         &self,
         height: usize,
@@ -996,6 +999,7 @@ impl QwenVLProcessorBase {
         (grid_t, grid_h, grid_w)
     }
 
+    /// Calculate the number of image tokens after merge.
     pub fn calculate_tokens_from_grid(&self, grid_t: usize, grid_h: usize, grid_w: usize) -> usize {
         (grid_t * grid_h * grid_w) / (self.config.merge_size * self.config.merge_size)
     }
@@ -1744,9 +1748,6 @@ impl QwenVLProcessorBase {
                 output.len()
             )));
         }
-        // Patch-14 bfloat16 planes fuse both temporal copies up to
-        // `WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES`; 512 B patch-16 planes stay on the base
-        // writer, as dual writes hit L1D bank conflicts.
         if writer.uses_bf16_affine_twin(patch_size, temporal_patch_size, output.len()) {
             Self::patchify_image_rgb_wire_twin14(
                 raw,

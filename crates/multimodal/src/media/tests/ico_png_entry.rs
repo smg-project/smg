@@ -99,8 +99,9 @@ fn the_largest_entry_is_the_one_decoded_wherever_it_is_listed() {
     }
 }
 
-/// The entry is the serving engine's loader's choice: the largest area, then the lowest depth (a
-/// palette's colour count stands for its bits when no depth is declared), then the first listed.
+/// The entry is the serving engine's loader's choice: the largest area, then the lowest depth (with
+/// none declared, a palette of over one colour counts as the bits it needs, else as the deepest),
+/// then the first listed.
 #[test]
 fn the_entry_is_the_loaders_choice_on_an_icon_that_mixes_depths() {
     let large = image::DynamicImage::ImageRgb8(gradient(256));

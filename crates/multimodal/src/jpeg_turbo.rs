@@ -378,8 +378,8 @@ mod avx2 {
     }
 }
 
-/// Level `p` sits at `2 n + p` and is read before pixel `p` is written to `3 p..3 p + 3`, so no
-/// level still to be read is overwritten.
+/// Level `p` of the `n` levels in the last third of `buf` sits at `2 n + p` and is read before
+/// pixel `p` is written to `3 p..3 p + 3`, so no level still to be read is overwritten.
 fn spread_levels(buf: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
     let start = avx2::spread_in_place(buf);
@@ -411,10 +411,13 @@ fn spread_pixels(buf: &mut [u8], from: usize) {
     }
 }
 
+/// Whether libjpeg-turbo was found, so JPEGs decode to PIL's pixels.
 pub fn turbojpeg_available() -> bool {
     turbojpeg().is_some()
 }
 
+/// What the process does when libjpeg-turbo cannot be loaded: decode with pure Rust, or fail
+/// [`enforce_policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TurboJpegPolicy {
@@ -424,6 +427,7 @@ pub enum TurboJpegPolicy {
 }
 
 impl TurboJpegPolicy {
+    /// Parse from a case-insensitive string (`prefer` | `require`).
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "prefer" => Some(Self::Prefer),
@@ -455,6 +459,7 @@ impl FromStr for TurboJpegPolicy {
     }
 }
 
+/// libjpeg-turbo could not be loaded and the policy is [`TurboJpegPolicy::Require`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
     "libturbojpeg.so.0 (libjpeg-turbo's TurboJPEG library) could not be loaded and the TurboJPEG \
@@ -464,6 +469,8 @@ impl FromStr for TurboJpegPolicy {
 )]
 pub struct TurboJpegUnavailable;
 
+/// Apply `policy` to this process: `Ok` unless the policy requires libjpeg-turbo and the loader
+/// did not find it.
 pub fn enforce_policy(policy: TurboJpegPolicy) -> Result<(), TurboJpegUnavailable> {
     enforce(policy, turbojpeg_available())
 }
@@ -475,6 +482,7 @@ fn enforce(policy: TurboJpegPolicy, available: bool) -> Result<(), TurboJpegUnav
     }
 }
 
+/// True if `bytes` start with the JPEG SOI marker.
 pub fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
 }
@@ -650,7 +658,7 @@ pub(crate) fn end_is_served(bytes: &[u8]) -> bool {
     }
 }
 
-/// A real last row that matches the sentinel falls back to pure Rust.
+/// A warned decode whose real last row matches the sentinel falls back to pure Rust.
 const SENTINEL_ROW: [u8; 2] = [0x5A, 0xA5];
 
 fn write_sentinel(row: &mut [u8]) {
@@ -676,6 +684,8 @@ fn fallback_frame(w: c_int, h: c_int, frame: Option<FrameHeader>) -> Option<(c_i
     ))
 }
 
+/// Decode a JPEG to an RGB8 `DynamicImage` via libjpeg-turbo, matching PIL's pixels; `None` when
+/// the bytes are not a JPEG, the library is absent, or the decode fails.
 pub fn decode_jpeg_rgb(bytes: &[u8]) -> Option<DynamicImage> {
     decode_jpeg_rgb_beside(bytes, 0)
 }
@@ -690,8 +700,8 @@ pub(crate) fn decode_jpeg_rgb_beside(bytes: &[u8], held: usize) -> Option<Dynami
 fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage> {
     // SAFETY: the handle is null-checked and destroyed once on every path; `bytes` is only read;
     // `buf` is exactly `w*h*channels` (checked) and the decoder writes at most that (pitch 0), or
-    // `w*h` levels at `2*w*h` (pitch `w`); pixels are read only once the last row's sentinel shows
-    // the write completed.
+    // `w*h` levels at `2*w*h` (pitch `w`); pixels are read only once the write is known complete:
+    // `rc == 0`, or a warning with the last row's sentinel overwritten.
     unsafe {
         let handle = (tj.init)();
         if handle.is_null() {

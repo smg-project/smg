@@ -1,6 +1,3 @@
-//! An image whose size on the patch grid holds more pixels than its token bound times the tolerance
-//! is split into tiles on the closest-aspect grid, then a thumbnail; others are one tile.
-
 use image::{DynamicImage, GenericImageView};
 use ndarray::Array3;
 
@@ -204,7 +201,6 @@ impl Params {
         best
     }
 
-    /// A zero side has no pixels to resize and is refused ahead of the arithmetic.
     fn checked_layout(&self, width: u32, height: u32) -> Result<ImageLayout, TransformError> {
         if width == 0 || height == 0 {
             return Err(TransformError::ShapeError(format!(

@@ -346,6 +346,7 @@ fn refused_frame(error: TryReserveError) -> TransformError {
     TransformError::ReserveRefused(format!("cannot reserve Muse Spark resized frame: {error}"))
 }
 
+/// Muse Spark image and video processor.
 #[derive(Debug, Clone, Copy)]
 pub struct MuseSparkVisionProcessor {
     image: MuseSparkVisionSettings,
@@ -361,6 +362,7 @@ impl Default for MuseSparkVisionProcessor {
 }
 
 impl MuseSparkVisionProcessor {
+    /// The processor of the default preprocessor config.
     pub fn new() -> Self {
         Self::from_preprocessor_config(&PreProcessorConfig::default())
     }

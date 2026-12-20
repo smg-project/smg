@@ -27,8 +27,9 @@ const PATCH_START: &str = "<patch_start>";
 const PATCH_END: &str = "<patch_end>";
 /// The token after every crop row but the last.
 const PATCH_NEWLINE: &str = "<patch_newline>";
-/// The serving engine advertises no image count for the family; a deployment's limit replaces this
-/// outright, and the engine's advertised limit caps the result.
+/// The serving engine advertises no image count for the family; eight bounds the request's crops
+/// tensor. A deployment's limit replaces this outright, and the engine's advertised limit caps the
+/// result.
 const MAX_IMAGES_PER_REQUEST: usize = 8;
 
 /// Also serves `step5_vl` and `step3p7`, which the serving engine runs through the same processor

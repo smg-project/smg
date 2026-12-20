@@ -15,17 +15,22 @@ use crate::{
     vision::PreProcessorConfig,
 };
 
+/// Default sample rate, in Hz, that the Muse Spark audio tower expects.
 pub const MUSE_SPARK_AUDIO_SAMPLE_RATE: usize = 24_000;
 /// The product of the tower's `audio_config.patch_sizes`.
 pub const MUSE_SPARK_AUDIO_SAMPLES_PER_TOKEN: usize = 1_920;
+/// Key of the side tensor holding each clip's row count in the flat batch.
 pub const MUSE_SPARK_SAMPLES_PER_AUDIO_KEY: &str = "samples_per_audio";
 
+/// A Muse Spark audio configuration the processor cannot serve.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MuseSparkAudioConfigError {
     #[error("config field '{field}' is present but unusable: {reason}")]
     Invalid { field: String, reason: String },
 }
 
+/// The extractor parameters: the rate the tower expects, the samples per token and the value
+/// padding is written with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MuseSparkAudioParams {
     pub sample_rate: usize,
@@ -44,8 +49,6 @@ impl Default for MuseSparkAudioParams {
 }
 
 impl MuseSparkAudioParams {
-    /// A checkpoint that states both the extractor's `samples_per_token` and the tower's
-    /// `patch_sizes` must agree.
     pub(crate) fn from_configs(
         model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
@@ -128,6 +131,7 @@ fn positive_usize(value: &Value, field: &str) -> Result<usize, MuseSparkAudioCon
         })
 }
 
+/// Resample each clip to the tower's rate, pad it to whole tokens and count its tokens.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MuseSparkAudioProcessor {
     params: MuseSparkAudioParams,

@@ -44,6 +44,7 @@ const DEFAULT_CLIP_VOLUME_MIN_PIXELS: usize = 256 * 28 * 28;
 /// a still through its image processor alone, so no reference default covers it.
 const DEFAULT_CLIP_FORM_IMAGE_MIN_PIXELS: usize = 256 * 28 * 28;
 
+/// Qwen2-VL image processor.
 #[derive(Debug, Clone)]
 pub struct Qwen2VLProcessor {
     inner: QwenVLProcessorBase,
@@ -56,6 +57,7 @@ impl Default for Qwen2VLProcessor {
 }
 
 impl Qwen2VLProcessor {
+    /// Create a new Qwen2-VL processor with default settings.
     pub fn new() -> Self {
         Self {
             inner: QwenVLProcessorBase::new(QwenVLConfig {
@@ -172,6 +174,8 @@ impl Qwen2VLProcessor {
         }
     }
 
+    /// The `(height, width)` an image is resized to: sides multiples of `get_factor`, area within
+    /// the pixel bounds; an error for a zero side or an aspect ratio past 200:1.
     pub fn smart_resize(
         &self,
         height: usize,
