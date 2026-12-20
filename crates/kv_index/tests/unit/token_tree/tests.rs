@@ -780,7 +780,8 @@ fn a_tie_of_stamps_evicts_the_leaf_a_walk_reaches_first() {
         .collect();
     assert_eq!(leaves.len(), 2, "two leaves under the root");
     for leaf in &leaves {
-        leaf.tenant_last_access_time.insert(Arc::clone(&tenant), 7);
+        leaf.tenant_last_access_time
+            .insert(intern_tenant("tenant1"), 7);
     }
 
     tree.evict_tenant(&tenant, PAGE_SIZE);
@@ -2396,7 +2397,7 @@ fn test_touch_any_tenant_reports_only_a_stamped_tenant() {
     node.touch_tenant(&w1, 1, false);
     node.touch_tenant(&w2, 2, false);
 
-    *node.last_tenant.write() = Some(Arc::clone(&w1));
+    *node.last_tenant.write() = Some(w1.clone());
     let picked = node.touch_any_tenant(10, false).expect("owned node");
     assert!(Arc::ptr_eq(&picked, &w1));
     assert_eq!(*node.tenant_last_access_time.get("w1").expect("w1"), 10);
@@ -2483,6 +2484,19 @@ fn test_any_tenant_lookups_write_the_cache_on_a_miss() {
     assert!(node.touch_any_tenant(4, false).is_none());
     assert!(node.get_any_tenant().is_none());
     assert!(node.tenant_last_access_time.is_empty());
+}
+
+#[test]
+fn a_tenant_maps_key_is_one_word() {
+    assert_eq!(size_of_val(&intern_tenant("w1")), size_of::<usize>());
+}
+
+#[test]
+fn a_tenant_maps_key_owns_no_count() {
+    fn needs_drop_of<T>(_: &T) -> bool {
+        std::mem::needs_drop::<T>()
+    }
+    assert!(!needs_drop_of(&intern_tenant("w1")));
 }
 
 fn hashed_nodes(tree: &TokenTree) -> Vec<(Vec<TokenId>, NodeRef)> {
@@ -3087,4 +3101,38 @@ fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
     assert!(tree.entry_by_hash(77).is_some());
     tree.clear();
     assert!(tree.entry_by_hash(77).is_none());
+}
+
+#[test]
+fn match_and_insert_replay_refreshes_co_owner_timestamp() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 2);
+    tree.insert_tokens(&tokens, "w1");
+    tree.insert_tokens(&tokens, "w2");
+
+    let node = Arc::clone(tree.root.children.iter().next().unwrap().value());
+    let w1 = intern_tenant("w1");
+    let w2 = intern_tenant("w2");
+    *node.last_tenant.write() = Some(w1.clone());
+    node.tenant_last_access_time.insert(w1.clone(), 1);
+    node.tenant_last_access_time.insert(w2.clone(), 1);
+
+    let matched = tree.match_and_insert_with(&tokens, |_| Some("w2"));
+    assert_eq!(matched.tenant.as_ref(), "w1");
+    let ts_w1 = *node.tenant_last_access_time.get(&w1).unwrap();
+    let ts_w2 = *node.tenant_last_access_time.get(&w2).unwrap();
+    assert!(ts_w1 > 1);
+    assert_eq!(
+        ts_w2, ts_w1,
+        "replay must refresh a co-owning tenant that match did not stamp"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("w2")), tokens.len());
+
+    *node.last_tenant.write() = Some(w1.clone());
+    node.tenant_last_access_time.insert(w1.clone(), 1);
+    node.tenant_last_access_time.insert(w2.clone(), 1);
+    let same = tree.match_and_insert_with(&tokens, |_| Some("w1"));
+    assert_eq!(same.tenant.as_ref(), "w1");
+    assert!(*node.tenant_last_access_time.get(&w1).unwrap() > 1);
+    assert_eq!(*node.tenant_last_access_time.get(&w2).unwrap(), 1);
 }

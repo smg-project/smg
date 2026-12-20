@@ -982,6 +982,13 @@ impl InProcess {
         let now = tokio::time::Instant::now().into_std();
         self.tickets.reported(document, now);
     }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
+        let now = tokio::time::Instant::now().into_std();
+        self.tickets.wake_one((room, model), document, now);
+    }
 }
 
 #[cfg(test)]

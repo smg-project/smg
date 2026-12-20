@@ -393,10 +393,11 @@ commits say: at `0.y.z` the minor number moves. The reason is the dependent
 that builds its messages from the file: its published copy would otherwise
 resolve to the new version and build messages that gained a field.
 
-For any other change under `crates/worker` the step follows the commits: major
-for a breaking one, minor for a `feat`, patch otherwise. The Python package
-`smg-grpc-proto` ships the proto file through a link, so its version moves
-with the file too.
+For any other change under `crates/worker` the step follows the commits: a
+breaking one leaves the caret (major from 1.0 on, the minor at `0.y.z`, the
+patch at `0.0.z`), a `feat` moves the minor, anything else the patch. The
+Python package `smg-grpc-proto` ships the proto file through a link, so its
+version moves with the file too.
 
 ## Where things are
 

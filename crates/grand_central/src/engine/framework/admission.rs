@@ -635,10 +635,18 @@ impl LoadLimits {
     }
 
     pub(crate) fn end_unbook_hold(&self) {
-        if self.unbooking.fetch_sub(1, SeqCst) == 1 {
-            self.latched();
+        if self.end_unbook_hold_quiet() {
             self.owe();
         }
+    }
+
+    /// [`Self::end_unbook_hold`] without setting shared `owes`. Returns whether the last hold lifted.
+    pub(crate) fn end_unbook_hold_quiet(&self) -> bool {
+        if self.unbooking.fetch_sub(1, SeqCst) == 1 {
+            self.latched();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn mark_unobservable_stale(&self) {

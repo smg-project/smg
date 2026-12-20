@@ -40,10 +40,10 @@ impl InProcess {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
-        // Reuse the first call's block count. This call takes no uncached-token estimate.
+        // Reuse the first call's held tokens. This call takes no uncached-token estimate.
         let mut made = Made {
             decode_alone: true,
-            held_first: held.held_blocks(),
+            held_tokens_first: held.held_tokens(),
             ..Made::new(engine, request, &[])
         };
         let (prefills, decodes) = match request.lists {
