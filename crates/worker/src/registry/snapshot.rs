@@ -139,6 +139,8 @@ pub struct RoutingSnapshot {
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
+    self_hosted_http: [Workers; 2],
+    scoped_self_hosted_http: FxHashMap<InferencePoolKey, [Workers; 2]>,
     several_models: bool,
 }
 
@@ -163,6 +165,8 @@ impl Generation for RoutingSnapshot {
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
+        let mut local_http = [Vec::new(), Vec::new()];
+        let mut scoped_local = FxHashMap::<&str, [Vec<_>; 2]>::default();
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
@@ -183,12 +187,23 @@ impl Generation for RoutingSnapshot {
             if let Some(pool) = pool {
                 sglang_grpc[pool.index()] += usize::from(adapter);
             }
+            let local_slot = match pool.filter(|_| !spec.is_external_provider()) {
+                Some(RoutingPool::HttpRegular) => Some(0),
+                Some(RoutingPool::HttpDecode) => Some(1),
+                _ => None,
+            };
+            if let Some(slot) = local_slot {
+                local_http[slot].push(worker);
+            }
             if !external && is_inference_pool_spec(spec) {
                 if let Some(label) = spec.labels.get(INFERENCE_POOL_LABEL) {
                     scoped
                         .entry(label)
                         .or_default()
                         .add(worker.as_ref(), pool, adapter);
+                    if let Some(slot) = local_slot {
+                        scoped_local.entry(label).or_default()[slot].push(worker);
+                    }
                 }
             }
         }
@@ -208,6 +223,23 @@ impl Generation for RoutingSnapshot {
             }
         };
         let pools = pools.map(|pool| part_of(pool, &members));
+        let pair = |[reg, dec]: [Vec<_>; 2], [wr, wd]: [&Workers; 2]| {
+            let r = part_of(reg, wr);
+            let c = match (r.is_empty(), dec.is_empty()) {
+                (_, true) => Arc::clone(&r),
+                (true, false) => part_of(dec, wd),
+                (false, false) => r.iter().chain(dec).cloned().collect(),
+            };
+            [r, c]
+        };
+        let reg = &pools[RoutingPool::HttpRegular as usize];
+        let dec = &pools[RoutingPool::HttpDecode as usize];
+        let self_hosted_http = pair(local_http, [reg, dec]);
+        let whole = [&self_hosted_http[0], &self_hosted_http[1]];
+        let scoped_self_hosted_http = scoped_local
+            .into_iter()
+            .filter_map(|(l, v)| Some((InferencePoolKey::parse(l).ok()?, pair(v, whole))))
+            .collect();
         let mut pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT] =
             Default::default();
         for i in 0..RoutingPool::COUNT {
@@ -252,6 +284,8 @@ impl Generation for RoutingSnapshot {
             empty,
             sglang_grpc,
             scoped,
+            self_hosted_http,
+            scoped_self_hosted_http,
             several_models,
         }
     }
@@ -311,6 +345,21 @@ impl RoutingSnapshot {
 
     pub fn inference_pool(&self, key: &InferencePoolKey) -> Option<&InferencePoolCounts> {
         self.scoped.get(key)
+    }
+
+    fn self_hosted(&self, pool: Option<&InferencePoolKey>, slot: usize) -> &Workers {
+        let map = &self.scoped_self_hosted_http;
+        pool.map_or(&self.self_hosted_http[slot], |k| {
+            map.get(k).map_or(&self.empty, |s| &s[slot])
+        })
+    }
+
+    pub fn self_hosted_http_regular(&self, pool: Option<&InferencePoolKey>) -> &Workers {
+        self.self_hosted(pool, 0)
+    }
+
+    pub fn self_hosted_http_cancel(&self, pool: Option<&InferencePoolKey>) -> &Workers {
+        self.self_hosted(pool, 1)
     }
 
     /// Whether the snapshot's workers show more than one model, a worker without a model counting
@@ -768,5 +817,190 @@ mod tests {
             .generation("m")
             .pool_summary(RoutingPool::GrpcPipelineRegular)
             .is_none());
+    }
+
+    #[test]
+    fn self_hosted_http_slices_exclude_external_providers_and_key_by_inference_pool() {
+        use crate::{
+            inference_pool::INFERENCE_POOL_DISCOVERY_PROVIDER,
+            labels::DISCOVERY_PROVIDER_LABEL,
+            worker::{ProviderType, WorkerSpec},
+        };
+
+        let make = |url: &str,
+                    worker_type: WorkerType,
+                    connection: ConnectionMode,
+                    runtime: RuntimeType,
+                    provider: Option<ProviderType>,
+                    pool: Option<(&str, bool)>|
+         -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.worker_type = worker_type;
+            spec.connection_mode = connection;
+            spec.runtime_type = runtime;
+            spec.provider = provider;
+            if let Some((pool_name, discovery_owned)) = pool {
+                spec.labels
+                    .insert(INFERENCE_POOL_LABEL.to_owned(), pool_name.to_owned());
+                if discovery_owned {
+                    spec.labels.insert(
+                        DISCOVERY_PROVIDER_LABEL.to_owned(),
+                        INFERENCE_POOL_DISCOVERY_PROVIDER.to_owned(),
+                    );
+                }
+            }
+            Arc::new(BasicWorkerBuilder::from_spec(spec).build())
+        };
+
+        fn urls(workers: &Workers) -> Vec<&str> {
+            workers.iter().map(|w| w.url()).collect()
+        }
+        let pool_a = InferencePoolKey::new("ml", "pool-a").expect("pool-a");
+        let pool_b = InferencePoolKey::new("ml", "pool-b").expect("pool-b");
+        let missing = InferencePoolKey::new("ml", "missing").expect("missing");
+
+        let local_box = make(
+            "http://worker.box.ai:8000",
+            WorkerType::Regular,
+            ConnectionMode::Http,
+            RuntimeType::Vllm,
+            None,
+            Some(("ml/pool-a", true)),
+        );
+        let local_unspec_box = make(
+            "http://box.ai:8001",
+            WorkerType::Regular,
+            ConnectionMode::Http,
+            RuntimeType::Unspecified,
+            None,
+            Some(("ml/pool-b", true)),
+        );
+        let local_decode = make(
+            "http://decode:8002",
+            WorkerType::Decode,
+            ConnectionMode::Http,
+            RuntimeType::Sglang,
+            None,
+            Some(("ml/pool-a", true)),
+        );
+        let hand_labelled = make(
+            "http://hand:8003",
+            WorkerType::Regular,
+            ConnectionMode::Http,
+            RuntimeType::Sglang,
+            None,
+            Some(("ml/pool-a", false)),
+        );
+        let local_prefill = make(
+            "http://prefill:8004",
+            WorkerType::Prefill,
+            ConnectionMode::Http,
+            RuntimeType::Sglang,
+            None,
+            Some(("ml/pool-a", true)),
+        );
+        let grpc_local = make(
+            "grpc://grpc:9000",
+            WorkerType::Regular,
+            ConnectionMode::Grpc,
+            RuntimeType::Sglang,
+            None,
+            Some(("ml/pool-a", true)),
+        );
+        let ext_xai = make(
+            "https://api.x.ai",
+            WorkerType::Regular,
+            ConnectionMode::Http,
+            RuntimeType::Unspecified,
+            None,
+            Some(("ml/pool-a", true)),
+        );
+        let ext_explicit = make(
+            "http://127.0.0.1:9001",
+            WorkerType::Regular,
+            ConnectionMode::Http,
+            RuntimeType::External,
+            None,
+            Some(("ml/pool-a", true)),
+        );
+        let ext_provider = make(
+            "http://127.0.0.1:9002",
+            WorkerType::Regular,
+            ConnectionMode::Http,
+            RuntimeType::Unspecified,
+            Some(ProviderType::Anthropic),
+            Some(("ml/pool-a", true)),
+        );
+        let ext_decode = make(
+            "http://127.0.0.1:9003",
+            WorkerType::Decode,
+            ConnectionMode::Http,
+            RuntimeType::External,
+            Some(ProviderType::OpenAI),
+            Some(("ml/pool-a", true)),
+        );
+
+        let snap = RoutingSnapshot::of(Arc::from([
+            Arc::clone(&local_box),
+            Arc::clone(&local_unspec_box),
+            Arc::clone(&local_decode),
+            Arc::clone(&hand_labelled),
+            Arc::clone(&local_prefill),
+            Arc::clone(&grpc_local),
+            Arc::clone(&ext_xai),
+            Arc::clone(&ext_explicit),
+            Arc::clone(&ext_provider),
+            Arc::clone(&ext_decode),
+        ]));
+
+        assert_eq!(
+            urls(snap.self_hosted_http_regular(None)),
+            [
+                "http://worker.box.ai:8000",
+                "http://box.ai:8001",
+                "http://hand:8003"
+            ]
+        );
+        assert_eq!(
+            urls(snap.self_hosted_http_cancel(None)),
+            [
+                "http://worker.box.ai:8000",
+                "http://box.ai:8001",
+                "http://hand:8003",
+                "http://decode:8002",
+            ]
+        );
+        assert_eq!(
+            urls(snap.self_hosted_http_regular(Some(&pool_a))),
+            ["http://worker.box.ai:8000"]
+        );
+        assert_eq!(
+            urls(snap.self_hosted_http_cancel(Some(&pool_a))),
+            ["http://worker.box.ai:8000", "http://decode:8002"]
+        );
+        assert_eq!(
+            urls(snap.self_hosted_http_regular(Some(&pool_b))),
+            ["http://box.ai:8001"]
+        );
+        assert_eq!(
+            urls(snap.self_hosted_http_cancel(Some(&pool_b))),
+            ["http://box.ai:8001"]
+        );
+        assert!(snap.self_hosted_http_regular(Some(&missing)).is_empty());
+        assert!(snap.self_hosted_http_cancel(Some(&missing)).is_empty());
+
+        let regular_only = RoutingSnapshot::of(Arc::from([Arc::clone(&local_box)]));
+        assert!(Arc::ptr_eq(
+            regular_only.pool(RoutingPool::HttpRegular),
+            regular_only.self_hosted_http_regular(None)
+        ));
+        assert!(Arc::ptr_eq(
+            regular_only.self_hosted_http_regular(None),
+            regular_only.self_hosted_http_cancel(None)
+        ));
+        assert!(Arc::ptr_eq(
+            regular_only.self_hosted_http_regular(None),
+            regular_only.self_hosted_http_regular(Some(&pool_a))
+        ));
     }
 }

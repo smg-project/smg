@@ -133,7 +133,7 @@ use crate::{
             pool_route_unsupported, pool_unavailable, scope_of_extensions, scope_of_meta,
             with_pool_filter, InferencePoolScope, Outbound,
         },
-        provider_support, BodyPolicy, RouterTrait,
+        BodyPolicy, RouterTrait,
     },
     wasm::module::{MiddlewareAttachPoint, WasmModuleAttachPoint},
 };
@@ -325,11 +325,11 @@ impl Router {
         // Only HTTP-transport workers are eligible: a gRPC or ZMQ worker's URL cannot serve the
         // plain GET.
         self.worker_registry
-            .get_routing_pool(UNKNOWN_MODEL_ID, RoutingPool::HttpRegular)
+            .global_generation()
+            .routing()
+            .self_hosted_http_regular(scope.map(InferencePoolScope::key))
             .iter()
-            .find(|worker| {
-                worker.is_healthy() && scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
-            })
+            .find(|worker| worker.is_healthy())
             .cloned()
             .ok_or_else(|| match scope {
                 Some(pool) => pool_unavailable(format!(
@@ -1316,20 +1316,13 @@ impl Router {
         endpoint: &str,
         method: Method,
     ) -> Response {
-        // A background response lives on a self-hosted HTTP regular or PD decode worker; exclude
-        // external provider workers so unscoped fan-out never leaks caller auth to external APIs.
-        let workers: Vec<_> = {
-            let fleet = self.worker_registry.global_generation();
-            [RoutingPool::HttpRegular, RoutingPool::HttpDecode]
-                .into_iter()
-                .flat_map(|family| fleet.pool(family).iter())
-                .filter(|worker| {
-                    !provider_support::targets_provider(&worker.metadata().spec)
-                        && scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
-                })
-                .cloned()
-                .collect()
-        };
+        // Drop the generation before awaiting; snapshot holds self-hosted HTTP regular and decode.
+        let workers = Arc::clone(
+            self.worker_registry
+                .global_generation()
+                .routing()
+                .self_hosted_http_cancel(scope.map(InferencePoolScope::key)),
+        );
         if workers.is_empty() {
             return match scope {
                 Some(pool) => {
@@ -1353,7 +1346,8 @@ impl Router {
 
         let route = format!("/{endpoint}");
         let futures: Vec<_> = workers
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|worker| {
                 let outbound = self
                     .outbound_for(worker.as_ref(), &route, scope)
@@ -1402,6 +1396,7 @@ impl Router {
                 }
             })
             .collect();
+        drop(workers);
 
         let mut stream = stream::iter(futures).buffer_unordered(32);
         let mut last_response: Option<Response> = None;

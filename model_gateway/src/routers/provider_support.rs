@@ -1,6 +1,6 @@
 use openai_protocol::{
     model_card::ModelCard,
-    worker::{ProviderType, RuntimeType, WorkerModels, WorkerSpec},
+    worker::{ProviderType, WorkerModels, WorkerSpec},
 };
 use smg_external_router::{home_among, known, ExternalRouterSpec};
 
@@ -22,7 +22,7 @@ pub(crate) fn provider_of(spec: &WorkerSpec) -> Option<ProviderType> {
 }
 
 pub(crate) fn targets_provider(spec: &WorkerSpec) -> bool {
-    spec.runtime_type == RuntimeType::External || provider_of(spec).is_some()
+    spec.is_external_provider()
 }
 
 /// Only the listed models are dispatched to a worker that lists any, so the worker's own provider
