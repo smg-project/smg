@@ -957,6 +957,14 @@ impl Metrics {
         .increment(1);
     }
 
+    pub(crate) fn kv_event_join_error_counter(worker_url: &str) -> metrics::Counter {
+        counter!(
+            "smg_kv_event_subscription_failures_total",
+            "worker" => intern_string(worker_url),
+            "reason" => "join_error"
+        )
+    }
+
     /// Count a KV event stream connecting, the first time and at every reconnect.
     pub fn record_kv_event_subscription(worker_url: &str) {
         counter!(

@@ -1041,6 +1041,7 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
                 runtime: None,
                 shutdown_tx,
                 done,
+                join_error: metrics::Counter::noop(),
                 ended: false,
             }),
         );
@@ -1111,6 +1112,7 @@ async fn a_mid_join_retirement_reaps_an_aborted_task_and_restarts_the_stream() {
                 runtime: None,
                 shutdown_tx,
                 done,
+                join_error: metrics::Counter::noop(),
                 ended: false,
             }),
         );
@@ -1175,6 +1177,7 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
                 runtime: None,
                 shutdown_tx,
                 done,
+                join_error: metrics::Counter::noop(),
                 ended: false,
             }),
         );
@@ -1236,34 +1239,41 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
                 runtime: None,
                 shutdown_tx,
                 done,
+                join_error: metrics::Counter::noop(),
                 ended: false,
             }),
         );
     }
 
     let rank1 = engine.rank(base, 1);
+    *AFTER_DONE_OPEN.lock() = Some(Box::new(move || drop(done_tx)));
     let mut add = std::pin::pin!(collector.on_worker_added(&rank1, SubscriptionKind::Loads));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut add)
             .await
             .is_err(),
-        "add waits while done is still open"
+        "add retries before filing when done closes while the old handle is pending"
     );
-    assert_eq!(collector.slot_ids(rank1.url()).await, (None, None));
-
-    // Close `done` while the task handle is still pending: the add must retry
-    // without committing membership or discarding the handle.
-    drop(done_tx);
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut add)
-            .await
-            .is_err(),
-        "add retries before filing while the old handle is still pending"
+        AFTER_DONE_OPEN.lock().is_none(),
+        "the hook fired right after the open done check"
     );
-    assert_eq!(collector.slot_ids(rank1.url()).await, (None, None));
+    {
+        let handles = collector
+            .worker_handles
+            .try_lock()
+            .expect("slot lock must not be held while retrying");
+        assert_eq!(
+            KvEventCollector::<RecordingHost>::ids_under(&handles, rank1.url()),
+            (None, None),
+            "membership is not committed while the old handle is pending"
+        );
+    }
 
     let _ = panic_tx.send(());
-    add.await;
+    tokio::time::timeout(Duration::from_secs(5), add)
+        .await
+        .expect("add completes once the panicking task finishes");
     assert!(
         logs_contain("KV event subscription task failed"),
         "the pending handle's eventual JoinError is preserved and logged"

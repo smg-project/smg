@@ -184,12 +184,18 @@ struct WorkerSubscription {
     /// holds of the worker.
     shutdown_tx: oneshot::Sender<()>,
     done: watch::Receiver<()>,
+    /// Pre-captured at spawn so off-path reaping never recreates a forgotten series.
+    join_error: metrics::Counter,
     /// Set under the slot lock, where a removal's first turn reads it.
     ended: bool,
 }
 
 /// Ids for [`WorkerSubscription`]s, unique within the process.
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+static AFTER_DONE_OPEN: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    parking_lot::Mutex::new(None);
 
 /// What [`KvEventCollector::spawn_slot_task`] reads of the collector.
 struct Start<'a, H: KvEventHost> {
@@ -350,6 +356,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 Some(Slot::Active(sub)) => match sub.roster.upgrade() {
                     Some(roster) => (Some(roster), None),
                     None if sub.done.has_changed().is_ok() => {
+                        #[cfg(test)]
+                        if let Some(hook) = AFTER_DONE_OPEN.lock().take() {
+                            hook();
+                        }
                         let mut done = sub.done.clone();
                         drop(handles);
                         let _ = done.changed().await;
@@ -396,7 +406,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             if let (Settled::Stop(sub), Some(Err(e))) = (settled, join_result) {
                 let url = Endpoint::redacted_str(&sub.worker_url);
                 error!(worker_url = %url, error = %e, "KV event subscription task failed");
-                Metrics::record_kv_event_subscription_failure(&sub.worker_url, "join_error");
+                sub.join_error.increment(1);
             }
             return;
         }
@@ -456,6 +466,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             SubscriptionKind::Loads => None,
         };
         Metrics::init_kv_event_series(&url);
+        let join_error = Metrics::kv_event_join_error_counter(&url);
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
             state.init_kv_event_stats(kind == SubscriptionKind::Events);
@@ -538,6 +549,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                             &mut freed,
                             say_freed,
                             task_slots,
+                            key,
                             task_stopped,
                             opener,
                             &worker,
@@ -638,6 +650,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 runtime,
                 shutdown_tx,
                 done,
+                join_error,
                 ended: false,
             }),
         );
@@ -652,6 +665,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         freed: &mut broadcast::Receiver<(Arc<str>, Arc<AtomicBool>)>,
         say_freed: impl FnOnce(),
         slots: &Weak<Mutex<Slots<Slot>>>,
+        key: &str,
         stopped: &AtomicBool,
         host: &H,
         worker: &Arc<dyn Worker>,
@@ -669,7 +683,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let ticket = {
                 let Some(slots) = slots.upgrade() else { break };
                 let handles = slots.lock().await;
-                if !matches!(handles.get(worker.url()), Some(Slot::Active(sub)) if sub.id == id) {
+                if !matches!(handles.get(key), Some(Slot::Active(sub)) if sub.id == id) {
                     break;
                 }
                 // One listener asks for a place, and the one that marks it asks.
@@ -725,7 +739,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             if let Err(e) = sub.handle.await {
                 let url = Endpoint::redacted_str(&sub.worker_url);
                 error!(worker_url = %url, error = %e, "KV event subscription task failed");
-                Metrics::record_kv_event_subscription_failure(&sub.worker_url, "join_error");
+                sub.join_error.increment(1);
             }
             if let Some(slots) = slots.upgrade() {
                 let start = Start {
@@ -2002,6 +2016,7 @@ mod tests {
                 runtime: None,
                 shutdown_tx,
                 done,
+                join_error: metrics::Counter::noop(),
                 ended: true,
             }),
         );
