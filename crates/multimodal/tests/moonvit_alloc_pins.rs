@@ -1,14 +1,6 @@
-//! An allocation pin of MoonViT's one-pass wire (the Kimi processors' `preprocess_wire`): one
-//! image's write in each float dtype makes one large buffer, and the `bfloat16` and `float16`
-//! wires make no more allocation calls than the `float32` wire beside them, whose road writes
-//! the reference's levels through a table, plus one for the patch formula's tables where the
-//! host holds the formula. A buffer a road of the writer adds fails the test.
-//!
-//! A separate executable with one test, so it can declare the counting allocator and own the
-//! process's parallelism mode: the window counts its own thread, so every task runs inline on
-//! it, and the buffer pool is trimmed twice ahead of each counted call, so no buffer left idle
-//! serves the take. `cargo test -p llm-multimodal --test moonvit_alloc_pins -- --nocapture`
-//! prints the counts.
+//! A separate executable so it can declare the counting allocator and own the parallelism mode; the
+//! buffer pool is trimmed twice before each counted call so no idle buffer serves the take. Run:
+//! `cargo test -p llm-multimodal --test moonvit_alloc_pins -- --nocapture`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
 mod common;
@@ -25,7 +17,6 @@ use llm_multimodal::{
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The calling thread's allocation calls and calls of a large buffer while `work` runs.
 fn counted<T>(work: impl FnOnce() -> T) -> (T, [usize; 2]) {
     let [calls, _, large] = OWN.get();
     let value = work();
@@ -33,8 +24,6 @@ fn counted<T>(work: impl FnOnce() -> T) -> (T, [usize; 2]) {
     (value, [calls_after - calls, large_after - large])
 }
 
-/// Whether this host's `bfloat16` wire holds the converter's patch formula (x86-64 with
-/// AVX2), whose tables are one allocation call.
 fn patch_formula() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -46,10 +35,6 @@ fn patch_formula() -> bool {
     }
 }
 
-/// A 1024x768 image keeps its size under Kimi-K2.5's budget and pads to a grid of 74 by 56
-/// patches of 14, some cut by its right and bottom edges: its `bfloat16` wire splits each
-/// patch into planes where the host holds the patch formula, its `float16` wire walks the
-/// tables, its `float32` wire writes the reference's levels. The planes are on the stack.
 #[test]
 fn a_kimi_wire_allocates_its_buffer_and_its_bookkeeping_alone() {
     assert_eq!(

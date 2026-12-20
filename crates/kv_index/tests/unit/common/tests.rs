@@ -2,7 +2,7 @@ use std::{
     hash::BuildHasher,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Barrier,
+        Arc,
     },
     thread,
 };
@@ -14,6 +14,54 @@ use super::{
     TenantMap,
 };
 use crate::{token_tree::PAGE_SIZE, TokenTree, Tree};
+
+struct AbortOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for AbortOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct Rendezvous {
+    threads: usize,
+    ready: AtomicUsize,
+    aborted: AtomicBool,
+}
+
+impl Rendezvous {
+    fn new(threads: usize) -> Self {
+        Self {
+            threads,
+            ready: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
+        }
+    }
+
+    fn abort_guard(&self) -> AbortOnPanic<'_> {
+        AbortOnPanic(&self.aborted)
+    }
+
+    fn wait(&self, round: usize) -> bool {
+        let target = (round + 1) * self.threads;
+        self.ready.fetch_add(1, Ordering::AcqRel);
+        let mut spins = 0_u8;
+        while self.ready.load(Ordering::Acquire) < target {
+            if self.aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            if cfg!(miri) || spins >= 64 {
+                thread::yield_now();
+            } else {
+                spins += 1;
+                std::hint::spin_loop();
+            }
+        }
+        !self.aborted.load(Ordering::Acquire)
+    }
+}
 
 #[test]
 fn the_pool_holds_one_key_a_name() {
@@ -36,17 +84,21 @@ fn concurrent_first_sight_intern_returns_one_key() {
     let names: Vec<String> = (0..ROUNDS)
         .map(|round| format!("http://concurrent-first-sight-{round}:8000"))
         .collect();
-    let barrier = Barrier::new(THREADS);
+    let rendezvous = Rendezvous::new(THREADS);
 
     let per_thread: Vec<Vec<_>> = thread::scope(|scope| {
+        let _abort = rendezvous.abort_guard();
         let handles: Vec<_> = (0..THREADS)
             .map(|_| {
                 let names = &names;
-                let barrier = &barrier;
+                let rendezvous = &rendezvous;
                 scope.spawn(move || {
+                    let _abort = rendezvous.abort_guard();
                     let mut keys = Vec::with_capacity(ROUNDS);
-                    for name in names {
-                        barrier.wait();
+                    for (round, name) in names.iter().enumerate() {
+                        if !rendezvous.wait(round) {
+                            break;
+                        }
                         keys.push(intern_tenant(name));
                     }
                     keys
@@ -244,15 +296,6 @@ fn colliding_keys_stay_distinct_in_tenant_and_size_maps() {
 
 #[test]
 fn credit_size_row_accumulates_under_concurrent_first_insert() {
-    struct AbortOnPanic<'a>(&'a AtomicBool);
-    impl Drop for AbortOnPanic<'_> {
-        fn drop(&mut self) {
-            if thread::panicking() {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-    }
-
     const THREADS: usize = 4;
     const ROUNDS: usize = 512;
     const DELTA: usize = 3;
@@ -261,25 +304,19 @@ fn credit_size_row_accumulates_under_concurrent_first_insert() {
     let maps: Vec<SizeMap> = (0..ROUNDS)
         .map(|_| SizeMap::with_hasher_and_shard_amount(TenantHashBuilder::default(), 4))
         .collect();
-    let ready = AtomicUsize::new(0);
-    let aborted = AtomicBool::new(false);
+    let rendezvous = Rendezvous::new(THREADS);
 
     thread::scope(|scope| {
+        let _abort = rendezvous.abort_guard();
         for _ in 0..THREADS {
             let key = key.clone();
             let maps = &maps;
-            let ready = &ready;
-            let aborted = &aborted;
+            let rendezvous = &rendezvous;
             scope.spawn(move || {
-                let _abort = AbortOnPanic(aborted);
+                let _abort = rendezvous.abort_guard();
                 for (round, map) in maps.iter().enumerate() {
-                    let target = (round + 1) * THREADS;
-                    ready.fetch_add(1, Ordering::AcqRel);
-                    while ready.load(Ordering::Acquire) < target {
-                        if aborted.load(Ordering::Acquire) {
-                            return;
-                        }
-                        std::hint::spin_loop();
+                    if !rendezvous.wait(round) {
+                        return;
                     }
                     credit_size_row(map, &key, DELTA);
                 }

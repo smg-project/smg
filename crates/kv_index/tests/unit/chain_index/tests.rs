@@ -1141,14 +1141,7 @@ fn a_store_under_a_twin_whose_first_name_was_removed_does_not_panic() {
         .apply_stored(w, &blocks, None, &mut map)
         .expect("chain");
     // Twins of positions 4..8: the same content under the same parent, other engine hashes.
-    let twins: Vec<StoredBlock> = blocks[4..]
-        .iter()
-        .enumerate()
-        .map(|(i, b)| StoredBlock {
-            seq_hash: SequenceHash(b.seq_hash.0 ^ (0x5151 << (i + 8))),
-            content_hash: b.content_hash,
-        })
-        .collect();
+    let twins = twins_of(&blocks[4..]);
     index
         .apply_stored(w, &twins, Some(blocks[3].seq_hash), &mut map)
         .expect("twins");
@@ -1182,6 +1175,109 @@ fn a_store_under_a_twin_whose_first_name_was_removed_does_not_panic() {
     // Everything the worker holds is still reachable and consistent.
     assert_eq!(index.debug_blocks().len(), 5);
 }
+
+fn twins_of(blocks: &[StoredBlock]) -> Vec<StoredBlock> {
+    blocks
+        .iter()
+        .map(|block| StoredBlock {
+            seq_hash: SequenceHash(block.seq_hash.0 ^ 0x5151_0000),
+            content_hash: block.content_hash,
+        })
+        .collect()
+}
+
+fn positions_held(index: &ChainIndex, worker: u32) -> Vec<usize> {
+    index
+        .debug_blocks()
+        .iter()
+        .filter(|block| block.0 == worker)
+        .map(|block| block.1)
+        .collect()
+}
+
+#[test]
+fn a_position_named_by_both_its_engine_hashes_is_released_once() {
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("id");
+    let w = index.intern_worker("w").expect("id");
+    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(31, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(v, &blocks, None, &mut mv).expect("v");
+    index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    let twins = twins_of(&blocks[4..]);
+    index
+        .apply_stored(w, &twins, Some(blocks[3].seq_hash), &mut mw)
+        .expect("twins");
+    assert_eq!(index.stats().engine_conflicts, 4);
+    assert_eq!(index.worker_block_count(w), 8);
+    // Position 5 by both of its names in one removal.
+    index.apply_removed(w, &[blocks[5].seq_hash, twins[1].seq_hash], &mut mw);
+    assert_eq!(index.worker_block_count(w), 7);
+    assert_eq!(positions_held(&index, w), [0, 1, 2, 3, 4, 6, 7]);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    assert_eq!(index.entry_count(), 8);
+    assert_eq!(scores(&index, &chain), vec![(v, 8), (w, 5)]);
+}
+
+/// Stale twin names past `held` release nothing, alone or beside a held block.
+#[test]
+fn a_twins_name_for_a_released_position_releases_nothing_more() {
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("id");
+    let w = index.intern_worker("w").expect("id");
+    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(32, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(v, &blocks, None, &mut mv).expect("v");
+    index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    let twins = twins_of(&blocks[4..]);
+    index
+        .apply_stored(w, &twins, Some(blocks[3].seq_hash), &mut mw)
+        .expect("twins");
+    index.apply_removed(w, &[blocks[4].seq_hash, blocks[5].seq_hash], &mut mw);
+    assert_eq!(index.worker_block_count(w), 6);
+    assert_eq!(positions_held(&index, w), [0, 1, 2, 3, 6, 7]);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    assert_eq!(mw.len(), 10, "six blocks' names and four twins'");
+    // Position 5 by its twin's name alone.
+    index.apply_removed(w, &[twins[1].seq_hash], &mut mw);
+    assert_eq!(index.worker_block_count(w), 6);
+    assert_eq!(positions_held(&index, w), [0, 1, 2, 3, 6, 7]);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    assert_eq!(index.entry_count(), 8);
+    // Position 4 by its twin's name, beside position 1 by the block's own.
+    index.apply_removed(w, &[twins[0].seq_hash, blocks[1].seq_hash], &mut mw);
+    assert_eq!(index.worker_block_count(w), 5);
+    assert_eq!(positions_held(&index, w), [0, 2, 3, 6, 7]);
+    assert_eq!(index.stats().splits_by_hole, 2);
+    assert_eq!(index.entry_count(), 8);
+    assert_eq!(scores(&index, &chain), vec![(v, 8), (w, 1)]);
+}
+
+/// Coalescing all offsets clears the coverage bit instead of allocating a partial-holder table.
+#[test]
+fn removing_every_block_of_a_shared_run_allocates_no_partial_table() {
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("id");
+    let w = index.intern_worker("w").expect("id");
+    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(33, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(v, &blocks, None, &mut mv).expect("v");
+    index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    let before = index.stats();
+    assert_eq!(before.arena_free_bytes, 0);
+    let hashes: Vec<SequenceHash> = blocks.iter().map(|block| block.seq_hash).collect();
+    index.apply_removed(w, &hashes, &mut mw);
+    let after = index.stats();
+    assert_eq!(after.arena_bytes, before.arena_bytes);
+    assert_eq!(after.arena_free_bytes, 0);
+    assert_eq!(after.splits_by_hole, 0);
+    assert_eq!(index.worker_block_count(w), 0);
+    assert_eq!(scores(&index, &chain), vec![(v, 4)]);
+}
+
 /// `is_empty` follows the blocks: false from the first store, true again once every block
 /// is removed, cleared or taken with its worker.
 #[test]

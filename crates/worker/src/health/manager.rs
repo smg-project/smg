@@ -24,7 +24,10 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    connection::{engine::NO_ENGINE_CONNECTOR, http_client::STALE_POOL_TLS_POLICY},
+    connection::{
+        engine::NO_ENGINE_CONNECTOR, engine_admin::admin_grpc_result,
+        http_client::STALE_POOL_TLS_POLICY,
+    },
     health::{
         liveness,
         port::{HealthSink, ProbeAnswer},
@@ -1859,21 +1862,26 @@ impl WorkerManager {
             .filter(|w| matches!(w.connection_mode(), ConnectionMode::Http))
             .count();
         let mut workers = Vec::with_capacity(all_workers.len());
+        let mut zmq = HashMap::new();
+        let mut zmq_skipped = 0usize;
         for worker in all_workers {
-            if matches!(worker.connection_mode(), ConnectionMode::Zmq)
-                && !matches!(
-                    worker.engine_connection().await,
-                    Ok(Some(client)) if client.carries_admin_calls()
-                )
-            {
+            if matches!(worker.connection_mode(), ConnectionMode::Zmq) {
+                match worker.engine_connection().await {
+                    Ok(Some(client)) if client.carries_admin_calls() => {
+                        let names = (worker.redacted_url().to_string(), worker.url().to_string());
+                        let key = Arc::as_ptr(&client).cast::<()>().addr();
+                        zmq.entry(key).or_insert((client, Vec::new())).1.push(names);
+                    }
+                    _ => zmq_skipped += 1,
+                }
                 continue;
             }
             workers.push(worker);
         }
-        let zmq_skipped = total_workers - workers.len();
+        let eligible = total_workers - zmq_skipped;
         let grpc_workers = total_workers - http_workers - zmq_skipped;
 
-        if workers.is_empty() {
+        if eligible == 0 {
             let message = if zmq_skipped > 0 {
                 format!(
                     "No cache-flush-capable workers available \
@@ -1897,18 +1905,45 @@ impl WorkerManager {
 
         info!(
             "Flushing cache on {} workers ({} HTTP, {} gRPC, {} ZMQ skipped)",
-            workers.len(),
-            http_workers,
-            grpc_workers,
-            zmq_skipped
+            eligible, http_workers, grpc_workers, zmq_skipped
         );
 
-        let (ok_pairs, failed_pairs) = Self::admin_fan_out(
-            workers,
-            |w| (w.redacted_url().to_string(), w.url().to_string()),
-            |w| async move { w.flush_cache().await },
-        )
-        .await;
+        // Workers sharing one ZMQ connection (ranks or expansion overlap) share one flush;
+        // HTTP, gRPC, and ZMQ flushes share the single MAX_CONCURRENT bound.
+        let mut flushes: Vec<_> = workers
+            .into_iter()
+            .map(|w| {
+                let pair = (w.redacted_url().to_string(), w.url().to_string());
+                futures::future::Either::Left(async move {
+                    match w.flush_cache().await {
+                        Ok(()) => (vec![pair], vec![]),
+                        Err(e) => (vec![], vec![(pair, e.to_string())]),
+                    }
+                })
+            })
+            .collect();
+        flushes.extend(zmq.into_values().map(|(c, ranks)| {
+            futures::future::Either::Right(async move {
+                let outcome = c.flush_cache(0.0).await;
+                let (mut ok, mut err) = (Vec::new(), Vec::new());
+                for pair in ranks {
+                    match admin_grpc_result(&pair.1, "flush_cache", outcome.clone()) {
+                        Ok(()) => ok.push(pair),
+                        Err(e) => err.push((pair, e.to_string())),
+                    }
+                }
+                (ok, err)
+            })
+        }));
+        let (mut ok_pairs, mut failed_pairs) = (Vec::new(), Vec::new());
+        let outcomes: Vec<_> = stream::iter(flushes)
+            .buffer_unordered(MAX_CONCURRENT)
+            .collect()
+            .await;
+        for (ok, err) in outcomes {
+            ok_pairs.extend(ok);
+            failed_pairs.extend(err);
+        }
         let (successful, successful_keys): (Vec<String>, Vec<String>) =
             ok_pairs.into_iter().unzip();
         let failed: Vec<(String, String)> = failed_pairs
