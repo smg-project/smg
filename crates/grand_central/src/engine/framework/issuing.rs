@@ -7,6 +7,8 @@ use super::{Engine, StagePlace, Tells};
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
+#[cfg(feature = "controller")]
+use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 use crate::{
@@ -228,7 +230,12 @@ impl Engine {
         stated: &impl Stated,
     ) {
         let since = since_decision_micros;
-        if self.tells == Tells::LoadLimitsHolding {
+        let admitted = if self.tells_load_limits() {
+            self.admitted.as_deref()
+        } else {
+            None
+        };
+        if self.ends_by_holding() {
             let held = stated.holding();
             let told = (self.generation, held);
             for credit in &self.sent_credits {
@@ -238,7 +245,7 @@ impl Engine {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
             }
-            if let Some(admitted) = &self.admitted {
+            if let Some(admitted) = admitted {
                 Self::load_limits_take(admitted, lease, target, side, stated, Some(held));
             }
         } else {
@@ -250,7 +257,7 @@ impl Engine {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
             }
-            if let Some(admitted) = &self.admitted {
+            if let Some(admitted) = admitted {
                 Self::load_limits_take(admitted, lease, target, side, stated, None);
             }
         }
@@ -374,7 +381,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn ends_by_holding(&self) -> bool {
-        self.tells == Tells::LoadLimitsHolding
+        matches!(self.tells, Tells::EndedHolding | Tells::LoadLimitsHolding)
     }
 
     #[cfg(feature = "in-process")]
@@ -386,6 +393,26 @@ impl Engine {
         if let Some(admitted) = &self.admitted {
             admitted.ended_on(went);
         }
+    }
+
+    /// Profile send counts that track ended requests, paired with this generation's report delay
+    /// in microseconds ([`Self::sent_settings`]).
+    #[cfg(feature = "controller")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by controller load teller and lease words")
+    )]
+    pub(crate) fn counting_ended(&self) -> impl Iterator<Item = (&DispatchCredit, u64)> {
+        self.sent_credits
+            .iter()
+            .enumerate()
+            .filter_map(|(at, count)| {
+                let delay = self
+                    .sent_settings(at)
+                    .report_delay_ms
+                    .map_or(0, |ms| u64::from(ms) * 1_000);
+                self.sent_counts_ended_at(at).then_some((&**count, delay))
+            })
     }
 
     #[cfg(feature = "in-process")]
@@ -442,14 +469,16 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn sent_admitted(&self, sent: RankSend, present: &impl Fn() -> bool) {
-        let holding = self.tells == Tells::LoadLimitsHolding;
+        let holding = self.ends_by_holding();
         for credit in &self.sent_credits {
             credit.sent_from(self.generation, sent, present, holding);
         }
-        if holding {
-            self.lines_sent(sent, Some(sent.held()));
-        } else {
-            self.lines_sent(sent, None);
+        if self.tells_load_limits() {
+            if holding {
+                self.lines_sent(sent, Some(sent.held()));
+            } else {
+                self.lines_sent(sent, None);
+            }
         }
     }
 

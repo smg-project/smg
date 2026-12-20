@@ -909,6 +909,13 @@ impl Placed {
         &self.worker
     }
 
+    /// The dispatch deadline a remote controller gave this answer's unsent lease, if any.
+    #[must_use]
+    pub fn dispatch_deadline(&self) -> Option<Instant> {
+        let engine = self.engine.as_deref()?.engine()?;
+        engine.side.lock().as_unsent()?.dispatch_deadline()
+    }
+
     /// What the request stated for the engine alone ([`Stated`]) at the decision that made this
     /// answer; only a pair's decode the engine placed holds more than nothing.
     #[inline]

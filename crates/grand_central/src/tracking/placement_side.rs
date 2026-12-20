@@ -188,6 +188,13 @@ impl Of {
         }
     }
 
+    fn dispatch_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Whole(placement) => placement.dispatch_deadline(),
+            Self::Shared(_) => None,
+        }
+    }
+
     fn ended(&mut self, side: Side, end: End) {
         match self {
             Self::Whole(placement) => say(placement, side, end),
@@ -369,6 +376,16 @@ impl PlacementSide {
         match &self.kept {
             Kept::Own(of) => of.in_flight_booking_key(),
             Kept::Told(told) => told.lock().of.in_flight_booking_key(),
+        }
+    }
+
+    pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
+        if self.side != Side::Single {
+            return None;
+        }
+        match &self.kept {
+            Kept::Own(of) => of.dispatch_deadline(),
+            Kept::Told(told) => told.lock().of.dispatch_deadline(),
         }
     }
 
