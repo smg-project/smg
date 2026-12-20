@@ -20,16 +20,16 @@ pub(crate) use smg_external_router::error::{
 };
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
-pub(crate) use smg_grand_central::tracking::{
-    CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
+pub(crate) use smg_grand_central::{
+    engine::Preemptible,
+    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
 };
 use smg_grand_central::{
     engine::{
         Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
         IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
-        PairLists, PairSide, Phase, PlaceRequest, Preemptible, References,
-        Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket,
-        Turn, Unplaced, WorkerLists,
+        PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
+        RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -1100,6 +1100,9 @@ fn single_ask<'k, const REALTIME: bool>(
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let since = Instant::now();
     let asks = |request: &mut PlaceRequest<'_>| {
+        if request.asked_again {
+            request.attempt = request.attempt.max(1);
+        }
         apply_demands(request, asking.demands);
         engine.place_asked_with_cancel(
             &under.link,
@@ -1783,14 +1786,11 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
             };
             match (put_out, polled) {
                 (Poll::Ready(put_out), _) => {
-                    let word = put_out.refusal();
-                    let answer = word.and_then(|word| refusal_answer(word, None));
-                    let answer = answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
-                    Poll::Ready(Watched::from_answer(answer))
+                    Poll::Ready(Watched::from_answer(preemption_answer(put_out)))
                 }
                 (Poll::Pending, Poll::Ready(mut ended)) => {
                     if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
-                        BodyDuties::hand(answer, |duties| duties.placed = Some(wait));
+                        attach_preemptible(answer, wait);
                     }
                     Poll::Ready(ended)
                 }
@@ -1805,6 +1805,39 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
     }
 
     PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work })
+}
+
+pub(crate) fn preemption_answer(put_out: Unplaced) -> Response {
+    let word = put_out.refusal();
+    let answer = word.and_then(|word| refusal_answer(word, None));
+    answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)))
+}
+
+pub(crate) fn take_preemptible() -> Option<Preemptible> {
+    PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten()
+}
+
+pub(crate) fn restore_preemptible(wait: Preemptible) -> Result<(), Preemptible> {
+    let mut slot = Some(wait);
+    let _ = PUT_OUT.try_with(|(closed, kept)| {
+        closed.set(true);
+        kept.set(slot.take());
+    });
+    slot.map_or(Ok(()), Err)
+}
+
+pub(crate) fn attach_preemptible(answer: &mut Response, wait: Preemptible) {
+    BodyDuties::hand(answer, |duties| duties.placed = Some(wait));
+}
+
+pub(crate) fn poll_preemptible(
+    wait: &Preemptible,
+    cx: &mut std::task::Context<'_>,
+) -> Option<Response> {
+    match std::pin::pin!(wait.preempted()).poll(cx) {
+        std::task::Poll::Ready(put_out) => Some(preemption_answer(put_out)),
+        std::task::Poll::Pending => None,
+    }
 }
 
 /// Called ahead of work no later ask takes back. `false` where an arrival put the request out
