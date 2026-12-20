@@ -786,11 +786,24 @@ mod tests {
     const WORKER_A: &str = "grpc://[fd00::a]:50051";
     const WORKER_B: &str = "grpc://[fd00::b]:50051";
 
+    /// The gateway's default bounds of a `*_duration_seconds` family.
+    const DURATION_BOUNDS: [f64; 29] = [
+        0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0,
+        60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 480.0, 900.0, 1200.0, 1800.0, 2700.0, 3600.0,
+        5400.0, 7200.0,
+    ];
+
     fn store() -> Arc<WorkerSeries> {
-        let overrides = HashMap::from([(
-            Matcher::Full(String::from("apply_seconds")),
-            vec![0.001, 0.01],
-        )]);
+        let overrides = HashMap::from([
+            (
+                Matcher::Full(String::from("apply_seconds")),
+                vec![0.001, 0.01],
+            ),
+            (
+                Matcher::Full(String::from("apply_duration_seconds")),
+                DURATION_BOUNDS.to_vec(),
+            ),
+        ]);
         Arc::new(WorkerSeries::new(DistributionBuilder::new(
             parse_quantiles(&[0.5, 1.0]),
             None,
@@ -1054,15 +1067,21 @@ mod tests {
             .collect()
     }
 
-    fn exporter_alone(samples: &[f64]) -> String {
+    fn exporter_alone(name: &'static str, samples: &[f64]) -> String {
         let recorder = PrometheusBuilder::new()
             .set_buckets_for_metric(Matcher::Full(String::from("apply_seconds")), &[0.001, 0.01])
+            .and_then(|builder| {
+                builder.set_buckets_for_metric(
+                    Matcher::Full(String::from("apply_duration_seconds")),
+                    &DURATION_BOUNDS,
+                )
+            })
             .unwrap_or_else(|error| panic!("the buckets: {error}"))
             .build_recorder();
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
-            metrics::describe_histogram!("apply_seconds", "Time of an apply");
-            let series = histogram!("apply_seconds", "model" => "m");
+            metrics::describe_histogram!(name, "Time of an apply");
+            let series = histogram!(name, "model" => "m");
             for sample in samples {
                 series.record(*sample);
             }
@@ -1090,7 +1109,7 @@ mod tests {
                 }
             });
             assert!(!exporter.contains("apply_seconds"), "{exporter}");
-            let alone = exporter_alone(samples);
+            let alone = exporter_alone("apply_seconds", samples);
             assert_eq!(
                 family(&stored, "apply_seconds"),
                 family(&alone, "apply_seconds"),
@@ -1120,7 +1139,10 @@ mod tests {
         assert!(!exporter.contains("apply_seconds"), "{exporter}");
         assert_eq!(
             family(&stored, "apply_seconds"),
-            family(&exporter_alone(&[under, between, over]), "apply_seconds"),
+            family(
+                &exporter_alone("apply_seconds", &[under, between, over]),
+                "apply_seconds"
+            ),
             "{stored}"
         );
         assert_eq!(
@@ -1229,7 +1251,7 @@ mod tests {
                 }
             });
         });
-        let alone = exporter_alone(&samples.repeat(threads));
+        let alone = exporter_alone("apply_seconds", &samples.repeat(threads));
         assert_eq!(
             family(&stored, "apply_seconds"),
             family(&alone, "apply_seconds"),
@@ -1237,5 +1259,29 @@ mod tests {
         );
         let count = format!("apply_seconds_count{{model=\"m\"}} {}", 3 * threads);
         assert!(stored.lines().any(|line| line == count), "{stored}");
+    }
+
+    /// The cells read as the exporter writes at the default duration bounds. Under callgrind in the
+    /// release profile, each road's outermost `HistogramFn::record`, inclusive, over its 256 calls
+    /// is one record.
+    #[test]
+    fn one_thread_at_the_default_duration_bounds_reads_as_the_exporter_writes() {
+        // One sample between bounds, two on a bound, one over every bound; every partial sum is exact.
+        let samples = [0.015_625, 1.0, 60.0, 8_192.0].repeat(64);
+        let series = store();
+        assert!(series.keep_histograms());
+        let (_, stored) = scrape(&series, || {
+            metrics::describe_histogram!("apply_duration_seconds", "Time of an apply");
+            let histogram = histogram!("apply_duration_seconds", "model" => "m");
+            for sample in &samples {
+                histogram.record(*sample);
+            }
+        });
+        let alone = exporter_alone("apply_duration_seconds", &samples);
+        assert_eq!(
+            family(&stored, "apply_duration_seconds"),
+            family(&alone, "apply_duration_seconds"),
+            "{stored}"
+        );
     }
 }
