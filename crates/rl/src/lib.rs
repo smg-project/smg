@@ -21,7 +21,7 @@ pub mod view;
 use std::sync::Arc;
 
 use axum::{routing::get, Router};
-pub use calls::{CallFailure, RankReply, RlControlCalls};
+pub use calls::{CallFailure, RankReply, RankedOutcome, RlControlCalls};
 pub use config::RlConfig;
 pub use control::resolve_control_url;
 pub use error::RlError;

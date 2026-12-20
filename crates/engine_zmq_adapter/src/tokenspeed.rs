@@ -636,14 +636,47 @@ pub(crate) struct TokenSpeedHandshakes {
     pub(crate) can_tag_sessions: bool,
     pub(crate) takes_generate: bool,
     pub(crate) ranks: RankIndices,
+    pub(crate) control_ranks: Vec<Option<u32>>,
     pub(crate) encoders: Vec<EngineId>,
     pub(crate) logprobs: LogprobColumns,
     pub(crate) grid_tensors: GridTensors,
 }
 
+fn control_ranks_of(engines: &[ConnectedEngine], ranks: &RankIndices) -> Vec<Option<u32>> {
+    if ranks.len() == engines.len() {
+        let by_idx: std::collections::HashMap<u32, u32> = ranks
+            .indices
+            .iter()
+            .enumerate()
+            .filter_map(|(r, &i)| u32::try_from(r).ok().map(|r| (i, r)))
+            .collect();
+        return engines
+            .iter()
+            .map(|e| {
+                e.engine_id
+                    .engine_index()
+                    .and_then(|i| by_idx.get(&i).copied())
+            })
+            .collect();
+    }
+    let mut seen = std::collections::HashSet::with_capacity(engines.len());
+    if engines
+        .iter()
+        .all(|e| seen.insert(e.ready_response.data_parallel_rank))
+    {
+        engines
+            .iter()
+            .map(|e| Some(e.ready_response.data_parallel_rank))
+            .collect()
+    } else {
+        vec![None; engines.len()]
+    }
+}
+
 impl TokenSpeedHandshakes {
     pub(crate) fn declared(engines: &[ConnectedEngine]) -> Self {
         let ranks = RankIndices::of(engines);
+        let control_ranks = control_ranks_of(engines, &ranks);
         let takes_encode = |engine: &ConnectedEngine| {
             engine
                 .ready_response
@@ -674,6 +707,7 @@ impl TokenSpeedHandshakes {
                 .iter()
                 .any(|engine| engine.ready_response.takes_generate()),
             ranks,
+            control_ranks,
             encoders,
             logprobs: LogprobColumns::of(engines),
             grid_tensors: engines.first().map_or(GridTensors::Positions, |engine| {

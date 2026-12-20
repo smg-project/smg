@@ -148,24 +148,39 @@ async fn clear_cache(
     if !request_flushes_cache(req) {
         return None;
     }
-    let urls = if worker.is_dp_aware {
-        let mut urls = state.view.dp_rank_urls(&worker.base_url);
-        if !urls.iter().any(|u| u == &worker.url) {
-            urls.push(worker.url.clone());
+    let mut urls: Vec<String> = if worker.is_dp_aware {
+        match (ok_ranks, worker.dp_size) {
+            (Some(ranks), _) => ranks
+                .iter()
+                .map(|r| format!("{}@{r}", worker.base_url))
+                .collect(),
+            (None, Some(n)) if n > 0 => {
+                let mut urls: Vec<String> =
+                    (0..n).map(|r| format!("{}@{r}", worker.base_url)).collect();
+                if !urls.iter().any(|u| u == &worker.url) {
+                    urls.push(worker.url.clone());
+                }
+                urls
+            }
+            (None, _) => {
+                let mut urls: Vec<String> = state
+                    .view
+                    .list()
+                    .into_iter()
+                    .filter(|w| w.is_dp_aware && w.base_url == worker.base_url)
+                    .map(|w| w.url)
+                    .collect();
+                if !urls.iter().any(|u| u == &worker.url) {
+                    urls.push(worker.url.clone());
+                }
+                urls
+            }
         }
-        if let Some(ranks) = ok_ranks {
-            urls.retain(|u| {
-                u.rsplit_once('@')
-                    .and_then(|(_, r)| r.parse::<usize>().ok())
-                    .is_some_and(|r| ranks.contains(&r))
-            });
-        }
-        urls.sort();
-        urls.dedup();
-        urls
     } else {
         vec![worker.url.clone()]
     };
+    urls.sort();
+    urls.dedup();
     if urls.is_empty() {
         return None;
     }
@@ -194,18 +209,6 @@ fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
         && selected.labels == live.labels
         && selected.control_url == live.control_url
         && selected.control_dial_url == live.control_dial_url
-}
-
-/// Send `req` to `worker`. `Err` only for transport failures; an upstream
-/// 4xx/5xx is a successful proxy with that status in the outcome.
-pub async fn call_worker(
-    state: &RlState,
-    worker: &RlWorkerInfo,
-    req: &ProxyRequest,
-) -> Result<RlCallOutcome, RlError> {
-    call_worker_matching(state, worker, req, None)
-        .await
-        .map(|(outcome, _)| outcome)
 }
 
 /// The selector is re-evaluated against the live worker at slot admission, so selector-dependent
@@ -406,43 +409,51 @@ async fn call_over_engine_connection(
     let started = Instant::now();
     let replies = calls.call_ranked(&req.path, body, timeout).await;
     let elapsed = started.elapsed();
-    let replies = match replies {
-        Ok(replies) => replies,
-        Err(CallFailure::Timeout) => {
+    let map_failure = |failure| match failure {
+        CallFailure::Timeout => {
             record_control_call(op, "timeout", elapsed);
-            return Err(RlError::UpstreamTimeout {
+            RlError::UpstreamTimeout {
                 worker_id: worker.id.clone(),
                 url: worker.url.clone(),
                 timeout_secs: state.config.control_timeout_secs,
-            });
+            }
         }
-        Err(CallFailure::Failed(message)) => {
+        CallFailure::Failed(message) => {
             record_control_call(op, "unreachable", elapsed);
-            return Err(RlError::UpstreamUnreachable {
+            RlError::UpstreamUnreachable {
                 worker_id: worker.id.clone(),
                 url: worker.url.clone(),
                 message,
-            });
+            }
         }
-        Err(CallFailure::Unsupported(message)) => {
-            return Err(no_control_endpoint(
-                worker,
-                &format!("{message}; label `rl.control_url` to reach the engine's own control app"),
-            ));
-        }
+        CallFailure::Unsupported(message) => no_control_endpoint(
+            worker,
+            &format!("{message}; label `rl.control_url` to reach the engine's own control app"),
+        ),
     };
-    let cleanup_error = if replies.iter().any(|(_, r)| r.success) {
-        let partial = worker.is_dp_aware && !replies.iter().all(|(_, r)| r.success);
+    let replies = replies.map_err(map_failure)?;
+    let any_ok = replies
+        .iter()
+        .any(|(_, res)| matches!(res, Ok(r) if r.success));
+    let all_ok = !replies.is_empty()
+        && replies
+            .iter()
+            .all(|(_, res)| matches!(res, Ok(r) if r.success));
+    let cleanup_error = if any_ok {
+        let partial = worker.is_dp_aware && !all_ok;
         let ok: Vec<usize> = replies
             .iter()
-            .filter_map(|(r, rep)| rep.success.then_some(*r).flatten())
+            .filter_map(|(rank, res)| matches!(res, Ok(r) if r.success).then_some(*rank).flatten())
             .collect();
         clear_cache(state, worker, req, partial.then_some(ok.as_slice())).await
     } else {
         None
     };
     let ranks = replies.len();
-    let plain: Vec<RankReply> = replies.into_iter().map(|(_, r)| r).collect();
+    let plain: Vec<RankReply> = replies
+        .into_iter()
+        .map(|(_, res)| res.map_err(map_failure))
+        .collect::<Result<_, _>>()?;
     let (status, body) = route_answer(&plain);
     let outcome = RlCallOutcome {
         worker_id: worker.id.clone(),

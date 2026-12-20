@@ -17,7 +17,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use crate::{
-    calls::{CallFailure, RankReply, RlControlCalls},
+    calls::{CallFailure, RankReply, RankedOutcome, RlControlCalls},
     view::{RlWorkerInfo, RlWorkerView},
 };
 
@@ -154,18 +154,18 @@ async fn handle(State(st): State<EngineState>, req: Request) -> Response {
 
 #[derive(Debug)]
 pub struct FakeCalls {
-    answer: Result<Vec<(Option<usize>, RankReply)>, CallFailure>,
+    answer: Result<Vec<RankedOutcome>, CallFailure>,
     seen: Mutex<Vec<(String, Option<serde_json::Value>, std::time::Duration)>>,
 }
 
 impl FakeCalls {
     pub fn answering(answer: Result<Vec<RankReply>, CallFailure>) -> Arc<Self> {
-        Self::answering_ranked(answer.map(|r| r.into_iter().map(|reply| (None, reply)).collect()))
+        Self::answering_ranked(
+            answer.map(|r| r.into_iter().map(|reply| (None, Ok(reply))).collect()),
+        )
     }
 
-    pub fn answering_ranked(
-        answer: Result<Vec<(Option<usize>, RankReply)>, CallFailure>,
-    ) -> Arc<Self> {
+    pub fn answering_ranked(answer: Result<Vec<RankedOutcome>, CallFailure>) -> Arc<Self> {
         Arc::new(Self {
             answer,
             seen: Mutex::new(Vec::new()),
@@ -195,12 +195,11 @@ impl RlControlCalls for FakeCalls {
         body: Option<serde_json::Value>,
         timeout: std::time::Duration,
     ) -> Result<Vec<RankReply>, CallFailure> {
-        Ok(self
-            .call_ranked(method, body, timeout)
+        self.call_ranked(method, body, timeout)
             .await?
             .into_iter()
-            .map(|(_, r)| r)
-            .collect())
+            .map(|(_, res)| res)
+            .collect()
     }
 
     async fn call_ranked(
@@ -208,7 +207,7 @@ impl RlControlCalls for FakeCalls {
         method: &str,
         body: Option<serde_json::Value>,
         timeout: std::time::Duration,
-    ) -> Result<Vec<(Option<usize>, RankReply)>, CallFailure> {
+    ) -> Result<Vec<RankedOutcome>, CallFailure> {
         self.seen
             .lock()
             .expect("seen")

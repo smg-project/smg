@@ -866,27 +866,29 @@ async fn partial_engine_connection_flush_clears_only_succeeded_dp_ranks() {
     let partial = FakeCalls::answering_ranked(Ok(vec![
         (
             Some(0),
-            RankReply {
+            Ok(RankReply {
                 success: true,
                 message: String::new(),
-            },
+            }),
         ),
         (
             Some(1),
-            RankReply {
+            Ok(RankReply {
                 success: false,
                 message: "rank 1 busy".to_string(),
-            },
+            }),
         ),
     ]));
     let mut r0 = zmq_worker("dp0", partial.clone());
     r0.url = "ipc:///tmp/smg-zmq/dp@0".to_string();
     r0.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
     r0.is_dp_aware = true;
+    r0.dp_size = Some(2);
     let mut r1 = zmq_worker("dp1", partial);
     r1.url = "ipc:///tmp/smg-zmq/dp@1".to_string();
     r1.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
     r1.is_dp_aware = true;
+    r1.dp_size = Some(2);
 
     let hook = FakeCacheClear::new();
     let app = router::<()>(state_with_cache_clear(vec![r0, r1], 5, Arc::clone(&hook)));
@@ -905,6 +907,46 @@ async fn partial_engine_connection_flush_clears_only_succeeded_dp_ranks() {
         hook.take_flattened(),
         vec!["ipc:///tmp/smg-zmq/dp@0".to_string()],
         "succeeded DP rank 0 must be cleared even when rank 1 fails"
+    );
+}
+
+#[tokio::test]
+async fn timeout_on_peer_rank_still_clears_acknowledged_dp_rank() {
+    use crate::testing::FakeCacheClear;
+
+    let mixed = FakeCalls::answering_ranked(Ok(vec![
+        (
+            Some(0),
+            Ok(RankReply {
+                success: true,
+                message: String::new(),
+            }),
+        ),
+        (Some(1), Err(CallFailure::Timeout)),
+    ]));
+    let mut r0 = zmq_worker("dp0", mixed);
+    r0.url = "ipc:///tmp/smg-zmq/dp@0".to_string();
+    r0.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
+    r0.is_dp_aware = true;
+    r0.dp_size = Some(2);
+
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(vec![r0], 5, Arc::clone(&hook)));
+
+    let resp = app
+        .oneshot(
+            Request::post("/workers/dp0/engine/flush_cache")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        hook.take_flattened(),
+        vec!["ipc:///tmp/smg-zmq/dp@0".to_string()],
+        "acknowledged DP rank 0 must be cleared before propagating rank 1 timeout"
     );
 }
 

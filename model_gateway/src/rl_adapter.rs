@@ -8,13 +8,13 @@ use std::{
 use async_trait::async_trait;
 use openai_protocol::worker::{ConnectionMode, HttpPoolConfig, RuntimeType};
 use smg_rl::{
-    resolve_control_url, CallFailure, RankReply, RlCacheClear, RlControlCalls, RlState,
-    RlWorkerInfo, RlWorkerView,
+    resolve_control_url, CallFailure, RankReply, RankedOutcome, RlCacheClear, RlControlCalls,
+    RlState, RlWorkerInfo, RlWorkerView,
 };
 use smg_worker::{
     connection::http_client::{LazyHttpClient, WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
     identity::basic::{is_tls_policy_current, try_http_client, Worker},
-    registry::{RoutingPool, WorkerId},
+    registry::WorkerId,
 };
 use tracing::{error, warn};
 
@@ -189,8 +189,11 @@ impl RlControlCalls for EngineConnectionControl {
         body: Option<serde_json::Value>,
         timeout: Duration,
     ) -> Result<Vec<RankReply>, CallFailure> {
-        let replies = self.call_ranked(method, body, timeout).await?;
-        Ok(replies.into_iter().map(|(_, r)| r).collect())
+        self.call_ranked(method, body, timeout)
+            .await?
+            .into_iter()
+            .map(|(_, res)| res)
+            .collect()
     }
 
     async fn call_ranked(
@@ -198,7 +201,7 @@ impl RlControlCalls for EngineConnectionControl {
         method: &str,
         body: Option<serde_json::Value>,
         timeout: Duration,
-    ) -> Result<Vec<(Option<usize>, RankReply)>, CallFailure> {
+    ) -> Result<Vec<RankedOutcome>, CallFailure> {
         let client = get_backend_client(self.worker.as_ref())
             .await
             .map_err(|e| CallFailure::Failed(format!("the engine is not connected: {e}")))?
@@ -210,25 +213,26 @@ impl RlControlCalls for EngineConnectionControl {
                 "the worker is not a direct-ZMQ worker".to_string(),
             ));
         };
+        let map_status = |status: tonic::Status| match status.code() {
+            tonic::Code::DeadlineExceeded => CallFailure::Timeout,
+            // Missing wire support maps to HTTP 422, distinct from a reachable engine's failure.
+            tonic::Code::Unimplemented => CallFailure::Unsupported(status.message().to_string()),
+            _ => CallFailure::Failed(status.message().to_string()),
+        };
         let res = client
             .rl_control_call_with_ranks(method, body, timeout)
-            .await;
-        match res {
-            Ok(replies) => Ok(replies
-                .into_iter()
-                .map(|(rank, success, message)| {
-                    (usize::try_from(rank).ok(), RankReply { success, message })
-                })
-                .collect()),
-            Err(status) if status.code() == tonic::Code::DeadlineExceeded => {
-                Err(CallFailure::Timeout)
-            }
-            // Missing wire support maps to HTTP 422, distinct from a reachable engine's failure.
-            Err(status) if status.code() == tonic::Code::Unimplemented => {
-                Err(CallFailure::Unsupported(status.message().to_string()))
-            }
-            Err(status) => Err(CallFailure::Failed(status.message().to_string())),
-        }
+            .await
+            .map_err(map_status)?;
+        Ok(res
+            .into_iter()
+            .map(|(rank, out)| {
+                (
+                    rank.and_then(|r| usize::try_from(r).ok()),
+                    out.map(|(success, message)| RankReply { success, message })
+                        .map_err(map_status),
+                )
+            })
+            .collect())
     }
 }
 
@@ -243,27 +247,6 @@ impl RlWorkerView for RegistryRlView {
     fn get(&self, id: &str) -> Option<RlWorkerInfo> {
         let worker = self.registry.get(&WorkerId::from_string(id.to_string()))?;
         self.info(&worker)
-    }
-
-    fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
-        use RoutingPool as P;
-        const POOLS: [RoutingPool; 7] = [
-            P::HttpRegular,
-            P::GrpcPipelineRegular,
-            P::GrpcPrefill,
-            P::GrpcDecode,
-            P::GrpcEncode,
-            P::HttpPrefill,
-            P::HttpDecode,
-        ];
-        let snapshot = self.registry.global_generation();
-        let routing = snapshot.routing();
-        POOLS
-            .into_iter()
-            .flat_map(|pool| routing.ranks_at(pool, base_url))
-            .filter(|w| w.is_dp_aware())
-            .map(|w| w.url().to_string())
-            .collect()
     }
 }
 

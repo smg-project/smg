@@ -394,7 +394,6 @@ async fn fanout_dp_flush_does_not_rescan_worker_list_per_group() {
     struct CountingView {
         workers: Vec<RlWorkerInfo>,
         list_calls: Arc<AtomicUsize>,
-        dp_rank_calls: Arc<AtomicUsize>,
     }
 
     impl RlWorkerView for CountingView {
@@ -406,34 +405,28 @@ async fn fanout_dp_flush_does_not_rescan_worker_list_per_group() {
         fn get(&self, id: &str) -> Option<RlWorkerInfo> {
             self.workers.iter().find(|w| w.id == id).cloned()
         }
-
-        fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
-            self.dp_rank_calls.fetch_add(1, Ordering::SeqCst);
-            self.workers
-                .iter()
-                .filter(|w| w.is_dp_aware && w.base_url == base_url)
-                .map(|w| w.url.clone())
-                .collect()
-        }
     }
 
+    let dp_worker = |id: &str, url: &str| {
+        let mut w = worker(id, url, RuntimeType::Sglang);
+        w.dp_size = Some(2);
+        w
+    };
     let e0 = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
     let e1 = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
     let e2 = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
     let list_calls = Arc::new(AtomicUsize::new(0));
-    let dp_rank_calls = Arc::new(AtomicUsize::new(0));
     let hook = FakeCacheClear::new();
     let view = Arc::new(CountingView {
         workers: vec![
-            worker("g0r0", &format!("{}@0", e0.url), RuntimeType::Sglang),
-            worker("g0r1", &format!("{}@1", e0.url), RuntimeType::Sglang),
-            worker("g1r0", &format!("{}@0", e1.url), RuntimeType::Sglang),
-            worker("g1r1", &format!("{}@1", e1.url), RuntimeType::Sglang),
-            worker("g2r0", &format!("{}@0", e2.url), RuntimeType::Sglang),
-            worker("g2r1", &format!("{}@1", e2.url), RuntimeType::Sglang),
+            dp_worker("g0r0", &format!("{}@0", e0.url)),
+            dp_worker("g0r1", &format!("{}@1", e0.url)),
+            dp_worker("g1r0", &format!("{}@0", e1.url)),
+            dp_worker("g1r1", &format!("{}@1", e1.url)),
+            dp_worker("g2r0", &format!("{}@0", e2.url)),
+            dp_worker("g2r1", &format!("{}@1", e2.url)),
         ],
         list_calls: Arc::clone(&list_calls),
-        dp_rank_calls: Arc::clone(&dp_rank_calls),
     });
     let cfg = RlConfig {
         enabled: true,
@@ -458,7 +451,6 @@ async fn fanout_dp_flush_does_not_rescan_worker_list_per_group() {
         1,
         "fan-out must not call view.list() again per flushed DP group"
     );
-    assert_eq!(dp_rank_calls.load(Ordering::SeqCst), 3);
     assert_eq!(hook.flattened().len(), 6);
 }
 
