@@ -23,6 +23,15 @@ const NAME: &str = "instructions_a_candidate_512_over_64";
 
 pub const BUILTIN_GROWTH: &str = include_str!("../growth.toml");
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CellBound {
+    pub cell: String,
+    pub under: f64,
+    #[serde(default)]
+    pub note: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Allow {
@@ -40,6 +49,8 @@ pub struct Growth {
     pub per_candidate_under: Option<f64>,
     #[serde(default)]
     pub full_pass: Vec<String>,
+    #[serde(default)]
+    pub bound: Vec<CellBound>,
     #[serde(default)]
     pub allow: Vec<Allow>,
 }
@@ -79,10 +90,23 @@ impl Growth {
                 bail!("full_pass: cell {cell:?} stands twice");
             }
         }
+        let mut seen_bound = BTreeSet::new();
+        for entry in &growth.bound {
+            if !is_cell_name(&entry.cell) {
+                bail!("bound: invalid cell name {:?}", entry.cell);
+            }
+            check_bound(&format!("bound {}", entry.cell), Some(entry.under))?;
+            if !seen_bound.insert(entry.cell.as_str()) {
+                bail!("bound: cell {:?} stands twice", entry.cell);
+            }
+        }
         let mut seen_allow: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
         for entry in &growth.allow {
             if !is_cell_name(&entry.cell) {
                 bail!("allow: invalid cell name {:?}", entry.cell);
+            }
+            if seen_bound.contains(entry.cell.as_str()) {
+                bail!("allow {}: cell also stands in `bound`", entry.cell);
             }
             if !is_issue_tag(&entry.issue) {
                 bail!(
@@ -113,7 +137,10 @@ impl Growth {
         if !growth.full_pass.is_empty() && growth.per_candidate_under.is_none() {
             bail!("full_pass needs `per_candidate_under`");
         }
-        if !growth.allow.is_empty() && !growth.is_enabled() {
+        if !growth.allow.is_empty()
+            && growth.flat_under.is_none()
+            && growth.per_candidate_under.is_none()
+        {
             bail!("allow needs `flat_under` or `per_candidate_under`");
         }
         Ok(growth)
@@ -130,7 +157,11 @@ impl Growth {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.flat_under.is_some() || self.per_candidate_under.is_some()
+        self.flat_under.is_some() || self.per_candidate_under.is_some() || !self.bound.is_empty()
+    }
+
+    fn bound_for(&self, cell: &str) -> Option<&CellBound> {
+        self.bound.iter().find(|entry| entry.cell == cell)
     }
 
     fn allow_for(&self, cell: &str, metric: &str) -> Option<&Allow> {
@@ -424,13 +455,14 @@ impl Scaling {
         let mut rows = Vec::new();
         for ratio in &self.ratios {
             let full = growth.full_pass.iter().any(|name| name == &ratio.cell);
+            let custom = growth.bound_for(&ratio.cell).map(|entry| entry.under);
             let (kind, under, scale) = if full {
-                let Some(under) = growth.per_candidate_under else {
+                let Some(under) = custom.or(growth.per_candidate_under) else {
                     continue;
                 };
                 (GrowthKind::PerCandidate, under, 1.0)
             } else {
-                let Some(under) = growth.flat_under else {
+                let Some(under) = custom.or(growth.flat_under) else {
                     continue;
                 };
                 (GrowthKind::Flat, under, factor)
