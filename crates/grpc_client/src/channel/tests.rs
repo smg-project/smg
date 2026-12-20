@@ -2174,3 +2174,18 @@ async fn diagnostics_name_the_peer_without_the_url_userinfo() {
         );
     }
 }
+
+#[test]
+fn a_refused_endpoint_holds_a_port_a_listener_may_bind_beside() {
+    let refused = testing::refused_endpoint();
+    let addr = refused
+        .url
+        .strip_prefix("grpc://")
+        .and_then(|authority| authority.parse().ok())
+        .expect("the endpoint's address");
+    let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+    socket.set_reuseaddr(true).expect("address reuse");
+    socket.bind(addr).expect(
+        "only a port a bind owns takes this: a dial never picks such a port as its own source",
+    );
+}

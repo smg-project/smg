@@ -222,10 +222,14 @@ impl RefusedAddress {
     pub(crate) fn reserve() -> Self {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let listening = listener.local_addr().expect("the bound address");
-        let dialed = std::net::TcpStream::connect(listening).expect("the listener answers");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
-        let addr = dialed.local_addr().expect("the dialing end's address");
+        drop(listener);
+        // A child process forked before the drop answers until its exec.
+        while std::net::TcpStream::connect(addr).is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Self {
             _connection: (dialed, accepted),
             addr,
@@ -248,6 +252,16 @@ mod tests {
     use tokio::net::TcpSocket;
 
     use super::RefusedAddress;
+
+    #[test]
+    fn the_held_port_is_one_a_listener_may_bind_beside() {
+        let refused = RefusedAddress::reserve();
+        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        socket.set_reuseaddr(true).expect("address reuse");
+        socket.bind(refused.addr()).expect(
+            "only a port a bind owns takes this: a dial never picks such a port as its own source",
+        );
+    }
 
     #[test]
     fn the_address_keeps_its_port() {

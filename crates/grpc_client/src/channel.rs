@@ -669,22 +669,28 @@ impl http_body::Body for RecvBody {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::{
+        net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+        time::Duration,
+    };
 
-    /// Holds both ends of a connection to the port, where nothing listens: the host answers a
-    /// connect with a reset. A made-up scheme (`invalid://endpoint`) is dialled as HTTP/2 instead.
+    /// Holds a connection, not a listener. A made-up scheme would be dialled as HTTP/2 instead.
     pub(crate) struct RefusedEndpoint {
-        _connection: (std::net::TcpStream, std::net::TcpStream),
+        _connection: (TcpStream, TcpStream),
         pub(crate) url: String,
     }
 
     pub(crate) fn refused_endpoint() -> RefusedEndpoint {
-        let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("a loopback port of the system's choice");
-        let listening = listener.local_addr().expect("the bound address");
-        let dialed = std::net::TcpStream::connect(listening).expect("the listener answers");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = TcpStream::connect(addr).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
-        let addr = dialed.local_addr().expect("the dialing end's address");
+        drop(listener);
+        // A child process forked before the drop answers until its exec.
+        while TcpStream::connect(addr).is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         RefusedEndpoint {
             _connection: (dialed, accepted),
             url: format!("grpc://{addr}"),
@@ -710,7 +716,7 @@ pub(crate) mod testing {
         let listener = socket.listen(1).expect("a listener");
         let mut queued = Vec::new();
         while let Ok(Ok(stream)) = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
+            Duration::from_millis(250),
             tokio::net::TcpStream::connect(address),
         )
         .await

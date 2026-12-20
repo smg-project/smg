@@ -5,6 +5,7 @@ pub mod counting_alloc;
 use std::{
     io::Read,
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    time::Duration,
 };
 
 use rustls::crypto::ring;
@@ -42,8 +43,7 @@ pub fn read_head(stream: &mut TcpStream) {
     }
 }
 
-/// Refuses connections and keeps its port taken: it holds both ends of a connection to it, and
-/// nothing listens there. Keep it in a named binding.
+/// Refuses connections on a port no other test is given: it holds a connection, not a listener.
 #[must_use = "the address is refused only while this value lives"]
 pub struct RefusedAddress {
     _connection: (TcpStream, TcpStream),
@@ -55,10 +55,14 @@ impl RefusedAddress {
     pub fn reserve() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let listening = listener.local_addr().expect("the bound address");
-        let dialed = TcpStream::connect(listening).expect("the listener answers");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = TcpStream::connect(addr).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
-        let addr = dialed.local_addr().expect("the dialing end's address");
+        drop(listener);
+        // A child process forked before the drop answers until its exec.
+        while TcpStream::connect(addr).is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Self {
             _connection: (dialed, accepted),
             addr,
