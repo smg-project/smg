@@ -30,8 +30,7 @@ fn limit(name: &str, limit: u32) -> Value {
 
 /// The settings that set none, overload protection at its defaults, write
 /// the `random` preset with the two thresholds as two limits of the single
-/// role: 8 waiting requests, and the usage of 0.8 as 800 permille. The view
-/// states no report age.
+/// role: 8 waiting requests, and the usage of 0.8 as 800 permille.
 #[test]
 fn the_default_thresholds_are_two_single_load_limits() {
     let expected = edited(
@@ -163,7 +162,6 @@ fn disabled_protection_and_each_missing_threshold_are_printed_exactly() {
             limits_of(&document, "single"),
             json!({ "load_limits": { "single": [alone] } })
         );
-        assert_eq!(document.view.max_report_age_ms, None);
     }
 }
 

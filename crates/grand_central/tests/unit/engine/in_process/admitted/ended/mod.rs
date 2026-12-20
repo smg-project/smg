@@ -53,8 +53,7 @@ fn sends_alone(capacity: u32) -> Value {
 /// `batch` starts with one queued request per worker against a limit of two per worker.
 fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
     let load_limits = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut document = admitting(stock("round_robin"), 1, load_limits);
-    document.view.max_report_age_ms = Some(15_000);
+    let document = admitting(stock("round_robin"), 1, load_limits);
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -435,8 +434,7 @@ fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit()
         let profile = document.profiles.get_mut("least_load");
         let profile = profile.expect("the preset's profile");
         (profile.sent_ttl_ms, profile.sent_report_delay_ms) = (ttl_ms, delay_ms);
-        let mut document = admitting(document, 1, load_limits());
-        document.view.max_report_age_ms = Some(15_000);
+        let document = admitting(document, 1, load_limits());
         let engine = hosted(&document);
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));

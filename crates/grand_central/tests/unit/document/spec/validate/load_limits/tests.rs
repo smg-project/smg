@@ -145,8 +145,7 @@ fn a_load_limit_of_the_encode_side_is_taken_where_it_reads_reports() {
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut gated = admitting(presets.expect("presets"), sides);
-    gated.view.max_report_age_ms = Some(15_000);
+    let gated = admitting(presets.expect("presets"), sides);
     let taken = validated(&gated).expect("in this build");
     let admitted = taken.engine().admitted().expect("an admission is on");
     assert!(admitted.has_load_limits() && !admitted.holds());

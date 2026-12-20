@@ -199,12 +199,6 @@ fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
         check_priority(&view.priority)?;
     }
     at.nonzero("block_size", view.block_size)?;
-    at.number(
-        "max_report_age_ms",
-        view.max_report_age_ms,
-        |ms| (1..=u64::from(MAX_LOAD_REPORT_AGE_MS)).contains(&ms),
-        "a whole number from 1 to 3599999",
-    )?;
     if view.boundaries.first() == Some(&0) {
         return Err(SpecError::BadField {
             path: "view.boundaries[0]".to_string(),
@@ -2099,9 +2093,9 @@ impl PolicySpec {
         // What no stage declares: the sessions rules' counts and the view's
         // headers. The engine folds every profile's stages in.
         let mut needs = Needs::default();
-        // The build's age limit of load reports and its stage table's
-        // number, stated once: the engine takes both where it is made.
-        let mut build = Engine::builder(self.view.max_report_age_ms, catalog.own);
+        // The build's stage table's number, stated once: the engine takes it
+        // where it is made.
+        let mut build = Engine::builder(catalog.own);
         let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
         let stated = Stated::by(catalog);
         let matches_requests = matches_requests(&self.bindings, stated);
@@ -2114,13 +2108,11 @@ impl PolicySpec {
         // The built profiles a `prefix-affinity` stage of which writes an
         // accounting time, each with its longest, by the same place.
         let mut accounted = Vec::new();
-        // A registered stage reads a report through this reading, made of the build's limit; a
-        // built-in stage that reads a report is made under the limit it holds, and the build's
-        // engine checks a report's age by the same one. A registered stage resolves a signal's
-        // column from the document's, resolved once.
+        // No document states an age limit of load reports: a stage's reading of one holds none. A
+        // registered stage resolves a signal's column from the document's, resolved once.
         let from = StageInputs {
             catalog,
-            reports: LoadReportReader::new(build.max_report_age_ms()),
+            reports: LoadReportReader::new(None),
             signals: &signal_columns,
             plugins: &plugins,
         };

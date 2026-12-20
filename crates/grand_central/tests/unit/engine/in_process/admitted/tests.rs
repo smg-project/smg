@@ -613,12 +613,11 @@ fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
 }
 
 /// The first ask uses the current snapshot. Later snapshots update limits without a request.
-/// Here upkeep excludes workers whose reports exceed the view's age limit.
+/// The upkeep leaves a report standing at any age and counts a worker that is not ready no more.
 #[tokio::test(start_paused = true)]
 async fn the_load_limits_follow_the_snapshots_and_the_upkeep_of_the_engines_task() {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut document = admitting(stock("round_robin"), 1, load_limits);
-    document.view.max_report_age_ms = Some(15_000);
+    let document = admitting(stock("round_robin"), 1, load_limits);
     let engine = hosted(&document);
     assert!(
         engine.spec().needs().loads,
@@ -654,20 +653,17 @@ async fn the_load_limits_follow_the_snapshots_and_the_upkeep_of_the_engines_task
     sleep(Duration::from_secs(16)).await;
     assert_eq!(
         load_limits_of(engine),
-        [(0.0, 0.0, 0)],
-        "both reports are stale"
-    );
-    drop(engine.place(&request).expect("a placement"));
-    assert_eq!(
-        counted(engine, Some(-100)),
-        (1, 1),
-        "no counted worker, no room"
+        [(12.0, 20.0, 2)],
+        "the reports stand at any age"
     );
 
-    // With no workers counted, held bands have no room. A fresh report restores one worker here.
-    feed.publish(&queued(&[1]));
-    settle().await;
-    assert_eq!(load_limits_of(engine), [(1.0, 10.0, 1)]);
+    list[1].set_status(WorkerStatus::NotReady);
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        load_limits_of(engine),
+        [(3.0, 10.0, 1)],
+        "the upkeep counts a worker that is not ready no more"
+    );
     task.abort();
 }
 
@@ -1268,12 +1264,9 @@ fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     );
 }
 
-/// These cases stay within the report age limit.
 fn beside_a_load_limit_of_reports() -> PolicySpec {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
-    document.view.max_report_age_ms = Some(15_000);
-    document
+    beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits))
 }
 
 /// Returns whether the plain placement owed an event.

@@ -1,6 +1,4 @@
-//! [`Engine::builder`] fixes the stage table number and the view's load report age limit
-//! at the start of a build. The stages' report reader and the engine's rank decisions
-//! must use the same limit in milliseconds.
+//! [`Engine::builder`] fixes the stage table number at the start of a build.
 
 use std::sync::Arc;
 
@@ -12,7 +10,6 @@ use crate::{
 
 pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
-    max_report_age_ms: Option<u64>,
     /// One count per pair of send settings, in order of first use.
     sent_credits: Vec<Arc<DispatchCredit>>,
     /// In spec order alongside `profiles`. Index into `sent_credits` if a stage asked for a count.
@@ -22,21 +19,16 @@ pub(crate) struct EngineBuilder {
 }
 
 impl EngineBuilder {
-    fn new(max_report_age_ms: Option<u64>, stage_table: u64) -> Self {
+    fn new(stage_table: u64) -> Self {
         #[cfg(not(feature = "in-process"))]
         let _ = stage_table;
         Self {
             profiles: Vec::new(),
-            max_report_age_ms,
             sent_credits: Vec::new(),
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]
             stage_table,
         }
-    }
-
-    pub(crate) fn max_report_age_ms(&self) -> Option<u64> {
-        self.max_report_age_ms
     }
 
     /// Reuse the count for matching settings. The engine reports each counted send to
@@ -80,11 +72,10 @@ impl EngineBuilder {
 }
 
 impl Engine {
-    pub(crate) fn builder(max_report_age_ms: Option<u64>, stage_table: u64) -> EngineBuilder {
-        EngineBuilder::new(max_report_age_ms, stage_table)
+    pub(crate) fn builder(stage_table: u64) -> EngineBuilder {
+        EngineBuilder::new(stage_table)
     }
 
-    /// Rank decisions use the build's report age limit, if any. [`Self::new`] sets none.
     /// A spec build vouches for its stage table's pickers and scorers. A hand-built
     /// engine cannot infer picker kind or which scorers to skip from names alone
     /// ([`Self::made_by_a_catalog`], [`Self::leave_unasked`]).
@@ -98,7 +89,6 @@ impl Engine {
         needs: Needs,
     ) -> Self {
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
-        engine.max_report_age_ms = build.max_report_age_ms;
         engine.sent_credits = build.sent_credits;
         engine.count_sends();
         engine.made_by_a_catalog();

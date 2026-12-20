@@ -40,8 +40,8 @@ pub(super) fn count(cx: &Constraints<'_>) -> usize {
 }
 
 /// Scan in pool order, using every row if places are absent. Pairing uses this for open
-/// decodes, all-vetoed decode classes and prefill sheds. Outside rows must neither trigger
-/// a pass to lift a veto nor force a ranked decision to run a full pass on report age.
+/// decodes, all-vetoed decode classes and prefill sheds. Outside rows must not trigger
+/// a pass to lift a veto.
 pub(super) fn rows<'a>(
     candidates: &'a [Candidate],
     cx: &Constraints<'a>,

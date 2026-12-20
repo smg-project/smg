@@ -907,7 +907,6 @@ async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
             }),
             4,
         );
-        spec.view.max_report_age_ms = Some(15_000);
         spec.admissions
             .get_mut("batch")
             .expect("batch admission")
@@ -1277,7 +1276,6 @@ async fn auto_share_preemption_weights_reported_credit_by_one() {
         }),
         4,
     );
-    spec.view.max_report_age_ms = Some(15_000);
     // `0.0` encodes `share: auto` on `Admission::share`.
     spec.admissions
         .get_mut("batch")

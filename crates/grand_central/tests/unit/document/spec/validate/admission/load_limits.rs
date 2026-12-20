@@ -1,5 +1,5 @@
 //! A load limit: each field at its edge, the words that left the layout, the order of its roles,
-//! the report age it needs, and its place beside a scheduler.
+//! the signal age limit it needs, and its place beside a scheduler.
 
 use serde_json::json;
 
@@ -264,18 +264,6 @@ fn six_role_limits_fit_and_a_seventh_is_refused() {
     limits["encode"] = json!([two[0], two[1], two[0]]);
     let told = bad("admissions.held.load_limits", "7 load limits");
     assert_eq!(refused_field(&epd(&limits)), told);
-}
-
-#[test]
-fn a_report_limit_is_taken_with_or_without_an_age() {
-    let mut document = holding(reports_only());
-    for age in [None, Some(1)] {
-        document.view.max_report_age_ms = age;
-        assert!(
-            taken_where_built(&document, &StageRegistry::builtin()),
-            "{age:?}"
-        );
-    }
 }
 
 #[test]

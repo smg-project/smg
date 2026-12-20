@@ -557,7 +557,6 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
     let binding = &document.bindings[own];
     let mut written = Vec::new();
-    let mut gated = false;
     if let Some(held) = run.admission {
         // Encoder sends are not counted. An encoder limit reads reported queue depth instead.
         let plan = binding.plan.unwrap_or_default();
@@ -592,8 +591,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         let mut load_limits: Vec<_> = pools.iter().map(load_limit).collect();
         let load_limited = !run.elsewhere || run.elsewhere_encoders;
-        gated = plan == PlanName::Epd && load_limited;
-        if gated {
+        if plan == PlanName::Epd && load_limited {
             let encode = r#""encode":[{"limit":1e9,"metrics":[{"name":"load.queued"}]}]"#;
             load_limits.push(encode.to_owned());
         }
@@ -693,11 +691,6 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let limited = format!("{{{limits}}}");
         let limited = serde_json::from_str(&limited).expect("an admission");
         document.admissions.insert("limited".to_owned(), limited);
-    }
-    if gated {
-        // Report-based limits require an age bound. Default to the maximum, 1 ms short of
-        // an hour, so reports stay within it for the run.
-        document.view.max_report_age_ms.get_or_insert(3_599_999);
     }
 }
 

@@ -4333,7 +4333,6 @@ async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
 /// reads a worker's queue beside its sends. A ticket waits three tenths of
 /// a second at the longest.
 const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
-    "view":{"max_report_age_ms":15000},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"single":[{"limit":4,"metrics":[{"name":"load.queued"},{"name":"sent.requests"}]}]},

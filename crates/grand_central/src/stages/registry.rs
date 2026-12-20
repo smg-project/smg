@@ -222,11 +222,9 @@ impl StageBuild<'_> {
         profile_sent(self.sent, self.sent_settings)
     }
 
-    /// The view's reading of a row's load report, for a stage that reads
-    /// one: a report older than the document's `view.max_report_age_ms`
-    /// reads as none, as it does for the built-in stages. A stage that
-    /// reads `row.load` itself sees the report at any age. The value is
-    /// `Copy`, and asking for it makes nothing.
+    /// The reading of a row's load report, for a stage that reads one: the
+    /// report at any age, as a stage that reads `row.load` sees it. The
+    /// value is `Copy`, and asking for it makes nothing.
     pub fn load_report_reader(&self) -> LoadReportReader {
         self.reports
     }

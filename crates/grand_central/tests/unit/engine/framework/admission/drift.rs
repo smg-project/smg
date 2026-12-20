@@ -11,7 +11,7 @@ use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
 
 use super::{
     list, load_limit, look::putting_out, Admitted, LoadLimitRule, LoadLimits, Part, Worker,
-    DECODES, FIRST, MAX_AGE, MODEL,
+    DECODES, FIRST, MODEL,
 };
 use crate::{
     engine::{
@@ -196,8 +196,7 @@ impl Bed {
             ..SentSettings::default()
         };
         let remainder = Arc::new(DispatchCredit::new(floor));
-        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-        let mut admitted = Admitted::new(1, max_age);
+        let mut admitted = Admitted::new(1);
         admitted.admit(
             "batch",
             (i32::MIN, -1),

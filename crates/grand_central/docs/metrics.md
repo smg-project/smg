@@ -655,7 +655,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   It reads 0 under a load limit whose `limit` is not `load.max_running`.
 
 - `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` is the workers the load limit counts.
-  Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
+  Zero says that no worker is ready or holds a report, or that the encoders' pool has no list that holds a worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
   `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under a queue that ages.

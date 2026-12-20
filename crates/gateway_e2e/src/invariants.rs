@@ -41,7 +41,7 @@ const SAMPLED_ZERO_AT_REST: [&str; 2] = ["smg_scheduler_inflight", "smg_schedule
 const SCHEDULER_CLASSES: [&str; 4] = ["bulk", "default", "interactive", "system"];
 /// Load-limit use ratio: reads zero at rest for pure `sent.*` dispatch-credit limits.
 const LOAD_LIMIT_USE: &str = "smg_policy_admission_load_limit_use_ratio";
-/// Workers counted by a load limit: zero means stale reports, where use ratio reads 1.
+/// Workers counted by a load limit: where it counts none, the use ratio reads 1.
 const LOAD_LIMIT_WORKERS: &str = "smg_policy_admission_load_limit_workers";
 /// The gateway's answers by route and status, each counted once it has gone
 /// out in full, or as 499 once the client cut it.
@@ -513,7 +513,7 @@ pub fn credits_at_rest(credits: &[CreditLimit], page: &[Sample]) -> Vec<String> 
                 "nothing held at rest: the page shows no `{LOAD_LIMIT_WORKERS}` for {:?}",
                 row.labels
             )),
-            // With zero counted workers (stale reports), Grand Central writes use_ratio = 1.
+            // With zero counted workers, Grand Central writes use_ratio = 1.
             Some(workers) if workers.value == 0.0 => {}
             Some(_) if row.value != 0.0 => findings.push(format!(
                 "nothing held at rest: `{LOAD_LIMIT_USE}` {:?} reads {} once every request ended",

@@ -5,7 +5,6 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
-  max_report_age_ms: 30000
 admissions:
   worker_load:
     load_limits:

@@ -12,8 +12,6 @@ fn reading() -> InProcess {
     let limit = json!({ "single": [{ "limit": 64, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let batch = document.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(limit).expect("a load limit");
-    // A spec whose load limit reads a report states a report's oldest age.
-    document.view.max_report_age_ms = Some(15_000);
     holds(document)
 }
 

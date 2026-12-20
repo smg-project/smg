@@ -37,18 +37,12 @@ fn running_and_sent() -> Value {
     running_and_sent_of(2)
 }
 
-/// `document` whose reports stay fresh for a minute.
-fn fresh(mut document: PolicySpec) -> PolicySpec {
-    document.view.max_report_age_ms = Some(60_000);
-    document
-}
-
 fn holding_limit(number: u64, limit: u32) -> PolicySpec {
     let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]);
-    fresh(queued(
+    queued(
         holding(stock("round_robin"), number, running_and_sent_of(limit), 8),
         queues,
-    ))
+    )
 }
 
 /// A request right behind a pushed spec is judged on the last report. The
@@ -62,7 +56,7 @@ fn holding_limit(number: u64, limit: u32) -> PolicySpec {
 #[tokio::test(start_paused = true)]
 async fn a_request_right_behind_a_pushed_spec_is_judged_on_the_last_report() {
     // Two workers of two requests each: the load limit's ceiling is four.
-    let document = |number| fresh(holding(stock("round_robin"), number, running_and_sent(), 8));
+    let document = |number| holding(stock("round_robin"), number, running_and_sent(), 8);
     let engine = hosted(&document(1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -128,7 +122,7 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
     };
 
     // Two workers of two requests each: the load limit's ceiling is four.
-    let later = fresh(holding(stock("round_robin"), 2, running_and_sent(), 8));
+    let later = holding(stock("round_robin"), 2, running_and_sent(), 8);
     engine
         .apply(validated(&later))
         .expect("a number above the standing");
@@ -199,10 +193,7 @@ fn a_waiting_ticket_swept_aged_at_the_file_takes_reserved_headroom() {
             { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
             { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
         ]);
-        let mut doc = fresh(queued(
-            holding(stock("round_robin"), 1, load_limits, 4),
-            queues,
-        ));
+        let mut doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
         doc.bindings[0]
             .overload
             .get_or_insert_default()
@@ -360,10 +351,7 @@ fn closing_admission_after_for_ticket_preserves_an_aged_turns_reserved_headroom(
             { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
             { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
         ]);
-        let mut doc = fresh(queued(
-            holding(stock("round_robin"), 1, load_limits, 4),
-            queues,
-        ));
+        let mut doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
         doc.bindings[0]
             .overload
             .get_or_insert_default()
@@ -455,10 +443,7 @@ fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
         { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
         { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
     ]);
-    let mut doc = fresh(queued(
-        holding(stock("cache_aware"), 1, load_limits, 4),
-        queues,
-    ));
+    let mut doc = queued(holding(stock("cache_aware"), 1, load_limits, 4), queues);
     doc.bindings[0]
         .overload
         .get_or_insert_default()
@@ -574,10 +559,7 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
         { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
         { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
     ]);
-    let mut doc = fresh(queued(
-        holding(hashed_document(None), 1, load_limits, 4),
-        queues,
-    ));
+    let mut doc = queued(holding(hashed_document(None), 1, load_limits, 4), queues);
     doc.bindings[0]
         .overload
         .get_or_insert_default()

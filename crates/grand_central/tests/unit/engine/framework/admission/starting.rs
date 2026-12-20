@@ -1,5 +1,5 @@
-//! A worker starts idle: counted until that record is stale, with each send
-//! counted until an engine report states it.
+//! A worker starts idle and counted, with each send counted until an engine
+//! report states it.
 
 use axum::{routing::get, Json, Router};
 use smg_worker::{
@@ -116,9 +116,9 @@ async fn an_answer_omitting_a_pinned_rank_withdraws_its_start_from_every_pool() 
 }
 
 /// Ready before the monitor starts or after, the worker is counted idle by
-/// its starting record until that record is stale.
+/// its starting record.
 #[tokio::test]
-async fn a_ready_worker_starts_idle_and_counts_until_that_record_is_stale() {
+async fn a_ready_worker_starts_idle_and_counts() {
     let fields = [
         LoadField::Running,
         LoadField::Queued,
@@ -156,10 +156,6 @@ async fn a_ready_worker_starts_idle_and_counts_until_that_record_is_stale() {
         assert_eq!(room.first(), (0.0, 4.0, 1), "counted idle, {case}");
         let judged = || judge(&room.load_limits, &request(-100));
         assert_eq!(judged(), Some(Judged::Passed), "{case}");
-        let stale = start + MAX_AGE + Duration::from_secs(1);
-        room.admitted.swept(&room.clock, stale);
-        assert_eq!(room.first(), (0.0, 0.0, 0), "stale, {case}");
-        assert_eq!(judged(), Some(Judged::WouldHold), "{case}");
         monitor.stop().await;
     }
 }

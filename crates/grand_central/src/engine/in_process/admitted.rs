@@ -1352,8 +1352,8 @@ impl InProcess {
     }
 
     /// The load limits' part of the upkeep at `now`: every worker's part is
-    /// restated, so a worker whose report grew stale, one that turned not
-    /// ready and one that no standing list names are counted no more.
+    /// restated, so a worker whose signal's value aged out, one that turned
+    /// not ready and one that no standing list names are counted no more.
     /// The limits' part follows it: each limit drops the counters that
     /// have filled again, and says once why it passed a request uncounted.
     ///

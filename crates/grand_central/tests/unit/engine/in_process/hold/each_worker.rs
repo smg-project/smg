@@ -1,11 +1,11 @@
 //! Role limits steer placement. Those that count sends can also hold requests.
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
 
 use super::*;
-use crate::engine::in_process::task::tests::{asks, monitor, publish_reports, settle, spawned};
+use crate::engine::in_process::task::tests::{monitor, publish_reports, settle, spawned};
 
 /// One report a worker, under the worker's address.
 type Reports = HashMap<String, WorkerLoadResponse>;
@@ -25,16 +25,10 @@ fn limit(limit: u64, metrics: &[&str]) -> Value {
     json!({ "limit": limit, "metrics": metrics, "reopen_at_percent": 100 })
 }
 
-/// `document` whose reports stay fresh for a minute.
-fn fresh(mut document: PolicySpec) -> PolicySpec {
-    document.view.max_report_age_ms = Some(60_000);
-    document
-}
-
 /// The engine of the preset `round_robin` under an admission that holds
 /// every priority under zero, with `load_limits` and room for 8 tickets.
 fn engine_of(load_limits: Value) -> &'static InProcess {
-    hosted(&fresh(holding(stock("round_robin"), 1, load_limits, 8)))
+    hosted(&holding(stock("round_robin"), 1, load_limits, 8))
 }
 
 /// One report a worker of the list, sampled now: `report` makes the one of
@@ -105,7 +99,7 @@ fn arrived_at_once<R>(
 /// Prime the list, then give up the first placement before any arrivals.
 fn roomy(workers: usize, capacity: u64) -> (&'static InProcess, PublishedList) {
     let load_limits = single(&[limit(capacity, &["sent.requests"])]);
-    let engine = hosted(&fresh(holding(stock("round_robin"), 1, load_limits, 1)));
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
     let members = PublishedList::new(pool(workers));
     let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
     drop(engine.place(&request).expect("a worker has room"));
@@ -113,7 +107,7 @@ fn roomy(workers: usize, capacity: u64) -> (&'static InProcess, PublishedList) {
 }
 
 fn picks(name: &str, limits: &[Value], loads: &Reports, priority: i32, count: u32) -> Vec<u32> {
-    let mut document = fresh(holding(stock(name), 1, single(limits), 8));
+    let mut document = holding(stock(name), 1, single(limits), 8);
     let admission = document.admissions.get_mut("batch").expect("admission");
     let scheduled = admission
         .load_limits_listed()
@@ -163,29 +157,6 @@ fn capacity_is_read_above_the_last_queue_band() {
     let limits = [limit(3, &["load.queued", "sent.requests"])];
     let loads = stating_queued(&[3, 2]);
     assert_eq!(picks("round_robin", &limits, &loads, 1, 2), [0, 2]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_decision_expires_only_the_older_sample_between_sweeps() {
-    let engine = engine_of(single(&[limit(3, &["load.queued", "sent.requests"])]));
-    let members = PublishedList::new(pool(2));
-    let mut loads = stating_queued(&[1, 2]);
-    let start = tokio::time::Instant::now().into_std();
-    loads.get_mut(&url(1)).expect("second worker").sampled_at =
-        Some(start + Duration::from_secs(1));
-    let (_feed, channel) = monitor(&loads);
-    let request = asks(1, &members, Some(Arc::clone(&channel.borrow())));
-    let end = start + Duration::from_secs(60);
-    let decide = |at| {
-        let answer = engine.decide_at(&request, || at).expect("a decision");
-        let (outcome, _) = answer.whole().expect("a decision over the pool");
-        let pick = outcome.decision.pick().expect("a pick");
-        pick.targets.first().expect("a target").position
-    };
-    decide(end);
-    assert_eq!(held(engine).0, [3.0]);
-    assert_eq!(decide(end + Duration::from_micros(1)), 1);
-    assert_eq!(held(engine).0, [2.0]);
 }
 
 #[test]
@@ -491,7 +462,7 @@ async fn an_arrival_waits_while_a_turn_is_out_for_the_one_worker_with_room() {
     ]);
     let load_limits = single(&[limit(8, &["load.queued", "sent.requests"])]);
     let document = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
-    let engine = hosted(&fresh(document));
+    let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let (feed, channel) = monitor(&stating_queued(&[8, 8]));

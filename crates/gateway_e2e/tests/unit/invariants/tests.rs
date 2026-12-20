@@ -463,7 +463,7 @@ fn pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale() {
     ];
     assert!(credits_at_rest(&credits, &zero_page).is_empty());
 
-    // Zero counted workers (stale reports) intentionally renders use_ratio = 1.
+    // Zero counted workers intentionally renders use_ratio = 1.
     let stale_page = [
         sample(LOAD_LIMIT_USE, &labels, 1.0),
         sample(LOAD_LIMIT_WORKERS, &labels, 0.0),

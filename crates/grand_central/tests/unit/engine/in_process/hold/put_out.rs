@@ -282,9 +282,7 @@ fn an_arrival_puts_nobody_out_whose_end_leaves_the_ceiling_reached() {
             "reopen_at_percent": 100,
         }],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    // A spec whose load limit reads a report states a report's oldest age.
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1473,8 +1471,7 @@ fn an_arrival_is_held_under_no_load_limit_whose_report_its_host_never_hears() {
     let load_limits = json!({
         "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     engine.asks_a_controller();
     let members = PublishedList::new(pool(2));

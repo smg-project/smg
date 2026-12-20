@@ -16,12 +16,10 @@ fn reading() -> serde_json::Value {
     json!({ "single": [{ "limit": 64, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] })
 }
 
-/// A limit that reads reports requires a maximum report age.
 fn limited(mode: &str, load_limits: serde_json::Value) -> PolicySpec {
     let mut document = admitting(mode);
     let batch = document.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(load_limits).expect("load limits");
-    document.view.max_report_age_ms = Some(15_000);
     document
 }
 

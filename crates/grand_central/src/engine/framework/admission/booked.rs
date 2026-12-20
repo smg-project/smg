@@ -135,7 +135,7 @@ impl LoadLimits {
 
     /// Whether a pool the load limits read holds no worker at all: its lists
     /// stand empty, or the last one that stood did. A pool whose workers
-    /// stand and are not counted, their reports stale, is staffed. So is
+    /// stand and are not counted, their reports missing, is staffed. So is
     /// a pool between two lists of its host, by the count its last list
     /// left ([`Self::unlisted`]). The file of tickets asks this word, of a
     /// pair's two pools alone: the encoders' pool gives no ticket its

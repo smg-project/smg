@@ -72,15 +72,13 @@ impl Held {
         &mut self,
         key: Key,
         now: u64,
-        age: u64,
         columns: &[SignalColumn],
         changed: bool,
     ) -> (u64, bool) {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return (self.valid_through, false);
         }
-        let reopened = self.restate(key, now, age, true);
-        let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
+        let reopened = self.restate(key, now, true);
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -89,11 +87,7 @@ impl Held {
                     .saturating_add(column.max_age_micros()?),
             )
         });
-        self.valid_through = ends
-            .chain(report)
-            .filter(|&end| end >= now)
-            .min()
-            .unwrap_or(u64::MAX);
+        self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
         (self.valid_through, reopened)
     }
 }

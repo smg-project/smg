@@ -29,8 +29,8 @@
 //!   fills only an empty history. Reports and withdrawals supersede it.
 //!   A failed fetch or registry rebuild preserves the publication and
 //!   sample time. A stop clears them for the next run.
-//! - **A failed fetch retires the live row.** Admission judges the retained
-//!   report's age itself. Scoring ([`LoadSnapshot::report_or_kept_for_worker`])
+//! - **A failed fetch retires the live row.** Admission reads the retained
+//!   report at any age. Scoring ([`LoadSnapshot::report_or_kept_for_worker`])
 //!   checks the worker object that produced the report and keeps it only for
 //!   running or waiting work, until the worker answers or leaves, a rebuild
 //!   resets scoring or a tick finds it 30 seconds old.

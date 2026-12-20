@@ -802,8 +802,8 @@ fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_ane
     let anew = format!(r#""profiles":{{"p":{{"filter":["healthy"],{named}}}}}"#);
     let elsewhere = format!(r#""profiles":{{"q":{{{named}}}}}"#);
     let unnamed = r#""profiles":{"p":{"pick":"round-robin"}}"#.to_owned();
-    // Another `view.max_report_age_ms`, or a `signals` block, keeps no profile whatever its text.
-    let viewed = format!(r#""view":{{"max_report_age_ms":5000}},{first}"#);
+    // Another `view.max_block_hashes`, or a `signals` block, keeps no profile whatever its text.
+    let viewed = format!(r#""view":{{"max_block_hashes":512}},{first}"#);
     let signalled = format!(r#""signals":{{"free":{{"unit":"blocks"}}}},{first}"#);
     // An apply that names the plugin in no profile ends its hearing of this lease; naming it again
     // does not take the lease up.

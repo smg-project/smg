@@ -48,14 +48,12 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
 }
 
 /// A built-in stage that reads a load report is made under the age limit
-/// that the build's reading holds (`StageInputs::reports`), and the view's
-/// own field is not asked. Under a view that states no limit, a reading
+/// that the build's reading holds (`StageInputs::reports`). A reading
 /// with one makes a scorer and a `has-room` filter that take a report
 /// older than it as no report; a reading with none makes them read it.
 #[test]
 fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
     let spec = spec_with_score(r#"{"resident-work":{"request_tokens":0}}"#);
-    assert_eq!(spec.view.max_report_age_ms, None);
     let catalog = StageRegistry::builtin();
     let facts = RequestFacts {
         now_micros: 5_000_000,

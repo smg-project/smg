@@ -217,32 +217,6 @@ fn a_report_sampled_sooner_than_the_profiles_delay_leaves_a_sends_charge() {
 }
 
 #[test]
-fn a_report_past_the_age_limit_still_ends_the_sends_before_it() {
-    const NOW: u64 = SENT_AT + 2_000_000;
-    let mut spec =
-        document("terms: {load.running: 5, sent.requests: 100}, unreported: missing-as-zero");
-    spec.view.max_report_age_ms = Some(1_000);
-    let engine = spec
-        .validate()
-        .expect("a least-cost profile under an age limit");
-    // The first two reports are too old for the terms: their running
-    // requests add nothing. The first was sampled ahead of its row's send
-    // and the second behind it.
-    let mut rows = reports([(7, 0), (7, 0), (10, 0)]);
-    rows[0].load_sampled_at_micros = SENT_AT - 1;
-    rows[1].load_sampled_at_micros = SENT_AT + 1;
-    rows[2].load_sampled_at_micros = NOW;
-    for sent in [0, 1] {
-        send(&engine, &rows[sent], 317);
-    }
-    // The costs are 100, 0 and 50.
-    assert_eq!(
-        scores_at(&engine, &rows, NOW),
-        [(2, 1.0), (3, 0.5), (1, 0.0)]
-    );
-}
-
-#[test]
 fn the_profiles_time_limit_ends_a_charge_with_no_report() {
     let mut spec = document("terms: {candidate.in_flight: 1, sent.requests: 1000}");
     spec.profiles.get_mut("p").expect("the profile").sent_ttl_ms = Some(43);
@@ -644,63 +618,23 @@ fn zero_waiting_tokens_beside_a_queue_are_a_missing_value() {
     );
 }
 
-/// A report past the document's age limit is no report to this scorer: its
-/// row is costed as an unreported one. A report at the limit is read.
+/// A report an hour old is read as it stands: the rows cost 35, 65 and 95.
+/// Unread, the second row would cost the least reported cost and its three
+/// requests in flight at 5 each, 50.
 #[test]
-fn a_report_past_the_documents_age_limit_costs_as_no_report() {
-    const NOW: u64 = 9_000_000;
-    const LIMIT_MS: u64 = 1_000;
-    let mut spec =
-        document("terms: {load.running: 5}, unreported: {over-least: {request_cost: 5}}");
-    spec.view.max_report_age_ms = Some(LIMIT_MS);
-    let engine = spec.validate().expect("a least-cost profile under a limit");
-    let mut facts = RequestFacts::default();
-    facts.now_micros = NOW;
-    let scored = |rows: &[Candidate]| {
-        let mut pool = PoolFacts::default();
-        pool.pool_size = rows.len() as u32;
-        let mut scratch = Scratch::new();
-        let pick = *engine
-            .decide(&facts, &pool, rows, &Constraints::default(), &mut scratch)
-            .pick()
-            .expect("the rows route");
-        pick.trace.top[..usize::from(pick.trace.top_len)]
-            .iter()
-            .map(|&(id, score)| (id.0, score))
-            .collect::<Vec<_>>()
-    };
-    // Read, the rows cost 35, 65 and 95.
+fn a_report_is_read_at_any_age() {
+    const NOW: u64 = 3_600_000_000;
+    let engine = engine("terms: {load.running: 5}, unreported: {over-least: {request_cost: 5}}");
     let mut rows = reports([(7, 0), (13, 0), (19, 0)]);
     for row in &mut rows {
         row.load_sampled_at_micros = NOW;
     }
     rows[1].in_flight = 3;
-    rows[1].load_sampled_at_micros = NOW - LIMIT_MS * 1_000;
+    rows[1].load_sampled_at_micros = 0;
     assert_eq!(
-        scored(&rows),
-        [(1, 1.0), (2, 0.5), (3, 0.0)],
-        "at the limit"
+        scores_at(&engine, &rows, NOW),
+        [(1, 1.0), (2, 0.5), (3, 0.0)]
     );
-    // A microsecond older, the second row has no report: it costs the
-    // least reported cost and its three requests in flight at 5 each, 50.
-    rows[1].load_sampled_at_micros -= 1;
-    assert_eq!(scored(&rows), [(1, 1.0), (2, 0.75), (3, 0.0)], "past it");
-    // With no limit the same report is read whatever its age.
-    spec.view.max_report_age_ms = None;
-    let unlimited = spec.validate().expect("a least-cost profile");
-    let mut pool = PoolFacts::default();
-    pool.pool_size = rows.len() as u32;
-    let pick = *unlimited
-        .decide(
-            &facts,
-            &pool,
-            &rows,
-            &Constraints::default(),
-            &mut Scratch::new(),
-        )
-        .pick()
-        .expect("the rows route");
-    assert_eq!(pick.trace.top[1], (WorkerId(2), 0.5), "no limit");
 }
 
 #[test]

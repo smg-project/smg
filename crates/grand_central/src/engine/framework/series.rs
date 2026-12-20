@@ -61,7 +61,7 @@ const LOAD_LIMIT_USE: Family = Family {
 const LOAD_LIMIT_WORKERS: Family = Family {
     name: "smg_policy_admission_load_limit_workers",
     kind: "gauge",
-    help: "The workers a load limit counts. Zero says its reports are stale.",
+    help: "The workers a load limit counts. Zero says that no ready worker holds the report or the signal value it reads.",
 };
 /// Among workers the limit counts, include those missing a running window the limit reads.
 const LOAD_LIMIT_WITHOUT_WINDOW: Family = Family {

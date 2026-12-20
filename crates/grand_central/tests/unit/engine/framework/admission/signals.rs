@@ -72,31 +72,6 @@ fn told(room: &Room) -> Vec<(f64, f64, u32)> {
 }
 
 #[test]
-fn a_missed_poll_keeps_the_sample_until_it_expires() {
-    let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
-    let room = room(vec![rule], 2);
-    let start = Instant::now();
-    let loads = room.loads(&[(0, 0), (1, 4)], start);
-    room.staffed(&loads, start);
-    let end = start + MAX_AGE;
-    let tick = Duration::from_micros(1);
-    room.admitted.reported(&loads, &room.clock, end - 2 * tick);
-    for now in [end - tick, end] {
-        room.admitted.refresh(&room.clock, now);
-        assert_eq!(room.first(), (4.0, 8.0, 2));
-        assert!(!room.overloaded(0) && room.overloaded(1));
-    }
-    room.admitted.refresh(&room.clock, end + tick);
-    assert_eq!(room.first(), (0.0, 0.0, 0));
-    assert!(room.overloaded(0) && room.overloaded(1));
-    let fresh = end + 2 * tick;
-    let loads = room.loads(&[(0, 0), (1, 3)], fresh);
-    room.admitted.reported(&loads, &room.clock, fresh);
-    assert!(!room.overloaded(0));
-    assert!(room.overloaded(1), "still over the reopen mark of two");
-}
-
-#[test]
 fn a_controller_takes_over_named_signals_even_if_a_local_poll_finishes_late() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
@@ -172,7 +147,7 @@ fn a_signals_value_under_zero_reads_as_zero_in_a_load_limits_sum() {
     assert_eq!(told(&room), [(42.0, 200.0, 2)]);
 }
 
-/// The queue-only limit counts the worker while its report is fresh, even after the signal expires.
+/// The queue-only limit counts the worker by its report, even after the signal expires.
 #[test]
 fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() {
     let rules = vec![
@@ -218,7 +193,7 @@ fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() 
     assert_eq!(
         told(&room),
         [(3.0, 30.0, 3), (0.0, 0.0, 0)],
-        "the report is fresh by the view's age, and the value has ended"
+        "the report still counts, and the value has ended"
     );
 }
 

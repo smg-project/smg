@@ -41,15 +41,12 @@ fn gated() -> Value {
 }
 
 fn gating() -> &'static InProcess {
-    let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
-    admitting(document, gated())
+    admitting(by_turns(), gated())
 }
 
 /// Only `model-b` uses the admission. The stock binding has no encoder load limit.
 fn gating_another_model() -> &'static InProcess {
     let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
     let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
@@ -93,7 +90,6 @@ fn sent<'a>(
 #[test]
 fn each_side_uses_both_limits_of_its_own_pool() {
     let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
     for profile in document.profiles.values_mut() {
         profile.filter = vec!["healthy".into(), "has-capacity".into()];
     }

@@ -118,9 +118,7 @@ pub(super) fn admitted_of(
     host: HostShare,
     deferred: &mut Deferred,
 ) -> Result<Option<Admitted>, SpecError> {
-    let max_age = spec.view.max_report_age_ms;
-    let max_age_micros = max_age.map_or(u64::MAX, |ms| ms.saturating_mul(1000));
-    let mut admitted = Admitted::new(spec.bindings.len(), max_age_micros);
+    let mut admitted = Admitted::new(spec.bindings.len());
     let (mut any, mut reads) = (false, false);
     for (name, admission) in &spec.admissions {
         let bindings = spec.bindings.iter().enumerate();

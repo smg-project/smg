@@ -55,8 +55,7 @@ pub(crate) fn holding_spec(wait_ms: u32, pair: bool) -> PolicySpec {
 }
 
 /// [`holding_spec`], whose load limit reads a worker's queue beside its sends where `by_report`
-/// says so, under an age limit of its reports. Where no report comes such a load limit is
-/// crossed: a request it holds gets no turn.
+/// says so. Where no report comes such a load limit is crossed: a request it holds gets no turn.
 pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> PolicySpec {
     let (pool, plan) = if pair {
         (
@@ -66,16 +65,13 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     } else {
         ("single", r#""profile":"p""#)
     };
-    let (view, used) = if by_report {
-        (
-            r#""view":{"max_report_age_ms":15000},"#,
-            r#"{"name":"load.queued"},{"name":"sent.requests"}"#,
-        )
+    let used = if by_report {
+        r#"{"name":"load.queued"},{"name":"sent.requests"}"#
     } else {
-        ("", r#"{"name":"sent.requests"}"#)
+        r#"{"name":"sent.requests"}"#
     };
     let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "tenants":{{"*":{{"max_priority":100}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{

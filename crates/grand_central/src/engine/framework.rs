@@ -52,8 +52,8 @@ use crate::{
         masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionPins, SessionRule, SessionTable, SessionVerdict},
         view::{
-            mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
-            PoolFacts, RequestFacts, Session, WorkerId,
+            mean_in_flight, AffinityRows, Candidate, Constraints, Phase, PoolFacts, RequestFacts,
+            Session, WorkerId,
         },
         warm_up::WarmUpRule,
     },
@@ -2662,9 +2662,8 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-        cutoff: LoadReportCutoff,
     ) -> (f32, bool) {
-        join_named(facts, named, candidates, keep, &mut self.kept, cutoff)
+        join_named(facts, named, candidates, keep, &mut self.kept)
     }
 
     /// [`Self::join_named`] for a host that may ask to be asked again
@@ -2676,9 +2675,8 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-        cutoff: LoadReportCutoff,
     ) -> Option<(f32, bool)> {
-        join_or_none(facts, named, candidates, keep, &mut self.kept, cutoff)
+        join_or_none(facts, named, candidates, keep, &mut self.kept)
     }
 
     /// The rows kept that `keep` keeps, by their numbers: the others leave.
@@ -5625,7 +5623,7 @@ fn run_whole_behind_draw(
 /// The whole pass of a caller that reads the decision's first target and
 /// no other (`Scratch::first_alone`). It is answered by rank at any pool
 /// size, where the profile's ranks may put rows in front and every row
-/// holds a report ([`reports_stand`]), as the ranked pass asks from its
+/// holds a report ([`PoolFacts::reported`]), as the ranked pass asks from its
 /// floor up ([`RANK_FROM`]): the scoring half asks the stages by rank
 /// behind either filter half ([`rank_survivors`]), and one row in front is
 /// its answer. Under any other profile, and over a pool with a row that
@@ -5645,9 +5643,7 @@ fn run_whole_first(
     buf: &mut Buffers,
 ) -> Decision {
     let at = usize::from(index);
-    let by_rank = engine.marks[at].ranked()
-        && engine.orders[at].fronts != 0
-        && reports_stand(engine, facts, pool, set.candidates, cx);
+    let by_rank = engine.marks[at].ranked() && engine.orders[at].fronts != 0 && pool.reported;
     whole_pass(engine, index, facts, pool, set, cx, buf, by_rank)
 }
 
@@ -6002,7 +5998,6 @@ fn drawn_spill_load(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     kept: &[u32],
-    cutoff: LoadReportCutoff,
     has_holders: bool,
 ) -> (f32, bool) {
     if !has_holders {
@@ -6014,7 +6009,7 @@ fn drawn_spill_load(
         let row = &candidates[i as usize];
         let local = facts.in_flight(row);
         sum += u64::from(local);
-        idle |= !idle && local == 0 && cutoff.load(row).is_some_and(|load| load.queue_idle());
+        idle |= !idle && local == 0 && row.load.as_ref().is_some_and(|load| load.queue_idle());
     }
     (sum as f32 / kept.len().max(1) as f32, idle)
 }
@@ -6025,9 +6020,8 @@ fn join_named(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-    cutoff: LoadReportCutoff,
 ) -> (f32, bool) {
-    let loads = drawn_spill_load(facts, candidates, kept, cutoff, !named.holders.is_empty());
+    let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
         if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
@@ -6053,9 +6047,8 @@ fn join_or_none(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-    cutoff: LoadReportCutoff,
 ) -> Option<(f32, bool)> {
-    let loads = drawn_spill_load(facts, candidates, kept, cutoff, !named.holders.is_empty());
+    let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let drawn = kept.len();
     for holder in named.holders {
         let row = holder.row;
@@ -6156,10 +6149,6 @@ fn taken_up(
 /// target handed out: the filters kept no holder of a full naming. The
 /// word is a parameter of the type, so the order of any other draw is the
 /// code it was.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the draw's inputs and buffers plus the cutoff shared with the scorers"
-)]
 #[inline(never)]
 fn order_joined<const AGAIN: bool>(
     profile: Planned<'_>,
@@ -6169,15 +6158,14 @@ fn order_joined<const AGAIN: bool>(
     keep: &mut dyn FnMut(&Candidate) -> bool,
     buf: &mut Buffers,
     out: &mut Targets,
-    cutoff: LoadReportCutoff,
 ) {
     let (mean, drawn_idle_peer) = if AGAIN {
-        let Some(loads) = buf.join_or_none(after, &named, candidates, keep, cutoff) else {
+        let Some(loads) = buf.join_or_none(after, &named, candidates, keep) else {
             return;
         };
         loads
     } else {
-        buf.join_named(after, &named, candidates, keep, cutoff)
+        buf.join_named(after, &named, candidates, keep)
     };
     let joined = RequestFacts {
         named: Some(AffinityRows {
@@ -6410,11 +6398,6 @@ fn run_drawn(
                     &mut keep,
                     buf,
                     &mut targets,
-                    engine
-                        .max_report_age_ms
-                        .map_or(LoadReportCutoff::ANY_AGE, |ms| {
-                            LoadReportCutoff::new(after.now_micros, ms)
-                        }),
                 );
             }
             _ => {
@@ -7319,11 +7302,6 @@ fn run_drawn_written<const AGAIN: bool>(
                     &mut keep,
                     buf,
                     &mut targets,
-                    engine
-                        .max_report_age_ms
-                        .map_or(LoadReportCutoff::ANY_AGE, |ms| {
-                            LoadReportCutoff::new(after.now_micros, ms)
-                        }),
                 );
             }
             // No row named joins this picker's draw, so no filter is asked
@@ -8705,10 +8683,6 @@ pub struct Engine {
     /// ([`Self::ring_profiles_by`]), in one test and no load ahead of it.
     #[cfg(feature = "in-process")]
     asks_ring_by_request: bool,
-    /// The age limit of load reports a decision by rank checks a report
-    /// by: the limit its document's build started under
-    /// ([`Engine::built`]), and none for an engine made in code.
-    max_report_age_ms: Option<u64>,
     /// The stages that keep a number of the reports
     /// ([`Lifecycle::keeps_loads`]), each by its place: listed once at the
     /// build, so a publication asks no stage whether it keeps them.
@@ -10969,7 +10943,6 @@ impl Engine {
             host_holds: false,
             #[cfg(feature = "in-process")]
             asks_ring_by_request: false,
-            max_report_age_ms: None,
             keepers,
             takers,
             sent_credits: Vec::new(),
@@ -14525,14 +14498,13 @@ impl Engine {
     /// alone.
     ///
     /// Every pass of [`Self::decide`] over such a request opens its set
-    /// with the places, and its two looks at the list read the rows at the
-    /// places and no other ([`places::rows`]). The rule for a list a hard
+    /// with the places, and its look at the list reads the rows at the
+    /// places and no other ([`places::rows`]): the rule for a list a hard
     /// filter leaves nobody of asks whether a row is over its thresholds
-    /// and whether one is doubted ([`vetoed::emptied`]). A decision is
-    /// taken by rank where every report is current ([`reports_stand`]). So
-    /// neither look reads a row at no place. A filter of a host is handed
-    /// the whole list and may read any row of it: under a profile that
-    /// holds one, every record is written.
+    /// and whether one is doubted ([`vetoed::emptied`]). So it reads no
+    /// row at no place. A filter of a host is handed the whole list and
+    /// may read any row of it: under a profile that holds one, every
+    /// record is written.
     #[cfg(feature = "in-process")]
     pub(crate) fn folds(&self, drawn: Drawn) -> bool {
         self.row_tests[usize::from(drawn.index)].is_some()
@@ -15236,9 +15208,8 @@ impl Engine {
                 // load stage costs a row without one from its reporting peers,
                 // so of one in front it would say that it must be asked whole,
                 // after the ranks were read: a pool not said to hold none is
-                // asked whole at once. A configured age limit can make a
-                // reported row use that same path.
-                if marks.ranked() && reports_stand(self, facts, pool, candidates, cx) {
+                // asked whole at once.
+                if marks.ranked() && pool.reported {
                     return run_ranked(self, index, facts, pool, set, cx, buf);
                 }
             }
@@ -15504,7 +15475,7 @@ impl Engine {
             {
                 return Some(run_drawn(self, index, facts, pool, set, cx, buf));
             }
-            if marks.ranked() && reports_stand(self, facts, pool, candidates, cx) {
+            if marks.ranked() && pool.reported {
                 return Some(run_ranked(self, index, facts, pool, set, cx, buf));
             }
         }
@@ -15827,7 +15798,7 @@ impl Engine {
     ) -> Decision {
         if self.marks[usize::from(index)].ranked()
             && set.candidates.len() >= DRAW_FROM
-            && reports_stand(self, facts, pool, set.candidates, cx)
+            && pool.reported
         {
             return run_ranked(self, index, facts, pool, set, cx, buf);
         }
@@ -16837,44 +16808,6 @@ impl Engine {
         }
         decision
     }
-}
-
-/// Whether a profile's ranks may be asked ahead of its load stage over
-/// `pool`: the host says that every row holds a report
-/// ([`PoolFacts::reported`]), and a current one where the engine holds an
-/// age limit. The load stage costs a row without one from its reporting
-/// peers: of such a row in front it would say that it must be asked whole,
-/// after the ranks were read. One test for the ranked pass from its floor
-/// up ([`run_ranked`]) and for the whole pass of a caller that reads the
-/// first target alone ([`run_whole_first`]).
-///
-/// The age is read of the rows the request may take ([`places::rows`]):
-/// the pass by rank opens its set with the places a request is held to,
-/// and reads no row at no place. So an old report there sends no such
-/// request to the whole pass.
-#[inline(always)]
-fn reports_stand(
-    engine: &Engine,
-    facts: &RequestFacts<'_>,
-    pool: &PoolFacts<'_>,
-    candidates: &[Candidate],
-    cx: &Constraints<'_>,
-) -> bool {
-    pool.reported
-        && engine
-            .max_report_age_ms
-            .is_none_or(|max_age| all_reports_current(candidates, cx, facts.now_micros, max_age))
-}
-
-#[inline(never)]
-fn all_reports_current(
-    candidates: &[Candidate],
-    cx: &Constraints<'_>,
-    now_micros: u64,
-    max_age_ms: u64,
-) -> bool {
-    let cutoff = LoadReportCutoff::new(now_micros, max_age_ms);
-    places::rows(candidates, cx).all(|row| cutoff.load(row).is_some())
 }
 
 #[cfg(test)]
