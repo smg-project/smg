@@ -187,6 +187,8 @@ impl KvEventMonitor {
         outcome
     }
 
+    /// Run a live batch through its rank's cursor and apply it. Sets `degraded_changed`
+    /// wherever a published degraded count can move; the caller republishes the gauge once.
     #[expect(clippy::too_many_arguments, reason = "hot-path plumbing, not state")]
     fn admit_live_batch(
         batch: &KvEventBatch,
