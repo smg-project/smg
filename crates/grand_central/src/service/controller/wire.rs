@@ -377,7 +377,7 @@ impl Checked {
             decode_ring_positions: None,
             // A host older than the field states nothing: its frame reads false.
             session_key_from_rid: facts.session_key_from_rid,
-            held_blocks: 0,
+            held_tokens: 0,
             decode_kv: None,
         }
     }

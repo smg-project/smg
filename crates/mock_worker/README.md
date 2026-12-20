@@ -318,10 +318,11 @@ experiments against it transfer to engines:
 
 - **pass loop** — every pass has a token budget (`--max-batched-tokens`, 8192)
   and a sequence cap (`--max-running`, 256). Running requests go first, each
-  taking one decode token or a prefill chunk; then the queue is admitted FCFS
-  while budget and KV room remain. A queued request whose client has gone (its
-  stream closed with no abort) leaves the queue at the next pass, without a
-  prefill, as a running one does. With `--prefill-first true` (SGLang) a pass
+  taking one decode token or a prefill chunk; then, unless a running request
+  was preempted in this pass (matching vLLM's scheduler), the queue is admitted
+  FCFS while budget and KV room remain. A queued request whose client has gone
+  (its stream closed with no abort) leaves the queue at the next pass, without
+  a prefill, as a running one does. With `--prefill-first true` (SGLang) a pass
   that contains prefill runs prefill only.
 - **block-level KV pool** — `--kv-blocks`/`--kv-tokens` physical blocks of
   `--block-size` tokens, keyed by content hash with reference counts; idle
@@ -427,8 +428,9 @@ cargo run --release -p mock-worker -- \
 ```
 
 `--timing fit:<path>` replaces the uncalibrated polynomials with a hardware
-calibration the GPU harness writes. Prefill comes either from a measured
-point table (`prefill_table_ms: [[tokens, ms], ...]`, or the harness's
+calibration written by the [`calibrate`](#calibrating-timing) binary (or any
+JSON in the same layout). Prefill comes either from a measured
+point table (`prefill_table_ms: [[tokens, ms], ...]`, or the map form
 `prefill_points_ms: {"<tokens>": {"median_ms": ..}}`), interpolated linearly
 and extrapolated with the last slope, together with a pass-total form for
 batched prefills (`prefill_pass_ms: {"intercept_ms", "ms_per_token"}`, from a
@@ -1286,3 +1288,22 @@ pause and resume, a cache reset) and sampling the gateway's `/metrics` once a
 minute. The memory reading that matters is the gateway allocator's live bytes
 at idle, hour over hour; its RSS shows how much the allocator keeps, not what
 is live.
+
+## Calibrating timing
+
+The `calibrate` binary (`cargo run --release -p mock-worker --bin calibrate`)
+measures an OpenAI-compatible streaming endpoint and writes a calibration JSON
+that `mock-worker --engine realistic --timing fit:<path>` loads. For each
+length in `--lengths`, it sends `--repeats` sequential streaming requests with
+unique prompts (no prefix hit) and `max_tokens: 1`, recording the endpoint's
+reported uncached prompt tokens (`prompt_tokens - cached_tokens` from `usage`,
+falling back to the requested length with a stderr note when a stream carries no
+`usage`) and median TTFT into `prefill_table_ms`, together with the default
+decode polynomial (and `--kv-capacity-tokens` when given).
+
+```bash
+target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \
+  --lengths 128,512,1024,4096 --repeats 3 --out /tmp/calibration.json
+target/release/mock-worker --engine realistic --http-base-port 9001 --http-count 1 \
+  --timing fit:/tmp/calibration.json
+```
