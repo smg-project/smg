@@ -1070,14 +1070,15 @@ where
             ExtractStart::Plain(axum::RequestExt::into_limited_body(decoded))
         }
         Ok(decoded) => cold_non_plain_json::<T>(decoded),
-        Err(message) => ExtractStart::Cold(Box::pin(std::future::ready(Err(
-            with_accept_encoding_identity(rejection(
+        Err(message) => {
+            let refused = with_accept_encoding_identity(rejection(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "json_parse_error",
                 None,
                 message,
-            )),
-        )))),
+            ));
+            ExtractStart::Cold(Box::pin(async move { Err(refused) }))
+        }
     }
 }
 
@@ -1098,7 +1099,9 @@ where
         if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
             return read_on_pool(bytes, stock::<T>).await;
         }
-        checked(stock(&bytes)?)
+        let parsed = stock::<T>(&bytes);
+        drop(bytes);
+        checked(parsed?)
     }))
 }
 
@@ -1144,7 +1147,9 @@ where
                     if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                         return cold_read_on_pool(bytes, typed::<T>).await;
                     }
-                    checked(typed(&bytes)?)
+                    let parsed = typed::<T>(&bytes);
+                    drop(bytes);
+                    checked(parsed?)
                 }
                 ExtractStart::Cold(fut) => fut.await,
             }
@@ -1920,6 +1925,27 @@ mod tests {
             Some(StatusCode::BAD_REQUEST)
         );
         assert_eq!(decoded, extract("application/json", invalid).await.err());
+    }
+
+    /// A body under `gzip` and a type the plain check leaves to axum's
+    /// extractor is decoded, then read or refused as the unencoded body is.
+    #[tokio::test]
+    async fn a_gzip_body_under_another_type_answers_as_the_unencoded_body() {
+        let good = br#"{"value":0.5,"name":"x"}"#;
+        for content_type in ["application/vnd.api+json", "text/plain"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", content_type)
+                .header("content-encoding", "gzip")
+                .body(Body::from(gzip(good)))
+                .unwrap_or_default();
+            assert_eq!(
+                extracted(request).await.map(|body| body.name),
+                extract(content_type, good).await.map(|body| body.name),
+                "{content_type}"
+            );
+        }
     }
 
     /// A body that is not the gzip stream its header names (plain text, a
