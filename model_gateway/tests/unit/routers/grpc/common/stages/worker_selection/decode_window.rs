@@ -17,7 +17,7 @@ use smg_worker::{
     identity::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerMetadata, WorkerType},
         error::WorkerResult,
-        running_window::ReportedWindow,
+        running_window::{ReportedWindow, WindowSource},
     },
     pd::pairing::PdPairingMode,
     test_support::no_health_check,
@@ -122,7 +122,8 @@ impl Worker for DynamicCountedWorker {
         self.window_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.running_window_moves()
     }
-    fn reported_window(&self) -> Option<&ReportedWindow> {
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         self.window_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.reported_window()
     }
@@ -1179,13 +1180,13 @@ fn widest_decode_short_of_tracks_generation_refreshes_and_reported_window_moves(
 }
 
 #[derive(Debug)]
-struct DefaultHookCountedWorker {
+struct WatchOnlyCountedWorker {
     inner: BasicWorker,
     reads: Arc<AtomicUsize>,
 }
 
 #[async_trait]
-impl Worker for DefaultHookCountedWorker {
+impl Worker for WatchOnlyCountedWorker {
     fn metadata(&self) -> &WorkerMetadata {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.inner.metadata()
@@ -1275,12 +1276,12 @@ impl Worker for DefaultHookCountedWorker {
 }
 
 #[test]
-fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() {
+fn widest_decode_short_of_reads_no_worker_for_watch_only_decodes() {
     let registry = Arc::new(WorkerRegistry::new());
     let reads = Arc::new(AtomicUsize::new(0));
     let mut decodes = Vec::new();
     for idx in 0..8usize {
-        let prefill: Arc<dyn Worker> = Arc::new(DefaultHookCountedWorker {
+        let prefill: Arc<dyn Worker> = Arc::new(WatchOnlyCountedWorker {
             inner: build_worker(
                 &format!("grpc://127.0.0.1:{}", 54_000 + idx),
                 WorkerType::Prefill,
@@ -1292,7 +1293,7 @@ fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() {
             reads: Arc::clone(&reads),
         });
         registry.register(prefill).expect("register prefill");
-        let decode: Arc<dyn Worker> = Arc::new(DefaultHookCountedWorker {
+        let decode: Arc<dyn Worker> = Arc::new(WatchOnlyCountedWorker {
             inner: build_worker(
                 &format!("grpc://127.0.0.1:{}", 55_000 + idx),
                 WorkerType::Decode,
@@ -1318,7 +1319,7 @@ fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() {
     assert_eq!(
         reads.load(Ordering::Relaxed),
         0,
-        "default subscription hook must not scan decodes on the request path"
+        "watch-only decodes must not be scanned on the request path"
     );
 
     decodes[0].record_running_window(&stating(12));
@@ -1346,7 +1347,7 @@ fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() {
     assert_eq!(
         reads.load(Ordering::Relaxed),
         0,
-        "fixed wide decode must not scan default-hook decodes on the request path"
+        "fixed wide decode must not scan watch-only decodes on the request path"
     );
 }
 
@@ -1411,15 +1412,9 @@ impl Worker for CustomReportedWorker {
     fn increment_processed(&self) {
         self.inner.increment_processed();
     }
-    fn max_running_requests(&self) -> Option<u16> {
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        self.window.get()
-    }
-    fn record_running_window(&self, load: &WorkerLoadResponse) {
-        self.window.record(load);
-    }
-    fn reported_window(&self) -> Option<&ReportedWindow> {
-        Some(&self.window)
+        Some(self.window.source())
     }
     fn circuit_breaker_state(&self) -> CircuitState {
         self.inner.circuit_breaker_state()
@@ -1490,7 +1485,8 @@ fn widest_decode_short_of_reads_no_worker_for_custom_reported_window_source() {
     assert_eq!(reads.load(Ordering::Relaxed), 0);
 
     for decode in &decodes {
-        decode.window.set(4);
+        decode.record_running_window(&stating(4));
+        assert_eq!(pd_admission::admission_window(decode.as_ref()), Some(4));
     }
     reads.store(0, Ordering::Relaxed);
     assert_eq!(

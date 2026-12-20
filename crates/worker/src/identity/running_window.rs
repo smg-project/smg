@@ -1,5 +1,6 @@
 use std::{
     collections::{btree_map::Entry, BTreeMap, HashMap},
+    fmt,
     num::NonZeroU16,
     str::FromStr,
     sync::{
@@ -258,19 +259,50 @@ impl DecodeWindowBucket {
     }
 }
 
+/// Read-only view of a worker's live [`ReportedWindow`].
+#[derive(Clone, Copy, Debug)]
+pub struct WindowSource<'a>(&'a ReportedWindow);
+
+impl<'a> WindowSource<'a> {
+    /// Current reported running window, or `None` while unreported.
+    pub fn get(self) -> Option<u16> {
+        self.0.get()
+    }
+
+    /// Receiver told of each later move, with the window it moved to.
+    pub fn moves(self) -> watch::Receiver<u16> {
+        self.0.moves()
+    }
+
+    pub(crate) fn record(self, load: &WorkerLoadResponse) {
+        self.0.record(load);
+    }
+
+    pub(crate) fn attach(self, bucket: &Arc<DecodeWindowBucket>) {
+        self.0.attach(bucket);
+    }
+}
+
 /// The running window a worker's newest complete load record states. Each
 /// worker holds its own: a replacement at the same URL starts with none.
 ///
 /// A record moves the window with no registry event, so each move is also
 /// sent on a watch for whoever derived a value from the window before it.
 /// Requests read the atomic, which takes no lock.
-#[derive(Debug)]
 pub struct ReportedWindow {
     window: AtomicU16,
     moves: watch::Sender<u16>,
     // Lock order: `observers` before any `DecodeWindowBucket::state`.
     observers: Mutex<Vec<Weak<DecodeWindowBucket>>>,
     pending_observers: PendingStack<Weak<DecodeWindowBucket>>,
+}
+
+impl fmt::Debug for ReportedWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReportedWindow")
+            .field("window", &self.get())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ReportedWindow {
@@ -281,6 +313,11 @@ impl ReportedWindow {
             observers: Mutex::new(Vec::new()),
             pending_observers: PendingStack::default(),
         }
+    }
+
+    /// Read-only view of this window for [`crate::identity::basic::Worker::reported_window`].
+    pub fn source(&self) -> WindowSource<'_> {
+        WindowSource(self)
     }
 
     /// Current reported running window, or `None` while unreported.
@@ -635,5 +672,30 @@ mod tests {
             "bound must reject a packed read when a concurrent move completes before the second check"
         );
         assert_eq!(bucket.bound(), DecodeWindowBound::Bounded(8));
+    }
+
+    #[test]
+    fn debug_format_does_not_lock_observers_or_strand_attach() {
+        struct UnlockGuard<'a>(
+            &'a ReportedWindow,
+            Option<MutexGuard<'a, Vec<Weak<DecodeWindowBucket>>>>,
+        );
+        impl Drop for UnlockGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(guard) = self.1.take() {
+                    self.0.unlock_and_drain(guard);
+                }
+            }
+        }
+
+        let w = ReportedWindow::default();
+        w.set(8);
+        let guard = UnlockGuard(&w, Some(w.observers.lock()));
+        let formatted = format!("{w:?}");
+        drop(guard);
+        assert!(
+            !formatted.contains("<locked>") && formatted.contains("Some(8)"),
+            "Debug must not lock observers mutex: {formatted}"
+        );
     }
 }

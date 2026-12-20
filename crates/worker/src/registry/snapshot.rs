@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
-    identity::running_window::{DecodeWindowBound, DecodeWindowBucket, ReportedWindow},
+    identity::running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     pd::pairing::{PdPairing, PdPairingMode},
     runtime::PoolRoutingSummary,
@@ -36,8 +36,8 @@ fn push_member<K: Copy + Eq>(groups: &mut Vec<(K, Vec<usize>)>, key: K, idx: usi
 #[derive(Clone, Copy)]
 enum DecodeWindow<'a> {
     Fixed(Option<u16>),
-    Reported(&'a ReportedWindow),
-    WatchOnly,
+    Reported(WindowSource<'a>),
+    Untracked,
 }
 
 fn build_mode_bucket(
@@ -47,7 +47,7 @@ fn build_mode_bucket(
     if indices.iter().any(|&i| {
         matches!(
             facts[i].2,
-            DecodeWindow::Fixed(None) | DecodeWindow::WatchOnly
+            DecodeWindow::Fixed(None) | DecodeWindow::Untracked
         )
     }) {
         return DecodeWindowBucket::new(None);
@@ -95,8 +95,15 @@ fn build_grpc_decode_windows(
         .map(|d| {
             let window = match d.reported_window() {
                 Some(source) => DecodeWindow::Reported(source),
-                None if d.running_window_moves().is_some() => DecodeWindow::WatchOnly,
-                None => DecodeWindow::Fixed(d.max_running_requests()),
+                None if d.running_window_moves().is_some() => DecodeWindow::Untracked,
+                None => {
+                    let live = d.max_running_requests();
+                    if live == d.metadata().running_window {
+                        DecodeWindow::Fixed(live)
+                    } else {
+                        DecodeWindow::Untracked
+                    }
+                }
             };
             (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), window)
         })
@@ -961,7 +968,11 @@ mod tests {
         tx: watch::Sender<u16>,
     }
 
-    use std::{any::Any, num::NonZeroU16};
+    use std::{
+        any::Any,
+        num::NonZeroU16,
+        sync::atomic::{AtomicU16, Ordering},
+    };
 
     use tokio::sync::watch;
 
@@ -971,6 +982,7 @@ mod tests {
         identity::{
             basic::{BasicWorker, WorkerMetadata},
             error::WorkerResult,
+            running_window::ReportedWindow,
         },
         worker::WorkerStatus,
     };
@@ -1061,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn routing_snapshot_of_does_not_block_on_default_hook_watch_writer() {
+    fn routing_snapshot_of_does_not_block_on_watch_only_writer() {
         use std::{sync::mpsc, time::Duration};
 
         let prefill: Arc<dyn Worker> = Arc::new(
@@ -1104,12 +1116,12 @@ mod tests {
         bg.join().expect("snapshot thread");
         assert!(
             finished,
-            "RoutingSnapshot::of blocked on a default-hook watch writer"
+            "RoutingSnapshot::of blocked on a watch-only writer"
         );
     }
 
     #[test]
-    fn default_hook_widening_does_not_leave_stale_narrow_bound_before_yield() {
+    fn watch_only_decode_leaves_its_bucket_unbounded() {
         let prefill: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://p1:8000")
                 .model(ModelCard::new("m"))
@@ -1204,8 +1216,8 @@ mod tests {
         fn max_running_requests(&self) -> Option<u16> {
             self.window.get()
         }
-        fn reported_window(&self) -> Option<&ReportedWindow> {
-            Some(&self.window)
+        fn reported_window(&self) -> Option<WindowSource<'_>> {
+            Some(self.window.source())
         }
         fn circuit_breaker_state(&self) -> CircuitState {
             self.inner.circuit_breaker_state()
@@ -1268,5 +1280,266 @@ mod tests {
         assert_eq!(bound(), Some(DecodeWindowBound::Bounded(12)));
         decode.window.set(0);
         assert_eq!(bound(), Some(DecodeWindowBound::Unbounded));
+    }
+
+    #[derive(Debug)]
+    struct ReportedOnlyWorker {
+        inner: BasicWorker,
+        window: ReportedWindow,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for ReportedOnlyWorker {
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn reported_window(&self) -> Option<WindowSource<'_>> {
+            Some(self.window.source())
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    #[test]
+    fn worker_implementing_only_reported_window_delegates_defaults() {
+        use crate::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://p1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let decode = Arc::new(ReportedOnlyWorker {
+            inner: BasicWorkerBuilder::new("grpc://d1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+            window: ReportedWindow::default(),
+        });
+        let snap = RoutingSnapshot::of(Arc::from([prefill, decode.clone() as Arc<dyn Worker>]));
+        let load = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                max_running_requests: 4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        decode.record_running_window(&load);
+        assert_eq!(decode.max_running_requests(), Some(4));
+        assert_eq!(
+            snap.grpc_decode_window_on(
+                PdPairingMode::Lenient,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+            ),
+            Some(DecodeWindowBound::Bounded(4))
+        );
+
+        let labelled = ReportedOnlyWorker {
+            inner: BasicWorkerBuilder::new("grpc://d2:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .label("max_running_requests", "16")
+                .build(),
+            window: ReportedWindow::default(),
+        };
+        labelled.record_running_window(&load);
+        assert_eq!(labelled.max_running_requests(), Some(16));
+    }
+
+    #[derive(Debug)]
+    struct UntrackedAtomicWorker {
+        inner: BasicWorker,
+        window: AtomicU16,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for UntrackedAtomicWorker {
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn max_running_requests(&self) -> Option<u16> {
+            NonZeroU16::new(self.window.load(Ordering::Relaxed)).map(NonZeroU16::get)
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    #[test]
+    fn custom_worker_with_untracked_atomic_window_leaves_bucket_unbounded() {
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://p1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let decode: Arc<dyn Worker> = Arc::new(UntrackedAtomicWorker {
+            inner: BasicWorkerBuilder::new("grpc://d1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+            window: AtomicU16::new(4),
+        });
+        let snap = RoutingSnapshot::of(Arc::from([prefill, decode]));
+        assert_eq!(
+            snap.grpc_decode_window_on(
+                PdPairingMode::Lenient,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+            ),
+            Some(DecodeWindowBound::Unbounded)
+        );
     }
 }
