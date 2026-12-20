@@ -8259,6 +8259,13 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
         let is_area_fast = (scale_x - iscale_x as f64).abs() < f64::EPSILON
             && (scale_y - iscale_y as f64).abs() < f64::EPSILON;
         if is_area_fast {
+            // Past 2^24 / 255 samples an `f32` cell sum rounds, and how depends on OpenCV's SIMD
+            // grouping of the adds; refuse rather than diverge from the reference.
+            if iscale_x * iscale_y > 65_793 {
+                return Err(TransformError::ShapeError(format!(
+                    "INTER_AREA integer downscale cell {iscale_x}x{iscale_y} is too large to sum exactly"
+                )));
+            }
             let area_scale = (1.0_f64 / (iscale_x * iscale_y) as f64) as f32;
             for dy in 0..dh {
                 let dst_off = dy * dst_stride;
@@ -8315,7 +8322,8 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
             }
         }
         for &(sy, _) in y_taps {
-            if !row_cache.iter().any(|(cached_sy, _)| *cached_sy == sy) {
+            // `row_cache` stays sorted by source row, so lookups are binary searches.
+            if let Err(at) = row_cache.binary_search_by_key(&sy, |(cached_sy, _)| *cached_sy) {
                 let mut h_row = free_rows.pop().unwrap_or_else(|| vec![0.0_f32; row_len]);
                 let src_row = &rgb[sy * sw * 3..(sy + 1) * sw * 3];
                 for dx in 0..dw {
@@ -8331,15 +8339,16 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
                     h_row[d + 1] = ag;
                     h_row[d + 2] = ab;
                 }
-                row_cache.push_back((sy, h_row));
+                row_cache.insert(at, (sy, h_row));
             }
         }
 
         let mut active_rows: Vec<(&[f32], f32)> = Vec::with_capacity(y_taps.len());
         for &(sy, beta) in y_taps {
             let (_, h_row) = row_cache
-                .iter()
-                .find(|(cached_sy, _)| *cached_sy == sy)
+                .binary_search_by_key(&sy, |(cached_sy, _)| *cached_sy)
+                .ok()
+                .and_then(|at| row_cache.get(at))
                 .ok_or_else(|| {
                     TransformError::ShapeError(format!("missing cached source row {sy}"))
                 })?;

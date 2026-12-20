@@ -2351,6 +2351,35 @@ mod tests {
         );
     }
 
+    /// An integer-area cell sums exactly in `f32` up to 65793 samples: 256x256 -> 1x1 white stays
+    /// exactly white, and 257x257 -> 1x1 is refused.
+    #[test]
+    fn mistral_common_refuses_an_integer_area_cell_too_large_to_sum_exactly() {
+        let cfg = PreProcessorConfig {
+            image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+            do_normalize: Some(false),
+            size: Some(HashMap::from([("longest_edge".to_string(), 1)])),
+            patch_size: Some(PatchSize {
+                height: Some(1),
+                width: Some(1),
+            }),
+            ..Default::default()
+        };
+        let proc = PixtralProcessor::from_preprocessor_config(&cfg);
+        let white = |side| DynamicImage::ImageRgb8(RgbImage::from_pixel(side, side, Rgb([255; 3])));
+
+        let out = proc
+            .preprocess(&[&white(256)])
+            .expect("a 65536-sample cell sums exactly");
+        let one = 1.0_f32.to_le_bytes().repeat(3);
+        assert_eq!(out.encoder_input.write_as(EncoderDtype::Float32), one);
+
+        let err = proc
+            .preprocess(&[&white(257)])
+            .expect_err("a 66049-sample cell must be refused");
+        assert!(matches!(err, TransformError::ShapeError(_)), "{err:?}");
+    }
+
     #[test]
     fn pixtral_rejects_u32_overflow_in_patch_rounded_output_size() {
         let cfg = |longest_edge: u32, patch_size: u32| PreProcessorConfig {
