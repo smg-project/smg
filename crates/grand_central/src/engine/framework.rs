@@ -5700,9 +5700,13 @@ enum Tells {
     Whole = 0,
     Holding = 1,
     #[cfg(feature = "in-process")]
-    LoadLimits = 2,
+    Ended = 2,
     #[cfg(feature = "in-process")]
-    LoadLimitsHolding = 3,
+    EndedHolding = 3,
+    #[cfg(feature = "in-process")]
+    LoadLimits = 4,
+    #[cfg(feature = "in-process")]
+    LoadLimitsHolding = 5,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -7624,24 +7628,34 @@ impl Engine {
     pub(crate) fn count_sends(&mut self) {
         let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
         let holding = self.sent_credits.iter().any(credits);
-        let load_limits = self.admitted_reads_sends();
-        self.tells = match (load_limits, holding) {
-            (false, false) => Tells::Whole,
-            (false, true) => Tells::Holding,
-            #[cfg(feature = "in-process")]
-            (true, false) => Tells::LoadLimits,
-            #[cfg(feature = "in-process")]
-            (true, true) => Tells::LoadLimitsHolding,
-            #[cfg(not(feature = "in-process"))]
-            (true, holding) => {
-                if holding {
-                    Tells::Holding
-                } else {
-                    Tells::Whole
-                }
-            }
-        };
-        self.one_whole_count = self.sent_credits.len() == 1 && !holding && !load_limits;
+        #[cfg(feature = "in-process")]
+        {
+            let ends = self.ends_sends();
+            let load_limits = self.admitted_reads_sends();
+            debug_assert!(
+                !load_limits || ends,
+                "a load limit that reads sends ends them"
+            );
+            self.tells = match (load_limits, ends, holding) {
+                (true, _, true) => Tells::LoadLimitsHolding,
+                (true, _, false) => Tells::LoadLimits,
+                (false, true, true) => Tells::EndedHolding,
+                (false, true, false) => Tells::Ended,
+                (false, false, true) => Tells::Holding,
+                (false, false, false) => Tells::Whole,
+            };
+            self.one_whole_count =
+                self.sent_credits.len() == 1 && !holding && !ends && !load_limits;
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            self.tells = if holding {
+                Tells::Holding
+            } else {
+                Tells::Whole
+            };
+            self.one_whole_count = self.sent_credits.len() == 1 && !holding;
+        }
     }
 
     fn with_sends(&self, hears: EventSet) -> EventSet {

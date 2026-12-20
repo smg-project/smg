@@ -228,7 +228,12 @@ impl Engine {
         stated: &impl Stated,
     ) {
         let since = since_decision_micros;
-        if self.tells == Tells::LoadLimitsHolding {
+        let admitted = if self.tells_load_limits() {
+            self.admitted.as_deref()
+        } else {
+            None
+        };
+        if self.ends_by_holding() {
             let held = stated.holding();
             let told = (self.generation, held);
             for credit in &self.sent_credits {
@@ -238,7 +243,7 @@ impl Engine {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
             }
-            if let Some(admitted) = &self.admitted {
+            if let Some(admitted) = admitted {
                 Self::load_limits_take(admitted, lease, target, side, stated, Some(held));
             }
         } else {
@@ -250,7 +255,7 @@ impl Engine {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
             }
-            if let Some(admitted) = &self.admitted {
+            if let Some(admitted) = admitted {
                 Self::load_limits_take(admitted, lease, target, side, stated, None);
             }
         }
@@ -374,7 +379,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn ends_by_holding(&self) -> bool {
-        self.tells == Tells::LoadLimitsHolding
+        matches!(self.tells, Tells::EndedHolding | Tells::LoadLimitsHolding)
     }
 
     #[cfg(feature = "in-process")]
@@ -442,14 +447,16 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn sent_admitted(&self, sent: RankSend, present: &impl Fn() -> bool) {
-        let holding = self.tells == Tells::LoadLimitsHolding;
+        let holding = self.ends_by_holding();
         for credit in &self.sent_credits {
             credit.sent_from(self.generation, sent, present, holding);
         }
-        if holding {
-            self.lines_sent(sent, Some(sent.held()));
-        } else {
-            self.lines_sent(sent, None);
+        if self.tells_load_limits() {
+            if holding {
+                self.lines_sent(sent, Some(sent.held()));
+            } else {
+                self.lines_sent(sent, None);
+            }
         }
     }
 

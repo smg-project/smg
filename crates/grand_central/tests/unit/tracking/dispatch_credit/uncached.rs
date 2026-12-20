@@ -222,3 +222,75 @@ fn a_dispatch_a_host_tells_the_engine_itself_counts_whole_under_the_uncached_cre
     send(&engine, &worker, START, 1_000);
     assert_eq!(sent.read(&clock(START + 700), &worker), one(1_000));
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_holding_count_under_a_report_only_load_limit_cuts_off_superseded_sends_and_ends_by_remainder()
+{
+    let mut document = credited(Some(100));
+    let admission = json!({
+        "load_limits": { "single": [{ "limit": 100, "metrics": [{ "name": "load.queued" }] }] },
+    });
+    let admission = serde_json::from_value(admission).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    let binding = json!({ "match": { "model": "*" }, "profile": POOL, "admission": "batch" });
+    document.bindings = vec![serde_json::from_value(binding).expect("a binding")];
+    let (catalog, readers) = catalog();
+    let engine = document
+        .validate_in(&catalog, &[])
+        .expect("the document validates");
+    let sent = Arc::clone(&readers.lock()[0]);
+    sent.ends_from(4);
+    let worker = row(471, 3);
+    let rank = (worker.id, worker.dp_rank);
+    let lease = |generation, issued_micros| Lease {
+        generation,
+        issued_micros,
+        tokens: 1_000,
+        ..Lease::default()
+    };
+    let early = lease(3, START);
+    let live_cached = lease(4, START + 1);
+    let live_plain = lease(4, START + 2);
+    engine.dispatched_held(
+        &early,
+        &target(&worker),
+        Side::Single,
+        DELAY,
+        || true,
+        || 600,
+    );
+    engine.dispatched_held(
+        &live_cached,
+        &target(&worker),
+        Side::Single,
+        DELAY,
+        || true,
+        || 600,
+    );
+    engine.dispatched_held(
+        &live_plain,
+        &target(&worker),
+        Side::Single,
+        DELAY,
+        || true,
+        || 0,
+    );
+    let flying = || {
+        let pass = sent.pass(&clock(START + 700));
+        let counts = pass.flying(&worker);
+        (counts.requests, counts.tokens)
+    };
+    assert_eq!(flying(), (2, 1_400), "superseded send is born ended");
+    assert!(
+        engine.ends_by_holding(),
+        "report-only limit ends by remainder"
+    );
+    let held = if engine.ends_by_holding() { 600 } else { 0 };
+    engine.send_ended(&live_cached, rank, Side::Single, held);
+    assert_eq!(
+        flying(),
+        (1, 1_000),
+        "ended cached send gives back remainder only"
+    );
+}
