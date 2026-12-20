@@ -1,7 +1,6 @@
 use std::{fmt, sync::Arc};
 
 use rustc_hash::FxHashMap;
-use tokio::{runtime::Handle, sync::watch, task::AbortHandle};
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
@@ -21,47 +20,10 @@ type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
 const PAIRED_UNPINNED: u8 = 1;
 const PAIRED_PINNED: u8 = 2;
 
-#[derive(Debug)]
-struct ModeBucket {
-    tracked: Arc<DecodeWindowBucket>,
-    watchers: Box<[AbortHandle]>,
-    sync_moves: Box<[watch::Receiver<u16>]>,
-}
-
-impl Drop for ModeBucket {
-    fn drop(&mut self) {
-        for handle in &*self.watchers {
-            handle.abort();
-        }
-    }
-}
-
-impl ModeBucket {
-    fn bound(&self) -> DecodeWindowBound {
-        let mut widest = match self.tracked.bound() {
-            DecodeWindowBound::Unbounded => return DecodeWindowBound::Unbounded,
-            DecodeWindowBound::Bounded(w) => w,
-        };
-        for rx in &*self.sync_moves {
-            let w = *rx.borrow();
-            if w == 0 {
-                return DecodeWindowBound::Unbounded;
-            }
-            widest = widest.max(w);
-        }
-        DecodeWindowBound::Bounded(widest)
-    }
-}
-
 #[derive(Debug, Default)]
 struct GrpcDecodeWindows {
-    by_runtime: Box<[(RuntimeType, Arc<ModeBucket>)]>,
-    by_wire: Box<[(Wire, Arc<ModeBucket>)]>,
-}
-
-enum DecodeSource {
-    Fixed(Option<u16>),
-    Moves(watch::Receiver<u16>),
+    by_runtime: Box<[(RuntimeType, Arc<DecodeWindowBucket>)]>,
+    by_wire: Box<[(Wire, Arc<DecodeWindowBucket>)]>,
 }
 
 fn push_member<K: Copy + Eq>(groups: &mut Vec<(K, Vec<usize>)>, key: K, idx: usize) {
@@ -73,70 +35,25 @@ fn push_member<K: Copy + Eq>(groups: &mut Vec<(K, Vec<usize>)>, key: K, idx: usi
 
 fn build_mode_bucket(
     decodes: &[Arc<dyn Worker>],
-    facts: &[(Wire, &PdPairing, DecodeSource)],
+    facts: &[(Wire, &PdPairing, Option<Option<u16>>)],
     indices: &[usize],
-) -> Arc<ModeBucket> {
-    if indices
-        .iter()
-        .any(|&i| matches!(facts[i].2, DecodeSource::Fixed(None)))
-    {
-        return Arc::new(ModeBucket {
-            tracked: DecodeWindowBucket::new(None),
-            watchers: Box::from([]),
-            sync_moves: Box::from([]),
-        });
+) -> Arc<DecodeWindowBucket> {
+    if indices.iter().any(|&i| facts[i].2 == Some(None)) {
+        return DecodeWindowBucket::new(None);
     }
     let fixed_max = indices
         .iter()
-        .filter_map(|&i| match facts[i].2 {
-            DecodeSource::Fixed(Some(w)) => Some(w),
-            _ => None,
-        })
+        .filter_map(|&i| facts[i].2.flatten())
         .max()
         .unwrap_or(0);
     let tracked = DecodeWindowBucket::new(Some(fixed_max));
     let observer = RunningWindowObserver(Arc::clone(&tracked));
-    let mut watchers = Vec::new();
-    let mut sync_moves = Vec::new();
-    let runtime = Handle::try_current().ok();
     for &i in indices {
-        let DecodeSource::Moves(ref moves) = facts[i].2 else {
-            continue;
-        };
-        if decodes[i].subscribe_running_window(&observer) {
-            continue;
-        }
-        let mut rx = moves.clone();
-        if let Some(handle) = &runtime {
-            let initial = *rx.borrow_and_update();
-            tracked.record_initial_nonblocking(initial);
-            let weak = Arc::downgrade(&tracked);
-            watchers.push(
-                handle
-                    .spawn(async move {
-                        let mut prev = initial;
-                        while rx.changed().await.is_ok() {
-                            let Some(bucket) = weak.upgrade() else {
-                                break;
-                            };
-                            let next = *rx.borrow_and_update();
-                            if next != prev {
-                                bucket.record_move(prev, next);
-                                prev = next;
-                            }
-                        }
-                    })
-                    .abort_handle(),
-            );
-        } else {
-            sync_moves.push(rx);
+        if facts[i].2.is_none() && !decodes[i].subscribe_running_window(&observer) {
+            return DecodeWindowBucket::new(None);
         }
     }
-    Arc::new(ModeBucket {
-        tracked,
-        watchers: watchers.into_boxed_slice(),
-        sync_moves: sync_moves.into_boxed_slice(),
-    })
+    tracked
 }
 
 fn build_grpc_decode_windows(
@@ -160,14 +77,14 @@ fn build_grpc_decode_windows(
             None => prefill_groups.push((desc, bit)),
         }
     }
-    let facts: Vec<(Wire, &PdPairing, DecodeSource)> = decodes
+    let facts: Vec<(Wire, &PdPairing, Option<Option<u16>>)> = decodes
         .iter()
         .map(|d| {
-            let source = match d.running_window_moves() {
-                Some(rx) => DecodeSource::Moves(rx),
-                None => DecodeSource::Fixed(d.max_running_requests()),
-            };
-            (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), source)
+            let fixed = d
+                .running_window_moves()
+                .is_none()
+                .then(|| d.max_running_requests());
+            (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), fixed)
         })
         .collect();
     let mut out = std::array::from_fn(|_| Arc::clone(&empty));
@@ -178,11 +95,11 @@ fn build_grpc_decode_windows(
         PdPairingMode::Strict,
     ] {
         let mut flags = vec![0u8; decodes.len()];
-        for (i, ((d_rt, d_conn), d_desc, _)) in facts.iter().enumerate() {
-            let d_bit = conn_bit(*d_conn);
+        for (i, &((d_rt, d_conn), d_desc, _)) in facts.iter().enumerate() {
+            let d_bit = conn_bit(d_conn);
             let mut flag = 0u8;
             for &(p_desc, p_conns) in &prefill_groups {
-                if p_desc.runtime() != *d_rt || p_desc.mismatch(d_desc, mode).is_some() {
+                if p_desc.runtime() != d_rt || p_desc.mismatch(d_desc, mode).is_some() {
                     continue;
                 }
                 flag |= PAIRED_UNPINNED;
@@ -1022,5 +939,196 @@ mod tests {
             .generation("m")
             .pool_summary(RoutingPool::GrpcPipelineRegular)
             .is_none());
+    }
+
+    #[derive(Debug)]
+    struct WatchOnlyWorker {
+        inner: BasicWorker,
+        tx: watch::Sender<u16>,
+    }
+
+    use std::{any::Any, num::NonZeroU16};
+
+    use tokio::sync::watch;
+
+    use crate::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{BasicWorker, WorkerMetadata},
+            error::WorkerResult,
+        },
+        worker::WorkerStatus,
+    };
+
+    #[async_trait::async_trait]
+    impl Worker for WatchOnlyWorker {
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn max_running_requests(&self) -> Option<u16> {
+            NonZeroU16::new(*self.tx.borrow()).map(NonZeroU16::get)
+        }
+        fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+            Some(self.tx.subscribe())
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_snapshot_of_does_not_block_on_default_hook_watch_writer() {
+        use std::{sync::mpsc, time::Duration};
+
+        use tokio::runtime::Handle;
+
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://p1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let (tx, _rx) = watch::channel(4u16);
+        let decode: Arc<WatchOnlyWorker> = Arc::new(WatchOnlyWorker {
+            inner: BasicWorkerBuilder::new("grpc://d1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+            tx,
+        });
+        let members: Workers = Arc::from([prefill, decode.clone() as Arc<dyn Worker>]);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let decode_writer = Arc::clone(&decode);
+        let writer = std::thread::spawn(move || {
+            decode_writer.tx.send_modify(|_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+        });
+        locked_rx.recv().expect("writer holds watch write lock");
+        let handle = Handle::current();
+        let (done_tx, done_rx) = mpsc::channel();
+        let bg = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            let _snap = RoutingSnapshot::of(members);
+            let _ = done_tx.send(());
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let _ = release_tx.send(());
+        writer.join().expect("writer thread");
+        bg.join().expect("snapshot thread");
+        assert!(
+            finished,
+            "RoutingSnapshot::of blocked on a default-hook watch writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_hook_widening_does_not_leave_stale_narrow_bound_before_yield() {
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://p1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let (tx, _rx) = watch::channel(4u16);
+        let decode: Arc<WatchOnlyWorker> = Arc::new(WatchOnlyWorker {
+            inner: BasicWorkerBuilder::new("grpc://d1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+            tx,
+        });
+        let snap = RoutingSnapshot::of(Arc::from([prefill, decode.clone() as Arc<dyn Worker>]));
+        decode.tx.send_replace(12);
+        let bound = snap.grpc_decode_window_on(
+            PdPairingMode::Lenient,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+        );
+        assert_ne!(
+            bound,
+            Some(DecodeWindowBound::Bounded(4)),
+            "default-hook widening exposed stale narrow bound before yielding"
+        );
     }
 }

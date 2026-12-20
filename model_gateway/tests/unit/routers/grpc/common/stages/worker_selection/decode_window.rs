@@ -447,6 +447,34 @@ fn widest_decode_short_of_reads_no_unlabelled_worker_after_reported_window_moves
             Some((5, 4))
         );
         assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        registry
+            .register(Arc::new(build_worker(
+                &format!("grpc://127.0.0.1:{}", 53_900 + total),
+                WorkerType::Decode,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+                Some("NixlConnector"),
+                &[("max_running_requests", "8")],
+            )))
+            .expect("register fixed wide decode");
+        decodes[0].record_running_window(&stating(12));
+        reads.store(0, Ordering::Relaxed);
+        assert_eq!(
+            stage.widest_decode_short_of(MODEL, None, |_| 13),
+            Some((13, 12))
+        );
+        assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 9), None);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        decodes[0].record_running_window(&stating(4));
+        reads.store(0, Ordering::Relaxed);
+        assert_eq!(
+            stage.widest_decode_short_of(MODEL, None, |_| 9),
+            Some((9, 8))
+        );
+        assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -1245,8 +1273,8 @@ impl Worker for DefaultHookCountedWorker {
     }
 }
 
-#[tokio::test]
-async fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() {
+#[test]
+fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() {
     let registry = Arc::new(WorkerRegistry::new());
     let reads = Arc::new(AtomicUsize::new(0));
     let mut decodes = Vec::new();
@@ -1284,17 +1312,8 @@ async fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() 
     for decode in &decodes {
         decode.record_running_window(&stating(4));
     }
-    for _ in 0..64 {
-        if stage.widest_decode_short_of(MODEL, None, |_| 5) == Some((5, 4)) {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
     reads.store(0, Ordering::Relaxed);
-    assert_eq!(
-        stage.widest_decode_short_of(MODEL, None, |_| 5),
-        Some((5, 4))
-    );
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
     assert_eq!(
         reads.load(Ordering::Relaxed),
         0,
@@ -1302,18 +1321,8 @@ async fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() 
     );
 
     decodes[0].record_running_window(&stating(12));
-    for _ in 0..64 {
-        if stage.widest_decode_short_of(MODEL, None, |_| 5).is_none() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
     reads.store(0, Ordering::Relaxed);
     assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
-    assert_eq!(
-        stage.widest_decode_short_of(MODEL, None, |_| 13),
-        Some((13, 12))
-    );
     assert_eq!(reads.load(Ordering::Relaxed), 0);
 
     registry
@@ -1326,13 +1335,6 @@ async fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() 
             &[("max_running_requests", "8")],
         )))
         .expect("register fixed wide decode");
-    decodes[0].record_running_window(&stating(4));
-    for _ in 0..64 {
-        if stage.widest_decode_short_of(MODEL, None, |_| 9) == Some((9, 8)) {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
     reads.store(0, Ordering::Relaxed);
     assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
     assert_eq!(

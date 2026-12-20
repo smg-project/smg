@@ -3,7 +3,7 @@ use std::{
     num::NonZeroU16,
     str::FromStr,
     sync::{
-        atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
         Arc, Weak,
     },
 };
@@ -70,6 +70,8 @@ impl DecodeWindowBound {
 pub struct RunningWindowObserver(pub(crate) Arc<DecodeWindowBucket>);
 
 const UNBOUNDED_PACKED: u32 = u32::MAX;
+const IN_FLIGHT_MASK: u64 = (1 << 20) - 1;
+const EPOCH_STEP: u64 = 1 << 20;
 
 #[derive(Debug)]
 struct StackNode<T> {
@@ -104,6 +106,8 @@ impl<T: Clone> PendingStack<T> {
         fence(Ordering::SeqCst);
     }
 
+    /// Every holder of the paired mutex must release it through this method, or a pushed item can
+    /// be stranded.
     fn unlock_and_drain<'a, G>(
         &self,
         mutex: &'a Mutex<G>,
@@ -180,8 +184,8 @@ impl WindowCounts {
 #[derive(Debug)]
 pub(crate) struct DecodeWindowBucket {
     packed: AtomicU32,
-    pending_init: AtomicUsize,
-    in_flight: AtomicUsize,
+    // Low 20 bits count active writers and pending initializations; upper bits are a monotonic epoch.
+    seq: AtomicU64,
     state: Mutex<WindowCounts>,
     pending_deltas: PendingStack<(Option<u16>, u16, bool)>,
 }
@@ -190,8 +194,7 @@ impl DecodeWindowBucket {
     pub(crate) fn new(fixed_max: Option<u16>) -> Arc<Self> {
         Arc::new(Self {
             packed: AtomicU32::new(fixed_max.map_or(UNBOUNDED_PACKED, u32::from)),
-            pending_init: AtomicUsize::new(0),
-            in_flight: AtomicUsize::new(0),
+            seq: AtomicU64::new(0),
             state: Mutex::new(WindowCounts {
                 fixed_max,
                 ..Default::default()
@@ -211,15 +214,10 @@ impl DecodeWindowBucket {
             |state, finished| {
                 self.packed.store(state.packed(), Ordering::Release);
                 if finished > 0 {
-                    self.pending_init.fetch_sub(finished, Ordering::Release);
+                    self.seq.fetch_sub(finished as u64, Ordering::Release);
                 }
             },
         );
-    }
-
-    pub(crate) fn record_initial_nonblocking(&self, initial: u16) {
-        self.pending_init.fetch_add(1, Ordering::Relaxed);
-        self.apply_delta_nonblocking(None, initial, true);
     }
 
     pub(crate) fn apply_delta_nonblocking(&self, prev: Option<u16>, next: u16, finish_init: bool) {
@@ -227,7 +225,7 @@ impl DecodeWindowBucket {
             guard.apply(prev, next);
             self.packed.store(guard.packed(), Ordering::Release);
             if finish_init {
-                self.pending_init.fetch_sub(1, Ordering::Release);
+                self.seq.fetch_sub(1, Ordering::Release);
             }
             self.unlock_and_drain(guard);
             return;
@@ -245,16 +243,15 @@ impl DecodeWindowBucket {
     }
 
     pub(crate) fn bound(&self) -> DecodeWindowBound {
-        let busy = || {
-            self.pending_init.load(Ordering::Acquire) != 0
-                || self.in_flight.load(Ordering::Acquire) != 0
-        };
-        if busy() {
+        let before = self.seq.load(Ordering::Acquire);
+        if before & IN_FLIGHT_MASK != 0 {
             return DecodeWindowBound::Unbounded;
         }
         let packed = self.packed.load(Ordering::Acquire);
+        #[cfg(test)]
+        tests::run_after_packed_hook();
         fence(Ordering::SeqCst);
-        if busy() {
+        if self.seq.load(Ordering::Relaxed) != before {
             return DecodeWindowBound::Unbounded;
         }
         match packed {
@@ -310,7 +307,7 @@ impl ReportedWindow {
     }
 
     pub(crate) fn attach(&self, bucket: &Arc<DecodeWindowBucket>) {
-        bucket.pending_init.fetch_add(1, Ordering::Relaxed);
+        bucket.seq.fetch_add(EPOCH_STEP + 1, Ordering::AcqRel);
         if let Some(mut guard) = self.observers.try_lock() {
             let current = self.window.load(Ordering::Relaxed);
             guard.retain(|weak| weak.strong_count() > 0);
@@ -343,7 +340,7 @@ impl ReportedWindow {
         let mut live = Vec::new();
         observers.retain(|weak| match weak.upgrade() {
             Some(bucket) => {
-                bucket.in_flight.fetch_add(1, Ordering::SeqCst);
+                bucket.seq.fetch_add(EPOCH_STEP + 1, Ordering::SeqCst);
                 live.push(bucket);
                 true
             }
@@ -352,7 +349,7 @@ impl ReportedWindow {
         self.window.store(window, Ordering::SeqCst);
         for bucket in &live {
             bucket.record_move(prev, window);
-            bucket.in_flight.fetch_sub(1, Ordering::Release);
+            bucket.seq.fetch_sub(1, Ordering::Release);
         }
         self.moves.send_replace(window);
         self.unlock_and_drain(observers);
@@ -529,13 +526,44 @@ mod tests {
             w_bg.attach(&b_bg);
             let _ = tx.send(());
         });
-        let finished = rx.recv_timeout(Duration::from_millis(150)).is_ok();
+        let finished = rx.recv_timeout(Duration::from_secs(5)).is_ok();
         let bound_while_locked = bucket.bound();
         drop(guard);
         handle.join().expect("attach thread");
         assert!(finished, "attach blocked while observers lock was held");
         assert_eq!(bound_while_locked, DecodeWindowBound::Unbounded);
         assert_eq!(bucket.bound(), DecodeWindowBound::Bounded(8));
+    }
+
+    #[test]
+    fn pending_deltas_do_not_block_while_bucket_state_is_held() {
+        use std::{sync::mpsc, time::Duration};
+
+        struct StateGuard<'a>(&'a DecodeWindowBucket, Option<MutexGuard<'a, WindowCounts>>);
+        impl Drop for StateGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(guard) = self.1.take() {
+                    self.0.unlock_and_drain(guard);
+                }
+            }
+        }
+
+        let bucket = DecodeWindowBucket::new(Some(4));
+        bucket.seq.fetch_add(EPOCH_STEP + 1, Ordering::AcqRel);
+        let guard = StateGuard(&bucket, Some(bucket.state.lock()));
+        let (tx, rx) = mpsc::channel();
+        let b_bg = Arc::clone(&bucket);
+        let handle = std::thread::spawn(move || {
+            b_bg.apply_delta_nonblocking(None, 10, true);
+            let _ = tx.send(());
+        });
+        let finished = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let bound_while_locked = bucket.bound();
+        drop(guard);
+        handle.join().expect("delta thread");
+        assert!(finished, "apply_delta_nonblocking blocked on bucket state");
+        assert_eq!(bound_while_locked, DecodeWindowBound::Unbounded);
+        assert_eq!(bucket.bound(), DecodeWindowBound::Bounded(10));
     }
 
     #[test]
@@ -567,6 +595,42 @@ mod tests {
             observed_bound,
             DecodeWindowBound::Bounded(4),
             "widening report exposed worker window 8 while bucket still read stale 4"
+        );
+        assert_eq!(bucket.bound(), DecodeWindowBound::Bounded(8));
+    }
+
+    thread_local! {
+        static AFTER_PACKED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_after_packed_hook() {
+        if let Some(hook) = AFTER_PACKED_HOOK.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    #[test]
+    fn bound_rejects_torn_read_when_concurrent_moves_complete_between_checks() {
+        let a = Arc::new(ReportedWindow::default());
+        let b = Arc::new(ReportedWindow::default());
+        a.record(&record(&[4], 1));
+        b.record(&record(&[4], 1));
+        let bucket = DecodeWindowBucket::new(Some(2));
+        a.attach(&bucket);
+        b.attach(&bucket);
+        assert_eq!(bucket.bound(), DecodeWindowBound::Bounded(4));
+
+        let a_hook = Arc::clone(&a);
+        AFTER_PACKED_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                a_hook.record(&record(&[8], 1));
+            }));
+        });
+        assert_eq!(
+            bucket.bound(),
+            DecodeWindowBound::Unbounded,
+            "bound must reject a packed read when a concurrent move completes before the second check"
         );
         assert_eq!(bucket.bound(), DecodeWindowBound::Bounded(8));
     }

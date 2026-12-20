@@ -390,6 +390,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     }
 
     /// Subscribe `observer` to live running-window moves when this worker has no fixed label.
+    /// Workers overriding [`Self::running_window_moves`] without this hook are treated as unbounded
+    /// by `RoutingSnapshot`.
     fn subscribe_running_window(&self, _observer: &RunningWindowObserver) -> bool {
         false
     }
