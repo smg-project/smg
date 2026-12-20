@@ -246,49 +246,143 @@ fn validate_message_contents(messages: &[InputMessage]) -> Result<(), Validation
     Ok(())
 }
 
-/// A conversation turn: consecutive messages of one role, which the public
-/// API combines into a single turn, with the index of the first.
-struct Turn<'a> {
-    role: Role,
-    at: usize,
-    messages: Vec<(usize, &'a InputMessage)>,
+/// Non-system message roles that form conversation turns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnRole {
+    User,
+    Assistant,
 }
 
-/// The user and assistant turns of `messages`, consecutive same-role
-/// messages combined; a `system` message of this gateway's extension is
-/// transparent.
-fn turns(messages: &[InputMessage]) -> Vec<Turn<'_>> {
-    let mut turns: Vec<Turn<'_>> = Vec::new();
-    for (index, message) in messages.iter().enumerate() {
-        if message.role == Role::System {
-            continue;
-        }
-        match turns.last_mut() {
-            Some(turn) if turn.role == message.role => turn.messages.push((index, message)),
-            _ => turns.push(Turn {
-                role: message.role.clone(),
-                at: index,
-                messages: vec![(index, message)],
-            }),
+fn turn_role(role: &Role) -> Option<TurnRole> {
+    match role {
+        Role::User => Some(TurnRole::User),
+        Role::Assistant => Some(TurnRole::Assistant),
+        Role::System => None,
+    }
+}
+
+/// Returns the next user or assistant turn in `messages` at or after `pos` as
+/// `(role, start, slice)`, combining consecutive same-role messages while treating
+/// `Role::System` as transparent.
+fn next_turn(messages: &[InputMessage], pos: usize) -> Option<(TurnRole, usize, &[InputMessage])> {
+    let (offset, role) = messages
+        .get(pos..)?
+        .iter()
+        .enumerate()
+        .find_map(|(i, message)| turn_role(&message.role).map(|r| (i, r)))?;
+    let start = pos + offset;
+    let mut end = start + 1;
+    while messages
+        .get(end)
+        .is_some_and(|message| turn_role(&message.role).is_none_or(|r| r == role))
+    {
+        end += 1;
+    }
+    Some((role, start, messages.get(start..end)?))
+}
+
+fn turn_tool_use_ids(turn: &[InputMessage]) -> impl Iterator<Item = &str> + Clone {
+    turn.iter()
+        .filter(|message| message.role != Role::System)
+        .flat_map(|message| match &message.content {
+            InputContent::Blocks(blocks) => blocks.as_slice(),
+            InputContent::String(_) => &[],
+        })
+        .filter_map(|block| match block {
+            InputContentBlock::ToolUse(tool_use) => Some(tool_use.id.as_str()),
+            _ => None,
+        })
+}
+
+/// Pending `tool_use` ids from the preceding assistant turn: 0 or 1 distinct id
+/// stays inline without allocating; 2 or more spill once to a pre-sized
+/// `HashMap` so probing stays O(1) per `tool_result` without rehashing.
+enum PendingToolUses<'a> {
+    None,
+    One {
+        id: &'a str,
+        answered: bool,
+    },
+    Many {
+        answered: HashMap<&'a str, bool>,
+        open: usize,
+    },
+}
+
+impl<'a> PendingToolUses<'a> {
+    fn insert(&mut self, id: &'a str, remaining: impl FnOnce() -> usize) {
+        match self {
+            Self::None => {
+                *self = Self::One {
+                    id,
+                    answered: false,
+                };
+            }
+            Self::One { id: first, .. } if *first == id => {}
+            Self::One { id: first, .. } => {
+                let mut answered = HashMap::with_capacity(2 + remaining());
+                answered.insert(*first, false);
+                answered.insert(id, false);
+                *self = Self::Many { answered, open: 2 };
+            }
+            Self::Many { answered, open } => {
+                if answered.insert(id, false).is_none() {
+                    *open += 1;
+                }
+            }
         }
     }
-    turns
+
+    fn mark_answered(&mut self, id: &str) -> Option<bool> {
+        match self {
+            Self::None => None,
+            Self::One { id: only, answered } => {
+                (*only == id).then(|| std::mem::replace(answered, true))
+            }
+            Self::Many { answered, open } => {
+                let done = answered.get_mut(id)?;
+                let already = std::mem::replace(done, true);
+                if !already {
+                    *open -= 1;
+                }
+                Some(already)
+            }
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::One { answered, .. } => !answered,
+            Self::Many { open, .. } => *open != 0,
+        }
+    }
+
+    fn is_answered(&self, id: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::One { id: only, answered } => *only == id && *answered,
+            Self::Many { answered, .. } => answered.get(id) == Some(&true),
+        }
+    }
 }
 
-fn tool_use_ids<'a>(turn: &Turn<'a>) -> Vec<&'a str> {
-    turn.messages
-        .iter()
-        .flat_map(|(_, message)| match &message.content {
-            InputContent::Blocks(blocks) => blocks
-                .iter()
-                .filter_map(|block| match block {
-                    InputContentBlock::ToolUse(tool_use) => Some(tool_use.id.as_str()),
-                    _ => None,
-                })
-                .collect(),
-            InputContent::String(_) => Vec::new(),
-        })
-        .collect()
+fn unanswered_tool_uses<'a>(at: usize, ids: impl IntoIterator<Item = &'a str>) -> ValidationError {
+    let mut joined = String::new();
+    for (index, id) in ids.into_iter().enumerate() {
+        if index > 0 {
+            joined.push_str(", ");
+        }
+        joined.push_str(id);
+    }
+    invalid(
+        "tool_use_without_tool_result",
+        format!(
+            "messages.{at}: `tool_use` ids were found without `tool_result` blocks \
+             immediately after: {joined}. Each `tool_use` block must have a corresponding \
+             `tool_result` block in the next message."
+        ),
+    )
 }
 
 /// A `tool_use` is answered by a `tool_result` in the very next user turn, one per id, and a
@@ -297,41 +391,35 @@ fn tool_use_ids<'a>(turn: &Turn<'a>) -> Vec<&'a str> {
 /// Consecutive same-role messages form one turn, as the public API combines them; a `system`
 /// message in between is skipped.
 fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationError> {
-    let unanswered = |at: usize, ids: &[&str]| {
-        invalid(
-            "tool_use_without_tool_result",
-            format!(
-                "messages.{at}: `tool_use` ids were found without `tool_result` blocks \
-                 immediately after: {}. Each `tool_use` block must have a corresponding \
-                 `tool_result` block in the next message.",
-                ids.join(", ")
-            ),
-        )
-    };
-    let mut pending: Vec<&str> = Vec::new();
-    let mut pending_at = 0;
-    for turn in turns(messages) {
-        match turn.role {
-            Role::System => continue,
-            Role::Assistant => {
-                if !pending.is_empty() {
-                    return Err(unanswered(pending_at, &pending));
-                }
-                pending = tool_use_ids(&turn);
-                pending_at = turn.at;
+    let mut pending_turn: Option<(usize, &[InputMessage])> = None;
+    let mut pos = 0;
+    while let Some((role, start, turn)) = next_turn(messages, pos) {
+        pos = start + turn.len();
+        match role {
+            TurnRole::Assistant => {
+                pending_turn = Some((start, turn));
             }
-            Role::User => {
+            TurnRole::User => {
+                let prev = pending_turn.take();
                 // Each pending id and whether a result answered it: one probe per result, however
-                // many calls the turn before holds. `open` counts the ids not yet answered.
-                #[cfg(test)]
-                count_pending_ids_read(pending.len());
-                let mut answered: HashMap<&str, bool> =
-                    pending.iter().map(|id| (*id, false)).collect();
-                let mut open = answered.len();
-                for (index, message) in &turn.messages {
+                // many calls the turn before holds.
+                let mut pending = PendingToolUses::None;
+                if let Some((_, assistant_turn)) = prev {
+                    let mut ids = turn_tool_use_ids(assistant_turn);
+                    while let Some(id) = ids.next() {
+                        #[cfg(test)]
+                        count_pending_ids_read(1);
+                        pending.insert(id, || ids.clone().count());
+                    }
+                }
+                for (offset, message) in turn.iter().enumerate() {
+                    if message.role == Role::System {
+                        continue;
+                    }
                     let InputContent::Blocks(blocks) = &message.content else {
                         continue;
                     };
+                    let index = start + offset;
                     for (position, block) in blocks.iter().enumerate() {
                         let InputContentBlock::ToolResult(result) = block else {
                             continue;
@@ -339,46 +427,47 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                         let id = result.tool_use_id.as_str();
                         #[cfg(test)]
                         count_pending_ids_read(1);
-                        let Some(done) = answered.get_mut(id) else {
-                            return Err(invalid(
-                                "unexpected_tool_use_id",
-                                format!(
-                                    "messages.{index}.content.{position}: unexpected `tool_use_id` \
-                                     found in `tool_result` blocks: {id}. Each `tool_result` block \
-                                     must have a corresponding `tool_use` block in the previous \
-                                     message."
-                                ),
-                            ));
-                        };
-                        if std::mem::replace(done, true) {
-                            return Err(invalid(
-                                "duplicate_tool_result",
-                                format!(
-                                    "messages.{index}.content.{position}: `tool_result` blocks must \
-                                     each answer a different `tool_use_id`: {id} is answered twice."
-                                ),
-                            ));
+                        match pending.mark_answered(id) {
+                            None => {
+                                return Err(invalid(
+                                    "unexpected_tool_use_id",
+                                    format!(
+                                        "messages.{index}.content.{position}: unexpected `tool_use_id` \
+                                         found in `tool_result` blocks: {id}. Each `tool_result` block \
+                                         must have a corresponding `tool_use` block in the previous \
+                                         message."
+                                    ),
+                                ));
+                            }
+                            Some(true) => {
+                                return Err(invalid(
+                                    "duplicate_tool_result",
+                                    format!(
+                                        "messages.{index}.content.{position}: `tool_result` blocks must \
+                                         each answer a different `tool_use_id`: {id} is answered twice."
+                                    ),
+                                ));
+                            }
+                            Some(false) => {}
                         }
-                        open -= 1;
                     }
                 }
-                if open != 0 {
-                    let missing: Vec<&str> = pending
-                        .iter()
-                        .copied()
-                        .filter(|id| answered.get(id) == Some(&false))
-                        .collect();
-                    return Err(unanswered(pending_at, &missing));
+                if let Some((pending_at, assistant_turn)) = prev.filter(|_| pending.is_open()) {
+                    return Err(unanswered_tool_uses(
+                        pending_at,
+                        turn_tool_use_ids(assistant_turn).filter(|id| !pending.is_answered(id)),
+                    ));
                 }
-                pending.clear();
             }
         }
     }
-    if pending.is_empty() {
-        Ok(())
-    } else {
-        Err(unanswered(pending_at, &pending))
+    if let Some((pending_at, assistant_turn)) = pending_turn {
+        let mut ids = turn_tool_use_ids(assistant_turn).peekable();
+        if ids.peek().is_some() {
+            return Err(unanswered_tool_uses(pending_at, ids));
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -878,6 +967,76 @@ mod tests {
             {"role": "user", "content": "and tomorrow?"}
         ]}));
         assert!(still_missing.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_b"), "{still_missing}");
+    }
+
+    /// Inline single-id pairing, interleaved `system` messages inside a turn, and multi-id
+    /// refusals preserve exact error messages, message indices, and duplicate-id ordering.
+    #[test]
+    fn tool_pairing_preserves_refusals_across_inline_and_interleaved_system_turns() {
+        accepted(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "system", "content": [tool_use("toolu_sys")]},
+            {"role": "assistant", "content": [tool_use("toolu_b")]},
+            {"role": "user", "content": [tool_result("toolu_a")]},
+            {"role": "system", "content": [tool_result("toolu_sys_res")]},
+            {"role": "user", "content": [tool_result("toolu_b")]}
+        ]}));
+        let shifted = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": "checking"},
+            {"role": "system", "content": "stay brief"},
+            {"role": "user", "content": [tool_result("toolu_wrong")]}
+        ]}));
+        assert!(
+            shifted.contains("messages.4.content.0: unexpected `tool_use_id` found in `tool_result` blocks: toolu_wrong"),
+            "{shifted}"
+        );
+        let missing_dup = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a")]},
+            {"role": "user", "content": "never mind"}
+        ]}));
+        assert!(
+            missing_dup.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a, toolu_a. Each `tool_use` block"),
+            "{missing_dup}"
+        );
+        let trailing_multi = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b")]}
+        ]}));
+        assert!(
+            trailing_multi.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a, toolu_b. Each `tool_use` block"),
+            "{trailing_multi}"
+        );
+        let extra_after_one = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a"), tool_result("toolu_extra")]}
+        ]}));
+        assert!(
+            extra_after_one.contains("messages.2.content.1: unexpected `tool_use_id` found in `tool_result` blocks: toolu_extra"),
+            "{extra_after_one}"
+        );
+        let dup_in_many = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "user", "content": [tool_result("toolu_a"), tool_result("toolu_a")]}
+        ]}));
+        assert!(
+            dup_in_many.contains("messages.2.content.1: `tool_result` blocks must each answer a different `tool_use_id`: toolu_a is answered twice."),
+            "{dup_in_many}"
+        );
+        let result_after_plain = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": "sunny"},
+            {"role": "user", "content": [tool_result("toolu_orphan")]}
+        ]}));
+        assert!(
+            result_after_plain.contains("messages.2.content.0: unexpected `tool_use_id` found in `tool_result` blocks: toolu_orphan"),
+            "{result_after_plain}"
+        );
     }
 
     #[test]
