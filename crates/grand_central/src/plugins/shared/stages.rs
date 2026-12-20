@@ -460,6 +460,12 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
             .as_ref()
             .is_some_and(|fallback| fallback.orders_by_its_rows_at(phase))
     }
+
+    fn reads_session_pins(&self) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.reads_session_pins())
+    }
 }
 
 /// The plugin's `pick` stage: the plugin names one surviving position, the

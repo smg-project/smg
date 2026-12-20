@@ -438,7 +438,7 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     assert_eq!(used, [0.0], "no part stays booked");
 }
 
-/// This item has no uncached-token estimate under the single binding. At full share `count-only`
+/// This request has no uncached-token estimate under the single binding. At full share `count-only`
 /// writes no sum. Below full share the decline immediately returns the amount booked.
 #[test]
 fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {

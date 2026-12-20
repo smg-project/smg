@@ -591,6 +591,7 @@ fn the_frames_of_a_take_are_told_under_one_world() {
 fn the_leases_an_issue_ends_are_told_under_one_world() {
     let now = Instant::now();
     let (store, a, _, first) = under_bed(3, now);
+    // All three are past due; an issue ends two at most, so the next issue ends the third.
     let late = now + Duration::from_secs(6);
     issued_at(&store, a, late);
     let later = store.snapshot();

@@ -1,4 +1,6 @@
-//! Replay from each snapshot's position must reproduce the next snapshot without gaps.
+//! Standbys restore from snapshot parts on their stream and replay the log from each snapshot's
+//! position, which must reproduce the next snapshot without gaps. The operators' `GetSnapshot`
+//! restores no standby.
 
 use std::{
     net::SocketAddr,

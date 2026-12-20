@@ -10,7 +10,6 @@
 use std::{iter, ptr, sync::Arc, time::Duration};
 
 use smg_worker::{
-    health::circuit_breaker::CircuitState,
     identity::basic::{BasicWorker, Worker},
     registry::Generation,
 };
@@ -155,13 +154,7 @@ fn stands_beside<G: Generation>(
 /// An expired window can still read open until the next routing read, but has no time left.
 fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
     let object = worker.as_any().downcast_ref::<BasicWorker>()?;
-    let breaker = object.circuit_breaker.load();
-    if !matches!(breaker.peek_state(), CircuitState::Open) {
-        return None;
-    }
-    let window = breaker.config().timeout_duration;
-    let left = window.checked_sub(breaker.time_since_last_state_change())?;
-    (!left.is_zero()).then_some(left)
+    object.circuit_breaker.load().open_window_left()
 }
 
 /// The holder writes the registry, so its record normally gives the listed object.

@@ -17,7 +17,7 @@ use rustls::crypto::{ring, CryptoProvider};
 use tracing::{debug, info, warn};
 use url::Url;
 
-use crate::jwt::JwtValidatorError;
+use crate::error::{JwksError, JwtValidatorError};
 
 /// Limit response bodies to 1 MiB to prevent resource exhaustion.
 const MAX_JWKS_RESPONSE_SIZE: u64 = 1024 * 1024;
@@ -30,45 +30,6 @@ const UNKNOWN_KID_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 /// A successful fetch resets it.
 const FIRST_RETRY_WAIT: Duration = Duration::from_secs(1);
 const RETRY_WAIT_CAP: Duration = Duration::from_secs(60);
-
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum JwksError {
-    #[error("Failed to fetch OIDC discovery document: {0}")]
-    DiscoveryFetch(String),
-
-    #[error("Failed to parse OIDC discovery document: {0}")]
-    DiscoveryParse(String),
-
-    #[error("OIDC discovery document is for the issuer {discovered:?}, not the configured issuer {configured:?} (OpenID Connect Discovery 1.0 requires the two to be identical)")]
-    IssuerMismatch {
-        configured: String,
-        discovered: String,
-    },
-
-    #[error("JWKS URI not found in discovery document")]
-    JwksUriNotFound,
-
-    #[error("Failed to fetch JWKS: {0}")]
-    JwksFetch(String),
-
-    #[error("Failed to parse JWKS: {0}")]
-    JwksParse(String),
-
-    #[error("Key not found for kid: {0}")]
-    KeyNotFound(String),
-
-    #[error("Invalid URL: {0}")]
-    InvalidUrl(String),
-
-    #[error("SSRF protection: {0}")]
-    SsrfBlocked(String),
-
-    #[error("Response too large: {0} bytes (max: {1})")]
-    ResponseTooLarge(u64, u64),
-
-    #[error("Failed to create HTTP client: {0}")]
-    HttpClientError(String),
-}
 
 fn is_private_ip(ip: &IpAddr) -> bool {
     // IPv4-mapped IPv6 reaches the same destination as its embedded IPv4.
@@ -218,6 +179,10 @@ impl CachedJwks {
 
     fn is_expired(&self) -> bool {
         self.fetched_at.elapsed() > self.ttl
+    }
+
+    fn key(&self, kid: &str) -> Option<&Arc<SigningKey>> {
+        self.keys.get(kid)
     }
 }
 
@@ -545,7 +510,7 @@ impl JwksProvider {
         self.cache
             .read()
             .as_ref()
-            .and_then(|cached| cached.keys.get(kid))
+            .and_then(|cached| cached.key(kid))
             .cloned()
     }
 

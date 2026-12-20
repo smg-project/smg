@@ -164,8 +164,8 @@ fn a_take_that_still_waits_to_lead_names_no_successor_and_states_no_wait() {
 
 #[test]
 fn a_candidate_that_read_no_name_waits_the_stated_wait_and_takes_behind_it() {
-    // Even the nominee waits from first sight of the release if it missed the name, e.g. on a
-    // broken stream or an older build.
+    // The nominee is gone. A standby that read no name waits the stated wait from first sight,
+    // as would the nominee on a broken stream or an older build.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut a = leads(&lease, t0);
