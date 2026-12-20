@@ -1896,6 +1896,128 @@ def test_non_test_exemption_tracks_child_directory_per_file(tmp_path):
     ]
 
 
+def test_inline_module_path_reset_uses_non_test_load_without_false_fault(tmp_path):
+    with_example = dict(VIEW)
+    with_example["examples/demo.rs"] = '#[path = "../tests/unit/view/helper.rs"]\nmod helper;\n'
+    with_example["tests/unit/view/tests.rs"] = "mod helper;\n"
+    with_example["tests/unit/view/helper.rs"] = (
+        '#[path = "."]\nmod outer {\n    #[cfg(not(test))]\n    mod sibling;\n}\n'
+    )
+    with_example["tests/unit/view/sibling.rs"] = ""
+    assert faults(tmp_path / "with-example", with_example) == []
+
+    without_example = dict(with_example)
+    del without_example["examples/demo.rs"]
+    assert faults(tmp_path / "without-example", without_example) == [
+        f"tests/unit/view/helper.rs:3: {DISABLED_LOAD} tests/unit/view/sibling.rs"
+    ]
+
+    conditional_reset = dict(with_example)
+    conditional_reset["tests/unit/view/helper.rs"] = (
+        '#[cfg_attr(unix, path = ".")]\nmod outer {\n    #[cfg(not(test))]\n    mod sibling;\n}\n'
+    )
+    conditional_reset["tests/unit/view/helper/outer/sibling.rs"] = ""
+    assert faults(tmp_path / "conditional-reset", conditional_reset) == [
+        f"tests/unit/view/helper.rs:3: {DISABLED_LOAD} tests/unit/view/helper/outer/sibling.rs"
+    ]
+
+
+def test_conditional_cfg_attr_path_hitting_default_target_in_non_test_build_is_not_flagged(
+    tmp_path,
+):
+    with_example = dict(VIEW)
+    with_example["examples/demo.rs"] = '#[path = "../tests/unit/view/helper.rs"]\nmod helper;\n'
+    with_example["tests/unit/view/tests.rs"] = "mod helper;\n"
+    with_example["tests/unit/view/helper.rs"] = (
+        '#[cfg(not(test))]\n#[cfg_attr(not(test), path = "helper/cases.rs")]\nmod cases;\n'
+    )
+    with_example["tests/unit/view/helper/cases.rs"] = ""
+    assert faults(tmp_path / "with-example", with_example) == []
+
+    without_example = dict(with_example)
+    del without_example["examples/demo.rs"]
+    assert faults(tmp_path / "without-example", without_example) == [
+        f"tests/unit/view/helper.rs:1: {DISABLED_LOAD} tests/unit/view/helper/cases.rs"
+    ]
+
+
+def test_integration_test_program_route_does_not_grant_non_test_exemption(tmp_path):
+    gated_program = dict(VIEW)
+    gated_program["tests/unit/view/tests.rs"] = 'include!("../../common/mid.rs");\n'
+    gated_program["tests/common/mid.rs"] = '#[cfg(not(test))]\ninclude!("helper.rs");\n'
+    gated_program["tests/common/helper.rs"] = ""
+    gated_program["tests/it.rs"] = '#[cfg(test)]\ninclude!("common/mid.rs");\n'
+    assert faults(tmp_path / "gated-program", gated_program) == [
+        f"tests/common/mid.rs:1: {DISABLED_LOAD} tests/common/helper.rs"
+    ]
+
+    ungated_program = dict(gated_program)
+    ungated_program["tests/it.rs"] = 'include!("common/mid.rs");\n'
+    assert faults(tmp_path / "ungated-program", ungated_program) == [
+        f"tests/common/mid.rs:1: {DISABLED_LOAD} tests/common/helper.rs"
+    ]
+
+    with_example = dict(gated_program)
+    with_example["examples/demo.rs"] = 'include!("../tests/common/mid.rs");\n'
+    assert faults(tmp_path / "with-example", with_example) == []
+
+
+def test_non_test_route_merging_preserves_common_constraints_regardless_of_order(tmp_path):
+    aliases = "".join(
+        f'#[cfg(all(feature = "bench", feature = "opt{i}"))]\n'
+        '#[path = "../tests/unit/view/tests.rs"]\n'
+        f"mod alias{i};\n"
+        for i in range(9)
+    )
+    shared = (
+        '#[cfg(any(test, feature = "bench"))]\n#[path = "../tests/unit/view/tests.rs"]\nmod shared;\n'
+        + pointer("../tests/unit/view/tests.rs")
+    )
+    base = dict(VIEW)
+    base["tests/unit/view/tests.rs"] = (
+        '#[cfg(all(not(test), not(feature = "bench")))]\nmod helper;\n'
+    )
+    base["tests/unit/view/helper.rs"] = ""
+
+    after = {**base, "src/view.rs": shared + aliases}
+    assert faults(tmp_path / "aliases-after", after) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+    before = {**base, "src/view.rs": aliases + shared}
+    assert faults(tmp_path / "aliases-before", before) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+    multi_hop = dict(base)
+    multi_hop["src/lib.rs"] = "mod view;\n" + "".join(f"mod a{i};\n" for i in range(10))
+    multi_hop["src/view.rs"] = pointer("../tests/unit/view/tests.rs")
+    for i in range(10):
+        multi_hop[f"src/a{i}.rs"] = (
+            f'#[cfg(all(feature = "bench", feature = "opt{i}"))]\n'
+            '#[path = "../tests/unit/view/tests.rs"]\nmod shared;\n'
+        )
+    assert faults(tmp_path / "multi-hop", multi_hop) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+    staggered = dict(base)
+    staggered["src/lib.rs"] = "mod view;\nmod c0;\n"
+    staggered["src/view.rs"] = pointer("../tests/unit/view/tests.rs")
+    staggered["tests/unit/view/tests.rs"] = (
+        '#[cfg(all(not(test), not(feature = "a"), not(feature = "b")))]\nmod helper;\n'
+    )
+    for i in range(11):
+        next_mod = f'#[path = "c{i + 1}.rs"]\nmod c{i + 1};\n' if i < 10 else ""
+        staggered[f"src/c{i}.rs"] = (
+            f'#[cfg(all(any(feature = "a", feature = "b"), feature = "opt{i}"))]\n'
+            '#[path = "../tests/unit/view/tests.rs"]\nmod shared;\n' + next_mod
+        )
+    assert faults(tmp_path / "staggered", staggered) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+
 def test_disabled_test_target_does_not_exempt_unit_file_from_cfg_test(tmp_path):
     files = {
         **VIEW,
