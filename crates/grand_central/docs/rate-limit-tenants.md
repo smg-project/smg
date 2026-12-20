@@ -109,15 +109,12 @@ The tenant `auth:research` may send twenty million tokens a minute, and its requ
 Every other tenant has the limit's two amounts.
 
 - Each amount goes by itself: the entry's where it states one, and the limit's own where it states none.
-- An entry states one amount at least, and it may state one that the limit leaves out.
-  The limit then counts that amount for every tenant, as a limit that states it does.
+- An entry states one amount at least, and only amounts that the limit itself states.
 - The tenant's bucket and its refill follow its own amounts, under the limit's `burst_s`.
 - The spec lists each such tenant under its top-level `tenants`, and `"*"` is no entry under a limit.
 - A limit names 65,536 tenants at the most, and a limit with `shared: true` names none.
 - A changed amount applies at once, and the tenant keeps what it spent.
   A tenant whose entry is lowered or taken out then waits for the smaller refill: at 2 requests a minute, 900 spent take about 7.5 hours to pay.
-- An entry that states the limit's first kind of token starts every counter of the limit full: [a counter's life](rate-limit.md#a-counters-life) says why.
-  The limit then counts by kind for every tenant, at 130 bytes a tenant in place of 66.
 - The limit's series count a named tenant with the others: no row names it.
 - A controller refuses a limit that names tenants, in an admission that a binding names.
 
@@ -405,7 +402,7 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. An SMG gateway can state tenants. |
 | `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
 | `admissions.NAME.rate_limits[N].tenants` | Any entry in an admission that a binding names, on a controller. |
-| `admissions.NAME.rate_limits[N].tenants.ID` | An entry that sets no amount. An amount of 0 is refused at its own field. |
+| `admissions.NAME.rate_limits[N].tenants.ID` | An entry that sets no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler in an admission with no load limit: it holds requests for one. |

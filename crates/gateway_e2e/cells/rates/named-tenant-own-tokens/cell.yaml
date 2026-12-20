@@ -1,8 +1,8 @@
-shows: A named tenant's entry may state an amount that its limit leaves out, and that budget refuses the tenant alone.
+shows: A named tenant's entry overrides a token amount that its limit states, while another tenant keeps the limit's own token budget.
 
 not_under:
   - file: not-under-no-entry.yaml
-    why: With no entry of its own, `gold` has no budget of tokens, and all five of its requests pass.
+    why: With no entry of its own, `gold` has the limit's 1000 tokens a minute, so only three of its six requests pass.
 
 gateway:
   # The tenant is the value of the `x-smg-tenant-id` header.
@@ -14,31 +14,35 @@ workers:
     args: [--output-tokens, "450"]
 
 script:
-  - send: { as: gold, count: 5, headers: { x-smg-tenant-id: gold } }
+  - send: { as: gold, count: 6, headers: { x-smg-tenant-id: gold } }
   - send: { as: plain, count: 5, headers: { x-smg-tenant-id: plain } }
 
 expect:
-  # Each good end charges its answer's 450 tokens to its tenant: three
-  # ends take `gold` past its own 1000, while its requests have room.
+  # Five good ends take `gold` past its own 2100 tokens while its requests have room.
   - answers:
       of: gold
-      status: { 200: 3, 429: 2 }
-      worker: { a: 3 }
+      status: { 200: 5, 429: 1 }
+      worker: { a: 5 }
   - answers:
       of: gold
       only: 429
       status: 429
       code: policy_rate_limit_exceeded
-  # The limit states no budget of tokens: `plain` spends as many.
+  # Three good ends take `plain` past the limit's 1000 tokens.
   - answers:
       of: plain
-      status: 200
-      worker: { a: 5 }
+      status: { 200: 3, 429: 2 }
+      worker: { a: 3 }
+  - answers:
+      of: plain
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
   - received: { a: 8 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: both, rate_limit: "0", result: refused, amount: tokens }
-      is: 2
+      is: 3
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: both, rate_limit: "0", result: passed }

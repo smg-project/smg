@@ -96,7 +96,7 @@ impl Share {
 struct PolicyRateLimit {
     admission: String,
     index: usize,
-    rpm: Option<u64>,
+    rpm: u64,
     tenant_rpm: BTreeMap<String, u64>,
     burst_s: u64,
     shared: bool,
@@ -106,8 +106,8 @@ struct PolicyRateLimit {
 }
 
 impl PolicyRateLimit {
-    fn rpm_of(&self, tenant: &str) -> Option<u64> {
-        self.tenant_rpm.get(tenant).copied().or(self.rpm)
+    fn rpm_of(&self, tenant: &str) -> u64 {
+        self.tenant_rpm.get(tenant).copied().unwrap_or(self.rpm)
     }
 
     /// Matches `Admission::succeed` and `Limit::succeed` in `crates/grand_central`.
@@ -771,21 +771,25 @@ fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
             if limit["mode"].as_str() != Some("enforce") {
                 continue;
             }
-            let rpm = limit["requests_per_minute"].as_u64().filter(|&r| r > 0);
+            let Some(rpm) = limit["requests_per_minute"].as_u64().filter(|&r| r > 0) else {
+                continue;
+            };
             let shared = limit["shared"]
                 .as_bool()
                 .unwrap_or_else(|| limit["by"].as_str() == Some("admission"));
-            let named = || limit["tenants"].as_object().into_iter().flatten();
-            let states = |written: &Value| KIND_FIELDS.iter().any(|field| written[field].is_u64());
-            let by_kind = states(limit) || named().any(|(_, entry)| states(entry));
+            let by_kind = KIND_FIELDS
+                .iter()
+                .any(|field| limit[field].as_u64().is_some());
             let own = |(id, entry): (&String, &Value)| {
-                Some((id.clone(), entry["requests_per_minute"].as_u64()?))
+                let rpm = entry["requests_per_minute"].as_u64().filter(|&r| r > 0)?;
+                Some((id.clone(), rpm))
             };
+            let tenants = limit["tenants"].as_object().into_iter().flatten();
             out.push(PolicyRateLimit {
                 admission: name.to_string(),
                 index,
                 rpm,
-                tenant_rpm: named().filter_map(own).collect(),
+                tenant_rpm: tenants.filter_map(own).collect(),
                 burst_s: limit["burst_s"].as_u64().unwrap_or(60),
                 shared,
                 by_kind,
@@ -794,7 +798,6 @@ fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
             });
         }
     }
-    out.retain(|limit| limit.rpm.is_some() || !limit.tenant_rpm.is_empty());
     out
 }
 
@@ -1104,10 +1107,8 @@ fn check_policy_windows(
     findings: &mut Vec<String>,
 ) {
     let bound = |rpm: u64| move |dt: f64| max_admitted(rpm, deciding_share, limit.burst_s, dt);
-    // Requests that no number bounds have no window to exceed.
-    let worst = |spans: &[Span], rpm: Option<u64>| worst_window(spans, bound(rpm?));
     if limit.shared {
-        if let Some(excess) = worst(&routed.all, limit.rpm) {
+        if let Some(excess) = worst_window(&routed.all, bound(limit.rpm)) {
             findings.push(format!(
                 "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests in {:.3} s, \
                  above the window limit of {}",
@@ -1124,7 +1125,7 @@ fn check_policy_windows(
         return;
     }
     for (tenant, intervals) in &routed.by_tenant {
-        if let Some(excess) = worst(intervals, limit.rpm_of(tenant)) {
+        if let Some(excess) = worst_window(intervals, bound(limit.rpm_of(tenant))) {
             findings.push(format!(
                 "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests for tenant \
                  `{tenant}` in {:.3} s, above the window limit of {}",
@@ -1175,9 +1176,7 @@ fn check_passed_bound(
     findings: &mut Vec<String>,
 ) {
     // No tenant's bucket holds more than the largest that the limit or one of its entries states.
-    // A limit that states none leaves a tenant it does not name with no bound, and so their sum.
-    let Some(own) = limit.rpm else { return };
-    let most = limit.tenant_rpm.values().copied().fold(own, u64::max);
+    let most = limit.tenant_rpm.values().copied().fold(limit.rpm, u64::max);
     let per_bucket = max_admitted(most, share, limit.burst_s, window.as_secs_f64());
     let allowed = if limit.shared {
         per_bucket

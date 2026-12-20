@@ -995,26 +995,6 @@ fn a_named_tenant_is_held_to_its_own_requests_a_minute() {
     assert!(over[0].contains("tenant `header:blue`"), "{over:?}");
 }
 
-/// A limit that states no `requests_per_minute` of its own still holds a tenant to the number
-/// that the tenant's entry states, and leaves every other tenant with no bound.
-#[test]
-fn a_named_tenants_requests_are_held_under_a_limit_that_states_none() {
-    let limit = json!({
-        "tokens_per_minute": 1000,
-        "mode": "enforce",
-        "tenants": { "header:red": { "requests_per_minute": 3 } },
-    });
-    let found =
-        |red: u64, blue: u64| found_under(limit.clone(), true, &[("red", red), ("blue", blue)]);
-
-    assert_eq!(found(3, 9), Vec::<String>::new());
-    let over = found(4, 9);
-    assert_eq!(over.len(), 1, "{over:?}");
-    let held = "routed 4 requests for tenant `header:red`";
-    assert!(over[0].contains(held), "{over:?}");
-    assert!(over[0].ends_with("above the window limit of 3"), "{over:?}");
-}
-
 /// The gateway keys a caller that states no trusted tenant by its address, the bed's loopback:
 /// an entry under that key gives the caller its own number.
 #[test]

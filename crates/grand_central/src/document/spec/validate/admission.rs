@@ -198,6 +198,9 @@ const NAMED_EVERY_OTHER: &str =
 const NO_AMOUNT_OF_ITS_OWN: &str =
     "an entry that states `requests_per_minute`, `tokens_per_minute` or a kind's `_tokens_per_minute`";
 
+const NAMED_UNSTATED: &str =
+    "left out while the limit leaves it out: state that amount on the limit itself";
+
 /// The standalone controller copies a limit's spending to its standby by the limit's own amounts.
 const NAMED_BY_FRAMES: &str =
     "a rate limit's `tenants`, under a host whose requests are made of frames";
@@ -537,8 +540,12 @@ fn check_named(limit: &AdmissionRateLimit, at: &At) -> Result<(), SpecError> {
         if amounts.iter().all(Option::is_none) {
             return Err(within.bad(id, "no amount", NO_AMOUNT_OF_ITS_OWN));
         }
-        for ((name, _), amount) in limit.amounts().into_iter().zip(amounts) {
-            if amount == Some(0) {
+        for ((name, own), amount) in limit.amounts().into_iter().zip(amounts) {
+            let Some(amount) = amount else { continue };
+            if own.is_none() {
+                return Err(within.sub(id).bad(name, amount, NAMED_UNSTATED));
+            }
+            if amount == 0 {
                 return Err(within.sub(id).bad(name, 0, LIMIT_AMOUNT));
             }
         }

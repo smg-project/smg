@@ -298,7 +298,7 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 ### `admissions.<name>.rate_limits[].tenants.<id>`
 
 An entry gives one tenant amounts of its own under the limit.
-It states one amount at least, and it may state one that the limit leaves out.
+It states one amount at least, and only amounts that the limit itself states.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
@@ -310,7 +310,6 @@ It states one amount at least, and it may state one that the limit leaves out.
 | `input_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in input tokens a minute. |
 
 The tenant's bucket holds the limit's `burst_s` seconds of each of its amounts.
-An amount that an entry states counts among those its limit can refuse with, where two limits must answer alike.
 The standalone controller refuses a limit that names tenants, in an admission that a binding names.
 
 ### `refusal`

@@ -2091,21 +2091,11 @@ impl AdmissionRateLimit {
         ]
     }
 
-    /// Which amounts the limit or one of its `tenants` states, in the order of [`Self::amounts`].
-    pub(crate) fn states(&self) -> [bool; 6] {
-        let mut states = self.amounts().map(|(_, amount)| amount.is_some());
-        for entry in self.tenants.values() {
-            for (state, amount) in states.iter_mut().zip(entry.amounts()) {
-                *state |= amount.is_some();
-            }
-        }
-        states
-    }
-
     /// Whether the limit states an amount of tokens: of every kind
-    /// together, or of one kind. An entry of its `tenants` states for it too.
+    /// together, or of one kind.
     pub(crate) fn counts_tokens(&self) -> bool {
-        self.states()[1..].contains(&true)
+        let mut of_tokens = self.amounts().into_iter().skip(1);
+        of_tokens.any(|(_, amount)| amount.is_some())
     }
 }
 

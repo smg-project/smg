@@ -1,9 +1,12 @@
 //! A rate limit has one scope, whichever key the document uses.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use schemars::{JsonSchema, Schema};
-use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{
+    de::{Error as _, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 use serde_json::{json, Value};
 
 use super::{AdmissionMode, AdmissionRateLimit, RefusalSpec};
@@ -54,23 +57,59 @@ impl TenantRateLimit {
     }
 }
 
+const AMOUNT_NAMES: [&str; 6] = [
+    "requests_per_minute",
+    "tokens_per_minute",
+    "output_tokens_per_minute",
+    "uncached_tokens_per_minute",
+    "cached_tokens_per_minute",
+    "input_tokens_per_minute",
+];
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+#[expect(clippy::enum_variant_names, reason = "the six spec field names")]
+enum TenantField {
+    RequestsPerMinute,
+    TokensPerMinute,
+    OutputTokensPerMinute,
+    UncachedTokensPerMinute,
+    CachedTokensPerMinute,
+    InputTokensPerMinute,
+}
+
 impl<'de> Deserialize<'de> for TenantRateLimit {
     // By hand, from a map alone: a derived reader would take a list of amounts by position too.
     fn deserialize<D: Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
-        let mut entry = Self::default();
-        for (name, amount) in super::keyed_once::<_, Option<u32>>(reader)? {
-            let place = match name.as_str() {
-                "requests_per_minute" => &mut entry.requests_per_minute,
-                "tokens_per_minute" => &mut entry.tokens_per_minute,
-                "uncached_tokens_per_minute" => &mut entry.uncached_tokens_per_minute,
-                "cached_tokens_per_minute" => &mut entry.cached_tokens_per_minute,
-                "output_tokens_per_minute" => &mut entry.output_tokens_per_minute,
-                "input_tokens_per_minute" => &mut entry.input_tokens_per_minute,
-                _ => return Err(D::Error::custom(format_args!("unknown field `{name}`"))),
-            };
-            *place = amount;
+        struct Entry;
+        impl<'de> Visitor<'de> for Entry {
+            type Value = TenantRateLimit;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = [None; 6];
+                while let Some(field) = map.next_key::<TenantField>()? {
+                    let at = field as usize;
+                    if seen[at].is_some() {
+                        let name = AMOUNT_NAMES[at];
+                        let msg = format!("the key `{name}` is written twice");
+                        return Err(A::Error::custom(msg));
+                    }
+                    seen[at] = Some(map.next_value()?);
+                }
+                let [r, t, o, u, c, i] = seen.map(Option::flatten);
+                Ok(TenantRateLimit {
+                    requests_per_minute: r,
+                    tokens_per_minute: t,
+                    output_tokens_per_minute: o,
+                    uncached_tokens_per_minute: u,
+                    cached_tokens_per_minute: c,
+                    input_tokens_per_minute: i,
+                })
+            }
         }
-        Ok(entry)
+        reader.deserialize_map(Entry)
     }
 }
 

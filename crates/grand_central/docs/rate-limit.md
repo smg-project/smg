@@ -3,7 +3,7 @@
 [The target design](design-target-spec.md#rate-limits) proposes tenant overrides and a separate budget for requests without a tenant.
 Today a request with no tenant passes a per-tenant limit uncounted.
 
-**Status: pieces 1 to 11, 13 and 17 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
+**Status: pieces 1 to 11, 13 and 17 of the [build order](#build-order) are built, pieces 12, 14, 16 and 18 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
 A host's own process and a controller each keep a budget for each kind of token.
 A host's own process charges a single request's cached part by estimate, and the wire carries a refusal's amount.
@@ -164,7 +164,7 @@ To preserve counters on reload, change the spelling without renaming the admissi
 | `input_tokens_per_minute` | The budget in input tokens, cached or not. | 1 to 4294967295. | Unset: that kind has no budget of its own |
 | `burst_s` | The seconds of each amount that a counter holds, which bounds a burst. | 1 to 60. | 60: a minute's amount |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | The two words. | `count-only` |
-| `tenants` | Amounts of their own for named tenants, by tenant id. | At most 65536 entries, each with one of the six amounts at least. | None |
+| `tenants` | Amounts of their own for named tenants, by tenant id. | At most 65536 entries, each overriding one amount of the limit at least. | None |
 
 - A limit may state requests, tokens or both, in the gateway limiter's own two words.
   The admission's `share` serves a budget as it serves each worker's ceiling.
@@ -193,7 +193,7 @@ To preserve counters on reload, change the spelling without renaming the admissi
 
 - **A tenant's own amounts are written under the limit's `tenants`.**
   It goes amount by amount: the entry's where it states one, and the limit's own where it states none.
-  An entry may state an amount that its limit leaves out, and the limit then counts that amount for its tenants.
+  An entry may state only amounts that its limit states: to override an amount for a tenant, state that amount on the limit itself.
   The spec lists each such tenant under its top-level `tenants`, as it lists one that a binding names.
 
 - **A tenant's budget apart is written with bindings.**
@@ -214,7 +214,7 @@ The validator refuses these, each by its path:
 | `admissions.NAME.rate_limits[N].burst_s` | 0, or a number over 60. A fraction is refused at the same path, where the document is read. |
 | `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
 | `admissions.NAME.rate_limits[N].tenants` | Any entry in an admission that a binding names, on a controller. |
-| `admissions.NAME.rate_limits[N].tenants.ID` | An entry that states no amount. An amount of 0 is refused at its own field. |
+| `admissions.NAME.rate_limits[N].tenants.ID` | An entry that states no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler with no load limit: it holds requests for one. |
 
@@ -524,7 +524,6 @@ Its answers may hold 400,000 tokens.
 - **A limit that gains its first kind, or loses its last.**
   It starts with full counters, and its series count from zero.
   A limit that states a kind keeps another slot, and no counter crosses between the two.
-  A kind that a named tenant's entry states is the limit's kind for this.
 
 ## One decision's order
 
@@ -926,7 +925,6 @@ The table stays for the decisions that cite it, and the rows under it are the de
 
 - **A limit that names tenants** keeps their amounts apart from its counters: 32 to 64 bytes a named tenant, and 192 bytes for each set of amounts that its entries state.
   A counter keeps its size, and a request of a named tenant pays one lookup more by its fingerprint, with no allocation.
-  A kind that an entry states gives the limit the slot of 64 bytes for every tenant, as a kind that the limit states does.
 
 - **Its request** pays the refill, a compare and an addition for each of its counter's six numbers, whatever the limit states.
   Its end pays one lookup of its counter for each limit that charged it, the refill and an addition for each of the five numbers of tokens.
@@ -1092,7 +1090,7 @@ The others:
 21. A tenant's own amount.
     Recommended: by a binding that names another admission, and no list of tenants in a limit.
     The cost: a tenant with its own amount takes no part in the others' hold or their limit by admission.
-    [The target design](design-target-spec.md) took the other road, a limit's `tenants`: step 18 of the build order built it.
+    [The target design](design-target-spec.md) took the other road, a limit's `tenants`: piece 18 of the [build order](#build-order) built it in a host's own process.
 
 22. Two admissions that only limit over one model.
     Recommended: allowed.

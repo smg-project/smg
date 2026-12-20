@@ -969,9 +969,6 @@ impl Limit {
         }
         if !placed.is_empty() {
             self.named = Some(Box::new(Named::of(&placed, budgets.into())));
-            let states = self.states();
-            self.by_kind |= states[PLAIN..].contains(&true);
-            self.counts_tokens |= states[1..].contains(&true);
         }
         self
     }
@@ -983,15 +980,6 @@ impl Limit {
         };
         cold_path();
         named.budget_of(tenant).unwrap_or(&self.budget)
-    }
-
-    /// Which amounts the limit or a tenant it names states.
-    fn states(&self) -> [bool; AMOUNTS.len()] {
-        let named = self.named.iter().flat_map(|named| &named.budgets);
-        named.fold(self.budget.states(), |states, budget| {
-            let named = budget.states();
-            array::from_fn(|at| states[at] || named[at])
-        })
     }
 
     pub(crate) const fn follows(&self) -> bool {
@@ -1079,7 +1067,7 @@ impl Limit {
     /// the estimate ([`judge_estimated`]). One of the output or the whole input alone reads
     /// no part of a body.
     pub(crate) fn takes_estimate(&self) -> bool {
-        let states = self.states();
+        let states = self.budget.states();
         INPUT_PARTS.into_iter().any(|part| states[part as usize])
     }
 
@@ -1509,7 +1497,7 @@ impl Limit {
     /// limit that was never charged reads its zeros.
     pub(crate) fn read(&self) -> Counts {
         let mut counts = Counts {
-            states: self.states(),
+            states: self.budget.states(),
             counters: usize::from(self.by == RateLimitBy::Admission),
             told: self.by_kind.then_some([0; KINDS.len()]),
             ..Counts::default()

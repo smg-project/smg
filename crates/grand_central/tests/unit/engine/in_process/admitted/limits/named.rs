@@ -68,12 +68,26 @@ fn a_named_tenant_is_judged_by_its_own_amount_by_name_or_by_fingerprint() {
     );
 }
 
-/// The limit states no budget of tokens and its named tenant does: that tenant alone is refused
-/// for its tokens, and the refusal reads the limit's own block.
+/// The limit states tokens and its named tenant overrides them with a smaller budget: that
+/// tenant alone is refused for its tokens, and the refusal reads the limit's own block.
 #[test]
 fn a_named_tenants_own_amount_refuses_with_its_limits_block() {
-    let vip = json!({ "auth:vip": { "tokens_per_minute": 4 } });
-    let engine = hosted_as(naming_vip(1, vip));
+    let limits = json!([{
+        "requests_per_minute": 10,
+        "tokens_per_minute": 100,
+        "mode": "enforce",
+        "refusal": { "status": 529 },
+        "tenants": { "auth:vip": { "tokens_per_minute": 4 } },
+    }]);
+    let mut document = limiting(stock("round_robin"), 1, limits);
+    document
+        .tenants
+        .insert("auth:vip".to_owned(), TenantSpec::default());
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .answering_refusal_blocks();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid");
+    let engine = hosted_as(spec);
     let place = placer(engine);
     assert_eq!(
         place(Some("auth:vip"), 0),
@@ -89,7 +103,7 @@ fn a_named_tenants_own_amount_refuses_with_its_limits_block() {
     assert_eq!(
         place(Some("auth:other"), 0),
         (true, None),
-        "no budget of tokens"
+        "within the limit's 100 tokens"
     );
     let mut page = String::new();
     engine.render_series(&mut page);

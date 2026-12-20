@@ -1,7 +1,8 @@
-# One limit by tenant, enforced: 10 requests a minute for each tenant,
-# and no budget of tokens. The tenant `gold`, which the limit names,
-# has 1000 tokens a minute of its own beside the limit's requests. A
-# tenant the header names has the id `header:<value>`.
+# One limit by tenant, enforced: 10 requests and 1000 tokens a minute
+# for each tenant, and 2100 tokens a minute for `gold`. Each answer
+# states 450 output tokens, so `gold` passes five requests before its
+# token budget runs out while `plain` passes three. A tenant the header
+# names has the id `header:<value>`.
 apiVersion: smg.policy/v1
 profiles:
   default:
@@ -10,10 +11,11 @@ admissions:
   both:
     rate_limits:
       - requests_per_minute: 10
+        tokens_per_minute: 1000
         mode: enforce
         tenants:
           "header:gold":
-            tokens_per_minute: 1000
+            tokens_per_minute: 2100
 tenants:
   "header:gold": {}
 bindings:

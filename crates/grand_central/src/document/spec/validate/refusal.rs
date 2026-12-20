@@ -104,10 +104,10 @@ pub(super) fn check_one_block_an_amount(
     Ok(())
 }
 
-/// The names of the amounts `limit` can refuse with: those it states, and its `tenants` state.
+/// The names of the amounts `limit` states, each one it can refuse with.
 fn stated(limit: &AdmissionRateLimit) -> impl Iterator<Item = &'static str> {
-    let amounts = limit.amounts().into_iter().zip(limit.states());
-    amounts.filter_map(|((name, _), states)| states.then_some(name))
+    let amounts = limit.amounts().into_iter();
+    amounts.filter_map(|(name, amount)| amount.map(|_| name))
 }
 
 /// The path of the first `refusal` block `admission`, under `at`, writes: a rate limit's, in list
