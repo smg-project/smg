@@ -1,4 +1,10 @@
-use std::{borrow::Cow, cell::Cell, collections::HashSet, ops::Range, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::{HashMap, HashSet, VecDeque},
+    ops::Range,
+    sync::Arc,
+};
 
 use llm_tokenizer::{
     traits::{AppendedStep, DecoderChain},
@@ -259,18 +265,41 @@ fn flush_pending_results(messages: &mut Vec<ChatMessage>, pending: &mut Vec<Chat
     else {
         return;
     };
-    let mut next = 0;
-    for call in calls {
-        if let Some(rel) = run[next..].iter().position(
-            |msg| matches!(msg, ChatMessage::Tool { tool_call_id, .. } if tool_call_id == &call.id),
-        ) {
-            run[next..=next + rel].rotate_right(1);
-            next += 1;
+    if run.len() < 2 {
+        return;
+    }
+    let mut slots: HashMap<&str, VecDeque<usize>> = HashMap::with_capacity(calls.len());
+    for (i, call) in calls.iter().enumerate() {
+        slots.entry(call.id.as_str()).or_default().push_back(i);
+    }
+    let mut dest = vec![None; calls.len()];
+    let mut extra = Vec::new();
+    for (src, msg) in run.iter().enumerate() {
+        if let ChatMessage::Tool { tool_call_id, .. } = msg {
+            if let Some(slot) = slots
+                .get_mut(tool_call_id.as_str())
+                .and_then(VecDeque::pop_front)
+            {
+                dest[slot] = Some(src);
+                continue;
+            }
+        }
+        extra.push(src);
+    }
+    let mut perm = vec![0; run.len()];
+    for (dst, src) in dest.into_iter().flatten().chain(extra).enumerate() {
+        perm[src] = dst;
+    }
+    for i in 0..perm.len() {
+        while perm[i] != i {
+            let dst = perm[i];
+            run.swap(i, dst);
+            perm.swap(i, dst);
         }
     }
 }
 
-fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
+fn is_ignored_metadata(item: &ResponseInputOutputItem) -> bool {
     matches!(
         item,
         ResponseInputOutputItem::AdditionalTools { .. }
@@ -279,10 +308,17 @@ fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
             | ResponseInputOutputItem::WebSearchCall { .. }
             | ResponseInputOutputItem::McpListTools { .. }
             | ResponseInputOutputItem::McpApprovalRequest { .. }
-            | ResponseInputOutputItem::McpCall { .. }
-            | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
-            | ResponseInputOutputItem::CustomToolCall { .. }
     )
+}
+
+fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
+    is_ignored_metadata(item)
+        || matches!(
+            item,
+            ResponseInputOutputItem::McpCall { .. }
+                | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
+                | ResponseInputOutputItem::CustomToolCall { .. }
+        )
 }
 
 fn continues_assistant_turn(item: &ResponseInputOutputItem) -> bool {
@@ -305,7 +341,7 @@ fn push_item(
         ResponseInputOutputItem::FunctionCallOutput { call_id: Some(id), .. } if !id.is_empty()
     ) || matches!(item, ResponseInputOutputItem::CustomToolCallOutput { .. });
     if !*client_call_open && !pending_results.is_empty() {
-        if !is_tool_result {
+        if !is_tool_result && !is_ignored_metadata(item) {
             flush_pending_results(messages, pending_results);
         }
     } else if is_tool_result && !pending_results.is_empty() {

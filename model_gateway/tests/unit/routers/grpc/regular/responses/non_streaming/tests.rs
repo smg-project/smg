@@ -1089,3 +1089,202 @@ async fn non_streaming_mixed_generation_survives_conversation_window_truncation(
         );
     }
 }
+
+#[tokio::test]
+async fn non_streaming_mixed_generation_with_web_search_survives_conversation_truncation() {
+    use openai_protocol::common::ConversationRef;
+    use smg_data_connector::{ConversationId, NewConversation};
+    use smg_mcp::BuiltinToolType;
+
+    for model in ["deepseek-flash", "gpt-4o"] {
+        let mut turn = String::new();
+        for i in 0..97 {
+            turn.push_str(&format!(
+                "<tool_call>{{\"name\":\"user_tool\",\"arguments\":{{\"city\":\"c{i}\"}}}}</tool_call>"
+            ));
+        }
+        turn.push_str(
+            "<tool_call>{\"name\":\"web_search\",\"arguments\":{\"query\":\"rust\"}}</tool_call>",
+        );
+        turn.push_str("<tool_call>{\"name\":\"echo\",\"arguments\":{\"q\":\"srv\"}}</tool_call>");
+        let harness = LoopHarness::start(model, vec![turn], false).await;
+        harness.ctx.mcp_orchestrator.tool_inventory().insert_tool(
+            "web_search".to_string(),
+            "test-mcp".to_string(),
+            Tool::new(
+                Cow::Borrowed("web_search"),
+                Cow::Borrowed("hosted web search"),
+                Arc::new(serde_json::Map::new()),
+            ),
+        );
+        harness
+            .ctx
+            .mcp_format_registry
+            .populate_from_server_config(&McpServerConfig {
+                name: "test-mcp".to_string(),
+                transport: McpTransport::Streamable {
+                    url: "http://127.0.0.1:1/mcp".to_string(),
+                    token: None,
+                    headers: HashMap::new(),
+                },
+                proxy: None,
+                required: false,
+                tools: None,
+                builtin_type: Some(BuiltinToolType::WebSearchPreview),
+                builtin_tool_name: Some("web_search".to_string()),
+                internal: false,
+            });
+
+        let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let tenant = storage_tenant(&tenant_meta);
+        let conv_id = format!("conv_mixed_ws_trunc_{model}");
+        harness
+            .ctx
+            .conversation_storage
+            .create_conversation(NewConversation {
+                id: Some(ConversationId::from(conv_id.as_str())),
+                metadata: None,
+                tenant: tenant.clone(),
+            })
+            .await
+            .expect("conversation created");
+
+        let mut req = base_request(model, true);
+        req.conversation = Some(ConversationRef::Id(conv_id.clone()));
+        let (_, stored) = harness.run_and_store(req).await;
+
+        let output = stored["output"].as_array().expect("output array");
+        assert_eq!(output.len(), 100, "{stored}");
+        assert_eq!(output[98]["type"], json!("web_search_call"), "{stored}");
+        assert_eq!(output[99]["type"], json!("mcp_call"), "{stored}");
+
+        let client_call_ids: Vec<String> = output
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .map(|item| item["call_id"].as_str().expect("call_id").to_string())
+            .collect();
+        assert_eq!(client_call_ids.len(), 97);
+
+        let outputs: Vec<ResponseInputOutputItem> = client_call_ids
+            .iter()
+            .enumerate()
+            .map(|(i, call_id)| ResponseInputOutputItem::FunctionCallOutput {
+                id: None,
+                call_id: Some(call_id.clone()),
+                caller: None,
+                name: None,
+                namespace: None,
+                output: StringOrContentParts::String(format!("res_{i}")),
+                status: None,
+            })
+            .collect();
+        let continuation = ResponsesRequest {
+            model: model.to_string(),
+            conversation: Some(ConversationRef::Id(conv_id)),
+            input: ResponseInput::Items(outputs),
+            ..Default::default()
+        };
+        let loaded = load_history(
+            harness.ctx.history_stores(),
+            &continuation,
+            tenant.as_deref(),
+        )
+        .await
+        .expect("truncated conversation history with web_search loads");
+        let replayed = conversions::responses_to_chat(&loaded)
+            .expect("truncated mixed generation with web_search replays cleanly");
+        assert_eq!(replayed.messages.len(), 99, "{model}");
+        assert_eq!(issued_call_ids(&replayed, 0).len(), 98, "{model}");
+        assert_eq!(
+            answered_call_id(&replayed, 1),
+            client_call_ids[0],
+            "{model}"
+        );
+        assert_eq!(
+            answered_call_id(&replayed, 97),
+            client_call_ids[96],
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_streaming_exhausted_max_tool_calls_turn_preserves_public_assistant_output() {
+    let model = "deepseek-flash";
+    let public_turns = vec![
+        concat!(
+            "<think>turn 1</think>",
+            "<tool_call>{\"name\":\"echo\",\"arguments\":{\"q\":\"1\"}}</tool_call>",
+        )
+        .to_string(),
+        concat!(
+            "<think>turn 2</think>Need one more lookup.",
+            "<tool_call>{\"name\":\"echo\",\"arguments\":{\"q\":\"skipped\"}}</tool_call>",
+        )
+        .to_string(),
+        "<think>turn 3</think>Final answer.".to_string(),
+    ];
+    let harness = LoopHarness::start(model, public_turns, false).await;
+    let mut req = base_request(model, false);
+    req.max_tool_calls = Some(1);
+    let (resp, stored) = harness.run_and_store(req).await;
+    assert_eq!(resp.status, ResponseStatus::Completed);
+    assert_eq!(
+        output_types(&stored),
+        [
+            "mcp_list_tools",
+            "reasoning",
+            "mcp_call",
+            "reasoning",
+            "message",
+            "reasoning",
+            "message",
+        ],
+        "{stored}"
+    );
+    assert_eq!(stored["output"][1]["content"][0]["text"], json!("turn 1"));
+    assert_eq!(stored["output"][2]["arguments"], json!("{\"q\":\"1\"}"));
+    assert_eq!(stored["output"][3]["content"][0]["text"], json!("turn 2"));
+    assert_eq!(
+        stored["output"][4]["content"][0]["text"],
+        json!("Need one more lookup.")
+    );
+    assert_eq!(stored["output"][5]["content"][0]["text"], json!("turn 3"));
+    assert_eq!(
+        stored["output"][6]["content"][0]["text"],
+        json!("Final answer.")
+    );
+
+    let internal_skipped_turns = vec![
+        concat!(
+            "<think>turn 1</think>",
+            "<tool_call>{\"name\":\"echo\",\"arguments\":{\"q\":\"1\"}}</tool_call>",
+        )
+        .to_string(),
+        concat!(
+            "<think>internal skipped</think>Hidden note.",
+            "<tool_call>{\"name\":\"secret\",\"arguments\":{\"q\":\"hidden\"}}</tool_call>",
+        )
+        .to_string(),
+        "<think>turn 3</think>Final answer.".to_string(),
+    ];
+    let hidden_harness = LoopHarness::start(model, internal_skipped_turns, true).await;
+    let mut hidden_req = base_request(model, false);
+    hidden_req.max_tool_calls = Some(1);
+    let (_, hidden_stored) = hidden_harness.run_and_store(hidden_req).await;
+    assert_eq!(
+        output_types(&hidden_stored),
+        [
+            "mcp_list_tools",
+            "reasoning",
+            "mcp_call",
+            "reasoning",
+            "message",
+        ],
+        "{hidden_stored}"
+    );
+    assert_eq!(
+        hidden_stored["output"][3]["content"][0]["text"],
+        json!("turn 3")
+    );
+}

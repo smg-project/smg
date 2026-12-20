@@ -2401,3 +2401,118 @@ fn mixed_turn_tool_results_align_by_call_id_and_close_before_later_mcp_turns() {
         assert_eq!(answered_call_id(&chat, 7), "mcp_next");
     }
 }
+
+#[test]
+fn ignored_metadata_between_client_outputs_does_not_break_result_alignment() {
+    for reversed in [false, true] {
+        let mut items = vec![
+            serde_json::json!({"type": "message", "role": "user", "content": "Run mixed."}),
+            serde_json::json!({"type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "user_a", "arguments": "{}"}),
+            serde_json::json!({"type": "function_call", "id": "fc_b", "call_id": "call_b", "name": "user_b", "arguments": "{}"}),
+            serde_json::json!({"type": "mcp_call", "id": "mcp_m", "name": "search", "server_label": "wiki",
+             "arguments": "{}", "output": "payload_m", "status": "completed"}),
+        ];
+        if reversed {
+            items.push(serde_json::json!({"type": "function_call_output", "call_id": "call_b", "output": "payload_b"}));
+            items.push(serde_json::json!({"type": "mcp_list_tools", "id": "mcpl_2", "server_label": "wiki", "tools": []}));
+            items.push(serde_json::json!({"type": "function_call_output", "call_id": "call_a", "output": "payload_a"}));
+        } else {
+            items.push(serde_json::json!({"type": "function_call_output", "call_id": "call_a", "output": "payload_a"}));
+            items.push(serde_json::json!({"type": "mcp_list_tools", "id": "mcpl_2", "server_label": "wiki", "tools": []}));
+            items.push(serde_json::json!({"type": "function_call_output", "call_id": "call_b", "output": "payload_b"}));
+        }
+        for model in ["deepseek-flash", "gpt-4o"] {
+            let chat = responses_to_chat(&items_request(
+                model,
+                serde_json::Value::Array(items.clone()),
+            ))
+            .expect("metadata between client outputs converts");
+            assert_eq!(chat.messages.len(), 5, "{model} reversed={reversed}");
+            assert_eq!(issued_call_ids(&chat, 1), ["call_a", "call_b", "mcp_m"]);
+            assert_eq!(answered_call_id(&chat, 2), "call_a");
+            assert_eq!(answered_call_id(&chat, 3), "call_b");
+            assert_eq!(answered_call_id(&chat, 4), "mcp_m");
+            let payloads: Vec<&str> = chat.messages[2..=4]
+                .iter()
+                .map(|msg| match msg {
+                    ChatMessage::Tool {
+                        content: MessageContent::Text(text),
+                        ..
+                    } => text.as_str(),
+                    other => panic!("expected tool text, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                payloads,
+                ["payload_a", "payload_b", "payload_m"],
+                "{model} reversed={reversed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn large_mixed_turn_aligns_reversed_results_in_linear_time_and_retains_duplicates() {
+    use std::time::Instant;
+
+    const COUNT: usize = 8_000;
+    let mut items = Vec::with_capacity(COUNT * 2 + 2);
+    items.push(serde_json::json!({"type": "message", "role": "user", "content": "Batch."}));
+    for i in 0..COUNT {
+        items.push(serde_json::json!({
+            "type": "function_call", "id": format!("fc_{i}"), "call_id": format!("call_{i}"),
+            "name": "user_tool", "arguments": "{}"
+        }));
+    }
+    items.push(serde_json::json!({
+        "type": "mcp_call", "id": "mcp_0", "name": "search", "server_label": "wiki",
+        "arguments": "{}", "output": "mcp_payload", "status": "completed"
+    }));
+    for i in (0..COUNT).rev() {
+        items.push(serde_json::json!({
+            "type": "function_call_output", "call_id": format!("call_{i}"),
+            "output": format!("payload_{i}")
+        }));
+    }
+    let req = items_request("deepseek-flash", serde_json::Value::Array(items.clone()));
+    let started = Instant::now();
+    let chat = responses_to_chat(&req).expect("large reversed mixed turn converts");
+    let elapsed = started.elapsed();
+    assert_eq!(chat.messages.len(), COUNT + 3, "elapsed={elapsed:?}");
+    assert_eq!(answered_call_id(&chat, 2), "call_0");
+    assert_eq!(
+        answered_call_id(&chat, COUNT + 1),
+        format!("call_{}", COUNT - 1)
+    );
+    assert_eq!(answered_call_id(&chat, COUNT + 2), "mcp_0");
+
+    let mut dup_items = items.clone();
+    dup_items.push(serde_json::json!({
+        "type": "function_call_output", "call_id": "mcp_0", "output": "dup"
+    }));
+    let dup_err = responses_to_chat(&items_request(
+        "deepseek-flash",
+        serde_json::Value::Array(dup_items),
+    ))
+    .expect_err("duplicate result in large mixed turn must still be rejected")
+    .to_string();
+    assert_eq!(
+        dup_err,
+        "No tool call found for function call output with call_id 'mcp_0'"
+    );
+
+    let mut unknown_items = items;
+    unknown_items.push(serde_json::json!({
+        "type": "function_call_output", "call_id": "call_unknown", "output": "extra"
+    }));
+    let unknown_err = responses_to_chat(&items_request(
+        "deepseek-flash",
+        serde_json::Value::Array(unknown_items),
+    ))
+    .expect_err("unknown result in large mixed turn must still be rejected")
+    .to_string();
+    assert_eq!(
+        unknown_err,
+        "No tool call found for function call output with call_id 'call_unknown'"
+    );
+}
