@@ -4743,9 +4743,9 @@ impl GenerationRequest for ResponsesRequest {
 
 /// Validate the conversation reference's ID format.
 ///
-/// The validator crate auto-unwraps `Option<ConversationRef>` for the
-/// `#[validate(custom(...))]` attribute, so this function only runs when
-/// the field is present. Both wire shapes (bare string or `{ id }` object)
+/// `ResponsesRequest`'s `opt_custom` rule unwraps `Option<ConversationRef>`,
+/// so this function only runs when `conversation` is present.
+/// Both wire shapes (bare string or `{ id }` object)
 /// are validated against the same rule by extracting the underlying id via
 /// [`ConversationRef::as_id`].
 pub fn validate_conversation_id(conv: &ConversationRef) -> Result<(), ValidationError> {

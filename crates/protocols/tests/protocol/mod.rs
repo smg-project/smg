@@ -141,12 +141,23 @@ fn manual_validate_matches_derive_traits_multi_field_collection_and_skip_semanti
     assert_both_traits(&resp_multi);
     let resp_errs = resp_multi.validate().expect_err("multi-field must fail");
     let resp_fields = resp_errs.field_errors();
-    for key in ["max_output_tokens", "temperature", "min_p", "top_k"] {
+    for key in [
+        "input",
+        "max_output_tokens",
+        "temperature",
+        "min_p",
+        "top_k",
+    ] {
         assert!(
             resp_fields.contains_key(key),
             "missing {key}: {resp_fields:?}"
         );
     }
+    assert_eq!(resp_fields["input"][0].code.as_ref(), "input_text_empty");
+    assert_eq!(
+        resp_fields["input"][0].params.get("value"),
+        Some(&json!(""))
+    );
     assert!(!resp_fields.contains_key("__all__"));
     assert!(!resp_fields["max_output_tokens"][0]
         .params
