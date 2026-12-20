@@ -257,17 +257,6 @@ pub async fn explain_requests(
     Ok(explain_sent(gateway, client, sent).await?.0)
 }
 
-pub async fn explain_requests_via(
-    gateway: &str,
-    via: &str,
-    is_first: bool,
-    client: &Client,
-    receipts: &Receipts,
-) -> Result<Explained> {
-    let sent = receipts.gateway_sent_via(via, is_first);
-    Ok(explain_sent(gateway, client, sent).await?.0)
-}
-
 async fn explain_sent<'a>(
     gateway: &str,
     client: &Client,

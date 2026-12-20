@@ -72,71 +72,81 @@ fn explain_local_decision_fails_controller_check() {
     );
 }
 
-#[tokio::test]
-async fn spec_explain_sample_and_local_fallback_expectation_detection() {
+fn explain_ok() -> String {
+    writing(|_| {
+        let body = r#"{"outcome":"pick"}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    })
+}
+
+async fn explain_findings(
+    script: &str,
+    rule: &str,
+    marks: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
+) -> Vec<String> {
     use std::path::PathBuf;
 
     use crate::bed::tests::{bed_of, gateway_of};
 
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = explain_ok();
+    let text = format!(
+        "shows: Explain rule check.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script: {script}\n\
+         expect:\n  - answers: {{ of: one, status: 200 }}\n  \
+         - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {rule} }}\n"
+    );
+    let loaded = Loaded {
+        name: "controller/explain-rule".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let mut receipts = Receipts::default();
+    receipts.issue("one", 0, None, false, None, None);
+    let client = http::client().unwrap();
+    check(
+        &loaded,
+        &receipts,
+        &bed,
+        &client,
+        &[("gateway", &[])],
+        marks,
+    )
+    .await
+    .1
+}
+
+#[tokio::test]
+async fn spec_explain_sample_and_local_fallback_expectation_detection() {
     assert_eq!(spec_explain_sample(b"apiVersion: smg.policy/v1\n"), None);
     assert_eq!(spec_explain_sample(b"explain: { sample: 0 }\n"), None);
     assert_eq!(spec_explain_sample(b"explain: { sample: 1 }\n"), Some(1));
     assert_eq!(spec_explain_sample(b"explain: { sample: 4 }\n"), Some(4));
 
-    let run_rule = |rule: &'static str| async move {
-        let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-        *gateway_of(&mut bed) = writing(|_| {
-            let body = r#"{"outcome":"pick"}"#;
-            format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                 connection: close\r\n\r\n{body}",
-                body.len()
-            )
-        });
-        let text = format!(
-            "shows: Explain rule check.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
-             script: [{{ send: {{ as: one }} }}]\n\
-             expect:\n  - answers: {{ of: one, status: 200 }}\n  \
-             - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {rule} }}\n"
-        );
-        let loaded = Loaded {
-            name: "controller/explain-rule".to_string(),
-            dir: PathBuf::new(),
-            cell: cell::parse(&text).unwrap(),
-            spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
-            specs: BTreeMap::new(),
-        };
-        let mut receipts = Receipts::default();
-        receipts.issue("one", 0, None, false, None, None);
-        let client = http::client().unwrap();
-        check(
-            &loaded,
-            &receipts,
-            &bed,
-            &client,
-            &[("gateway", &[])],
-            &BTreeMap::new(),
-        )
-        .await
-        .1
-    };
-
+    let empty = BTreeMap::new();
+    let script = "[{ send: { as: one } }]";
     assert!(
-        run_rule("is: 0")
+        explain_findings(script, "is: 0", &empty)
             .await
             .iter()
             .any(|f| f.contains("1 local decision(s)")),
         "is: 0 must not exempt explain hits"
     );
     assert!(
-        run_rule("max: 2")
+        explain_findings(script, "max: 2", &empty)
             .await
             .iter()
             .any(|f| f.contains("1 local decision(s)")),
         "max-only must not exempt explain hits"
     );
-    assert!(run_rule("min: 1").await.is_empty());
-    assert!(run_rule("is: 1").await.is_empty());
+    assert!(explain_findings(script, "min: 1", &empty).await.is_empty());
+    assert!(explain_findings(script, "is: 1", &empty).await.is_empty());
 }
 
 #[tokio::test]
@@ -419,19 +429,9 @@ expect:
     let run_two = |metric_line: &'static str| async move {
         use crate::bed::tests::gateway_of;
 
-        let ok_200 = || {
-            writing(|_| {
-                let body = r#"{"outcome":"pick"}"#;
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                     connection: close\r\n\r\n{body}",
-                    body.len()
-                )
-            })
-        };
         let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-        *gateway_of(&mut bed) = ok_200();
-        add_gateway(&mut bed, "g2", &ok_200(), "http://127.0.0.1:1/metrics");
+        *gateway_of(&mut bed) = explain_ok();
+        add_gateway(&mut bed, "g2", &explain_ok(), "http://127.0.0.1:1/metrics");
         let text = format!(
             "shows: Multi-gateway explain exemption.\ncontroller: {{ replicas: [c1] }}\n\
              gateways: [gateway, g2]\nworkers: [{{ name: a }}]\n\
@@ -840,62 +840,29 @@ async fn a_count_the_cell_states_is_its_own_and_every_other_row_is_a_finding() {
 
 #[tokio::test]
 async fn positive_rose_exempts_local_explain_and_zero_rose_does_not() {
-    use std::path::PathBuf;
-
-    use crate::bed::tests::{bed_of, gateway_of};
-
-    let run_rule = |rule: &'static str| async move {
-        let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-        *gateway_of(&mut bed) = writing(|_| {
-            let body = r#"{"outcome":"pick"}"#;
-            format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                 connection: close\r\n\r\n{body}",
-                body.len()
-            )
-        });
-        let text = format!(
-            "shows: Rose explain check.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
-             script: [{{ mark: start }}, {{ send: {{ as: one }} }}]\n\
-             expect:\n  - answers: {{ of: one, status: 200 }}\n  \
-             - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {rule} }}\n"
-        );
-        let loaded = Loaded {
-            name: "controller/rose-explain".to_string(),
-            dir: PathBuf::new(),
-            cell: cell::parse(&text).unwrap(),
-            spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
-            specs: BTreeMap::new(),
-        };
-        let mut receipts = Receipts::default();
-        receipts.issue("one", 0, None, false, None, None);
-        let marks = BTreeMap::from([(
-            "start".to_string(),
-            BTreeMap::from([("gateway".to_string(), Vec::new())]),
-        )]);
-        let client = http::client().unwrap();
-        check(
-            &loaded,
-            &receipts,
-            &bed,
-            &client,
-            &[("gateway", &[])],
-            &marks,
-        )
+    let script = "[{ mark: start }, { send: { as: one } }]";
+    let marks = BTreeMap::from([(
+        "start".to_string(),
+        BTreeMap::from([("gateway".to_string(), Vec::new())]),
+    )]);
+    assert!(explain_findings(script, "since: start, rose: 1", &marks)
         .await
-        .1
-    };
-
-    assert!(run_rule("since: start, rose: 1").await.is_empty());
-    assert!(run_rule("since: start, rose: { min: 1 }").await.is_empty());
-    assert!(run_rule("since: start, rose: 0")
+        .is_empty());
+    assert!(
+        explain_findings(script, "since: start, rose: { min: 1 }", &marks)
+            .await
+            .is_empty()
+    );
+    assert!(explain_findings(script, "since: start, rose: 0", &marks)
         .await
         .iter()
         .any(|f| f.contains("1 local decision(s)")));
-    assert!(run_rule("since: start, rose: { min: 0, max: 2 }")
-        .await
-        .iter()
-        .any(|f| f.contains("1 local decision(s)")));
+    assert!(
+        explain_findings(script, "since: start, rose: { min: 0, max: 2 }", &marks)
+            .await
+            .iter()
+            .any(|f| f.contains("1 local decision(s)"))
+    );
 }
 
 #[tokio::test]
@@ -1053,16 +1020,6 @@ async fn positive_rose_keeps_ambiguous_explain_hits_and_outside_window_local_dec
 
     use crate::bed::tests::{bed_of, gateway_of};
 
-    let explain_200 = || {
-        writing(|_| {
-            let body = r#"{"outcome":"pick"}"#;
-            format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                 connection: close\r\n\r\n{body}",
-                body.len()
-            )
-        })
-    };
     let text = format!(
         "shows: Windowed positive rose keeps ambiguous and outside-window explain hits.\n\
          controller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
@@ -1099,7 +1056,7 @@ async fn positive_rose_keeps_ambiguous_explain_hits_and_outside_window_local_dec
 
     // Shared ID across `inside` and `after` stays ambiguous and must fail even with positive rose.
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-    *gateway_of(&mut bed) = explain_200();
+    *gateway_of(&mut bed) = explain_ok();
     let mut shared = Receipts::default();
     shared.issue("inside", 0, None, false, None, None);
     shared.rebind("inside", 0, "shared");
@@ -1121,29 +1078,30 @@ async fn positive_rose_keeps_ambiguous_explain_hits_and_outside_window_local_dec
         "{amb_findings:?}"
     );
 
-    // Distinct IDs: `inside` is exempted by [m1, m2], while `before` and `after` must still fail.
-    let mut bed2 = bed_of(&[("a", "http://127.0.0.1:7001")]);
-    *gateway_of(&mut bed2) = explain_200();
-    let mut distinct = Receipts::default();
-    let before_id = distinct.issue("before", 0, None, false, None, None);
-    let inside_id = distinct.issue("inside", 0, None, false, None, None);
-    distinct.issue("after", 0, None, false, None, None);
-    let (_, out_findings) = check(
-        &loaded,
-        &distinct,
-        &bed2,
-        &client,
-        &[("gateway", m2_page.as_slice())],
-        &marks,
-    )
-    .await;
-    assert_eq!(out_findings.len(), 1, "{out_findings:?}");
-    assert!(
-        out_findings[0].contains("2 local decision(s)")
-            && out_findings[0].contains(&before_id)
-            && !out_findings[0].contains(&inside_id),
-        "{out_findings:?}"
-    );
+    // Test each outside send alone beside `inside` so the sole reported ID pins both bounds.
+    for outside in ["before", "after"] {
+        let mut bed_out = bed_of(&[("a", "http://127.0.0.1:7001")]);
+        *gateway_of(&mut bed_out) = explain_ok();
+        let mut distinct = Receipts::default();
+        let outside_id = distinct.issue(outside, 0, None, false, None, None);
+        let inside_id = distinct.issue("inside", 0, None, false, None, None);
+        let (_, out_findings) = check(
+            &loaded,
+            &distinct,
+            &bed_out,
+            &client,
+            &[("gateway", m2_page.as_slice())],
+            &marks,
+        )
+        .await;
+        assert_eq!(out_findings.len(), 1, "{outside}: {out_findings:?}");
+        assert!(
+            out_findings[0].contains("1 local decision(s)")
+                && out_findings[0].contains(&outside_id)
+                && !out_findings[0].contains(&inside_id),
+            "{outside}: {out_findings:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1156,14 +1114,6 @@ async fn reused_request_id_across_gateways_uses_that_gateways_send_for_window_ex
         let body = r#"{"error":"not kept","code":"DECISION_NOT_KEPT"}"#;
         format!(
             "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-             connection: close\r\n\r\n{body}",
-            body.len()
-        )
-    });
-    let explain_200 = writing(|_| {
-        let body = r#"{"outcome":"pick"}"#;
-        format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
              connection: close\r\n\r\n{body}",
             body.len()
         )
@@ -1185,7 +1135,7 @@ async fn reused_request_id_across_gateways_uses_that_gateways_send_for_window_ex
     };
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
     *gateway_of(&mut bed) = explain_404;
-    add_gateway(&mut bed, "g2", &explain_200, "http://127.0.0.1:1/metrics");
+    add_gateway(&mut bed, "g2", &explain_ok(), "http://127.0.0.1:1/metrics");
 
     let mut receipts = Receipts::default();
     receipts.issue("on_g1", 0, None, false, Some("dup"), None);
