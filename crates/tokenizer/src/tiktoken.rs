@@ -1151,9 +1151,10 @@ impl TiktokenTokenizer {
         &self,
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
+        wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
         let (text, continued_final_message) =
-            self.render_with_controls(messages, params, &[], WideOwnedMessage::Hashed)?;
+            self.render_with_controls(messages, params, &[], wide)?;
         // A marked render (see `controls`) is the flat prompt once its marks
         // are gone.
         let text = if self.uses_marked_render() {
@@ -1423,7 +1424,7 @@ impl TiktokenTokenizer {
             }
             let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
             let (mut text, continued_final_message) =
-                self.apply_with_continuation(messages, params)?;
+                self.apply_with_continuation(messages, params, wide)?;
             if let Some(prefix) = assistant_prefix {
                 text.push_str(prefix);
             }
@@ -2188,7 +2189,7 @@ impl TokenizerTrait for TiktokenTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
-        self.apply_with_continuation(Cow::Borrowed(messages), params)
+        self.apply_with_continuation(Cow::Borrowed(messages), params, WideOwnedMessage::Hashed)
             .map(|(text, _)| text)
     }
 
@@ -2237,12 +2238,17 @@ impl TokenizerTrait for TiktokenTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
+        let wide = if self.uses_marked_render() {
+            WideOwnedMessage::Lazy
+        } else {
+            WideOwnedMessage::Hashed
+        };
         self.apply_with_encoding(
             Cow::Owned(messages),
             params,
             assistant_prefix,
             control_spans,
-            WideOwnedMessage::Lazy,
+            wide,
         )
     }
 
@@ -5158,15 +5164,16 @@ mod tests {
                     }
                 }
             }
+            let marked = tok.chat_template.marked();
             assert_eq!(
                 prepared_borrowed.kept_tojson_texts(),
                 vec![1],
-                "borrowed render must hit PreparedTools"
+                "borrowed render must hit PreparedTools (marked={marked})"
             );
             assert_eq!(
                 prepared_owned.kept_tojson_texts(),
                 vec![1],
-                "owned render must hit PreparedTools"
+                "owned render must hit PreparedTools (marked={marked})"
             );
 
             let bad = vec![serde_json::json!({ "role": "bad", "content": "x" })];

@@ -5199,9 +5199,9 @@ const OWNED_MAP_LINEAR_MAX: usize = 16;
 
 /// How owned messages wider than [`OWNED_MAP_LINEAR_MAX`] reach the template: [`OwnedMessage`]
 /// skips unread fields but scans keys linearly, while `Value::from_serialize` hashes every field.
-/// Pass `Lazy` for `HuggingFaceTokenizer` and `Hashed` for `TiktokenTokenizer`; message rewrites
-/// in `render_with_continuation` (and `TemplateInputs` on `Renderer::Jinja`, not
-/// `Renderer::KimiK25Tools`) switch the request to `Lazy`.
+/// Pass `Lazy` for `HuggingFaceTokenizer` and marked `TiktokenTokenizer` `_and_controls`, and
+/// `Hashed` for other `TiktokenTokenizer` entries; message rewrites in `render_with_continuation`
+/// (and `TemplateInputs` on `Renderer::Jinja`, not `Renderer::KimiK25Tools`) switch to `Lazy`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WideOwnedMessage {
     /// Wrap the message lazily in [`OwnedMessage`].
@@ -6411,10 +6411,6 @@ impl ChatTemplateState {
             .marked
             .then(|| PreserveMarks(PRESERVE_MARKS.with(|f| f.replace(true))));
 
-        // The serving engine hands an "openai"-format template every message's string content
-        // as a one-item text part list (`_parse_chat_message_content`: a `str`
-        // becomes `[{"type": "text", "text": ...}]`, and in that format the
-        // parts stay dicts), so such a template always takes its parts branch.
         fn apply_message_rewrite(
             messages: &mut Cow<'_, [JsonValue]>,
             wide: &mut WideOwnedMessage,
@@ -6425,6 +6421,10 @@ impl ChatTemplateState {
             }
         }
 
+        // The serving engine hands an "openai"-format template every message's string content
+        // as a one-item text part list (`_parse_chat_message_content`: a `str`
+        // becomes `[{"type": "text", "text": ...}]`, and in that format the
+        // parts stay dicts), so such a template always takes its parts branch.
         // Render the same way, so that a template whose two branches differ (a
         // separator after every part, a truthiness check on the content)
         // produces the engine's prompt for string content too. A tool result
