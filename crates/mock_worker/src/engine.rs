@@ -7623,11 +7623,14 @@ mod tests {
             ("tiny_bs1", base_params(1, 12, 4, 4), (6, 6, 600)),
             ("tiny_bs16", base_params(16, 64, 20, 4), (36, 12, 600)),
         ];
-        let mut cov = 0u8;
+        let mut all = 0u8;
         for (name, p, shape) in &configs {
+            let mut cov = 0u8;
             for seed in 0..300u64 {
                 cov |= run_prop(name, seed, p, *shape).1;
             }
+            assert_ne!(cov & COV_CACHED, 0, "{name}: no cache hit in 300 seeds");
+            all |= cov;
         }
         let want = COV_REMOVED
             | COV_CLEARED
@@ -7636,7 +7639,7 @@ mod tests {
             | COV_DROP
             | COV_ZERO_NEW
             | COV_PREEMPT;
-        assert_eq!(cov & want, want, "coverage {cov:#b} missing {want:#b}");
+        assert_eq!(all & want, want, "coverage {all:#b} missing {want:#b}");
     }
 
     #[test]
@@ -7669,14 +7672,23 @@ mod tests {
                 },
             ),
         ];
-        let mut cov = 0u8;
         for (name, p) in &configs {
+            let mut cov = 0u8;
             for seed in 0..300u64 {
                 cov |= run_prop(name, seed, p, (24, 10, 800)).1;
             }
+            let want = COV_OVER_CAP
+                | if p.max_running > 1 {
+                    COV_PREEMPT
+                } else {
+                    COV_CACHED
+                };
+            assert_eq!(
+                cov & want,
+                want,
+                "{name}: coverage {cov:#b} missing {want:#b}"
+            );
         }
-        let want = COV_OVER_CAP | COV_PREEMPT;
-        assert_eq!(cov & want, want, "coverage {cov:#b} missing {want:#b}");
     }
 
     #[test]
