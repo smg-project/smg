@@ -523,12 +523,7 @@ class VllmKvEventStream:
                 and is_standalone_all_blocks_cleared(batch)
             ):
                 return batch
-            if (
-                self._snapshot_progress is None
-                and fresh
-                and after_min_ts
-                and _is_mixed_clear_batch(batch)
-            ):
+            if fresh and after_min_ts and _is_mixed_clear_batch(batch):
                 raise AssertionError(
                     f"expected standalone AllBlocksCleared batch before next generation, "
                     f"got mixed batch: "

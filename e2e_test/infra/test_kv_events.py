@@ -327,7 +327,7 @@ def test_load_only_batch_carrying_events_is_rejected() -> None:
 
             ctrl.push(bad_clear)
             with pytest.raises(AssertionError, match=rejection):
-                sub.drain_initial(timeout=2.0, idle_timeout=0.05)
+                sub.drain_initial(timeout=2.0, idle_timeout=2.0)
 
 
 def test_multi_rank_snapshot_completes_with_global_chunk_progress_and_per_rank_watermarks() -> None:
@@ -667,11 +667,15 @@ def test_vllm_flush_cache_e2e_test_requires_immediate_all_blocks_cleared(
         with _fake_flush_gateway(f"grpc://{target}", on_flush) as gateway:
             case = admin_ops.TestFlushCacheVllm()
             if emit_clear_on_flush:
-                case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+                case.test_flush_cache_emits_all_blocks_cleared_before_next_generation(
+                    ("grpc", "fake-model", client, gateway)
+                )
                 assert len(prompts) == 2
             else:
                 with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
-                    case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+                    case.test_flush_cache_emits_all_blocks_cleared_before_next_generation(
+                        ("grpc", "fake-model", client, gateway)
+                    )
                 # Must fail before sending the post-flush generation request.
                 assert len(prompts) == 1
 
@@ -719,7 +723,9 @@ def test_delayed_historical_replay_cannot_satisfy_noop_flush(
         with _fake_flush_gateway(f"grpc://{target}", lambda: None) as gateway:
             case = admin_ops.TestFlushCacheVllm()
             with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
-                case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+                case.test_flush_cache_emits_all_blocks_cleared_before_next_generation(
+                    ("grpc", "fake-model", client, gateway)
+                )
             assert len(prompts) == 1
         replay_thread.join(timeout=2.0)
 
@@ -755,7 +761,9 @@ def test_pre_post_boundary_excludes_already_queued_clear(
         with _fake_flush_gateway(f"grpc://{target}", lambda: None) as gateway:
             case = admin_ops.TestFlushCacheVllm()
             with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
-                case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+                case.test_flush_cache_emits_all_blocks_cleared_before_next_generation(
+                    ("grpc", "fake-model", client, gateway)
+                )
             assert len(prompts) == 1
 
 
@@ -802,7 +810,7 @@ def test_vllm_flush_cache_skips_for_non_vllm_runtime(
         chat=SimpleNamespace(completions=SimpleNamespace(create=fail_if_called))
     )
     with pytest.raises(pytest.skip.Exception):
-        admin_ops.TestFlushCacheVllm().test_flush_cache_full_cycle(
+        admin_ops.TestFlushCacheVllm().test_flush_cache_emits_all_blocks_cleared_before_next_generation(
             ("grpc", "fake-model", client, gateway)
         )
     assert not called
@@ -848,7 +856,7 @@ def test_vllm_flush_cache_passes_without_load_records(
             chat=SimpleNamespace(completions=SimpleNamespace(create=on_chat_create))
         )
         with _fake_flush_gateway(f"grpc://{target}", on_flush) as gateway:
-            admin_ops.TestFlushCacheVllm().test_flush_cache_full_cycle(
+            admin_ops.TestFlushCacheVllm().test_flush_cache_emits_all_blocks_cleared_before_next_generation(
                 ("grpc", "fake-model", client, gateway)
             )
         assert len(prompts) == 2
@@ -896,7 +904,9 @@ def test_in_transit_pre_post_clear_cannot_satisfy_noop_flush(
         ) as gateway:
             case = admin_ops.TestFlushCacheVllm()
             with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
-                case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+                case.test_flush_cache_emits_all_blocks_cleared_before_next_generation(
+                    ("grpc", "fake-model", client, gateway)
+                )
             assert len(prompts) == 1
 
 
@@ -941,33 +951,83 @@ def test_drain_initial_enforces_deadline_under_continuous_queue_replenishment() 
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnknownMarkWarning:router.test_admin_ops")
-def test_vllm_flush_cache_skips_for_non_loopback_worker(
+def test_vllm_flush_cache_skips_kv_check_but_keeps_smoke_for_non_loopback_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Non-loopback external workers have no shared wall clock and must skip, not weaken checks."""
+    """Non-loopback external workers keep the inherited flush smoke test and skip only the
+    shared-clock KV-event timing assertion."""
     from router import test_admin_ops as admin_ops
 
     _set_runtime(monkeypatch, "vllm")
-    called = False
+    stream_opened = False
 
-    def fail_if_called(*args: Any, **kwargs: Any) -> Any:
-        nonlocal called
-        called = True
-        raise AssertionError("should have skipped before opening stream or calling client")
+    def fail_if_stream_opened(*args: Any, **kwargs: Any) -> Any:
+        nonlocal stream_opened
+        stream_opened = True
+        raise AssertionError("should not open SubscribeKvEvents for non-loopback worker")
 
-    monkeypatch.setattr(admin_ops, "VllmKvEventStream", fail_if_called)
-    gateway = SimpleNamespace(
-        base_url="http://127.0.0.1:1",
-        list_workers=lambda strict=False: [SimpleNamespace(url="grpc://10.0.0.5:30000")],
-    )
+    monkeypatch.setattr(admin_ops, "VllmKvEventStream", fail_if_stream_opened)
+    prompts: list[str] = []
+    flushes = 0
+
+    def on_chat_create(**kwargs: Any) -> Any:
+        messages = kwargs.get("messages", [])
+        prompts.append(messages[-1]["content"] if messages else "")
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    def on_flush() -> None:
+        nonlocal flushes
+        flushes += 1
+
     client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=fail_if_called))
+        chat=SimpleNamespace(completions=SimpleNamespace(create=on_chat_create))
     )
-    with pytest.raises(pytest.skip.Exception, match="loopback"):
-        admin_ops.TestFlushCacheVllm().test_flush_cache_full_cycle(
-            ("grpc", "fake-model", client, gateway)
-        )
-    assert not called
+    with _fake_flush_gateway("grpc://10.0.0.5:30000", on_flush) as gateway:
+        case = admin_ops.TestFlushCacheVllm()
+        # Inherited smoke test still runs against non-loopback external workers.
+        case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+        assert flushes == 1
+        assert len(prompts) == 2
+
+        # Loopback-only KV-event check skips cleanly without opening a stream.
+        with pytest.raises(pytest.skip.Exception, match="loopback"):
+            case.test_flush_cache_emits_all_blocks_cleared_before_next_generation(
+                ("grpc", "fake-model", client, gateway)
+            )
+    assert not stream_opened
+
+
+def test_mixed_clear_rejected_even_during_open_snapshot() -> None:
+    """A live mixed cleared+stored batch must be rejected even while a snapshot is open."""
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
+            mixed = common_pb2.KvEventBatch(
+                sequence_number=11,
+                timestamp=time.time(),
+                dp_rank=0,
+                events=[
+                    common_pb2.KvCacheEvent(event_id=1, cleared=common_pb2.KvCacheCleared()),
+                    common_pb2.KvCacheEvent(
+                        event_id=2,
+                        stored=common_pb2.KvBlocksStored(
+                            blocks=[
+                                common_pb2.KvBlock(
+                                    block_hash=99, token_ids=list(range(16)), block_size=16
+                                )
+                            ]
+                        ),
+                    ),
+                ],
+            )
+            ctrl.push(
+                _snapshot_chunk(common_pb2, seq=10, index=0, count=2, dp_rank=0, include_clear=True)
+            )
+            ctrl.push(mixed)
+            ctrl.push(_snapshot_chunk(common_pb2, seq=12, index=1, count=2, dp_rank=1))
+            ctrl.push(_cleared_batch(common_pb2, seq=13))
+
+            with pytest.raises(AssertionError, match="mixed batch"):
+                sub.wait_for_all_blocks_cleared(timeout=2.0)
 
 
 def test_wait_for_blocks_stored_validates_snapshot_sequence_and_completion() -> None:
@@ -1035,7 +1095,7 @@ def test_vllm_flush_cache_fails_before_flush_when_only_unrelated_tokens_are_stor
         )
         with _fake_flush_gateway(f"grpc://{target}", on_flush) as gateway:
             with pytest.raises(AssertionError, match="no fresh KvBlocksStored batch"):
-                admin_ops.TestFlushCacheVllm().test_flush_cache_full_cycle(
+                admin_ops.TestFlushCacheVllm().test_flush_cache_emits_all_blocks_cleared_before_next_generation(
                     ("grpc", "fake-model", client, gateway)
                 )
         assert flush_calls == 0

@@ -200,7 +200,7 @@ class TestAdminOpsTokenSpeed(AdminOpsBehavior):
 class TestFlushCacheVllm(FlushCacheBehavior):
     """vLLM exposes cache flush over gRPC and publishes AllBlocksCleared immediately."""
 
-    def test_flush_cache_full_cycle(self, setup_backend):
+    def test_flush_cache_emits_all_blocks_cleared_before_next_generation(self, setup_backend):
         if get_runtime() != Runtime.VLLM:
             pytest.skip("vLLM KV-event flush check requires E2E_RUNTIME=vllm")
         backend, model, client, gateway = setup_backend
