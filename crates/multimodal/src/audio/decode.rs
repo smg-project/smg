@@ -509,17 +509,12 @@ fn try_decode_wav_pcm_mono_f32(
 )]
 fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
     const SCALE: f32 = 1.0 / 32768.0;
-    let (chunks, rem) = data.as_chunks::<16>();
-    for chunk in chunks {
-        let mut buf = [0.0_f32; 8];
-        for (slot, pair) in buf.iter_mut().zip(chunk.as_chunks::<2>().0) {
-            *slot = f32::from(i16::from_le_bytes(*pair)) * SCALE;
-        }
-        out.extend_from_slice(&buf);
-    }
-    for pair in rem.as_chunks::<2>().0 {
-        out.push(f32::from(i16::from_le_bytes(*pair)) * SCALE);
-    }
+    out.extend(
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| f32::from(i16::from_le_bytes(*pair)) * SCALE),
+    );
 }
 
 #[cfg_attr(
@@ -529,21 +524,11 @@ fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
 fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
     // Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
     const STEREO_SCALE: f32 = 1.0 / 65536.0;
-    let (chunks, rem) = data.as_chunks::<32>();
-    for chunk in chunks {
-        let mut buf = [0.0_f32; 8];
-        for (slot, quad) in buf.iter_mut().zip(chunk.as_chunks::<4>().0) {
-            let l = i16::from_le_bytes([quad[0], quad[1]]);
-            let r = i16::from_le_bytes([quad[2], quad[3]]);
-            *slot = (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE;
-        }
-        out.extend_from_slice(&buf);
-    }
-    for quad in rem.as_chunks::<4>().0 {
+    out.extend(data.as_chunks::<4>().0.iter().map(|quad| {
         let l = i16::from_le_bytes([quad[0], quad[1]]);
         let r = i16::from_le_bytes([quad[2], quad[3]]);
-        out.push((i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE);
-    }
+        (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE
+    }));
 }
 
 fn decode_f32_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
