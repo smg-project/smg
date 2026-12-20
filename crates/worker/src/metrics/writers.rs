@@ -50,6 +50,8 @@ fn rank_label(dp_rank: i32) -> Arc<str> {
         .map_or_else(|| intern_string(&dp_rank.to_string()), Arc::clone)
 }
 
+/// `disagg_mode` is engine-reported, so a role outside the engines' own spellings gets a fresh
+/// label rather than an interned one: the interner never frees.
 pub(crate) fn pd_role_label(role: &str) -> Arc<str> {
     static PREFILL: Lazy<Arc<str>> = Lazy::new(|| Arc::from("prefill"));
     static DECODE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("decode"));
@@ -129,6 +131,7 @@ mod handles {
     #[cfg(test)]
     pub(super) use crate::metrics::handles::force_on_this_thread;
     pub(super) use crate::metrics::handles::{is_sentinel, keep_handles, kept, nested};
+    use crate::metrics::MAX_LABEL_BYTES;
 
     pub(super) const MAX_KEPT_PD_ROLES: usize = 8;
 
@@ -193,6 +196,9 @@ mod handles {
 
     impl EngineRankHandles {
         pub(super) fn pd(&mut self, role: &str) -> Option<&mut EnginePdHandles> {
+            if role.len() > MAX_LABEL_BYTES {
+                return None;
+            }
             if let Some(index) = self.pd.iter().position(|kept| kept.role.as_ref() == role) {
                 return self.pd.get_mut(index);
             }
@@ -456,6 +462,18 @@ mod handles {
                     .expect("existing kept role stays cached");
                 assert!(slot.prefill_queue.is_some());
             }
+        }
+
+        #[test]
+        fn engine_pd_handles_skip_roles_longer_than_max_label_bytes() {
+            let mut rank = EngineRankHandles::default();
+            let oversized = "x".repeat(MAX_LABEL_BYTES + 1);
+            assert!(rank.pd(&oversized).is_none());
+            assert!(rank.pd.is_empty());
+
+            let at_cap = "x".repeat(MAX_LABEL_BYTES);
+            assert!(rank.pd(&at_cap).is_some());
+            assert_eq!(rank.pd.len(), 1);
         }
     }
 }

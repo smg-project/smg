@@ -20,7 +20,7 @@ struct WrittenGauges {
     generation: u64,
     /// `dp_rank -> (seen_generation, capacity_generation)`.
     ranks: FxHashMap<i32, (u64, u64)>,
-    /// `(dp_rank, interned disagg_mode) -> (prev_mask, curr_mask)`.
+    /// `(dp_rank, pd_role_label(disagg_mode)) -> (prev_mask, curr_mask)`.
     pd: FxHashMap<(i32, Arc<str>), (u8, u8)>,
 }
 
