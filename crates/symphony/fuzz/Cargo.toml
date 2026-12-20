@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 description = "Coverage-guided fuzz targets for the Symphony parser"
-license = "Apache-2.0"
+license-file = "../../../LICENSE"
 
 [package.metadata]
 cargo-fuzz = true

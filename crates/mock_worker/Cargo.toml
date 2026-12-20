@@ -2,6 +2,7 @@
 name = "mock-worker"
 version = "0.1.0"
 edition = "2021"
+license-file.workspace = true
 publish = false
 description = "Multi-port mock HTTP/gRPC inference worker for SMG gateway scale testing, with the trace replayer that measures routing against it"
 

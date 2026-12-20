@@ -4,7 +4,7 @@ version = "1.18.0-dev"
 edition = "2021"
 rust-version.workspace = true
 description = "High-performance model-routing gateway for large-scale LLM deployments"
-license = "Apache-2.0"
+license-file.workspace = true
 repository = "https://github.com/smg-project/smg"
 authors = [
     "Simo Lin <linsimo.mark@gmail.com>",

@@ -2,6 +2,7 @@
 name = "openapi-gen"
 version = "3.0.0"
 edition = "2021"
+license-file.workspace = true
 description = "Generate OpenAPI 3.1 spec from openai-protocol types"
 publish = false
 

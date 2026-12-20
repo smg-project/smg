@@ -391,6 +391,8 @@ class ShardTableTests(unittest.TestCase):
                 {"git": "file:///a/checkout", "features": ["controller"]},
             )
             self.assertNotIn("workspace", text)
+            license_file = dest / manifest["package"]["license-file"]
+            self.assertEqual(license_file.read_bytes(), (REPO / "LICENSE").read_bytes())
             # The test-only dependencies at the versions the workspace names.
             workspace = tomllib.loads((REPO / "Cargo.toml").read_text())["workspace"][
                 "dependencies"

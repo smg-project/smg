@@ -3,7 +3,7 @@ name = "engine-zmq-client"
 version = "0.8.0"
 edition = "2021"
 description = "Engine-agnostic ZMQ transport + per-engine protocol modules for same-host SMG backend connections"
-license = "Apache-2.0"
+license-file.workspace = true
 repository = "https://github.com/smg-project/smg"
 
 # The vLLM EngineCore protocol module is a clean-room port of vLLM's Apache-2.0

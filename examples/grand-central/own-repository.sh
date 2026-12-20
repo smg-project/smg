@@ -92,7 +92,7 @@ fi
 
 mkdir "${dest}"
 cp -R "${here}/src" "${here}/tests" "${here}/policy.yaml" "${dest}/"
-cp "${root}/Cargo.lock" "${root}/rust-toolchain.toml" "${dest}/"
+cp "${root}/Cargo.lock" "${root}/rust-toolchain.toml" "${root}/LICENSE" "${dest}/"
 mkdir "${dest}/.cargo"
 printf '[env]\n%s\n' "${page}" > "${dest}/.cargo/config.toml"
 # The test-only dependencies below are the example's own list (the manifest
@@ -102,6 +102,7 @@ cat > "${dest}/Cargo.toml" <<TOML
 name = "grand-central-example"
 version = "0.1.0"
 edition = "2021"
+license-file = "LICENSE"
 publish = false
 
 [dependencies]

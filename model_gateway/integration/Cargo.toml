@@ -3,6 +3,7 @@ name = "smg-gateway-tests"
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
+license-file.workspace = true
 publish = false
 description = "Integration tests for the model gateway, split from `smg` so its unit-test binary compiles in parallel with the `smg` rlib."
 autobins = false
