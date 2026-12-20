@@ -24,8 +24,8 @@ A gateway can also run Grand Central by itself, with no controller: [With no con
 | A gateway's host goes silent: it loses power or its network, and closes nothing | Within 10 seconds the controller's ping goes unanswered, and it ends the gateway's session. From there the gateway counts as [stopped](#a-gateway-stops). | Nothing. |
 | A worker fails | After ten failures in a row, the controller's *circuit breaker* for that worker opens. The spec's `healthy` filter, a *stage* of a decision that removes workers, then keeps it out. | Fix the worker; the controller tries it again after 60 seconds. |
 | Every worker is filtered out | The decision tries again: first it also lets in overloaded workers, then also workers that seem unreachable or stuck. | To keep overloaded workers out, set `overload.shed_when_all_vetoed` on the *binding*, the spec's rule for those requests: a request with no other worker is then refused. |
-| The load reports stop | With `view.max_report_age_ms` set, each stage that reads a worker's load treats an older report as none ([Old reports](route-by-load.md#old-reports)); without it, a report counts at any age. | Set `view.max_report_age_ms`. |
-| The load reports stop, under an admission | A limit that needs an expired report vetoes that worker. Only limits that also count sends can hold requests for queue capacity. | Watch `smg_policy_admission_load_limit_workers` alongside `smg_policy_admission_load_limit_use_ratio` on the controller, or on the gateway when it runs alone. |
+| The load reports stop | Each stage that reads a worker's load reads the latest report the worker holds, at any age ([Old reports](route-by-load.md#old-reports)). | Watch `smg_grand_central_load_poll_failures_total` and `smg_grand_central_load_scrape_failures_total` on the controller. |
+| The load reports stop, under an admission | A load limit keeps reading the worker's last record at any age. Only limits that also count sends can hold requests for queue capacity. | Watch `smg_policy_admission_load_limit_workers` alongside `smg_policy_admission_load_limit_use_ratio` on the controller, or on the gateway when it runs alone. |
 | A plugin fails | Only a program that embeds Grand Central loads a plugin: no gateway or controller does yet. The plugin's stage keeps its workers or refuses the request, by its `failure` setting. | Choose `open` or `closed` for each plugin. |
 | A new spec is refused | The old spec keeps running; a gateway that is starting does not start. | Read the refusal's field path, and fix it. |
 
@@ -323,23 +323,18 @@ A refusal says which stage or check removed the last worker.
 ## The load reports stop
 
 - A worker's *load report* gives the numbers of its load, such as its running and queued requests.
-- A report older than `view.max_report_age_ms` no longer counts.
-- The stages that read a worker's load then do what they do with no report, such as counting requests in flight.
+- A stage and a load limit read the latest report a worker holds, at any age.
+- Where a worker holds none, the stages that read a worker's load do what they do with no report, such as counting requests in flight.
 - They are `least-load`, `resident-work`, `least-cost`, `has-room` where the spec gives it a rule, and the load gates of `prefix-affinity` and `warmup-slice`.
 - An admission watches *load limits*: each compares the load of every worker of one *pool* with that worker's *ceiling*.
 - A pool is the workers that serve one model, or one side of them: the prefill, the decode or the encode workers.
 - A worker at its ceiling is *overloaded*.
-  A limit that needs a `load.` metric also vetoes a worker whose record exceeds the specified age.
 - A failed HTTP poll leaves the record and its sample time intact.
   A withdrawn record adds no measured capacity, and no limit that reads a record vetoes the worker until it reports again.
 - A load limit that reads `sent.` terms alone counts every worker, with or without a report.
 - Under `enforce`, only limits that count sends can make low-priority requests wait for capacity, up to the queue timeout.
 - A pool can still serve requests when `smg_policy_admission_load_limit_workers` reads 0 and `smg_policy_admission_load_limit_use_ratio` reads 1.
 - A gateway under a controller hears no load report at all: such a load limit of its own engine makes no request wait there, and shows no gauge.
-- The age bound applies to load limits.
-  A standalone controller's worker thresholds can still use older reports.
-
-Without `view.max_report_age_ms`, a report counts at any age.
 
 ## A plugin fails
 
