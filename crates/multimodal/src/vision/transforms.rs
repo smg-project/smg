@@ -5593,9 +5593,11 @@ impl ClipResizeScratch {
         &self.slots[slot_idx]
     }
 
-    /// Drops any cached output slots at or past `keep` before allocating an owned fallback.
+    /// Drops cached output slots at or past `keep` and releases `self.mid` before a fallback;
+    /// callers holding `slot(i)` indices must keep `keep` above every live index.
     pub(crate) fn drop_slots_from(&mut self, keep: usize) {
         self.slots.truncate(keep);
+        self.mid = Vec::new();
     }
 
     /// Resizes `data` into slot `0`, propagating reservation errors to callers.
