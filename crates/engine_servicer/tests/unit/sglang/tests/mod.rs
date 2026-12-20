@@ -3062,6 +3062,9 @@ async fn a_shutdown_keeps_the_completion_of_a_choice_the_engine_had_finished() {
     assert!(!h.server.running());
 }
 
+/// Driven poll by poll with no transport, so the shutdown lands between the `Complete` and the
+/// poll that ends the stream; without the choice dropping its engine stream as the `Complete`
+/// goes out, this ends with a status.
 #[tokio::test]
 async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     let mut h = harness(model_info()).await;
@@ -3181,6 +3184,7 @@ async fn a_scheduler_whose_request_layout_moved_fails_the_link_by_name() {
         connect_to_frontend(&handshake, EngineId::from_engine_index(0), moved),
     );
     let failed = wait_until(|| matches!(server.last_error(), Ok(Some(_))));
+    // The servicer drops the transport under the refused mock, so its connect may fail.
     let (_scheduler, ()) = tokio::join!(scheduler, failed);
     let error = server.last_error().unwrap().unwrap();
     assert!(
@@ -4785,6 +4789,7 @@ async fn prepared_decode_retains_terminal_error_until_slow_reader_drains_full_qu
     failure.finished_messages = vec![Some("kv transfer failed".into())];
     failure.finished_status = vec![Some(500)];
     send(&mut engine_out, &failure).await;
+    // Reading late, so `run_native` meets the error while the output queue is full.
     tokio::time::sleep(Duration::from_millis(80)).await;
     let mut received_tokens = Vec::new();
     let mut terminal_error = None;

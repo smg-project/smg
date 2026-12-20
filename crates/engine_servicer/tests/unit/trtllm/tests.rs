@@ -570,8 +570,9 @@ async fn a_shutdown_keeps_the_completion_of_a_choice_the_engine_had_finished() {
     assert!(!h.server.running());
 }
 
-/// Without the choice dropping its engine stream as the `Complete` goes out, this ends with a
-/// status.
+/// Driven poll by poll with no transport, so the shutdown lands between the `Complete` and the
+/// poll that ends the stream; without the choice dropping its engine stream as the `Complete`
+/// goes out, this ends with a status.
 #[tokio::test]
 async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     let mut h = harness(model_info()).await;

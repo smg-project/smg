@@ -91,6 +91,8 @@ impl Default for SamplingParams {
 }
 
 impl SamplingParams {
+    /// Resolve the derived fields the engine's `__post_init__` / `normalize()` would compute, and
+    /// set `is_normalized`.
     pub fn normalize(&mut self) {
         if self.is_normalized {
             return;

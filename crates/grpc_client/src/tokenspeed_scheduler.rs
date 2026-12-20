@@ -29,9 +29,11 @@ pub mod tokenspeed_proto {
     tonic::include_proto!("tokenspeed.grpc.scheduler");
 }
 
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<tokenspeed_proto::GenerateResponse>, TokenSpeedSchedulerClient>;
 
+/// gRPC client for the TokenSpeed scheduler.
 #[derive(Clone)]
 pub struct TokenSpeedSchedulerClient {
     client: tokenspeed_proto::token_speed_scheduler_client::TokenSpeedSchedulerClient<Channel>,
@@ -522,8 +524,8 @@ impl From<tokenspeed_proto::GetLoadsResponse> for openai_protocol::worker::Worke
 }
 
 impl TokenSpeedSchedulerClient {
-    /// The request becomes its frames before the future exists, so the boxed future holds the frame
-    /// list and request id, not the request; trace context is injected at first poll.
+    /// The request becomes its frames before the future exists, so the future holds the frame list
+    /// and request id, not the request; trace context is injected at first poll.
     pub fn generate_framed(
         &self,
         req: tokenspeed_proto::GenerateRequest,

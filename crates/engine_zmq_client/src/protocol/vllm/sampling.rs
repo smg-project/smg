@@ -24,6 +24,7 @@ fn default_max_tokens() -> u32 {
     16
 }
 
+/// Parameters for detecting repetitive N-gram patterns in output tokens.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepetitionDetectionParams {
     /// Maximum N-gram size to check. 0 disables detection.
@@ -86,6 +87,7 @@ pub struct EngineCoreSamplingParams {
 }
 
 impl EngineCoreSamplingParams {
+    /// Default sampling params for testing purposes only.
     pub fn for_test() -> Self {
         Self {
             temperature: 1.0,

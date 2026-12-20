@@ -1,5 +1,5 @@
-//! A million prompt token ids are a few megabytes, which tonic's default message limit (4 MiB)
-//! refuses.
+//! A million prompt token ids (three bytes each as varints) with 4 MiB of prompt text, about 7 MB
+//! on the wire, which tonic's default message limit (4 MiB) refuses.
 
 use futures::StreamExt;
 use mock_worker::config::Config;

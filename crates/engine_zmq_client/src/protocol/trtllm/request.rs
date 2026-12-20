@@ -12,9 +12,13 @@ use serde::{
 
 use crate::protocol::positional::{drain_trailing, expect_tag, next_field};
 
+/// The tag of [`TrtllmGenerateReqInput`] (element 0 on the wire).
 pub const GENERATE_REQ_TAG: &str = "TrtllmGenerateReqInput";
+/// The tag of [`TrtllmSamplingParams`] (element 0 of the nested array).
 pub const SAMPLING_PARAMS_TAG: &str = "TrtllmSamplingParams";
 
+/// The field order of [`TrtllmGenerateReqInput`] this encoder fills (the tag, element 0, is not a
+/// field), compared with the shim's declaration at the handshake.
 pub const GENERATE_WIRE_FIELDS: [&str; 10] = [
     "rid",
     "input_ids",
@@ -62,6 +66,8 @@ pub const SAMPLING_WIRE_FIELDS: [&str; 30] = [
     "guided_decoding",
 ];
 
+/// A single raw byte sent as its own ZMQ frame ahead of the msgpack payload, so the shim dispatches
+/// without decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TrtllmRequestType {
@@ -72,6 +78,7 @@ pub enum TrtllmRequestType {
 }
 
 impl TrtllmRequestType {
+    /// Decode the single-byte request-type frame.
     pub fn from_frame(frame: &[u8]) -> Option<Self> {
         match frame {
             [0] => Some(Self::Add),
@@ -259,6 +266,8 @@ impl<'de> Deserialize<'de> for TrtllmSamplingParams {
     }
 }
 
+/// The disaggregated-serving parameters passed through to the LLM API's `DisaggregatedParams`: the
+/// request type by name, the context request id and the context phase's first generated token id.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrtllmDisaggregated {
     pub request_type: String,

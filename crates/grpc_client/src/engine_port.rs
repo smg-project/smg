@@ -60,6 +60,8 @@ fn lacks(call: &str) -> Status {
 /// records.
 const NO_STREAM: &str = "SubscribeKvEvents RPC not supported for MLX backend";
 
+/// Connect to the gRPC server of a `runtime` engine at `base_url`; an error for a runtime without a
+/// gRPC client.
 pub async fn connect(
     base_url: &str,
     runtime: RuntimeType,
@@ -67,6 +69,7 @@ pub async fn connect(
     connect_with(base_url, runtime, &EngineDial::default()).await
 }
 
+/// [`connect`] over a channel that sends the worker's API key of `dial` on every call.
 pub async fn connect_with(
     base_url: &str,
     runtime: RuntimeType,
@@ -99,6 +102,7 @@ pub async fn connect_with(
     }
 }
 
+/// What [`GrpcConnector`] answers a worker of the host-local wire.
 pub const NO_HOST_LOCAL_WIRE: &str = "this host reaches an engine over gRPC alone: \
     a worker of the host-local wire connects through its gateway";
 

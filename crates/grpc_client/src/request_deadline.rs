@@ -10,6 +10,7 @@ use tonic::{metadata::MetadataValue, Code, Status};
 /// seconds.
 const REQUEST_TIMEOUT_METADATA_KEY: &str = "smg-request-timeout";
 
+/// The deadline of one request to a worker: `timeout` after its dispatch.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestDeadline {
     at: Instant,
@@ -17,28 +18,33 @@ pub struct RequestDeadline {
 }
 
 impl RequestDeadline {
-    /// The deadline `timeout` from now; one the clock cannot add never passes.
+    /// The deadline `timeout` from now; one the clock cannot add lies a year out.
     #[must_use]
     pub fn after(timeout: Duration) -> Self {
         Self::after_from(Instant::now(), timeout)
     }
 
+    /// The deadline `timeout` after `dispatched`; one the clock cannot add lies a year out.
     #[must_use]
     pub fn after_from(dispatched: Instant, timeout: Duration) -> Self {
         let at = dispatched.checked_add(timeout).unwrap_or_else(far_future);
         Self { at, timeout }
     }
 
+    /// The instant the deadline passes.
     #[must_use]
     pub fn at(self) -> Instant {
         self.at
     }
 
+    /// The timeout the deadline was made from.
     #[must_use]
     pub fn timeout(self) -> Duration {
         self.timeout
     }
 
+    /// The status a request ends with when its deadline passes: a `DEADLINE_EXCEEDED` of the
+    /// gateway's own, marked as such (see [`is_request_timeout`]).
     #[must_use]
     pub fn status(self) -> Status {
         let mut status = Status::deadline_exceeded(format!(
