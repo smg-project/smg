@@ -31,7 +31,7 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
-            written, Apart, DecodeOrigin, Engine, FollowsBy, Issuing, PairPools, PrefillHolders,
+            written, Apart, Engine, FollowsBy, Issuing, PairPools, PairTurns, PrefillHolders,
             Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
@@ -1142,7 +1142,7 @@ thread_local! {
     pub(super) static BUFFERS: RefCell<Buffers> = RefCell::new(Buffers::default());
 
     static SAID_APART: Cell<Option<ShedOver>> = const { Cell::new(None) };
-    static SAID_APART_TURN: Cell<Option<DecodeOrigin>> = const { Cell::new(None) };
+    static SAID_APART_TURN: Cell<PairTurns> = const { Cell::new((None, None)) };
 }
 
 pub(super) struct Turnless(());
@@ -1173,7 +1173,7 @@ impl Drop for Turnless {
 #[inline(never)]
 pub(super) fn said_apart(scratch: &Scratch) {
     SAID_APART.set(scratch.shed_over());
-    SAID_APART_TURN.set(scratch.decode_turn());
+    SAID_APART_TURN.set(scratch.pair_turns());
 }
 
 /// Read only after a pair or encode saturation shed or an encode shed under the places name, before
@@ -1185,17 +1185,17 @@ pub(super) fn shed_over() -> Option<ShedOver> {
     })
 }
 
-pub(super) fn decode_turn() -> Option<DecodeOrigin> {
+pub(super) fn pair_turns() -> PairTurns {
     BUFFERS.with(|buffers| match buffers.try_borrow() {
-        Ok(buffers) => buffers.scratch.decode_turn(),
+        Ok(buffers) => buffers.scratch.pair_turns(),
         Err(_) => SAID_APART_TURN.get(),
     })
 }
 
-fn restore_decode_turn(turn: Option<DecodeOrigin>) {
+fn restore_pair_turns(turns: PairTurns) {
     BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
-        Ok(mut buffers) => buffers.scratch.set_decode_turn(turn),
-        Err(_) => SAID_APART_TURN.set(turn),
+        Ok(mut buffers) => buffers.scratch.set_pair_turns(turns),
+        Err(_) => SAID_APART_TURN.set(turns),
     });
 }
 
@@ -1358,9 +1358,11 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
-    let saved = decode_turn();
+    let saved = engine.some_take_turns().then(pair_turns);
     own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
-    restore_decode_turn(saved);
+    if let Some(saved) = saved {
+        restore_pair_turns(saved);
+    }
     Some((lease, session))
 }
 

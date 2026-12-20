@@ -96,8 +96,12 @@ use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
 pub(crate) use issuing::{Apart, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
+#[cfg(all(test, feature = "in-process"))]
+pub(crate) use pair::DecodeTurn;
 #[cfg(feature = "in-process")]
-pub(crate) use pair::{prefill_row, DecodeOrigin, DecodeTurn, FollowsBy, Lent};
+pub(crate) use pair::{
+    prefill_row, DecodeOrigin, FollowsBy, KeptTurn, LeftTurn, Lent, PairTurns, PrefillOrigin,
+};
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 #[cfg(feature = "in-process")]
 pub(crate) use request_match::TenantBands;
@@ -996,6 +1000,8 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
+    #[cfg(feature = "in-process")]
+    prefill_key: u32,
 }
 
 /// The list a decision shed its request over, by the decision's own word
@@ -1384,6 +1390,7 @@ impl Buffers {
         rows: &[Candidate],
         place: u32,
         lifted: LiftedVeto,
+        top: Option<(u16, &PoolFacts<'_>)>,
     ) -> Option<Decision> {
         let turn = if self.kept.get(place as usize) == Some(&place) {
             place as usize
@@ -1392,9 +1399,14 @@ impl Buffers {
         };
         if !profile.scorers.is_empty() {
             self.combine(profile, facts, rows);
+        } else if top.is_some() && !self.unread {
+            self.score_alike();
         }
         let mut pick = Pick::default();
         push_turn(rows, &self.kept, turn, &mut pick.targets);
+        if let Some((index, pool)) = top {
+            pick.trace = trace_by::<false>(index, facts, pool, rows, &self.kept, self.traced());
+        }
         pick.trace.lifted = lifted;
         Some(Decision::Pick(pick))
     }
@@ -1914,6 +1926,19 @@ impl Scratch {
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
+    pub(crate) fn prefill_turn(&self) -> Option<PrefillOrigin> {
+        self.single.turned.and_then(|profile| {
+            let set_key = if self.prefill_key != 0 {
+                self.prefill_key
+            } else {
+                pair::prefill_classes_key(&self.classes)
+            };
+            (set_key != 0).then_some(PrefillOrigin { profile, set_key })
+        })
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
     pub(crate) fn decode_turn(&self) -> Option<DecodeOrigin> {
         self.decode.turned.map(|profile| DecodeOrigin {
             profile,
@@ -1930,7 +1955,22 @@ impl Scratch {
         });
         if turn.is_none() {
             (self.single.partners, self.decode.partners) = (0, 0);
+            (self.single.turned, self.prefill_key) = (None, 0);
         }
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn pair_turns(&self) -> PairTurns {
+        (self.prefill_turn(), self.decode_turn())
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn set_pair_turns(&mut self, (prefill, decode): PairTurns) {
+        self.set_decode_turn(decode);
+        self.single.turned = prefill.map(|o| o.profile);
+        self.prefill_key = prefill.map_or(0, |o| o.set_key);
     }
 
     /// Whether the last decision of a pair made with this scratch kept a
@@ -3089,6 +3129,11 @@ fn run_pair_side(
     turns: bool,
     room: &mut Decision,
 ) {
+    #[cfg(feature = "in-process")]
+    if !cx.excluded.is_empty() {
+        let (side, asked) = ((profile, index), (facts, pool, cx));
+        return pair::side_asked_again::<true>(side, asked, set, buf, turns, None, room);
+    }
     run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None, turns, room);
 }
 
@@ -3112,13 +3157,13 @@ fn run_profile_joined(
     if cx.excluded.is_empty() {
         run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, turns, room);
     } else {
-        pair::decode_asked_again(
+        pair::side_asked_again::<false>(
             (profile, index),
             (facts, pool, cx),
             set,
             buf,
             turns,
-            partners,
+            Some(partners),
             room,
         );
     }
@@ -8478,6 +8523,12 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn some_take_turns(&self) -> bool {
+        self.some_take_turns
+    }
+
+    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) const fn some_hold_ahead(&self) -> bool {
         self.some_hold_ahead
@@ -10248,8 +10299,12 @@ impl Engine {
                 #[cfg(feature = "in-process")]
                 if !turnless && buf.partners != 0 && !cx.excluded.is_empty() {
                     let p = self.planned_at(index);
-                    if let Some(pick) = pair::kept_decode(index, p, cx, buf.partners)
-                        .and_then(|at| buf.keep_place(p, facts, candidates, at, LiftedVeto::None))
+                    let prefill = facts.phase == Phase::Prefill;
+                    let top = prefill.then_some((index, pool));
+                    if let Some(pick) = pair::kept_turn(prefill, index, p, cx, buf.partners)
+                        .and_then(|at| {
+                            buf.keep_place(p, facts, candidates, at, LiftedVeto::None, top)
+                        })
                     {
                         buf.turned = Some(index);
                         return pick;
@@ -10458,6 +10513,10 @@ impl Engine {
             &mut scratch.classes
         };
         let classes = std::mem::take(shown);
+        #[cfg(feature = "in-process")]
+        if !SHADOW && self.takes_turns[usize::from(index)] {
+            scratch.single.partners = pair::prefill_set_key(&classes, cx.places, prefills.len());
+        }
         let set = Set::side(prefills, None, Some(&classes));
         let decision = self.placed_side::<false, SHADOW>(
             binding,
