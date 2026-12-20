@@ -1749,6 +1749,9 @@ impl<G: Generation> WorkerRegistry<G> {
         self.warn_on_sampling_defaults_divergence_for_worker(&new_worker);
 
         if old_worker.worker_type() != new_worker.worker_type() {
+            if *old_worker.worker_type() == WorkerType::Decode {
+                Metrics::clear_pd_admission_window(old_worker.as_ref(), true);
+            }
             if let Some(mut type_workers) = self.type_workers.get_mut(old_worker.worker_type()) {
                 type_workers.remove(worker_id);
             }
@@ -1756,6 +1759,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 .entry(*new_worker.worker_type())
                 .or_default()
                 .insert(worker_id.clone());
+        } else if *old_worker.worker_type() == WorkerType::Decode {
+            Metrics::carry_pd_admission_window_published(old_worker.as_ref(), new_worker.as_ref());
         }
 
         if old_worker.connection_mode() != new_worker.connection_mode() {
@@ -1835,6 +1840,34 @@ impl<G: Generation> WorkerRegistry<G> {
         F: FnOnce(&Arc<dyn Worker>) -> (T, Option<WorkerStatus>),
     {
         self.transition_under_lock(worker_id, Some(expected_revision), f)
+    }
+
+    /// Runs `f` under the worker's mutation lock only while `worker` is still the live object
+    /// registered at its URL, serializing against same-URL replacement and removal.
+    pub fn with_current_worker<R>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
+        let lock = self
+            .worker_mutation_locks
+            .entry(worker_id.clone())
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock();
+        match self.workers.get(&worker_id) {
+            Some(standing) if Arc::ptr_eq(standing.value(), worker) => {
+                drop(standing);
+                Some(f())
+            }
+            Some(_) => None,
+            None => {
+                drop(_guard);
+                self.forget_lock_of_missing(&worker_id, lock);
+                None
+            }
+        }
     }
 
     /// A caller whose target depends on the current status reads it in `f`, under the lock, never
@@ -2223,6 +2256,9 @@ impl<G: Generation> WorkerRegistry<G> {
             // Retire the URL's series while the URL still maps to this id, so a same-URL
             // registration cannot have its fresh series retired.
             Metrics::remove_worker_metrics(worker.url(), Arc::downgrade(&worker));
+            if *worker.worker_type() == WorkerType::Decode {
+                Metrics::clear_pd_admission_window(worker.as_ref(), false);
+            }
             self.pool_sizes.left(worker.as_ref());
             if !keep_reservation {
                 self.url_to_id
