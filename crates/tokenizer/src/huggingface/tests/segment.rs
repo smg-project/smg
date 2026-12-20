@@ -186,8 +186,7 @@ fn the_native_renderers_report_the_header_they_write_whatever_the_request_asked(
 /// V4.1 continues a trailing assistant message when `continue_final_message`
 /// asks (no EOS, no header: the prompt is not rendered for generation);
 /// `add_generation_prompt: false` alone continues nothing: the message is
-/// closed as the renderer's reference closes it, and the flag keeps the
-/// reference's ending, with no header after it.
+/// closed as the renderer's reference closes it, with no header after it.
 #[test]
 fn v41_continues_the_final_message_only_when_asked() {
     let tok = v41_like(&ADDED);
@@ -268,9 +267,8 @@ fn the_native_renderers_report_a_continuation_only_where_they_continue() {
 /// The report follows the text after a trailing system message: V4 writes
 /// the header after one that ends the conversation (a lone one included),
 /// as the serving engine's copy of its encoder does; V4.1 writes it after
-/// one that is not the conversation's first, and the generation header
-/// after a lone one or one left alone by its thinking-drop, as DeepSeek's
-/// API does.
+/// one that is not the conversation's first, and after a lone one or one
+/// left alone by its thinking-drop as DeepSeek's API does.
 #[test]
 fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_written() {
     let params = || ChatTemplateParams {
@@ -326,8 +324,7 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
     // A developer message before a system message that ends the
     // conversation goes with the thinking-drop (that system message is the
     // last user-like turn under this encoder's rule), and the one system
-    // message left is the conversation's first: its text, then the
-    // generation header.
+    // message left takes the generation header as a lone one does.
     let developer_then_system = [
         json!({"role": "developer", "content": "Be terse."}),
         json!({"role": "system", "content": "Answer in French."}),
@@ -346,13 +343,8 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
     assert!(rendered.generation_prompt);
 }
 
-/// V4.1's report agrees with its render on every shape whose ending or
-/// assistant headers follow DeepSeek's API: asked for the generation
-/// prompt, the header ends the prompt and is reported, opening the think
-/// block in thinking mode as `think_in_prefill` says; not asked, the
-/// prompt ends as the checkpoint's script ends it and no header is
-/// reported. A continued message reports no header, even an empty one
-/// whose own header ends the prompt.
+/// The header ends the prompt and is reported exactly when asked for, and an
+/// empty continued message's own header is reported as a continuation.
 #[test]
 fn v41_reports_the_generation_header_for_every_shape_the_header_rule_moves() {
     let tok = v41_like(&ADDED);
@@ -425,11 +417,8 @@ fn v41_reports_the_generation_header_for_every_shape_the_header_rule_moves() {
     assert!(!rendered.generation_prompt);
 }
 
-/// A final assistant message that carries `wo_eos` itself is left open as
-/// one `continue_final_message` asks to continue, without the request asking:
-/// the render reports a continuation and no generation header, even for an
-/// empty message whose own header ends the prompt, and the key is read as
-/// the encoder reads it, marks stripped.
+/// Reported as continued with no header whatever the request asks, an empty
+/// message and a `wo_eos` key spelled with marks included.
 #[test]
 fn v41_reports_a_final_message_its_own_wo_eos_leaves_open_as_continued() {
     let tok = v41_like(&ADDED);
@@ -469,11 +458,8 @@ fn v41_reports_a_final_message_its_own_wo_eos_leaves_open_as_continued() {
     }
 }
 
-/// A final message that names a task ends on the task's token, the action
-/// task's behind an assistant header, even when it carries `wo_eos` or the
-/// request asks to continue it: the render reports that header and no
-/// continuation, the task read as the encoder reads it, marks stripped. A
-/// message that only carries `wo_eos` stays open, with no header reported.
+/// Also under a marked `task` key and under `continue_final_message`; without a
+/// task, `wo_eos` leaves the message open.
 #[test]
 fn v41_reports_a_final_task_messages_header_even_when_it_carries_wo_eos() {
     let tok = v41_like(&ADDED);
@@ -528,12 +514,7 @@ fn v41_reports_a_final_task_messages_header_even_when_it_carries_wo_eos() {
     }
 }
 
-/// The endings no test above reaches report as V4.1 writes them, whatever
-/// the request asks of the generation prompt: a final message that names a
-/// task other than the action task ends on that task's token, with no
-/// header and no continuation; a task output the request asks to continue
-/// is left open, after the action task's header too, and reports no
-/// header; and a latest reminder ends the prompt on its own text.
+/// Whatever the request asks of the generation prompt, none reports a header.
 #[test]
 fn v41_reports_a_task_token_a_continued_task_output_and_a_reminder_as_written() {
     let tok = v41_like(&ADDED);
@@ -576,15 +557,8 @@ fn v41_reports_a_task_token_a_continued_task_output_and_a_reminder_as_written() 
     }
 }
 
-/// A final message with a key spelled with marks after the plain key of the
-/// same name: the encoder reads the marks away and the later key wins, so
-/// the render follows that key though the request asks to continue the
-/// message, and the flags follow the render. A `wo_eos` of `false` closes
-/// the message with EOS, the generation header after it only when the
-/// request asks for one; a `role` of `user` renders a user turn with the
-/// header after it; neither is a continuation. Only a caller that hands the
-/// tokenizer raw JSON can send these: the gateway's typed messages drop
-/// such keys.
+/// The marked key, read last, wins as in the encoder; only raw JSON can send
+/// one, as the gateway's typed messages drop such keys.
 #[test]
 fn v41_reports_what_it_wrote_when_a_marked_key_overrides_the_plain_one() {
     let tok = v41_like(&ADDED);
@@ -1118,11 +1092,7 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         if let Some(effort) = &case.reasoning_effort {
             kwargs.insert("reasoning_effort".to_string(), effort.clone());
         }
-        // The recordings are the checkpoint script's prompts, whose ending
-        // the renderer keeps when the request asks for no generation prompt:
-        // after a final assistant message it would otherwise write the header
-        // DeepSeek's API writes there, which the recordings lack (the encoder
-        // and render tests pin both).
+        // Asked for no generation prompt, the renderer keeps the script's ending.
         let params = ChatTemplateParams {
             add_generation_prompt: false,
             continue_final_message: case.continue_final_message,

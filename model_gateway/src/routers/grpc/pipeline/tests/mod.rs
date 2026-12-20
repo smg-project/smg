@@ -2792,10 +2792,6 @@ async fn v41_run_chat_on(
 /// for a recorded multi-turn chat-mode case, and a `continue_final_message`
 /// request keeps its trailing assistant message and renders it the
 /// reference way (no EOS, no generation header) instead of as a prefix.
-/// The recorded case closes on an assistant message, after which the
-/// reference writes no generation header and DeepSeek's API writes one: a
-/// request that asks for no generation prompt gets the reference's ids, and
-/// one that leaves the flag out gets them with the header's two ids after.
 /// The thinking-mode case is the one recorded at the checkpoint's current
 /// revision: the tokenizer directory here carries no encoder, so the
 /// renderer writes that revision's effort budget.
@@ -2817,6 +2813,7 @@ async fn deepseek_v41_prompt_ids_match_the_reference_through_the_pipeline() {
         .iter()
         .map(|token| tokenizer.token_to_id(token).expect("a control token"))
         .collect();
+    // hf_2 ends on an assistant message, which DeepSeek's API follows with the header.
     for (add_generation_prompt, expected) in [
         (Some(false), expected.clone()),
         (None, [expected, header].concat()),

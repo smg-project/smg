@@ -2202,10 +2202,8 @@ async fn messages_v41_explicit_thinking_outranks_effort_on_every_release() {
     }
 }
 
-/// A final assistant turn left closed (no text to continue) ends with its
-/// end token, and the V4.1 prompt then takes the generation header, as
-/// DeepSeek's API writes one after every conversation it does not continue:
-/// the parser arms where that header opens the think block.
+/// A final assistant turn left closed (no text to continue) ends the V4.1
+/// prompt with its end token and the header, arming when thinking is on.
 #[tokio::test]
 async fn messages_v41_closed_final_assistant_turn_takes_the_generation_header() {
     use crate::routers::grpc::utils::messages_reasoning_starts_in_prefill;
@@ -2265,10 +2263,7 @@ fn messages_thinking_repair_keeps_chat_v41_native_effort_precedence() {
     }
 }
 
-/// A V4.1 chat request that ends on an assistant message takes the
-/// generation header DeepSeek's API writes there, and the gateway reports it
-/// and arms the parser on the think block it opens; asked for no generation
-/// prompt, the prompt keeps the checkpoint script's ending and nothing arms.
+/// Asked for no generation prompt, it keeps the script's ending: nothing arms.
 #[test]
 fn a_v41_chat_request_that_ends_on_an_assistant_message_takes_the_generation_header() {
     use crate::routers::grpc::utils::chat_reasoning_starts_in_rendered_prefill;

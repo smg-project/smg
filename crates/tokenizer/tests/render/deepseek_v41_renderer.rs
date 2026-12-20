@@ -8,9 +8,7 @@
 //! `HuggingFaceTokenizer` must reproduce that text byte-for-byte, and the flat
 //! encode of the text must reproduce the ids in `render_ids_fixtures.json`,
 //! recorded with the checkpoint's `tokenizer.json` (its sha256 is in the
-//! fixture). The one departure is DeepSeek's API's: a generation header after
-//! a final assistant message, which the script leaves out, unless the request
-//! asks for no generation prompt.
+//! fixture), except the header DeepSeek's API writes after a final assistant message.
 //!
 //! The real tokenizer comes from `DEEPSEEK_V41_MODEL_DIR` or a one-time
 //! download into `.tokenizer_cache/deepseek_v41/`; with neither available the
@@ -188,10 +186,7 @@ fn load(dir: &Path) -> HuggingFaceTokenizer {
 
 /// Byte-level and token-id parity with the reference encoder, case by case:
 /// the rendered text equals the fixture text, the renderer reports a flat
-/// encode, and encoding that text yields the recorded ids. A case that closes
-/// on an assistant message ends with the generation header DeepSeek's API
-/// writes there, which the script does not, and renders the fixture text
-/// when the request asks for no generation prompt. Each case renders
+/// encode, and encoding that text yields the recorded ids. Each case renders
 /// through the tokenizer files beside the encoder table of the revision that
 /// recorded it. Thinking-mode cases with a native effort name render again
 /// without the `thinking` kwarg and must reproduce the text. A case recorded
@@ -268,20 +263,14 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
             };
             tok.apply_chat_template_with_encoding(&messages, params, None)
         };
-        // A case recorded with `wo_eos` on its final assistant message
-        // renders through `continue_final_message` with no generation header,
-        // the pair the gateway sends for a trailing assistant turn
-        // (`native_assistant_continuation`), which the shim maps to `wo_eos`
-        // (no EOS, no generation header). Every other case asks for the
-        // header.
+        // A case recorded with `wo_eos` on its final assistant message renders
+        // through `continue_final_message` with no generation header, as the
+        // gateway sends a trailing assistant turn; every other case asks for it.
         let try_render =
             |kwargs: &HashMap<String, Value>| try_render_with(kwargs, !case.continue_final_message);
         let render = |kwargs: &HashMap<String, Value>| {
             try_render(kwargs).unwrap_or_else(|e| panic!("case {name}: render failed: {e}"))
         };
-        // The recorded text is the checkpoint script's, which writes no
-        // generation header after a final assistant message: the renderer
-        // writes the one DeepSeek's API writes there.
         let header = generation_header_beyond_the_script(case);
         let expected_text = format!("{}{header}", case.text);
 
@@ -325,8 +314,7 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
             "case {name}: the V4.1 renderer encodes from its text, got {:?}",
             rendered.encoding
         );
-        // Asked for no generation prompt, the renderer keeps the script's
-        // ending: the recorded text, whose ids are the recorded ones.
+        // The recorded ids are those of the recorded text, without the header.
         let recorded_text = if header.is_empty() {
             rendered.text
         } else {
@@ -388,10 +376,7 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
     );
 }
 
-/// The generation header DeepSeek's API writes after a recorded case where
-/// the checkpoint's script writes none: after a final assistant message that
-/// is neither continued nor a task output (its task's token opens it), by the
-/// case's thinking mode; empty for every other case.
+/// The header DeepSeek's API writes after the case and the script does not.
 fn generation_header_beyond_the_script(case: &Case) -> &'static str {
     let Some((last, earlier)) = case.messages.split_last() else {
         return "";

@@ -121,30 +121,20 @@ pub struct ChatTemplateOutput {
     pub encoding: PromptEncoding,
     /// Prompt tokens the provider does not bill (K3's response-channel stub); 0 for flat renderers.
     pub unbilled_prompt_tokens: u32,
-    /// The prompt ends inside the final message, kept and left open as
-    /// `continue_final_message` asks, or, for the DeepSeek V4.1 encoder, as
-    /// the final message's own `wo_eos` asks. False when neither asked for
-    /// it, and when a template could not continue the message and its text
-    /// follows the generation prompt instead: the completion then starts
-    /// wherever that prompt leaves it, inside a reasoning block it opens for
-    /// one.
+    /// The prompt ends inside the final message, kept and left open as `continue_final_message`
+    /// asks, or, for the DeepSeek V4.1 encoder, as the message's own `wo_eos` asks. False when
+    /// neither asked for it, and when a template could not continue the message and its text
+    /// follows the generation prompt instead: the completion then starts wherever that prompt
+    /// leaves it, inside a reasoning block it opens for one.
     pub continued_final_message: bool,
-    /// The prompt is rendered for generation: the renderer's generation
-    /// header follows the last turn where the renderer writes one. False when
-    /// the request asked for no header and the renderer honoured it, and when
-    /// the final message was continued instead. A template writes the header
-    /// as `add_generation_prompt` asks. A renderer with an encoder of its own
-    /// writes it where that encoder does:
-    /// - the GLM-5.3 and Kimi K3 encoders as `add_generation_prompt` asks;
-    /// - the DeepSeek encoders after a final user turn whatever the request
-    ///   asked, as the engines' own copies of them do, and DeepSeek V4.1 also
-    ///   after a final assistant message it does not continue, a lone system
-    ///   message or no message, when the request asks for the header;
-    /// - Inkling2 writes none, and reports true unless it continued the
-    ///   message.
-    ///
-    /// The reasoning decisions read this rather than the request, since
-    /// nothing opens a reasoning block without the header.
+    /// The prompt is rendered for generation, as `add_generation_prompt: true`
+    /// renders it, and the reasoning decisions read this rather than the request. False when the
+    /// renderer honoured a request for no header or continued the final message. Per renderer:
+    /// - a template, GLM-5.3 and Kimi K3 write the header as `add_generation_prompt` asks;
+    /// - the DeepSeek encoders after a final user turn whatever was asked, V4.1's also, when asked,
+    ///   after a final assistant message it does not continue, a lone system message or no message;
+    /// - Inkling2 writes none and reports true unless it continued the message;
+    /// - Mistral v15 writes none and reports `add_generation_prompt` unless it continued.
     pub generation_prompt: bool,
 }
 

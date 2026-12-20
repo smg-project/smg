@@ -421,11 +421,10 @@ pub fn chat_reasoning_starts_in_rendered_prefill(
 /// rendered prompt's (`ProcessedMessages`), not the request's. A renderer
 /// with an encoder of its own writes the generation header where that
 /// encoder does (the DeepSeek encoders after a final user turn whatever the
-/// request asked, as the engines' own copies of them do), and its prompt arms
-/// when the header ends it; a prompt rendered without the header
-/// (`add_generation_prompt: false`, honoured by the renderer, and no
-/// continued message) opens no `<think>`: the completion starts in content
-/// mode after the closed last message.
+/// request asked), and its prompt arms when the header ends it; a prompt
+/// rendered without the header (`add_generation_prompt: false`, honoured by
+/// the renderer, and no continued message) opens no `<think>`: the
+/// completion starts in content mode after the closed last message.
 pub fn chat_reasoning_starts_in_rendered_prefill_for(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
@@ -469,8 +468,7 @@ pub fn messages_reasoning_starts_in_prefill(
 /// and `generation_prompt` and `continued_final_message` are the rendered
 /// prompt's (a trailing assistant message with text and no tool call is
 /// continued where the template can; one left closed opens no `<think>`
-/// unless the renderer writes a generation header after it, as DeepSeek
-/// V4.1's does). `output_config.effort` is the
+/// unless the renderer writes a header after it). `output_config.effort` is the
 /// `reasoning_effort` the template renders, as a Chat request's effective
 /// effort is. The tests ask through `messages_reasoning_starts_in_prefill`,
 /// which derives the profile first.

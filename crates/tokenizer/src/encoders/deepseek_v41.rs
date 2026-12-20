@@ -8,22 +8,6 @@
 // effort is a number in a `<｜System｜>`-led prefix instead of a prose block,
 // mid-conversation system messages count as user turns, and image content
 // parts collapse to [`IMAGE_PLACEHOLDER`].
-//
-// The assistant headers follow DeepSeek's API, not the checkpoint's script.
-// The script writes `<｜Assistant｜>` and its think token only after a user,
-// developer or mid-conversation system turn. DeepSeek's API writes them for
-// every assistant message, and ends every prompt with them unless the final
-// assistant message is continued. It also renders no reasoning on an
-// assistant message that opens the conversation. Which other assistant
-// messages render their reasoning stays the script's rule. The API's own
-// conversion and encoder place the headers so (deepseek-recipe 0.2.3,
-// `dsv41.rs`). A reference built on them gives the API's prompt token count
-// for all 77,141 requests of a 2,963-conversation grid the API served on
-// 2026-12-15/16, and the script's rule leaves out a header the API writes in
-// 41,882 of them. `render_assistant` and `ends_without_generation_header`
-// hold the rule. `render_messages` keeps the script's ending for a caller
-// that asks for no generation prompt (its `add_generation_prompt`);
-// `encode_messages` always ends the prompt as the API does.
 
 use std::borrow::Cow;
 
@@ -125,11 +109,7 @@ pub(crate) const PROFILE: RendererProfile = RendererProfile {
     // on, as DeepSeek's API reads them. Declaring the off word keeps the
     // gateway's parser arming on that rule.
     native_effort_off_values: &["none"],
-    // `<｜Assistant｜><think>` ends the prompt when thinking is on: the
-    // generation header, which the encoder writes whatever the conversation
-    // ends on unless the final assistant message is continued, a task's
-    // token ends the prompt, or the caller asks for no generation prompt
-    // and the conversation ends where the checkpoint's script writes none.
+    // `<｜Assistant｜><think>` ends the prompt when thinking is on.
     think_in_prefill: true,
     // The shim honours the engine's `enable_thinking` alias, renders a
     // trailing assistant message itself when `continue_final_message` asks,
@@ -555,9 +535,7 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 }
 
 /// Mirrors the reference's `render_message`: one turn's text, by role in the
-/// reference's order, then the transition to the next turn. Returns how the
-/// turn ends ([`Ending`]): what the transition wrote, else what the turn's own
-/// render left.
+/// reference's order, then the transition to the next turn.
 #[expect(clippy::too_many_arguments)]
 fn render_message<'m>(
     prompt: &mut String,
@@ -710,23 +688,11 @@ fn tool_result_text(content: Option<&Value>) -> String {
     }
 }
 
-/// An assistant turn: its own header when no turn before it wrote one (see
-/// [`opens_its_own_turn`]), its reasoning closed by the think-end token (in
-/// thinking mode, kept after the last user turn or everywhere when thinking
-/// is not dropped, never for a task output nor for a message that opens the
-/// conversation), its content, its tool calls block, and the end token
-/// unless `wo_eos`. Returns how the message ends: [`Ending::LeftOpen`] under
-/// `wo_eos`, else [`Ending::Nothing`] after its end token.
-///
-/// Where the header goes, and that an opening message renders no
-/// reasoning, are DeepSeek's API's rules, not the checkpoint script's, which
-/// writes the header only from a user-like turn before the message and
-/// renders an opening message's reasoning (see the module header): the
-/// API's encoder writes `<｜Assistant｜>` with every assistant message and
-/// renders reasoning only past index 0 (deepseek-recipe 0.2.3 `dsv41.rs`,
-/// `render_message`). Which other messages render their reasoning stays the
-/// script's rule, and the header's think token follows it: `<think>` before
-/// a rendered reasoning, `</think>` otherwise.
+/// An assistant turn: its own header where [`opens_its_own_turn`] says, its
+/// reasoning closed by the think-end token (in thinking mode, kept after the
+/// last user turn or everywhere when thinking is not dropped, never for a
+/// task output nor, as in DeepSeek's API, an opening message), its content,
+/// its tool calls block, and the end token unless `wo_eos`.
 fn render_assistant(
     turn: &Turn<'_>,
     messages: &[Value],
@@ -778,20 +744,14 @@ fn push_tool_calls_block(prompt: &mut String, tool_calls: &[Value]) {
     prompt.extend(["\n</", DSML, TOOL_CALLS_BLOCK_NAME, ">"]);
 }
 
-/// Whether `message` names a quick-instruction task (`task` set and not
-/// null): its transition writes the task's token, which opens the next
-/// message, a task output, in place of an assistant header.
 fn names_task(message: &Value) -> bool {
     message.get("task").is_some_and(|task| !task.is_null())
 }
 
-/// Whether the assistant message at `index` writes its own assistant header:
-/// it opens the conversation, or follows an assistant message or a system
-/// message that opens the conversation, whose transitions write none (see
-/// [`push_transition`]). A task output (`after_a_task`, the caller's read of
-/// the message before it) follows its task's token instead; a user-like turn
-/// before it wrote the header already, and after a latest reminder, which
-/// the chat API never sends, the script's layout stays.
+/// Whether the assistant message at `index` writes its own header, as
+/// DeepSeek's API heads every assistant message: where no transition wrote
+/// one before it (see [`push_transition`]) and it is no task output. After a
+/// latest reminder, which the API never sends, the script's layout stays.
 fn opens_its_own_turn(index: usize, messages: &[Value], after_a_task: bool) -> bool {
     let Some(previous) = index.checked_sub(1) else {
         return true;
@@ -804,13 +764,10 @@ fn opens_its_own_turn(index: usize, messages: &[Value], after_a_task: bool) -> b
         }
 }
 
-/// Whether the conversation ends where the checkpoint's script writes no
-/// generation header and DeepSeek's API writes one: on an assistant message
-/// that is neither continued (`wo_eos`) nor a task output, on a system
-/// message that opens the conversation, or on no message at all (the API's
-/// encoder writes the header after every conversation that it does not
-/// continue, deepseek-recipe 0.2.3 `dsv41.rs`, `render_conversation`). A
-/// message that names a task ends on the task's token instead.
+/// Whether the conversation ends where DeepSeek's API writes the generation
+/// header and the checkpoint's script writes none: on an assistant message
+/// neither continued (`wo_eos`) nor a task output, on a lone system message,
+/// or on no message. A message that names a task ends on its token instead.
 fn ends_without_generation_header(messages: &[Value]) -> bool {
     let Some((last, earlier)) = messages.split_last() else {
         return true;
@@ -826,8 +783,6 @@ fn ends_without_generation_header(messages: &[Value]) -> bool {
     }
 }
 
-/// The assistant header: the assistant token, then the think token that
-/// opens the reasoning when `opens_thinking`, or closes it.
 fn push_assistant_header(prompt: &mut String, opens_thinking: bool) {
     prompt.push_str(ASSISTANT);
     prompt.push_str(if opens_thinking {
@@ -843,15 +798,7 @@ fn push_assistant_header(prompt: &mut String, opens_thinking: bool) {
 /// header and a think token); else, after a user, developer or
 /// mid-conversation system turn, the assistant header and the think token
 /// that opens the reasoning (thinking mode, kept at or after the last user
-/// turn or everywhere when thinking is not dropped) or closes it. Any other
-/// turn writes nothing here. After an assistant message or a system message
-/// that opens the conversation, the next assistant message writes its own
-/// header ([`render_assistant`]) and [`render_messages`] closes a
-/// conversation that ends on one when the generation prompt is asked for;
-/// after a latest reminder neither happens, as in the checkpoint's script.
-/// Returns what it wrote: [`Ending::AssistantHeader`], the action task's
-/// token after it included, or [`Ending::TaskToken`]; `None` when it writes
-/// nothing.
+/// turn or everywhere when thinking is not dropped) or closes it.
 fn push_transition(
     turn: &Turn<'_>,
     messages: &[Value],
@@ -918,13 +865,8 @@ impl Default for EncodeParams {
 /// Encode a list of OpenAI-style messages into a DeepSeek V4.1 prompt string.
 ///
 /// The signature mirrors the Python `encode_messages` function; `context` is
-/// omitted because SMG always renders from scratch. The assistant headers
-/// are DeepSeek's API's, not the Python function's (see the module header).
-/// Every assistant message opens with one, except a task output, which opens
-/// with its task's token. The prompt ends with the generation header unless
-/// its final assistant message is continued (`wo_eos`) or a task's token
-/// ends it, also after a final assistant message, a lone system message or
-/// no message, where the Python function writes none.
+/// omitted because SMG always renders from scratch. The assistant headers,
+/// the generation header included, are DeepSeek's API's, not the function's.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "public API mirrors the documented Rust signature with a borrow"
@@ -945,43 +887,23 @@ pub fn encode_messages(
     .map(|(marked, _)| marks::strip(&marked).into_owned())
 }
 
-/// How [`render_messages`] ended a prompt: what it wrote last. The tokenizer
-/// wrapper reports the render's flags from it, a continued final message for
-/// [`Ending::LeftOpen`] and a generation prompt for
-/// [`Ending::AssistantHeader`].
+/// What [`render_messages`] wrote last. The tokenizer wrapper reports a
+/// generation prompt for `AssistantHeader` and a continuation for `LeftOpen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ending {
-    /// The assistant header, the generation prompt: the assistant token and
-    /// the think token that opens or closes the reasoning, with the action
-    /// task's token after them for an action task.
+    /// The generation header, an action task's token after it included.
     AssistantHeader,
-    /// The final assistant message, left open (`wo_eos`): no end token and
-    /// no header after its text.
     LeftOpen,
     /// The token of a task other than the action task.
     TaskToken,
-    /// Nothing after the final message, which its own text or end token
-    /// ends: a latest reminder, a task output, and, when the generation
-    /// prompt is not asked for, a final assistant message, a system message
-    /// that opens the conversation, or no message at all.
     Nothing,
 }
 
 /// [`encode_messages`] with the renderer's own control tokens marked (see
 /// `marks`): the form the tokenizer wrapper encodes by segments, so that a
 /// control-token spelling typed in a message stays text. Request strings
-/// lose any mark a client wrote into them first. Beside the prompt, how it
-/// ended it ([`Ending`]), recorded where it writes the ending.
-///
-/// `add_generation_prompt` ends the prompt with the generation header
-/// wherever the conversation ends, as DeepSeek's API does (what
-/// `encode_messages` always asks): also after a final assistant message that
-/// is neither continued (`wo_eos`) nor a task output, after a system message
-/// that is the conversation's only message, and after no message at all.
-/// `false` keeps the ending of the checkpoint's script, which reads no such
-/// flag: the header after a final user, developer or mid-conversation system
-/// turn, whatever the flag says, and none after any other. The assistant
-/// headers inside the conversation are the API's either way.
+/// lose any mark a client wrote into them first. Asked for no generation
+/// prompt (`add_generation_prompt`), it keeps the checkpoint script's ending.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "borrows `params` as `encode_messages` does"
@@ -1153,8 +1075,7 @@ mod tests {
         }
     }
 
-    /// [`encode_messages`] with the generation prompt asked for or not, as
-    /// the tokenizer wrapper renders through `render_messages`.
+    /// [`encode_messages`] with the generation prompt asked for or not.
     fn encode_asking(
         messages: &[Value],
         thinking_mode: ThinkingMode,
@@ -1521,8 +1442,6 @@ mod tests {
         assert_eq!(out, "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜><think>r</think>Sure,");
     }
 
-    /// The thinking-mode prompt's opening: BOS, the system token and the
-    /// default effort line.
     const EFFORT_PREFIX: &str = "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
 
     fn system(text: &str) -> Value {
@@ -1535,13 +1454,7 @@ mod tests {
         json!({ "role": "assistant", "content": text, "reasoning_content": reasoning })
     }
 
-    /// DeepSeek's API writes the assistant header for every assistant
-    /// message, where the checkpoint's script writes it only from a user-like
-    /// turn before the message: after another assistant message, at the
-    /// start, and after a system message that opens the conversation. Live,
-    /// deepseek-flash, thinking off, 2026-12-15: 18,
-    /// 9 and 11 prompt tokens for these three conversations, where the
-    /// script's renders count 16, 7 and 8.
+    /// The three places the script leaves without a header, in both modes.
     #[test]
     fn every_assistant_message_opens_with_its_own_header_as_deepseeks_api_writes_it() {
         let after_an_assistant = [user("q"), assistant("a1"), assistant("a2"), user("q2")];
@@ -1571,13 +1484,8 @@ mod tests {
         }
     }
 
-    /// An assistant message's own header sits where DeepSeek's API writes one,
-    /// and its think token follows the reasoning the message renders under
-    /// the encoder's existing rule: `<think>` before a rendered reasoning,
-    /// `</think>` when it renders none. The header's place is the API's; the
-    /// reasoning inside it is not this rule's, except that a message that
-    /// opens the conversation renders none, as DeepSeek's API renders none
-    /// there, even where thinking is not dropped.
+    /// `<think>` before a rendered reasoning, else `</think>`; an opening message
+    /// renders none, even where thinking is not dropped.
     #[test]
     fn an_assistant_messages_own_header_opens_the_reasoning_it_renders() {
         let after_the_last_user = [user("q"), reasoned("a1", "r1"), reasoned("a2", "r2")];
@@ -1613,12 +1521,7 @@ mod tests {
         }
     }
 
-    /// The prompt ends with the generation header whatever the conversation
-    /// ends on, as DeepSeek's API ends it: after a final assistant message,
-    /// after a lone system message, and after no message at all. Live,
-    /// deepseek-flash, thinking off, 2026-12-15: 9 prompt tokens for the
-    /// first conversation and 5 for the second, where the script's renders
-    /// count 7 and 3.
+    /// After a final assistant message, a lone system message and no message.
     #[test]
     fn the_prompt_ends_with_the_generation_header_whatever_the_conversation_ends_on() {
         for (messages, chat, thinking) in [
@@ -1645,11 +1548,7 @@ mod tests {
         }
     }
 
-    /// The script's ending stays where the caller asks for no generation
-    /// prompt, where the final assistant message is continued, and on a
-    /// task's path, whose token opens the task output in place of a header.
-    /// The assistant headers inside the conversation are the API's whatever
-    /// the caller asks.
+    /// The headers inside the conversation stay the API's whatever is asked.
     #[test]
     fn the_scripts_ending_stays_without_the_generation_prompt_for_a_continuation_and_a_task() {
         let continued =
@@ -1702,13 +1601,8 @@ mod tests {
         }
     }
 
-    /// [`render_messages`]'s marked render of `messages` and how it says it
-    /// ended the prompt, checked against each other: the assistant header
-    /// ends the render where the ending says so (the action task's token
-    /// after it for an action task), the final message's text where it says
-    /// the message is left open (which an empty message's text cannot show:
-    /// the test pins those endings exactly), that message's task token where
-    /// it says a task's token, and no header where it says nothing.
+    /// [`render_messages`]'s marked render and its ending, checked against each
+    /// other (an empty continued message cannot show its end: the test pins it).
     fn rendered_ending(
         messages: &[Value],
         thinking_mode: ThinkingMode,
@@ -1740,18 +1634,7 @@ mod tests {
         (marked, ending)
     }
 
-    /// [`render_messages`] reports the ending it wrote: the assistant header
-    /// after a final user turn whatever the caller asks, and after a final
-    /// assistant message, a lone system message or no message when it asks
-    /// for the generation prompt, else nothing after them; the final
-    /// assistant message left open under `wo_eos`, as the wrapper sets it for
-    /// `continue_final_message` and as a message carries it itself (here
-    /// under a key spelled with marks, read as the encoder reads it), an
-    /// empty one included, whose render ends exactly where the message
-    /// opens; a task's token after a message that names a task, the action
-    /// task's behind the header, whatever `wo_eos` says; a task output left
-    /// open under `wo_eos`, else closed with nothing after it; and nothing
-    /// after a latest reminder.
+    /// Every shape's ending, with the generation prompt asked for or not.
     #[test]
     fn render_messages_reports_the_ending_it_wrote() {
         use Ending::{AssistantHeader, LeftOpen, Nothing, TaskToken};
@@ -1801,13 +1684,8 @@ mod tests {
                 );
             }
         }
-        // An empty continuation leaves no text of its own at the end of the
-        // render, so the render's exact ending is pinned, marks included: the
-        // assistant header that opens the message (the user turn's transition
-        // writes it, or the message itself after a system message that opens
-        // the conversation) with the think token of the mode, which the empty
-        // reasoning's think-end token follows in thinking mode; or the query
-        // task's token that opens a task output.
+        // An empty continuation has no text of its own: its render ends on the
+        // header that opens it, or on the query task's token.
         let thinking_header = format!("{ASSISTANT}{THINKING_START}{THINKING_END}");
         let chat_header = format!("{ASSISTANT}{THINKING_END}");
         let query = task_sp_token("query").unwrap();
@@ -1893,13 +1771,7 @@ mod tests {
         assert_eq!(out, "<｜begin▁of▁sentence｜><｜User｜>DEV<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜></think>");
     }
 
-    /// The thinking-drop removes a developer message that comes before the
-    /// last user turn, which can leave two assistant messages adjacent: the
-    /// second then opens with its own header, `</think>` before the reasoning
-    /// it does not render, as DeepSeek's API opens every assistant message
-    /// (the API reads the developer message as a system message and keeps
-    /// it). In chat mode the developer message stays, a user turn whose
-    /// transition writes the header.
+    /// In chat mode the developer message stays, a user turn before the header.
     #[test]
     fn an_assistant_message_the_thinking_drop_leaves_after_another_opens_with_its_own_header() {
         let msgs = [
@@ -1919,10 +1791,9 @@ mod tests {
     /// turn: kept in both modes, the assistant header and the thinking token
     /// after it. Before a system message that ends the conversation it goes
     /// with the thinking-drop (that system message is the last user-like turn
-    /// here) and the system message left opens the conversation, so the
-    /// generation header follows it as it follows any lone system message;
-    /// in chat mode it stays a user turn and the mid-conversation system
-    /// message, with its own system token, opens the turn.
+    /// here) and the lone system message left takes the header; in chat mode it
+    /// stays a user turn and the mid-conversation system message, with its own
+    /// system token, opens the turn.
     #[test]
     fn a_trailing_developer_message_is_the_last_user_turn() {
         let msgs = [user("Colour of the sky?"), developer("Answer in one word.")];
@@ -2019,14 +1890,8 @@ mod tests {
     /// Acceptance oracle: every prompt recorded from the reference encoder,
     /// under the effort table of the revision that recorded it (the file's
     /// `revision` for the cases without an `encoder_revision` of their own,
-    /// its `current_revision` for the others). The recordings are the
-    /// checkpoint script's, so they render with its ending (`render_messages`
-    /// with `add_generation_prompt: false`). `encode_messages`, which always
-    /// asks for the generation prompt, ends each case that closes on an
-    /// assistant message (neither continued nor a task output) with the
-    /// header DeepSeek's API writes there, and every other case as recorded.
-    /// No recorded case holds an assistant message that the script leaves
-    /// without a header.
+    /// its `current_revision` for the others). With the generation prompt, a
+    /// final assistant message takes a header.
     #[test]
     fn render_fixtures_match_recorded_text() {
         const FIXTURES: &str =
