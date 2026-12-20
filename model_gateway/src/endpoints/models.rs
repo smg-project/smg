@@ -338,10 +338,11 @@ pub(crate) struct ServedModels {
 }
 
 impl ServedModels {
-    /// Builds sorted self-hosted, alias, and external (`spec.models`) entries in one member pass,
-    /// copying only emitted fields. First member wins per id; active `aliases` exclude registered
-    /// ids, losing claims, wildcards, and held batch promotions. External cards without a provider
-    /// take `provider_of(spec)` (else OpenAI reports `self_hosted`).
+    /// Builds self-hosted, alias, and external (`spec.models`) entries in one member pass, copying
+    /// only emitted fields. Each group is in id order: registry order varies, and a cursor must
+    /// work across replicas. First member wins per id; active `aliases` exclude registered ids,
+    /// losing claims, wildcards, and held batch promotions. External cards without a provider take
+    /// `provider_of(spec)` (else OpenAI reports `self_hosted`).
     pub(crate) fn of(members: &[Arc<dyn Worker>], aliases: &[PublishedModelAlias]) -> Self {
         let self_hosted = || aliases.iter().filter(|alias| alias.self_hosted);
         let model_of: FxHashMap<&str, &str> = self_hosted()
@@ -352,6 +353,7 @@ impl ServedModels {
         for worker in members {
             let spec = &worker.metadata().spec;
             if spec.runtime_type == RuntimeType::External {
+                // Not `worker.models()`: lazy discovery can swap in one caller's catalogue.
                 for card in spec.models.iter() {
                     keep_first(&mut external, &card.id, || {
                         let mut card = listed_card(card, &card.id);
