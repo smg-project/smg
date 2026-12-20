@@ -276,6 +276,7 @@ impl<'d> Loaded<'_, 'd> {
         pools: &[&'m PoolMembers],
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
+        first: bool,
     ) -> Option<Verdicts<'m>> {
         let spec = &self.document.spec;
         if spec.engine().seat_flags() & ADMISSIONS == 0
@@ -286,8 +287,11 @@ impl<'d> Loaded<'_, 'd> {
         let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
         let reserved = facts.attempt == 0 && self.reserved(limits.number());
         let band = (!reserved).then_some(facts.priority);
-        let shut =
-            facts.attempt == 0 && !limits.scheduled() && limits.before_count() && !limits.open();
+        let shut = first
+            && facts.attempt == 0
+            && !limits.scheduled()
+            && limits.before_count()
+            && !limits.open();
         Some(admitted.verdicts(limits, band).shut(shut))
     }
 

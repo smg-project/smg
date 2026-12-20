@@ -347,7 +347,7 @@ fn unscheduled_auto_share_retry_places_on_other_worker_before_first_host_count()
         "admissions": {
             "batch": {
                 "load_limits": {
-                    "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }]
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
                 }
             }
         },
@@ -385,19 +385,104 @@ fn unscheduled_auto_share_retry_places_on_other_worker_before_first_host_count()
         "second attempt-0 request must shed before host count: {second:?}"
     );
 
-    drop(g1);
     let retry_req = PlaceRequest {
         tried: &tried,
         ..request(0, 1, WorkerLists::Single(members.lent()))
     };
-    let retry = engine
-        .place(&retry_req)
-        .expect("retry before host count must place on other worker");
+    let retry = Placed::try_from(
+        engine
+            .place(&retry_req)
+            .expect("retry before host count must place on other worker"),
+    )
+    .expect("single");
     assert!(
-        !Arc::ptr_eq(&retry.worker, &first_worker),
+        !Arc::ptr_eq(retry.worker(), &first_worker),
         "retry must land on the other worker"
     );
-    drop(retry);
+    let g2 = retry.guard(None);
+
+    let untried_retry = request(0, 1, WorkerLists::Single(members.lent()));
+    for full_req in [&untried_retry, &retry_req] {
+        let saturated = engine.place(full_req);
+        assert!(
+            matches!(
+                saturated,
+                Err(Unplaced::Shed {
+                    reason: ShedReason::Saturated,
+                    ..
+                })
+            ),
+            "retry while both workers are full must shed Saturated: {saturated:?}"
+        );
+    }
+    drop((g1, g2));
+}
+
+#[test]
+fn unscheduled_auto_share_after_prefill_decode_again_places_before_first_host_count() {
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "plans": { "pd-pair": { "decode": "after-prefill" } },
+        "profiles": {
+            "p": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            },
+            "d": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                }
+            }
+        },
+        "bindings": [{
+            "plan": "pd-pair",
+            "profile": { "prefill": "p", "decode": "d" },
+            "admission": "batch"
+        }]
+    }))
+    .expect("valid after-prefill pair spec");
+    let catalog = StageRegistry::builtin().stating_hosts();
+    let engine = hosted_with(&doc, &catalog);
+    let published = [
+        PublishedList::new(side("prefill", WorkerType::Prefill, 2)),
+        PublishedList::new(side("decode", WorkerType::Decode, 2)),
+    ];
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let req = PlaceRequest {
+        decode_again: true,
+        ..request(0, 0, WorkerLists::Pair(paired(&published, &classes)))
+    };
+
+    assert!(engine.awaits_hosts());
+    let mut first = engine.place(&req).expect("first pass before host count");
+    let second = engine.place(&req);
+    assert!(
+        matches!(
+            second,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "second attempt-0 pair must shed before host count: {second:?}"
+    );
+
+    first.sent(Side::Prefill);
+    assert_eq!(
+        first.decode_again(&req),
+        Ok(()),
+        "pair decode decided again before host count must place"
+    );
+    first.sent(Side::Decode);
+    drop(first);
 }
 
 #[test]
