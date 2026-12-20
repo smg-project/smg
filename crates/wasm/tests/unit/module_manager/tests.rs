@@ -16,8 +16,6 @@ fn on_request() -> WasmModuleAttachPoint {
     WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest)
 }
 
-/// A registered module whose bytes are no component: the runtime answers
-/// its execution with an error, after the manager's own work is done.
 fn a_module(module_uuid: Uuid) -> WasmModule {
     WasmModule {
         module_uuid,
@@ -47,8 +45,6 @@ fn a_request() -> WasmComponentInput {
     })
 }
 
-/// The five counters the route reports, after one success and one
-/// failure: the totals, the running maximum, and the outcome split.
 #[test]
 fn the_execution_counters_add_up_over_a_success_and_a_failure() {
     let manager = WasmModuleManager::with_default_config();
@@ -58,8 +54,6 @@ fn the_execution_counters_add_up_over_a_success_and_a_failure() {
     assert_eq!(manager.get_metrics(), (2, 1, 1, 10, 7));
 }
 
-/// Every reader of the table (one module, the list, the list by attach
-/// point) sees the stamp and the count an execution bumps.
 #[tokio::test]
 async fn the_readers_see_the_counters_an_execution_bumps() {
     let manager = WasmModuleManager::with_default_config();
@@ -105,13 +99,6 @@ async fn the_readers_see_the_counters_an_execution_bumps() {
     assert_eq!(by_point, vec![2]);
 }
 
-/// An execution does not wait for the table's readers: the two counters
-/// it bumps live beside the record as atomics, not behind the write lock.
-/// The test holds a read guard on the table while an execution runs on
-/// another thread; the execution reaches the runtime (whose answer, for
-/// bytes that are no component, is an error) and finishes while the guard
-/// is held. Before this change the execution took the write lock for its
-/// two counters and finished only after the reader let go.
 #[expect(
     clippy::print_stderr,
     reason = "the numbers a pin reads are printed for the Numbers table"
@@ -171,9 +158,6 @@ fn an_execution_finishes_while_a_reader_holds_the_module_table() {
     );
 }
 
-/// The stamp never moves backward: two executions that sampled the clock
-/// in one order and stored in the other leave the later stamp in place,
-/// and the count has both.
 #[test]
 fn the_last_access_stamp_keeps_the_latest_of_two_executions() {
     let entry = ModuleEntry::new(a_module(Uuid::now_v7()));

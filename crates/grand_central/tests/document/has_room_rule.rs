@@ -1,5 +1,3 @@
-//! Only bare `has-room` reads the host's bit. A rule compares usage with each worker's capacity.
-
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
 use std::collections::BTreeMap;
@@ -59,7 +57,6 @@ fn with_limit(prompt_tokens: u32, limit: u32) -> RequestFacts<'static> {
     facts
 }
 
-/// `retain` must agree with per-row `keep`, including order.
 fn kept(policy: &Engine, at: usize, facts: &RequestFacts<'_>, rows: &[Candidate]) -> Vec<u32> {
     let filter = &policy.profiles()[0].filters[at];
     let cx = Constraints::default();
@@ -144,7 +141,6 @@ fn the_requests_size_counts_where_the_rule_names_it() {
     assert_eq!(kept(&unsized_rule, 0, &request(301), &rows), [0, 1]);
 }
 
-/// The named term adds the signed coefficient times the limit per row. An unset limit adds zero.
 #[test]
 fn the_requests_output_limit_reserves_room_where_the_rule_names_it() {
     let policy = policy(
@@ -178,7 +174,6 @@ fn a_rule_that_names_no_output_limit_keeps_its_rows_under_any_limit() {
     }
 }
 
-/// Here a report past the age limit leaves no room. Through the limit, reserve output as usual.
 #[test]
 fn the_output_limit_reserves_room_under_the_views_report_age_limit() {
     const LIMIT_MS: u64 = 27;
@@ -223,7 +218,6 @@ fn a_row_that_lacks_a_named_value_has_no_room() {
     }
     let rows = [reported, unreported, uncounted];
     assert_eq!(kept(&policy, 0, &request(0), &rows), [0]);
-    // Missing counts matter only for terms the rule reads.
     let running =
         self::policy(r#"{"has-room":{"used":{"load.running":1},"capacity_per_worker":2}}"#);
     assert_eq!(kept(&running, 0, &request(0), &rows), [0, 2]);
@@ -244,7 +238,6 @@ fn a_row_that_lacks_a_named_value_has_no_room() {
     assert!(!counted.profiles()[0].filters[0].keep(&request(0), &busy(3), &Constraints::default()));
 }
 
-/// Reports can retire sends. The request already supplies its output limit.
 #[test]
 fn the_rule_needs_reports_where_a_term_reads_them_or_the_sends() {
     for (used, loads) in [
@@ -287,7 +280,6 @@ fn a_report_past_the_views_limit_reads_as_no_report() {
     spec.view.max_report_age_ms = Some(LIMIT_MS);
     let limited = spec.validate().expect("a valid policy");
     assert_eq!(kept(&limited, 0, &request(0), &rows), [0]);
-    // A document with no limit reads a report of any age.
     assert_eq!(kept(&policy(RESIDENT), 0, &request(0), &rows), [0, 1]);
 }
 
@@ -348,7 +340,6 @@ fn a_send_takes_room_until_a_report_or_the_profiles_limit_ends_it() {
         "two sends of 317 tokens are over 500"
     );
     assert_eq!(kept(&policy, 0, &facts(at + 17_000), &[a, b]), [0, 1]);
-    // With no report delay, even a sample at the send instant ends both sends.
     a.load_sampled_at_micros = at;
     assert_eq!(kept(&policy, 0, &facts(at + 400), &[a, b]), [0, 1]);
 }
@@ -395,7 +386,6 @@ fn a_sends_request_and_its_tokens_each_take_room_by_their_own_coefficient() {
         target.id = rows[0].id;
         policy.on_dispatched(&lease, &target, Side::Single, 0);
     };
-    // One send detects applying the request weight to tokens. Two detect the reverse.
     send();
     assert_eq!(kept(&policy, 0, &request(0), &rows), [0, 1]);
     send();
@@ -421,8 +411,6 @@ fn a_send_of_text_alone_takes_room_by_its_bytes_over_four() {
     assert_eq!(kept(&policy, 0, &text, &rows), [1]);
 }
 
-/// For text alone, `sent.tokens` needs prompt bytes even without a prompt term. A host
-/// that can forward text unread may omit the count unless a stage asks.
 #[test]
 fn a_rule_that_prices_the_sends_by_their_tokens_asks_for_each_requests_size() {
     let policy = policy(
@@ -459,7 +447,6 @@ fn the_rule_ahead_of_a_hard_filter_decides_as_the_rule_behind_it() {
     for policy in [&ahead, &behind] {
         assert_eq!(picked(policy, &request(0), &rows), Some(rows[2].id));
     }
-    // If no healthy row fits, only the soft rule steps aside, regardless of filter order.
     let rows = [sick(0, 10), row(1, 1_001)];
     for policy in [&ahead, &behind] {
         assert_eq!(picked(policy, &request(0), &rows), Some(rows[1].id));
@@ -496,8 +483,6 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
             "0",
             COEFFICIENT,
         ),
-        // Even with valid coefficients, request terms alone read no worker value under fixed
-        // capacity. The refusal names the first key in sorted order.
         (
             r#"{"used":{"request.max_output_tokens":-1},"capacity_per_worker":10}"#,
             "used",
@@ -510,7 +495,6 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
             "request.max_output_tokens",
             OF_A_WORKER,
         ),
-        // An invalid capacity takes precedence over a request-only sum.
         (
             r#"{"used":{"request.prompt_tokens":1},"capacity_per_worker":"load.capacity"}"#,
             "capacity_per_worker",
@@ -523,7 +507,6 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
             "load.nothing",
             "a field this build reads",
         ),
-        // An admission's load limit's own name: no stage's rule takes it.
         (
             r#"{"used":{"sent.uncached_tokens":1},"capacity_per_worker":10}"#,
             "used",
@@ -554,7 +537,6 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
             "-3",
             "a finite number above zero",
         ),
-        // Only a declared signal can name a capacity in this rule.
         (
             r#"{"used":{"load.running":1},"capacity_per_worker":"load.capacity"}"#,
             "capacity_per_worker",
@@ -640,7 +622,6 @@ fn a_rule_written_as_a_list_reads_as_its_map() {
     listed.validate().expect("the listed rule builds");
 }
 
-/// Even null counts as a fourth entry. JSON and YAML report it differently.
 #[test]
 fn a_rule_written_as_a_list_takes_no_fourth_entry() {
     for fourth in ["12", "null", r#""signal.slots""#] {
@@ -720,7 +701,6 @@ fn a_document_with_the_rule_round_trips_and_its_digest_ignores_the_key_order() {
     spec.validate().expect("the rule validates");
 }
 
-/// `has-room` uses `capacity_per_worker` where an admission's load limit uses `limit`.
 #[test]
 fn the_rule_states_what_a_worker_can_hold_as_capacity_per_worker() {
     let policy =
@@ -729,8 +709,6 @@ fn the_rule_states_what_a_worker_can_hold_as_capacity_per_worker() {
     assert_eq!(kept(&policy, 0, &request(0), &rows), [0, 1]);
 }
 
-/// Parse `capacity` so validation can flag it first, even alongside `capacity_per_worker`
-/// or an invalid sum. YAML and a JSON round trip must preserve the same diagnostic.
 #[test]
 fn the_rules_old_word_is_refused_at_its_old_path_in_words_that_name_the_new_one() {
     const LEFT: &str = "left out: the word is written `capacity_per_worker`";
@@ -790,7 +768,6 @@ fn the_rules_old_word_is_refused_at_its_old_path_in_words_that_name_the_new_one(
     }
 }
 
-/// Capacity has no default. Its omission passes parsing and fails validation.
 #[test]
 fn a_rule_that_leaves_its_capacity_out_is_refused_at_the_words_path() {
     let error = document(r#"{"has-room":{"used":{"load.running":1}}}"#)

@@ -43,7 +43,6 @@ fn test_default_inventory_config() {
 #[test]
 #[serial]
 fn test_proxy_from_env_empty() {
-    // Ensure no proxy env vars are set for this test
     std::env::remove_var("MCP_HTTP_PROXY");
     std::env::remove_var("MCP_HTTPS_PROXY");
     std::env::remove_var("HTTP_PROXY");
@@ -66,7 +65,6 @@ fn test_proxy_from_env_with_vars() {
     assert_eq!(proxy.http.as_ref().unwrap(), "http://test-proxy:8080");
     assert_eq!(proxy.no_proxy.as_ref().unwrap(), "localhost,127.0.0.1");
 
-    // Cleanup
     std::env::remove_var("MCP_HTTP_PROXY");
     std::env::remove_var("MCP_NO_PROXY");
 }
@@ -134,7 +132,6 @@ warmup:
 
     let config: McpConfig = serde_yaml::from_str(yaml).expect("Failed to parse YAML");
 
-    // Check global proxy
     assert!(config.proxy.is_some());
     let global_proxy = config.proxy.as_ref().unwrap();
     assert_eq!(
@@ -142,23 +139,18 @@ warmup:
         "http://global-proxy:8080"
     );
 
-    // Check pool config
     assert_eq!(config.pool.max_connections, 50);
     assert_eq!(config.pool.idle_timeout, 600);
 
-    // Check inventory config
     assert_eq!(config.inventory.tool_ttl, 600);
     assert_eq!(config.inventory.refresh_interval, 120);
 
-    // Check servers
     assert_eq!(config.servers.len(), 2);
 
-    // Required server
     assert_eq!(config.servers[0].name, "required-server");
     assert!(config.servers[0].required);
     assert!(config.servers[0].proxy.is_none()); // Inherits global proxy
 
-    // Optional server with custom proxy
     assert_eq!(config.servers[1].name, "optional-server");
     assert!(!config.servers[1].required);
     assert!(config.servers[1].proxy.is_some());
@@ -173,14 +165,12 @@ warmup:
         "http://server-specific-proxy:9090"
     );
 
-    // Check warmup
     assert_eq!(config.warmup.len(), 1);
     assert_eq!(config.warmup[0].label, "local-dev");
 }
 
 #[tokio::test]
 async fn test_yaml_backward_compatibility() {
-    // Old config format should still work
     let yaml = r#"
 servers:
   - name: "legacy-server"
@@ -197,8 +187,6 @@ servers:
     assert!(config.warmup.is_empty()); // New field defaults to empty
 }
 
-/// A server's `proxy: null` is the missing field: the server inherits
-/// the global proxy, it is not forced direct.
 #[test]
 fn a_null_server_proxy_inherits_the_global_proxy() {
     use crate::core::proxy::resolve_proxy_config;
@@ -403,9 +391,8 @@ tools:
     let tools = config.tools.as_ref().unwrap();
     let tool_config = tools.get("my_tool").unwrap();
     assert!(tool_config.alias.is_none());
-    // `my_tool: {}` carries no `response_format` field, so the deserialized
-    // value is `None` (meaning "inherit context"), not an explicit
-    // `Passthrough`.
+    // `my_tool: {}` has no `response_format`, so it deserializes to `None` (inherit context), not
+    // an explicit `Passthrough`.
     assert_eq!(tool_config.response_format, None);
     assert!(tool_config.arg_mapping.is_none());
 }
@@ -471,8 +458,6 @@ tools:
 
     let tool_c = tools.get("tool_c").unwrap();
     assert_eq!(tool_c.alias, Some("c".to_string()));
-    // Alias-only stanza: no `response_format` field → `None` (meaning
-    // "inherit context"), not explicit Passthrough.
     assert_eq!(tool_c.response_format, None);
 }
 
@@ -521,10 +506,8 @@ policy:
 
     let config: McpConfig = serde_yaml::from_str(yaml).expect("Failed to parse");
 
-    // Check default policy
     assert_eq!(config.policy.default, PolicyDecisionConfig::Allow);
 
-    // Check server policies
     assert_eq!(config.policy.servers.len(), 3);
 
     let brave = config.policy.servers.get("brave").unwrap();
@@ -538,7 +521,6 @@ policy:
     let sandbox = config.policy.servers.get("sandbox_server").unwrap();
     assert_eq!(sandbox.trust_level, TrustLevelConfig::Sandboxed);
 
-    // Check tool policies
     assert_eq!(config.policy.tools.len(), 2);
     assert_eq!(
         config.policy.tools.get("dangerous_server:delete_all"),
@@ -585,7 +567,6 @@ fn test_policy_decision_config_serde() {
         assert_eq!(deserialized, decision);
     }
 
-    // Test deny_with_reason
     let deny_with_reason = PolicyDecisionConfig::DenyWithReason("Not allowed".to_string());
     let serialized = serde_json::to_string(&deny_with_reason).unwrap();
     assert!(serialized.contains("deny_with_reason"));
@@ -720,7 +701,6 @@ servers:
     let config: McpConfig = serde_yaml::from_str(yaml).expect("Failed to parse");
     assert_eq!(config.servers.len(), 3);
 
-    // Brave with web_search_preview
     assert_eq!(
         config.servers[0].builtin_type,
         Some(BuiltinToolType::WebSearchPreview)
@@ -730,7 +710,6 @@ servers:
         Some("brave_web_search".to_string())
     );
 
-    // Code interpreter
     assert_eq!(
         config.servers[1].builtin_type,
         Some(BuiltinToolType::CodeInterpreter)
@@ -740,7 +719,6 @@ servers:
         Some("execute".to_string())
     );
 
-    // Regular MCP server (no builtin type)
     assert!(config.servers[2].builtin_type.is_none());
     assert!(config.servers[2].builtin_tool_name.is_none());
 }

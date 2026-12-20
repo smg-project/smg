@@ -1,6 +1,3 @@
-//! The collector's subscription slots: under each key, the workers that asked
-//! for a stream and the task that streams for them.
-
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
@@ -9,7 +6,6 @@ use std::{
 use super::subscription::SubscriptionKind;
 use crate::identity::basic::Worker;
 
-/// A worker that asked for its slot's stream. A slot keeps no worker alive.
 struct Member {
     worker: Weak<dyn Worker>,
     model_id: String,
@@ -20,7 +16,6 @@ struct Member {
 pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
 type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
 
-/// One slot: its members by worker URL, and its task.
 struct EngineSlot<T> {
     members: HashMap<String, Member>,
     task: Option<T>,
@@ -36,9 +31,8 @@ impl<T> Default for EngineSlot<T> {
 }
 
 impl<T> EngineSlot<T> {
-    /// The stream the members ask for, its carrier and the carrier's model:
-    /// events where a member asks for them, carried by the lowest rank that
-    /// asks for that kind. Only a member whose object `held` passes asks.
+    /// Events where a member asks for them, carried by the lowest rank that asks for that kind;
+    /// only a member whose object `held` passes asks.
     fn wants(&self, held: Held<'_>) -> Option<Wanted> {
         self.members
             .iter()
@@ -153,7 +147,6 @@ impl<T> Slots<T> {
             .is_some_and(|member| std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)))
     }
 
-    /// [`EngineSlot::wants`] of the slot under `key`.
     pub(super) fn wants(&self, key: &str, held: Held<'_>) -> Option<Wanted> {
         self.engines.get(key)?.wants(held)
     }
@@ -179,7 +172,6 @@ mod tests {
 
     const ENGINE: &str = "grpc://slots:9000";
 
-    /// The worker of `rank` of the engine at [`ENGINE`], at the URL `ENGINE@rank`.
     fn rank_worker(rank: usize) -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(ENGINE)
@@ -190,14 +182,11 @@ mod tests {
         )
     }
 
-    /// What the slot under [`ENGINE`] wants: the kind, the carrier's rank and the model.
     fn wanted(slots: &Slots<u8>) -> Option<(SubscriptionKind, Option<usize>, String)> {
         let (kind, carrier, model) = slots.wants(ENGINE, &|_| true)?;
         Some((kind, carrier.dp_rank(), model))
     }
 
-    /// A member is the object that joined under its URL: another object under
-    /// the same URL is not held until it joins, and then it takes the place.
     #[test]
     fn a_slot_holds_the_object_that_joined_under_its_url() {
         let mut slots = Slots::<u8>::default();
@@ -322,8 +311,6 @@ mod tests {
         assert_eq!(wanted(&slots), None, "no member's object is left");
     }
 
-    /// A slot stands while it has a member or a task, and goes with the last
-    /// of them. A drain empties every slot and hands out the tasks.
     #[test]
     fn a_slot_stands_while_it_has_a_member_or_a_task() {
         let mut slots = Slots::<u8>::default();

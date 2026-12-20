@@ -1,6 +1,3 @@
-//! A worker starts idle: counted until that record is stale, with each send
-//! counted until an engine report states it.
-
 use axum::{routing::get, Json, Router};
 use smg_worker::{
     common_proto::EngineLoad,
@@ -115,8 +112,6 @@ async fn an_answer_omitting_a_pinned_rank_withdraws_its_start_from_every_pool() 
     monitor.stop().await;
 }
 
-/// Ready before the monitor starts or after, the worker is counted idle by
-/// its starting record until that record is stale.
 #[tokio::test]
 async fn a_ready_worker_starts_idle_and_counts_until_that_record_is_stale() {
     let fields = [
@@ -164,9 +159,6 @@ async fn a_ready_worker_starts_idle_and_counts_until_that_record_is_stale() {
     }
 }
 
-/// A send to a worker ahead of its successor's start at its address stays
-/// in flight under that start, in the side's count and in the admissions'
-/// own, until an engine report states it.
 #[tokio::test]
 async fn a_starting_record_releases_no_send() {
     let registry = Arc::new(WorkerRegistry::new());

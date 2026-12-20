@@ -687,7 +687,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    So the figure counts no worker the request cannot be sent to, as under classic, which narrows its candidates by the rule ahead of its policy.
    Such a request takes the full path.
 
-   The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` say so.
+   The built-in `prefix-affinity`, `warmup-slice`, `least-load`, `resident-work` and `session-affinity` say so.
    So does `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
    So does `consistent-hash` under a bounded-load rule, which holds a key's owner against the mean of the requests in flight.
    So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.

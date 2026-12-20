@@ -87,8 +87,6 @@ fn a_decode_that_joined_since_is_picked() {
     assert_eq!(new.trace().seed, facts.seed);
 }
 
-/// `meanwhile` gets the first decode's position. `held` maps its worker and rank to the hint
-/// for the second call. Returns the first position and the second call's ordered positions.
 fn decided_twice(
     engine: &Engine,
     decodes: &mut [Candidate],
@@ -129,7 +127,6 @@ fn decided_twice(
     (named.decode_position, again)
 }
 
-/// Keeping the worker and rank saves a turn. Round robin ignores scores but the trace records them.
 #[test]
 fn a_decode_decided_again_under_round_robin_keeps_its_first_decode() {
     type Held = fn((WorkerId, u16)) -> Option<(WorkerId, u16)>;
@@ -229,7 +226,6 @@ fn a_decode_decided_again_under_a_scorer_follows_the_loads() {
     assert_eq!((first, again[0]), (0, 1));
 }
 
-/// `passthrough` takes no turn. It uses the current order of healthy decodes even with a hint.
 #[test]
 fn a_decode_decided_again_under_passthrough_is_the_lists_first() {
     type Held = fn((WorkerId, u16)) -> Option<(WorkerId, u16)>;
@@ -306,7 +302,6 @@ fn a_decode_decided_alone_runs_no_prefill_stage() {
         PairPools {
             prefills: &prefills,
             decodes: &decodes,
-            // This column is only read by prefill stages.
             prefill_affinity: &held(&[0, 0]),
             ..PairPools::default()
         },
@@ -409,8 +404,7 @@ fn a_decode_call_checks_the_decode_view_and_binding() {
         let under = (stage == "written-rows").then_some(0);
         assert_eq!(decision.trace().made_under(), under, "{stage}");
     }
-    // Check for a missing prefill before reading constraints. The gateway's classic router
-    // keeps the original decode without a second decision.
+    // A missing prefill is checked before constraints are read.
     let left = engine.decide_decode(
         &facts,
         &PoolFacts::default(),
@@ -429,7 +423,6 @@ fn a_decode_call_checks_the_decode_view_and_binding() {
     assert_eq!(*phases.lock().expect("the phases shown"), [Phase::Decode]);
 }
 
-/// Only hard filters apply when checking for partners. The retry filter yields for a sole decode.
 #[test]
 fn a_decode_a_retry_just_tried_still_partners_its_prefill() {
     let engine = Engine::new(
@@ -466,7 +459,6 @@ fn a_decode_a_retry_just_tried_still_partners_its_prefill() {
     }
 }
 
-/// For this keyless share, omitting the pair's seed skips the canary draw and uses the binding.
 #[test]
 fn a_decode_handed_its_pairs_first_seed_follows_the_canary_by_it() {
     let profiles = vec![least_requests_profile(), least_requests_profile()];
@@ -508,7 +500,6 @@ fn a_decode_handed_its_pairs_first_seed_follows_the_canary_by_it() {
     );
 }
 
-/// Decode needs include the pair's canary even though a side asked alone sees no canary.
 #[test]
 fn a_decode_decision_reads_its_pairs_canarys_decode_profile() {
     #[derive(Debug)]
@@ -531,7 +522,6 @@ fn a_decode_decision_reads_its_pairs_canarys_decode_profile() {
         }
     }
 
-    // Only the canary needs loads here. Its filter defaults to `true` for `refuses_by_reports`.
     let reporting = Profile {
         filters: vec![Box::new(Counted)],
         ..least_requests_profile()
@@ -586,7 +576,6 @@ impl Filter for Opens {
     }
 }
 
-/// Different pool sizes identify which side's rows reached `Opens`.
 struct Canaried {
     engine: Engine,
     opened: Arc<Mutex<Vec<(Phase, usize)>>>,
@@ -595,7 +584,6 @@ struct Canaried {
 }
 
 impl Canaried {
-    /// `shows` selects the binding (0) or canary (1) profile for `Opens`.
     fn new(sides: [Option<u16>; 2], shows: usize) -> Self {
         let opened = Arc::new(Mutex::new(Vec::new()));
         let mut profiles = vec![least_requests_profile(), least_requests_profile()];
@@ -643,14 +631,11 @@ impl Canaried {
         )
     }
 
-    /// The scopes opened since the last read.
     fn read(&self) -> Vec<(Phase, usize)> {
         std::mem::take(&mut *self.opened.lock().expect("the lock"))
     }
 }
 
-/// The selected profile must reject a mask beside rows it shows before opening any scope.
-/// The binding's own profile here accepts the mask. A second call checks only the decode side.
 fn a_mask_beside_the_rows_a_canarys_side_shows(side: usize) {
     let mut sides = [None; 2];
     sides[side] = Some(1);
@@ -726,7 +711,6 @@ fn a_decode_decided_again_opens_the_scope_of_the_profile_that_decides_it() {
     }
 }
 
-/// Sharing a profile does not merge the two sides' scopes.
 #[test]
 fn a_canary_of_both_sides_opens_its_scope_a_side_the_prefills_first() {
     let bed = Canaried::new([Some(1), Some(1)], 1);
@@ -743,7 +727,6 @@ fn a_canary_of_both_sides_opens_its_scope_a_side_the_prefills_first() {
     }
 }
 
-/// With a duplicate ID at row 0 and the held prefill at row `k`, read row `k`.
 #[test]
 fn a_decode_decided_again_reads_the_prefill_at_its_position() {
     let engine = strict_pair_engine();
@@ -774,7 +757,6 @@ fn a_decode_decided_again_reads_the_prefill_at_its_position() {
         (prefills[2].id, 2, 7)
     );
 
-    // With duplicate IDs and a stale position, the scan takes the first matching row.
     let mut dup_stale = classed_rows(&[1, 3, 2, 3]);
     dup_stale[0].id = dup_stale[2].id;
     dup_stale[0].dp_rank = 3;
@@ -802,7 +784,6 @@ fn a_decode_decided_again_reads_the_prefill_at_its_position() {
     );
 }
 
-/// A stale position from an earlier list generation must never index another worker.
 #[test]
 fn a_decode_decided_again_falls_back_when_the_prefill_position_is_stale() {
     let engine = strict_pair_engine();
@@ -810,7 +791,6 @@ fn a_decode_decided_again_falls_back_when_the_prefill_position_is_stale() {
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
     let mut scratch = Scratch::new();
 
-    // A worker joined ahead of the held prefill, shifting it from 1 to 2.
     let mut shifted = classed_rows(&[1, 1, 2]);
     shifted[1].id = WorkerId(90);
     shifted[2].id = WorkerId(42);
@@ -835,7 +815,6 @@ fn a_decode_decided_again_falls_back_when_the_prefill_position_is_stale() {
         2
     );
 
-    // The list shrank so the old position is out of bounds while the worker moved to 0.
     let mut shrunk = classed_rows(&[2]);
     shrunk[0].id = WorkerId(42);
     let decision = engine.decide_decode(
@@ -859,7 +838,6 @@ fn a_decode_decided_again_falls_back_when_the_prefill_position_is_stale() {
         0
     );
 
-    // The held prefill left and another worker took its old slot.
     let mut replaced = classed_rows(&[1, 1]);
     replaced[1].id = WorkerId(99);
     let decision = engine.decide_decode(

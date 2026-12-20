@@ -1,12 +1,5 @@
-//! After refusal, only built-in `passthrough` can continue in list order, and only without
-//! held places or a record of the pick. The rule sees each worker from the pick once,
-//! including unready workers, until it accepts an eligible one or reaches the end.
-//! If none qualifies, workers before the pick are asked last. The answers restrict the next
-//! decision to accepted workers. Accepting none sheds under `admits`.
-
 use super::*;
 
-/// With no picker taking turns and no scorer ordering by rows, one check rules out a prior hold.
 #[test]
 fn a_rule_is_asked_of_the_pick_where_no_picker_of_the_document_takes_turns() {
     for policy in ["passthrough", "random"] {
@@ -34,12 +27,10 @@ fn a_rule_is_asked_of_the_pick_where_no_picker_of_the_document_takes_turns() {
             assert_eq!(asked.borrow().last(), Some(&id(placed)), "{policy}");
         }
     }
-    // A rotation anywhere in the spec requires checking the model's own profile.
     let mixed = beside("random", "round_robin");
     assert!(mixed.spec().engine().some_hold_ahead());
 }
 
-/// Sampling forces a new decision on refusal, giving a reference for the ordered walk.
 fn passthrough_sampled() -> &'static InProcess {
     let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
     document.generation = 1;
@@ -54,7 +45,6 @@ fn stepped(word: &mut u64) -> u64 {
     *word
 }
 
-/// Both paths must agree on the worker or the reason placement failed.
 #[test]
 fn a_rule_asked_on_in_order_places_where_the_held_decision_does() {
     let engines = [hosted(preset("passthrough")), passthrough_sampled()];
@@ -72,7 +62,6 @@ fn a_rule_asked_on_in_order_places_where_the_held_decision_does() {
             let answers = engines.map(|engine| {
                 let list = pool(workers);
                 for (at, (worker, state)) in list.iter().zip(&states).enumerate() {
-                    // When all accepted workers are overloaded, the fewest requests in flight wins.
                     // Distinct loads prevent a tie broken by each decision's own seed.
                     (0..at).for_each(|_| worker.increment_load());
                     match *state {
@@ -235,7 +224,6 @@ impl Picker for HostOrder {
     }
 }
 
-/// Here sampling or a host picker makes the rule check the full list and then the new target.
 #[test]
 fn a_refused_pick_is_decided_again_but_under_the_crates_own_passthrough() {
     let mut stages = StageRegistry::builtin();
@@ -267,7 +255,6 @@ fn a_refused_pick_is_decided_again_but_under_the_crates_own_passthrough() {
         );
     }
 
-    // Another model's rotation leaves this profile eligible to continue in order.
     let engine = beside("passthrough", "round_robin");
     assert!(engine.spec().engine().some_hold_ahead());
     let list = pool(4);
@@ -284,7 +271,6 @@ fn a_refused_pick_is_decided_again_but_under_the_crates_own_passthrough() {
     assert_eq!(*asked.borrow(), [0, 1].map(id), "the pick, then the next");
 }
 
-/// The budget check after the walk covers time spent in the rule.
 #[test]
 fn a_rule_asked_on_in_order_spends_the_requests_budget() {
     let engine = hosted(preset("passthrough"));
@@ -315,7 +301,6 @@ fn a_rule_asked_on_in_order_spends_the_requests_budget() {
     assert!(Arc::ptr_eq(&placement.worker, &list[1]));
 }
 
-/// Here the ordered walk builds no request, so even the configured ID yields no routing key.
 #[test]
 fn a_rule_asked_on_in_order_names_no_routing_value() {
     fn keyed_by_id(sampled: bool) -> &'static InProcess {

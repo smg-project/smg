@@ -1,6 +1,3 @@
-//! Lock-free engine member roster for O(1) per-rank dispatch from one shared
-//! engine subscription stream.
-
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -9,10 +6,8 @@ use rustc_hash::FxHashMap;
 
 use crate::identity::basic::Worker;
 
-/// Dense array bound for O(1) rank indexing before overflowing to `overflow`.
 const DENSE_RANK_CAP: usize = 256;
 
-/// Immutable snapshot of an engine's currently subscribed workers.
 #[derive(Default)]
 pub(super) struct EngineRoster {
     by_rank: Vec<Option<Arc<dyn Worker>>>,

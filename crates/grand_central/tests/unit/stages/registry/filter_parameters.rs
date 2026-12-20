@@ -1,12 +1,8 @@
-//! The stage registry's cases of a filter added in code: its factory, and
-//! the parameters a document writes under its name.
-
 use super::*;
 
 const FREE_PATH: &str = "profiles.default.filter[1].min-free";
 const FREE_FIELD: &str = "profiles.default.filter[1].min-free.slots";
 
-/// Keeps the workers with `slots` of their eight request slots free.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MinFree {
@@ -93,11 +89,6 @@ fn a_bare_filter_name_builds_from_an_empty_map() {
     }
 }
 
-/// A filter's factory reads its parameters in the one order a scorer's
-/// does, whatever order the document wrote their keys in, at every
-/// depth: two files that are one document by their digest hand the
-/// factory the same map. A filter has no weight, so the map is handed
-/// whole.
 #[test]
 fn a_filters_factory_reads_its_whole_map_in_key_order() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -130,8 +121,6 @@ fn a_filters_factory_reads_its_whole_map_in_key_order() {
 
 #[test]
 fn whatever_stands_under_a_filter_that_takes_no_parameter_is_refused_by_its_name() {
-    // `odd-ids` is registered with no parameter, and the stock's
-    // filters take none.
     let catalog = catalog();
     let refused = |filter: &str| {
         filter_document(filter)
@@ -170,7 +159,6 @@ fn whatever_stands_under_a_filter_that_takes_no_parameter_is_refused_by_its_name
         refused("[{ odd-ids: { slots: 2 } }]").to_string(),
         r#"profiles.default.filter[0].odd-ids = {"slots":2} is not left out: this filter takes no parameter, write its bare name"#
     );
-    // A name no catalog holds is unknown, whatever stands under it.
     assert_eq!(
         refused("[{ absent: { slots: 2 } }]"),
         SpecError::UnknownFilter {
@@ -180,10 +168,6 @@ fn whatever_stands_under_a_filter_that_takes_no_parameter_is_refused_by_its_name
     );
 }
 
-/// A built-in's parameters are its struct's. An entry that carries
-/// `has-room` as a filter added in code, which only a document built in
-/// code can, is refused at the entry by what it is. The catalog holds
-/// the name for its bare form, and the refusal names no bare form.
 #[test]
 fn a_built_in_rules_name_under_an_added_entry_is_refused_by_what_it_is() {
     let mut built_in_code = filter_document("[healthy]");
@@ -225,8 +209,6 @@ fn a_filters_factory_refuses_a_value_at_its_field() {
         format!("{FREE_FIELD} = 0 is not above zero")
     );
     assert_eq!(error.field_path(), FREE_FIELD);
-    // What the factory's type does not read is refused at the entry in
-    // the type's own words. A bare name supplies an empty map.
     for (filter, message) in [
         (
             "[healthy, { min-free: { slots: 2, spare: 17 } }]",
@@ -241,7 +223,6 @@ fn a_filters_factory_refuses_a_value_at_its_field() {
         assert_eq!(path, FREE_PATH);
         assert!(reason.contains(message), "{reason}");
     }
-    // What stands under the name is a map.
     for (filter, value) in [
         ("[healthy, { min-free: [17] }]", "[17]"),
         ("[healthy, { min-free: null }]", "null"),

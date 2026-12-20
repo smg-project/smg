@@ -1,13 +1,5 @@
-//! `FlushCache`: vLLM's `reset_prefix_cache` on every engine rank, under the
-//! Python servicer's `admin.flush_cache` contract. `timeout_s == 0` is one
-//! immediate attempt; a positive value retries until the deadline, since the
-//! engine refuses while requests still hold KV blocks.
-//!
-//! `StartProfile` and `StopProfile`: vLLM's `profile(is_start)` on every
-//! engine rank, the engine's own torch profiler as its launch configured it
-//! (the trace directory and the profiler's options come from the engine's
-//! configuration, not from the request), bounded by the client's deadline
-//! under [`PROFILE_WAIT`].
+//! `timeout_s == 0` is one immediate attempt; a positive value retries until the deadline, since
+//! the engine refuses while requests still hold KV blocks.
 
 use std::time::{Duration, Instant};
 
@@ -21,10 +13,8 @@ use crate::{admin::flush_timeout, grpc_timeout};
 /// Bounds the single attempt of `timeout_s == 0`, so an engine that never
 /// answers cannot hang the RPC.
 const RESET_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-/// Pause between attempts while in-flight requests drain.
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
-/// The most a profiler start or stop may take, the Python servicers'
-/// `PROFILE_TIMEOUT`; the client's gRPC deadline caps it when shorter.
+/// The Python servicers' `PROFILE_TIMEOUT`; the client's gRPC deadline caps it when shorter.
 const PROFILE_WAIT: Duration = Duration::from_secs(600);
 
 pub(super) async fn flush_cache(
@@ -35,13 +25,10 @@ pub(super) async fn flush_cache(
     let engine = state.shared.engine()?;
     let started = Instant::now();
     let immediate = timeout_s == 0.0;
-    // A deadline too far out to represent is no deadline at all.
     let deadline = (!immediate)
         .then(|| Duration::try_from_secs_f32(timeout_s).ok())
         .flatten()
         .and_then(|wait| started.checked_add(wait));
-    // The client's gRPC deadline caps the wait, as `context.time_remaining()`
-    // does on the Python servicer.
     let rpc_deadline = grpc_timeout(request.metadata()).and_then(|wait| started.checked_add(wait));
     let remaining = |deadline: Option<Instant>| {
         deadline.map_or(Duration::MAX, |deadline| {
@@ -107,9 +94,8 @@ pub(super) async fn stop_profile(
     )
 }
 
-/// The engine takes its profiler's directory and options at its launch, not
-/// per request: a start that sets any of them is refused, so an operator is
-/// never told a trace went where, or how, it did not.
+/// The engine takes its profiler's directory and options at launch, not per request, so a start
+/// that sets any of them is refused.
 fn refuse_launch_time_options(request: &common::StartProfileRequest) -> Result<(), Status> {
     let set: Vec<&str> = [
         (request.output_dir.is_some(), "output_dir"),
@@ -133,7 +119,6 @@ fn refuse_launch_time_options(request: &common::StartProfileRequest) -> Result<(
     )))
 }
 
-/// [`PROFILE_WAIT`], or the client's gRPC deadline when that is shorter.
 fn profile_wait(metadata: &MetadataMap) -> Duration {
     grpc_timeout(metadata).map_or(PROFILE_WAIT, |deadline| deadline.min(PROFILE_WAIT))
 }
