@@ -142,9 +142,9 @@ fn parse_metadata_non_object_is_error() {
 /// kind alone (`error connecting to server`) says nothing of why.
 #[tokio::test]
 async fn the_start_up_contact_keeps_the_cause_of_a_refused_connection() {
-    // A port nothing listens on: bound and never listening, held for the
-    // case, so the OS picked it, no service of the host is assumed absent,
-    // and no other test's bind can take it meanwhile.
+    // A port nothing listens on, held for the case, so the OS picked it, no
+    // service of the host is assumed absent, and no other test's bind to
+    // port 0 draws it meanwhile.
     let refused = RefusedAddress::reserve();
     let store = PostgresStore::new(PostgresConfig {
         db_url: format!("postgres://u:p@127.0.0.1:{}/db", refused.port()),

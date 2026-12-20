@@ -5,11 +5,10 @@ pub mod counting_alloc;
 
 use std::{
     io::Read,
-    net::{Ipv4Addr, SocketAddr, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
 };
 
 use rustls::crypto::ring;
-use tokio::net::TcpSocket;
 
 /// The tests' HTTP client for the media connectors. The library takes its
 /// client from the caller; the tests build it here, with the process-level
@@ -53,21 +52,15 @@ pub fn read_head(stream: &mut TcpStream) {
     }
 }
 
-/// A loopback address nothing answers at, refused for as long as this value
-/// lives (the shape of the gRPC client's `channel::testing::RefusedEndpoint`).
-///
-/// The socket behind it is bound and never listening: the host's own stack
-/// refuses every connection at once, the way an unreachable peer's port
-/// does, and the port stays taken, so no other test's `bind("127.0.0.1:0")`
-/// can draw it in the meantime. A listener bound and dropped for the same
-/// purpose gives its port back, and a neighbouring test's stub then answers
-/// in the unreachable peer's place.
-///
-/// Keep the value in a named binding for the whole case: a `_` pattern or a
-/// temporary drops it, and the port is free again.
+/// A loopback address that refuses every connection at once, as an
+/// unreachable peer's port does, for as long as this value lives (the shape
+/// of the gRPC client's `channel::testing::RefusedEndpoint`): it holds both
+/// ends of a connection to the port, and nothing listens there. No bind to
+/// port 0 draws the port meanwhile. Keep the value in a named binding: a `_`
+/// pattern or a temporary drops it.
 #[must_use = "the address is refused only while this value lives"]
 pub struct RefusedAddress {
-    _reservation: TcpSocket,
+    _connection: (TcpStream, TcpStream),
     addr: SocketAddr,
 }
 
@@ -75,13 +68,13 @@ impl RefusedAddress {
     /// Reserve a loopback port of the system's choice, and refuse it.
     #[allow(clippy::expect_used)] // a fixture: a loopback socket the system cannot give is a test failure
     pub fn reserve() -> Self {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
         Self {
-            _reservation: socket,
+            _connection: (dialed, accepted),
             addr,
         }
     }

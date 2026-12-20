@@ -104,10 +104,7 @@ static PICKED: Mutex<Vec<TcpSocket>> = Mutex::new(Vec::new());
 /// the gateway, whose listeners set `SO_REUSEADDR` too, binds it and listens
 /// on it as on a free port. Released instead, a port was now and then handed
 /// to another process on a busy host before the gateway bound it, and the
-/// gateway was refused on a port its test did not hold. The crate's
-/// `RefusedAddress` holds a port the same way for a worker that never
-/// answers; held without `SO_REUSEADDR`, as its port is, a port could not be
-/// bound by the gateway.
+/// gateway was refused on a port its test did not hold.
 ///
 /// Elsewhere a second socket cannot bind a port the first still holds, so
 /// the sockets are let go here and the gateway binds the ports moments later.

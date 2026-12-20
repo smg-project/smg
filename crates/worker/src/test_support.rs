@@ -141,59 +141,50 @@ pub fn worker_with_model_aliases(
     )
 }
 
-/// A loopback address nothing answers at, refused for as long as this value
-/// lives.
-///
-/// The socket behind it is bound and never listening: the host's own stack
-/// refuses every connection at once, the way a dead worker's port does, and
-/// the port stays taken, so no other test's `bind("127.0.0.1:0")` can draw
-/// it in the meantime. A listener bound and dropped for the same purpose
-/// gives its port back, and a neighbouring test's stub then answers in the
-/// unreachable side's place: a `404` or `405` where a transport failure was
-/// expected, or a request held until the test's bound.
-///
-/// Keep the value in a named binding for the whole case: a `_` pattern or a
-/// temporary drops it, and the port is free again. A case whose dead worker
-/// comes up later starts it on [`RefusedAddress::listen`]: the same socket,
-/// so the port is never free in between. A case whose worker comes up, dies
-/// and comes up again reserves with [`RefusedAddress::reserve_shared`].
+/// A loopback address that refuses every connection at once, as a dead
+/// worker's port does, for as long as this value lives: it holds both ends
+/// of a connection to the port, and nothing listens there. No bind to port 0
+/// draws the port meanwhile. Keep the value in a named binding: a `_` pattern
+/// or a temporary drops it.
 #[must_use = "the address is refused only while this value lives"]
 pub struct RefusedAddress {
-    reservation: TcpSocket,
+    _connection: (std::net::TcpStream, std::net::TcpStream),
     addr: SocketAddr,
 }
 
 impl RefusedAddress {
-    /// Reserve a loopback port of the system's choice, and refuse it. For a
-    /// port nothing answers at, or one a worker comes up on once: its only
-    /// socket is the one [`RefusedAddress::listen`] hands over.
+    /// Reserve a loopback port of the system's choice, and refuse it.
     #[expect(
         clippy::expect_used,
-        reason = "a test fixture: a loopback socket the system cannot give is a test failure"
+        reason = "a test fixture: a loopback connection the system cannot give is a test failure"
     )]
     pub fn reserve() -> Self {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
         Self {
-            reservation: socket,
+            _connection: (dialed, accepted),
             addr,
         }
     }
 
-    /// Stop refusing and listen on the reserved socket itself, as a dead
-    /// worker's port does when the worker comes up. No other test can bind
-    /// the port, or be handed it, before the caller's server is on it.
+    /// Listen on the address, as a dead worker's port does when the worker
+    /// comes up. The address refuses again once the listener is gone.
     #[expect(
         clippy::expect_used,
-        reason = "a test fixture: a reserved socket that cannot listen is a test failure"
+        reason = "a test fixture: a held port that takes no listener is a test failure"
     )]
-    pub fn listen(self) -> TcpListener {
-        self.reservation
-            .listen(1024)
-            .expect("the reserved socket listens")
+    pub fn listen(&self) -> TcpListener {
+        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        socket
+            .set_reuseaddr(true)
+            .expect("a socket that binds beside the held connection");
+        socket
+            .bind(self.addr)
+            .expect("the held port takes a listener");
+        socket.listen(1024).expect("the listener listens")
     }
 
     /// The address, `127.0.0.1:<port>`.
@@ -209,64 +200,6 @@ impl RefusedAddress {
     /// The address as a plain HTTP URL, `http://127.0.0.1:<port>`.
     pub fn http_url(&self) -> String {
         format!("http://{}", self.addr)
-    }
-}
-
-// A reservation shares its port with its listeners through `SO_REUSEPORT`, a
-// Unix socket option.
-#[cfg(unix)]
-impl RefusedAddress {
-    /// Reserve a loopback port of the system's choice for a worker that
-    /// comes up on it more than once, and refuse it. The reservation shares
-    /// the port with the listeners of [`RefusedAddress::listen_shared`], one
-    /// for each life of the worker, and outlives them: the port is refused
-    /// again when a listener is gone, and stays taken between two lives.
-    /// Unix alone: a test module that calls it is gated `#![cfg(unix)]`.
-    #[expect(
-        clippy::expect_used,
-        reason = "a test fixture: a loopback socket the system cannot give is a test failure"
-    )]
-    pub fn reserve_shared() -> Self {
-        let socket = Self::sharing_socket();
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
-        Self {
-            reservation: socket,
-            addr,
-        }
-    }
-
-    /// A listener beside the reservation, for one life of the worker:
-    /// connections are answered while it lives and refused again after it.
-    /// The life before must be gone first: a second listener alive at once
-    /// is not refused, and the two share the connections.
-    /// Only a reservation of [`RefusedAddress::reserve_shared`] shares its
-    /// port: on any other the bind is refused, and the test fails here.
-    #[expect(
-        clippy::expect_used,
-        reason = "a test fixture: a shared port that takes no listener is a test failure"
-    )]
-    pub fn listen_shared(&self) -> TcpListener {
-        let socket = Self::sharing_socket();
-        socket
-            .bind(self.addr)
-            .expect("a port reserved by `reserve_shared`");
-        socket.listen(1024).expect("the sharing socket listens")
-    }
-
-    /// A socket that shares the port it binds with every socket made here.
-    #[expect(
-        clippy::expect_used,
-        reason = "a test fixture: a socket the system cannot give is a test failure"
-    )]
-    fn sharing_socket() -> TcpSocket {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .set_reuseport(true)
-            .expect("a socket that shares its port");
-        socket
     }
 }
 
@@ -327,12 +260,13 @@ pub fn sorted_series(rendered: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind;
+    use std::{collections::HashSet, io::ErrorKind, net::Ipv4Addr};
+
+    use tokio::net::TcpSocket;
 
     use super::RefusedAddress;
 
-    /// A connection to the address is refused at once, and no other bind
-    /// takes the port while the value lives.
+    /// Refused at once, and no bind without `SO_REUSEADDR` takes the port.
     #[tokio::test]
     async fn the_address_refuses_connections_and_keeps_its_port() {
         let refused = RefusedAddress::reserve();
@@ -340,7 +274,10 @@ mod tests {
             .await
             .expect_err("nothing answers there");
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-        let taken = std::net::TcpListener::bind(refused.addr()).expect_err("the port is held");
+        let taken = TcpSocket::new_v4()
+            .expect("a TCP socket")
+            .bind(refused.addr())
+            .expect_err("the port is held");
         assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
         assert_eq!(
             refused.http_url(),
@@ -348,33 +285,11 @@ mod tests {
         );
     }
 
-    /// The reservation becomes the listener: the same address, refused until
-    /// the hand-over and answered after it.
+    /// Refused before each listener, answered while one is up, refused after the last.
     #[tokio::test]
-    async fn the_reserved_socket_listens_on_its_own_address() {
+    async fn the_address_is_refused_between_its_listeners() {
         let refused = RefusedAddress::reserve();
         let addr = refused.addr();
-        let error = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect_err("nothing answers there yet");
-        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-
-        let listener = refused.listen();
-        assert_eq!(listener.local_addr().expect("the listener's address"), addr);
-        let (accepted, connected) =
-            tokio::join!(listener.accept(), tokio::net::TcpStream::connect(addr));
-        accepted.expect("the listener accepts");
-        connected.expect("the connection is answered");
-    }
-
-    /// A shared reservation takes a listener twice over: refused, and no
-    /// plain bind's, before each of them, answered while one is up, and
-    /// refused again after the last.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_shared_reservation_is_refused_between_its_listeners() {
-        let reserved = RefusedAddress::reserve_shared();
-        let addr = reserved.addr();
         for life in 0..2 {
             let error = tokio::net::TcpStream::connect(addr)
                 .await
@@ -384,14 +299,7 @@ mod tests {
                 ErrorKind::ConnectionRefused,
                 "before life {life}: {error}"
             );
-            let taken = std::net::TcpListener::bind(addr).expect_err("the port is held");
-            assert_eq!(
-                taken.kind(),
-                ErrorKind::AddrInUse,
-                "before life {life}: {taken}"
-            );
-
-            let listener = reserved.listen_shared();
+            let listener = refused.listen();
             assert_eq!(listener.local_addr().expect("the listener's address"), addr);
             let (accepted, connected) =
                 tokio::join!(listener.accept(), tokio::net::TcpStream::connect(addr));
@@ -404,21 +312,16 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
     }
 
-    /// Shared reservations alive together hold a port each: a port is shared
-    /// with its own reservation's listeners, never handed to a second
-    /// reservation, so two cases of one binary never serve each other.
-    #[cfg(unix)]
     #[test]
-    fn shared_reservations_alive_together_hold_distinct_ports() {
-        let reserved: Vec<RefusedAddress> =
-            (0..256).map(|_| RefusedAddress::reserve_shared()).collect();
-        let ports: std::collections::HashSet<u16> =
-            reserved.iter().map(RefusedAddress::port).collect();
-        assert_eq!(
-            ports.len(),
-            reserved.len(),
-            "two reservations hold one port"
-        );
+    fn a_bind_to_port_zero_draws_no_held_port() {
+        let held: Vec<RefusedAddress> = (0..64).map(|_| RefusedAddress::reserve()).collect();
+        let ports: HashSet<u16> = held.iter().map(RefusedAddress::port).collect();
+        assert_eq!(ports.len(), held.len(), "two reservations hold one port");
+        for _ in 0..4096 {
+            let stub = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a stub");
+            let port = stub.local_addr().expect("the stub's address").port();
+            assert!(!ports.contains(&port), "a stub drew the held port {port}");
+        }
     }
 }
 

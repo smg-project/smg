@@ -101,11 +101,16 @@ fn a_counted_window_reads_its_own_thread_alone() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             start.wait();
+            done.wait();
+            start.wait();
             for _ in 0..1000 {
                 drop(std::hint::black_box(Vec::<u8>::with_capacity(64)));
             }
             done.wait();
         });
+        // A barrier may allocate its lock on first use: one round before the window.
+        start.wait();
+        done.wait();
         let ((), count) = counted(|| {
             start.wait();
             done.wait();

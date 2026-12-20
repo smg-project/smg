@@ -107,7 +107,10 @@ fn the_refused_address_refuses_connections_and_keeps_its_port() {
     let refused = common::RefusedAddress::reserve();
     let error = TcpStream::connect(refused.addr()).expect_err("nothing answers there");
     assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-    let taken = TcpListener::bind(refused.addr()).expect_err("the port is held");
+    let taken = tokio::net::TcpSocket::new_v4()
+        .expect("a TCP socket")
+        .bind(refused.addr())
+        .expect_err("the port is held");
     assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
     assert_eq!(refused.addr().port(), refused.port());
 }

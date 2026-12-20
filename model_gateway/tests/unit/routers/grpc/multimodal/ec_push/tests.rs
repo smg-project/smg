@@ -202,7 +202,6 @@ fn push_preserves_duplicate_ids_and_rejects_bad_metadata() {
 /// The encoder's port refuses the dial under an encode call: the client's
 /// answer is that failure in the dial's own words, without the encoder's
 /// address.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_refused_dial_to_the_encoder_is_answered_without_its_address() {
     use smg_grpc_client::tokenspeed_proto as ts;
@@ -210,8 +209,8 @@ async fn a_refused_dial_to_the_encoder_is_answered_without_its_address() {
 
     // An encoder the gateway reached once and that is gone, on a port
     // that stays taken after it: the port refuses from then on.
-    let address = RefusedAddress::reserve_shared();
-    let listener = address.listen_shared();
+    let address = RefusedAddress::reserve();
+    let listener = address.listen();
     let url = format!("http://127.0.0.1:{}", address.port());
     let channel = smg_grpc_client::connect_channel(&url)
         .await

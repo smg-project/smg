@@ -766,29 +766,27 @@ impl http_body::Body for RecvBody {
 pub(crate) mod testing {
     use std::net::{Ipv4Addr, SocketAddr};
 
-    use tokio::net::TcpSocket;
-
-    /// A loopback endpoint whose dial is refused at once on any host: the
-    /// port is bound, so nothing else can take it while this value lives, and
-    /// not listening, so the host's own stack answers the connect with a
-    /// reset. No name is resolved and nothing leaves the host. (A made-up
-    /// scheme such as `invalid://endpoint` is no such endpoint: it is dialled
-    /// as plain HTTP/2 at port 80 of the host `endpoint`, and the connect
-    /// succeeds wherever that name resolves to a listener.)
+    /// A loopback endpoint whose dial is refused at once on any host while
+    /// this value lives: it holds both ends of a connection to the port, and
+    /// nothing listens there. No bind to port 0 draws the port meanwhile. No
+    /// name is resolved and nothing leaves the host. (A made-up scheme such as
+    /// `invalid://endpoint` is no such endpoint: it is dialled as plain HTTP/2
+    /// at port 80 of the host `endpoint`, and the connect succeeds wherever
+    /// that name resolves to a listener.)
     pub(crate) struct RefusedEndpoint {
-        _reservation: TcpSocket,
+        _connection: (std::net::TcpStream, std::net::TcpStream),
         pub(crate) url: String,
     }
 
     pub(crate) fn refused_endpoint() -> RefusedEndpoint {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("a loopback port of the system's choice");
-        let port = socket.local_addr().expect("the bound port").port();
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
         RefusedEndpoint {
-            _reservation: socket,
-            url: format!("grpc://127.0.0.1:{port}"),
+            _connection: (dialed, accepted),
+            url: format!("grpc://{addr}"),
         }
     }
 
@@ -805,7 +803,7 @@ pub(crate) mod testing {
 
     #[cfg(target_os = "linux")]
     pub(crate) async fn black_hole_endpoint() -> BlackHoleEndpoint {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
         socket
             .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("a loopback port of the system's choice");
