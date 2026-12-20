@@ -4061,8 +4061,10 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             None,
             MediaPartOrder::MediaFirst,
             &key,
+            None,
         )
         .expect("the message as a template value")
+        .0
         .remove(0)
     };
     let thought = "I will look it up.";
@@ -4110,7 +4112,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             ..CallTurns::default()
         }
     };
-    let values = process_content_format_keyed(
+    let (values, _) = process_content_format_keyed(
         &[
             turn(Value::Null, Some(thought), true),
             turn(Value::Null, Some(thought), true),
@@ -4119,6 +4121,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
         None,
         MediaPartOrder::MediaFirst,
         &key,
+        None,
     )
     .expect("the messages as template values");
     assert!(
@@ -4151,8 +4154,16 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
                 one_call_a_message,
             }
         };
-        process_content_format_keyed(messages, format, None, MediaPartOrder::MediaFirst, &table)
-            .expect("the messages as template values")
+        process_content_format_keyed(
+            messages,
+            format,
+            None,
+            MediaPartOrder::MediaFirst,
+            &table,
+            None,
+        )
+        .expect("the messages as template values")
+        .0
     };
     // A message in short: its role, its thought, the ids of its calls, the id a result names.
     let read = |values: &[Value]| -> Vec<String> {
@@ -4285,8 +4296,10 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
             None,
             MediaPartOrder::MediaFirst,
             &table,
+            None,
         )
         .expect("the messages as template values")
+        .0
     };
 
     // One id named by two calls and by two results.
@@ -4329,6 +4342,42 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
         assert_eq!(pair[0]["tool_calls"][0]["id"], id(at));
         assert_eq!(pair[1]["tool_call_id"], id(at));
     }
+}
+
+#[test]
+fn one_call_a_message_mapped_carries_index_map_across_splits_and_reordered_results() {
+    let call = |id: &str| {
+        json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"}
+        })
+    };
+    let values = vec![
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]}),
+        json!({"role": "tool", "tool_call_id": "x", "content": "unmatched"}),
+        json!({"role": "tool", "tool_call_id": "b", "content": "res_b"}),
+        json!({"role": "tool", "tool_call_id": "a", "content": "res_a"}),
+        json!({"role": "user", "content": "next"}),
+    ];
+    let orig_map = [Some(0), Some(1), Some(3), Some(4), Some(5), Some(6)];
+    let (split, mapped) =
+        one_call_a_message_mapped(values, ChatTemplateContentFormat::String, Some(&orig_map));
+    let mapped = mapped.expect("split index map");
+    assert_eq!(split.len(), mapped.len());
+    assert_eq!(
+        mapped,
+        vec![
+            Some(0),
+            Some(1),
+            Some(5),
+            Some(1),
+            Some(4),
+            Some(3),
+            Some(6)
+        ]
+    );
 }
 
 /// The arguments of an assistant turn's tool calls are parsed wherever the

@@ -136,12 +136,13 @@ pub(crate) async fn load_history_mapped(
         }
     }
 
-    // The caller's `request` stays untouched for persistence, so later turns can replay its
-    // `additional_tools` and `agent_message` items.
+    // After chain pruning above, the caller's items are the final `own_len` items.
     let own_start = match (&loaded.input, own_len) {
         (ResponseInput::Items(items), Some(len)) if continues => items.len().saturating_sub(len),
         _ => 0,
     };
+    // The caller's `request` stays untouched for persistence, so later turns can replay its
+    // `additional_tools` and `agent_message` items.
     let kept = lower_responses_request_for_local_backend_mapped(&mut loaded)?;
     let input_item_indices = match (&loaded.input, own_len) {
         (ResponseInput::Items(items), Some(_)) => (0..items.len())

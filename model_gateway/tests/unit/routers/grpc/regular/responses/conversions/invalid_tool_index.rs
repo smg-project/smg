@@ -51,6 +51,13 @@ fn deepseek_v32_dir() -> tempfile::TempDir {
 }
 
 async fn deepseek_v32_responses_context(model: &str) -> (tempfile::TempDir, ResponsesContext) {
+    deepseek_v32_responses_context_with_parser(model, None).await
+}
+
+async fn deepseek_v32_responses_context_with_parser(
+    model: &str,
+    tool_parser: Option<&str>,
+) -> (tempfile::TempDir, ResponsesContext) {
     let dir = deepseek_v32_dir();
     let tokenizer = llm_tokenizer::create_tokenizer(dir.path().to_str().expect("utf-8 path"))
         .expect("v32 tokenizer");
@@ -75,11 +82,17 @@ async fn deepseek_v32_responses_context(model: &str) -> (tempfile::TempDir, Resp
         .load("tok-v32", model, "test", || async move { Ok(tokenizer) })
         .await
         .expect("load tokenizer");
+    let parser_resolver = match tool_parser {
+        Some(tool) => {
+            utils::ParserResolver::with_flags(Arc::clone(&worker_registry), Some(tool.into()), None)
+        }
+        None => utils::ParserResolver::disabled(),
+    };
     let components = Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
         tokenizer_registry,
         worker_registry: Arc::clone(&worker_registry),
-        parser_resolver: utils::ParserResolver::disabled(),
+        parser_resolver,
         multimodal: None,
         tokenizer_autoload: false,
         tokenizer_load_failures: Arc::default(),
@@ -386,6 +399,13 @@ async fn chat_completions_invalid_tool_message_keeps_chat_index() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .extensions()
+            .get::<crate::middleware::ReportedRefusal>()
+            .is_some(),
+        "chat completions V3.2 InvalidToolMessages must be marked as a client refusal"
+    );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("error body");
@@ -636,6 +656,33 @@ async fn responses_continuation_previous_response_id_and_conversation_report_cal
         msg_conv.contains("Invalid messages at 0:"),
         "conversation: expected input index 0, got: {msg_conv}"
     );
+
+    let pruned_child: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "previous_response_id": "resp_missing",
+        "input": [fn_output("ghost")],
+    }))
+    .expect("pruned child");
+    store_turn(&ctx, "resp_pruned_child", &pruned_child, json!([])).await;
+    let msg_pruned = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "previous_response_id": "resp_pruned_child",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                fn_call("call_a"),
+                fn_call("call_b"),
+                fn_output("call_b"),
+            ],
+        }),
+    )
+    .await;
+    assert!(
+        msg_pruned.contains("Invalid messages at 3:"),
+        "pruned chain continuation: expected input index 3, got: {msg_pruned}"
+    );
 }
 
 #[tokio::test]
@@ -716,10 +763,27 @@ async fn responses_unmapped_history_and_mcp_generated_items_omit_bogus_index() {
         response_id: Some("resp_mcp_gen".to_string()),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
     };
+    use tracing::Level;
+
+    use crate::{
+        middleware::ReportedRefusal,
+        observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
+    };
+
+    let lines = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(lines.clone());
     let err_resp = execute_tool_loop(&ctx, loaded, &orig_req, &params, Vec::new())
         .await
         .err()
         .expect("must reject mcp-generated call_b out of order behind call_a");
+    assert!(
+        err_resp.extensions().get::<ReportedRefusal>().is_none(),
+        "unmapped gateway-generated MCP error must stay unmarked Failed"
+    );
+    assert_eq!(
+        lines.lines(),
+        [(Level::ERROR, "Failed to process chat messages".to_string())]
+    );
     let mcp_err = response_error_message(err_resp).await;
     assert!(
         mcp_err.contains("DeepSeek V3.2 encode failed: Invalid messages: ")
@@ -735,6 +799,7 @@ async fn responses_invalid_tool_message_classified_as_refusal() {
     use crate::{
         middleware::ReportedRefusal,
         observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
+        routers::error,
     };
 
     let model = "deepseek-v3.2";
@@ -762,14 +827,65 @@ async fn responses_invalid_tool_message_classified_as_refusal() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "process_messages_failed"
+    );
     assert!(
         response.extensions().get::<ReportedRefusal>().is_some(),
         "V3.2 InvalidToolMessages must be marked as a client refusal"
     );
+    assert_eq!(
+        lines.lines(),
+        [(Level::WARN, "Failed to process chat messages".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn responses_invalid_tool_message_with_gpt_oss_parser_split_reports_input_index() {
+    let model = "custom-v32";
+    let (_dir, ctx) = deepseek_v32_responses_context_with_parser(model, Some("gpt_oss")).await;
+
+    let expanded = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                fn_call("call_a"),
+                fn_call("call_b"),
+                {"type": "message", "role": "user", "content": "interrupt"},
+                fn_output("call_a"),
+            ],
+        }),
+    )
+    .await;
     assert!(
-        lines.lines().iter().all(|(level, _)| *level == Level::WARN),
-        "expected WARN only, got: {:?}",
-        lines.lines()
+        expanded.contains("Invalid messages at 4:"),
+        "gpt_oss split: expected input index 4, got: {expanded}"
+    );
+
+    let reordered = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                fn_call("call_a"),
+                fn_call("call_b"),
+                fn_output("call_b"),
+                fn_output("call_a"),
+                {"type": "message", "role": "user", "content": "follow up"},
+                fn_output("call_x"),
+            ],
+        }),
+    )
+    .await;
+    assert!(
+        reordered.contains("Invalid messages at 6:"),
+        "gpt_oss split + reorder: expected input index 6, got: {reordered}"
     );
 }
 
