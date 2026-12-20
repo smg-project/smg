@@ -3,8 +3,6 @@
 # timeout a queue takes; bulk has a queue of its own, where the prime may
 # wait for the worker's idle record.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     pick: round-robin

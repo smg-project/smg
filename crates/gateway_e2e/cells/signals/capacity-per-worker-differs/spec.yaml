@@ -2,11 +2,8 @@
 # report sampled within 192 seconds of a send leaves it counted, so every
 # send of the cell counts. Where every worker is full, the binding sheds.
 apiVersion: smg.policy/v1
-# A load limit that reads a report needs a report age limit.
-view:
-  max_report_age_ms: 5000
 signals:
-  # So does a load limit that reads a signal.
+  # A load limit that reads a signal needs the signal's age limit.
   slots: { unit: requests, max_age_ms: 5000 }
 profiles:
   default:

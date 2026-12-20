@@ -685,8 +685,6 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
     write!(
         file,
         "apiVersion: {API_VERSION}
-view:
-  max_report_age_ms: 60000
 profiles:
   p: {{pick: random}}
 admissions:
