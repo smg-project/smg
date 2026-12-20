@@ -269,9 +269,7 @@ pub(crate) fn place_request<'a>(
     request.prompt.entry = Some(inputs);
     request.headers = headers;
     request.request_id = inputs.rid;
-    request.attempt = u8::try_from(inputs.tried.len())
-        .unwrap_or(u8::MAX)
-        .max(u8::from(inputs.asked_again));
+    request.attempt = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
     request.asked_again = inputs.asked_again;
     request.tried = tried;
     request.admits = inputs
@@ -400,7 +398,24 @@ mod tests {
         assert_eq!(request.headers.header("x-absent"), None);
         assert_eq!(request.request_id, Some("session-7_t2"));
         assert_eq!(request.attempt, 1);
+        assert!(!request.asked_again);
         assert_eq!(request.tried, [worker_id(fleet[0].as_ref())]);
+
+        let again_inputs = PlacementInputs {
+            asked_again: true,
+            tried: &[],
+            ..inputs
+        };
+        let again_req = place_request(
+            MODEL,
+            WorkerLists::Single(lent),
+            &again_inputs,
+            &[],
+            None,
+            stated,
+        );
+        assert_eq!(again_req.attempt, 0);
+        assert!(again_req.asked_again);
         let admits = request.admits.expect("a rule");
         assert!(!admits(fleet[0].as_ref()) && admits(fleet[1].as_ref()));
 

@@ -1121,8 +1121,20 @@ async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispat
         server::ServerConfig,
     };
 
-    for preempt_during_buffering in [true, false] {
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        BufferOtherModel,
+        BufferSameModel,
+        TypedDispatch,
+    }
+
+    for mode in [
+        Mode::BufferOtherModel,
+        Mode::BufferSameModel,
+        Mode::TypedDispatch,
+    ] {
         let (url, taken, let_go) = holding_worker().await;
+        let (other_url, seen_other) = capturing_worker(StatusCode::OK).await;
         let mut router_config = RouterConfig::builder()
             .mode(RoutingMode::Regular {
                 worker_urls: vec![],
@@ -1214,25 +1226,36 @@ async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispat
             )
             .expect("ahead slot");
 
-        let (_keep_tx, low_req) = if preempt_during_buffering {
-            let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
-            tx.send(Ok(Bytes::from_static(br#"{"model":"m","#)))
-                .expect("first body chunk");
-            let mut req = Request::builder()
-                .method(Method::POST)
-                .uri("/v1/chat/completions")
-                .header(CONTENT_TYPE, "application/json")
-                .header(CONTENT_LENGTH, 64)
-                .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
-                .expect("slow request");
-            req.extensions_mut()
-                .insert(TenantRequestMeta::new(TenantKey::new("auth:low")));
-            (Some(tx), req)
-        } else {
-            let mut req = streamed_chat();
-            req.extensions_mut()
-                .insert(TenantRequestMeta::new(TenantKey::new("auth:low")));
-            (None, req)
+        let (slow_tail, low_req) = match mode {
+            Mode::BufferOtherModel | Mode::BufferSameModel => {
+                let mut chat = asking("hello", false);
+                chat.model = if matches!(mode, Mode::BufferOtherModel) {
+                    "other".to_owned()
+                } else {
+                    "m".to_owned()
+                };
+                let full_body = serde_json::to_vec(&chat).expect("chat bytes");
+                let split = full_body.len() / 2;
+                let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+                tx.send(Ok(Bytes::copy_from_slice(&full_body[..split])))
+                    .expect("first body chunk");
+                let mut req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(CONTENT_LENGTH, full_body.len())
+                    .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+                    .expect("slow request");
+                req.extensions_mut()
+                    .insert(TenantRequestMeta::new(TenantKey::new("auth:low")));
+                (Some((tx, Bytes::copy_from_slice(&full_body[split..]))), req)
+            }
+            Mode::TypedDispatch => {
+                let mut req = streamed_chat();
+                req.extensions_mut()
+                    .insert(TenantRequestMeta::new(TenantKey::new("auth:low")));
+                (None, req)
+            }
         };
 
         #[expect(
@@ -1254,11 +1277,13 @@ async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispat
             held == 1
         };
         until("low request held in queue", held_once).await;
-        registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+        registry.register_or_replace(Arc::new(worker_of(&other_url, "other")));
         drop(ahead);
 
-        if preempt_during_buffering {
-            entered_buffer.notified().await;
+        if slow_tail.is_some() {
+            tokio::time::timeout(Duration::from_secs(5), entered_buffer.notified())
+                .await
+                .expect("low request must enter buffering handler");
             tokio::task::yield_now().await;
         } else {
             until("low request reaches worker via typed path", || {
@@ -1283,33 +1308,65 @@ async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispat
             async move { app.oneshot(high_req).await.expect("high response") }
         });
 
-        let low_answer = tokio::time::timeout(Duration::from_secs(3), low)
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "low request must be preempted (during_buffering={preempt_during_buffering})"
-                )
+        if let Some((tx, tail)) = slow_tail {
+            until(
+                "high request takes freed slot while slow body uploads",
+                || taken.load(Ordering::SeqCst) == 1,
+            )
+            .await;
+            let_go.notify_waiters();
+            let_go.notify_one();
+            let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+                .await
+                .expect("high request completes")
+                .expect("high task");
+            assert_eq!(high_answer.status(), StatusCode::OK, "{mode:?}");
+
+            let _ = tx.send(Ok(tail));
+            drop(tx);
+            let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+                .await
+                .expect("low request completes after body finishes")
+                .expect("low task");
+            if matches!(mode, Mode::BufferOtherModel) {
+                assert_eq!(low_answer.status(), StatusCode::OK, "{mode:?}");
+                assert_eq!(seen_other.lock().len(), 1);
+            } else {
+                assert_eq!(
+                    low_answer.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{mode:?}"
+                );
+                assert_eq!(
+                    low_answer.headers().get(HEADER_X_SMG_PREEMPTED),
+                    Some(&HeaderValue::from_static("true"))
+                );
+            }
+            assert_eq!(taken.load(Ordering::SeqCst), 1);
+        } else {
+            let low_answer = tokio::time::timeout(Duration::from_secs(3), low)
+                .await
+                .expect("low request must be preempted during typed dispatch")
+                .expect("low task");
+            assert_eq!(low_answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                low_answer.headers().get(HEADER_X_SMG_PREEMPTED),
+                Some(&HeaderValue::from_static("true"))
+            );
+
+            until("high request reaches worker", || {
+                taken.load(Ordering::SeqCst) == 2
             })
-            .expect("low task");
-        assert_eq!(low_answer.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            low_answer.headers().get(HEADER_X_SMG_PREEMPTED),
-            Some(&HeaderValue::from_static("true"))
-        );
+            .await;
+            let_go.notify_waiters();
+            let_go.notify_one();
 
-        let expected_hits = if preempt_during_buffering { 1 } else { 2 };
-        until("high request reaches worker", || {
-            taken.load(Ordering::SeqCst) == expected_hits
-        })
-        .await;
-        let_go.notify_waiters();
-        let_go.notify_one();
-
-        let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
-            .await
-            .expect("high request completes")
-            .expect("high task");
-        assert_eq!(high_answer.status(), StatusCode::OK);
+            let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+                .await
+                .expect("high request completes")
+                .expect("high task");
+            assert_eq!(high_answer.status(), StatusCode::OK);
+        }
     }
 }
 
@@ -1540,7 +1597,9 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
     registry.register_or_replace(Arc::new(grpc_worker));
     drop(ahead);
 
-    entered_grpc.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), entered_grpc.notified())
+        .await
+        .expect("request must enter gRPC stub router");
     assert_eq!(
         line(&http_router),
         [(0.0, 1.0)],
@@ -2140,6 +2199,10 @@ mod under_controller {
                 1,
                 "expired controller lease must be reacquired"
             );
+            assert_eq!(
+                decisions[0]["policy"], "controller",
+                "reselection must come from the controller: {decisions:?}"
+            );
             let _ = answer.into_body().collect().await.expect("body");
             page.until_reads("load limit clears", (0.0, 0.0)).await;
 
@@ -2156,6 +2219,10 @@ mod under_controller {
             );
             assert!(stands(&app));
         };
-        Box::pin(under_a_controller(&spec_text, case)).await;
+        Box::pin(placement::controller_answers_within(
+            WITHIN,
+            under_a_controller(&spec_text, case),
+        ))
+        .await;
     }
 }

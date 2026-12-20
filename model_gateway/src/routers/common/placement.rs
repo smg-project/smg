@@ -1099,6 +1099,9 @@ fn single_ask<'k, const REALTIME: bool>(
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let since = Instant::now();
     let asks = |request: &mut PlaceRequest<'_>| {
+        if request.asked_again {
+            request.attempt = request.attempt.max(1);
+        }
         apply_demands(request, asking.demands);
         engine.place_asked_with_cancel(
             &under.link,

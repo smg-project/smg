@@ -3552,10 +3552,27 @@ async fn watch_handed_back<W: Future<Output = Response>>(
                 Poll::Pending => None,
             });
         match (put_out, polled) {
-            (Some(answer), _) => {
+            (Some(answer), Poll::Pending) => {
+                let mut guard = state.lock();
+                if matches!(guard.outcome, Some(HandedBackOutcome::Placed(_))) {
+                    let old = guard
+                        .outcome
+                        .replace(HandedBackOutcome::Refusal(SelectionRefusal::Ready(answer)));
+                    drop(guard);
+                    drop((old, wait));
+                    Poll::Pending
+                } else {
+                    let outcome = guard.outcome.take();
+                    drop(guard);
+                    drop((outcome, wait));
+                    Poll::Ready(answer)
+                }
+            }
+            (Some(answer), Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
+                let provisional = matches!(outcome, Some(HandedBackOutcome::Placed(_)));
                 drop((outcome, wait));
-                Poll::Ready(answer)
+                Poll::Ready(if provisional { response } else { answer })
             }
             (None, Poll::Ready(mut response)) => {
                 let outcome = state.lock().outcome.take();
