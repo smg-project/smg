@@ -30,8 +30,9 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
-                ENCODERS, FIRST,
+                booked::{BookingKey, Key},
+                put_out::Carried,
+                Admitted, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
             limits::Charged,
         },
@@ -1463,18 +1464,14 @@ pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease)
     let Some(key) = lease_events::booked(first, lease) else {
         return;
     };
-    if let Some(admitted) = own.document.spec.engine().admitted() {
-        admitted.asked_by_call(key, false);
-    }
+    own.booked_under(lease.generation, |on| on.asked_by_call(key, false));
 }
 
 pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
     let Some(key) = lease_events::booked(first, lease) else {
         return;
     };
-    if let Some(admitted) = own.document.spec.engine().admitted() {
-        admitted.asked_by_call(key, true);
-    }
+    own.booked_under(lease.generation, |on| on.asked_by_call(key, true));
 }
 
 /// Behind a decode call that took no decode: none of the decodes its
@@ -1483,15 +1480,13 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
 /// stood before the call, its decode chosen again. So its part stands on
 /// the decodes' load limits again, under the booking's `key`: a decode that
 /// stands chosen books on to its send, and the load limit reads the pair
-/// until then ([`Admitted::books_again`]). The engine in force is asked:
-/// behind a later document it keeps no booking of the pair, and nothing
-/// stands again.
+/// until then ([`Admitted::books_again`]). The pair's own document is
+/// asked: behind a later document the part stands again there, while
+/// that document lives.
 ///
 /// [`Admitted::books_again`]: crate::engine::framework::admission::Admitted::books_again
-pub(super) fn decode_stands_again(own: Loaded<'_, '_>, key: Key) {
-    if let Some(admitted) = own.document.spec.engine().admitted() {
-        admitted.books_again(key);
-    }
+pub(super) fn decode_stands_again(own: Loaded<'_, '_>, (generation, key): BookingKey) {
+    own.booked_under(generation, |on| on.books_again(key));
 }
 
 #[cold]
