@@ -1667,9 +1667,9 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         plain_calls, 8,
         "100 KB single-turn XTML render made {plain_calls} allocs (main: 87)"
     );
-    // Reads 207,737 today (body copy into segment, exact-sized joined output, vec).
-    // The floor rejects a zero counter; one more full copy or joined-output regrowth
-    // adds at least another `BODY_LEN` and crosses the ceiling.
+    // One copy into the segment plus exact-sized joined output; the floor rejects a
+    // zero counter, and any extra full-message copy or joined-output regrowth adds at
+    // least `BODY_LEN` and crosses the ceiling.
     assert!(
         (2 * BODY_LEN..220_000).contains(&plain_bytes),
         "100 KB render allocated {plain_bytes} bytes (expected in {}..220000)",

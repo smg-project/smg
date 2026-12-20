@@ -3024,8 +3024,6 @@ mod tests {
         }
     }
 
-    /// Static XTML tag pieces borrow without heap copies, unknown keys and
-    /// escaped values stay owned, and `join_segments` pre-sizes to exact length.
     #[test]
     fn static_segments_borrow_and_join_exact_capacity() {
         let mut calls = Vec::new();
