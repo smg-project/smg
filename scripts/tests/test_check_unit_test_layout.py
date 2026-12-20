@@ -2387,24 +2387,72 @@ def test_redundant_cfg_attr_tautology_does_not_exhaust_sat_budget(tmp_path):
     }
     assert faults(tmp_path / "two-branch", two_branch) == [f"tests/suite/g/s/h/cases.rs: {UNBUILT}"]
 
-    # Even if edges survive into _dag_reaches, parallel (P, not(P)) edges must not blow SAT budget.
-    triple_unsat = {
+    # When the leaf's own guard completes the contradiction and P shares `x` with the contradiction,
+    # parallel (P, not(P)) edges reach _dag_reaches and must collapse to stay within SAT_STEP_LIMIT.
+    p_coupled = (
+        "any(all(x, a0), "
+        + ", ".join(f"all(a{i}, b{i}), all(a{i}, c{i})" for i in range(1, 9))
+        + ")"
+    )
+    h_u_pred = "any(all(not(x), not(z)), all(not(y), not(w)), u)"
+    grouped = {
         "tests/suite/main.rs": (
-            '#[cfg_attr(any(x, y), path = "g1")]\n'
+            f'#[cfg_attr({g_pred}, path = "g")]\n'
             "mod m0 {\n"
-            f'    #[cfg_attr({p_pred}, path = "s")]\n'
+            f'    #[cfg_attr({p_coupled}, path = "s")]\n'
             "    mod s {\n"
-            '        #[cfg_attr(any(not(x), y), path = "g2")]\n'
-            "        mod m1 {\n"
-            '            #[cfg_attr(not(y), path = "h.rs")]\n'
+            f'        #[cfg_attr({h_u_pred}, path = "h")]\n'
+            "        mod m2 {\n"
+            '            #[cfg_attr(not(u), path = "c.rs")]\n'
             "            mod cases;\n"
             "        }\n"
             "    }\n"
             "}\n"
         ),
-        "tests/suite/g1/s/g2/h.rs": "",
+        "tests/suite/g/s/h/c.rs": "",
     }
-    assert faults(tmp_path / "triple", triple_unsat) == [f"tests/suite/g1/s/g2/h.rs: {UNBUILT}"]
+    assert faults(tmp_path / "grouped", grouped) == [f"tests/suite/g/s/h/c.rs: {UNBUILT}"]
+
+
+def test_variable_disjoint_conjunction_components_do_not_exhaust_sat_budget(tmp_path):
+    g_pred = "any(all(x, y), all(z, w))"
+    h_pred = "any(all(not(x), not(z)), all(not(y), not(w)))"
+    pairs = [f"any(all(a{i}, b{i}), all(not(a{i}), not(b{i})))" for i in range(8)]
+    gate = ", ".join(["any(x, z, all(not(x), not(z)))", g_pred, h_pred, *pairs])
+    files = {
+        "tests/suite/main.rs": f"#[cfg(all({gate}))]\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path, files) == [
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"
+    ]
+
+
+def test_non_tautological_parallel_edges_preserve_per_edge_dag_encoding(tmp_path):
+    p_pred = f"any({', '.join(f'all(a{i}, b{i})' for i in range(8))})"
+    files = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(any(x, y), path = "g1")]\n'
+            "mod m0 {\n"
+            '    #[cfg_attr(any(not(x), y), path = "g2")]\n'
+            "    mod m1 {\n"
+            '        #[cfg_attr(w, path = ".")]\n'
+            "        mod d {\n"
+            f'            #[cfg_attr(all(p, {p_pred}), path = ".")]\n'
+            f'            #[cfg_attr(all(q, not({p_pred})), path = ".")]\n'
+            f'            #[cfg_attr(all(not(p), q, {p_pred}), path = ".")]\n'
+            '            #[cfg_attr(all(not(p), not(q)), path = "d")]\n'
+            "            mod m3 {\n"
+            '                #[cfg_attr(not(y), path = "h.rs")]\n'
+            "                mod cases;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        ),
+        "tests/suite/g1/g2/d/h.rs": "",
+    }
+    assert faults(tmp_path, files) == [f"tests/suite/g1/g2/d/h.rs: {UNBUILT}"]
 
 
 def test_solver_budget_exhaustion_falls_back_conservatively(tmp_path, monkeypatch):

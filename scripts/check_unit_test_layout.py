@@ -381,6 +381,43 @@ def _polarities(expr, counts):
             _polarities(item, counts)
 
 
+def _conjunction_components(items):
+    """Partition `items` into variable-disjoint connected components, smallest
+    variable count first."""
+    item_vars = []
+    owners = {}
+    for idx, item in enumerate(items):
+        counts = {}
+        _polarities(item, counts)
+        vset = set(counts)
+        item_vars.append(vset)
+        for var in vset:
+            owners.setdefault(var, []).append(idx)
+    seen = set()
+    components = []
+    for start in range(len(items)):
+        if start in seen:
+            continue
+        stack = [start]
+        seen.add(start)
+        comp = []
+        comp_vars = set()
+        while stack:
+            cur = stack.pop()
+            comp.append(items[cur])
+            for var in item_vars[cur]:
+                if var in comp_vars:
+                    continue
+                comp_vars.add(var)
+                for nxt in owners[var]:
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+        components.append((len(comp_vars), len(comp), comp))
+    components.sort(key=lambda entry: (entry[0], entry[1]))
+    return [comp[0] if len(comp) == 1 else ("all", tuple(comp)) for _, _, comp in components]
+
+
 def _dpll(expr, budget):
     """Return False only if NNF `expr` is provably unsatisfiable within `budget`
     splits; return True if satisfiable or if the step budget runs out."""
@@ -410,6 +447,10 @@ def _dpll(expr, budget):
         if pure:
             expr = simplify(expr, pure)
             continue
+        if len(payload) > 1:
+            components = _conjunction_components(payload)
+            if len(components) > 1:
+                return all(_dpll(sub, budget) for sub in components)
         if budget[0] <= 0:
             return True
         budget[0] -= 1
@@ -951,12 +992,15 @@ def _dag_reaches(layers, target_idx, start_guard, child_guard, env):
             by_prev.setdefault(p, []).append(g)
         disj = []
         for p, gs in by_prev.items():
-            g = gs[0] if len(gs) == 1 else simplify(("any", tuple(gs)), env)
-            if k == 1:
-                disj.append(g)
+            if len(gs) > 1 and simplify(("any", tuple(gs)), env) == CONST_TRUE:
+                disj.append(CONST_TRUE if k == 1 else ("var", ("$", (k - 1, p))))
             else:
-                prev_var = ("var", ("$", (k - 1, p)))
-                disj.append(prev_var if g == CONST_TRUE else ("all", (prev_var, g)))
+                for g in gs:
+                    if k == 1:
+                        disj.append(g)
+                    else:
+                        prev_var = ("var", ("$", (k - 1, p)))
+                        disj.append(prev_var if g == CONST_TRUE else ("all", (prev_var, g)))
         rhs = disj[0] if len(disj) == 1 else ("any", tuple(disj))
         if k == depth:
             clauses.append(rhs)
