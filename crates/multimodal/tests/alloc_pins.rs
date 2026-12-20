@@ -4100,7 +4100,7 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
 
 #[test]
 fn torch_aa_weights_allocates_no_zeroed_table() {
-    use common::counting_alloc::OWN_ZEROED;
+    use common::counting_alloc::{OWN_PLAIN_SIZES, OWN_ZEROED};
 
     let _window = window();
     assert_eq!(
@@ -4110,20 +4110,35 @@ fn torch_aa_weights_allocates_no_zeroed_table() {
     );
     let img_4k = DynamicImage::ImageRgb8(RgbImage::new(3840, 2160));
     let nemotron = NemotronOmniProcessor::new();
-    let zeroed = std::thread::scope(|s| {
+    let table_sizes = [88_704, 49_536];
+    let (shape, zeroed, plain_tables) = std::thread::scope(|s| {
         s.spawn(|| {
             OWN_ZEROED.set([0, 0]);
+            OWN_PLAIN_SIZES.set((table_sizes, [0, 0]));
             let out = nemotron
                 .preprocess_wire(&[&img_4k], EncoderDtype::BFloat16)
                 .expect("wire")
                 .expect("nemotron 4k");
+            let shape = out.encoder_input.shape().to_vec();
             let counts = OWN_ZEROED.get();
+            let (_, seen) = OWN_PLAIN_SIZES.get();
+            OWN_PLAIN_SIZES.set(([0, 0], [0, 0]));
             returned(out);
-            counts
+            (shape, counts, seen)
         })
         .join()
         .expect("zeroed thread")
     });
+    assert_eq!(
+        shape,
+        [13_244, 768],
+        "4K NemotronOmni wire must resize 3840x2160 to 154x86 packed patches (got {shape:?})"
+    );
+    assert_eq!(
+        plain_tables,
+        [1, 1],
+        "4K NemotronOmni wire must allocate both weight tables ({table_sizes:?} B) plain (got {plain_tables:?})"
+    );
     assert_eq!(
         zeroed,
         [0, 0],

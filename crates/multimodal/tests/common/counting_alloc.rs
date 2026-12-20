@@ -34,6 +34,9 @@ thread_local! {
 
     pub static OWN_ZEROED: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 
+    pub static OWN_PLAIN_SIZES: Cell<([usize; 2], [usize; 2])> =
+        const { Cell::new(([0; 2], [0; 2])) };
+
     pub static HELD: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 
     pub static HELD_BYTES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
@@ -139,20 +142,39 @@ fn hold(size: usize, taken: bool) {
 
 pub struct Counting;
 
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+impl Counting {
+    unsafe fn alloc_inner(layout: Layout, zeroed: bool) -> *mut u8 {
         CALLS.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         if layout.size() >= LARGE {
             LARGE_CALLS.fetch_add(1, Ordering::Relaxed);
         }
         count_own(layout.size());
+        if !zeroed && layout.size() != 0 {
+            let _ = OWN_PLAIN_SIZES.try_with(|p| {
+                let ([t0, t1], [mut c0, mut c1]) = p.get();
+                if layout.size() == t0 {
+                    c0 += 1;
+                }
+                if layout.size() == t1 {
+                    c1 += 1;
+                }
+                p.set(([t0, t1], [c0, c1]));
+            });
+        }
         if refused(layout.size()) {
             return std::ptr::null_mut();
         }
         hold(layout.size(), true);
         // SAFETY: the layout is the caller's, handed to the system allocator unchanged.
         unsafe { System.alloc(layout) }
+    }
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards to the shared counting allocation path for plain allocations.
+        unsafe { Self::alloc_inner(layout, false) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -161,7 +183,7 @@ unsafe impl GlobalAlloc for Counting {
             z.set([calls + 1, bytes + layout.size()]);
         });
         // SAFETY: matches `GlobalAlloc::alloc_zeroed`'s default behavior.
-        let ptr = unsafe { self.alloc(layout) };
+        let ptr = unsafe { Self::alloc_inner(layout, true) };
         if !ptr.is_null() {
             // SAFETY: `ptr` is non-null and valid for `layout.size()` bytes.
             unsafe { std::ptr::write_bytes(ptr, 0, layout.size()) };
