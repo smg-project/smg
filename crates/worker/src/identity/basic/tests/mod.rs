@@ -1445,11 +1445,8 @@ fn replacement_adopts_the_backend_client_only_at_the_same_base_address() {
     ));
 }
 
-/// A gRPC connection is bound to the models of the worker that dialled it:
-/// under TLS it serves an engine whose certificate names one of them. A
-/// replacement at the same address keeps the connection only with the
-/// same models and aliases. A ZMQ connection is bound to none, and its
-/// replacement keeps it whatever the models: its engine greets only once.
+/// A ZMQ connection is bound to no model, and its replacement keeps it whatever the models: its
+/// engine greets only once.
 #[test]
 fn replacement_adopts_a_grpc_backend_client_only_with_the_same_models() {
     let build = |url: &str, mode: ConnectionMode, models: Vec<ModelCard>| {

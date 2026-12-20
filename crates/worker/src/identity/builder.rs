@@ -654,8 +654,6 @@ mod tests {
         }
     }
 
-    /// A key is refused at a worker dialled under TLS. The reason says the
-    /// rule and what to do. It asks for no TLS: such a worker has it.
     #[test]
     fn a_keyed_worker_under_tls_is_told_to_register_without_its_key() {
         use crate::identity::metadata::{check_worker_key, KEYED_GRPC_NEEDS_TLS};

@@ -397,9 +397,7 @@ impl EngineConnection for NoEngine {
     }
 }
 
-/// [`NoEngine`] behind a certificate this side refuses
-/// ([`EngineConnection::peer_refusal`]): what a test hands a worker that the
-/// rules for its engine's certificate turn away.
+/// [`NoEngine`] behind a certificate this side refuses ([`EngineConnection::peer_refusal`]).
 #[derive(Debug, Default)]
 pub struct RefusedEngine;
 

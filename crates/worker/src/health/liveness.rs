@@ -583,9 +583,6 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
 /// probe timeout apart, or an interval if that is shorter, once one passes); a
 /// probe that short-circuited it would make one passing probe out of a
 /// flapping engine's run a return to service.
-///
-/// A host that asks an engine itself, for a worker the health checker does
-/// not probe, says an answer here too.
 pub fn on_probe_passed(worker: &Arc<dyn Worker>) {
     let state = worker.runtime_state();
     let state = state.as_deref();

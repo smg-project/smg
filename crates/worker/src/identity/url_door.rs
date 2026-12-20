@@ -5,11 +5,7 @@
 //! scheme in lowercase however the manifest spells it, and a scheme before
 //! an address that has none. The other ways ask of the address as written,
 //! so `HTTP://` passes from a manifest and is refused from the worker API.
-//!
-//! Two rules of the door follow the host's own settings
-//! ([`DoorSettings`]). A `grpcs://` worker is taken by a host that can dial
-//! it under TLS and refused by one that cannot. And a host that requires
-//! TLS to its workers takes `grpcs://` workers and no other.
+//! The rules for `grpcs://` workers follow the host's settings ([`DoorSettings`]).
 
 use std::{
     net::IpAddr,
@@ -34,27 +30,22 @@ impl UrlRefusal {
     }
 }
 
-/// What a host's settings add to the door's fixed rules. A host states them
-/// once, at start-up ([`set_door_settings`]); a door nobody stated them to
-/// stands as the door of a host with none.
+/// What a host's settings add to the door's fixed rules. A host states them once, at start-up
+/// ([`set_door_settings`]); a door nobody stated them to stands as the door of a host with none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DoorSettings {
-    /// The host dials `grpcs://` workers: it holds a client certificate,
-    /// its key, the trust roots, and the names its workers' certificates go
-    /// by.
+    /// The host dials `grpcs://` workers: it holds a client certificate, its key, the trust roots,
+    /// and the names its workers' certificates go by.
     pub grpcs: bool,
-    /// The host requires TLS to every worker: it takes `grpcs://` workers
-    /// and refuses the door's other schemes, each of which is dialled
-    /// without TLS or outside the host's rules for a peer's certificate.
+    /// The host requires TLS to every worker: it takes `grpcs://` workers and refuses the door's
+    /// other schemes.
     pub tls_only: bool,
 }
 
-/// The settings of the process's host.
 static SETTINGS: RwLock<Option<DoorSettings>> = RwLock::new(None);
 
-/// States the host's settings to the door every way of this process asks
-/// at. They are stated once, before the first address is asked of; a second
-/// statement is refused with the settings it brought, and the first stays.
+/// Stated once, before the first address is asked of; a second statement is refused with the
+/// settings it brought, and the first stays.
 pub fn set_door_settings(settings: DoorSettings) -> Result<(), DoorSettings> {
     let mut stated = SETTINGS.write().unwrap_or_else(PoisonError::into_inner);
     if stated.is_some() {
@@ -64,14 +55,11 @@ pub fn set_door_settings(settings: DoorSettings) -> Result<(), DoorSettings> {
     Ok(())
 }
 
-/// Takes the host's settings back from the door: for a host that has
-/// ended, or whose start failed after it stated them. The door stands as
-/// the door of a host with none until the next statement.
+/// For a host that has ended, or whose start failed after it stated its settings.
 pub fn unset_door_settings() {
     *SETTINGS.write().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// The settings the door stands under.
 fn door_settings() -> DoorSettings {
     SETTINGS
         .read()
@@ -79,9 +67,7 @@ fn door_settings() -> DoorSettings {
         .unwrap_or_default()
 }
 
-/// Why a `grpcs://` worker is refused by a host without the settings to
-/// dial it. It names every setting the dial needs: the refusal is read at
-/// start-up and in the worker API's answer, by whoever has to set them.
+/// Names every setting the dial needs: the refusal is read by whoever has to set them.
 pub const GRPCS_NEEDS_TLS_SETTINGS: &str =
     "grpcs:// workers are dialled under TLS, and the gateway's TLS settings for its workers \
      are not all set: it needs --client-cert-path, --client-key-path, --ca-cert-paths and \
@@ -92,20 +78,15 @@ pub const GRPCS_NEEDS_TLS_SETTINGS: &str =
 /// URL library reads, and is one address to both of its readers
 /// (`read_two_ways`: the URL library a client dials by and this crate's own
 /// type every line names by), as written and without trailing HTTP slashes.
-/// It stands under the settings the process's host stated.
 pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
     worker_url_refusal_under(url, door_settings())
 }
 
-/// Why a worker of any scheme but `grpcs://` is refused by a host that
-/// requires TLS to its workers.
 pub const ONLY_GRPCS_WORKERS: &str =
     "the gateway requires TLS to its workers (--require-peer-tls): it takes grpcs:// workers \
      and no other";
 
-/// [`worker_url_refusal`] under `settings` in place of the process's: for a
-/// host that asks before it has stated its own (its start-up validation,
-/// which reads them from the configuration it is validating).
+/// [`worker_url_refusal`] under `settings`: for a host that asks before it has stated its own.
 pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<UrlRefusal> {
     if url.is_empty() {
         return Some(UrlRefusal::new(url, "URL cannot be empty"));
@@ -118,10 +99,8 @@ pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<Url
     // same orphan failure as a schemeless URL.
     const ALLOWED_SCHEMES: &[&str] = &["http", "https", "grpc", "grpcs", "ipc", "tcp"];
     let scheme = url.split_once("://").map_or("", |(s, _)| s);
-    // A gRPC worker over TLS is dialled with the host's certificate and its
-    // engine's is checked against the host's rules. A host without them has
-    // nothing to dial it by, and the refusal belongs here, at start-up and
-    // at registration, not at the first call.
+    // A host without the settings has nothing to dial a `grpcs://` worker by, and the refusal
+    // belongs here, at start-up and at registration, not at the first call.
     if scheme == "grpcs" && !settings.grpcs {
         return Some(UrlRefusal::new(
             named_in_a_refusal(url),
@@ -153,8 +132,6 @@ pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<Url
         };
         return Some(UrlRefusal::new(named_in_a_refusal(url), reason));
     }
-    // A host that requires TLS to its workers dials them all under its
-    // rules for their certificates, which only the `grpcs://` dial applies.
     if settings.tls_only && scheme != "grpcs" {
         return Some(UrlRefusal::new(named_in_a_refusal(url), ONLY_GRPCS_WORKERS));
     }
@@ -319,10 +296,6 @@ mod tests {
         tls_only: false,
     };
 
-    /// A host that requires TLS to its workers takes a `grpcs://` worker
-    /// and refuses each of the door's other schemes in the same words,
-    /// with the address masked. A scheme the door does not know keeps its
-    /// own refusal.
     #[test]
     fn a_host_that_requires_tls_takes_grpcs_workers_and_no_other() {
         let tls_only = DoorSettings {
@@ -357,7 +330,6 @@ mod tests {
     fn a_grpcs_worker_is_refused_by_a_host_without_the_tls_settings() {
         for settings in [None, Some(DoorSettings::default())] {
             let ask = |url| match settings {
-                // No test of this program states the process's settings.
                 None => worker_url_refusal(url),
                 Some(settings) => worker_url_refusal_under(url, settings),
             };
@@ -388,8 +360,6 @@ mod tests {
         }
     }
 
-    /// The settings open the scheme and nothing else: what the door
-    /// refuses of a `grpc://` address it refuses of a `grpcs://` one.
     #[test]
     fn a_grpcs_worker_passes_every_other_rule_of_the_door() {
         for (url, reason) in [

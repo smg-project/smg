@@ -667,11 +667,6 @@ async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
     assert_eq!(ctx.data.connection_mode, None);
 }
 
-/// A host that requires TLS to its workers registers `grpcs://` workers
-/// and no other. Every other address fails the step in the same words,
-/// with its credential masked, before any dial: the health route of the
-/// address and the host's connector both count none. A worker that is not
-/// local is refused as well, though the step has nothing to detect for it.
 #[tokio::test]
 async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none() {
     let asked = Arc::new(AtomicUsize::new(0));
@@ -729,9 +724,6 @@ async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none()
                 .execute(&mut ctx)
                 .await
                 .expect_err(&url);
-            // The refusal stands at every attempt, so the step is not run
-            // again: a start-up's worth of attempts would refuse the same
-            // address each time.
             assert!(!is_retryable(&refusal), "{url}");
             let message = refusal.to_string();
 
@@ -746,8 +738,6 @@ async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none()
     }
     assert_eq!(asked.load(Ordering::SeqCst), 0);
 
-    // A grpcs:// worker passes the rule and is dialled: with no engine that
-    // answers, the step fails for its health check.
     let host = tls_only();
     let mut ctx = local_context(
         Arc::clone(&host),
@@ -757,7 +747,6 @@ async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none()
         .execute(&mut ctx)
         .await
         .expect_err("no engine answers");
-    // An engine that is still starting answers a later attempt.
     assert!(is_retryable(&unanswered));
     let message = unanswered.to_string();
     assert!(!message.contains(ONLY_GRPCS_WORKERS), "{message}");
