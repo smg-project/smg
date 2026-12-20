@@ -4701,8 +4701,12 @@ mod tests {
 
         let valid = [
             (
-                r#"{"prefill_table_ms": [[4096, 100], [1, 20]], "decode_ms": [5, 20, -4]}"#,
-                80.0 / 4095.0,
+                r#"{"prefill_table_ms": [[4096, 100], [1, 20], [512, 50]], "decode_ms": [5, 20, -4]}"#,
+                50.0 / 3584.0,
+            ),
+            (
+                r#"{"prefill_table_ms": [[1, 20], [512, 50], [4096, 45]], "decode_ms": [5, 20, -4]}"#,
+                0.0,
             ),
             (
                 r#"{"prefill_points": [{"tokens": 512, "ms": 50}, {"tokens": 1, "ms": 20}], "decode_ms": [5, 20, -4]}"#,
