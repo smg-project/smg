@@ -122,8 +122,14 @@ pub(crate) fn prepare_responses_effort(
 pub(crate) fn lower_responses_request_for_local_backend(
     request: &mut ResponsesRequest,
 ) -> Result<(), Response> {
+    lower_responses_request_for_local_backend_mapped(request).map(|_| ())
+}
+
+pub(crate) fn lower_responses_request_for_local_backend_mapped(
+    request: &mut ResponsesRequest,
+) -> Result<Option<Vec<usize>>, Response> {
     let ResponseInput::Items(items) = &mut request.input else {
-        return Ok(());
+        return Ok(None);
     };
 
     let needs_lowering = items.iter().any(|item| match item {
@@ -139,10 +145,11 @@ pub(crate) fn lower_responses_request_for_local_backend(
         _ => false,
     });
     if !needs_lowering {
-        return Ok(());
+        return Ok(None);
     }
 
     let original_items = std::mem::take(items);
+    let original_len = original_items.len();
 
     // Flatten only the default `functions` namespace. If top-level tools declare it,
     // merge into it instead so `tool_choice` and historical calls keep their target.
@@ -164,7 +171,8 @@ pub(crate) fn lower_responses_request_for_local_backend(
         })
     });
 
-    let mut lowered_items = Vec::with_capacity(original_items.len());
+    let mut lowered_items = Vec::with_capacity(original_len);
+    let mut kept_indices = Vec::with_capacity(original_len);
     let mut lifted_tools: Vec<ResponseTool> = Vec::new();
     let mut lifted_positions = ToolPositions::default();
     let mut unwrapped_default_namespace = false;
@@ -256,6 +264,7 @@ pub(crate) fn lower_responses_request_for_local_backend(
                     status: Some("completed".to_string()),
                     phase: None,
                 });
+                kept_indices.push(item_idx);
             }
             ResponseInputOutputItem::FunctionCallOutput {
                 id,
@@ -277,6 +286,7 @@ pub(crate) fn lower_responses_request_for_local_backend(
                     status: Some("completed".to_string()),
                     phase: None,
                 });
+                kept_indices.push(item_idx);
             }
             mut other => {
                 if let ResponseInputOutputItem::Reasoning { id, .. } = &mut other {
@@ -285,6 +295,7 @@ pub(crate) fn lower_responses_request_for_local_backend(
                     }
                 }
                 lowered_items.push(other);
+                kept_indices.push(item_idx);
             }
         }
     }
@@ -396,7 +407,7 @@ pub(crate) fn lower_responses_request_for_local_backend(
     }
 
     request.input = ResponseInput::Items(lowered_items);
-    Ok(())
+    Ok((kept_indices.len() < original_len).then_some(kept_indices))
 }
 
 fn callable_tool_name(tool: &ResponseTool) -> Option<&str> {

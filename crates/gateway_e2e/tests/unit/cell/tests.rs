@@ -867,6 +867,347 @@ fn every_cell_of_the_crate_reads_and_checks() {
     }
 }
 
+fn realistic_worker_output_tokens(worker: &Worker, route: &str) -> Option<u64> {
+    if !matches!(worker.role(), Role::Single | Role::Decode) {
+        return None;
+    }
+    let mut realistic = false;
+    let mut trtllm = false;
+    let mut output_tokens = 8_u64;
+    let mut args = worker.args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--engine" => {
+                if let Some(kind) = args.next() {
+                    realistic = kind == "realistic";
+                }
+            }
+            "--grpc-wire" => {
+                if let Some(wire) = args.next() {
+                    trtllm = wire == "trtllm";
+                }
+            }
+            "--output-tokens" => {
+                if let Some(count) = args.next().and_then(|value| value.parse::<u64>().ok()) {
+                    output_tokens = count;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !realistic {
+        return None;
+    }
+    if worker.speaks_grpc() && trtllm {
+        return Some(if route == "/v1/completions" { 16 } else { 2048 });
+    }
+    Some(output_tokens)
+}
+
+fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
+    let speaks_grpc = cell.workers.iter().any(Worker::speaks_grpc);
+    let sends: BTreeMap<&str, &SendStep> = cell
+        .script
+        .iter()
+        .filter_map(|step| match step {
+            Step::Send(send) => Some((send.name.as_str(), send)),
+            _ => None,
+        })
+        .collect();
+    let mut violations = Vec::new();
+    for entry in &cell.expect {
+        let Expectation::Answers(answers) = &entry.expectation else {
+            continue;
+        };
+        let expects_ok = match (&answers.only, &answers.status) {
+            (Some(status), Statuses::Every(_)) => (200..300).contains(status),
+            (Some(status), Statuses::Counted(counts)) => {
+                (200..300).contains(status)
+                    && counts.get(status).is_none_or(|bound| bound.max != Some(0))
+            }
+            (None, Statuses::Every(status)) => (200..300).contains(status),
+            (None, Statuses::Counted(counts)) => counts
+                .iter()
+                .any(|(status, bound)| (200..300).contains(status) && bound.max != Some(0)),
+        };
+        if answers.ended_after.is_none() || !expects_ok {
+            continue;
+        }
+        let Some(send) = sends.get(answers.of.as_str()) else {
+            continue;
+        };
+        let route = send
+            .path
+            .as_deref()
+            .unwrap_or("/v1/chat/completions")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("/v1/chat/completions");
+        let fallback_tokens = match send.to.as_deref() {
+            Some(target) => cell
+                .workers
+                .iter()
+                .find(|worker| worker.name == target)
+                .and_then(|worker| realistic_worker_output_tokens(worker, route)),
+            None => cell
+                .workers
+                .iter()
+                .filter_map(|worker| realistic_worker_output_tokens(worker, route))
+                .min(),
+        };
+        let Some(fallback_tokens) = fallback_tokens else {
+            continue;
+        };
+        let Some(body) = send.body.as_ref() else {
+            continue;
+        };
+        let top_level = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| body.get(*key).and_then(Value::as_u64))
+        };
+        let body_tokens = match (speaks_grpc, route) {
+            (true, "/generate") => body
+                .get("sampling_params")
+                .and_then(|params| params.get("max_new_tokens"))
+                .and_then(Value::as_u64),
+            (true, "/v1/chat/completions") => top_level(&["max_completion_tokens", "max_tokens"]),
+            (true, "/v1/responses") => top_level(&["max_output_tokens"]),
+            (true, _) => top_level(&["max_tokens"]),
+            (false, _) => top_level(&["max_completion_tokens", "max_tokens", "max_new_tokens"]),
+        };
+        let effective_tokens = body_tokens.unwrap_or(fallback_tokens);
+        if effective_tokens <= 1 {
+            violations.push(format!(
+                "{name}: `{}` checks `ended_after` with only {effective_tokens} output token(s)",
+                send.name
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn ended_after_on_realistic_workers_runs_a_decode_pass() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
+    let mut violations = Vec::new();
+    for dir in find(&root).unwrap() {
+        let loaded = load(&root, &dir).unwrap_or_else(|error| panic!("{error:#}"));
+        violations.extend(ended_after_token_violations(&loaded.name, &loaded.cell));
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+
+    let inherited_one = parse(
+        "shows: Worker fallback output-tokens of 1 is caught.
+workers:
+  - name: a
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("fallback", &inherited_one),
+        vec!["fallback: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let zero_ok = parse(
+        "shows: Zero-count 200 bound is excluded.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: { 200: 0, 429: 1 }, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("zero-ok", &zero_ok).is_empty());
+
+    let joined_flag = parse(
+        "shows: Invalid joined engine flag is not treated as realistic.
+workers:
+  - name: a
+    args: [--engine=realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("joined-flag", &joined_flag).is_empty());
+
+    let prefill_one_decode_default = parse(
+        "shows: Prefill worker output-tokens is ignored when decode generates eight tokens.
+workers:
+  - name: p1
+    role: prefill
+    args: [--engine, realistic, --output-tokens, \"1\"]
+  - name: d1
+    role: decode
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("pair-fallback", &prefill_one_decode_default).is_empty());
+
+    let grpc_generate_override = parse(
+        "shows: gRPC generate honors sampling_params.max_new_tokens over worker fallback.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("grpc-generate-ok", &grpc_generate_override).is_empty());
+
+    let grpc_generate_one = parse(
+        "shows: gRPC generate with sampling_params.max_new_tokens of 1 is caught.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 1 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("grpc-generate-one", &grpc_generate_one),
+        vec!["grpc-generate-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let grpc_generate_query = parse(
+        "shows: gRPC generate with a query string still honors sampling_params.max_new_tokens.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate?x=1
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("grpc-generate-query", &grpc_generate_query).is_empty());
+
+    let trtllm_generate = parse(
+        "shows: TRT-LLM supplies its own default limit instead of the worker output-tokens fallback.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, max_tokens: 2 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("trtllm-generate", &trtllm_generate).is_empty());
+
+    let grpc_chat_max_new = parse(
+        "shows: gRPC chat ignores top-level max_new_tokens and falls back to worker output-tokens.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      body: { model: mock-model, max_new_tokens: 2, messages: [{ role: user, content: hello }] }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("grpc-chat-max-new", &grpc_chat_max_new),
+        vec!["grpc-chat-max-new: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let trtllm_completions_ignored_cap = parse(
+        "shows: gRPC completions ignores max_completion_tokens so TRT-LLM uses its default of 16.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_completion_tokens: 1 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(
+        ended_after_token_violations("trtllm-completions", &trtllm_completions_ignored_cap)
+            .is_empty()
+    );
+
+    let trtllm_responses_one = parse(
+        "shows: gRPC responses reads max_output_tokens before applying the TRT-LLM default.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /v1/responses
+      body: { model: mock-model, input: hello, max_output_tokens: 1 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("trtllm-responses-one", &trtllm_responses_one),
+        vec!["trtllm-responses-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+}
+
 #[test]
 fn an_answers_header_that_no_answer_can_carry_is_refused() {
     for rule in ["{ present: false }", "\"1\""] {
@@ -2199,6 +2540,8 @@ expect:
         refusal(&pair.replace("in_turn: true", "in_turn: true, attempts: 2")),
         format!("{shared}, so `attempts` cannot tell their requests apart")
     );
+    // Prefill worker counts are checked in the run alone; only the run knows single-worker routes.
+    parse(&pair.replace("in_turn: true", "worker: { p1: 1 }")).unwrap();
     // Without `in_turn: true`, or with single workers, no receipt is read.
     parse(&pair.replace(", in_turn: true", "")).unwrap();
     parse(

@@ -16,8 +16,6 @@ mod prepared_tools;
 pub(crate) mod stream_failure;
 pub(crate) mod tonic_ext;
 
-#[cfg(test)]
-pub(crate) use chat_utils::process_content_format_with_order;
 pub(crate) use chat_utils::{
     completion_finish_reason, decode_blocking_in_batch, decode_ids_blocking, encode_blocking,
     encode_blocking_in_batch, encode_prompt_blocking, encode_texts_blocking,
@@ -29,6 +27,8 @@ pub use chat_utils::{
     create_stop_decoder, process_chat_messages, process_chat_messages_with_encoding,
     request_as_rendered, stop_rules,
 };
+#[cfg(test)]
+pub(crate) use chat_utils::{process_content_format_with_order, PERMIT_CASES};
 #[cfg(test)]
 pub(crate) use logprobs::convert_proto_logprobs;
 pub(crate) use logprobs::{
