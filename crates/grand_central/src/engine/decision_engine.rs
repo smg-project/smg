@@ -18,11 +18,17 @@ use crate::{
     tracking::lease::{Lease, Said, Side},
 };
 
+/// Makes a host's request under the spec its decision runs under, so what the host reads of the
+/// spec is of the deciding generation.
 pub trait RequestMaker {
+    /// The model of the request returned by [`RequestMaker::make`].
     fn model(&self) -> &str;
 
+    /// The request, made under the spec its decision runs under.
     fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w>;
 
+    /// The ring lent to the binding's shadow profile `shadow` (its position in the spec) and the
+    /// request's positions on it, for that profile alone; `None` by default.
     fn shadow_ring<'w>(
         &'w self,
         spec: &'w AppliedSpec,
@@ -32,8 +38,8 @@ pub trait RequestMaker {
         None
     }
 
-    /// Not plain, so answer `None`: a retry, by its number or a worker it names as tried, and a
-    /// request held to places of its list.
+    /// A `Some` is decided without `make`, so answer `None` for a retry, a tried, excluded or
+    /// stalled worker, a subset hint, a demand, a lifted veto, a later decode or places.
     fn plain(&self) -> Option<Plain> {
         None
     }
@@ -52,39 +58,53 @@ pub trait RequestMaker {
         true
     }
 
+    /// The request text's length in characters, as the made request would state it; zero for token
+    /// ids, for no text and by default.
     fn prompt_chars(&self) -> u32 {
         0
     }
 
+    /// The request text's length in bytes, as the made request would state it; zero where
+    /// [`RequestMaker::prompt_chars`] is zero.
     fn prompt_bytes(&self) -> u32 {
         0
     }
 
+    /// The request's id, as the made request would state it ([`Request::id`]); empty where it
+    /// states none.
     fn request_id<'w>(&'w self, spec: &'w AppliedSpec) -> &'w [u8] {
         self.make(spec).id
     }
 
+    /// The host's own name for the request, by which its kept decision is found when the request
+    /// states no id.
     fn explain_id(&self) -> &[u8] {
         &[]
     }
 
+    /// How a worker counts the requests of this request's session key ([`SessionCountedUnder`]);
+    /// by the key's own text by default.
     fn session_counted_under(&self) -> SessionCountedUnder {
         SessionCountedUnder::KeyText
     }
 
-    /// A host whose spec holds a stage that keeps load reports hands none: that task notifies such
-    /// a stage of a report before keeping it.
+    /// A host whose spec holds a stage that keeps load reports hands none: `InProcess::run`
+    /// notifies such a stage of a report before keeping it.
     #[cfg(feature = "in-process")]
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
         None
     }
 
+    /// The host's name ([`TokenKey`]) for the prompt's entry in its token tree of sent prefixes
+    /// (under a hash index, its placement map), or `None` (the default).
     #[cfg(feature = "in-process")]
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         let _ = page;
         None
     }
 
+    /// The host's name ([`TextKey`]) for the prompt's entry in its string tree of sent prefixes, or
+    /// `None` (the default).
     #[cfg(feature = "in-process")]
     fn text_key(&self) -> Option<TextKey<'_>> {
         None
@@ -156,6 +176,8 @@ impl RequestMaker for Request<'_> {
     }
 }
 
+/// What a plain request states ([`RequestMaker::plain`]): all that a pick which reads no request
+/// fact still needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Plain {
@@ -165,6 +187,8 @@ pub struct Plain {
 }
 
 impl Plain {
+    /// A plain request from every field whose omission would change an answer silently: a size left
+    /// out would reach the stages as zero.
     #[inline]
     #[must_use]
     pub const fn of(phase: Phase, wires: WireModes, prompt_tokens: u32) -> Self {
@@ -176,10 +200,13 @@ impl Plain {
     }
 }
 
+/// A prompt's entry in its host's token tree of sent prefixes, named by the host
+/// ([`RequestMaker::token_key`]).
 #[cfg(feature = "in-process")]
 #[non_exhaustive]
 pub struct TokenKey<'a> {
     pub tokens: Cow<'a, [u32]>,
+    /// Leading ids that are the partition marker, taken off a match; zero with no partition.
     pub marker: usize,
     /// How many tokens one page of the lent tree stands for; zero says an id is a token.
     pub page_tokens: u32,
@@ -187,6 +214,8 @@ pub struct TokenKey<'a> {
 
 #[cfg(feature = "in-process")]
 impl<'a> TokenKey<'a> {
+    /// A key from an entry's ids and its marker's length (zero with no partition), with
+    /// `page_tokens` zero.
     #[inline]
     #[must_use]
     pub const fn of(tokens: Cow<'a, [u32]>, marker: usize) -> Self {
@@ -209,15 +238,19 @@ impl fmt::Debug for TokenKey<'_> {
     }
 }
 
+/// A prompt's entry in its host's string tree of sent prefixes, named by the host
+/// ([`RequestMaker::text_key`]), for a request that holds no token ids.
 #[cfg(feature = "in-process")]
 #[non_exhaustive]
 pub struct TextKey<'a> {
     pub text: Cow<'a, str>,
+    /// Leading chars (not bytes) that are the partition marker, taken off a match; zero with none.
     pub marker: usize,
 }
 
 #[cfg(feature = "in-process")]
 impl<'a> TextKey<'a> {
+    /// A key from an entry's text and its marker's length in characters (zero with no partition).
     #[inline]
     #[must_use]
     pub const fn of(text: Cow<'a, str>, marker: usize) -> Self {
@@ -235,6 +268,8 @@ impl fmt::Debug for TextKey<'_> {
     }
 }
 
+/// What a guard holds of its decision, lent to its engine for one lease event
+/// ([`DecisionEngine::say`]) or a pair's decode call ([`Decides::decide_decode_under`]).
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct HeldDecision<'a> {
@@ -247,6 +282,8 @@ pub struct HeldDecision<'a> {
     pub decode: HeldDecode,
 }
 
+/// What a guard holds of a pair's decode side ([`HeldDecision::decode`]): what that side's lease
+/// does not share with the prefill side's, and the side's state when the event finds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeldDecode {
@@ -273,6 +310,7 @@ pub enum Decided {
 }
 
 impl Decided {
+    /// The whole decision, or `None` for an [`AlonePick`].
     #[must_use]
     pub fn whole(self) -> Option<(DecideOutcome, bool)> {
         match self {
@@ -282,6 +320,8 @@ impl Decided {
     }
 }
 
+/// A plain single request's pick, made where the spec places it by one pick and no stage listens
+/// to lease events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AlonePick {
@@ -291,6 +331,8 @@ pub struct AlonePick {
 }
 
 impl AlonePick {
+    /// The pick as a decision that names its one worker by `id` and `dp_rank`: what a lease is
+    /// issued for where a stage listens to lease events, and what a host's trace shows.
     #[must_use]
     pub fn decision(self, id: WorkerId, dp_rank: u16) -> Decision {
         let mut targets = Targets::new();
@@ -316,13 +358,21 @@ impl AlonePick {
     }
 }
 
+/// An engine its host reports each lease's events to, and reads the spec in force from.
 pub trait DecisionEngine {
+    /// The host's event of a lease at `now`: a side's dispatch, a side's end, or a release.
     fn say(&self, gateway: GatewayId, held: &HeldDecision<'_>, said: Said, now: Instant);
 
+    /// One pass of the engine's clock at `now`, about once a second: what lives past its end is
+    /// ended.
     fn sweep(&self, now: Instant);
 
+    /// Reads the spec in force, of the generation a decision made now would run under: where a host
+    /// names a profile, and reads a binding's key sources and the spec's own rules.
     fn with_spec<R>(&self, read: impl FnOnce(&AppliedSpec) -> R) -> R;
 
+    /// The block hashes of a prompt for `model` as the generation in force reads them: its token
+    /// blocks, its text blocks, or both, under `seeds`.
     fn prompt_hashes(
         &self,
         model: &str,
@@ -331,10 +381,14 @@ pub trait DecisionEngine {
         seeds: HashSeeds,
     ) -> PromptHashes;
 
+    /// How many decisions panicked, counting a shadow decision that panicked beside a live one.
     fn faults(&self) -> u64;
 }
 
+/// An engine that decides the requests a maker `M` makes.
 pub trait Decides<M: RequestMaker>: DecisionEngine {
+    /// One decision for `gateway`'s request at `now`, on the calling thread, under the spec in
+    /// force: [`Decided::Whole`] or [`Decided::Alone`].
     fn decide_under(
         &self,
         gateway: GatewayId,
@@ -342,6 +396,7 @@ pub trait Decides<M: RequestMaker>: DecisionEngine {
         now: Instant,
     ) -> Result<Decided, DecisionRefused>;
 
+    /// A pair's decode decided again among the held prefill's decodes as they are at `now`.
     fn decide_decode_under(
         &self,
         gateway: GatewayId,
@@ -351,6 +406,8 @@ pub trait Decides<M: RequestMaker>: DecisionEngine {
     ) -> Result<DecideOutcome, DecisionRefused>;
 }
 
+/// A request and its constraints as the host holds them: read in process, or carried over a link to
+/// the controller.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Request<'a> {
@@ -361,6 +418,8 @@ pub struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    /// A request of `id` and `facts` under default constraints, which a host that knows more
+    /// replaces.
     #[inline]
     #[must_use]
     pub fn of(id: &'a [u8], facts: RequestFacts<'a>) -> Self {
@@ -372,6 +431,7 @@ impl<'a> Request<'a> {
     }
 }
 
+/// A decision as its host takes it.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct DecideOutcome {
@@ -381,14 +441,16 @@ pub struct DecideOutcome {
 }
 
 impl DecideOutcome {
+    /// Whether the lease is a pair's prefill side; the decode side's lease shares its id and
+    /// dispatch span.
     #[must_use]
     pub fn pair(&self) -> bool {
         self.lease
             .is_some_and(|leased| leased.lease.side == Side::Prefill)
     }
 
-    /// It carries the same lease: make one guard of an outcome at most, as a second would report
-    /// events twice.
+    /// The copy carries the same lease: make one guard of an outcome at most, as a second would
+    /// report events twice.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) const fn copied(&self) -> Self {
@@ -400,6 +462,7 @@ impl DecideOutcome {
     }
 }
 
+/// A pick's lease as its host receives it, with its dispatch deadline.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Leased {
@@ -407,6 +470,7 @@ pub struct Leased {
     pub due: Instant,
 }
 
+/// Why the engine has no decision for a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecisionRefused {
@@ -415,6 +479,7 @@ pub enum DecisionRefused {
     Decode(DecodeRefused),
 }
 
+/// Why a call could not issue the decode side of a pair's lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeRefused {

@@ -56,6 +56,7 @@ pub(crate) use on_file::SideOnFile;
 use remembered::Remembered;
 pub use turn::{AtWork, Hand, LookOutcome};
 
+/// The store's counts one scrape reports.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct StoreStats {
@@ -80,6 +81,8 @@ pub struct MemoryStore {
     list_word: AtomicU64,
 }
 
+/// The replicated rows at one position of the log, cut from a host's worker objects by their holder
+/// (`Objects::checkpoint`, `worker-host` feature).
 #[derive(Clone, Debug)]
 #[expect(clippy::exhaustive_structs, reason = "its mark comes with its call")]
 pub struct StoreCheckpoint {
@@ -147,6 +150,8 @@ impl MemoryStore {
         }
     }
 
+    /// A store that writes its membership, status and term changes to `journal`, so a standby or
+    /// a watcher of its rows can follow it.
     pub fn journaled(journal: Arc<dyn Journal>) -> Self {
         Self::default().telling(journal)
     }
@@ -333,6 +338,8 @@ impl MemoryStore {
         }
     }
 
+    /// [`Self::follow`] for a host that keeps its own rows and passes the changed row as it stood
+    /// in `before`.
     pub fn follow_handed(
         &self,
         at: Position,
@@ -577,6 +584,7 @@ impl MemoryStore {
         true
     }
 
+    /// Applies the start of a leader's term from the replication stream; it writes no row.
     pub fn follow_term(&self, at: Position) {
         // Taken before the turns, so dropped after them, as at a take.
         let _released = self.releasing();
@@ -609,6 +617,8 @@ impl MemoryStore {
         self.apply_at(None, spec, admit)
     }
 
+    /// A leader's generation from the replication stream: [`MemoryStore::apply`] with `at`, the
+    /// leader's event position, which the journal keeps for this write where the applier holds it.
     pub fn follow_generation(
         &self,
         at: Position,
@@ -617,6 +627,8 @@ impl MemoryStore {
         self.apply_at(Some(at), spec, || true).map(drop)
     }
 
+    /// Records a leader's generation event at `at` in the journal without applying it; the store's
+    /// rows and generation stay as they are.
     pub fn follow_generation_place(&self, at: Position, generation: u64) {
         let _released = self.releasing();
         let _workers = self.workers.lock();
@@ -643,8 +655,8 @@ impl MemoryStore {
             let _released = self.releasing();
             let workers = self.workers.lock();
             let mut loads = self.loads.lock();
-            // The last check, after every lock this call waits for; the engine takes the generation
-            // only after it, since it takes none back.
+            // Asked after every lock this call waits for; the engine takes the generation only
+            // after it and the number's check, since it takes none back.
             if !admit() {
                 return Ok(false);
             }
@@ -679,11 +691,15 @@ impl MemoryStore {
         self.world.load_full()
     }
 
+    /// Reads the current snapshot under one load, held until `read` returns: the vetoes, the
+    /// generation and its engine ([`StoreSnapshot::spec`]) are of one publication.
     pub fn with_snapshot<R>(&self, read: impl FnOnce(&StoreSnapshot) -> R) -> R {
         let world = self.world.load();
         read(&world)
     }
 
+    /// Runs `decide` on the current world, whose engine and generation
+    /// ([`StoreSnapshot::spec`]) come from the same publication as its rows.
     pub fn deciding<R>(&self, decide: impl FnOnce(&StoreSnapshot) -> R) -> R {
         decide(&self.world.load())
     }
@@ -753,6 +769,7 @@ impl MemoryStore {
         self.show(&mut loads.writer, world);
     }
 
+    /// The counts one scrape reports.
     pub fn stats(&self) -> StoreStats {
         StoreStats {
             lifecycle_faults: self.lifecycle_faults(),
@@ -804,6 +821,7 @@ impl MemoryStore {
         Duration::from_micros(self.world.load().spec().engine().pins_absence_micros())
     }
 
+    /// How many worlds the store published since it was made.
     pub fn publications(&self) -> u64 {
         self.loads.lock().writer.publications()
     }
@@ -1060,8 +1078,8 @@ impl Drop for Released<'_> {
     }
 }
 
-/// Fields drop in order: the lock, then the journal's release notice, so the journal wakes nothing
-/// while a writer or reader holds the rows.
+/// Fields drop in order: the lock, then the journal's release notice, so what the journal wakes
+/// finds this write's lock released.
 struct Writing<'a> {
     workers: MutexGuard<'a, Workers>,
     at: Option<Position>,
@@ -1403,9 +1421,10 @@ impl MemoryStore {
     }
 }
 
-/// A holder's row reads take its turn, so code inside it, the journal's calls in a write or a cut
-/// included, calls none: it would never return.
+/// A holder of worker objects reads a row under its turn (`Objects::read_row`), so code inside that
+/// turn, the journal's calls in a write or a cut included, reads none: it would never return.
 impl MemoryStore {
+    /// The epoch of the last write.
     pub fn epoch(&self) -> u64 {
         self.workers.lock().epoch
     }
@@ -1443,6 +1462,8 @@ impl HealthTables {
 }
 
 impl MemoryStore {
+    /// Sets a gateway's veto on a worker until `until`, or clears it on `None`; a veto on a worker
+    /// the store does not list is dropped.
     pub fn gateway_veto(&self, gateway: GatewayId, id: WorkerId, until: Option<Instant>) {
         match until {
             Some(until) => {
@@ -1464,6 +1485,8 @@ impl MemoryStore {
         }
     }
 
+    /// [`gateway_veto`](Self::gateway_veto) checked against the caller's note under one lock hold:
+    /// where the note says a veto `stands` but it has lapsed, it writes nothing and answers `Left`.
     pub fn gateway_veto_noted(
         &self,
         gateway: GatewayId,
@@ -1501,6 +1524,7 @@ impl MemoryStore {
         VetoWrite::Written
     }
 
+    /// Whether `gateway` vetoes the worker at `now`.
     pub fn vetoed(&self, gateway: GatewayId, id: WorkerId, now: Instant) -> bool {
         self.health
             .lock()
@@ -1529,8 +1553,9 @@ struct Leases {
 #[cfg(feature = "controller")]
 const GATEWAYS_LAID: usize = 64;
 
-/// Microseconds from the store's origin plus one: zero for an empty queue, one for a new unread
-/// first entry, else the deadline last read; Relaxed, as every store is made under the file's turn.
+/// Microseconds from the store's origin plus one: zero where the sweep found nothing due, one for a
+/// new unread first entry, else the instant the sweep last showed; Relaxed, as every store is made
+/// under the file's turn.
 struct NextDue {
     origin: Instant,
     at: AtomicU64,
@@ -2855,6 +2880,7 @@ impl MemoryStore {
         self
     }
 
+    /// How many lease files the store holds: one per decision slot.
     #[must_use]
     pub fn decision_slots(&self) -> usize {
         self.files.len()
@@ -2998,10 +3024,13 @@ impl MemoryStore {
 }
 
 impl MemoryStore {
+    /// The store's term: the leader's, from the elector; `0` before any.
     pub fn term(&self) -> u64 {
         self.files[0].take().term
     }
 
+    /// Raises the store's term to the elector's `term`; a term not above the current one changes
+    /// nothing.
     pub fn set_term(&self, term: u64) {
         // Taken before the turns, so dropped after them: a rise is journaled
         // under the turns, and its release notified once they are released.
@@ -3019,11 +3048,14 @@ impl MemoryStore {
         });
     }
 
+    /// Files `record` as a single's lease, clearing any pair mark on it.
     pub fn issue(&self, record: LeaseRecord) -> Result<(), LeaseRefused> {
         let booked = self.counts().of(record.target);
         self.issue_filed(record, booked, None)
     }
 
+    /// Files a pair's lease, `record` (its prefill part, which takes the pair mark) with `decode`,
+    /// under one hold.
     pub fn issue_pair(&self, record: LeaseRecord, decode: DecodeSide) -> Result<(), LeaseRefused> {
         let counts = self.counts();
         let booked = counts.of(record.target);
@@ -3031,6 +3063,8 @@ impl MemoryStore {
         self.issue_filed(record, booked, Some(pair))
     }
 
+    /// Issues the chosen decode side of a pair's lease, once, while its prefill is dispatched and
+    /// still held; otherwise it refuses.
     pub fn issue_decode(
         &self,
         gateway: GatewayId,
@@ -3042,6 +3076,8 @@ impl MemoryStore {
             .map(|_| ())
     }
 
+    /// Records that the gateway dispatched the lease as `dispatch` says, at `at`; `false` when the
+    /// lease is unknown or is a pair's that holds no decode side.
     pub fn dispatched(
         &self,
         gateway: GatewayId,
@@ -3080,6 +3116,8 @@ impl MemoryStore {
         ended.is_some()
     }
 
+    /// The gateway gave the lease up, on `side` or, with `None`, on every side (a pair's leases
+    /// share an id); `false` when the lease is unknown.
     pub fn released(
         &self,
         gateway: GatewayId,
@@ -3096,6 +3134,8 @@ impl MemoryStore {
         released
     }
 
+    /// The lease's record, `None` if the lease is unknown; for a pair, only its prefill part
+    /// ([`Self::sides`] reads both parts).
     pub fn get(&self, gateway: GatewayId, lease: LeaseId) -> Option<LeaseRecord> {
         let leases = self.turn_of(self.file_of(lease));
         leases
@@ -3104,6 +3144,8 @@ impl MemoryStore {
             .map(|held| held.record)
     }
 
+    /// The lease's record and, for a pair, its decode side, read under one hold; `None` if the
+    /// lease is unknown.
     pub fn sides(&self, gateway: GatewayId, lease: LeaseId) -> Option<Sides> {
         let leases = self.turn_of(self.file_of(lease));
         let key = (gateway, lease);
@@ -3111,10 +3153,14 @@ impl MemoryStore {
         Some(leases.sides(&key, held))
     }
 
+    /// Releases as abandoned every issued side past its dispatch deadline at `now` and returns the
+    /// sides of each such lease after the release.
     pub fn expire(&self, now: Instant) -> Vec<Sides> {
         self.expire_where(now, |_| true)
     }
 
+    /// Restores what a gateway's `Hello` pages list, releasing what they omit; a record above the
+    /// store's term is skipped, as is one whose id names no file yet ([`LeaseRefused::Unclaimed`]).
     pub fn restore(&self, gateway: GatewayId, records: &[LeaseRecord]) -> usize {
         let counts = self.counts();
         let files = self.files.len();
@@ -3251,6 +3297,8 @@ impl MemoryStore {
         sides
     }
 
+    /// Releases every lease of each `gone` gateway as expired and drops its vetoes; returns how
+    /// many leases each gateway lost, in the order given.
     pub fn drop_gateways(&self, gone: &[GatewayId]) -> Vec<usize> {
         if gone.is_empty() {
             return Vec::new();
@@ -3295,6 +3343,7 @@ impl MemoryStore {
             .collect()
     }
 
+    /// How many of the gateway's leases are issued or dispatched.
     pub fn live(&self, gateway: GatewayId) -> usize {
         let files = 0..self.files.len();
         files

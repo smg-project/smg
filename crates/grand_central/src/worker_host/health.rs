@@ -12,8 +12,8 @@ use smg_worker::{
 use super::{Lead, Objects};
 use crate::store::MemoryStore;
 
-/// Write a changed, nonempty KV engine id under the term before judging the probe: followers must
-/// see the id before any status from the probe.
+/// A passing probe writes a changed, nonempty KV engine id under the term before it is judged:
+/// followers must see the id before any status from the probe.
 pub struct HealthAdapter<G> {
     objects: Arc<Objects<G>>,
     store: Arc<MemoryStore>,

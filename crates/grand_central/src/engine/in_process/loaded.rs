@@ -225,7 +225,6 @@ impl InProcess {
     }
 }
 
-/// Zero means no ID.
 fn ids_stand(facts: &[FixedFacts]) -> bool {
     let stated = |fact: &FixedFacts| fact.id.filter(|id| *id != WorkerId(0));
     let mut ids: Vec<WorkerId> = facts.iter().filter_map(stated).collect();

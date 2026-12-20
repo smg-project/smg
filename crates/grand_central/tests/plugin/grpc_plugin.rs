@@ -104,6 +104,7 @@ fn excused(case: &str, why: &str) {
     ));
 }
 
+/// These two match the host's `WITNESS_TICK` and `PROMISE_MICROS` in `plugins/grpc/runtime.rs`.
 const A_TICK: Duration = Duration::from_millis(1);
 
 const A_HOLD: Duration = Duration::from_millis(4);

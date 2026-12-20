@@ -29,6 +29,8 @@ use crate::ring::Ring;
 
 pub const ATTEMPTS: usize = 3;
 
+/// The status [`Program::serve`] answers when it cannot place an attempt, unless the route's rule
+/// left no worker.
 pub const NO_WORKER: u16 = 503;
 
 /// Must match `is_retryable_status` in the gateway's shared retry layer.
@@ -40,11 +42,13 @@ pub const OWN_ANSWER: u16 = 500;
 /// A send returns this sentinel when it reached no worker.
 pub const UNANSWERED: u16 = 0;
 
+/// The client status reported for a send that reached no worker ([`UNANSWERED`]).
 pub const NOT_REACHED: u16 = 502;
 
 /// Must match `emptied_by` when the engine sheds under the route's rule.
 const RULED_OUT: &str = "admits";
 
+/// A send's result: a worker's status, or no worker reached.
 #[derive(Clone, Copy)]
 pub enum Reply {
     Status(u16),
@@ -105,6 +109,7 @@ fn facts_of(worker: &Arc<dyn Worker>) -> FixedFacts {
     facts
 }
 
+/// Gateway defaults except for `policy`.
 pub fn settings(policy: PolicySettings) -> RoutingSettings {
     RoutingSettings {
         policy,
@@ -112,6 +117,7 @@ pub fn settings(policy: PolicySettings) -> RoutingSettings {
     }
 }
 
+/// Prefill/decode settings with `policy` on both sides and gateway defaults otherwise.
 pub fn pair_settings(policy: PolicySettings) -> RoutingSettings {
     RoutingSettings {
         mode: ModeSettings::PrefillDecode {
@@ -122,6 +128,7 @@ pub fn pair_settings(policy: PolicySettings) -> RoutingSettings {
     }
 }
 
+/// Encode/prefill/decode settings with `policy` for prefill and decode, gateway defaults otherwise.
 pub fn encode_settings(policy: PolicySettings) -> RoutingSettings {
     RoutingSettings {
         mode: ModeSettings::EncodePrefillDecode {
@@ -133,6 +140,7 @@ pub fn encode_settings(policy: PolicySettings) -> RoutingSettings {
     }
 }
 
+/// The routing mode this example serves, which picks the worker lists a request is placed on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
     Single,
@@ -141,6 +149,7 @@ pub enum Plan {
 }
 
 impl Plan {
+    /// Returns `None` for modes this example does not serve.
     pub fn of(settings: &RoutingSettings) -> Option<Self> {
         match settings.mode {
             ModeSettings::Regular => Some(Self::Single),
@@ -151,6 +160,7 @@ impl Plan {
     }
 }
 
+/// One model generation's worker lists, built on first use and shared by requests and upkeep.
 #[derive(Debug)]
 pub struct Lists {
     members: Arc<[Arc<dyn Worker>]>,
@@ -216,6 +226,7 @@ impl Lists {
         })
     }
 
+    /// One ring covers all worker kinds in this generation.
     pub fn ring(&self) -> &Ring {
         &self.cut().ring
     }
@@ -307,6 +318,8 @@ impl Engine {
     }
 }
 
+/// What the host states about an attempt: its number, tried workers, wire and rule; the default is
+/// a first attempt.
 #[derive(Clone, Copy, Default)]
 pub struct Stated<'a> {
     number: u8,
@@ -315,6 +328,7 @@ pub struct Stated<'a> {
     admits: Option<WorkerRule<'a>>,
 }
 
+/// A client request to place: its model, headers, encode items and prompt tokens.
 #[derive(Clone, Copy)]
 pub struct Asked<'a> {
     pub model: &'a str,
@@ -337,6 +351,7 @@ pub struct InFlight {
 }
 
 impl InFlight {
+    /// Sides in send order.
     pub fn sides(&self) -> &'static [Side] {
         if self.placement.decode.is_some() {
             &[Side::Prefill, Side::Decode]
@@ -379,6 +394,7 @@ impl InFlight {
         });
     }
 
+    /// Report the send's client status and transport class.
     pub fn ended(&mut self, side: Side, reply: impl Into<Reply>) {
         let reply = reply.into();
         let outcome = Outcome::reported(reply.status(), reply.class());
@@ -410,6 +426,7 @@ pub struct Program {
 }
 
 impl Program {
+    /// Starts the engine, which lives until process exit; spawn the returned task before serving.
     pub fn start(
         plan: Plan,
         spec: AppliedSpec,
@@ -434,16 +451,20 @@ impl Program {
         (program, task)
     }
 
+    /// Send the decode after a successful prefill.
     #[must_use]
     pub fn in_turn(mut self) -> Self {
         self.in_turn = true;
         self
     }
 
+    /// Registers `worker` and publishes a new model generation; `false` if its address is taken.
     pub fn join(&self, worker: Arc<dyn Worker>) -> bool {
         self.registry.register(worker).is_some()
     }
 
+    /// Removes the worker at `address`, with or without a scheme, and its tree entries; `false` if
+    /// none matches.
     pub fn leave(&self, address: &str) -> bool {
         let Some(left) = self.registry.remove_by_url(address) else {
             return false;
@@ -452,10 +473,12 @@ impl Program {
         true
     }
 
+    /// Limit each model's tree to `tokens` tokens.
     pub fn trim(&self, tokens: usize) {
         self.trees.evict_token_trees(tokens, |_, _| {});
     }
 
+    /// The token tree of `model`, or `None` until the engine has asked for it.
     pub fn tree(&self, model: &str) -> Option<Arc<TokenTree>> {
         self.trees.token_tree(model)
     }
@@ -506,7 +529,7 @@ impl Program {
         request
     }
 
-    /// The guards take that key before [`Placement::kept`] discards it.
+    /// The guards take the placement's routing key before [`Placement::kept`] discards it.
     pub fn place(&self, asked: &Asked<'_>, stated: Stated<'_>) -> Result<InFlight, Unplaced> {
         let lists = self.published(asked.model);
         let request = self.request(asked, lists.as_deref(), stated);
@@ -526,6 +549,7 @@ impl Program {
         (self.sends)(worker).into()
     }
 
+    /// Retry single or pair sends on [`ASKED_AGAIN`] up to [`ATTEMPTS`] total attempts.
     pub fn serve(&self, asked: &Asked<'_>) -> Answer {
         let (mut tried, mut sent, mut attempts) = (Vec::new(), Vec::new(), 0u8);
         let mut pinned = 0;

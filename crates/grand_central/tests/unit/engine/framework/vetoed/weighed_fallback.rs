@@ -29,7 +29,8 @@ fn holding(row: Candidate, sessions: u16) -> Candidate {
     }
 }
 
-/// Worker 2 sits at 0.6 on both: it wins only where the scores are averaged at equal weights.
+/// Worker 2 sits at 0.6 on requests and on sessions: it wins only where the scores are averaged
+/// at equal weights.
 fn three(row: fn(u32, u32) -> Candidate) -> [Candidate; 3] {
     [
         holding(row(0, 0), 10),

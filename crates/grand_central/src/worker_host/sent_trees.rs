@@ -1,5 +1,7 @@
 //! Only the deepest matching node supplies tenants, so a stale or ineligible worker can hide
 //! another worker's shorter match.
+//! A same-address replacement queues its address too where it leaves a list or moves a fact other
+//! than its models (`Held::tell_a_list_left`).
 
 use std::{
     collections::HashMap,
@@ -92,6 +94,7 @@ impl SentTrees {
     }
 }
 
+/// Run on a thread that may block: it walks whole trees.
 pub(crate) struct Pass {
     left: Vec<TenantId>,
     trees: Vec<Arc<TokenTree>>,

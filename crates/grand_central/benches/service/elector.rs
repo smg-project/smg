@@ -34,8 +34,8 @@ use smg_grand_central::{
     },
 };
 
-/// It takes a lease that a leader released: a take of a lease that no record held leads one renew
-/// deadline later by the clock.
+/// It takes a lease that a leader released, which it leads at once; a take of a lease that no
+/// record held leads one renew deadline later by the clock.
 fn holder(mut backend: Box<dyn LeaseBackend>, identity: &str) -> Elector {
     let mut released = LeaseRecord::default();
     released.holder = String::new();

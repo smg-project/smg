@@ -1105,6 +1105,7 @@ async fn a_telling_hears_every_word_that_stood_ready_and_not_the_first_alone() {
     let task = running(&engine).await;
     assert_eq!(steps_of(&engine, &told_since(&heard)), [(id(0), 1)]);
 
+    // Repeat: select! takes the membership word or the publication first at random.
     for round in 0..16 {
         let three = [1, 2, 3].map(|nth| 3 * round + nth);
         for at in three {
@@ -1286,6 +1287,7 @@ async fn tell_loads_applies_incremental_deltas_coalescing_gaps_and_new_joins() {
     workers[4] = replacement;
 
     let t4 = t3 + Duration::from_millis(10);
+    // Ten publishes outrun the worker crate's DELTA_HISTORY (8), forcing a full scan.
     for (idx, worker) in workers.iter().enumerate().take(10) {
         monitor.apply_pushed_load(worker, 0, &WaitingSample(100 + idx as i32), t4);
         monitor.flush_pushed_for_test();

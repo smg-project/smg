@@ -75,6 +75,8 @@ impl Default for LogLimit {
     }
 }
 
+/// How to load one WebAssembly plugin; set [`Self::budget_micros`] to at least twice a call's usual
+/// time.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PluginSpec {
@@ -104,6 +106,7 @@ impl PluginSpec {
     /// 1,290 (packed) fuel per wall µs. We round down from the median to fit the loop's budget.
     pub const DEFAULT_FUEL_PER_MICRO: u64 = 1_000;
 
+    /// A plugin of `name` over `component` with every default.
     pub fn new(name: impl Into<String>, component: Vec<u8>) -> Self {
         Self {
             name: name.into(),
@@ -130,10 +133,13 @@ impl PluginSpec {
         }
     }
 
+    /// The fuel one stage call may burn, given the decision's remaining budget in microseconds.
     pub fn fuel_for(&self, request_budget_micros: u32) -> u64 {
         self.frame().fuel_for(request_budget_micros)
     }
 
+    /// The time one stage call may take, in microseconds: the plugin's budget, capped at the
+    /// decision's remaining `request_budget_micros`.
     pub fn frame_micros(&self, request_budget_micros: u32) -> u32 {
         self.frame().frame_micros(request_budget_micros)
     }

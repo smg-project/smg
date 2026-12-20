@@ -211,6 +211,8 @@ impl Booking<'_> {
 
     fn keep(self, own: Loaded<'_, '_>, later: u8, key: Key, decision: &mut Decision) {
         let pools = self.pools;
+        // A side its sessions rule keeps from the profile books on to its dispatch, which the
+        // admissions' own count takes, whatever `later` says of it.
         let hears = |side, pool| {
             let kept = pools & pool != 0 && !lease_events::stages_hear(decision, side);
             if later & pool != 0 || kept {
@@ -382,8 +384,8 @@ fn leave_unfiled(word: Charged) {
     UNFILED.set(word);
 }
 
-/// Kept under no seed because a seed is its gateway's to state: two requests of one seed on two
-/// threads would meet under it, and one would take the other's word.
+/// `word` waits with the thread, not under the seed: a seed is its gateway's to state, so two
+/// requests of one seed on two threads would meet under it, and one would take the other's word.
 pub(super) fn charged_unfiled(decision: &Decision, word: Charged) {
     let files = |pick: &Pick| pick.targets.first().is_some();
     if decision.pick().is_some_and(files) {

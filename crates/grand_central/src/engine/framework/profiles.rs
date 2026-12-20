@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::{slot, Binding, Engine, Marks, Needs, Plan, Profile, PHASES};
 
 impl Engine {
+    /// Profiles in spec order.
     pub fn profiles(&self) -> &[Arc<Profile>] {
         &self.profiles
     }
@@ -26,7 +27,7 @@ impl Engine {
             .map(Arc::as_ref)
     }
 
-    /// The validator must pass the spec index of a built binding; every profile's needs and marks
+    /// Pass only a built binding with `override: allowed`; every profile's needs and marks
     /// are then included, since the request can choose a profile the binding does not specify.
     pub(crate) fn allow_override(&mut self, at: usize) {
         let (every, _) = self.every_profile();

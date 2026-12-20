@@ -31,6 +31,7 @@ fn a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
+    // A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let (stop, stopped) = mpsc::channel();
     let looping = thread::spawn(move || {
