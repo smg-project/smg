@@ -1,5 +1,5 @@
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-use std::arch::x86_64::__m256i;
+use std::arch::x86_64::{__m256d, __m256i};
 use std::{
     f32::consts::PI as PI_F32,
     f64::consts::PI,
@@ -1264,6 +1264,12 @@ fn i128_to_f64_exact(x: i128) -> f64 {
 thread_local! {
     /// Entries of the active AVX2 limb road (`_avx2` default, `_portable` under static `+avx2`).
     static EXACT_LIMBS_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Entries of the 4-lane (`4x2`) AVX2 limb road on this thread.
+    static EXACT_LIMBS_FOUR_LANE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Fast (`|x| >= 2^66`) AVX2 `i128 -> f64` entries on this thread.
+    static EXACT_LIMBS_FAST_F64_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Cold (`|x| < 2^66`) `i128 -> f64` fallback entries on this thread.
+    static EXACT_LIMBS_COLD_F64_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1275,44 +1281,335 @@ fn recombine_4_limbs([p00, p01, p10, p11]: [i64; 4]) -> i128 {
         + (i128::from(p11) << (EXACT_TAP_BITS + EXACT_SAMPLE_BITS))
 }
 
-/// Accumulates 4 packed samples into four exact `i64` limb products (`p00, p01, p10, p11`).
+/// Accumulates 4 packed samples (one output per 64-bit lane) with broadcast tap `(vc0, vc1)`.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline]
-fn acc_limbs_2x2(acc: &mut [__m256i; 4], k: &[i64; 4], q: &[i64; 4]) {
+fn acc_limbs_4x2(acc: &mut [__m256i; 4], vc0: __m256i, vc1: __m256i, vs0: __m256i) {
     use std::arch::x86_64::{_mm256_add_epi64, _mm256_mul_epi32, _mm256_shuffle_epi32};
-    let (vc0, vs0): (__m256i, __m256i) = (bytemuck::must_cast(*k), bytemuck::must_cast(*q));
-    // `0xf5` copies each odd `i32` limb into its paired even lane for `vpmuldq`.
-    let (vc1, vs1) = (
-        _mm256_shuffle_epi32::<0xf5>(vc0),
-        _mm256_shuffle_epi32::<0xf5>(vs0),
-    );
+    // `0xf5` copies each odd `i32` limb (`s1`) into its paired even lane for `vpmuldq`.
+    let vs1 = _mm256_shuffle_epi32::<0xf5>(vs0);
     acc[0] = _mm256_add_epi64(acc[0], _mm256_mul_epi32(vc0, vs0));
     acc[1] = _mm256_add_epi64(acc[1], _mm256_mul_epi32(vc0, vs1));
     acc[2] = _mm256_add_epi64(acc[2], _mm256_mul_epi32(vc1, vs0));
     acc[3] = _mm256_add_epi64(acc[3], _mm256_mul_epi32(vc1, vs1));
 }
 
-/// Horizontally sums `(p00, p01, p10, p11)` (`|p| <= 2^63 - 2^32`) into one exact `i128`.
+/// Cold exact `i128` -> `f64` fallback for lanes with `|x| < 2^66` (`hi in -4..=3`).
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cold]
+#[inline(never)]
+fn i128x4_to_f64x4_cold(lo: [u64; 4], hi: [i64; 4]) -> [f64; 4] {
+    #[cfg(test)]
+    EXACT_LIMBS_COLD_F64_ENTRIES.with(|count| count.set(count.get() + 1));
+    std::array::from_fn(|i| i128_to_f64_exact((i128::from(hi[i]) << 64) | i128::from(lo[i])))
+}
+
+/// Recombines 4 independent outputs in `(p00, p01, p10, p11)` lanes to exact `(lo, hi)` vectors.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline]
-fn recombine_limbs_2x2(acc: [__m256i; 4]) -> i128 {
+fn recombine_limbs_4_vec_avx2(acc: [__m256i; 4]) -> (__m256i, __m256i) {
     use std::arch::x86_64::{
-        _mm256_add_epi64 as add64, _mm256_castsi256_si128 as lo128,
-        _mm256_extracti128_si256 as hi128, _mm256_unpackhi_epi64 as uhi,
-        _mm256_unpacklo_epi64 as ulo, _mm_add_epi64 as add128,
+        _mm256_add_epi64 as add64, _mm256_and_si256 as and, _mm256_or_si256 as or,
+        _mm256_set1_epi64x as s1, _mm256_slli_epi64 as shl, _mm256_srli_epi64 as shr,
+        _mm256_sub_epi64 as sub64, _mm256_xor_si256 as xor,
     };
-    let (t0, t1) = (
-        add64(ulo(acc[0], acc[1]), uhi(acc[0], acc[1])),
-        add64(ulo(acc[2], acc[3]), uhi(acc[2], acc[3])),
+    const BIAS_HI: i64 = 1_i64 + (1_i64 << 19) + (1_i64 << 30) + (1_i64 << 50);
+    let (sign, m31, m20, m13) = (s1(i64::MIN), s1(0x7fff_ffff), s1(0x000f_ffff), s1(0x1fff));
+    let (u00, u01) = (xor(acc[0], sign), xor(acc[1], sign));
+    let (u10, u11) = (xor(acc[2], sign), xor(acc[3], sign));
+    let s0 = add64(and(u00, m31), shl::<20>(and(u01, s1(0x07ff))));
+    let s1v = add64(
+        add64(and(shr::<31>(u00), m20), and(shr::<11>(u01), m20)),
+        add64(and(u10, m20), shr::<31>(s0)),
     );
-    let [p00, p01]: [i64; 2] = bytemuck::must_cast(add128(lo128(t0), hi128::<1>(t0)));
-    let [p10, p11]: [i64; 2] = bytemuck::must_cast(add128(lo128(t1), hi128::<1>(t1)));
-    recombine_4_limbs([p00, p01, p10, p11])
+    let s2 = add64(
+        add64(shr::<51>(u00), and(shr::<31>(u01), m13)),
+        add64(
+            add64(and(shr::<20>(u10), m13), and(u11, m13)),
+            shr::<20>(s1v),
+        ),
+    );
+    let lo_s = or(
+        and(s0, m31),
+        or(shl::<31>(and(s1v, m20)), shl::<51>(and(s2, m13))),
+    );
+    let hi_s = add64(
+        add64(shr::<44>(u01), shr::<33>(u10)),
+        add64(shr::<13>(u11), shr::<13>(s2)),
+    );
+    (
+        xor(lo_s, sign),
+        add64(sub64(hi_s, s1(BIAS_HI)), shr::<63>(lo_s)),
+    )
 }
 
-/// Exact AVX2 `2x2` `vpmuldq` limb convolution over 4-tap-padded phases (2 blocks at a time).
+/// Converts 4 recombined limb outputs (`p00..p11`) into 4 exact `f64`s (`x as f64`).
+/// When every lane has `|x| >= 2^66` (`hi >= 4 || hi <= -5`), bit-12 sticky collapse makes
+/// `hi * 2^64 + lo_sticky52 * 2^12` bit-exact via one `vaddpd`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn limbs_to_f64x4_avx2(p00: __m256i, p01: __m256i, p10: __m256i, p11: __m256i) -> __m256d {
+    use std::arch::x86_64::{
+        _mm256_add_epi64 as add64, _mm256_add_pd, _mm256_and_si256, _mm256_andnot_si256,
+        _mm256_castsi256_pd as to_pd, _mm256_cmpeq_epi64, _mm256_or_si256,
+        _mm256_set1_epi64x as s1, _mm256_setzero_si256, _mm256_srli_epi64, _mm256_sub_pd,
+        _mm256_testz_si256,
+    };
+    let (lo_v, hi_v) = recombine_limbs_4_vec_avx2([p00, p01, p10, p11]);
+    let zero = _mm256_setzero_si256();
+    let small = _mm256_cmpeq_epi64(_mm256_andnot_si256(s1(7), add64(hi_v, s1(4))), zero);
+    if _mm256_testz_si256(small, small) != 0 {
+        #[cfg(test)]
+        EXACT_LIMBS_FAST_F64_ENTRIES.with(|count| count.set(count.get() + 1));
+        let (mh, ml) = (
+            s1(0x4738_0000_0000_0000_u64 as i64),
+            s1(0x43f0_0000_0000_0000_u64 as i64),
+        );
+        let hi_f64 = _mm256_sub_pd(to_pd(add64(hi_v, mh)), to_pd(mh));
+        let sticky = _mm256_andnot_si256(
+            _mm256_cmpeq_epi64(_mm256_and_si256(lo_v, s1(0x0fff)), zero),
+            s1(1),
+        );
+        let lo52 = _mm256_or_si256(_mm256_srli_epi64::<12>(lo_v), sticky);
+        let lo_f64 = _mm256_sub_pd(to_pd(_mm256_or_si256(lo52, ml)), to_pd(ml));
+        _mm256_add_pd(hi_f64, lo_f64)
+    } else {
+        bytemuck::must_cast(i128x4_to_f64x4_cold(
+            bytemuck::must_cast(lo_v),
+            bytemuck::must_cast(hi_v),
+        ))
+    }
+}
+
+/// Scales 4 exact limb outputs in AVX2 (`(x as f64 * output_scale) as f32`).
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn limbs_to_f32x4_avx2(
+    p00: __m256i,
+    p01: __m256i,
+    p10: __m256i,
+    p11: __m256i,
+    output_scale: f64,
+) -> [f32; 4] {
+    use std::arch::x86_64::{_mm256_cvtpd_ps, _mm256_mul_pd, _mm256_set1_pd};
+    bytemuck::must_cast(_mm256_cvtpd_ps(_mm256_mul_pd(
+        limbs_to_f64x4_avx2(p00, p01, p10, p11),
+        _mm256_set1_pd(output_scale),
+    )))
+}
+
+/// Accumulates 4 taps of one output into `[p00, p01, p10, p11]` lanes (`2x2` horizontal layout).
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn acc_limbs_2x2(acc: &mut [__m256i; 4], vc0: __m256i, vc1: __m256i, q: &[i64; 4]) {
+    use std::arch::x86_64::{_mm256_add_epi64, _mm256_mul_epi32, _mm256_shuffle_epi32};
+    let vs0: __m256i = bytemuck::must_cast(*q);
+    let vs1 = _mm256_shuffle_epi32::<0xf5>(vs0);
+    acc[0] = _mm256_add_epi64(acc[0], _mm256_mul_epi32(vc0, vs0));
+    acc[1] = _mm256_add_epi64(acc[1], _mm256_mul_epi32(vc0, vs1));
+    acc[2] = _mm256_add_epi64(acc[2], _mm256_mul_epi32(vc1, vs0));
+    acc[3] = _mm256_add_epi64(acc[3], _mm256_mul_epi32(vc1, vs1));
+}
+
+/// Horizontally sums one output's `[p00, p01, p10, p11]` 4-tap vectors into `[p00, p01, p10, p11]`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn hsum_one_output(acc: [__m256i; 4]) -> __m256i {
+    use std::arch::x86_64::{
+        _mm256_add_epi64 as add64, _mm256_permute2x128_si256 as p128,
+        _mm256_unpackhi_epi64 as hi64, _mm256_unpacklo_epi64 as lo64,
+    };
+    let (t0, t1) = (
+        add64(lo64(acc[0], acc[1]), hi64(acc[0], acc[1])),
+        add64(lo64(acc[2], acc[3]), hi64(acc[2], acc[3])),
+    );
+    add64(p128::<0x20>(t0, t1), p128::<0x31>(t0, t1))
+}
+
+/// Transposes 4 per-output `[p00, p01, p10, p11]` vectors into 4 limb-aligned output vectors.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn transpose_4x4_vecs(r0: __m256i, r1: __m256i, r2: __m256i, r3: __m256i) -> [__m256i; 4] {
+    use std::arch::x86_64::{
+        _mm256_permute2x128_si256 as p128, _mm256_unpackhi_epi64 as hi64,
+        _mm256_unpacklo_epi64 as lo64,
+    };
+    let ((a0, a1), (b0, b1)) = ((lo64(r0, r1), hi64(r0, r1)), (lo64(r2, r3), hi64(r2, r3)));
+    [
+        p128::<0x20>(a0, b0),
+        p128::<0x20>(a1, b1),
+        p128::<0x31>(a0, b0),
+        p128::<0x31>(a1, b1),
+    ]
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn dot_pair_4tap_avx2(tc: &[[i64; 4]], s0: &[[i64; 4]], s1: &[[i64; 4]]) -> (__m256i, __m256i) {
+    use std::arch::x86_64::{_mm256_setzero_si256, _mm256_shuffle_epi32};
+    let (mut a, mut p) = ([_mm256_setzero_si256(); 4], [_mm256_setzero_si256(); 4]);
+    for ((k, q0), q1) in tc.iter().zip(s0).zip(s1) {
+        let vc0: __m256i = bytemuck::must_cast(*k);
+        let vc1 = _mm256_shuffle_epi32::<0xf5>(vc0);
+        acc_limbs_2x2(&mut a, vc0, vc1, q0);
+        acc_limbs_2x2(&mut p, vc0, vc1, q1);
+    }
+    (hsum_one_output(a), hsum_one_output(p))
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn dot_one_4tap_avx2(tc: &[[i64; 4]], s0: &[[i64; 4]]) -> __m256i {
+    use std::arch::x86_64::{_mm256_setzero_si256, _mm256_shuffle_epi32};
+    let mut a = [_mm256_setzero_si256(); 4];
+    for (k, q0) in tc.iter().zip(s0) {
+        let vc0: __m256i = bytemuck::must_cast(*k);
+        acc_limbs_2x2(&mut a, vc0, _mm256_shuffle_epi32::<0xf5>(vc0), q0);
+    }
+    hsum_one_output(a)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn store_strided_4(out: &mut [f32], out_idx: usize, new_freq: usize, vals: [f32; 4]) {
+    if new_freq == 1 {
+        out[out_idx..out_idx + 4].copy_from_slice(&vals);
+    } else {
+        for (i, &v) in vals.iter().enumerate() {
+            out[out_idx + i * new_freq] = v;
+        }
+    }
+}
+
+/// Stride-1 (`orig_freq == 1`) 8-output / 4-output 4-lane AVX2 limb phase loop.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn convolve_exact_phase_stride1_avx2(
+    q_phase: &[i64],
+    phase_taps: &[i64],
+    phase_blocks: usize,
+    new_freq: usize,
+    phase_idx: usize,
+    output_scale: f64,
+    out: &mut [f32],
+) -> usize {
+    use std::arch::x86_64::{_mm256_set1_epi32, _mm256_setzero_si256};
+    let len = phase_taps.len();
+    let tap_pairs: &[[i32; 2]] = bytemuck::cast_slice(phase_taps);
+    let (mut b, mut out_idx) = (0_usize, phase_idx);
+    while b + 8 <= phase_blocks {
+        #[cfg(test)]
+        EXACT_LIMBS_FOUR_LANE_ENTRIES.with(|c| c.set(c.get() + 1));
+        let (mut a, mut p) = ([_mm256_setzero_si256(); 4], [_mm256_setzero_si256(); 4]);
+        let (qa, qb) = (&q_phase[b..b + len + 3], &q_phase[b + 4..b + len + 7]);
+        for ((&[c0, c1], wa), wb) in tap_pairs.iter().zip(qa.windows(4)).zip(qb.windows(4)) {
+            let (vc0, vc1) = (_mm256_set1_epi32(c0), _mm256_set1_epi32(c1));
+            acc_limbs_4x2(
+                &mut a,
+                vc0,
+                vc1,
+                bytemuck::must_cast([wa[0], wa[1], wa[2], wa[3]]),
+            );
+            acc_limbs_4x2(
+                &mut p,
+                vc0,
+                vc1,
+                bytemuck::must_cast([wb[0], wb[1], wb[2], wb[3]]),
+            );
+        }
+        store_strided_4(
+            out,
+            out_idx,
+            new_freq,
+            limbs_to_f32x4_avx2(a[0], a[1], a[2], a[3], output_scale),
+        );
+        store_strided_4(
+            out,
+            out_idx + 4 * new_freq,
+            new_freq,
+            limbs_to_f32x4_avx2(p[0], p[1], p[2], p[3], output_scale),
+        );
+        b += 8;
+        out_idx += 8 * new_freq;
+    }
+    while b + 4 <= phase_blocks {
+        #[cfg(test)]
+        EXACT_LIMBS_FOUR_LANE_ENTRIES.with(|c| c.set(c.get() + 1));
+        let mut a = [_mm256_setzero_si256(); 4];
+        for (&[c0, c1], wa) in tap_pairs.iter().zip(q_phase[b..b + len + 3].windows(4)) {
+            acc_limbs_4x2(
+                &mut a,
+                _mm256_set1_epi32(c0),
+                _mm256_set1_epi32(c1),
+                bytemuck::must_cast([wa[0], wa[1], wa[2], wa[3]]),
+            );
+        }
+        store_strided_4(
+            out,
+            out_idx,
+            new_freq,
+            limbs_to_f32x4_avx2(a[0], a[1], a[2], a[3], output_scale),
+        );
+        b += 4;
+        out_idx += 4 * new_freq;
+    }
+    b
+}
+
+/// General-stride 4-output AVX2 limb phase loop using zero-spill 4-tap inner pairs.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "phase loop geometry")]
+fn convolve_exact_phase_general_avx2(
+    q_phase: &[i64],
+    phase_taps: &[i64],
+    phase_blocks: usize,
+    orig_freq: usize,
+    new_freq: usize,
+    phase_idx: usize,
+    output_scale: f64,
+    out: &mut [f32],
+) -> usize {
+    let len = phase_taps.len();
+    let (tc, _) = phase_taps.as_chunks::<4>();
+    let (mut b, mut base, mut out_idx) = (0_usize, 0_usize, phase_idx);
+    while b + 4 <= phase_blocks {
+        #[cfg(test)]
+        EXACT_LIMBS_FOUR_LANE_ENTRIES.with(|c| c.set(c.get() + 1));
+        let s = |k: usize| {
+            q_phase[base + k * orig_freq..base + k * orig_freq + len]
+                .as_chunks::<4>()
+                .0
+        };
+        let (r0, r1) = dot_pair_4tap_avx2(tc, s(0), s(1));
+        let (r2, r3) = dot_pair_4tap_avx2(tc, s(2), s(3));
+        let [p00, p01, p10, p11] = transpose_4x4_vecs(r0, r1, r2, r3);
+        store_strided_4(
+            out,
+            out_idx,
+            new_freq,
+            limbs_to_f32x4_avx2(p00, p01, p10, p11, output_scale),
+        );
+        b += 4;
+        base += 4 * orig_freq;
+        out_idx += 4 * new_freq;
+    }
+    b
+}
+
+/// Exact AVX2 `4x2` `vpmuldq` limb convolution emitting 4 outputs per AVX2 vector epilogue.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 fn convolve_exact_strip_limbs_avx2(
@@ -1324,6 +1621,8 @@ fn convolve_exact_strip_limbs_avx2(
     output_scale: f64,
     out: &mut [f32],
 ) {
+    use std::arch::x86_64::_mm256_setzero_si256;
+
     #[cfg(test)]
     EXACT_LIMBS_ENTRIES.with(|count| count.set(count.get() + 1));
 
@@ -1340,30 +1639,56 @@ fn convolve_exact_strip_limbs_avx2(
         );
         assert!(len.is_multiple_of(4), "limb phases are 4-tap zero-padded");
         let q_phase = &quantized[wo..];
-        let (mut b, mut base, mut out_idx) = (0_usize, 0_usize, phase_idx);
-        let (tc, _) = taps[ts..ts + len].as_chunks::<4>();
-        while b + 2 <= phase_blocks {
+        let phase_taps = &taps[ts..ts + len];
+        let b = if orig_freq == 1 {
+            convolve_exact_phase_stride1_avx2(
+                q_phase,
+                phase_taps,
+                phase_blocks,
+                new_freq,
+                phase_idx,
+                output_scale,
+                out,
+            )
+        } else {
+            convolve_exact_phase_general_avx2(
+                q_phase,
+                phase_taps,
+                phase_blocks,
+                orig_freq,
+                new_freq,
+                phase_idx,
+                output_scale,
+                out,
+            )
+        };
+
+        let rem = phase_blocks - b;
+        if rem > 0 {
+            let base = b * orig_freq;
+            let out_idx = phase_idx + b * new_freq;
+            let (tc, _) = phase_taps.as_chunks::<4>();
+            let zero = _mm256_setzero_si256();
             let (s0, _) = q_phase[base..base + len].as_chunks::<4>();
-            let (s1, _) = q_phase[base + orig_freq..base + orig_freq + len].as_chunks::<4>();
-            let (mut a, mut p): ([__m256i; 4], [__m256i; 4]) = bytemuck::Zeroable::zeroed();
-            for ((k, q0), q1) in tc.iter().zip(s0).zip(s1) {
-                acc_limbs_2x2(&mut a, k, q0);
-                acc_limbs_2x2(&mut p, k, q1);
+            let r0 = dot_one_4tap_avx2(tc, s0);
+            let r1 = if rem > 1 {
+                let (s1, _) = q_phase[base + orig_freq..base + orig_freq + len].as_chunks::<4>();
+                dot_one_4tap_avx2(tc, s1)
+            } else {
+                zero
+            };
+            let r2 = if rem > 2 {
+                let (s2, _) =
+                    q_phase[base + 2 * orig_freq..base + 2 * orig_freq + len].as_chunks::<4>();
+                dot_one_4tap_avx2(tc, s2)
+            } else {
+                zero
+            };
+            let [p00, p01, p10, p11] = transpose_4x4_vecs(r0, r1, r2, zero);
+            let vals = limbs_to_f32x4_avx2(p00, p01, p10, p11, output_scale);
+            for (lane, &val) in vals.iter().take(rem).enumerate() {
+                out[out_idx + lane * new_freq] = val;
             }
-            out[out_idx] = (i128_to_f64_exact(recombine_limbs_2x2(a)) * output_scale) as f32;
-            out[out_idx + new_freq] =
-                (i128_to_f64_exact(recombine_limbs_2x2(p)) * output_scale) as f32;
-            b += 2;
-            base += 2 * orig_freq;
-            out_idx += 2 * new_freq;
-        }
-        if b < phase_blocks {
-            let (s, _) = q_phase[base..base + len].as_chunks::<4>();
-            let mut a: [__m256i; 4] = bytemuck::Zeroable::zeroed();
-            for (k, q) in tc.iter().zip(s) {
-                acc_limbs_2x2(&mut a, k, q);
-            }
-            out[out_idx] = (i128_to_f64_exact(recombine_limbs_2x2(a)) * output_scale) as f32;
         }
     }
 }
