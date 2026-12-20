@@ -22,7 +22,14 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`)
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); with
+  `stream_options.include_usage: true`, chat and text completion streams (and
+  realistic or scripted `/generate`, but not canned `/generate`'s native
+  `meta_info` frame or a prefill worker's prompt-side answer) append a final
+  chunk with empty `choices` and `usage` before `[DONE]` (matching the
+  non-streaming counts, including `prompt_tokens_details.cached_tokens` in
+  realistic mode), and realistic responses carry the per-request `id` recorded
+  by `GET /admin/requests`
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
@@ -1236,7 +1243,9 @@ distribution, e2e latency, goodput at the SLO `--slo-ttft-ms` / `--slo-itl-ms`
 (default 500 ms TTFT and 50 ms per-request mean ITL; a strict variant uses the
 per-request p99), prefix reuse = cached / prompt tokens, oracle prefix reuse,
 hit-over-oracle, per-worker request and uncached-token counts, balance) and
-`requests.csv` with one row per request.
+`requests.csv` with one row per request (ending with `trace_row`, the 0-based
+index in the trace file including `--skip`, while `row` stays the 0-based index
+inside the replayed window used by `--warmup`).
 
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \
@@ -1277,6 +1286,55 @@ count `blocks = trace_input_length / 64` and set `--words-per-block` to
 python3 scripts/multiturn_trace.py --out trace.jsonl --duration-s 480 --sessions-per-s 10
 replay --trace trace.jsonl --words-per-block 64 --max-output 200 --speedup 1 --limit 0 ...
 ```
+
+### Comparing two runs (`fidelity`)
+
+The `fidelity` binary (`cargo run --release -p mock-worker --bin fidelity`)
+compares two `replay` output folders (`--reference <dir>` against
+`--candidate <dir>`) by joining their `requests.csv` files on `row` (and
+validating `trace_row`, `trace_ts_ms` and `trace_input_length` equality when
+present so runs from different traces or `--skip` windows fail with exit `2`)
+and printing one `RESULT metric=<name> value=<number> unit=<unit> noise=<number|na>`
+line per measure on stdout (row counts, dropped rows, comparability warnings
+and gate failures go to stderr):
+
+```bash
+fidelity --reference ref-out/ --candidate cand-out/ \
+  --reference-repeat ref2-out/ \
+  --max ttft_p50_rel_err=15 --max cached_tokens_mae_share=0.05
+```
+
+- **Timing** (unit `pct`, over joined rows with `status=ok` on both sides and
+  non-empty cells): `ttft_p50_rel_err`, `ttft_p90_rel_err`, `ttft_p99_rel_err`,
+  `ttft_mape`, `itl_mean_p50_rel_err`, `itl_mean_p90_rel_err`,
+  `itl_mean_p99_rel_err`, `itl_mean_mape`, `latency_p50_rel_err`,
+  `latency_p90_rel_err`, `latency_p99_rel_err`, `latency_mape`. Percentile
+  relative errors keep their sign, `(cand - ref) / ref * 100` (positive:
+  candidate is slower than reference; negative: faster); `*_mape` is the mean of
+  absolute per-row percentage errors (printing `na` if any row pairs a zero
+  reference timing with a non-zero candidate timing).
+- **Cache** (unit `ratio`, over both-ok joined rows): `cached_tokens_mae_share`
+  (mean `|cand - ref| / ref_prompt_tokens`) and `prefix_reuse_diff`
+  (`|cand_reuse - ref_reuse|` over aggregate `sum(cached) / sum(prompt)`).
+- **Mismatch** (unit `ratio`, `0` is full agreement): `prompt_tokens_mismatch`
+  and `completion_tokens_mismatch` (share of both-ok joined rows with differing
+  counts; `prompt_tokens=0` on an `ok` row counts as missing, and any prompt
+  mismatch or missing count warns on stderr for both candidate and repeat
+  because timing comparisons are then unsound), and `status_mismatch` (share of
+  all joined rows disagreeing on `status == "ok"` vs failure).
+- **Noise floor**: `--reference-repeat <dir>` runs the same measures between
+  the reference and its repeat, scoping each measure to the exact rows that
+  measure used on `--candidate` (printing `noise=na` for a measure if the
+  repeat is missing, failed, or left empty any of those rows, or when omitted)
+  and prints their absolute values as `noise=`. Every measure is zero at
+  perfection, so a candidate with `|value| <= noise` is within run-to-run
+  variance and not a real fidelity gap; investigate measures clearly above
+  `noise`.
+- **Exit codes**: `--max <metric>=<value>` (repeatable) bounds `|value|` and
+  exits `1` after printing every `RESULT` line if any named measure exceeds its
+  bound or is `na`. An unknown metric name, unreadable/malformed CSV, empty
+  join, or mismatched `trace_row`/`trace_ts_ms`/`trace_input_length` across
+  joined rows exits `2`.
 
 ### Long runs
 

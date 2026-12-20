@@ -1,10 +1,20 @@
+#[cfg(feature = "in-process")]
+use std::cell::RefCell;
 use std::sync::Arc;
 #[cfg(feature = "in-process")]
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock, Weak,
+};
 
 #[cfg(feature = "in-process")]
+use rustc_hash::FxHashMap;
+#[cfg(feature = "in-process")]
 use smg_worker::runtime::PoolRoutingSummary;
-use smg_worker::{identity::basic::Worker, registry::Generation};
+use smg_worker::{
+    identity::basic::Worker,
+    registry::{Generation, PublishedModelAlias},
+};
 
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
@@ -12,10 +22,9 @@ use super::reach::{ListReach, Reach};
 use crate::engine::{FixedFacts, LentList, ListCell, Role};
 
 /// The registry constructs a generation under its guard: take no lock there. With `in-process`
-/// the worker crate builds each role's routing summary there without blocking
-/// ([`PoolRoutingSummary::by_worker_type`]); cutting lists, facts and reach waits for first use.
-/// Each list keeps its own cell for the generation's lifetime. Membership changes publish a new
-/// generation with empty cells; [`Generation::again`] shares the summaries and an initialized cut.
+/// the worker crate builds role summaries without blocking, and [`Members::of`] cuts lists, facts
+/// and reach before publication from row data staged on the writer thread (lazy fallback for stray
+/// writes and [`Members::of_fleet`]). [`Generation::again`] shares summaries and an initialized cut.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
@@ -34,8 +43,8 @@ struct ByRole {
     cells: [ListCell; 4],
 }
 
-impl Generation for Members {
-    fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+impl Members {
+    fn uninitialized(members: Arc<[Arc<dyn Worker>]>) -> Self {
         #[cfg(feature = "in-process")]
         let summaries = PoolRoutingSummary::by_worker_type(&members, |worker_type| {
             place(Role::from(worker_type))
@@ -47,6 +56,24 @@ impl Generation for Members {
             #[cfg(feature = "in-process")]
             by_role: OnceLock::new(),
         }
+    }
+}
+
+impl Generation for Members {
+    fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+        let this = Self::uninitialized(members);
+        #[cfg(feature = "in-process")]
+        if let Some(stated) = staged_for(&this.members) {
+            let _ = this.by_role.set(this.with_cells(this.cut(&stated)));
+        }
+        this
+    }
+
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        _: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self> {
+        Some(Self::uninitialized(Arc::clone(members)))
     }
 
     fn again(&self) -> Self {
@@ -63,9 +90,85 @@ impl Generation for Members {
         }
     }
 
+    fn again_fleet(&self, _: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
+        None
+    }
+
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
         &self.members
     }
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Default)]
+pub(super) struct Staged {
+    pub(super) by_object: FxHashMap<usize, (Weak<dyn Worker>, Stated)>,
+    unstated: u64,
+}
+
+#[cfg(feature = "in-process")]
+thread_local! {
+    static STAGED: RefCell<Option<Staged>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "in-process")]
+pub(super) struct StagedGuard<'a>(
+    parking_lot::MutexGuard<'a, Staged>,
+    &'a AtomicU64,
+    Option<Staged>,
+);
+
+#[cfg(feature = "in-process")]
+pub(super) fn enter_staged<'a>(
+    staged: &'a parking_lot::Mutex<Staged>,
+    unstated: &'a AtomicU64,
+    remove: Option<usize>,
+    insert: Option<(&Arc<dyn Worker>, Stated)>,
+) -> StagedGuard<'a> {
+    let mut guard = staged.lock();
+    if let Some(ptr) = remove {
+        guard.by_object.remove(&ptr);
+    }
+    if let Some((object, stated)) = insert {
+        let key = Arc::as_ptr(object).cast::<()>().addr();
+        guard
+            .by_object
+            .insert(key, (Arc::downgrade(object), stated));
+    }
+    let prev = STAGED.with(|s| s.replace(Some(std::mem::take(&mut *guard))));
+    StagedGuard(guard, unstated, prev)
+}
+
+#[cfg(feature = "in-process")]
+impl Drop for StagedGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut ret) = STAGED.with(|s| s.replace(self.2.take())) {
+            let missed = std::mem::take(&mut ret.unstated);
+            *self.0 = ret;
+            if missed > 0 {
+                self.1.fetch_add(missed, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+fn staged_for(members: &[Arc<dyn Worker>]) -> Option<Box<[Option<Stated>]>> {
+    STAGED.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let staged = borrow.as_mut()?;
+        let lookup = |member: &Arc<dyn Worker>| {
+            let ptr = Arc::as_ptr(member).cast::<()>();
+            let found = staged
+                .by_object
+                .get(&ptr.addr())
+                .filter(|(w, _)| w.strong_count() > 0 && std::ptr::eq(w.as_ptr().cast(), ptr))
+                .map(|(_, s)| *s);
+            staged.unstated += u64::from(found.is_none());
+            found
+        };
+        Some(members.iter().map(lookup).collect())
+    })
 }
 
 #[cfg(feature = "in-process")]
@@ -170,6 +273,11 @@ impl Members {
             Arc::new(MembersRing::over(lists, before().as_deref()))
         };
         by_role.cut.ring.get_or_init(laid)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cut(&self) -> bool {
+        self.by_role.get().is_some()
     }
 
     /// Check the count in every build. A short zip would silently omit workers.

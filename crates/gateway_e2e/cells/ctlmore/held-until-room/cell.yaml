@@ -13,7 +13,7 @@ gateway:
   args: [--grand-central-answer-wait-ms, "50"]
 
 workers:
-  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  # The prefill gives the first output token; each later one takes a 250 ms decode pass.
   - name: a
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
@@ -36,8 +36,8 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 0
-  # 16 passes of 250 ms: this request runs 4 seconds, and fills the load
-  # limit while it runs.
+  # 15 decode passes of 250 ms after prefill: this request runs about 3.75 s,
+  # and fills the load limit while it runs.
   - send:
       as: ahead
       open: true
@@ -48,10 +48,10 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 1
-  # One output token: placed at once, it is answered in one pass.
+  # Two output tokens: one 250 ms decode pass after prefill.
   - send:
       as: behind
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
 
 expect:
   - answers:
