@@ -324,7 +324,7 @@ mod tests {
 {%- else -%}{%- for p in content -%}{%- if p['type'] == 'text' -%}{{- p['text'] -}}{%- endif -%}{%- endfor -%}
 {%- endif -%}
 {%- endmacro -%}
-{{- '<|im_start|>system\nDate: ' + strftime_now('%Y-%m-%d') + '<|im_end|>\n' -}}
+{{- '<|im_start|>system\nAt: ' + strftime_now('%Y-%m-%d %H:%M:%S.%f') + '<|im_end|>\n' -}}
 {%- for m in messages -%}
 {{- '<|im_start|>' + m.role + '\n' -}}
 {%- if m.role == 'assistant' -%}
@@ -439,6 +439,147 @@ mod tests {
                 .as_ref()
                 .is_err_and(|e| e.to_string().contains("reasoning_content")),
             "{refused:?}"
+        );
+    }
+
+    const PREFIX_OVERLAP_CALLS: &str = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{{- '<|im_start|>assistant\n[lookup()]CONTINUE_FINAL_MESSAGE_TAG <|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    const DROPS_TEXT_BESIDE_CALLS: &str = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{{- '<|im_start|>assistant\n<call>' + m.tool_calls[0].function.name + '</call>CONTINUE_FINAL_MESSAGE_TAG <|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    const REQUIRES_TOOL_CALLS: &str = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}
+{%- if m.tool_calls is not defined -%}{{ raise_exception('tool_calls required') }}{%- endif -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<|tool_call_start|>[' + m.tool_calls[0].function.name + '()]<|tool_call_end|>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    const PROBE_RENDER_ERROR: &str = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}
+{%- if 'CONTINUE_FINAL_MESSAGE_BOUNDARY' in m.content -%}{{ raise_exception('probe rejected') }}{%- endif -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.tool_calls is defined and m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{%- if m.tool_calls is defined -%}{{- '<call>' + m.tool_calls[0].function.name + '</call>' -}}{%- endif -%}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    #[test]
+    fn rejects_prefix_overlap_and_dropped_text_beside_calls() {
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": {}}
+        });
+        let overlap_with_reasoning = chat(json!({
+            "content": "[",
+            "reasoning_content": "plan",
+            "tool_calls": [call]
+        }));
+        let refused = render(
+            PREFIX_OVERLAP_CALLS,
+            &overlap_with_reasoning,
+            false,
+            true,
+            None,
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("reasoning_content")),
+            "{refused:?}"
+        );
+
+        let overlap = chat(json!({"content": "[", "tool_calls": [call]}));
+        assert_eq!(
+            continue_final(PREFIX_OVERLAP_CALLS, &overlap),
+            prompt_then_text(PREFIX_OVERLAP_CALLS, &overlap, "[")
+        );
+
+        let dropped = chat(json!({"content": "Checking now.", "tool_calls": [call]}));
+        assert_eq!(
+            continue_final(DROPS_TEXT_BESIDE_CALLS, &dropped),
+            prompt_then_text(DROPS_TEXT_BESIDE_CALLS, &dropped, "Checking now.")
+        );
+    }
+
+    #[test]
+    fn keeps_calls_when_template_requires_tool_calls_and_propagates_probe_errors() {
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": {}}
+        });
+        let dir = TempDir::new().unwrap();
+        let tokenizer_path = dir.path().join("tokenizer.json");
+        let template_path = dir.path().join("chat_template.jinja");
+        fs::write(
+            &tokenizer_path,
+            r#"{"version": "1.0", "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}}"#,
+        )
+        .unwrap();
+        fs::write(&template_path, REQUIRES_TOOL_CALLS).unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file_with_chat_template(
+            tokenizer_path.to_str().unwrap(),
+            template_path.to_str(),
+        )
+        .unwrap();
+        let messages = chat(json!({"content": "Checking now. ", "tool_calls": [call]}));
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding(
+                &messages,
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(rendered.continued_final_message);
+        assert_eq!(
+            rendered.text,
+            "<|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\nChecking now. <|tool_call_start|>[get_weather()]<|tool_call_end|>"
+        );
+
+        let probe_err = render(PROBE_RENDER_ERROR, &messages, false, true, None);
+        assert!(
+            probe_err
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("probe rejected")),
+            "{probe_err:?}"
         );
     }
 }
