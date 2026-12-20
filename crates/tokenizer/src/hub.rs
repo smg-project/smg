@@ -92,11 +92,8 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
 /// repository listing so Python modules can be fetched only when needed.
 pub(crate) struct TokenizerSnapshot {
     pub(crate) dir: PathBuf,
-    /// Pinned Hub commit SHA (`info.sha`).
     pub(crate) revision: String,
-    /// Relative POSIX directory inside the snapshot root where `config.json`
-    /// lives (`Some("")` for the repo root, `Some(subdir)` for a config beside
-    /// a nested tokenizer directory, `None` when neither ships `config.json`).
+    /// Relative POSIX directory of `config.json` inside the snapshot root (`Some("")` = root).
     pub(crate) config_subdir: Option<String>,
     repo: ApiRepo,
     files: Vec<Siblings>,
@@ -196,10 +193,8 @@ async fn snapshot_from(
         info.siblings.iter().any(|file| file.rfilename == rfilename)
             || disk_root.is_some_and(|root| cached_file(root, &rfilename).is_some())
     };
-    // For `config.json`, prefer the copy adjacent to a nested tokenizer
-    // directory and fall back to the repository root so a root model config is
-    // never hidden. For `generation_config.json`, EOS loaders read only the
-    // selected tokenizer directory (`subdir`), so fetch it only from `subdir`.
+    // Prefer `config.json` beside a nested tokenizer and fall back to root. Fetch
+    // `generation_config.json` only from `subdir`, as EOS loaders read only that directory.
     let config_files: Vec<String> = CONFIG_FILES
         .into_iter()
         .map(|file| {
@@ -248,16 +243,15 @@ async fn snapshot_from(
         }
     }
 
-    // The config files the loaders read beside the selected tokenizer directory
-    // (or at the repository root when no adjacent config exists): the model
-    // type of the pipeline rule, the EOS ids. A repository shipped as its
-    // tokenizer files alone has neither (the Hub answers 404), and the loaders
-    // take a missing file as absent. A size request that failed for any other
-    // cause has already refused the snapshot in `hold_to_bounds`, so this loop
-    // logs only a failure of the fetch itself, and a tokenizer loaded as if
-    // the file were absent can be traced to that fetch. Downloaded separately
-    // by name to avoid matching unrelated nested files like 1_Pooling/config.json
-    // that would break cache_dir resolution.
+    // The config files the loaders read beside the tokenizer (the model type
+    // of the pipeline rule, the EOS ids). A repository shipped as its
+    // tokenizer files alone has neither (the Hub answers 404), and the
+    // loaders take a missing file as absent. A size request that failed for
+    // any other cause has already refused the snapshot in `hold_to_bounds`,
+    // so this loop logs only a failure of the fetch itself, and a tokenizer
+    // loaded as if the file were absent can be traced to that fetch.
+    // Downloaded separately by name to avoid matching nested files like
+    // 1_Pooling/config.json that would break cache_dir resolution.
     for config_file in &config_files {
         if let Err(error) = snapshot_file(&repo, cache_dir.as_deref(), config_file).await {
             if !is_absent(&error) {
@@ -294,7 +288,6 @@ async fn snapshot_from(
     })
 }
 
-/// Hub `rfilename` for a file adjacent to `subdir` (`""` for the snapshot root).
 fn adjacent_rfilename(subdir: &str, filename: &str) -> String {
     if subdir.is_empty() {
         filename.to_string()
@@ -303,11 +296,10 @@ fn adjacent_rfilename(subdir: &str, filename: &str) -> String {
     }
 }
 
-/// Relative POSIX subfolder inside the snapshot root selected for this load
-/// (`""` for the root). A load with [`Readings::Released`] whose root holds
-/// neither `tokenizer.json` nor `tokenizer_config.json` reads the folder of
-/// the first listed file that is not a chat template instead (the folder above
-/// it where that one is `original`).
+/// Relative POSIX subfolder inside the snapshot root that this load reads (`""` for the root).
+/// Under [`Readings::Released`], when the root holds neither `tokenizer.json` nor
+/// `tokenizer_config.json`, it is the folder of the first listed file that is not a chat template
+/// (the folder above it when that folder is `original`).
 fn tokenizer_subdir<'a>(
     cached_root: Option<&Path>,
     listed: impl IntoIterator<Item = &'a str>,
@@ -910,11 +902,8 @@ mod tests {
         assert_eq!(hub.file_requests.load(ordering), 0);
     }
 
-    /// A nested checkpoint (`tokenizer/tekken.json` beside `tokenizer/config.json`)
-    /// under `Readings::Released` checks the listing relative to the selected
-    /// tokenizer directory and fetches `tokenizer/config.json` at the pinned
-    /// commit SHA, so cold and warm caches agree on `ships_config_json` and keep
-    /// `config.json` on disk beside `tekken.json`.
+    /// Nested tokenizer dirs resolve adjacent configs at the pinned commit, fall back to root for
+    /// `config.json` only, and agree across cold and warm caches.
     #[tokio::test]
     async fn a_nested_tokenizer_dir_checks_and_fetches_its_adjacent_config_on_cold_and_warm_caches()
     {
@@ -984,9 +973,7 @@ mod tests {
             (endpoint, file_requests)
         };
 
-        // 1. Nested tokenizer/tekken.json beside tokenizer/config.json:
-        // cold cache fetches both at the pinned revision and reports
-        // config_subdir == Some("tokenizer"); warm cache reuses both and agrees.
+        // 1. Adjacent `tokenizer/config.json`: cold fetches both; warm reuses both.
         let (endpoint, file_requests) = start_hub(vec![
             ("tokenizer/tekken.json", br#"{"vocab":[]}"#),
             ("tokenizer/config.json", br#"{"model_type":"mistral3"}"#),
@@ -1047,11 +1034,7 @@ mod tests {
             "warm cache reuses cached nested tokenizer and adjacent config"
         );
 
-        // 2. Nested tokenizer/tekken.json with root config.json AND adjacent
-        // tokenizer/generation_config.json (no tokenizer/config.json): falls
-        // back to root config.json while still fetching adjacent
-        // tokenizer/generation_config.json beside the vocabulary on cold cache
-        // and reusing both on warm cache.
+        // 2. Root `config.json` fallback + adjacent `tokenizer/generation_config.json`.
         let (endpoint_root_cfg, root_requests) = start_hub(vec![
             ("tokenizer/tekken.json", br#"{"vocab":[]}"#),
             (
@@ -1105,8 +1088,7 @@ mod tests {
             "warm cache reuses nested tokenizer, adjacent generation_config and root config"
         );
 
-        // 3. Size check in `hold_to_bounds` covers adjacent
-        // `tokenizer/generation_config.json` independently of root `config.json`.
+        // 3. `hold_to_bounds` size-checks adjacent `tokenizer/generation_config.json`.
         let failing_gen = stub_hub_failing(
             &[
                 "tokenizer/tekken.json".to_string(),
@@ -1145,8 +1127,7 @@ mod tests {
             "no file fetched after failed size check"
         );
 
-        // 4. Root `generation_config.json` is never fetched or size-checked
-        // for a nested tokenizer (EOS loaders read only the nested dir).
+        // 4. Root `generation_config.json` is ignored for a nested tokenizer.
         let (endpoint_root_gen, _) = start_hub(vec![
             ("tokenizer/tekken.json", br#"{"vocab":[]}"#),
             ("tokenizer/config.json", br#"{"model_type":"mistral3"}"#),
@@ -1175,9 +1156,7 @@ mod tests {
             "absent adjacent generation_config.json stays absent"
         );
 
-        // 5. Nested tokenizer/tekken.json with neither adjacent nor root
-        // config.json (even when another unrelated subfolder has config.json):
-        // config_subdir == None.
+        // 5. Unrelated `other/config.json` yields `config_subdir == None`.
         let (endpoint_no_cfg, _) = start_hub(vec![
             ("tokenizer/tekken.json", br#"{"vocab":[]}"#),
             ("other/config.json", br#"{"model_type":"other"}"#),

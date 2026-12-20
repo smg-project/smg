@@ -73,9 +73,7 @@ fn with_strip_scratch<R>(need: usize, f: impl FnOnce(&mut [u8], &mut [u8], &mut 
     })
 }
 
-/// `image_processor_type` marker selecting `mistral_common.tokens.tokenizers.image`
-/// preprocessing (`round_ties_even` sizing, OpenCV `INTER_AREA` on `float32`,
-/// three-step `f32` normalization) for `tekken.json`-native checkpoints.
+/// `image_processor_type` marker selecting `mistral_common` image preprocessing (`tekken.json`).
 pub(crate) const MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE: &str = "MistralCommonImageProcessor";
 
 /// Default normalization mean values (CLIP)
@@ -90,17 +88,12 @@ const DEFAULT_LONGEST_EDGE: u32 = 1024;
 /// Default patch size
 const DEFAULT_PATCH_SIZE: u32 = 16;
 
-/// Which reference preprocessing pipeline a [`PixtralProcessor`] reproduces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PixtralBackend {
-    /// HuggingFace `PixtralImageProcessor` / `PixtralImageProcessorFast`:
-    /// `floor(dim / ratio)` sizing, torchvision antialiased `uint8` bicubic
-    /// resize, and fused byte normalization.
+    /// HF `PixtralImageProcessor`: `floor` sizing, antialiased `uint8` bicubic, fused norm.
     HuggingFace,
-    /// `mistral_common.tokens.tokenizers.image.ImageEncoder`:
-    /// `max(round_ties_even(dim / ratio), 1)` sizing, white-composited RGB,
-    /// OpenCV `INTER_AREA` resize on `float32`, and three-step `f32`
-    /// normalization `((px / 255.0) - mean) / std`.
+    /// `mistral_common` `ImageEncoder`: `round_ties_even` sizing, white-composited RGB, OpenCV
+    /// `INTER_AREA` on `float32`, and three-step `((px / 255.0) - mean) / std`.
     MistralCommon,
 }
 
@@ -111,7 +104,6 @@ enum PixtralBackend {
 /// natural resolution (up to a maximum), preserving aspect ratio.
 #[derive(Debug, Clone)]
 pub struct PixtralProcessor {
-    /// Which reference preprocessing rules this instance follows.
     backend: PixtralBackend,
     /// The box an image is fit into: the bounds of its height and its width
     max_size: (u32, u32),
@@ -123,9 +115,6 @@ pub struct PixtralProcessor {
     /// the reference's fused arithmetic; its channel block is one image plane
     /// of the batch, set per call.
     norm: PixelNorm,
-    /// Post-resize rescaling and normalization for `PixtralBackend::MistralCommon`:
-    /// honors `do_rescale`, `rescale_factor`, and `do_normalize` while keeping
-    /// the default `((px / 255.0) - mean) / std` arithmetic bit-for-bit.
     mistral_common_norm: InterAreaPixelNorm,
     /// Precomputed AVX2 `bfloat16` interleaved-RGB plane formula where it
     /// reproduces `PixelNorm::table_f32` bit-for-bit.
@@ -252,10 +241,8 @@ impl PixtralProcessor {
         }
     }
 
-    /// Refuse a patch size of zero (the output size divides by it), a box whose
-    /// patch-rounded maximum edge overflows `u32`, and — for `MistralCommon` —
-    /// any active rescaling or normalization parameters that can produce
-    /// non-finite `f32` values after area interpolation.
+    /// Refuse zero `patch_size`, rounded `max_size` overflowing `u32`, and `MistralCommon`
+    /// rescale/normalize settings that can produce non-finite `f32` values after `INTER_AREA`.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         if self.patch_size == 0 {
             return Err(TransformError::ShapeError(
@@ -314,8 +301,7 @@ impl PixtralProcessor {
                     (new_height, new_width)
                 }
                 PixtralBackend::MistralCommon => {
-                    // `mistral_common.tokens.tokenizers.image.ImageEncoder._image_to_num_tokens`:
-                    // Python's `round()` (round ties to even), clamped to at least 1 pixel.
+                    // `mistral_common` uses Python `round()` (ties-to-even), clamped to >= 1.
                     let new_height = ((height as f64 / ratio).round_ties_even() as u32).max(1);
                     let new_width = ((width as f64 / ratio).round_ties_even() as u32).max(1);
                     (new_height, new_width)
@@ -325,7 +311,6 @@ impl PixtralProcessor {
             (height, width)
         };
 
-        // Final size is ceil(dim / patch_size) * patch_size, checked against u32 overflow.
         let out_height = checked_ceil_multiple(new_height, patch_size).ok_or_else(|| {
             TransformError::ShapeError(format!(
                 "Pixtral rounded height for {new_height} with patch_size {patch_size} overflows u32"
@@ -639,9 +624,8 @@ impl PixtralProcessor {
         })
     }
 
-    /// Preprocesses images using `mistral_common.tokens.tokenizers.image`:
-    /// white-composited RGB, OpenCV `INTER_AREA` on `float32`, and three-step
-    /// `f32` normalization, padded top-left with `+0.0` for mixed-size batches.
+    /// `mistral_common` image preprocessing: white-composited RGB, `INTER_AREA` on `f32`,
+    /// three-step `f32` normalization, and `+0.0` top-left padding for mixed-size batches.
     fn preprocess_mistral_common(
         &self,
         images: &[&DynamicImage],
@@ -743,8 +727,7 @@ impl PixtralProcessor {
     }
 }
 
-/// Rounds `dim` (clamped to at least 1) up to a whole multiple of `patch`
-/// (`patch > 0`), returning `None` if the rounded dimension overflows `u32`.
+/// Rounds `dim.max(1)` up to a multiple of `patch` (`patch > 0`), or `None` on `u32` overflow.
 fn checked_ceil_multiple(dim: u32, patch: u32) -> Option<u32> {
     let tokens = (dim.max(1) - 1) / patch + 1;
     tokens.checked_mul(patch)
@@ -779,9 +762,7 @@ fn validated_wire_layout(
     Ok((plane, image_bytes, total))
 }
 
-/// Validates the element arithmetic and allocation layout of a
-/// `[batch_size, 3, height, width]` F32 tensor buffer, returning
-/// `(plane, image_len, total)` or `TransformError::ReserveRefused`.
+/// Validates `[batch_size, 3, height, width]` F32 layout, returning `(plane, image_len, total)`.
 fn validated_f32_layout(
     batch_size: usize,
     height: usize,
@@ -2107,12 +2088,6 @@ mod tests {
         assert_eq!(got, want, "non-reproducing norm keeps scalar f16 bytes");
     }
 
-    /// Unrepresentable and unallocatable F32 tensor layouts in the
-    /// `MistralCommonImageProcessor` path (such as a Tekken config with
-    /// `image_patch_size = max_image_size = 1 << 30`, requesting 12 EiB for a
-    /// 1x1 image, or `1 << 29`, hitting the fallible allocator reserve) return
-    /// `TransformError::ReserveRefused` instead of panicking, while empty images
-    /// still fail with `ShapeError`.
     #[test]
     fn mistral_common_refuses_unrepresentable_f32_layout_before_resize() {
         let img = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
@@ -2154,10 +2129,6 @@ mod tests {
         }
     }
 
-    /// `MistralCommonImageProcessor` honors `do_normalize`, `do_rescale`, and
-    /// `rescale_factor` overrides (such as worker `mm_processor_kwargs`) across
-    /// identity, exact integer downscale, and general/zoom resize paths, while
-    /// keeping the default `((px / 255.0) - mean) / std` arithmetic bit-for-bit.
     #[test]
     fn mistral_common_honors_rescale_and_normalize_overrides_while_keeping_default_bit_exact() {
         let base_config =
@@ -2301,11 +2272,6 @@ mod tests {
         }
     }
 
-    /// `MistralCommonImageProcessor` validation refuses active rescaling
-    /// factors that are non-finite or overflow `f32` over `[0, 255]` (such as
-    /// `1e39` narrowing to infinity or `2e36` overflowing at pixel 255), while
-    /// accepting finite active overrides and ignoring non-finite factors when
-    /// `do_rescale` is false.
     #[test]
     fn mistral_common_validate_rejects_non_finite_active_rescale_factors() {
         let cfg = |do_rescale: bool, rescale_factor: f64, do_normalize: bool| PreProcessorConfig {
@@ -2342,25 +2308,19 @@ mod tests {
             );
         }
 
-        // Inactive rescale_factor is ignored when do_rescale is false.
         let inactive = PixtralProcessor::from_preprocessor_config(&cfg(false, 1e39, true));
         inactive
             .validate()
             .expect("inactive rescale_factor with do_rescale=false must pass");
 
-        // Normal finite custom rescale_factor passes.
         let finite = PixtralProcessor::from_preprocessor_config(&cfg(true, 0.5, true));
         finite
             .validate()
             .expect("finite active rescale_factor must pass");
     }
 
-    /// Resizing an all-white 7×1 image to 2×1 with patch size 1 under OpenCV
-    /// `INTER_AREA` `f32` produces a sample one `f32` step above `255.0_f32`,
-    /// so `rescale_factor = f32::MAX / 255.0` with `do_normalize = false` would
-    /// overflow to `+inf`. Both `validate()` and direct `preprocess()` on the
-    /// override path must reject it with `ShapeError` instead of returning a
-    /// non-finite tensor.
+    /// 7x1 -> 2x1 white under `INTER_AREA` `f32` rounds one ULP above `255.0`, overflowing
+    /// `rescale_factor = f32::MAX / 255.0`; both `validate()` and `preprocess()` must reject it.
     #[test]
     fn mistral_common_rejects_non_finite_sample_after_area_interpolation() {
         let cfg = PreProcessorConfig {
@@ -2391,10 +2351,6 @@ mod tests {
         );
     }
 
-    /// Patch-rounded dimensions must never panic or wrap `u32`: configs whose
-    /// rounded maximum edge exceeds `u32::MAX` are refused by `validate()`, and
-    /// `get_resize_output_size` / `calculate_num_tokens` also refuse overflow
-    /// with checked arithmetic.
     #[test]
     fn pixtral_rejects_u32_overflow_in_patch_rounded_output_size() {
         let cfg = |longest_edge: u32, patch_size: u32| PreProcessorConfig {

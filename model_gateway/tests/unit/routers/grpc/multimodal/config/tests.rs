@@ -1499,12 +1499,9 @@ async fn registry_with_tokenizer_registry_skips_caching_when_evicted_mid_flight(
     assert!(app_context.multimodal_config_registry.entries.is_empty());
 }
 
-/// A local checkpoint directory that ships `tekken.json` with an `image` block
-/// and no `config.json` loads as a Mistral3/Pixtral configuration with
-/// `mistral_common` sizing; a text-only `tekken.json` caches a no-spec config
-/// that yields a path-free 400 `RequestRefusal` on the router (matching a
-/// text-only `config.json`); a malformed `tekken.json` remains an uncached
-/// `DeploymentFault`; and an existing `config.json` keeps precedence.
+/// Tekken-only dirs derive Mistral3/Pixtral (`mistral_common`), text-only `tekken.json` caches a
+/// no-spec 400 refusal, malformed `tekken.json` stays an uncached 500 `DeploymentFault`, and
+/// `config.json` keeps precedence.
 #[tokio::test]
 async fn get_or_load_derives_mistral3_config_from_tekken_json_when_config_json_is_absent() {
     use llm_multimodal::{MediaContentPart, ModelMetadata};
@@ -1560,8 +1557,6 @@ async fn get_or_load_derives_mistral3_config_from_tekken_json_when_config_json_i
     // 1541x29 distinguishes mistral_common `round()` (55x2 = 110 tokens) from HF `floor()` (55x1 = 55).
     assert_eq!(image_proc.calculate_num_tokens(1541, 29).unwrap(), 110);
 
-    // Text-only tekken.json (no `image` block) caches a no-spec config and
-    // refuses image requests on the router with a path-free 400 RequestRefusal.
     let text_only = TempDir::new().unwrap();
     let text_only_tekken = text_only.path().join("tekken.json");
     fs::write(
@@ -1583,7 +1578,6 @@ async fn get_or_load_derives_mistral3_config_from_tekken_json_when_config_json_i
             .is_none(),
         "text-only tekken.json must match no multimodal spec"
     );
-    // Removing the file proves the second call is served from the cache.
     fs::remove_file(&text_only_tekken).unwrap();
     let cached_text = registry
         .get_or_load("tok-text-only", text_only.path().to_str().unwrap())
@@ -1632,8 +1626,6 @@ async fn get_or_load_derives_mistral3_config_from_tekken_json_when_config_json_i
         "refusal message must stay path-free: {refusal_text}"
     );
 
-    // Malformed tekken.json (invalid JSON or zero image field) remains an
-    // uncached DeploymentFault (500).
     for (id, body) in [
         ("tok-bad-json", "{ not json"),
         (
@@ -1657,7 +1649,6 @@ async fn get_or_load_derives_mistral3_config_from_tekken_json_when_config_json_i
         );
     }
 
-    // When both config.json and tekken.json exist, config.json takes precedence.
     let both = TempDir::new().unwrap();
     fs::write(
         both.path().join("config.json"),

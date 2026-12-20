@@ -443,17 +443,13 @@ impl Drop for InFlightLoad<'_> {
     }
 }
 
-/// Config-resolution policy recorded during tokenizer registration for a tokenizer UUID,
-/// distinguishing an explicit factory decision from an unregistered entry.
+/// Config-resolution policy recorded at registration, separate from unregistered entries.
 #[derive(Debug, Clone)]
 enum RegisteredConfigSource {
-    /// Resolve `config.json` and optional processor configs from this pinned Hub commit and
-    /// subdirectory (`""` for the repository root).
+    /// Resolve `config.json` and processor configs from this Hub commit and `subdir` (`""` = root).
     PinnedHub { revision: String, subdir: String },
-    /// Registration reported `ModelConfigSource::ConfigJson` (a local `config.json`, which wins
-    /// over a `tekken.json` beside it), `ModelConfigSource::None`, or a worker bundle without a
-    /// preloaded multimodal config: resolve `config.json` only and never derive from a
-    /// `tekken.json`.
+    /// Resolve `config.json` only and never derive from `tekken.json` (`ConfigJson`, `None`, or a
+    /// worker bundle without a preloaded multimodal config).
     ConfigJsonOnly,
 }
 
@@ -512,9 +508,7 @@ impl MultimodalConfigRegistry {
         );
     }
 
-    /// Record the pinned Hub commit and subdirectory (`""` for the repository root) where
-    /// `config.json` and processor configs live for `tokenizer_id`, so lazy loading resolves that
-    /// exact revision instead of `refs/main`.
+    /// Record the pinned Hub `revision` and `subdir` (`""` for root) for lazy config loading.
     pub(crate) fn register_pinned_hub_config(
         &self,
         tokenizer_id: String,
@@ -527,10 +521,7 @@ impl MultimodalConfigRegistry {
         );
     }
 
-    /// Record that `tokenizer_id` must resolve `config.json` only during lazy loading and never
-    /// derive multimodal settings from a `tekken.json` (used when registration resolved
-    /// `config.json`, a non-Tekken tokenizer, or a worker bundle without a preloaded multimodal
-    /// config).
+    /// Restrict lazy loading for `tokenizer_id` to `config.json` only (no `tekken.json` fallback).
     pub(crate) fn register_config_json_only(&self, tokenizer_id: String) {
         self.config_sources
             .insert(tokenizer_id, RegisteredConfigSource::ConfigJsonOnly);
@@ -648,11 +639,10 @@ impl MultimodalConfigRegistry {
         // its hub cache: a failure to read or parse it is the deployment's own whatever the
         // request holds, and carries the mark the preparation's stage answers by. Failures to
         // resolve the directory, above, are unmarked.
-        // Only a tokenizer registration recorded no decision for may derive from `tekken.json`.
-        let allow_tekken_fallback = !self.config_sources.contains_key(tokenizer_id);
         let model_config = Arc::new(load_multimodal_config_from_dir(
             &base_dir,
-            allow_tekken_fallback,
+            // Derive from `tekken.json` only when registration recorded no config source.
+            !self.config_sources.contains_key(tokenizer_id),
         )?);
 
         let (model_config, outcome) = load.commit(model_config);
@@ -672,10 +662,8 @@ impl MultimodalConfigRegistry {
     }
 }
 
-/// Build a Mistral3/Pixtral config from `tekken.json`'s `image` (or legacy `multimodal`) block,
-/// else a config no media spec matches (a text-only checkpoint, refused like a text-only
-/// `config.json` and cached so subsequent image requests do not re-resolve or re-parse
-/// `tekken.json`).
+/// Derive Mistral3/Pixtral from `tekken.json`'s `image` (or legacy `multimodal`) block, or an
+/// empty no-spec config for a text-only checkpoint so subsequent image requests hit the cache.
 pub(crate) fn multimodal_config_from_tekken(path: &Path) -> Result<MultimodalModelConfig> {
     Ok(
         match llm_multimodal::mistral3_config_from_tekken_file(path)? {
@@ -691,12 +679,9 @@ pub(crate) fn multimodal_config_from_tekken(path: &Path) -> Result<MultimodalMod
     )
 }
 
-/// Load multimodal model configuration from `base_dir`: `config.json` with optional preprocessor
-/// configs, or — when `allow_tekken_fallback` is true, `config.json` is absent, and `tekken.json`
-/// is present — a Mistral3/Pixtral configuration derived from `tekken.json`. The derived
-/// configuration takes its image processing from `tekken.json`, as `mistral_common` does: a
-/// processor config without a `config.json` beside it is not a Hugging Face checkpoint and is not
-/// read.
+/// Load `config.json` and optional processor configs from `base_dir`, or derive Mistral3/Pixtral
+/// from `tekken.json` when `allow_tekken_fallback` is true and `config.json` is absent.
+/// A processor config without `config.json` beside it is ignored; `tekken.json` owns image config.
 fn load_multimodal_config_from_dir(
     base_dir: &Path,
     allow_tekken_fallback: bool,

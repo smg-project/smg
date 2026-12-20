@@ -59,8 +59,7 @@ pub(crate) fn create_tokenizer_reading(
         .map(|(tokenizer, _)| tokenizer)
 }
 
-/// [`create_tokenizer_reading`], also returning the exact Tekken file opened
-/// when the tokenizer was loaded from a Tekken vocabulary file.
+/// [`create_tokenizer_reading`], also returning the exact Tekken file opened, if any.
 fn create_tokenizer_reading_selected(
     file_path: &str,
     chat_template_path: Option<&str>,
@@ -447,33 +446,24 @@ pub fn is_likely_openai_model(name: &str) -> bool {
 /// Where a loaded checkpoint's multimodal configuration comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelConfigSource {
-    /// A Hub checkpoint ships `config.json` at `subdir` (`""` for the
-    /// repository root, or a nested subdirectory such as `"tokenizer"`) at the
-    /// pinned commit `revision`. Lazy multimodal loading must resolve
-    /// `config.json` and processor configs from `subdir` at `revision`. A
-    /// nested `subdir` is reported whatever `revision` looks like; the caller
-    /// that needs a commit refuses one that is not.
+    /// Hub `config.json` at `subdir` (`""` for root) and `revision`. A nested `subdir` is reported
+    /// regardless of `revision` format; callers needing a commit SHA reject non-commits.
     PinnedHubConfig { revision: String, subdir: String },
-    /// A local `config.json` applies (or a Hub root `config.json` at a
-    /// revision that is not a hex commit SHA); standard resolution loads it
-    /// with precedence over `tekken.json`.
+    /// Local `config.json` (or Hub root `config.json` at a non-commit revision); wins over Tekken.
     ConfigJson,
-    /// No `config.json` applies (neither adjacent nor at the Hub root), and the
-    /// tokenizer was opened from this exact Tekken file: derive multimodal
-    /// settings from it rather than guessing a sibling filename.
+    /// Exact Tekken file opened when no `config.json` applies; derive media settings from it.
     TekkenFile(PathBuf),
-    /// Neither `config.json` nor a Tekken vocabulary file applies.
+    /// Neither `config.json` nor a Tekken file applies.
     None,
 }
 
-/// A loaded tokenizer paired with where its multimodal configuration comes from.
+/// A loaded tokenizer paired with its [`ModelConfigSource`].
 pub struct LoadedTokenizer {
     pub tokenizer: Arc<dyn traits::Tokenizer>,
     pub config_source: ModelConfigSource,
 }
 
-/// Determine the [`ModelConfigSource`] for a local tokenizer `source` path
-/// (directory or explicit file) using the same selection rules as the factory.
+/// [`ModelConfigSource`] for a local directory or file using the factory's selection rules.
 pub fn local_model_config_source(source: &str) -> ModelConfigSource {
     let path = Path::new(source);
     if path.is_dir() {
@@ -516,8 +506,7 @@ pub async fn create_tokenizer_async_with_chat_template(
     .map(|loaded| loaded.tokenizer)
 }
 
-/// [`create_tokenizer_async_with_chat_template`], also returning where the
-/// loaded checkpoint's multimodal configuration comes from.
+/// [`create_tokenizer_async_with_chat_template`], also returning [`ModelConfigSource`].
 pub async fn create_tokenizer_async_with_chat_template_and_config_source(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
@@ -547,8 +536,7 @@ pub async fn create_registered_tokenizer(
     .map(|loaded| loaded.tokenizer)
 }
 
-/// [`create_registered_tokenizer`], also returning where the loaded
-/// checkpoint's multimodal configuration comes from.
+/// [`create_registered_tokenizer`], also returning [`ModelConfigSource`].
 pub async fn create_registered_tokenizer_with_config_source(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
@@ -653,8 +641,7 @@ async fn load_tokenizer(
                     .revision
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit());
-            // The factory reports what it found; a nested subdirectory at a revision that is
-            // not a commit is the gateway's to refuse, as only its lazy media load needs one.
+            // Report nested subdirs regardless of revision; the gateway rejects non-commits.
             let config_source = match snapshot.config_subdir {
                 Some(subdir) if valid_sha || !subdir.is_empty() => {
                     ModelConfigSource::PinnedHubConfig {

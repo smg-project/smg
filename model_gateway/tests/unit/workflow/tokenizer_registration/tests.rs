@@ -2815,8 +2815,6 @@ async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserv
     assert!(warn_errors.lock().is_empty());
 }
 
-/// Build a minimal valid `tekken.json` vocabulary accepted by `TiktokenTokenizer`,
-/// optionally carrying an `image` JSON value.
 fn minimal_tekken_json(image: Option<serde_json::Value>) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -2855,10 +2853,6 @@ fn minimal_tekken_json(image: Option<serde_json::Value>) -> String {
     doc.to_string()
 }
 
-/// A worker bundle with `tekken.json` (containing an `image` block) and no
-/// `config.json` preloads a Mistral3/Pixtral multimodal config, a text-only
-/// `tekken.json` bundle preloads an empty config matching no media spec, and a
-/// malformed `image` block returns `Err` so worker failover can try another worker.
 #[test]
 fn try_load_multimodal_config_derives_mistral3_from_tekken_bundle() {
     use llm_multimodal::{ModelMetadata, ModelRegistry};
@@ -2920,13 +2914,8 @@ fn try_load_multimodal_config_derives_mistral3_from_tekken_bundle() {
     );
 }
 
-/// Because `TiktokenTokenizer` ignores `tekken.json`'s `image`/`multimodal`
-/// block, a worker bundle carrying a valid Tekken vocabulary with a malformed
-/// block (zero field or merged patch exceeding `max_image_size`) must still
-/// fail `load_tokenizer_from_bundle` so `fetch_tokenizer_from_worker` fails
-/// over to another worker instead of installing an unusable bundle. A text-only
-/// `tekken.json` bundle installs a cached no-spec config so image requests do
-/// not re-resolve an unreachable source.
+/// `TiktokenTokenizer` ignores `image`/`multimodal`, so bundle load must propagate derivation
+/// errors for failover while caching a no-spec config for text-only bundles.
 #[tokio::test]
 async fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker_failover() {
     use llm_multimodal::{ModelMetadata, ModelRegistry};
@@ -2945,8 +2934,6 @@ async fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker
     assert_eq!(cfg.config["model_type"], "mistral3");
     assert_eq!(cfg.config["vision_config"]["patch_size"], 14);
 
-    // Text-only tekken bundle caches a no-spec config via install_bundle so
-    // get_or_load never re-resolves an unreachable worker-local source.
     let text_only = bundle_of([("tekken.json", minimal_tekken_json(None))]);
     let app_context = app_context(WorkerRegistry::new());
     let installed_tok = install_bundle(
@@ -2991,8 +2978,6 @@ async fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker
         "bundle failure must surface the derivation error: {err}"
     );
 
-    // Legacy v11 `multimodal` block whose merged patch (14 * 111 = 1554)
-    // exceeds `max_image_size` (1540) must also fail bundle load.
     let mut oversized_doc: serde_json::Value =
         serde_json::from_str(&minimal_tekken_json(None)).unwrap();
     oversized_doc["config"]["version"] = serde_json::json!("v11");
@@ -3015,10 +3000,6 @@ async fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker
     );
 }
 
-/// A tekken-only checkpoint whose vocabulary loads cleanly but whose `image`
-/// block fails derivation (e.g. `image_patch_size: 0`) must propagate the
-/// failure into the worker fallback rather than publishing a tokenizer without
-/// its pinned multimodal config.
 #[tokio::test]
 async fn a_tekken_snapshot_with_malformed_image_block_fails_registration_into_worker_fallback() {
     let dir = tempfile::tempdir().unwrap();
@@ -3058,9 +3039,6 @@ async fn a_tekken_snapshot_with_malformed_image_block_fails_registration_into_wo
     );
 }
 
-/// Registering a Hub-sourced tekken-only checkpoint derives and caches its
-/// multimodal config from the tokenizer's own pinned Hub snapshot (`info.sha`),
-/// ignoring any stale `refs/main` entry and avoiding any later Hub lookup.
 #[tokio::test]
 async fn hub_tekken_tokenizer_registration_preloads_multimodal_config_from_pinned_snapshot() {
     use std::io::{Read, Write};
@@ -3129,7 +3107,6 @@ async fn hub_tekken_tokenizer_registration_preloads_multimodal_config_from_pinne
     let home = tempfile::tempdir().unwrap();
     let _env = HubEnv::set(home.path(), &endpoint).await;
 
-    // Seed a stale `refs/main` pointing to OLD_COMMIT with different image settings.
     let repo_root = home.path().join("hub/models--mistralai--tekken-pinned");
     let old_snap = repo_root.join("snapshots").join(OLD_COMMIT);
     std::fs::create_dir_all(&old_snap).unwrap();
@@ -3155,8 +3132,6 @@ async fn hub_tekken_tokenizer_registration_preloads_multimodal_config_from_pinne
     assert_eq!(cached.config["image_token_index"], 10);
 }
 
-/// Start a loopback Hub serving `files` at both `/resolve/<commit>/<name>` and
-/// `/resolve/main/<name>`, returning the endpoint URL.
 fn start_stub_hub_files(commit: &'static str, files: Vec<(&'static str, Vec<u8>)>) -> String {
     use std::{
         collections::HashMap,
@@ -3234,11 +3209,6 @@ fn start_stub_hub_files(commit: &'static str, files: Vec<(&'static str, Vec<u8>)
     endpoint
 }
 
-/// A Hub checkpoint that ships only `tokenizer/tekken.json` and
-/// `tokenizer/config.json` (plus optional `tokenizer/preprocessor_config.json`,
-/// no root configs) registers and resolves its multimodal config via
-/// `get_or_load` from the preserved pinned subdirectory rather than failing on
-/// root 404s.
 #[tokio::test]
 async fn nested_hub_tekken_with_adjacent_config_registers_and_resolves_via_get_or_load() {
     use std::path::Path;
@@ -3305,11 +3275,8 @@ async fn nested_hub_tekken_with_adjacent_config_registers_and_resolves_via_get_o
     );
 }
 
-/// A Hub checkpoint with root `config.json` and nested `tokenizer/tekken.json`
-/// (no `tokenizer/config.json`) retains root `config.json` precedence at the
-/// tokenizer's pinned Hub revision rather than falling back to stale `refs/main`
-/// or deriving from Tekken, and keeps adjacent `tokenizer/generation_config.json`
-/// EOS ids.
+/// Nested `tokenizer/tekken.json` with root `config.json` pins the root config revision (ignoring
+/// stale `refs/main`) and preserves adjacent `tokenizer/generation_config.json` EOS ids.
 #[tokio::test]
 async fn nested_hub_tekken_with_root_config_falls_back_to_root_config_instead_of_tekken() {
     use std::path::Path;
@@ -3345,8 +3312,6 @@ async fn nested_hub_tekken_with_root_config_falls_back_to_root_config_instead_of
     let home = tempfile::tempdir().unwrap();
     let _env = HubEnv::set(home.path(), &endpoint).await;
 
-    // Seed a stale `refs/main` pointing to STALE_COMMIT with different root
-    // config geometry (patch_size 16 vs pinned revision's 14).
     let repo_root = home.path().join("hub/models--mistralai--nested-root-cfg");
     let stale_snap = repo_root.join("snapshots").join(STALE_COMMIT);
     std::fs::create_dir_all(&stale_snap).unwrap();
@@ -3399,16 +3364,11 @@ async fn nested_hub_tekken_with_root_config_falls_back_to_root_config_instead_of
     );
 }
 
-/// Explicitly registering a Tekken file such as `tekken_240911.json` (or a
-/// non-Tekken `tokenizer.json`) derives multimodal config from that exact
-/// selected file and never opens an unselected sibling `tekken.json` — neither
-/// during registration nor during lazy `get_or_load`.
 #[tokio::test]
 async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibling() {
     use crate::routers::grpc::multimodal::DeploymentFault;
 
     let dir = tempfile::tempdir().unwrap();
-    // Unrelated malformed sibling `tekken.json` that must not be read.
     std::fs::write(
         dir.path().join("tekken.json"),
         r#"{"image": {"image_patch_size": 0, "max_image_size": 1540}}"#,
@@ -3427,7 +3387,7 @@ async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibl
 
     let app_context = app_context(WorkerRegistry::new());
     let first = registered(&app_context, request("explicit-tekken-1", &selected)).await;
-    // Register a second name over the same file to also cover the TokenizerShares hit path.
+    // Second registration covers the `TokenizerShares` hit path.
     let second = registered(&app_context, request("explicit-tekken-2", &selected)).await;
 
     for entry in [&first, &second] {
@@ -3441,9 +3401,6 @@ async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibl
         assert_eq!(cached.config["spatial_merge_size"], 1);
     }
 
-    // Explicitly selecting a non-Tekken `tokenizer.json` beside the same
-    // malformed `tekken.json` succeeds AND lazy `get_or_load` takes the
-    // missing-config 400 path (LocalSourceWithoutConfig, not DeploymentFault).
     let hf_src = test_support::tokenizer_dir();
     let hf_file = dir.path().join("tokenizer.json");
     std::fs::copy(hf_src.path().join("tokenizer.json"), &hf_file).unwrap();
@@ -3471,8 +3428,6 @@ async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibl
         "malformed unselected sibling tekken.json must not cause DeploymentFault (500): {err:#}"
     );
 
-    // Even a valid sibling `tekken.json` with an `image` block must not be
-    // derived on lazy `get_or_load` for an explicit `tokenizer.json`.
     let valid_sibling_dir = tempfile::tempdir().unwrap();
     std::fs::write(
         valid_sibling_dir.path().join("tekken.json"),
@@ -3502,11 +3457,6 @@ async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibl
     assert!(!DeploymentFault::is(&err2));
 }
 
-/// When local registration rejects a Tekken file (such as a v15 checkpoint
-/// carrying only the deprecated `multimodal` block) and failover installs a
-/// non-Tekken worker bundle without a multimodal config, lazy `get_or_load`
-/// must not reopen the rejected `tekken.json` (which would turn an image
-/// request into a 500 `DeploymentFault`).
 #[tokio::test]
 async fn worker_bundle_failover_without_multimodal_config_does_not_reopen_rejected_tekken() {
     use crate::routers::grpc::multimodal::DeploymentFault;
@@ -3520,7 +3470,6 @@ async fn worker_bundle_failover_without_multimodal_config_does_not_reopen_reject
     });
     std::fs::write(rejected_dir.path().join("tekken.json"), bad_v15.to_string()).unwrap();
 
-    // Local load rejects the v15 legacy `multimodal` block, triggering worker failover.
     let local_err =
         load_from_source_with_multimodal(rejected_dir.path().to_str().unwrap(), None, None)
             .await
@@ -3531,7 +3480,6 @@ async fn worker_bundle_failover_without_multimodal_config_does_not_reopen_reject
         "expected derivation failure on legacy multimodal key, got: {local_err:#}"
     );
 
-    // Worker failover installs a tokenizer.json-only bundle (no config.json, no tekken.json).
     let hf_src = test_support::tokenizer_dir();
     let tokenizer_json = std::fs::read_to_string(hf_src.path().join("tokenizer.json")).unwrap();
     let worker_bundle = bundle_of([("tokenizer.json", tokenizer_json)]);
@@ -3547,7 +3495,6 @@ async fn worker_bundle_failover_without_multimodal_config_does_not_reopen_reject
     .await
     .expect("non-Tekken worker bundle installs cleanly");
 
-    // Lazy get_or_load resolves `config.json` only and never reopens the rejected tekken.json.
     let err = app_context
         .multimodal_config_registry
         .get_or_load("tok-failover", rejected_dir.path().to_str().unwrap())
@@ -3563,10 +3510,6 @@ async fn worker_bundle_failover_without_multimodal_config_does_not_reopen_reject
     );
 }
 
-/// A nested Hub `config.json` subdirectory at a revision that is not a commit
-/// loads in the shared factory, which reports it, and fails registration rather
-/// than dropping the subdirectory to unpinned root resolution; a flat root
-/// layout keeps working.
 #[tokio::test]
 async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_succeeds() {
     const NON_HEX_REV: &str = "release-1";
@@ -3588,7 +3531,6 @@ async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_suc
     let home = tempfile::tempdir().unwrap();
     {
         let _env = HubEnv::set(home.path(), &nested_endpoint).await;
-        // The shared factory still loads the tokenizer and reports what it found.
         let loaded = factory::create_tokenizer_async_with_chat_template_and_config_source(
             "mistralai/nested-non-hex",
             None,
@@ -3602,7 +3544,6 @@ async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_suc
                 subdir: "tokenizer".to_string(),
             }
         );
-        // Registration, which needs a commit for the lazy media load, refuses it.
         let err = load_from_source_with_multimodal("mistralai/nested-non-hex", None, None)
             .await
             .err()

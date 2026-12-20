@@ -1169,20 +1169,9 @@ enum PreloadedMultimodal {
     ConfigJsonOnly,
 }
 
-/// Load a tokenizer from a local or Hub source and prepare its multimodal
-/// config registration state:
-/// - for tekken-only checkpoints (`ModelConfigSource::TekkenFile`), derive the
-///   multimodal config from that exact opened Tekken file (propagating errors
-///   into worker fallback);
-/// - for Hub checkpoints shipping `config.json` (at the root or a nested
-///   subdirectory), carry the pinned `(revision, subdir)` so lazy `get_or_load`
-///   resolves that exact revision rather than `refs/main`; a nested
-///   subdirectory at a revision that is not a commit cannot be pinned, so it
-///   fails here and registration tries the workers;
-/// - for `ConfigJson` (a local `config.json`, which takes precedence over any
-///   sibling `tekken.json`, or a Hub root `config.json` at a revision that is
-///   not a commit) or `None`, record `ConfigJsonOnly` so lazy `get_or_load`
-///   resolves `config.json` only and never derives from a `tekken.json`.
+/// Load a tokenizer from a local or Hub source and map its `ModelConfigSource` to registration
+/// state: preload from `TekkenFile` (propagating errors to worker fallback), pin Hub configs
+/// (refusing a nested subdir on a non-commit revision), or record `ConfigJsonOnly`.
 async fn load_from_source_with_multimodal(
     source: &str,
     chat_template: Option<&str>,
@@ -1203,8 +1192,7 @@ async fn load_from_source_with_multimodal(
             ))
         }
         factory::ModelConfigSource::PinnedHubConfig { revision, subdir } => {
-            // The lazy media load reads `snapshots/<revision>/<subdir>`: a nested config at a
-            // revision that is not a commit cannot be pinned, so registration tries the workers.
+            // Lazy loading reads `snapshots/<revision>/<subdir>`, which requires a commit SHA.
             if !subdir.is_empty()
                 && (revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_hexdigit()))
             {
@@ -1374,16 +1362,9 @@ fn load_tokenizer_from_bundle(
     .map_err(|e| format!("bundle extraction/load failed: {e}"))
 }
 
-/// Preload multimodal config from an extracted tokenizer bundle: `config.json`
-/// with optional preprocessor configs, or — when `config.json` is absent — a
-/// Mistral3/Pixtral config (or no-spec empty config for a text-only checkpoint)
-/// derived from `tekken.json`.
-///
-/// Returns `Ok(None)` when the bundle ships neither `config.json` nor
-/// `tekken.json` (or `config.json` is unreadable/unparsable). Returns `Err`
-/// when `tekken.json` fails multimodal derivation (such as a malformed `image`
-/// or `multimodal` block) so `load_tokenizer_from_bundle` fails and worker
-/// failover can try another worker.
+/// Preload multimodal config from an extracted bundle (`config.json`, or `tekken.json` when
+/// `config.json` is absent). Returns `Ok(None)` when neither applies or `config.json` cannot be
+/// parsed; returns `Err` on a malformed `tekken.json` so failover tries another worker.
 fn try_load_multimodal_config(
     tokenizer_dir: &std::path::Path,
 ) -> Result<Option<MultimodalModelConfig>, String> {

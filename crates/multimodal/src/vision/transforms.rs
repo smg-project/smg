@@ -8122,19 +8122,15 @@ impl AreaAxisTaps {
     }
 }
 
-/// Per-pixel rescaling applied after OpenCV `INTER_AREA` `float32` resize.
+/// Post-resize rescaling for [`resize_inter_area_f32_rgb_into_chw`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum InterAreaRescale {
-    /// `do_rescale: false`: leave resized `f32` values unscaled in `[0.0, 255.0]`.
     None,
-    /// Default `rescale_factor == 1.0 / 255.0`: divide by `255.0_f32` directly so the
-    /// default path stays bit-for-bit identical to `mistral_common`.
+    /// Default `1.0 / 255.0`: exact `px / 255.0_f32`, bit-identical to `mistral_common`.
     Div255,
-    /// Explicit non-default `rescale_factor`: multiply by `factor`.
     Mul(f32),
 }
 
-/// Post-resize rescaling and normalization for [`resize_inter_area_f32_rgb_into_chw`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct InterAreaPixelNorm {
     pub(crate) rescale: InterAreaRescale,
@@ -8155,9 +8151,7 @@ impl InterAreaPixelNorm {
         }
     }
 
-    /// Whether active rescaling and normalization stay finite across `[0, 256]`
-    /// (allowing headroom above `255.0_f32` for `f32` area-interpolation tap
-    /// rounding, such as a 7×1 → 2×1 all-white downscale producing `255.00002`).
+    /// Finite across `[0, 256]` (headroom above `255.0` for `f32` `INTER_AREA` tap rounding).
     pub(crate) fn is_finite_over_area_range(self) -> bool {
         if let InterAreaRescale::Mul(factor) = self.rescale {
             if !factor.is_finite() || !(256.0_f32 * factor).is_finite() {
@@ -8169,16 +8163,10 @@ impl InterAreaPixelNorm {
     }
 }
 
-/// Resizes interleaved 8-bit RGB pixels with OpenCV's `cv2.INTER_AREA` on
-/// `float32` (`cv2.resize(np.array(img, dtype=np.float32), (dst_w, dst_h),
-/// interpolation=cv2.INTER_AREA)`) and writes the post-resize rescaled and
-/// normalized `f32` values directly into the three contiguous CHW planes of
-/// `dst_planes` (each `plane_len` floats long, with row stride `dst_stride`).
-/// Under [`InterAreaRescale::Div255`] and `Some((mean, std))` (the default
-/// `((px / 255.0) - mean[c]) / std[c]` path), matches
-/// `mistral_common.tokens.tokenizers.image` bit-for-bit across identity, exact
-/// integer downscale (`resizeAreaFast`), general area downscale, and zoom
-/// (`inv_scale_x > 1 || inv_scale_y > 1`).
+/// Resizes 8-bit RGB with OpenCV `cv2.INTER_AREA` on `float32` and writes rescaled/normalized
+/// `f32` values into three contiguous CHW planes (`plane_len` floats each, stride `dst_stride`).
+/// Under [`InterAreaRescale::Div255`] + `Some((mean, std))`, matches `mistral_common` bit-for-bit
+/// across identity, `resizeAreaFast`, general area downscale, and zoom.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal CHW resize-and-normalize kernel carrying source geometry, target geometry, and strided plane output"
@@ -8222,10 +8210,7 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
     let (r_plane, rest) = dst_planes.split_at_mut(plane_len);
     let (g_plane, rest) = rest.split_at_mut(plane_len);
     let b_plane = &mut rest[..plane_len];
-    // On non-default rescaling or non-finite-bounded overrides, verify that
-    // transformed samples after area interpolation remain finite. The default
-    // `Div255` + bounded normalization path skips the check and keeps its
-    // bit-exact arithmetic untouched.
+    // Verify finiteness on non-default overrides; default `Div255` skips the pass.
     let check_finite = !matches!(pixel_norm.rescale, InterAreaRescale::Div255)
         || !pixel_norm.is_finite_over_area_range();
     let check_written_finite = |r: &[f32], g: &[f32], b: &[f32]| -> Result<()> {
