@@ -4626,6 +4626,88 @@ fn open_untrimmed_http_request_id_blocks_cross_process_stopped_credit() {
 }
 
 #[test]
+fn open_untrimmed_grpc_request_id_blocks_stopped_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
+    let mk_receipt = |seq: u64, ts: u64, suffix: &str| Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq,
+        arrived_unix_ns: ts,
+        request_id: format!("dup-{suffix}"),
+        x_request_id: None,
+    };
+
+    // Single restart: s1 sent `dup` (stopped), s2 sent open `" dup"` (surviving).
+    let mut one_restart = Receipts::default();
+    one_restart.grpc = true;
+    one_restart.issue("s1", 0, None, false, Some("dup"), None);
+    one_restart.set_via("s1", 0, Some("g1"));
+    one_restart.issue("s2", 0, None, true, Some(" dup"), None);
+    one_restart.set_via("s2", 0, Some("g1"));
+    one_restart.ingest([
+        mk_receipt(1, 100, "11111111-2222-3333-4444-555555555555"),
+        mk_receipt(2, 200, "66666666-7777-8888-9999-aaaaaaaaaaaa"),
+    ]);
+    let seen_one = Seen {
+        receipts: one_restart,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: 1,
+            page: page.clone(),
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_one, bed.worker("a").unwrap(), 2),
+        "gRPC open `\" dup\"` trims to `dup` on the wire and must keep surviving gateway booking required"
+    );
+
+    // Two restarts: s1 and s2 sent `dup` (stopped), s3 sent open `" dup"` (surviving).
+    let mut two_restarts = Receipts::default();
+    two_restarts.grpc = true;
+    two_restarts.issue("s1", 0, None, false, Some("dup"), None);
+    two_restarts.set_via("s1", 0, Some("g1"));
+    two_restarts.issue("s2", 0, None, false, Some("dup"), None);
+    two_restarts.set_via("s2", 0, Some("g1"));
+    two_restarts.issue("s3", 0, None, true, Some(" dup"), None);
+    two_restarts.set_via("s3", 0, Some("g1"));
+    two_restarts.ingest([
+        mk_receipt(1, 100, "11111111-2222-3333-4444-555555555555"),
+        mk_receipt(2, 200, "66666666-7777-8888-9999-aaaaaaaaaaaa"),
+        mk_receipt(3, 300, "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"),
+    ]);
+    let seen_two = Seen {
+        receipts: two_restarts,
+        stopped_gateways: vec![
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 1,
+                sent_end: 1,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 3,
+                sent_end: 2,
+                page,
+                ..script::StoppedGateway::default()
+            },
+        ],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_two, bed.worker("a").unwrap(), 3),
+        "gRPC open `\" dup\"` must block cross-process stopped credit through wire_ok too"
+    );
+}
+
+#[test]
 fn pre_replace_rebound_send_does_not_block_post_replace_stopped_credit() {
     use crate::{
         bed::tests::set_prior_receipts,

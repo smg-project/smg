@@ -38,10 +38,12 @@ impl Sent {
         self.echoed_id.as_deref().unwrap_or(&self.id)
     }
 
-    /// The wire key this request owns: `body.rid` (even empty), else a non-empty effective ID.
+    /// The wire key this request owns: `body.rid` (even empty), else an HTTP OWS-trimmed
+    /// unechoed ID when acceptable, else a non-empty effective ID.
     pub(crate) fn wire_key(&self) -> Option<&str> {
         self.rid
             .as_deref()
+            .or_else(|| trimmed_unechoed_http_id(self))
             .or_else(|| Some(self.effective_id()).filter(|id| !id.is_empty()))
     }
 }
@@ -446,16 +448,21 @@ struct OwnerMaps<'a> {
     wire: HashMap<&'a str, Ownership>,
 }
 
+fn trimmed_unechoed_http_id(entry: &Sent) -> Option<&str> {
+    if entry.echoed_id.is_some() || is_acceptable_inbound_id(&entry.id) {
+        return None;
+    }
+    let trimmed = entry.id.trim_matches([' ', '\t']);
+    (trimmed != entry.id && is_acceptable_inbound_id(trimmed)).then_some(trimmed)
+}
+
 fn each_http_key<'a>(entry: &'a Sent, mut f: impl FnMut(&'a str)) {
     f(entry.id.as_str());
     if !is_acceptable_inbound_id(&entry.id) {
         if let Some(echoed) = entry.echoed_id.as_deref() {
             f(echoed);
-        } else {
-            let trimmed = entry.id.trim_matches([' ', '\t']);
-            if trimmed != entry.id && is_acceptable_inbound_id(trimmed) {
-                f(trimmed);
-            }
+        } else if let Some(trimmed) = trimmed_unechoed_http_id(entry) {
+            f(trimmed);
         }
     }
 }
