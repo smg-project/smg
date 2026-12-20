@@ -26,6 +26,7 @@ impl DeclaredTools {
 /// Dynamic-tool declaration on system messages (K3): tools may be declared on
 /// a system message with empty content, at any position in the conversation,
 /// with the same status as request-level tools.
+/// Mirror any serde attribute change in `chat.rs`'s `read_system_message`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct KimiSystemExt {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,9 +35,9 @@ pub struct KimiSystemExt {
 
 /// Captured so the Kimi profile can reject tools on non-system roles with a
 /// 400 instead of dropping them silently (KVV test_dynamic_tools). Capture
-/// only, as raw JSON: the rule keys on the field being set (null counts as
-/// absent), and a malformed value must not fail parsing elsewhere.
-/// The use site keeps it out of the published schema.
+/// only, as raw JSON: null counts as absent, and malformed values stay
+/// accepted elsewhere; the use site omits it from the schema. Mirror any
+/// serde attribute change in `chat.rs`'s `read_user_message`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct KimiUserExt {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,6 +46,7 @@ pub struct KimiUserExt {
 
 /// See [`KimiUserExt`]. The value rides behind a pointer: the assistant turn
 /// is the largest chat message, and the declaration is rarely there.
+/// Mirror any serde attribute change in `chat.rs`'s `read_assistant_message`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct KimiAssistantExt {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,6 +56,7 @@ pub struct KimiAssistantExt {
 /// Dynamic-tool declaration on developer messages, handled like
 /// [`KimiSystemExt`]: the OpenAI spec defines `developer` as the successor of
 /// `system`, and this crate reads the two roles the same way.
+/// Mirror any serde attribute change in `chat.rs`'s `read_developer_message`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct KimiDeveloperExt {
     #[serde(skip_serializing_if = "Option::is_none")]

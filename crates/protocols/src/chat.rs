@@ -185,12 +185,9 @@ impl AssistantReasoning {
     }
 }
 
-// Direct flat readers for `ChatMessage` variants that carry flattened extension
-// structs (`Kimi*Ext`, `AssistantReasoning`). Reading their keys directly
-// inside `crate::kind_read::ByKind::of_kind` avoids serde's
-// `FlatMapDeserializer` and `Vec<Option<(Content, Content)>>` buffering while
-// keeping `ChatMessage`'s public fields, `Serialize`, `schemars::JsonSchema`,
-// and derived `Deserialize` unchanged.
+// Flat `ByKind::of_kind` readers for `ChatMessage` variants carrying flattened
+// extensions (`Kimi*Ext`, `AssistantReasoning`), avoiding serde's `FlatMap`
+// buffering while keeping public fields, `Serialize`, schema, and derive intact.
 #[inline]
 fn read_system_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
     #[derive(Deserialize)]
@@ -377,6 +374,7 @@ fn read_developer_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMess
 /// Reads each key by its own name, with no alias between them.
 /// `deserialize_struct` names the two keys. Under `#[serde(flatten)]` serde then
 /// gives this reader only those keys; the provider extension keeps its own.
+/// Mirror any key or serde change in `read_assistant_message`.
 impl<'de> Deserialize<'de> for AssistantReasoning {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         const FIELDS: &[&str] = &["reasoning_content", "reasoning"];

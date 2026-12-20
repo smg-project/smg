@@ -799,22 +799,16 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Fitted<T> {
 /// its `Deserialize` (the enum's derive list leaves it out, so no other reader
 /// of the enum can stand beside serde's) and writes its [`ByKind`]: the kinds
 /// as serde's own variant identifier reads them, and for each variant without
-/// `#[kind_read(via = <fn>)]` a `__ByKindFields` struct of its fields with
-/// their serde attributes, read by serde's own derive, so every field rule
-/// stays serde's. On those generated variants an attribute of a field that is
-/// not serde's is left out of `__ByKindFields`; a field written
-/// `Option<Vec<T>>` with no serde attribute is read by [`fitted`]; an attribute
-/// of a field may neither stand behind `cfg_attr` nor come from another macro
-/// as a fragment, since either could hide a serde attribute; a field may not
-/// stand behind `cfg`, which `__ByKindFields` would leave out; and in a field's
-/// type the enum goes by its name, since `Self` there would mean
-/// `__ByKindFields`. A variant carrying at most one `#[kind_read(via = <fn>)]`
-/// skips `__ByKindFields` and dispatches [`ByKind::of_kind`] directly to
-/// `<fn>(rest)`, leaving field parity with the enum's derived `Deserialize`,
-/// any [`fitted`] wrapping, and field-attribute checks to `<fn>`. The enum and
-/// every variant may carry only the attributes of `@known` (plus that optional
-/// `#[kind_read(via = <fn>)]` on a variant, stripped before emitting the enum
-/// and checking `@known`).
+/// `#[kind_read(via = <fn>)]` a `__ByKindFields` struct of its fields and serde
+/// attributes. On those generated variants: non-serde field attributes are
+/// dropped; plain `Option<Vec<T>>` fields use [`fitted`]; field attributes may
+/// not hide behind `cfg_attr` or macro fragments, nor fields behind `cfg`; and
+/// field types name the enum directly (`Self` would mean `__ByKindFields`). A
+/// variant carrying `#[kind_read(via = <fn>)]` (at most one) skips that struct
+/// and dispatches [`ByKind::of_kind`] to `<fn>(rest)`, leaving field parity,
+/// [`fitted`], and attribute checks to `<fn>`. The enum and variants may carry
+/// only `@known` attributes (plus that optional `via` attribute, stripped
+/// before emitting the enum and checking `@known`).
 macro_rules! by_kind {
     (@key #[serde(tag = $key:literal)] $($more:tt)*) => { $key };
     (@key #[$($other:tt)*] $($more:tt)*) => { $crate::kind_read::by_kind!(@key $($more)*) };
@@ -896,7 +890,7 @@ macro_rules! by_kind {
         $crate::kind_read::by_kind!(@v $emeta $vis $name
             [$($ev)* $($kept)* $variant { $($body)* },]
             [$($kv)* $($kept)* $variant,]
-            [$($vcheck)* $($kept)*]
+            [$($vcheck)* [$($kept)*]]
             [$($arms)* (via $variant $reader)]
             $($more)*
         );
@@ -908,7 +902,7 @@ macro_rules! by_kind {
         $crate::kind_read::by_kind!(@v $emeta $vis $name
             [$($ev)* $($kept)* $variant { $($body)* },]
             [$($kv)* $($kept)* $variant,]
-            [$($vcheck)* $($kept)*]
+            [$($vcheck)* [$($kept)*]]
             [$($arms)* (gen $variant { $($body)* })]
             $($more)*
         );
@@ -920,7 +914,7 @@ macro_rules! by_kind {
         $crate::kind_read::by_kind!(@f ($name $variant $rest) [] [] [] $($body)*)
     };
     (@emit [$(#[$($emeta:tt)*])*] $vis:vis $name:ident
-        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$(($kind:ident $av:ident $($adata:tt)*))*]
+        [$($ev:tt)*] [$($kv:tt)*] [$([$($vcheck:tt)*])*] [$(($kind:ident $av:ident $($adata:tt)*))*]
     ) => {
         #[derive(serde::Deserialize)]
         $(#[$($emeta)*])*
@@ -930,7 +924,7 @@ macro_rules! by_kind {
 
         const _: () = {
             $crate::kind_read::by_kind!(@known $(#[$($emeta)*])*);
-            $crate::kind_read::by_kind!(@known $($vcheck)*);
+            $( $crate::kind_read::by_kind!(@known $($vcheck)*); )*
 
             // A field's type is named again inside `of_kind`, where these items
             // are in scope too: they carry names no type of a caller has.
@@ -1101,6 +1095,11 @@ mod tests {
             r#"["system","x"]"#,
             r#"["assistant","x"]"#,
             r#"["developer","x"]"#,
+            r#"{"role":"assistant","content":"a","content":"b"}"#,
+            r#"{"role":"assistant","refusal":"a","refusal":null}"#,
+            r#"{"name":"a","role":"assistant","name":"b"}"#,
+            r#"{"role":"assistant","audio":{"id":"a"},"audio":{"id":"b"}}"#,
+            r#"{"function_call":{"name":"f","arguments":"{}"},"role":"assistant","function_call":null}"#,
         ];
         let read = |message: &str, direct_road: bool| {
             let body = format!(

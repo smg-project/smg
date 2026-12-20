@@ -387,6 +387,20 @@ fn reading_a_chat_request_through_the_entry_check() {
     .expect("the body is accepted");
 }
 
+/// A chat request carrying system-message `tools`, assistant `reasoning_content`,
+/// and unknown message keys across all four `via`-read roles so a return to
+/// `#[serde(flatten)]` buffering fails CI.
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_chat_request_with_message_extensions_through_the_entry_check() {
+    entry_check_allocations::<ChatCompletionRequest>(
+        "chat-message-extensions",
+        20,
+        r#"{"model":"m","messages":[{"role":"system","content":"You are a helpful assistant.","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]},{"role":"developer","content":"Be brief.","ww":1},{"role":"user","content":"Hello!","zz":1},{"role":"assistant","content":"Done.","reasoning_content":"step","yy":1}]}"#,
+    )
+    .expect("the body is accepted");
+}
+
 /// A chat request of one user message and one function tool.
 #[cfg(feature = "axum")]
 #[test]
