@@ -30,6 +30,7 @@ use crate::{
     UNKNOWN_MODEL_ID,
 };
 
+/// Outcome of [`KvEventHost::open_stream`].
 pub enum KvEventOpen<S: KvEventSink> {
     Feed(KvEventFeed<S>),
     /// Current worker that cannot be indexed; run a loads-only stream.
@@ -38,8 +39,11 @@ pub enum KvEventOpen<S: KvEventSink> {
     Skip,
 }
 
+/// What the collector asks of the side its events subscriptions feed.
 pub trait KvEventHost: Send + Sync + 'static {
+    /// The sink a worker's events subscription feeds.
     type Sink: KvEventSink<Batch = KvEventBatch> + 'static;
+    /// What an add hands the task it starts.
     type Ticket: Send + 'static;
 
     /// An events subscription of `model` is added for `worker`, or reopened
@@ -63,6 +67,8 @@ pub trait KvEventHost: Send + Sync + 'static {
         model: &str,
     ) -> Option<KvEventFeed<Self::Sink>>;
 
+    /// Opens the worker's place in the sink like [`Self::open`], but can answer
+    /// [`KvEventOpen::LoadsOnly`] as well as [`KvEventOpen::Skip`].
     fn open_stream(
         &self,
         ticket: Self::Ticket,
@@ -186,6 +192,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let _ = self.load_sink.set(sink);
     }
 
+    /// Makes [`Self::on_worker_added`] check `registry` before it stops or starts a stream, so a
+    /// worker no longer registered under its URL gets none; a later call is ignored.
     pub fn set_worker_registry<G: Generation>(&self, registry: &Arc<WorkerRegistry<G>>) {
         let registry = Arc::downgrade(registry);
         let _ = self.worker_registry.set(registry);
@@ -589,6 +597,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         self.finish_removal(worker_url, sub).await;
     }
 
+    /// Ends the stream a former worker object has under the URL of `worker`, which streams nothing.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
         let stale = {
@@ -679,6 +688,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         Self::lift_reservation(&mut handles, &self.host, worker_url, id);
     }
 
+    /// Stop every subscription, for good.
     pub async fn stop(&self) {
         let (subscriptions, leaving) = {
             let mut handles = self.worker_handles.lock().await;
@@ -722,12 +732,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
+    /// The id of the URL's active subscription and the id of its reservation while a removal is
+    /// under way, each `None` when absent.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn slot_ids(&self, worker_url: &str) -> (Option<u64>, Option<u64>) {
         let handles = self.worker_handles.lock().await;
         Self::ids_under(&handles, worker_url)
     }
 
+    /// Whether the task under a URL's slot has ended: `true` too for an empty slot, `false` while a
+    /// removal is under way.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn task_ended(&self, worker_url: &str) -> bool {
         match self.worker_handles.lock().await.get(worker_url) {
@@ -737,6 +751,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
+    /// Turns the URL's active slot into a reservation and aborts its task, so no task lifts
+    /// that reservation.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn strand_reservation(&self, worker_url: &str) {
         let taken = {

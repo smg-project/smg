@@ -49,7 +49,7 @@ struct Block {
     before: u32,
     /// How many blocks have it before them; `FREE` in a free entry.
     after: u32,
-    /// In the list of those that wait, a place, not an age; `UNLISTED` off both lists.
+    /// In the list of those that wait, a place, not an age; `UNLISTED` off it and the list of ends.
     older: u32,
     newer: u32,
     group: u32,
@@ -87,6 +87,8 @@ enum Ask<'a> {
     Holds(u16),
 }
 
+/// The prefixes sent to a model's workers: what a decision reads for the workers its host hears no
+/// cache events from, and what its issue writes.
 #[derive(Debug)]
 pub struct PrefixPredictor {
     chunks: Vec<Box<[Block]>>,
@@ -121,6 +123,8 @@ const STAMP_LEFT: u32 = 1 << 31;
 /// The low 31 bits of the caller's clock, in milliseconds.
 const STAMP_CLOCK: u32 = STAMP_LEFT - 1;
 
+/// What a read found: the deepest block of the request that a worker of the pool was sent, and the
+/// workers sent it.
 #[derive(Clone, Copy, Debug)]
 pub struct DeepestPrefix<'a> {
     predictor: &'a PrefixPredictor,
@@ -129,6 +133,8 @@ pub struct DeepestPrefix<'a> {
 }
 
 impl<'a> DeepestPrefix<'a> {
+    /// How many leading blocks of the request the workers were sent; `0` where none was sent its
+    /// first block.
     pub fn blocks(&self) -> u32 {
         self.blocks
     }
@@ -154,6 +160,7 @@ impl<'a> DeepestPrefix<'a> {
             })
     }
 
+    /// The workers of the pool that were sent the first [`Self::blocks`] blocks, in no order.
     pub fn holders(&self) -> impl Iterator<Item = WorkerId> + 'a {
         let predictor = self.predictor;
         let places: &'a [u16] = if self.at == NONE {
@@ -170,6 +177,8 @@ impl<'a> DeepestPrefix<'a> {
 }
 
 impl PrefixPredictor {
+    /// A predictor that holds `bound` placements at most: a block sent to a worker is one, so a
+    /// document's size bound divided by its block's size.
     pub fn new(bound: usize) -> Self {
         Self {
             chunks: Vec::new(),
@@ -207,6 +216,8 @@ impl PrefixPredictor {
         self.bound = bound;
     }
 
+    /// The placements held: a block for each worker sent it, the workers that left and are not yet
+    /// swept among them.
     pub fn len(&self) -> usize {
         self.placements
     }
@@ -215,10 +226,13 @@ impl PrefixPredictor {
         self.placements == 0
     }
 
+    /// The blocks held, each once however many workers were sent it.
     pub fn blocks(&self) -> usize {
         self.blocks
     }
 
+    /// The placements the writes did not make: those past the bound that no old block made room
+    /// for, and those of a worker past the 65,535 the predictor tells apart.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -234,6 +248,8 @@ impl PrefixPredictor {
         }));
     }
 
+    /// Reads a request by its keys ([`Self::fold_into`]): the deepest of its blocks that a worker
+    /// of the pool was sent, and the workers sent it.
     pub fn deepest(&self, keys: &[u64]) -> DeepestPrefix<'_> {
         let (blocks, at) = self.depth(keys, keys.len(), Ask::Live);
         DeepestPrefix {
@@ -243,6 +259,8 @@ impl PrefixPredictor {
         }
     }
 
+    /// [`Self::deepest`] for a reader that may use only some of the pool's workers: the deepest of
+    /// the request's blocks that a worker `usable` passes was sent.
     pub fn deepest_among(
         &self,
         keys: &[u64],
@@ -390,10 +408,13 @@ impl PrefixPredictor {
         }
     }
 
+    /// Whether the record holds a place for the worker: it was sent a block and was not forgotten
+    /// since.
     pub fn holds(&self, worker: WorkerId) -> bool {
         self.places.contains_key(&worker)
     }
 
+    /// The workers the record holds a place for.
     pub fn held(&self) -> impl Iterator<Item = WorkerId> + '_ {
         self.places.keys().copied()
     }

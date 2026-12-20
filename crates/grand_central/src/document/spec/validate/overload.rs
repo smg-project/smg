@@ -306,8 +306,8 @@ impl PolicySpec {
         promoted
     }
 
-    /// Decided as a request naming it under `override: allowed`; None where `name` is already the
-    /// binding's one profile, or a shadow.
+    /// This document as a request naming `name` under `override: allowed` at binding `at` is
+    /// decided; None where `name` is already the binding's one profile, or a shadow.
     fn naming_on(&self, at: usize, name: &str) -> Option<Self> {
         let binding = self.bindings.get(at)?;
         let shadow = self.bindings.iter().any(|binding| shadows(binding, name));

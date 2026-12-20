@@ -8,6 +8,7 @@ use half::{bf16, f16};
 
 use crate::error::{Error, Result};
 
+/// Effective model dtype reported by the engine after config resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ModelDtype {
     #[serde(rename = "float16")]
@@ -28,6 +29,8 @@ impl ModelDtype {
     }
 }
 
+/// The scalar element type of a wire ndarray or tensor, parsed from its dtype string by
+/// [`parse_dtype`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarType {
     I32,
@@ -48,6 +51,7 @@ impl ScalarType {
     }
 }
 
+/// Byte order encoded by the numpy dtype prefix (`<`, `>`, `=`, `|`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endianness {
     Little,
@@ -64,6 +68,7 @@ const KNOWN_SPELLINGS: &[&str] = &[
     "=f2",
 ];
 
+/// The `'static` copy of a known dtype spelling; `None` for any other spelling.
 pub fn known_spelling(spelling: &str) -> Option<&'static str> {
     KNOWN_SPELLINGS
         .iter()
@@ -71,6 +76,8 @@ pub fn known_spelling(spelling: &str) -> Option<&'static str> {
         .find(|known| *known == spelling)
 }
 
+/// Parse a numpy or torch dtype string (e.g. `"<i4"`, `"bfloat16"`) into a scalar type and byte
+/// order; an unsupported dtype is an error.
 pub fn parse_dtype(dtype: &str, field: &str) -> Result<(ScalarType, Endianness)> {
     let (endianness, body) = match dtype.as_bytes().first().copied() {
         Some(b'<') => (Endianness::Little, &dtype[1..]),
@@ -97,6 +104,7 @@ pub fn parse_dtype(dtype: &str, field: &str) -> Result<(ScalarType, Endianness)>
     Ok((scalar, endianness))
 }
 
+/// Decode a little/big/native-endian buffer into a `Vec<f32>`.
 pub fn decode_f32_vec(bytes: &[u8], endianness: Endianness, field: &str) -> Result<Vec<f32>> {
     if !bytes.len().is_multiple_of(4) {
         return Err(decode_error(
@@ -118,6 +126,8 @@ pub fn decode_f32_vec(bytes: &[u8], endianness: Endianness, field: &str) -> Resu
     Ok(values)
 }
 
+/// Decode a buffer of floating-point `scalar` elements into `f32` values: half precisions widen
+/// exactly, float64 narrows.
 pub fn decode_float_vec(
     bytes: &[u8],
     scalar: ScalarType,
@@ -162,6 +172,7 @@ pub fn decode_float_vec(
     Ok(values)
 }
 
+/// Convert a signed token id / rank into `u32`, rejecting negatives and overflow.
 pub fn convert_to_u32<I>(value: I, field: &str) -> Result<u32>
 where
     I: TryInto<u32> + std::fmt::Display + Copy,
@@ -174,6 +185,7 @@ where
     })
 }
 
+/// Build an [`Error::ExtValueDecode`] scoped to a field name.
 pub fn decode_error(field: &str, reason: &str) -> Error {
     Error::ExtValueDecode {
         message: format!("{field}: {reason}"),

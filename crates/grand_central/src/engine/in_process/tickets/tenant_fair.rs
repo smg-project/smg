@@ -305,6 +305,7 @@ impl Chooses for TenantFair {
         let waits = |ticket: &&mut Ticket| ticket.stands == Stands::Waiting && ticket.band == band;
         let Some(ticket) = tickets.get_mut(&id).filter(waits) else {
             self.passed += 1;
+            // Read again from this line's own place: the line may stand there with its next ticket.
             self.after = place.saturating_sub(1);
             (self.at, self.held, self.more) = (0, 0, true);
             return Look::Gone((Reverse(band), id));

@@ -101,7 +101,6 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         let alone = decided.map(|()| (None, dated.get()));
         raise(engine.object, panic, whole, alone);
     }
-    // Borrowed ahead of the call's list of misses, which the maker borrows.
     let from = &made.key_from;
     let states = |guard: &mut _| states_key_read(engine, request, guard, from);
     decided.map_err(Unplaced::Refused)?;

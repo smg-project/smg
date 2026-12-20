@@ -22,18 +22,24 @@ use crate::{
     worker::WorkerSpec,
 };
 
+/// The host of the worker workflows: the process that keeps the worker registry.
 pub trait WorkflowHost: Send + Sync + 'static {
+    /// What the host's registry keeps of a membership generation.
     type Generation: Generation;
 
     /// No step of this crate reads or writes it, and it is not saved with the registration.
     type RegistrationNotes: Clone + fmt::Debug + Default + Send + Sync + 'static;
 
+    /// The registry the workflows register workers in and remove them from.
     fn worker_registry(&self) -> &Arc<WorkerRegistry<Self::Generation>>;
 
+    /// The clients a registration reaches its worker with.
     fn worker_client_cache(&self) -> &WorkerHttpClientCache;
 
+    /// What the host fixes for every registration it runs.
     fn registration_settings(&self) -> &RegistrationSettings;
 
+    /// Whether this host's label-refresh job can publish a connected ZMQ group's ranks.
     fn discovers_zmq_ranks(&self) -> bool {
         false
     }
@@ -44,6 +50,7 @@ pub trait WorkflowHost: Send + Sync + 'static {
         false
     }
 
+    /// The connector for gRPC probes and the workers a registration builds.
     fn engine_connector(&self) -> Arc<dyn EngineConnector>;
 
     /// Scheme, discovery-provider and pool-label gating are enforced by `registration_client`;
@@ -260,6 +267,8 @@ fn build_ip_tls_target(
     }
 }
 
+/// The host a workflow's data was given, or the workflow's error for a run that was started without
+/// one.
 pub fn require_host<H>(host: Option<&Arc<H>>) -> WorkflowResult<&Arc<H>> {
     host.ok_or_else(|| WorkflowError::ContextValueNotFound("host".to_string()))
 }

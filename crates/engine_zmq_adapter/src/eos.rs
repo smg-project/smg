@@ -44,6 +44,8 @@ impl EosTokenIds {
         })
     }
 
+    /// The EOS ids listed in a local model directory's `config.json` and `generation_config.json`:
+    /// the first listed id, `config.json` first, is primary and every other id an extra.
     pub async fn from_model_dir(dir: &Path) -> Self {
         let model_ids = eos_ids_from_file(&dir.join("config.json")).await;
         let gen_ids = eos_ids_from_file(&dir.join("generation_config.json")).await;

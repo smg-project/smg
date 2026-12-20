@@ -102,7 +102,8 @@ fn a_lease_clients_round_trip_is_bounded_by_the_renew_deadline_and_made_once() {
     assert!(!lease.default_retry);
 }
 
-/// The client library's own retry would hold the election thread behind that call for the hour.
+/// The server names an hour to wait: the client library's own retry would hold the election thread
+/// for that hour.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lease_call_the_api_server_refuses_comes_back_inside_the_renew_deadline() {

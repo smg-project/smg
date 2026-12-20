@@ -73,6 +73,7 @@ async fn a_write_call_past_the_waiting_ones_is_refused() {
     assert!(matches!(refused, Err(Unanswered::Waiting)), "{refused:?}");
     assert_eq!(standing(&store), (0, None));
     drop(taken);
+    // One call more than there are places: if a finished call kept its place, the last is refused.
     for _ in 0..=places {
         let ran = enforce().await.expect("a place is free").ran;
         assert_eq!(ran.map(|(number, _)| number), Ok(1));

@@ -58,6 +58,7 @@ impl LogThrottle {
         }
     }
 
+    /// Admit a line now (`Some`), or count it as suppressed (`None`).
     pub fn admit(&self) -> Option<Admitted> {
         self.admit_at(Instant::now())
     }
@@ -89,6 +90,7 @@ impl KeyedLogThrottle {
         }
     }
 
+    /// Admit a line about `key` now (`Some`), or count it as suppressed for `key` (`None`).
     pub fn admit(&self, key: &str) -> Option<Admitted> {
         self.admit_at(key, Instant::now())
     }

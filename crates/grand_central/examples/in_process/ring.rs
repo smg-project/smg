@@ -44,6 +44,7 @@ impl Ring {
         behind.iter().chain(before)
     }
 
+    /// The ring's addresses in walk order from `value`'s position; the first, if any, owns `value`.
     pub fn walked(&self, value: &str) -> impl Iterator<Item = &str> {
         self.from(place(value)).map(|node| &*node.address)
     }

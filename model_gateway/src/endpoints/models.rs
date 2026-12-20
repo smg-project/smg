@@ -100,6 +100,8 @@ impl ModelShape {
     }
 }
 
+/// The model list in the shape the caller's headers ask for, from the registry or, for a caller's
+/// own bearer token, from the upstream provider.
 pub async fn list_models(
     context: &AppContext,
     headers: &HeaderMap,
@@ -202,6 +204,7 @@ pub(crate) async fn list_models_with(
     registry_models_response(registry, shape, &page, request_id).await
 }
 
+/// Look up a self-hosted model by id or alias.
 pub async fn retrieve_model(
     context: &AppContext,
     headers: &HeaderMap,

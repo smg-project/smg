@@ -10,6 +10,7 @@ pub enum EncodeHandoff {
     PreparedInput,
 }
 
+/// A worker's end of an encode handoff.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct EncodeOffer {
@@ -24,6 +25,7 @@ pub struct EncodeOffer {
 }
 
 impl EncodeOffer {
+    /// The offer with its connector and contract trimmed, a blank one read as none.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         normalize(&mut self.connector);

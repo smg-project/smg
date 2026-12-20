@@ -29,6 +29,7 @@ fn preset_routing_key(name: &str) -> Option<RoutingKeySpec> {
 }
 
 impl PolicySpec {
+    /// A spec of one preset profile bound to every model under the `single` plan.
     pub fn preset(name: &str) -> Result<Self, SpecError> {
         let profile = match name {
             "random" => policies::random::profile(),
@@ -81,6 +82,8 @@ impl PolicySpec {
         })
     }
 
+    /// A pair spec: `prefill` and `decode` presets under the `pd-pair` plan, with the capacity and
+    /// room filters in front of each side.
     pub fn pair_presets(prefill: &str, decode: &str) -> Result<Self, SpecError> {
         let mut spec = Self::preset(prefill)?;
         let decode_spec = Self::preset(decode)?;
@@ -115,6 +118,8 @@ impl PolicySpec {
         Ok(spec)
     }
 
+    /// An encode-prefill-decode spec: the `encode` preset over the encode pool and the pair presets
+    /// of [`PolicySpec::pair_presets`], under the `epd` plan.
     pub fn epd_presets(encode: &str, prefill: &str, decode: &str) -> Result<Self, SpecError> {
         let mut spec = Self::pair_presets(prefill, decode)?;
         let encode_profile = Self::preset(encode)?

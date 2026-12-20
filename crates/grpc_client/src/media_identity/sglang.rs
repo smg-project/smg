@@ -1,4 +1,4 @@
-//! A failed check leaves the original reference request untouched so its worker can process it.
+//! A failed [`validate`] leaves the original request untouched so its worker can process it.
 use prost::{
     bytes::{buf::UninitSlice, BufMut},
     encoding::{encode_key, encode_varint, encoded_len_varint, key_len, WireType},
@@ -48,6 +48,8 @@ impl Batch for MultimodalInputs {
     }
 }
 
+/// Whether the request's media are image or video URLs alone, with no raw media, pixels, audio or
+/// processor tensors.
 pub fn has_media_refs(req: &GenerateRequest) -> bool {
     req.extra_mm_inputs.is_empty()
         && req.mm_inputs.as_ref().is_some_and(|mm| {
@@ -189,6 +191,8 @@ unsafe impl BufMut for DigestBuffer<'_> {
     }
 }
 
+/// Whether a media identity may serve `req`: a tokenized, single-choice PD request whose media are
+/// image URLs alone or video URLs alone.
 pub fn reusable_request(req: &GenerateRequest) -> bool {
     has_media_refs(req)
         && req
@@ -207,6 +211,8 @@ pub fn reusable_request(req: &GenerateRequest) -> bool {
         && req.input_embeds.is_empty()
 }
 
+/// Whether `identity` fits `req` under processor key `key`: the same version, key and request
+/// digest, a reusable request, and a well-formed identity.
 pub fn validate(identity: &MediaIdentity, req: &GenerateRequest, key: &str) -> bool {
     if key.is_empty()
         || identity.version != VERSION

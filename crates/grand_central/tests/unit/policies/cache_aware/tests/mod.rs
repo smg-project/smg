@@ -810,6 +810,7 @@ fn behind_a_draw_the_stages_read_the_rows_named_as_a_whole_read_does() {
     let pool = rows(&pool);
     let order = [4u32, 1, 5, 0, 3, 2];
     let holders = [holder(1, 4), holder(4, 4), holder(5, 3)];
+    // The deepest holder has 4 of 16 blocks: the slice takes the miss and reads its warming rows.
     let whole = named(&holders, &[0, 3], true);
     let drawn = AffinityRows {
         mean_in_flight: Some(2.0),

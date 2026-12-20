@@ -5,7 +5,7 @@ use tokio::sync::watch;
 use crate::{service::elector::Fence, worker_host::Lead};
 
 /// The fence is read by the clock: past its renew deadline it admits nothing, told or not. A term
-/// the fence took that the word has not told yet is no lead's.
+/// the fence took that `led` has not told yet is no lead's.
 pub(crate) struct ElectedLead {
     fence: Arc<Fence>,
     led: watch::Receiver<Option<u64>>,

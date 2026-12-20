@@ -58,6 +58,7 @@ impl Event for RequestSentEvent<'_> {
     }
 }
 
+/// Event a router emits once it has the worker's response to a request.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestReceivedEvent;
 

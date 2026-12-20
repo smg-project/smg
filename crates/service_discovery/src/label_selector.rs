@@ -33,6 +33,7 @@ impl Requirement {
     }
 }
 
+/// Why a `LabelSelector` is not one the API server would accept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelSelectorError {
     UnknownOperator { key: String, operator: String },
@@ -81,6 +82,7 @@ pub struct LabelSelectorMatcher {
 }
 
 impl LabelSelectorMatcher {
+    /// Check `selector` and compile it.
     pub fn new(selector: &LabelSelector) -> Result<Self, LabelSelectorError> {
         let mut requirements = Vec::new();
         for (key, value) in selector.match_labels.iter().flatten() {
@@ -119,10 +121,12 @@ impl LabelSelectorMatcher {
         })
     }
 
+    /// Whether the selector states no requirement, and so matches everything.
     pub fn is_empty(&self) -> bool {
         self.requirements.is_empty()
     }
 
+    /// Whether `labels` satisfy every requirement.
     pub fn matches(&self, labels: &BTreeMap<String, String>) -> bool {
         self.matches_optional(Some(labels))
     }
@@ -134,6 +138,7 @@ impl LabelSelectorMatcher {
             .all(|requirement| requirement.holds(labels))
     }
 
+    /// Whether the Pod's labels satisfy every requirement.
     pub fn matches_pod(&self, pod: &Pod) -> bool {
         self.matches_optional(pod.metadata.labels.as_ref())
     }

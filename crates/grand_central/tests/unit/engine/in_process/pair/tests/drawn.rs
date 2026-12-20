@@ -145,6 +145,7 @@ fn written_by(host: &Host, admission: &dyn PairAdmission, seed: u64) -> (u32, De
     (RECORDS_WRITTEN.with(Cell::get), decision)
 }
 
+// These three hold only for lists of 8 and 8, where a whole pass over fresh rows writes 16.
 fn over_its_rows(preset: &str) -> u32 {
     if preset == "power_of_two" {
         16

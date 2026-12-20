@@ -22,8 +22,9 @@ pub(crate) fn considers(pinned: Option<usize>, dp_rank: i32) -> bool {
     usize::try_from(dp_rank).is_ok_and(|rank| rank < MAX_RANKS || pinned == Some(rank))
 }
 
-/// Returns how many rows left for their rank; with `one_engine`, a repeat of a rank already left
-/// also leaves, uncounted. Kept rows keep their order.
+/// Returns how many rows left for their rank; with `one_engine`, a repeat of a kept rank, or of
+/// one of the first [`MAX_RANKS`] ranks that left, also leaves, uncounted. Kept rows keep their
+/// order.
 #[cfg(feature = "runtime")]
 pub(crate) fn bound_ranks(
     loads: &mut Vec<SchedulerLoadSnapshot>,

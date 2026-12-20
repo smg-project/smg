@@ -40,7 +40,7 @@ pub fn wants_messages_envelope(headers: &HeaderMap, path: &str) -> bool {
     is_messages_route(path) || headers.contains_key(ANTHROPIC_VERSION)
 }
 
-/// Use Anthropic's error types, including `timeout_error` for 504.
+/// Returns the Anthropic Messages error type for `status`, such as `timeout_error` for `504`.
 pub fn messages_error_type(status: StatusCode) -> &'static str {
     match status {
         StatusCode::UNAUTHORIZED => "authentication_error",
@@ -100,6 +100,8 @@ where
 }
 
 pin_project! {
+    /// Passes a success of the inner future through and rewrites a `4xx` or `5xx` answer into a
+    /// Messages error envelope.
     pub struct EnvelopeFuture<F> {
         #[pin]
         inner: F,
@@ -131,6 +133,7 @@ where
     }
 }
 
+/// Returns the request's `RequestId`, or a newly generated ID when it has none.
 pub fn request_id_of(request: &Request) -> String {
     request.extensions().get::<RequestId>().map_or_else(
         || generate_request_id(request.uri().path()),
@@ -138,6 +141,8 @@ pub fn request_id_of(request: &Request) -> String {
     )
 }
 
+/// Rewrites the body of `response` as a Messages error envelope carrying `request_id`, keeping its
+/// status, extensions and headers such as `WWW-Authenticate` and `Retry-After`.
 pub async fn into_messages_envelope(response: Response, request_id: String) -> Response {
     let (mut parts, body) = response.into_parts();
     let status = parts.status;

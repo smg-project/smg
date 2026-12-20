@@ -140,8 +140,8 @@ async fn a_wake_during_the_settle_is_drained_into_the_burst() {
     let _watch =
         DirectoryWatch::start(dir.path(), names(&["workers.json", "tenants.json"]), tx).unwrap();
 
-    // One file's burst cannot pin this: its writes land before the first wake is taken, so the
-    // channel's one slot drops all but one wake and the settle finds nothing to drain.
+    // One file's burst cannot show the drain: its writes land before the first wake is taken, so
+    // the channel's one slot drops all but one wake and the settle finds nothing to drain.
     std::fs::write(&first, "{}").unwrap();
     assert!(
         woken(&mut rx, Duration::from_secs(10)).await,

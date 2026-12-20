@@ -12,6 +12,7 @@ pub(crate) enum PdSide {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SidePhase {
+    /// The call failed below HTTP or the worker answered a status before the side's first byte.
     Start,
     Silent,
     Stream,

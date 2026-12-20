@@ -689,6 +689,7 @@ impl TokenSpeedEncoder for MockScheduler {
                 TensorRole::EncoderFeature,
             )?;
         }
+        // After the request's own checks, so a malformed request spends no armed fault.
         let _in_flight = InFlight::enter_on(&self.in_flight);
         let (finish_error, rank) = self.admit_without_tokens(&req.request_id, None).await?;
         self.ops.record_encode();

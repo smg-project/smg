@@ -52,6 +52,7 @@ pub const POOLING_TASKS: [&str; 6] = [
     "embed&token_classify",
 ];
 
+/// Worker-side late-interaction scoring metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
 pub struct LateInteractionParams {
     pub mode: String,
@@ -88,6 +89,8 @@ pub struct PoolingParams {
     pub output_kind: RequestOutputKind,
 }
 
+/// The pooler config's `use_activation` and Matryoshka `dimensions`, which vLLM's frontend fills
+/// into a pooling request's unset parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolerDefaults {
     pub use_activation: Option<bool>,
@@ -95,6 +98,8 @@ pub struct PoolerDefaults {
 }
 
 impl PoolingParams {
+    /// The embed parameters vLLM's frontend sends for a model with `pooler`: its `dimensions` and
+    /// its `use_activation`, on when unset, with prefix-cache reads enabled.
     pub fn embed_for(pooler: PoolerDefaults) -> Self {
         Self {
             use_activation: pooler.use_activation.or(Some(true)),
@@ -111,12 +116,15 @@ impl PoolingParams {
     }
 }
 
+/// The pooled tensor a finished pooling request carries in `pooling_output`, as it came off the
+/// wire: dtype and shape as the engine wrote them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PoolingOutput {
     tensor: WireTensor,
 }
 
 impl PoolingOutput {
+    /// Wrap an already-built wire tensor (the mock engine's send side).
     pub fn new(tensor: WireTensor) -> Self {
         Self { tensor }
     }
@@ -140,6 +148,7 @@ impl PoolingOutput {
         })
     }
 
+    /// The tensor's dtype, as the engine named it (`float32`, `bfloat16`, ...).
     pub fn dtype(&self) -> &str {
         &self.tensor.dtype
     }
@@ -148,14 +157,17 @@ impl PoolingOutput {
         &self.tensor.shape
     }
 
+    /// The tensor in its wire form (the send side's encoding input).
     pub fn as_wire(&self) -> &WireTensor {
         &self.tensor
     }
 
+    /// The values as `f32`, in row-major order with the shape.
     pub fn decode_f32(&self) -> Result<DecodedFloatTensor> {
         decode_tensor_f32(self.tensor.clone(), "pooling_output", &[])
     }
 
+    /// The embedding vector as `f32`; an error when the tensor is not rank 1 or does not decode.
     pub fn to_vector(&self) -> Result<Vec<f32>> {
         let decoded = self.decode_f32()?;
         if decoded.shape.len() != 1 {

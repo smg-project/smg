@@ -978,6 +978,7 @@ async fn a_sessions_bound_on_its_failed_ends_under_own_ids_logs_one_line() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
+    // A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _kept = tracing::subscriber::set_default(subscriber);
 

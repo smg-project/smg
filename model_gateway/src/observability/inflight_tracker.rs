@@ -76,6 +76,8 @@ impl InFlightRequestTracker {
         self.track_from(Instant::now())
     }
 
+    /// Track a request until the returned guard drops, its age counted from `started`, its arrival
+    /// at the edge.
     pub fn track_from(self: &Arc<Self>, started: Instant) -> InFlightGuard {
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // Count first: a drain check must never see zero once admission began.
@@ -104,6 +106,7 @@ impl InFlightRequestTracker {
         }
     }
 
+    /// Begin graceful shutdown: mark the tracker as draining and wake tasks waiting for that.
     pub fn begin_drain(&self) {
         // Pair with upgrade admission: either the upgrade sees drain, or
         // shutdown sees the upgrade registered before its drain check.
@@ -137,6 +140,7 @@ impl InFlightRequestTracker {
         self.wait_until(timeout, || !self.shutdown_pending()).await
     }
 
+    /// Returns `true` when all requests drain, `false` on timeout.
     pub async fn wait_for_drain(&self, max_timeout: Duration) -> bool {
         self.wait_until(max_timeout, || self.is_empty()).await
     }
@@ -159,6 +163,8 @@ impl InFlightRequestTracker {
         .is_ok()
     }
 
+    /// Mark the drain abandoned and wake requests still waiting on handlers, so
+    /// `middleware::shutdown_notice` can respond before listeners close connections.
     pub fn give_up_drain(&self) {
         self.gave_up.store(true, Ordering::Release);
         self.gave_up_notice.notify_waiters();
@@ -188,6 +194,8 @@ impl InFlightRequestTracker {
             .collect()
     }
 
+    /// Per-event gauge writes can interleave and leave the connection gauge one too high; this
+    /// periodic write corrects it.
     fn sample_and_record(&self) {
         let counts = self.compute_bucket_counts();
         INFLIGHT_AGE_HANDLE.set_counts(&counts);
@@ -195,6 +203,8 @@ impl InFlightRequestTracker {
     }
 }
 
+/// The requests in flight, as process-local IDs unrelated to client request IDs, under the
+/// tracker's instance ID.
 #[derive(Serialize)]
 pub struct InFlightSnapshot {
     pub instance_id: Uuid,

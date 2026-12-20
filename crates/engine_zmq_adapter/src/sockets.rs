@@ -13,6 +13,7 @@ pub(crate) fn derive_handshake_port(path: &str) -> u16 {
     20000 + (hash % 10000) as u16
 }
 
+/// The handshake endpoint a ZMQ link binds, as its caller names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handshake<'a> {
     /// The loopback `tcp://` address derived from the worker's `ipc://` base.
@@ -149,6 +150,8 @@ fn masked(url: &str) -> String {
     }
 }
 
+/// The TCP handshake address of the worker at `base_url`: `handshake_override` when given, else
+/// one derived from `base_url`.
 pub fn zmq_handshake_address(
     base_url: &str,
     handshake_override: Option<&str>,

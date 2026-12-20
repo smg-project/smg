@@ -87,6 +87,7 @@ pub(crate) const PROTOCOL_PACKAGE: &str = "smg.policy.v1";
 /// Only control listeners that assign a principal report `SERVING`, and only while leading.
 pub const SERVICE_NAME: &str = "smg.policy.v1.GrandCentral";
 
+/// A controller with its listeners bound and nothing served yet.
 pub struct Controller {
     config: Config,
     catalog: Arc<StageRegistry>,
@@ -156,6 +157,7 @@ pub struct ListenerAddress {
 }
 
 impl Addresses {
+    /// Where `scope` is served; `None` when no listener serves it.
     pub fn of(&self, scope: Scope) -> Option<SocketAddr> {
         self.listeners
             .iter()
@@ -164,6 +166,7 @@ impl Addresses {
     }
 }
 
+/// A controller that did not start or did not serve.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -225,6 +228,7 @@ pub enum Error {
 }
 
 impl Controller {
+    /// [`Controller::bind_with`] over the stock build's stages.
     pub async fn bind(config: Config) -> Result<Self, Error> {
         Self::bind_with(config, StageRegistry::builtin()).await
     }
@@ -247,10 +251,13 @@ impl Controller {
             .stating_places_by_frames()
     }
 
+    /// Validates the configuration, installs the process crypto provider, parses TLS, binds the
+    /// listeners, opens the lease and builds the store.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         Self::bound(config, catalog, None).await
     }
 
+    /// Like [`Controller::bind_with`], using `connector` for all gRPC engine connections.
     pub async fn bind_dialing(
         config: Config,
         catalog: StageRegistry,
@@ -460,6 +467,7 @@ impl Controller {
         })
     }
 
+    /// Where the controller listens; every port is the bound one.
     pub fn addresses(&self) -> Addresses {
         Addresses {
             listeners: self
@@ -534,10 +542,13 @@ impl Controller {
         Ok(())
     }
 
+    /// The stage registry fixed at bind, including its [`StageRegistry::holding_labels`].
     pub fn stage_registry(&self) -> &StageRegistry {
         &self.catalog
     }
 
+    /// Takes the spec file at `path` as the spec source; refused when unreadable, invalid against
+    /// [`Self::stage_registry`] or a second source.
     pub async fn spec_file(&mut self, path: impl Into<PathBuf>) -> Result<(), Error> {
         let path = path.into();
         let generations = Arc::clone(&self.shared.generations);
@@ -562,6 +573,8 @@ impl Controller {
         Ok(())
     }
 
+    /// Takes `dir` as the store of persistent specs, waiting up to [`Config::shutdown_grace`] for
+    /// its lock; refused beside a shared lease.
     pub async fn spec_store(&mut self, dir: impl Into<PathBuf>) -> Result<(), Error> {
         let path = dir.into();
         let refused = |source| Error::SpecStore {
@@ -603,10 +616,14 @@ impl Controller {
         }
     }
 
+    /// With a spec source bound, apply through it alone: a direct [`MemoryStore::apply`] checks
+    /// only for a stale generation number.
     pub fn store(&self) -> Arc<MemoryStore> {
         Arc::clone(&self.store)
     }
 
+    /// Read-only access to the replica's cache-event tables, including row cursors, indexed blocks,
+    /// resync counts and model block sizes.
     pub fn kv_tables(&self) -> Arc<KvTables> {
         self.workers.kv_tables()
     }
@@ -617,6 +634,7 @@ impl Controller {
         self.workers.holder()
     }
 
+    /// A read handle on the controller's state, valid across [`Self::serve`].
     pub fn readiness(&self) -> Readiness {
         self.readiness.clone()
     }
@@ -627,11 +645,13 @@ impl Controller {
         Arc::clone(&self.fence)
     }
 
+    /// The receiver of the load monitor's snapshots, held by the deciding threads from bind
+    /// through [`Self::serve`].
     pub fn loads(&self) -> LoadReceiver {
         self.monitor.loads()
     }
 
-    /// On `shutdown`, signal the election thread to close the fence before attempting release.
+    /// On `shutdown`, the election thread closes the fence before it tries to release the lease.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
         self.serve_until(shutdown, std::future::pending()).await
     }

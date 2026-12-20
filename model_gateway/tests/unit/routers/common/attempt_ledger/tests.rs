@@ -42,7 +42,6 @@ fn a_request_charges_a_worker_once_however_often_it_retries_on_it() {
     }
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
-    // The next request is a new observation: the threshold counts requests.
     AttemptLedger::default().record_outcome(worker.as_ref(), 503);
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
 }
@@ -54,8 +53,6 @@ fn successes_and_capacity_pushback_pass_through_unchanged() {
 
     ledger.record_outcome(worker.as_ref(), 503);
     ledger.record_outcome(worker.as_ref(), 200);
-    // The success reset the failure streak; the next failure is the
-    // first of a new streak and still only the request's one charge.
     ledger.record_outcome(worker.as_ref(), 503);
     ledger.record_outcome(worker.as_ref(), 429);
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
@@ -92,7 +89,6 @@ fn only_the_workers_own_500_is_definitive() {
     let pool = [Arc::clone(&w1)];
     let ledger = AttemptLedger::default();
 
-    // A 503 the worker sent is "not served now": replayable.
     let mut busy = answered(StatusCode::SERVICE_UNAVAILABLE);
     ledger.settle(&mut busy, [&w1], pool.iter());
     assert!(ledger.admits(w1.as_ref()));
@@ -117,7 +113,6 @@ fn a_candidate_filter_is_handed_only_after_a_definitive_answer() {
         "a first attempt asks nothing of a candidate"
     );
 
-    // A transient failure charges the breaker and answers nothing.
     ledger.record_outcome(w1.as_ref(), 503);
     let mut busy = answered(StatusCode::SERVICE_UNAVAILABLE);
     ledger.settle(&mut busy, [&w1], pool.iter());
@@ -138,8 +133,6 @@ fn a_candidate_filter_is_handed_only_after_a_definitive_answer() {
     );
     assert!(admits_w2, "the other worker still can");
 
-    // A second engine's answer keeps the filter in hand, and it now
-    // refuses both.
     let mut failed_again = answered(StatusCode::INTERNAL_SERVER_ERROR);
     ledger.settle(&mut failed_again, [&w2], pool.iter());
     let (admits_w1, admits_w2) = ledger.with_candidate_filter(|filter| {
@@ -154,9 +147,6 @@ fn a_candidate_filter_is_handed_only_after_a_definitive_answer() {
 
 #[test]
 fn a_ranks_answer_stands_for_its_engine() {
-    // One engine's ranks share a base address, and the ledger keeps an
-    // answer by it: a definitive answer from one rank takes its sibling
-    // out of the request's later attempts too, and no other engine.
     let rank = |rank: usize| -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new("http://engine:8080")
@@ -186,10 +176,6 @@ fn a_ranks_answer_stands_for_its_engine() {
 
 #[test]
 fn a_failed_side_excludes_its_worker_alone_and_ends_the_window_without_another_of_its_kind() {
-    // A silent prefill side: the pair's decode did nothing wrong and stays
-    // selectable; the retry goes to the other prefill worker, and once
-    // that one has failed too the 504 stands even though a decode worker
-    // is still available.
     let p1 = worker_of("grpc://p1:8000", WorkerType::Prefill);
     let p2 = worker_of("grpc://p2:8000", WorkerType::Prefill);
     let d1 = worker_of("grpc://d1:8000", WorkerType::Decode);

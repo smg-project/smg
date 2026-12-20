@@ -334,6 +334,7 @@ fn a_keys_end_is_never_rounded_to_no_end() {
         table.held(s(key)).map(|(_, ends)| ends)
     };
     assert_eq!(ends(1, 10, 0), Some(SessionExpiry::At(70)));
+    // u64::MAX is a multiple of 5, so rounding lands on it and the guard must refuse it.
     assert_eq!(
         ends(2, u64::MAX - 63, 5),
         Some(SessionExpiry::At(u64::MAX - 3))

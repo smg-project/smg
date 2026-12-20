@@ -1,10 +1,5 @@
-//! [`Wire::of`] selects the format of a successful response from the provider profile alone.
-//! The profile defines request validation and normalization rules. The wire covers chat stream
-//! shape and rechunking, excluding error bodies and SSE errors inside a 200 stream.
-//!
-//! Choose the wire once per request. At stream open, resolve [`StreamShape`] from the wire
-//! and `stream_options` so chunks read plain fields. Keep vendor rules in [`deepseek`] and
-//! [`minimax`], with OpenAI as the default at each hook.
+//! The wire, chosen once per request from the provider profile alone, covers chat stream shape and
+//! rechunking, not error bodies or SSE errors inside a 200 stream.
 
 use openai_protocol::{common::StreamOptions, profile::ProviderProfile};
 
@@ -44,7 +39,6 @@ impl Wire {
         }
     }
 
-    /// Applies to chat SSE events on both gRPC and the regular HTTP relay.
     /// `None` preserves the engine's chunk boundaries.
     pub(crate) fn rechunk_policy(self) -> Option<RechunkPolicy> {
         match self {
@@ -56,12 +50,8 @@ impl Wire {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StreamShape {
-    /// Final usage requires `include_usage` except on DeepSeek, which always reports it.
     pub reports_usage: bool,
-    /// On every wire, chunks without usage write `"usage": null` only when `include_usage` is true.
     pub usage_null_placeholder: bool,
-    /// Running usage on every chunk requires both `continuous_usage_stats` and `include_usage`.
-    /// DeepSeek never sends it.
     pub continuous_usage: bool,
     pub final_usage_on: FinalUsageOn,
 }
@@ -85,9 +75,7 @@ pub(crate) fn client_asked_for_usage(options: Option<&StreamOptions>) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FinalUsageOn {
-    /// The OpenAI API's opt-in usage-only chunk after the finish chunks.
     UsageChunk,
-    /// The last finish chunk, and no usage-only chunk after it (DeepSeek's).
     LastFinish,
 }
 
