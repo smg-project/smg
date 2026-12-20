@@ -1585,3 +1585,120 @@ fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
         assert_eq!(ring.start_of(at), expected, "oversized bucket at={at}");
     }
 }
+
+#[test]
+fn high_bit_pool_number_does_not_alias_an_indexed_pool() {
+    let scorer = ConsistentHash::new(None);
+    let make = |n: u32| -> Vec<Candidate> {
+        (1..=n)
+            .enumerate()
+            .map(|(position, id)| Candidate {
+                position: position as u32,
+                id: WorkerId(u64::from(id)),
+                key: id,
+                health: Health {
+                    healthy: true,
+                    ..Health::default()
+                },
+                ..Candidate::default()
+            })
+            .collect()
+    };
+    let four = make(4);
+    let map4: FxHashMap<WorkerId, u32> = four
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id, i as u32))
+        .collect();
+    let (r4, e4): (Vec<u32>, Vec<u32>) = ((0..4).collect(), (1..=4).collect());
+    let indexed_pool = PoolFacts {
+        pool_size: 4,
+        membership_epoch: 1,
+        engines: view::Engines::new(1, &r4, &e4),
+        places: Some(&map4),
+        ..PoolFacts::default()
+    };
+    assert!(scorer.own(
+        &keyed(1),
+        &indexed_pool,
+        &four,
+        &mut |_| true,
+        &mut Vec::new()
+    ));
+
+    let five = make(5);
+    let (r5, e5): (Vec<u32>, Vec<u32>) = ((0..5).collect(), (1..=5).collect());
+    let high_bit_pool = PoolFacts {
+        pool_size: 5,
+        membership_epoch: 1,
+        engines: view::Engines::new(0x8000_0001, &r5, &e5),
+        ..PoolFacts::default()
+    };
+    let mut kept = Vec::new();
+    assert!(scorer.own(&keyed(5), &high_bit_pool, &five, &mut |_| true, &mut kept));
+    assert!(
+        scorer.ring().contains(WorkerId(5)),
+        "high-bit pool 0x80000001 must learn worker 5 instead of aliasing indexed pool 1"
+    );
+    let expected = owner(
+        &{
+            let mut r = Ring::new();
+            r.add_many((1..=5u64).map(|id| (WorkerId(id), id as u32)));
+            r
+        },
+        5,
+    );
+    assert_eq!(five[kept[0] as usize].id, expected);
+}
+
+#[test]
+fn overlapping_pools_skip_foreign_members_without_worker_lookups() {
+    let now = Instant::now();
+    let mut ring = Ring::new();
+    let shared: Vec<(WorkerId, u32)> = (1_000..=2_023u64)
+        .map(|id| (WorkerId(id), id as u32))
+        .collect();
+    let sole = [(WorkerId(2_024), 2_024u32)];
+    let overlap = [(WorkerId(1_000), 1_000u32), (WorkerId(2_024), 2_024u32)];
+    ring.show_indexed(1, shared.iter().copied(), now);
+    ring.show_indexed(2, shared.iter().copied(), now);
+    ring.show_indexed(3, sole.iter().copied(), now);
+    ring.show_indexed(4, overlap.iter().copied(), now);
+    let lookups = AtomicU32::new(0);
+    let place_of = |id: WorkerId| {
+        lookups.fetch_add(1, atomic::Ordering::Relaxed);
+        (id == WorkerId(2_024)).then_some(0)
+    };
+    let mut picked = Vec::new();
+    let handed = ring.walk_places(3, 1, (1, MAX_TARGETS), &place_of, &mut |place| {
+        picked.push(place);
+        true
+    });
+    assert_eq!(handed, 1);
+    assert_eq!(picked, [0]);
+    let count = lookups.swap(0, atomic::Ordering::Relaxed);
+    assert_eq!(
+        count, 1,
+        "disjoint small pool must skip foreign members without worker lookups (got {count})"
+    );
+    let place_of_overlap = |id: WorkerId| {
+        lookups.fetch_add(1, atomic::Ordering::Relaxed);
+        match id {
+            WorkerId(1_000) => Some(0),
+            WorkerId(2_024) => Some(1),
+            _ => None,
+        }
+    };
+    picked.clear();
+    let handed = ring.walk_places(4, 1, (2, MAX_TARGETS), &place_of_overlap, &mut |place| {
+        picked.push(place);
+        true
+    });
+    assert_eq!(handed, 2);
+    assert_eq!(picked.len(), 2);
+    let overlap_count = lookups.load(atomic::Ordering::Relaxed);
+    assert_eq!(
+        overlap_count, 2,
+        "overlapping pool must look up only its own members (got {overlap_count})"
+    );
+}

@@ -40,7 +40,6 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
         from,
         || panic!("no term reads sends"),
         &At::new("profiles.p.score[0].least-cost"),
-        &mut None,
     )
     .expect("valid parameters");
     assert_eq!(scorer.name(), "least-cost");
@@ -111,7 +110,6 @@ fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
             from,
             || panic!("resident-work reads no sends"),
             &At::new("profiles.p.score[0].resident-work"),
-            &mut None,
         )
         .expect("valid parameters");
         let scores = |rows: &[Candidate]| {
@@ -171,7 +169,6 @@ fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
         from,
         || panic!("the ring reads no sends"),
         &At::new("profiles.p.score[0].consistent-hash"),
-        &mut None,
     )
     .expect("valid parameters");
     let rule = scorer.places_by_heads().expect("a ring keyed by a prefix");

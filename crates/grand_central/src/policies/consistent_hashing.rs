@@ -1,7 +1,7 @@
 //! The `consistent_hashing` policy: the ring owner of a decision's key scores first and the ring's
 //! next members after it, so a commit that misses the owner falls to the member the key walks to.
 
-use std::{cell::RefCell, cmp::Ordering, iter, mem, sync::Arc, time::Instant};
+use std::{cell::RefCell, cmp::Ordering, iter, mem, time::Instant};
 
 use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -28,8 +28,6 @@ mod lent_ring;
 pub use lent_ring::LentRing;
 
 pub use crate::policies::prefix_hash::Head;
-
-pub(crate) type SharedRing = Arc<RwLock<Ring>>;
 
 pub(crate) fn profile() -> ProfileSpec {
     use crate::document::spec::{ConsistentHashParams, ScoreStage};
@@ -94,16 +92,20 @@ pub struct Ring {
     buckets: Vec<u32>,
     bucket_shift: u8,
     fence: RetiredWorkers,
-    shown: Vec<(u32, bool)>,
+    shown: Vec<(u32, u8)>,
     shown_epoch: u64,
     shown_by: Vec<u32>,
     shown_many: bool,
+    indexed_pools: Vec<(u32, u8)>,
+    indexed_bits: Vec<u64>,
+    indexed_next: u8,
 }
 
 /// Cap bucket directory at 1 Mi slots (4 MiB) for very large fleets.
 const MAX_BUCKETS: usize = 1 << 20;
-/// Distinguishes pools shown walkable via `PoolFacts::places` from id-ordered pools.
-const INDEXED_POOL: u32 = 1 << 31;
+const SHOWN_WALKABLE: u8 = 1;
+const SHOWN_ORDERED: u8 = 2;
+const NOT_WALKABLE: u8 = u8::MAX;
 
 const NO_POOL: u32 = u32::MAX;
 
@@ -194,6 +196,13 @@ impl Ring {
             }
             self.shown_by = marks;
         }
+        if !self.indexed_bits.is_empty() {
+            let mut bits = vec![0u64; self.members.len()];
+            for (&mask, &at) in self.indexed_bits.iter().zip(&to) {
+                bits[at as usize] = mask;
+            }
+            self.indexed_bits = bits;
+        }
         fresh.sort_unstable();
         // A member's new index rises with its old one, so renaming keeps the entries' order.
         let renamed = |&(position, member): &(u64, u32)| (position, to[member as usize]);
@@ -268,25 +277,34 @@ impl Ring {
         members: impl Iterator<Item = (WorkerId, u32)> + Clone,
         now: Instant,
     ) {
+        self.show_as((epoch, pool, u8::from(ordered) * 3), members, now);
+    }
+
+    fn show_as(
+        &mut self,
+        (epoch, pool, flags): (u64, u32, u8),
+        members: impl Iterator<Item = (WorkerId, u32)> + Clone,
+        now: Instant,
+    ) {
         self.learn(members.clone(), now);
         let rows = members.clone();
         let mut members = members;
-        let ordered = ordered && members.all(|(id, _)| self.contains(id));
+        let flags = u8::from(members.all(|(id, _)| self.contains(id))) * flags;
         if epoch < self.shown_epoch {
             return;
         }
         if epoch > self.shown_epoch {
-            self.forget_shown();
+            self.forget_epoch_shown();
             self.shown_epoch = epoch;
         }
         match self
             .shown
             .binary_search_by_key(&pool, |&(number, _)| number)
         {
-            Ok(at) => self.shown[at].1 = ordered,
-            Err(at) => self.shown.insert(at, (pool, ordered)),
+            Ok(at) => self.shown[at].1 = flags,
+            Err(at) => self.shown.insert(at, (pool, flags)),
         }
-        if !ordered {
+        if flags == 0 {
             return;
         }
         self.shown_by.resize(self.members.len(), NO_POOL);
@@ -304,21 +322,79 @@ impl Ring {
         }
     }
 
-    fn forget_shown(&mut self) {
+    fn show_indexed(
+        &mut self,
+        pool: u32,
+        members: impl Iterator<Item = (WorkerId, u32)> + Clone,
+        now: Instant,
+    ) {
+        self.learn(members.clone(), now);
+        let rows = members.clone();
+        let mut members = members;
+        if !members.all(|(id, _)| self.contains(id)) {
+            if self.indexed_pools.len() >= 128 {
+                self.clear_indexed();
+            }
+            match self.indexed_pools.binary_search_by_key(&pool, |&(p, _)| p) {
+                Ok(at) => self.indexed_pools[at].1 = NOT_WALKABLE,
+                Err(at) => self.indexed_pools.insert(at, (pool, NOT_WALKABLE)),
+            }
+            return;
+        }
+        if let Ok(at) = self.indexed_pools.binary_search_by_key(&pool, |&(p, _)| p) {
+            if self.indexed_pools[at].1 < 64 {
+                return;
+            }
+        }
+        if self.indexed_next >= 64 || self.indexed_pools.len() >= 128 {
+            self.clear_indexed();
+        }
+        let slot = self.indexed_next;
+        self.indexed_next += 1;
+        match self.indexed_pools.binary_search_by_key(&pool, |&(p, _)| p) {
+            Ok(at) => self.indexed_pools[at].1 = slot,
+            Err(at) => self.indexed_pools.insert(at, (pool, slot)),
+        }
+        self.indexed_bits.resize(self.members.len(), 0);
+        let bit = 1u64 << slot;
+        for (id, _) in rows {
+            if let Some(member) = self.member_index(id) {
+                self.indexed_bits[member as usize] |= bit;
+            }
+        }
+    }
+
+    fn clear_indexed(&mut self) {
+        self.indexed_pools.clear();
+        self.indexed_bits.clear();
+        self.indexed_next = 0;
+    }
+
+    fn forget_epoch_shown(&mut self) {
         self.shown.clear();
         self.shown_by.clear();
         self.shown_many = false;
+    }
+
+    fn forget_shown(&mut self) {
+        self.forget_epoch_shown();
+        self.clear_indexed();
     }
 
     fn marks(&self) -> (&[u32], bool) {
         (&self.shown_by, self.shown_many)
     }
 
-    /// Whether a walk may find the rows of pool `pool` under `epoch`, as [`Ring::show`] noted it;
-    /// `None` when it noted nothing of that pool.
-    pub fn shown(&self, epoch: u64, pool: u32) -> Option<bool> {
+    fn indexed_slot(&self, pool: u32) -> Option<u8> {
+        self.indexed_pools
+            .binary_search_by_key(&pool, |&(p, _)| p)
+            .ok()
+            .map(|at| self.indexed_pools[at].1)
+    }
+
+    fn shown_flags(&self, epoch: u64, pool: u32) -> Option<u8> {
         match epoch.cmp(&self.shown_epoch) {
-            Ordering::Less => Some(false),
+            Ordering::Less => Some(0),
             Ordering::Greater => None,
             Ordering::Equal => {
                 let at = self
@@ -327,6 +403,13 @@ impl Ring {
                 at.ok().map(|at| self.shown[at].1)
             }
         }
+    }
+
+    /// Whether a walk may find the rows of pool `pool` under `epoch`, as [`Ring::show`] noted it;
+    /// `None` when it noted nothing of that pool.
+    pub fn shown(&self, epoch: u64, pool: u32) -> Option<bool> {
+        self.shown_flags(epoch, pool)
+            .map(|f| f & SHOWN_WALKABLE != 0)
     }
 
     /// Whether `id` was pruned within [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL) of
@@ -461,31 +544,30 @@ impl Ring {
     }
 
     #[inline(never)]
-    pub(crate) fn walk_places(
+    fn walk_places(
         &self,
-        (epoch, pool): (u64, u32),
+        pool: u32,
         key: u64,
         (rows, most): (usize, usize),
         place_of: &dyn Fn(WorkerId) -> Option<u32>,
         keep: &mut dyn FnMut(u32) -> bool,
     ) -> usize {
-        if epoch == 0 || rows == 0 || pool >= INDEXED_POOL {
+        if pool == 0 || rows == 0 {
             return 0;
         }
-        let pool = pool | INDEXED_POOL;
-        if self.shown(epoch, pool) != Some(true) {
+        let Some(slot) = self.indexed_slot(pool).filter(|&s| s < 64) else {
             return 0;
-        }
-        let (marks, many) = self.marks();
-        let mode = u8::from(rows != self.len()) * (1 + u8::from(many));
+        };
+        let alone = rows == self.len();
+        let bit = 1u64 << slot;
         let most = most.clamp(1, MAX_TARGETS);
         let mut met = [FREE; MAX_TARGETS + DRAW_BOUND as usize];
         let (mut asked, mut kept, mut refused) = (0, 0, 0u32);
         let mut members = self.around(key);
-        while let Some(m) = match mode {
-            ALONE => members.next(),
-            SHARED => passed::<SHARED>(&mut members, marks, pool),
-            _ => passed::<APART>(&mut members, marks, pool),
+        while let Some(m) = if alone {
+            members.next()
+        } else {
+            passed_bit(&mut members, &self.indexed_bits, bit)
         } {
             if met[..asked].contains(&m) {
                 continue;
@@ -576,7 +658,7 @@ impl Iterator for Keys<'_> {
 pub struct ConsistentHash {
     bounded: Option<(f64, u32)>,
     prefix: Option<Prefix>,
-    ring: Arc<RwLock<Ring>>,
+    ring: RwLock<Ring>,
 }
 
 impl ConsistentHash {
@@ -585,22 +667,30 @@ impl ConsistentHash {
             bounded: bounded
                 .map(|rule| (rule.factor.unwrap_or(1.25), rule.abs_margin.unwrap_or(10))),
             prefix: None,
-            ring: Arc::new(RwLock::new(Ring::new())),
+            ring: RwLock::new(Ring::new()),
         }
-    }
-
-    pub(crate) fn shared_ring(&self) -> Option<Arc<RwLock<Ring>>> {
-        (self.bounded.is_none() && self.prefix.is_none()).then(|| Arc::clone(&self.ring))
     }
 
     #[cold]
     #[inline(never)]
-    fn learn(&self, epoch: u64, pool: u32, candidates: &[Candidate]) {
-        let ordered =
-            pool & INDEXED_POOL != 0 || candidates.windows(2).all(|pair| pair[0].id < pair[1].id);
+    fn learn(&self, epoch: u64, pool: u32, candidates: &[Candidate], indexed: bool) {
+        let ordered = candidates.windows(2).all(|pair| pair[0].id < pair[1].id);
+        let flags =
+            (u8::from(ordered || indexed) * SHOWN_WALKABLE) | (u8::from(ordered) * SHOWN_ORDERED);
         let rows = candidates.iter().map(|row| (row.id, row.key));
         let now = Instant::now();
-        self.ring.write().show(epoch, pool, ordered, rows, now);
+        let mut ring = self.ring.write();
+        ring.show_as((epoch, pool, flags), rows.clone(), now);
+        if indexed && pool != 0 {
+            ring.show_indexed(pool, rows, now);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn learn_indexed(&self, pool: u32, candidates: &[Candidate]) {
+        let rows = candidates.iter().map(|row| (row.id, row.key));
+        self.ring.write().show_indexed(pool, rows, Instant::now());
     }
 
     /// Key a request with no routing key by its block hashes through the deepest of `boundaries` it
@@ -718,6 +808,7 @@ impl ConsistentHash {
         }
     }
 
+    #[inline(never)]
     fn bound(
         &self,
         facts: &RequestFacts<'_>,
@@ -879,6 +970,11 @@ fn walk_pool<const BY: u8>(
 }
 
 #[inline(never)]
+fn passed_bit(members: &mut impl Iterator<Item = u32>, bits: &[u64], bit: u64) -> Option<u32> {
+    members.find(|&member| bits.get(member as usize).is_some_and(|&m| m & bit != 0))
+}
+
+#[inline(never)]
 fn passed<const BY: u8>(
     members: &mut impl Iterator<Item = u32>,
     marks: &[u32],
@@ -953,21 +1049,31 @@ impl Scorer for ConsistentHash {
         if Self::lent(facts).is_some() {
             return false;
         }
-        let places = pool
-            .places
-            .filter(|map| map.len() == candidates.len() && pool.engines.pool() < INDEXED_POOL);
-        if pool.membership_epoch == 0 || (pool.engines.is_empty() && places.is_none()) {
+        let places = pool.places.filter(|map| map.len() == candidates.len());
+        let number = pool.engines.pool();
+        if pool.engines.is_empty() {
+            if places.is_some() && number != 0 {
+                let mut ring = self.ring.read();
+                if ring.indexed_slot(number).is_none() {
+                    RwLockReadGuard::unlocked(&mut ring, || self.learn_indexed(number, candidates));
+                }
+            }
+            return false;
+        }
+        if pool.membership_epoch == 0 {
             return false;
         }
         let epoch = pool.membership_epoch;
-        let number = pool.engines.pool() | if places.is_some() { INDEXED_POOL } else { 0 };
         let mut ring = self.ring.read();
-        let ordered = ring.shown(epoch, number).or_else(|| {
+        let flags = ring.shown_flags(epoch, number).or_else(|| {
             // No lock is held across the two.
-            RwLockReadGuard::unlocked(&mut ring, || self.learn(epoch, number, candidates));
-            ring.shown(epoch, number)
+            RwLockReadGuard::unlocked(&mut ring, || {
+                self.learn(epoch, number, candidates, places.is_some());
+            });
+            ring.shown_flags(epoch, number)
         });
-        if ordered != Some(true) || pool.engines.is_empty() {
+        let required = SHOWN_WALKABLE | (u8::from(places.is_none()) * SHOWN_ORDERED);
+        if flags.is_none_or(|f| f & required != required) {
             return false;
         }
         let (marks, many) = ring.marks();
@@ -989,6 +1095,30 @@ impl Scorer for ConsistentHash {
         keep: &mut dyn FnMut(u32) -> bool,
     ) -> usize {
         self.own_by_place_most(facts, rows, MAX_TARGETS, place_of, keep)
+    }
+
+    fn own_by_place_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: u32,
+        rows: usize,
+        most: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        if self.bounded.is_some() || self.prefix.is_some() {
+            return 0;
+        }
+        if Self::lent(facts).is_some() {
+            return self.own_by_place_most(facts, rows, most, place_of, keep);
+        }
+        let key = self.own_key(facts);
+        if key == 0 || pool == 0 {
+            return 0;
+        }
+        self.ring
+            .read()
+            .walk_places(pool, key, (rows, most), place_of, keep)
     }
 
     fn own_by_place_most(

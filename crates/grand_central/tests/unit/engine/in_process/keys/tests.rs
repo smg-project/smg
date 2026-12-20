@@ -871,9 +871,11 @@ fn the_size_of_a_block_changes_no_pick_under_a_preset_that_reads_no_block() {
 #[test]
 fn an_unlent_ring_walks_on_demand_after_learning_the_pool() {
     let engine = preset("consistent_hashing");
-    let fresh = preset("consistent_hashing");
     let list = pool(16);
+    list[3].set_status(WorkerStatus::NotReady);
+    list[7].set_status(WorkerStatus::NotReady);
     let members = PublishedList::new(Arc::clone(&list));
+    let all_places: Vec<u32> = (0..16).collect();
     let _ = decided(&engine, &keyed(1, &members));
     for key in 1..=32u64 {
         let decision = decided(&engine, &keyed(key, &members)).decision;
@@ -882,8 +884,27 @@ fn an_unlent_ring_walks_on_demand_after_learning_the_pool() {
             pick.trace.drew_first(),
             "key {key}: steady-state unlent ring must walk on demand"
         );
-        let expected = targets(&decided(&fresh, &keyed(key, &members)).decision);
-        assert_eq!(targets(&decision), expected, "key {key}");
+        let mut forced = keyed(key, &members);
+        forced.request.constraints.places = Some(&all_places);
+        let reference = decided(&engine, &forced).decision;
+        assert!(
+            !reference.pick().expect("a pick").trace.drew_first(),
+            "key {key}: reference must run the whole pass"
+        );
+        assert_eq!(targets(&decision), targets(&reference), "key {key}");
+    }
+    for worker in list.iter().take(12) {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let many_down = decided(&engine, &keyed(5, &members)).decision;
+    let mut forced = keyed(5, &members);
+    forced.request.constraints.places = Some(&all_places);
+    assert_eq!(
+        targets(&many_down),
+        targets(&decided(&engine, &forced).decision)
+    );
+    for worker in list.iter() {
+        worker.set_status(WorkerStatus::Ready);
     }
     let gone = targets(&decided(&engine, &keyed(7, &members)).decision)[0];
     engine.forget(list[gone.0 as usize].url());
@@ -916,4 +937,50 @@ fn an_unlent_ring_walks_on_demand_after_learning_the_pool() {
         reloaded.pick().expect("a pick").trace.drew_first(),
         "reloaded generation keeps on-demand own-ring walk"
     );
+}
+
+#[test]
+fn creating_an_unrelated_pool_does_not_invalidate_an_unchanged_own_ring_pool() {
+    let engine = preset("consistent_hashing");
+    let pool_a = PublishedList::new(pool(8));
+    let _ = decided(&engine, &keyed(1, &pool_a));
+    let warm = decided(&engine, &keyed(2, &pool_a)).decision;
+    assert!(warm.pick().expect("a pick").trace.drew_first());
+    let other_workers: Arc<[Arc<dyn Worker>]> = (100..108)
+        .map(|at| ready_worker(&format!("http://other-{at}:8000"), MODEL))
+        .collect();
+    let pool_b = PublishedList::new(other_workers);
+    let _ = decided(&engine, &keyed(1, &pool_b));
+    let after = decided(&engine, &keyed(3, &pool_a)).decision;
+    assert!(
+        after.pick().expect("a pick").trace.drew_first(),
+        "creating unrelated pool_b must not force pool_a off its on-demand walk"
+    );
+}
+
+#[test]
+fn an_unlent_client_key_walks_on_demand_and_respects_overload_veto() {
+    let engine = preset("consistent_hashing");
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let _ = decided(&engine, &keyed(1, &members));
+    let mut asks = keyed(0, &members);
+    asks.request.facts.client_key = 42;
+    let decision = decided(&engine, &asks).decision;
+    assert!(
+        decision.pick().expect("a pick").trace.drew_first(),
+        "unlent client-keyed request must take the on-demand walk"
+    );
+    let all: Vec<u32> = (0..8).collect();
+    let mut forced = keyed(0, &members);
+    forced.request.facts.client_key = 42;
+    forced.request.constraints.places = Some(&all);
+    let reference = decided(&engine, &forced).decision;
+    assert!(!reference.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&decision), targets(&reference));
+    let owner_place = targets(&decision)[0].0 as usize;
+    list[owner_place].set_overloaded(true);
+    let steered = decided(&engine, &asks).decision;
+    assert!(steered.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&steered)[0], targets(&decision)[1]);
 }

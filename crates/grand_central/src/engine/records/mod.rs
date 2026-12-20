@@ -331,11 +331,6 @@ impl<'a> Live<'a> {
         self.now_micros
     }
 
-    #[cfg(feature = "in-process")]
-    pub(crate) fn membership_epoch(&self) -> u64 {
-        self.clock.membership_epoch()
-    }
-
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);

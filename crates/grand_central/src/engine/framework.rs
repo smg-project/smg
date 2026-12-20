@@ -39,9 +39,7 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        consistent_hashing::{LentRing, SharedRing},
-        prefix_hash::HeadRule,
-        random::Random,
+        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
         round_robin::RoundRobin,
     },
     stages::{
@@ -317,6 +315,24 @@ pub trait Scorer: Lifecycle + Debug {
     ) -> usize {
         let _ = most;
         self.own_by_place(facts, rows, place_of, keep)
+    }
+
+    /// Walk by place for a host list numbered `pool` (`0` when absent); defaults to
+    /// [`Self::own_by_place_most`], which walks a lent ring only.
+    fn own_by_place_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: u32,
+        rows: usize,
+        most: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        let _ = pool;
+        if facts.ring.is_none() || facts.ring_positions.is_empty() {
+            return 0;
+        }
+        self.own_by_place_most(facts, rows, most, place_of, keep)
     }
 
     /// How this scorer's values lie ([`ScoreSpread`]), asked once when the engine is built.
@@ -5394,7 +5410,6 @@ fn live_reader_beside(bindings: &[Binding], at: usize, named_by: &[NamedBy]) -> 
 #[derive(Debug)]
 pub struct Engine {
     profiles: Vec<Arc<Profile>>,
-    own_rings: Vec<Option<SharedRing>>,
     #[cfg(feature = "in-process")]
     born: Vec<u64>,
     bindings: Vec<Entry>,
@@ -6939,7 +6954,6 @@ impl Engine {
             keepers,
             takers,
             sent_credits: Vec::new(),
-            own_rings: Vec::new(),
             one_whole_count: false,
             tells: Tells::Whole,
             #[cfg(feature = "in-process")]
@@ -7116,7 +7130,6 @@ impl Engine {
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
-            self.own_rings[at] = standing.own_rings.get(stood).and_then(Clone::clone);
             self.born[at] = standing.born[stood];
         }
     }

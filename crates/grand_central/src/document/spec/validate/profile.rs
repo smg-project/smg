@@ -17,7 +17,7 @@ use crate::{
     policies::{
         bucket::Bucket,
         cache_aware::{Gates, KvPressure, PrefixAffinity, WarmupSlice},
-        consistent_hashing::{ConsistentHash, SharedRing},
+        consistent_hashing::ConsistentHash,
         least_load::LeastLoad,
     },
     stages::{
@@ -331,10 +331,6 @@ fn credited_at(p: &ProfileSpec) -> Option<usize> {
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "stage inputs plus optional shared ring handle"
-)]
 fn scorer_of(
     stage: &ScoreStage,
     gates: Gates,
@@ -343,7 +339,6 @@ fn scorer_of(
     from: StageInputs<'_>,
     sent: impl FnOnce() -> Arc<DispatchCredit>,
     at: &At,
-    own_ring: &mut Option<SharedRing>,
 ) -> Result<Box<dyn Scorer>, SpecError> {
     let max_age = from.reports.max_age_ms();
     Ok(match stage {
@@ -388,12 +383,10 @@ fn scorer_of(
         ScoreStage::Bucket(p) => built_scorer(Bucket::new(p)),
         ScoreStage::ConsistentHash(p) => {
             let ring = ConsistentHash::new(p.bounded_load.as_ref());
-            let ring = match p.prefix_tokens {
+            built_scorer(match p.prefix_tokens {
                 Some(tokens) => ring.keyed_by_prefix(tokens, gates, boundaries),
                 None => ring,
-            };
-            *own_ring = ring.shared_ring();
-            built_scorer(ring)
+            })
         }
         ScoreStage::ResidentWork(p) => {
             with_load_report_age_limit(ResidentWork::new(p.request_tokens), max_age)
@@ -940,12 +933,7 @@ pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
     u32::try_from(longest).unwrap_or(u32::MAX)
 }
 
-type BuiltProfile = (
-    Profile,
-    bool,
-    Option<Arc<DispatchCredit>>,
-    Option<SharedRing>,
-);
+type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
 
 /// The build reads only block size, boundaries, block-hash bound and report age limit, no header;
 /// `AppliedSpec::keep_from` relies on that.
@@ -994,7 +982,6 @@ pub(super) fn check_profile(
     }
     let backend_queue = has_backend_queue(&p.score);
     let mut scorers = Vec::with_capacity(p.score.len());
-    let mut own_ring = None;
     let mut by_key = false;
     let mut kv_gate = None;
     for (i, entry) in p.score.iter().enumerate() {
@@ -1049,7 +1036,6 @@ pub(super) fn check_profile(
             from,
             count,
             &stage_at,
-            &mut own_ring,
         )?;
         let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
         depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));
@@ -1108,7 +1094,6 @@ pub(super) fn check_profile(
         },
         by_key,
         sent.asked,
-        own_ring.filter(|_| p.score.len() == 1),
     ))
 }
 
