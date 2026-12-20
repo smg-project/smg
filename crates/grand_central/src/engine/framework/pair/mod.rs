@@ -9,8 +9,9 @@ use super::{
 };
 #[cfg(feature = "in-process")]
 use super::{
-    pair_classes::PartnerClasses, run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn,
-    PairFallback, RefusedPlaces, RowTests, WRITTEN_PAIR_FROM,
+    fold_survivors, pair_classes::PartnerClasses, run_side_drawn_written, score_survivors,
+    single_emptied, Buffers, DrawnPair, DrawnSide, Marks, PairDrawn, PairFallback, Planned,
+    RefusedPlaces, RowTests, WRITTEN_PAIR_FROM,
 };
 #[cfg(feature = "in-process")]
 use crate::{engine::view::Phase, Draw};
@@ -51,6 +52,108 @@ pub(crate) fn prefill_row(
     prefills.iter().find(|row| row.id == id)
 }
 
+#[cfg(feature = "in-process")]
+mod kept {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// Decode profile and partner-list selection of a pick that consumed a normal decode turn.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct DecodeOrigin {
+        pub(crate) profile: u16,
+        pub(crate) among_first: bool,
+    }
+
+    /// Normal decode turn lent across one retry ask of the same placing call.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct DecodeTurn {
+        pub(crate) place: u32,
+        pub(crate) profile: u16,
+        pub(crate) partners_id: u32,
+    }
+
+    thread_local! {
+        static LEFT: Cell<Option<((u32, u32), DecodeOrigin)>> = const { Cell::new(None) };
+        static LOST: Cell<Option<(DecodeTurn, *const [WorkerId])>> = const { Cell::new(None) };
+    }
+
+    /// Restores the outer call's lent decode turn when dropped.
+    pub(crate) struct Lent(Option<(DecodeTurn, *const [WorkerId])>);
+
+    impl Lent {
+        pub(crate) fn leave(lost: Option<((u32, u32), DecodeOrigin)>) {
+            LEFT.set(lost);
+        }
+
+        pub(crate) fn left() -> Option<((u32, u32), DecodeOrigin)> {
+            LEFT.take()
+        }
+
+        pub(crate) fn of(turn: Option<DecodeTurn>, missed: &[WorkerId]) -> Self {
+            Self(LOST.replace(turn.map(|t| (t, std::ptr::from_ref(missed)))))
+        }
+    }
+
+    impl Drop for Lent {
+        fn drop(&mut self) {
+            LOST.set(self.0);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in crate::engine::framework) fn kept_decode(
+        index: u16,
+        profile: Planned<'_>,
+        cx: &Constraints<'_>,
+        partners_id: u32,
+    ) -> Option<u32> {
+        let (turn, missed) = LOST.get()?;
+        let ok = std::ptr::eq(missed, cx.excluded)
+            && turn.profile == index
+            && turn.partners_id != 0
+            && turn.partners_id == partners_id
+            && keeps_its_first(profile);
+        ok.then_some(turn.place)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in crate::engine::framework) fn decode_asked_again(
+        (profile, index): (Planned<'_>, u16),
+        (facts, pool, cx): (&RequestFacts<'_>, &PoolFacts<'_>, &Constraints<'_>),
+        set: Set<'_>,
+        buf: &mut Buffers,
+        turns: bool,
+        (pools, class, firsts): (&PairPools<'_>, u32, bool),
+        room: &mut Decision,
+    ) {
+        let Some(kept) = kept_decode(index, profile, cx, pools.partner_id(class, firsts)) else {
+            return run_side::<true, false>(
+                profile, index, facts, pool, set, cx, buf, None, turns, room,
+            );
+        };
+        let rows = set.candidates;
+        let emptied = (!fold_survivors(facts, set, cx, buf))
+            .then(|| filter(profile, facts, cx, buf, set))
+            .flatten();
+        let lifted = emptied.map_or(LiftedVeto::None, |_| buf.lifted);
+        let pick = (lifted != LiftedVeto::Liveness)
+            .then(|| buf.keep_place(profile, facts, rows, kept, lifted))
+            .flatten();
+        *room = match (pick, emptied) {
+            (Some(pick), _) => pick,
+            (None, Some(by)) => single_emptied(profile, index, facts, pool, rows, by, buf, None),
+            (None, None) => score_survivors(profile, index, facts, pool, rows, buf, None),
+        };
+    }
+}
+
+#[cfg(feature = "in-process")]
+pub(super) use kept::{decode_asked_again, kept_decode};
+#[cfg(feature = "in-process")]
+pub(crate) use kept::{DecodeOrigin, DecodeTurn, Lent};
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FollowsBy {
     #[cfg(feature = "in-process")]
@@ -96,6 +199,8 @@ impl Engine {
     ) {
         // A shed-over word an earlier decision left is cleared here ([`Scratch::shed_over`]).
         scratch.shed_over = None;
+        #[cfg(feature = "in-process")]
+        scratch.set_decode_turn(None);
         scratch.single.reset_exclusions();
         scratch.decode.reset_exclusions();
         let bare = Trace {
@@ -459,14 +564,40 @@ impl Engine {
             let classes = pools.partners(&class, firsts);
             let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
             if defaulted {
-                *room = vetoed::paired_decode(
+                #[cfg(feature = "in-process")]
+                let kept = (!decode_cx.excluded.is_empty())
+                    .then(|| {
+                        kept_decode(
+                            decode_index,
+                            decode_profile,
+                            decode_cx,
+                            pools.partner_id(class, firsts),
+                        )
+                    })
+                    .flatten();
+                #[cfg(not(feature = "in-process"))]
+                let kept = None;
+                *room = vetoed::paired_decode_with(
                     &decode_half(),
                     classes,
                     pool,
                     &mut scratch.decode,
                     last_shed.is_some(),
+                    kept,
                 );
+                #[cfg(feature = "in-process")]
+                if scratch.decode.lifted == LiftedVeto::Overload
+                    && !decode_placed
+                    && !scratch.decode.turnless
+                    && matches!(room, Decision::Pick(_))
+                {
+                    scratch.decode.turned = Some(decode_index);
+                }
             } else if decode_placed {
+                #[cfg(feature = "in-process")]
+                {
+                    scratch.decode.partners = pools.partner_id(class, firsts);
+                }
                 *room = self.placed_side::<true, false>(
                     binding,
                     decode_index,
@@ -495,6 +626,8 @@ impl Engine {
                     decode_cx,
                     &mut scratch.decode,
                     self.set_turns[usize::from(decode_index)],
+                    #[cfg(feature = "in-process")]
+                    (&pools, class, firsts),
                     room,
                 );
             }
@@ -667,6 +800,7 @@ impl Engine {
             .filter(|_| tests_room)
             .and_then(|set| set.with_open_count(decodes.0.len()));
         scratch.shed_over = None;
+        scratch.set_decode_turn(None);
         scratch.single.no_lift();
         let mut side_facts = *facts;
         side_facts.phase = Phase::Prefill;
@@ -720,6 +854,12 @@ impl Engine {
         *trace = prefill_pick.trace;
         trace.lifted = lifted;
         *session_verdict = prefill_pick.session_verdict;
+        if !scratch.decode.turnless {
+            scratch.set_decode_turn(Some(DecodeOrigin {
+                profile: decode_index,
+                among_first: false,
+            }));
+        }
         true
     }
 

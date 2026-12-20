@@ -67,8 +67,6 @@ fn spec_text() -> String {
     format!(
         r#"apiVersion: smg.policy/v1
 explain: {{ sample: 1 }}
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     filter:

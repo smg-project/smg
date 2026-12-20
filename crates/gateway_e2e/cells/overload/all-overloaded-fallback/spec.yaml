@@ -2,7 +2,6 @@
 # load limit of 8 waiting requests. Where every worker is at it, the binding
 # sheds nothing, so the picker chooses among them all.
 apiVersion: smg.policy/v1
-view: { max_report_age_ms: 30000 }
 admissions:
   worker_load:
     load_limits:

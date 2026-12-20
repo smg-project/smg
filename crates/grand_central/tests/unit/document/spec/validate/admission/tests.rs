@@ -65,7 +65,6 @@ fn under_role(role: &str, mut written: Value) -> Value {
 fn document(admissions: Value, bindings: Value) -> PolicySpec {
     let written = json!({
         "apiVersion": "smg.policy/v1",
-        "view": { "max_report_age_ms": 15000 },
         "profiles": {
             "p": { "score": ["least-load"], "pick": "best" },
             "d": { "score": ["least-load"], "pick": "best" }

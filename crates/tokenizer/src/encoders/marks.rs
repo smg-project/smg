@@ -15,11 +15,15 @@
 
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use serde_json::Value;
 
 use super::PromptSegment;
-use crate::{chat_template::ChatTemplateParams, native::AddedTokens, traits::SpecialTokens};
+use crate::{
+    chat_template::ChatTemplateParams,
+    native::AddedTokens,
+    traits::{ControlSpan, SpecialTokens},
+};
 
 /// The mark before a control token the renderer wrote.
 pub(crate) const START: char = '\u{FDD0}';
@@ -515,13 +519,12 @@ pub(crate) fn marked_special_tokens(tokens: &SpecialTokens) -> SpecialTokens {
 
 /// The messages and parameters a template renders. For a marked template
 /// (see `ChatTemplateState::mark_controls`), every request string (the
-/// messages, the tools, the documents, the template keyword arguments) with
-/// the marks removed, so no request can forge a control token, and the
-/// special tokens the template reads between the marks; for any other
-/// template, the request as given, the tokenizer's special tokens standing
-/// in when the caller passed none. Owns the copies it had to make, borrows
-/// the rest; the messages go back to the caller beside it, so a vector the
-/// caller handed over stays its own when no mark was removed.
+/// messages, the tools, the documents, the template keyword arguments) has
+/// its marks removed except validated `control_spans`, which are marked, and
+/// the special tokens the template reads are marked; for any other template,
+/// the request as given, the tokenizer's special tokens standing in when the
+/// caller passed none. Owns the copies it had to make (including when
+/// `control_spans` is non-empty), borrows the rest.
 pub(crate) struct TemplateInputs<'a> {
     tools: Option<Cow<'a, [Value]>>,
     documents: Option<Cow<'a, [Value]>>,
@@ -531,17 +534,18 @@ pub(crate) struct TemplateInputs<'a> {
 
 impl<'a> TemplateInputs<'a> {
     /// The inputs of `messages` under `params`: unmarked when `marked_tokens`
-    /// is given (the tokenizer's special tokens between the marks, read when
-    /// the caller passed none; the caller's own are marked here), else as
-    /// given, with `special_tokens` standing in for the caller's. The
-    /// messages come back first: a copy when a mark was removed, else the
-    /// caller's own.
+    /// is given (with validated `control_spans` marked against `controls` and
+    /// special tokens marked), else as given, with `special_tokens` standing in
+    /// for the caller's. Returns owned messages when marks were stripped or
+    /// spans applied, else the caller's own.
     pub(crate) fn new(
         messages: Cow<'a, [Value]>,
         params: &ChatTemplateParams<'a>,
         marked_tokens: Option<&'a SpecialTokens>,
         special_tokens: &'a SpecialTokens,
-    ) -> (Cow<'a, [Value]>, Self) {
+        control_spans: &[ControlSpan],
+        controls: Option<&AddedTokens>,
+    ) -> Result<(Cow<'a, [Value]>, Self)> {
         let Some(marked_tokens) = marked_tokens else {
             let inputs = Self {
                 tools: params.tools.map(Cow::Borrowed),
@@ -549,14 +553,18 @@ impl<'a> TemplateInputs<'a> {
                 template_kwargs: params.template_kwargs.map(Cow::Borrowed),
                 special_tokens: Cow::Borrowed(params.special_tokens.unwrap_or(special_tokens)),
             };
-            return (messages, inputs);
+            return Ok((messages, inputs));
         };
-        let unmarked = match without_marks(&messages) {
-            Cow::Owned(unmarked) => Some(unmarked),
-            Cow::Borrowed(_) => None,
+        let messages = if control_spans.is_empty() {
+            match without_marks(&messages) {
+                Cow::Owned(unmarked) => Cow::Owned(unmarked),
+                Cow::Borrowed(_) => messages,
+            }
+        } else {
+            strip_and_mark_controls(messages, control_spans, controls)?
         };
-        (
-            unmarked.map_or(messages, Cow::Owned),
+        Ok((
+            messages,
             Self {
                 tools: params.tools.map(without_marks),
                 documents: params.documents.map(without_marks),
@@ -566,7 +574,7 @@ impl<'a> TemplateInputs<'a> {
                     None => Cow::Borrowed(marked_tokens),
                 },
             },
-        )
+        ))
     }
 
     /// `params` with its strings replaced by these (a prepared form of the
@@ -586,6 +594,105 @@ impl<'a> TemplateInputs<'a> {
             ..params
         }
     }
+}
+
+/// Validates `control_spans` against `controls`, strips untrusted marks from
+/// every message field, and marks only the trusted control spans.
+fn strip_and_mark_controls<'a>(
+    messages: Cow<'a, [Value]>,
+    control_spans: &[ControlSpan],
+    controls: Option<&AddedTokens>,
+) -> Result<Cow<'a, [Value]>> {
+    let mut spans = Cow::Borrowed(control_spans);
+    if !spans.is_sorted_by_key(|s| (s.message, s.range.start)) {
+        spans.to_mut().sort_by_key(|s| (s.message, s.range.start));
+    }
+    let mut prev: Option<(usize, usize)> = None;
+    for s in spans.iter() {
+        let text = messages
+            .get(s.message)
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!("control span message {} has no string content", s.message)
+            })?;
+        ensure!(
+            s.range.start < s.range.end
+                && s.range.end <= text.len()
+                && text.is_char_boundary(s.range.start)
+                && text.is_char_boundary(s.range.end)
+                && prev.is_none_or(|(m, end)| m != s.message || s.range.start >= end),
+            "invalid control span {:?} in message {}",
+            s.range,
+            s.message
+        );
+        let anchor = strip(&text[s.range.clone()]);
+        let covered = !anchor.is_empty()
+            && controls.is_some_and(|c| {
+                c.ranges(&anchor)
+                    .try_fold(0, |end, r| (r.start == end).then_some(r.end))
+                    == Some(anchor.len())
+            });
+        ensure!(
+            covered,
+            "control span {:?} in message {} does not consist solely of control tokens",
+            s.range,
+            s.message
+        );
+        prev = Some((s.message, s.range.end));
+    }
+    let mut out = messages.into_owned();
+    let mut cursor = 0;
+    for (idx, msg) in out.iter_mut().enumerate() {
+        let start = cursor;
+        while cursor < spans.len() && spans[cursor].message == idx {
+            cursor += 1;
+        }
+        if start == cursor {
+            if carries_marks(msg) {
+                *msg = stripped(msg);
+            }
+            continue;
+        }
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
+        };
+        let marked = mark_content_spans(
+            obj["content"].as_str().unwrap_or_default(),
+            &spans[start..cursor],
+            controls,
+        );
+        if obj
+            .iter()
+            .any(|(k, v)| has_marks(k) || (k != "content" && carries_marks(v)))
+        {
+            *obj = obj
+                .iter()
+                .filter(|(k, _)| k.as_str() != "content")
+                .map(|(k, v)| (strip(k).into_owned(), stripped(v)))
+                .collect();
+        }
+        obj.insert("content".into(), Value::String(marked));
+    }
+    Ok(Cow::Owned(out))
+}
+
+/// Strips marks outside `spans` and marks control spellings inside each span.
+fn mark_content_spans(text: &str, spans: &[ControlSpan], controls: Option<&AddedTokens>) -> String {
+    let mut out =
+        String::with_capacity(text.len() + spans.len() * (START.len_utf8() + END.len_utf8()));
+    let mut pos = 0;
+    for s in spans {
+        out.push_str(&strip(&text[pos..s.range.start]));
+        let anchor = strip(&text[s.range.clone()]);
+        match controls {
+            Some(c) => out.push_str(&mark_controls(&anchor, c)),
+            None => out.push_str(&anchor),
+        }
+        pos = s.range.end;
+    }
+    out.push_str(&strip(&text[pos..]));
+    out
 }
 
 #[cfg(test)]
@@ -1170,5 +1277,70 @@ mod tests {
                 assert_eq!(flat.len(), pad_len + 5);
             }
         }
+    }
+
+    #[test]
+    fn strip_and_mark_controls_sorts_walks_messages_and_rejects_non_control_spans() {
+        use crate::native::Added;
+
+        let controls = AddedTokens::build(&[
+            Added::plain("[IMG]".to_string(), 10),
+            Added::plain("[IMG_END]".to_string(), 11),
+            Added::plain("[/INST]".to_string(), 4),
+        ])
+        .unwrap()
+        .unwrap();
+
+        let messages = vec![
+            json!({"role": "user", "content": "[IMG][IMG_END] text [IMG]"}),
+            json!({"role": "user", "content": "middle \u{FDD0}[IMG]\u{FDD1}"}),
+            json!({"role": "user", "content": "last [IMG]"}),
+        ];
+        let spans = [
+            ControlSpan {
+                message: 2,
+                range: 5..10,
+            },
+            ControlSpan {
+                message: 0,
+                range: 5..14,
+            },
+            ControlSpan {
+                message: 0,
+                range: 0..5,
+            },
+        ];
+        let out = strip_and_mark_controls(Cow::Owned(messages), &spans, Some(&controls)).unwrap();
+        assert_eq!(
+            out[0]["content"].as_str().unwrap(),
+            format!("{}{} text [IMG]", mark("[IMG]"), mark("[IMG_END]"))
+        );
+        assert_eq!(out[1]["content"].as_str().unwrap(), "middle [IMG]");
+        assert_eq!(
+            out[2]["content"].as_str().unwrap(),
+            format!("last {}", mark("[IMG]"))
+        );
+
+        let too_short = vec![json!({"role": "user", "content": "[IMG]"})];
+        assert!(strip_and_mark_controls(
+            Cow::Owned(too_short),
+            &[ControlSpan {
+                message: 0,
+                range: 0..4,
+            }],
+            Some(&controls),
+        )
+        .is_err());
+
+        let too_wide = vec![json!({"role": "user", "content": "[IMG] x [/INST]"})];
+        assert!(strip_and_mark_controls(
+            Cow::Owned(too_wide),
+            &[ControlSpan {
+                message: 0,
+                range: 0..15,
+            }],
+            Some(&controls),
+        )
+        .is_err());
     }
 }

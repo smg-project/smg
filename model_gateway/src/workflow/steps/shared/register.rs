@@ -192,7 +192,7 @@ fn write_batch(
                 worker.model_id(),
                 worker_id
             );
-            pd_admission::announce_decode_window(worker.as_ref());
+            pd_admission::announce_decode_window(registry, worker);
             worker_ids.push(worker_id);
         }
         Ok(())

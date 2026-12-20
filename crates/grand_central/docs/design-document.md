@@ -55,7 +55,6 @@ pub struct ViewSpec {
     pub block_size: Option<u32>,             // token block size until a worker publishes one
     pub boundaries: Vec<u32>,                // token positions for prefix keys
     pub max_block_hashes: u32,               // most block hashes a request carries
-    pub max_report_age_ms: Option<u64>,      // oldest load report the stages may use
     pub labels: Vec<String>,                 // worker labels a stage may read
     pub zones: Vec<String>,                  // zones a stage may tell apart
     pub engines: Vec<String>,                // runtime families, written `runtimes`

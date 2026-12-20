@@ -3,8 +3,6 @@
 # Every other request uses short, with no admission. A text prompt is
 # sized by its bytes over four.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   long:
     pick: round-robin
