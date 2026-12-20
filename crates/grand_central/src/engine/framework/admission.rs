@@ -1109,6 +1109,9 @@ fn live_count(count: i64) -> f64 {
     }
 }
 
+/// `Held::usage_panic_state` bits. `USAGE_WARNED` (bit 0) lasts one scrape failure episode;
+/// `USAGE_FAILED` (a read panicked) and `USAGE_READ` (a read succeeded while warned) last one
+/// `uses_told` pass, which ends the episode only if it read the worker and none panicked.
 const USAGE_WARNED: u8 = 1;
 const USAGE_FAILED: u8 = 2;
 const USAGE_READ: u8 = 4;
@@ -3198,6 +3201,8 @@ impl Admitted {
 
     pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>, bool)) {
         let kept = self.kept.lock();
+        // A pass that unwound out of the host's `each` skipped the reset at the end: drop its
+        // per-pass bits (`> USAGE_WARNED`, since `USAGE_WARNED` is bit 0) before starting.
         for worker in kept.workers.values() {
             let state = worker.usage_panic_state.load(Relaxed);
             if state > USAGE_WARNED {
