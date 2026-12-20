@@ -24,12 +24,15 @@ pub(crate) fn note_prefix_mismatch(byte_run: bool) {
     });
 }
 
+/// Cumulative recoveries of one kind across all tokenizer instances.
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeActivityStats {
     pub kind: &'static str,
     pub prefix_mismatches: u64,
 }
 
+/// Process-lifetime recoveries of the `byte_run` and `decoder` kinds, counting activity from
+/// before a metrics recorder exists.
 pub fn decode_activity_stats() -> [DecodeActivityStats; 2] {
     [("byte_run", &BYTE_RUN), ("decoder", &DECODER)].map(|(kind, counter)| DecodeActivityStats {
         kind,

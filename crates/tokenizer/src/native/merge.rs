@@ -33,8 +33,9 @@ const SHORT_PIECE_SMALL: usize = 32;
 const SHORT_PIECE_FLAT: usize = 25;
 const SHORT_PIECE_TINY: usize = 16;
 const SHORT_PIECE_MICRO: usize = 8;
-/// Bits of a position in a short merge's key `merge << SHORT_KEY_BITS | position`, so a minimum is
-/// the least rank, among repeats the leftmost, and carries the product.
+/// Bits of a position in a short merge's key `merge << SHORT_KEY_BITS | position`; a table gives
+/// one rank one product, so a minimum is the least rank, among repeats the leftmost, and carries
+/// the product.
 const SHORT_KEY_BITS: u32 = SHORT_PIECE_SYMBOLS.trailing_zeros();
 const SHORT_KEY_MASK: u32 = (1 << SHORT_KEY_BITS) - 1;
 const NO_KEY: u64 = u64::MAX;

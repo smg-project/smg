@@ -124,6 +124,7 @@ impl Sequence {
         Self::new_with_options(tokenizer, false)
     }
 
+    /// Create a new empty sequence with skip_special_tokens option.
     #[inline]
     pub fn new_with_options(tokenizer: Arc<dyn TokenizerTrait>, skip_special_tokens: bool) -> Self {
         Self::new_inner(tokenizer, skip_special_tokens, false)
@@ -162,10 +163,12 @@ impl Sequence {
         }
     }
 
+    /// Create a sequence with initial tokens.
     pub fn with_tokens(tokenizer: Arc<dyn TokenizerTrait>, token_ids: Vec<TokenIdType>) -> Self {
         Self::with_tokens_and_options(tokenizer, token_ids, false)
     }
 
+    /// Create a sequence with initial tokens and skip_special_tokens option.
     pub fn with_tokens_and_options(
         tokenizer: Arc<dyn TokenizerTrait>,
         token_ids: Vec<TokenIdType>,
@@ -207,6 +210,7 @@ impl Sequence {
         self.total_tokens == 0
     }
 
+    /// Get the total number of tokens appended (logical length, not buffer size)
     #[inline]
     pub fn len(&self) -> usize {
         self.total_tokens
@@ -236,6 +240,7 @@ impl Sequence {
         Ok(())
     }
 
+    /// Append a single token to the sequence and return newly decoded text.
     #[inline]
     pub fn append_token(&mut self, token_id: TokenIdType) -> Result<String> {
         if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
@@ -342,6 +347,8 @@ impl Sequence {
         Ok(step.into_text())
     }
 
+    /// How many steps or finishes of this sequence streamed a best-effort remainder because the
+    /// decoder had rewritten text already emitted.
     #[inline]
     pub fn prefix_mismatches(&self) -> u32 {
         match &self.incremental {
@@ -405,6 +412,7 @@ impl Sequence {
         self.incremental.is_some()
     }
 
+    /// The token ids in the buffer (a sliding window, not the full history).
     #[inline]
     pub fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids

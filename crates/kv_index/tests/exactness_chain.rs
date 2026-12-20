@@ -289,9 +289,8 @@ impl Harness {
         produced.is_ok()
     }
 
-    /// The engine stores a tail after a parent it names whether or not the index holds it; both
-    /// indexers reject it, and the gateway's fallback files the tail without a parent at position
-    /// 0.
+    /// The engine names a parent whether or not the index holds it; where it does not, both
+    /// indexers reject the store, and the gateway's fallback files the tail without a parent.
     fn store_tail_under_named_parent(&mut self) {
         let Some(index) = self.pick_held() else {
             return;

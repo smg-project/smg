@@ -18,8 +18,10 @@ use crate::{
 
 type KeyedMap<K, V> = HashMap<K, V, KeyedHash>;
 
+/// One mask bit per engine group index.
 pub const MAX_GROUPS: u32 = 16;
 
+/// Matches `COPIES_CAP` in the worker crate's `kv_events/apply.rs`.
 const COPIES_CAP: u8 = 8;
 
 /// The index may never accept blocks from another rank or below the block of record.
@@ -45,6 +47,7 @@ impl GroupKind {
     }
 }
 
+/// One non-main group a worker publishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group {
     pub index: u32,
@@ -74,12 +77,14 @@ impl Group {
     }
 }
 
+/// What [`WorkerGroups::cap`] decided for one worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cap {
     pub depth: u32,
     pub by: Option<u32>,
 }
 
+/// A worker's overlap the rule shrank: for the decision trace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupCap {
     pub worker: u32,
@@ -125,6 +130,7 @@ impl Memberships {
     }
 }
 
+/// One worker's non-main memberships, written by its event stream and read during routing.
 #[derive(Default)]
 pub struct WorkerGroups {
     inner: RwLock<Memberships>,
@@ -135,6 +141,7 @@ impl WorkerGroups {
         Self::default()
     }
 
+    /// A missing or unknown kind preserves a known kind.
     pub fn learn(&self, index: u32, kind: Option<GroupKind>, width: u32) {
         let inner = &mut *self.inner.write();
         let at = inner.group_at(index);
@@ -215,10 +222,12 @@ impl WorkerGroups {
         }
     }
 
+    /// Single-group form of [`Self::stored`].
     pub fn group_stored(&self, index: u32, hashes: &[SequenceHash]) -> (usize, usize) {
         self.stored(mask_of(index), hashes)
     }
 
+    /// Single-group form of [`Self::removed`].
     pub fn group_removed(&self, index: u32, hashes: &[SequenceHash]) {
         self.removed(mask_of(index), hashes);
     }
@@ -258,6 +267,7 @@ impl WorkerGroups {
         (placed, unplaced)
     }
 
+    /// Remove one copy per selected group.
     pub fn removed(&self, mask: u16, hashes: &[SequenceHash]) {
         if mask == 0 {
             return;
@@ -294,6 +304,7 @@ impl WorkerGroups {
         }
     }
 
+    /// An empty cache restores completeness.
     pub fn clear(&self) {
         let inner = &mut *self.inner.write();
         inner.by_engine.clear();
@@ -322,6 +333,7 @@ impl WorkerGroups {
         inner.incomplete = false;
     }
 
+    /// For a nonzero mask, queue worker hashes for [`Self::main_stored`].
     pub fn waiting(&self, mask: u16, hashes: &[SequenceHash]) -> usize {
         if mask == 0 {
             return 0;
@@ -346,6 +358,7 @@ impl WorkerGroups {
         }
     }
 
+    /// A complete view names every indexed main block.
     pub fn is_complete(&self) -> bool {
         !self.inner.read().incomplete
     }
@@ -354,6 +367,7 @@ impl WorkerGroups {
         self.inner.read().retained.len()
     }
 
+    /// Includes names kept after main removal while a group still retains the block.
     pub fn named_blocks(&self) -> usize {
         let inner = self.inner.read();
         inner.by_engine.len() + inner.lingering.len()
@@ -363,14 +377,17 @@ impl WorkerGroups {
         self.inner.read().pending.len()
     }
 
+    /// Blocks refused at the pending limit.
     pub fn dropped_blocks(&self) -> u64 {
         self.inner.read().dropped
     }
 
+    /// Main blocks the view could not name because it did not know their parent.
     pub fn unnamed_blocks(&self) -> u64 {
         self.inner.read().unnamed
     }
 
+    /// Non-main groups in the order learned.
     pub fn groups(&self) -> Vec<Group> {
         self.inner.read().groups.clone()
     }
@@ -459,6 +476,7 @@ fn bits(mask: u16) -> impl Iterator<Item = u32> {
     (0..MAX_GROUPS).filter(move |group| mask & (1 << group) != 0)
 }
 
+/// One model's views by interned worker ID.
 #[derive(Default)]
 pub struct GroupViews {
     count: AtomicUsize,
@@ -535,6 +553,7 @@ impl GroupViews {
         }
     }
 
+    /// Blocks retained by non-main groups over every worker's view.
     pub fn retained_blocks(&self) -> usize {
         self.views
             .read()

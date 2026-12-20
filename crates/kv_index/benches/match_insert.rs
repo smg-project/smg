@@ -199,7 +199,8 @@ fn bench_string_tree(c: &mut Criterion) {
     });
 
     // The request routes to a tenant other than the one it matched: the insert replay attaches the
-    // routed tenant on every path node instead of taking the skip branch that "hit" measures.
+    // routed tenant on every path node instead of taking the skip branch that "hit" measures. It
+    // attaches once per tenant per tree, so the tree is rebuilt every TENANTS setups.
     let mut other_tree = warm_string_tree().0;
     let next_names: HashMap<&str, &str> = tenants
         .iter()

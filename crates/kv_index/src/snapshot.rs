@@ -9,12 +9,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Compact serializable snapshot of a radix tree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TreeSnapshot {
     /// Flattened tree nodes in pre-order (parent before children).
     pub nodes: Vec<SnapshotNode>,
 }
 
+/// A single node in the serialized tree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SnapshotNode {
     pub edge: String,
@@ -30,18 +32,22 @@ impl TreeSnapshot {
         Self { nodes: Vec::new() }
     }
 
+    /// Serialize to bincode bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, Box<bincode::ErrorKind>> {
         bincode::serialize(self)
     }
 
+    /// Deserialize from bincode bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Box<bincode::ErrorKind>> {
         bincode::deserialize(bytes)
     }
 
+    /// Number of nodes in the snapshot.
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
 
+    /// Total serialized edge bytes (approximate wire size without overhead).
     pub fn total_edge_bytes(&self) -> usize {
         self.nodes.iter().map(|n| n.edge.len()).sum()
     }

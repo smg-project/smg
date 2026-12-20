@@ -172,8 +172,8 @@ fn main() {
             None
         };
         for prompt in load_prompts(&root, set, max_tokens) {
-            // The first encode also times the cold path: nothing of this prompt is in any word or
-            // piece cache yet.
+            // The first encode of a prompt is its cold time: no earlier encode of it has filled the
+            // word or piece caches, though an earlier prompt's words may be there.
             let t0 = Instant::now();
             let encoding = tok.encode(&prompt.text, false).expect("encode");
             let cold = t0.elapsed().as_secs_f64();

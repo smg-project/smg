@@ -551,7 +551,8 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
     }
     let inc_faults = minor_faults().saturating_sub(faults0);
     // The step samples come from separate streams; their buffer is written once first so no push
-    // takes a page fault between two timed steps. `--rawbuf` keeps an untouched allocation.
+    // takes a page fault between two timed steps (non-zero: a zeroed allocation leaves its pages
+    // untouched). `--rawbuf` keeps an untouched allocation.
     let raw_buf = flags.contains_key("rawbuf");
     let buf_form = if raw_buf { "raw" } else { "written" };
     let mut step_ns = if raw_buf {
@@ -1578,7 +1579,7 @@ fn cell_mem(
         "growth_kb_per_thread_shared": (rss_t1 as f64 - rss_t0 as f64) / threads as f64,
         "rss_kb_own_before": rss_o0, "rss_kb_own_alive": rss_o1,
         // Level is counted from before the first thread phase; the own phase reuses allocator
-        // arenas the shared phase left resident, so level = growth + left.
+        // arenas the shared phase left resident, so level is about growth + left.
         "level_kb_per_thread_own": (rss_o1 as f64 - rss_t0 as f64) / threads as f64,
         "left_kb_per_thread_shared": (rss_t2 as f64 - rss_t0 as f64) / threads as f64,
         "growth_kb_per_thread_own": (rss_o1 as f64 - rss_o0 as f64) / threads as f64,
@@ -1647,8 +1648,8 @@ fn cell_fail(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
             }
         }
     }
-    // The crates disagree on whether `vocab_size()` includes added tokens, so the out-of-vocabulary
-    // ids are vocab_size + 65,536 (past every added block) and `u32::MAX`.
+    // The crates disagree on whether `vocab_size()` includes added tokens, so the ids surely out of
+    // vocabulary are vocab_size + 65,536 (past every added block) and `u32::MAX`.
     for (name, ids) in [
         ("oob_vocab_size_as_reported", vec![vs]),
         ("oob_vocab_size_plus_65536", vec![vs + 65_536]),

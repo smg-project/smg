@@ -335,8 +335,8 @@ fn segment_encoding_matches_vendor_token_ids() {
     .expect("k3 id fixtures must exist");
     let cases: Value = serde_json::from_str(&raw).expect("fixtures must be valid JSON");
 
-    // Flat encode of the rendered text cannot reproduce the reference ids: marker strings inside
-    // message text become control ids, and BPE merges across attribute-piece boundaries.
+    // A flat encode of these cases' rendered text cannot reproduce the reference ids: marker
+    // strings in message text become control ids, and BPE merges across attribute-piece boundaries.
     const FLAT_DIFFERS: &[&str] = &[
         "injected_markers",
         "tool_call_round_trip",

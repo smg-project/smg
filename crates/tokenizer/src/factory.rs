@@ -21,6 +21,7 @@ use crate::{
     traits,
 };
 
+/// The kind of tokenizer a file holds, as [`get_tokenizer_info`] reports it.
 #[derive(Debug, Clone)]
 pub enum TokenizerType {
     HuggingFace(String),
@@ -33,7 +34,7 @@ pub fn create_tokenizer_from_file(file_path: &str) -> Result<Arc<dyn traits::Tok
 }
 
 /// It reads the files beside the tokenizer as a gateway that runs remote code does
-/// (`Readings::Current`); its sibling constructors read them as `Readings::Released`.
+/// (`Readings::Current`), as `create_registered_tokenizer` does; the others read `Released`.
 pub fn create_tokenizer_with_chat_template(
     file_path: &str,
     chat_template_path: Option<&str>,
@@ -115,7 +116,7 @@ pub(crate) fn create_tokenizer_reading(
             ));
         }
 
-        // Priority 3: tiktoken.model / *.tiktoken
+        // tiktoken.model / *.tiktoken
         // Only forward the user's explicit chat_template_path — tiktoken handles
         // its own config/discovery (tokenizer_config.json → directory discovery).
         if has_tiktoken_file(path) {
@@ -304,6 +305,8 @@ pub fn discover_chat_template_in_dir(dir: &Path) -> Option<String> {
     None
 }
 
+/// The path of the processor's chat template file `chat_template.json` in `dir`, when the
+/// checkpoint ships one.
 pub fn discover_processor_chat_template_in_dir(dir: &Path) -> Option<String> {
     let json_template_path = dir.join("chat_template.json");
     json_template_path
@@ -370,12 +373,14 @@ fn resolve_and_log_chat_template(
     final_chat_template
 }
 
+/// Loads a tokenizer from a local path or a model name, without a chat template file.
 pub async fn create_tokenizer_async(
     model_name_or_path: &str,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
     create_tokenizer_async_with_chat_template(model_name_or_path, None).await
 }
 
+/// Check if a model name looks like an OpenAI model that should use tiktoken.
 pub fn is_likely_openai_model(name: &str) -> bool {
     let bare = name.rsplit('/').next().unwrap_or(name);
 
@@ -420,6 +425,8 @@ pub async fn create_tokenizer_async_with_chat_template(
     .await
 }
 
+/// Load a registered checkpoint and allow a Python renderer according to the gateway's remote-code
+/// policy.
 pub async fn create_registered_tokenizer(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
@@ -726,10 +733,13 @@ fn create_tokenizer_from_downloaded_dir(
     }
 }
 
+/// Loads a tokenizer from a local path or a model name, blocking the calling thread.
 pub fn create_tokenizer(model_name_or_path: &str) -> Result<Arc<dyn traits::Tokenizer>> {
     create_tokenizer_with_chat_template_blocking(model_name_or_path, None)
 }
 
+/// Loads a tokenizer from a local path or a model name with an optional chat template file,
+/// blocking the calling thread.
 pub fn create_tokenizer_with_chat_template_blocking(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
@@ -770,6 +780,8 @@ pub fn create_tokenizer_with_chat_template_blocking(
     }
 }
 
+/// The kind of tokenizer the file at `file_path` holds; an error when the file is missing or of
+/// no known kind.
 pub fn get_tokenizer_info(file_path: &str) -> Result<TokenizerType> {
     let path = Path::new(file_path);
 

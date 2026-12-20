@@ -7,6 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// The path a Hugging Face tokenizer's encodes take, chosen at load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodePath {
     V1,
@@ -15,8 +16,10 @@ pub enum EncodePath {
 }
 
 impl EncodePath {
+    /// Every path, in order of preference.
     pub const ALL: [Self; 3] = [Self::V1, Self::Native, Self::Tokenizers];
 
+    /// The path's name as the metrics and the log write it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::V1 => "v1",
@@ -93,6 +96,7 @@ pub(crate) fn note_fallback(fallback: Fallback) {
     FALLBACKS[fallback.index()].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Cumulative loads of one path across all tokenizer instances.
 #[derive(Debug, Clone, Copy)]
 pub struct EncodePathLoads {
     pub path: EncodePath,
@@ -101,6 +105,7 @@ pub struct EncodePathLoads {
     pub loads: u64,
 }
 
+/// Cumulative inputs that left the direct encoder for one reason across all tokenizer instances.
 #[derive(Debug, Clone, Copy)]
 pub struct EncodeFallbacks {
     pub reason: &'static str,
@@ -108,6 +113,8 @@ pub struct EncodeFallbacks {
     pub encodes: u64,
 }
 
+/// Process-lifetime loads of each path in [`EncodePath::ALL`] order, counting loads from before a
+/// metrics recorder exists.
 pub fn encode_path_loads() -> [EncodePathLoads; 3] {
     EncodePath::ALL.map(|path| EncodePathLoads {
         path,
@@ -115,6 +122,8 @@ pub fn encode_path_loads() -> [EncodePathLoads; 3] {
     })
 }
 
+/// Process-lifetime fallbacks from the direct encoder by reason, counting those from before a
+/// metrics recorder exists.
 pub fn encode_fallbacks() -> [EncodeFallbacks; 1] {
     [Fallback::PieceDeclined].map(|fallback| EncodeFallbacks {
         reason: fallback.as_str(),

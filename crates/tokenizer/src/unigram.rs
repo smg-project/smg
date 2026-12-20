@@ -458,7 +458,8 @@ impl Charsmap {
 }
 
 /// Every admitted code point has grapheme-break class Other and is not `Extended_Pictographic` in
-/// `unicode-segmentation` 1.13, so admitted characters are separate clusters (`\r\n` apart).
+/// `unicode-segmentation` 1.13, so two admitted characters, or one beside ASCII (`\r\n` apart),
+/// are separate clusters.
 struct Admitted {
     two_byte: [u64; TWO_BYTE_WORDS],
     punct: [u64; 2],
@@ -726,6 +727,8 @@ impl UnigramEncoder {
     ) -> &'a str {
         let bytes = text.as_bytes();
         out.clear();
+        // The prefix's last character is held back when `bytes[prefix_end]` is non-ASCII and may
+        // join it in one cluster (a line feed never joins).
         let mut done = if prefix_end == 0 {
             0
         } else if bytes[prefix_end] < 0x80 {

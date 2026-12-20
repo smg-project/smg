@@ -6,6 +6,7 @@ use crate::traits::{self, TokenIdType};
 
 const INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET: usize = 5;
 
+/// Turns a stream of generated token ids into text chunks, one token at a time.
 pub struct DecodeStream {
     tokenizer: Arc<dyn traits::Tokenizer>,
 
@@ -69,6 +70,7 @@ impl DecodeStream {
         }
     }
 
+    /// Steps through `token_ids` in order and returns the chunks they complete.
     pub fn step_batch(&mut self, token_ids: &[u32]) -> Result<Vec<String>> {
         let mut chunks = Vec::with_capacity(token_ids.len());
 
@@ -81,6 +83,7 @@ impl DecodeStream {
         Ok(chunks)
     }
 
+    /// End the stream, returning complete text still held by the decoder.
     pub fn flush(&mut self) -> Result<Option<String>> {
         if self.read_offset < self.all_token_ids.len() {
             let mut token_ids = self.all_token_ids[self.read_offset..].to_vec();
@@ -106,6 +109,7 @@ impl DecodeStream {
         Ok(None)
     }
 
+    /// The prompt tokens followed by every token stepped so far.
     pub fn tokens(&self) -> &[u32] {
         &self.all_token_ids
     }

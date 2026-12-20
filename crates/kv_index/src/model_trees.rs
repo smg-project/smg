@@ -5,6 +5,7 @@ use rustc_hash::FxBuildHasher;
 
 use crate::{TenantId, TokenTree, Tree};
 
+/// A model's tree is never replaced, so a caller may keep its handle.
 #[derive(Debug)]
 pub struct ModelTrees {
     string_trees: DashMap<String, Arc<Tree>, FxBuildHasher>,
@@ -30,6 +31,7 @@ fn tree_for_model<V>(
 }
 
 impl ModelTrees {
+    /// No tree yet.
     pub fn new(page_size: usize) -> Self {
         Self {
             string_trees: DashMap::with_hasher(FxBuildHasher),
@@ -38,22 +40,26 @@ impl ModelTrees {
         }
     }
 
+    /// `model_id`'s string tree, where one was made.
     pub fn string_tree(&self, model_id: &str) -> Option<Arc<Tree>> {
         self.string_trees
             .get(model_id)
             .map(|tree| Arc::clone(tree.value()))
     }
 
+    /// `model_id`'s token tree, where one was made.
     pub fn token_tree(&self, model_id: &str) -> Option<Arc<TokenTree>> {
         self.token_trees
             .get(model_id)
             .map(|tree| Arc::clone(tree.value()))
     }
 
+    /// `model_id`'s string tree, made on first sight.
     pub fn string_tree_or_new(&self, model_id: &str) -> Arc<Tree> {
         tree_for_model(&self.string_trees, model_id, Tree::new)
     }
 
+    /// `model_id`'s token tree, made on first sight.
     pub fn token_tree_or_new(&self, model_id: &str) -> Arc<TokenTree> {
         tree_for_model(&self.token_trees, model_id, || {
             TokenTree::with_config(self.page_size, Default::default())
@@ -77,6 +83,7 @@ impl ModelTrees {
             .collect()
     }
 
+    /// Every model's string tree, copied out as [`Self::token_trees`] does.
     pub fn string_trees(&self) -> Vec<Arc<Tree>> {
         self.string_trees
             .iter()
@@ -84,6 +91,8 @@ impl ModelTrees {
             .collect()
     }
 
+    /// Inserts the empty prompt for `tenant` in the two trees of `model_id`, making them if the
+    /// model is new.
     pub fn add_tenant(&self, model_id: &str, tenant: &str) {
         self.string_tree_or_new(model_id).insert_text("", tenant);
         self.token_tree_or_new(model_id).insert_tokens(&[], tenant);
@@ -100,6 +109,7 @@ impl ModelTrees {
         }
     }
 
+    /// Purges `tenants` from the two trees of `model_id`, and from no other model's.
     pub fn remove_tenants_from_model(&self, model_id: &str, tenants: &[TenantId]) {
         if let Some(tree) = self.string_tree(model_id) {
             for tenant in tenants {
@@ -123,6 +133,7 @@ impl ModelTrees {
         }
     }
 
+    /// As [`Self::evict_string_trees`], `each` must not make a tree of this store.
     pub fn evict_token_trees(&self, max_size: usize, mut each: impl FnMut(&str, &TokenTree)) {
         for tree_ref in &self.token_trees {
             let tree = tree_ref.value();

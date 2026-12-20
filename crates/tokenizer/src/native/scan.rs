@@ -569,13 +569,13 @@ mod tests {
         let classes: Vec<&Class> = pattern.classes().iter().collect();
         let roles = Roles::build(&classes);
         let mut text = String::new();
-        // Only the exclusion cuts a run of the last class in the block at U+10400 (capitals out,
-        // small letters in).
         let mut changes = vec![PLANE];
         for class in &classes {
             class.changes_from(PLANE, &mut changes);
         }
         let ends = changes.iter().flat_map(|&code| code - 1..=code);
+        // Only the exclusion cuts a run of the last class in the block at U+10400 (capitals out,
+        // small letters in).
         let cuts = 0x1_0400..=0x1_044F;
         let sample = (0..0x11_0000u32).filter(|code| *code < PLANE || code % 7 == 0);
         for code in sample.chain(ends).chain(cuts) {

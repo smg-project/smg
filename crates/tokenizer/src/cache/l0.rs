@@ -21,6 +21,7 @@ const ENTRY_OVERHEAD_BYTES: usize = 128;
 /// The most ids a hit reads while it holds the entry's map shard. A longer entry is read after
 /// the shard is released, so a fill waiting on the shard does not wait out its copy.
 pub(super) const L0_HIT_READ_HELD_MAX_IDS: usize = 4 * 1024;
+/// Byte budget when a caller gives none (`L0Cache::new`).
 pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Its keys are key hashes already (see [`L0Cache::key`]), so a key passes through unchanged.
@@ -84,10 +85,13 @@ pub struct L0Cache {
 }
 
 impl L0Cache {
+    /// A cache of at most `max_entries` entries and `DEFAULT_MAX_BYTES`.
     pub fn new(max_entries: usize) -> Self {
         Self::with_limits(max_entries, DEFAULT_MAX_BYTES)
     }
 
+    /// A cache of at most `max_entries` entries and `max_bytes` bytes (texts, ids and per-entry
+    /// overhead).
     pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         let initial = max_entries.min(1024);
         Self {
@@ -164,6 +168,7 @@ impl L0Cache {
         })
     }
 
+    /// The cached encoding of `key` under `add_special_tokens`, as an `Arc` clone, if there is one.
     #[inline]
     pub fn get(&self, key: &str, add_special_tokens: bool) -> Option<Arc<Encoding>> {
         match self.lookup(key, add_special_tokens, Arc::clone) {
@@ -245,6 +250,7 @@ impl L0Cache {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Caches the ids of `value`; nothing else is kept.
     pub fn insert(&self, key: String, add_special_tokens: bool, value: Encoding) {
         let ids = value.into_token_ids();
         let miss = L0Miss {
@@ -262,6 +268,7 @@ impl L0Cache {
         self.len() == 0
     }
 
+    /// Bytes the entries count against the budget.
     pub fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }
@@ -283,6 +290,7 @@ impl L0Cache {
         }
     }
 
+    /// Removes every entry and resets the statistics and the eviction clock.
     pub fn clear(&self) {
         let mut index = self
             .index

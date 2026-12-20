@@ -897,8 +897,9 @@ mod tests {
         );
     }
 
-    /// Whether that blank starts a piece hangs on the byte that ends the run, which the pass reads
-    /// past the next block.
+    /// Blanks behind a line break that fill the block behind their first blank: whether that
+    /// blank starts a piece hangs on the byte that ends the run, which the pass reads past the next
+    /// block.
     #[test]
     fn a_block_of_blanks_behind_a_line_break_is_cut_as_the_engine_cuts_it() {
         const ENDS: &[&str] = &[

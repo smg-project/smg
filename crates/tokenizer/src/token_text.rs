@@ -24,7 +24,8 @@ enum Token {
 }
 
 /// Flags are ordered so each decode predicate is one range compare: kept is `<= TEXT_PLAIN` with
-/// `skip_special_tokens`, `<= SPECIAL_OVERFLOW` without; overflow is `wrapping_sub(TEXT_ODD) >= 4`.
+/// `skip_special_tokens`, `<= SPECIAL_OVERFLOW` without; overflow on a kept token is
+/// `wrapping_sub(TEXT_ODD) >= 4`.
 const TEXT_OVERFLOW: u8 = 0;
 const TEXT_ODD: u8 = 1;
 const TEXT_PLAIN: u8 = 2;

@@ -5,6 +5,7 @@ use std::{
 
 use crate::traits::Tokenizer;
 
+/// Identifies a tokenizer by its vocabulary size and hashes of its vocabulary and special tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TokenizerFingerprint {
     pub vocab_size: usize,

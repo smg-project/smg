@@ -135,8 +135,9 @@ fn bench_decode(c: &mut Criterion) {
         );
     });
 
-    // The ids here never hit a stop token, so every token takes the lookups' miss path; one config
-    // serves both stop-decoder benches so the appending form pays the same lookups.
+    // As in the gateway's decoder, the end-of-sequence ids are stop tokens. The ids here never hit
+    // one, so every token takes the lookups' miss path; one config serves both stop-decoder
+    // benches so the appending form pays the same lookups.
     let eos_ids: Vec<u32> = if tokenizer.eos_token_ids().is_empty() {
         tokenizer.token_to_id("<|im_end|>").into_iter().collect()
     } else {

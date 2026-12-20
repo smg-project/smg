@@ -346,8 +346,9 @@ impl Rules for Cased {
     }
 }
 
-/// Returns the start of the piece it leaves open, which the caller cuts by its own matcher (`from`
-/// when the pass cut nothing); it takes no stretch under two blocks.
+/// `from` must be a piece's start: the stretch's first byte starts the open piece. Returns the
+/// start of the piece it leaves open, which the caller cuts by its own matcher (`from` when the
+/// pass cut nothing); it takes no stretch under two blocks.
 #[inline(always)]
 fn pieces_of<const CHAIN: bool, C, F, R>(
     text: &[u8],
@@ -409,7 +410,8 @@ where
 }
 
 /// The ASCII test stands first and alone: it ends at the first byte beyond ASCII, so a try of the
-/// pass on text in another script costs little.
+/// pass on text in another script costs little. Under the chain's template a control character
+/// leads letters in and is no punctuation, which the masks do not say, so the scanner takes it.
 #[inline(always)]
 fn reads<const CHAIN: bool>(bytes: &[u8]) -> bool {
     bytes.is_ascii()

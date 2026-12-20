@@ -39,6 +39,8 @@ fn new_tenant_map() -> TenantMap<u64> {
     DashMap::with_hasher_and_shard_amount(FxBuildHasher, NODE_SHARD_COUNT)
 }
 
+/// Result of a prefix match: the tenant to route to, the matched and input character counts and
+/// the tenants holding the matched prefix.
 #[derive(Debug, Clone)]
 pub struct PrefixMatchResult {
     pub tenant: TenantId,
@@ -390,6 +392,7 @@ fn common_byte_prefix(a: &[u8], b: &[u8]) -> usize {
     }
 }
 
+/// `a` and `b` have one length and differ.
 #[cold]
 #[inline(never)]
 fn first_differing_byte(a: &[u8], b: &[u8]) -> usize {
@@ -463,10 +466,14 @@ impl Tree {
         self.insert_text_hashed(text, tenant, Naming::None);
     }
 
+    /// Inserts `text` for `tenant` and names the node it ends at by `path_hash` (the caller's
+    /// [`crate::hash_node_path`] of `text`) so that [`Self::insert_tenant_by_hash`] finds it.
     pub fn insert_text_with_hash(&self, text: &str, tenant: &str, path_hash: u64) {
         self.insert_text_hashed(text, tenant, Naming::Newest(path_hash));
     }
 
+    /// Like [`Self::insert_text_with_hash`] for a path a peer repaired, but the end node takes
+    /// `path_hash` only when it carries no hash yet.
     pub fn insert_text_with_hash_unless_named(&self, text: &str, tenant: &str, path_hash: u64) {
         self.insert_text_hashed(text, tenant, Naming::UnlessNamed(path_hash));
     }
@@ -488,6 +495,8 @@ impl Tree {
         true
     }
 
+    /// Look up the live root-to-node text path and sorted `(tenant, epoch)` pairs for `path_hash`
+    /// without walking the tree from the root.
     pub fn entry_by_hash(&self, path_hash: u64) -> Option<(String, Vec<(TenantId, u64)>)> {
         if path_hash == 0 {
             return None;
@@ -515,6 +524,7 @@ impl Tree {
         Some((path, tenants))
     }
 
+    /// Number of entries in the map from path hash to node.
     pub fn hashed_paths(&self) -> usize {
         self.hashed.len()
     }
@@ -757,6 +767,8 @@ impl Tree {
         self.record(&prev, naming);
     }
 
+    /// Matches `text` against the tree and returns the tenant to route to with the matched and
+    /// input character counts.
     pub fn match_prefix_with_counts(&self, text: &str) -> PrefixMatchResult {
         let mut remaining = text;
         let mut matched_chars = 0;
@@ -833,10 +845,13 @@ impl Tree {
         (t, true)
     }
 
+    /// Matches `text` and inserts it for `tenant` in one walk down the tree.
     pub fn match_and_insert(&self, text: &str, tenant: &str) -> PrefixMatchResult {
         self.match_and_insert_with(text, move |_| Some(tenant))
     }
 
+    /// Matches `text` in one walk down the tree, then inserts it for the tenant `select` picks from
+    /// the [`PrefixMatchResult`]; `None` from `select` skips the insert.
     #[inline]
     pub fn match_and_insert_with<'t, F>(&self, text: &str, select: F) -> PrefixMatchResult
     where
@@ -848,6 +863,8 @@ impl Tree {
         })
     }
 
+    /// Like [`Self::match_and_insert_with`], and with `path_hash` given the node the inserted path
+    /// ends at is named by it (see [`Self::insert_text_with_hash`]).
     #[inline]
     pub fn match_and_insert_with_hash<'t, F>(
         &self,
@@ -1048,6 +1065,7 @@ impl Tree {
         }
     }
 
+    /// Returns the prefix of `text` the tree matched and the tenant to route to.
     pub fn prefix_match_legacy(&self, text: &str) -> (String, String) {
         let result = self.match_prefix_with_counts(text);
         let matched_text = take_chars(text, result.matched_char_count);
@@ -1132,6 +1150,8 @@ impl Tree {
             .collect()
     }
 
+    /// Evict cache entries until the tree-wide size ([`Self::total_char_size`]) is at or under
+    /// `max_size`.
     pub fn evict_tenant_by_size(&self, max_size: usize) {
         if self.total_char_size() <= max_size {
             return;
@@ -1216,7 +1236,7 @@ impl Tree {
         }
 
         // An entry whose node left without passing `forget_hash` (a record that crossed the node's
-        // detach) leaves here, so the map never outgrows the tree's hashed nodes.
+        // detach) leaves here, at an eviction pass that gets past the budget check.
         self.hashed.retain(|_, node| node.strong_count() > 0);
     }
 
@@ -1249,6 +1269,7 @@ impl Tree {
         used_size_per_tenant
     }
 
+    /// Evict entries for a specific tenant to reduce to max_chars.
     pub fn evict_by_tenant(&self, tenant: &TenantId, max_chars: usize) {
         let current_count = self.tenant_char_count.get(tenant).map(|v| *v).unwrap_or(0);
 
@@ -1259,6 +1280,8 @@ impl Tree {
         self.evict_tenant_entries(tenant, current_count - max_chars);
     }
 
+    /// Remove a tenant from all nodes in the tree (including root), detach nodes the removal
+    /// emptied, and drop the tenant's char-count entry once it reads zero.
     pub fn remove_tenant_all(&self, tenant_id: &TenantId) {
         let expected_chars = self.tenant_char_size(tenant_id);
 
@@ -1308,6 +1331,7 @@ impl Tree {
 
     const PURGE_PASSES: usize = 3;
 
+    /// Only where it reads zero: an insert may have counted since the purge read the count.
     fn drop_count_at_zero(&self, tenant_id: &TenantId) {
         self.tenant_char_count
             .remove_if(tenant_id, |_, count| *count == 0);
@@ -1418,10 +1442,13 @@ impl Tree {
         text.char_count() + self.weight_of(node)
     }
 
+    /// A tenant's share of [`Self::total_char_size`].
     pub fn tenant_char_size(&self, tenant: &TenantId) -> usize {
         self.tenant_char_count.get(tenant).map(|v| *v).unwrap_or(0)
     }
 
+    /// Tree-wide size (sum of per-tenant counts): for each tenant the characters of the nodes it
+    /// stands on plus 1,024 for each of them.
     pub fn total_char_size(&self) -> usize {
         self.total_char_count.load(Ordering::Relaxed)
     }
@@ -1678,6 +1705,7 @@ fn path_from_root_status(
             .filter(|child| Arc::ptr_eq(child.value(), &current))
             .and_then(|_| {
                 let text = current.text.read();
+                // A merge split re-parents `current` before it replaces this edge.
                 node_parent_is(&current, &parent).then(|| text.as_str().to_string())
             });
         let Some(edge) = edge else {
@@ -1724,6 +1752,7 @@ fn path_from_root(
     }
 }
 
+/// Iterator yielded by [`Tree::iter_entries`].
 pub struct EntriesIter {
     root: Option<NodeRef>,
     clear_epoch: Arc<AtomicU64>,

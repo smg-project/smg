@@ -5,6 +5,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::{block::hash_token_ids, ContentHash, XXH3_SEED};
 
+/// The XXH3 seed for a cache namespace; [`XXH3_SEED`] when there is none.
 pub fn namespace_seed(lora_name: Option<&str>, cache_salt: Option<&str>) -> u64 {
     let mut seed = XXH3_SEED;
     if let Some(name) = lora_name.filter(|name| !name.is_empty()) {
@@ -16,10 +17,14 @@ pub fn namespace_seed(lora_name: Option<&str>, cache_salt: Option<&str>) -> u64 
     seed
 }
 
+/// [`crate::compute_content_hash`] under an explicit seed, in the same form: one shot over the
+/// block's bytes.
 pub fn content_hash_with_seed(token_ids: &[u32], seed: u64) -> ContentHash {
     ContentHash(hash_token_ids(token_ids, seed))
 }
 
+/// [`crate::compute_request_content_hashes`] under an explicit seed (see [`namespace_seed`]): one
+/// hash per full block of `block_size` tokens, the partial tail ignored.
 pub fn request_content_hashes_with_seed(
     token_ids: &[u32],
     block_size: usize,
@@ -49,6 +54,7 @@ pub fn request_text_hashes_with_seed(text: &[u8], window: usize, seed: u64) -> V
         .collect()
 }
 
+/// [`crate::compute_request_content_hashes`] under a cache namespace.
 pub fn namespaced_request_content_hashes(
     token_ids: &[u32],
     block_size: usize,

@@ -25,6 +25,7 @@ fn the_index_and_the_reference_agree_under_refusals() {
         let report = churn.step(&index, Some(&mut reference));
         refused += report.refused_blocks;
         partial += usize::from(report.stored_blocks > 0 && report.refused_blocks > 0);
+        // Every step: the gap a declined store leaves closes within a request or two.
         churn
             .check_exact(&index, &reference, 4)
             .expect("the index and the reference agree");

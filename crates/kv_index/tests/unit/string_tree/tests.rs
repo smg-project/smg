@@ -1723,8 +1723,8 @@ fn entries_iter_skips_branch_replaced_by_concurrent_merge_and_guards_utf8_prefix
         "revalidated frame must record the completed merge epoch for fast-path reuse"
     );
 
-    // Replaces root's `'h'` branch directly to simulate a concurrent `merge_tree`, which bumps
-    // `merge_epoch`, so the parked `hel` frame still owns its old `'p'` child.
+    // Drops root's `'h'` branch and then merges, which bumps `merge_epoch`, as a concurrent
+    // `merge_tree` would; the parked `hel` frame still owns its old `'p'` child.
     let remote = Tree::new();
     remote.insert_text("zzz", "w2");
     tree.root.children.remove(&'h');
@@ -2878,6 +2878,8 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
             let taken = tree.remove_tenant_from_node(&node, &purged);
             tree.sub_tenant_chars(&purged, taken);
         });
+        // The split is let go once the ownership left, as it does where the
+        // helper takes it ahead of the guard, or 50 ms into the helper's wait.
         while !entered.load(Ordering::Relaxed) {
             thread::yield_now();
         }

@@ -14,6 +14,7 @@
 
 use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 
+/// Where one of a worker's blocks lives: the run and the offset of the block within it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlockRef {
     pub run: u32,
@@ -39,6 +40,7 @@ const EMPTY_SLOT: Slot = Slot {
     offset: 0,
 };
 
+/// One worker's blocks by engine hash: where each lives in the chain index.
 pub struct ChainBlockMap {
     slots: Box<[Slot]>,
     tags: Box<[u8]>,
@@ -73,6 +75,7 @@ impl ChainBlockMap {
         Self::default()
     }
 
+    /// Entries held.
     pub fn len(&self) -> usize {
         self.len
     }
@@ -81,6 +84,7 @@ impl ChainBlockMap {
         self.len == 0
     }
 
+    /// Slots allocated (16 bytes each, plus a tag byte).
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }
@@ -170,6 +174,7 @@ impl ChainBlockMap {
         }
     }
 
+    /// Insert or replace; the previous location when the key was present.
     pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
         self.reserve(1);
         let mixed = self.mixed(key.0);
@@ -321,6 +326,7 @@ impl ChainBlockMap {
         }
     }
 
+    /// Every entry, in table order.
     pub fn iter(&self) -> impl Iterator<Item = (SequenceHash, BlockRef)> + '_ {
         self.slots
             .iter()

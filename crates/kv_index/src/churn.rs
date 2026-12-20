@@ -10,6 +10,7 @@ use crate::{
     ContentHash, ReferenceIndexer, SequenceHash, ShardedChainIndex, StoredBlock,
 };
 
+/// Order among equal-age blocks when a worker frees past its capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreeOrder {
     TailFirst,
@@ -33,6 +34,8 @@ pub struct ChurnConfig {
     pub seed: u64,
 }
 
+/// A chain of the pool with the offset where it diverged from its parent (its own length when it
+/// has none): the content's branch points, which bound how many runs the index needs.
 pub struct Chain {
     pub contents: Vec<ContentHash>,
     pub blocks: Vec<StoredBlock>,
@@ -87,6 +90,8 @@ impl Pool {
         Self { chains }
     }
 
+    /// Distinct branch points of the content: pairs (parent chain, offset) where a chain leaves its
+    /// parent, counted once each.
     pub fn divergence_points(&self) -> usize {
         let mut points = BTreeSet::new();
         for chain in &self.chains {
@@ -102,6 +107,7 @@ fn content(stream: u64, position: usize) -> ContentHash {
     compute_content_hash(&[stream as u32, (stream >> 32) as u32, position as u32])
 }
 
+/// xorshift64*, enough for a workload generator.
 pub struct Rng(u64);
 
 impl Rng {
@@ -215,6 +221,7 @@ impl Worker {
     }
 }
 
+/// What one request did.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StepReport {
     pub lookup_ns: u64,
@@ -240,6 +247,7 @@ pub struct Churn {
 }
 
 impl Churn {
+    /// Interns `cfg.workers` workers round robin over the shards.
     pub fn new(cfg: ChurnConfig, index: &ShardedChainIndex) -> Self {
         let mut rng = Rng::new(cfg.seed);
         let pool = Pool::generate(&cfg, &mut rng);
@@ -265,6 +273,8 @@ impl Churn {
         }
     }
 
+    /// Decode blocks still held by some worker: an upper bound on the live private tails, each of
+    /// which is a run of its own.
     pub fn live_decode_blocks(&self) -> usize {
         self.workers
             .iter()
@@ -276,6 +286,8 @@ impl Churn {
         self.workers.iter().map(|w| w.id).collect()
     }
 
+    /// One request: a lookup over a random prefix of a random chain, routed to the best holder,
+    /// which stores what it lacks and evicts past capacity.
     pub fn step(
         &mut self,
         index: &ShardedChainIndex,
@@ -437,6 +449,7 @@ impl Churn {
         report
     }
 
+    /// Score a sample of chains against the reference: the exactness check at a checkpoint.
     pub fn check_exact(
         &mut self,
         index: &ShardedChainIndex,

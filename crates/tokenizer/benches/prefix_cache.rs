@@ -1,5 +1,10 @@
 //! Benchmarks the request-path tokenizer caches (L0, L1 and the steps of a lookup) per vocabulary
 //! and prompt size.
+//!
+//! Variables: `PREFIX_BENCH_TOKENIZERS=name=dir[,name=dir...]`, `PREFIX_BENCH_TOKENS`,
+//! `PREFIX_BENCH_VARIANTS`, `PREFIX_BENCH_CORPUS=varied` and `PREFIX_BENCH_SCENARIOS`
+//! (`encode,l0,l1,both,pressure,components`, default all; `agent` runs only when named and reads
+//! the `PREFIX_BENCH_AGENT_*` variables).
 #![expect(
     clippy::expect_used,
     clippy::print_stdout,

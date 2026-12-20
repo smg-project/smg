@@ -37,8 +37,9 @@ fn has_metaspace(pre: Option<&PreTokenizerWrapper>) -> bool {
     }
 }
 
-/// If so, cutting both kinds in one pass would take `after` where the reference's raw pass, which
-/// runs first, takes `raw`.
+/// Whether `after` (matched after normalization) holds `raw` (matched on the raw text) or ends with
+/// a prefix of it. If so, cutting both kinds in one pass would take `after` where the reference's
+/// raw pass, which runs first, takes `raw`.
 fn reaches_into(after: &str, raw: &str) -> bool {
     let (after, raw) = (after.as_bytes(), raw.as_bytes());
     after.windows(raw.len()).any(|window| window == raw)

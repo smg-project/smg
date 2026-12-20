@@ -26,6 +26,8 @@ pub type TokenId = u32;
 /// the backend's KV page size; affinity below one backend page is unusable by the engine.
 pub const PAGE_SIZE: usize = 16;
 
+/// A digest of an edge's first page, so keys can collide: walks compare the tokens, and insert
+/// treats a collision as a non-match.
 pub type TokenPageKey = u64;
 
 type NodeRef = Arc<Node>;
@@ -33,6 +35,7 @@ type NodeRef = Arc<Node>;
 const ROOT_SHARD_COUNT: usize = 32;
 const NODE_SHARD_COUNT: usize = 2;
 
+/// Eviction policy, matching SGLang's scheduler options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EvictionPolicy {
     #[default]
@@ -121,6 +124,8 @@ fn new_tenant_map() -> TenantMap<u64> {
     DashMap::with_hasher_and_shard_amount(FxBuildHasher, NODE_SHARD_COUNT)
 }
 
+/// Result of a prefix match: the tenant to route to, the matched and input token counts and the
+/// tenants holding the matched prefix.
 #[derive(Debug, Clone)]
 pub struct PrefixMatchResult {
     pub tenant: TenantId,
@@ -325,6 +330,7 @@ impl Node {
     }
 }
 
+/// Token-based radix tree for cache-aware routing.
 pub struct TokenTree {
     root: NodeRef,
     tenant_token_count: TenantMap<usize>,
@@ -358,10 +364,12 @@ impl Default for TokenTree {
 }
 
 impl TokenTree {
+    /// A tree with the default page size (`PAGE_SIZE`) and LRU eviction.
     pub fn new() -> Self {
         Self::with_config(PAGE_SIZE, EvictionPolicy::default())
     }
 
+    /// A tree with `policy` and the default page size (`PAGE_SIZE`).
     pub fn with_policy(policy: EvictionPolicy) -> Self {
         Self::with_config(PAGE_SIZE, policy)
     }
@@ -392,10 +400,13 @@ impl TokenTree {
         self.page_size
     }
 
+    /// `len` rounded down to a whole number of pages: how many tokens of a sequence of `len` an
+    /// insert stores.
     pub fn aligned_len(&self, len: usize) -> usize {
         align_to_page(len, self.page_size)
     }
 
+    /// Inserts the page-aligned prefix of `tokens` for `tenant`; under one page inserts nothing.
     pub fn insert_tokens(&self, tokens: &[TokenId], tenant: &str) {
         self.insert_tokens_hashed(tokens, tenant, Naming::None);
     }
@@ -434,6 +445,8 @@ impl TokenTree {
         true
     }
 
+    /// Look up the live root-to-node tokens and sorted `(tenant, epoch)` pairs for `path_hash`
+    /// without walking the tree from the root.
     #[expect(
         clippy::type_complexity,
         reason = "matches EntriesIter::Item tuple shape directly without adding a public alias"
@@ -465,6 +478,7 @@ impl TokenTree {
         Some((path, tenants))
     }
 
+    /// Number of entries in the map from path hash to node.
     pub fn hashed_paths(&self) -> usize {
         self.hashed.len()
     }
@@ -743,6 +757,8 @@ impl TokenTree {
         intermediate_node
     }
 
+    /// Matches `tokens` against the tree and returns the tenant to route to with the matched and
+    /// input token counts.
     pub fn match_prefix_with_counts(&self, tokens: &[TokenId]) -> PrefixMatchResult {
         let page_size = self.page_size;
         let input_token_count = tokens.len();
@@ -878,6 +894,7 @@ impl TokenTree {
         }
     }
 
+    /// Matches `tokens` and inserts them for `tenant` in one walk down the tree.
     pub fn match_and_insert(&self, tokens: &[TokenId], tenant: &str) -> PrefixMatchResult {
         self.match_and_insert_with(tokens, move |_| Some(tenant))
     }
@@ -905,6 +922,8 @@ impl TokenTree {
         })
     }
 
+    /// Like [`Self::match_and_insert_with`], and with `path_hash` given the node the inserted path
+    /// ends at is named by it (see [`Self::insert_tokens_with_hash`]).
     #[inline]
     pub fn match_and_insert_with_hash<'t, F>(
         &self,
@@ -1176,6 +1195,7 @@ impl TokenTree {
         result
     }
 
+    /// Returns the prefix of `tokens` the tree matched and the tenant to route to.
     pub fn prefix_match_legacy(&self, tokens: &[TokenId]) -> (Vec<TokenId>, String) {
         let result = self.match_prefix_with_counts(tokens);
         let matched: Vec<TokenId> = tokens[..result.matched_token_count].to_vec();
@@ -1221,6 +1241,8 @@ impl TokenTree {
         }
     }
 
+    /// Evict entries for a tenant down to `max_tokens`, leaf-first in the configured policy's
+    /// order.
     pub fn evict_tenant(&self, tenant: &TenantId, max_tokens: usize) {
         use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -1427,6 +1449,7 @@ impl TokenTree {
             .unwrap_or(0)
     }
 
+    /// Tree-wide token total (sum of per-tenant counts).
     pub fn total_token_size(&self) -> usize {
         self.total_token_count.load(Ordering::Relaxed)
     }
@@ -1561,6 +1584,7 @@ impl TokenTree {
         }
     }
 
+    /// Evict cache entries until the tree-wide token total is at or under `max_size`.
     pub fn evict_tenant_by_size(&self, max_size: usize) {
         use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -1676,7 +1700,8 @@ impl TokenTree {
     }
 
     /// The walk is not atomic: a concurrent insert may split or replace nodes mid-walk; children
-    /// are visited in page-key order, so a caller can resume by skipping N items.
+    /// are visited in page-key order, so a caller can resume by skipping N items if the tree is
+    /// unchanged.
     pub fn iter_entries(&self) -> EntriesIter {
         EntriesIter::new(self)
     }
@@ -1727,6 +1752,7 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
     Some(path)
 }
 
+/// Iterator yielded by [`TokenTree::iter_entries`].
 pub struct EntriesIter {
     root: Option<NodeRef>,
     clear_epoch: Arc<AtomicU64>,

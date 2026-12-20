@@ -477,7 +477,7 @@ impl WordArena {
 }
 
 impl WordArena {
-    // A worker listed here holds the run's blocks `[0, cutoff)` with `0 < cutoff < len`.
+    // A worker a partials table lists holds the run's blocks `[0, cutoff)` with `0 < cutoff < len`.
 
     pub(super) fn alloc_partials(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);
@@ -579,8 +579,8 @@ impl WordArena {
         self.word(table + 1).fetch_sub(1, Ordering::Relaxed) as usize - 1
     }
 
-    // Appended under the run's lock, read without it: `count` is published by release after the
-    // record. Same word count as a child table, so the two share free lists.
+    // Forwards records are appended under the run's lock and read without it: `count` is published
+    // by release after the record. Same word count as a child table, so the two share free lists.
 
     pub(super) fn alloc_forwards(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);

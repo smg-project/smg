@@ -231,8 +231,9 @@ pub(crate) fn read(path: &Path) -> Result<Vocabulary> {
     vocabulary(file).with_context(|| format!("{} is not a valid tekken vocabulary", path.display()))
 }
 
-/// `None` for any other shape and for text the JSON reader would refuse: the caller hands it the
-/// whole file, so the result and every error are the JSON reader's.
+/// Walks `vocab` entries keyed `rank`, `token_bytes` (no escape), `token_str` in that order, as the
+/// reference writer writes them. `None` for any other shape and for text the JSON reader would
+/// refuse: the caller hands it the whole file, so the result and every error are the JSON reader's.
 fn written_layout(text: &str) -> Option<File<'_>> {
     let mut walk = Walk { text, at: 0 };
     walk.take(b"{")?;

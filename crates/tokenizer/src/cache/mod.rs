@@ -32,6 +32,7 @@ use crate::{
     },
 };
 
+/// Which cache layers a [`CachedTokenizer`] runs and how large each may grow.
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
     pub enable_l0: bool,
@@ -55,6 +56,7 @@ impl Default for CacheConfig {
     }
 }
 
+/// A caching wrapper around any tokenizer.
 pub struct CachedTokenizer {
     inner: Arc<dyn Tokenizer>,
     l0: Option<L0Cache>,
@@ -151,6 +153,7 @@ impl CachedTokenizer {
         tokens
     }
 
+    /// Statistics of the L0 cache; `None` when L0 is off.
     pub fn cache_stats(&self) -> Option<CacheStats> {
         self.l0.as_ref().map(|cache| cache.stats())
     }
@@ -168,10 +171,12 @@ impl CachedTokenizer {
         }
     }
 
+    /// Get the fingerprint of the underlying tokenizer.
     pub fn fingerprint(&self) -> &TokenizerFingerprint {
         &self.fingerprint
     }
 
+    /// Get a reference to the inner (wrapped) tokenizer.
     pub fn inner(&self) -> &Arc<dyn Tokenizer> {
         &self.inner
     }

@@ -61,14 +61,18 @@ pub use traits::{
     PromptEncoding, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
 };
 
+/// A cloneable handle that gives every tokenizer implementation one interface.
 #[derive(Clone)]
 pub struct Tokenizer(Arc<dyn traits::Tokenizer>);
 
 impl Tokenizer {
+    /// Create a tokenizer from a file path.
     pub fn from_file(file_path: &str) -> Result<Tokenizer> {
         Ok(Tokenizer(create_tokenizer_from_file(file_path)?))
     }
 
+    /// Create a tokenizer from a file path with an optional chat template; it reads the files
+    /// beside the tokenizer as `create_tokenizer_from_file` does.
     pub fn from_file_with_chat_template(
         file_path: &str,
         chat_template_path: Option<&str>,
@@ -84,6 +88,8 @@ impl Tokenizer {
         Tokenizer(tokenizer)
     }
 
+    /// Starts an incremental decoder that turns generated token ids into text, with
+    /// `prompt_token_ids` as its context.
     pub fn decode_stream(
         &self,
         prompt_token_ids: &[u32],
@@ -104,6 +110,7 @@ impl Tokenizer {
         self.0.encode_batch(inputs, add_special_tokens)
     }
 
+    /// Decodes `token_ids` into text, leaving special tokens out when `skip_special_tokens` is set.
     pub fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         self.0.decode(token_ids, skip_special_tokens)
     }
@@ -116,10 +123,12 @@ impl Tokenizer {
         self.0.get_special_tokens()
     }
 
+    /// The id of `token`, or `None` when it is not in the vocabulary.
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         self.0.token_to_id(token)
     }
 
+    /// The token string of `id`, or `None` when the vocabulary has no such id.
     pub fn id_to_token(&self, id: u32) -> Option<String> {
         self.0.id_to_token(id)
     }

@@ -16,6 +16,8 @@ pub enum SequenceDecoderOutput {
     StoppedWithText(String),
 }
 
+/// What [`StopSequenceDecoder::process_token_into`] did with a token: the cases of
+/// [`SequenceDecoderOutput`] without the text, which went to the caller's buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SequenceDecoderStep {
     Text,
@@ -38,6 +40,7 @@ impl SequenceDecoderStep {
         }
     }
 
+    /// Whether a stop matched on this token.
     pub fn stopped(self) -> bool {
         matches!(self, Self::Stopped | Self::StoppedWithText)
     }
@@ -104,6 +107,8 @@ struct Matcher {
 }
 
 impl StopRules {
+    /// The rules of `config`: the automaton over its non-empty stop sequences, hidden first, and
+    /// its stop token ids sorted.
     pub fn new(config: StopSequenceConfig) -> Self {
         let StopSequenceConfig {
             stop_tokens,
@@ -221,6 +226,8 @@ impl StopSequenceDecoder {
         Self::with_rules(tokenizer, StopRules::new(config), skip_special_tokens)
     }
 
+    /// A decoder over `rules` built once per request: each choice has its own decode state and
+    /// jail; the automaton and stop ids are copied, not rebuilt.
     pub fn with_rules(
         tokenizer: Arc<dyn traits::Tokenizer>,
         rules: StopRules,
@@ -242,6 +249,8 @@ impl StopSequenceDecoder {
         Self::for_stop_matching_with_rules(tokenizer, StopRules::new(config), skip_special_tokens)
     }
 
+    /// [`Self::for_stop_matching`] over `rules` built once per request; as in [`Self::with_rules`],
+    /// the automaton and stop ids are copied, not rebuilt.
     pub fn for_stop_matching_with_rules(
         tokenizer: Arc<dyn traits::Tokenizer>,
         rules: StopRules,
@@ -253,10 +262,13 @@ impl StopSequenceDecoder {
         )
     }
 
+    /// Whether this decoder omits special tokens from text.
     pub fn skip_special_tokens(&self) -> bool {
         self.sequence.skip_special_tokens()
     }
 
+    /// The id of the vocabulary token `text`, or `None` when there is none; the decoder's state
+    /// does not change.
     pub fn token_to_id(&self, text: &str) -> Option<TokenIdType> {
         self.sequence.token_to_id(text)
     }
@@ -267,6 +279,8 @@ impl StopSequenceDecoder {
         self.sequence.prefix_mismatches()
     }
 
+    /// Tokens the incremental decoder currently holds in its window (the emitted prefix's tokens
+    /// and the pending ones); a test of its bound.
     #[doc(hidden)]
     pub fn sequence_window_len(&self) -> usize {
         self.sequence.window_len()
@@ -289,10 +303,12 @@ impl StopSequenceDecoder {
         }
     }
 
+    /// Whether the request contains any nonempty string stops.
     pub fn has_string_stops(&self) -> bool {
         self.rules.matcher.is_some()
     }
 
+    /// Whether `token_id` is one of the request's stop token IDs, hidden or visible.
     pub fn stops_on_id(&self, token_id: TokenIdType) -> bool {
         self.rules.hidden_stop_ids.contains(token_id)
             || self.rules.visible_stop_ids.contains(token_id)
@@ -343,6 +359,7 @@ impl StopSequenceDecoder {
         }
     }
 
+    /// Whether string stops rest between markers ([`Self::rest_string_stops_in`]).
     pub fn rests_string_stops(&self) -> bool {
         self.rest.is_some()
     }
@@ -394,6 +411,7 @@ impl StopSequenceDecoder {
         longest
     }
 
+    /// Process a single token: the text it releases, if any, as a string of its own.
     pub fn process_token(&mut self, token_id: TokenIdType) -> Result<SequenceDecoderOutput> {
         if !self.stopped
             && self.rules.matcher.is_none()
@@ -689,6 +707,7 @@ impl StopSequenceDecoder {
         Ok(outputs)
     }
 
+    /// Flush any held text.
     pub fn flush(&mut self) -> SequenceDecoderOutput {
         let mut text = String::new();
         self.flush_into(&mut text).with_text(text)
@@ -707,11 +726,13 @@ impl StopSequenceDecoder {
         SequenceDecoderStep::from_output(false, out.len() > before)
     }
 
+    /// Finish token decoding, enforce stops on its tail, then release held text.
     pub fn finish(&mut self) -> Result<SequenceDecoderOutput> {
         let mut text = String::new();
         Ok(self.finish_into(&mut text)?.with_text(text))
     }
 
+    /// [`finish`](Self::finish), with the text appended to `out`.
     pub fn finish_into(&mut self, out: &mut String) -> Result<SequenceDecoderStep> {
         if self.stopped {
             return Ok(SequenceDecoderStep::Held);

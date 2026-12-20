@@ -1,5 +1,6 @@
-//! Pieces merged by any thread of one encoder, shared across them; no access waits: a contended or
-//! full part is skipped, so pieces merged first are kept.
+//! Pieces merged by any thread of one encoder, shared across them; no access waits: a contended
+//! part is skipped, and a full one takes no more pieces and is read with no lock, so pieces merged
+//! first are kept.
 
 use std::{
     ops::Deref,

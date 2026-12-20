@@ -383,8 +383,9 @@ pub(super) enum Node {
     Start,
     TextEnd,
     SearchStart,
-    /// A word-boundary end at the position reads the character before it, so this node stands only
-    /// behind an atom that must consume in its alternative ([`groups_ahead_leads`]).
+    /// With a word-boundary end it reads the character before the position, so such a node stands
+    /// only behind an atom that must consume in its alternative ([`groups_ahead_leads`]): that
+    /// character is then inside any unit of the thread pool.
     GroupsAhead {
         class: usize,
         size: u32,
@@ -1128,8 +1129,8 @@ impl Pattern {
                 }
                 Op::UnitRun { first, second, min } => {
                     // A lone `second` is tried before a pair, the reverse of the engine's `X?Y`:
-                    // every cutting of a run into units ends at the same place, so end and count
-                    // match the engine's.
+                    // every cutting of a run into units ends at the same place and this one has the
+                    // most units, so end and count against `min` match the engine's.
                     let mut count = 0u32;
                     let mut p = pos;
                     loop {
@@ -2256,6 +2257,8 @@ enum Follow<'a> {
 
 fn unit_run_misplaced(node: &Node, classes: &[Class], follow: Follow<'_>) -> bool {
     match node {
+        // Anywhere but as a unit run's lookahead it could read past a pool unit's end, where the
+        // whole text reads on.
         Node::NotAheadSeq { .. } => true,
         Node::UnitRun { first, second, .. } => match follow {
             Follow::Nothing => false,
@@ -2871,7 +2874,8 @@ impl Parser<'_> {
     }
 
     /// Neither class may hold the space: the thread pool checks a cut by running the stages from a
-    /// space, and a space in a class would leave no safe window start.
+    /// space, and a space in a class would leave no safe window start. The join is one code point
+    /// in neither class, which keeps the engine's greedy path through the run the longest run.
     fn joined_run_of(&self, nodes: &[Node]) -> Option<(usize, usize, usize)> {
         let [Node::Class(letter), Node::ClassRepeat {
             class: mark,

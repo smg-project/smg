@@ -618,6 +618,8 @@ fn stretches(text: &str) -> impl Iterator<Item = (usize, &str, bool)> {
             Some(first) if first.is_ascii() => match first_non_ascii(rest) {
                 None => (rest.len(), true),
                 Some(run) if ideograph_run(&rest[run..]) > 0 => (run, true),
+                // Short of the ASCII character before the run: a mark at its start composes with
+                // that character.
                 Some(run) if run > 1 => (run - 1, true),
                 Some(run) => (run + checked_run(&rest[run..]), false),
             },
@@ -1068,7 +1070,8 @@ impl AddedTokens {
     }
 
     /// A match the widening before it leaves empty is no match, as the reference drops that empty
-    /// split.
+    /// split. The search goes on from a match's own end, not its widened one, as the reference's
+    /// loop does.
     fn matches<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (Range<usize>, usize)> + 'a {
         let mut at = 0;
         let mut taken = 0;
@@ -1704,6 +1707,9 @@ impl NativeEncoder {
         Ok((raw, normalized))
     }
 
+    /// Only a dense vocabulary walks: with two spellings of an id, an alias could take the
+    /// product's id instead of the merge of its own bytes. Under `ignore_merges` each entry takes
+    /// its own id, so the byte-level path does not walk.
     pub(crate) fn walks_merges(&self, read: Option<&ReadBpe>) -> bool {
         let Some(read) = read.filter(|read| read.dense) else {
             return false;
@@ -2398,6 +2404,8 @@ impl NativeEncoder {
         Some(opens)
     }
 
+    /// An anchored stage reads its piece's bounds, which a pool unit moves; past the first stage,
+    /// over decimal digits behind a Digits split, its pieces hold no space, so no cut falls in one.
     fn check_anchors(stage: &Stage, earlier: &[Stage]) -> Result<(), Declined> {
         if !stage.pattern.anchored() {
             return Ok(());
@@ -2777,6 +2785,8 @@ impl NativeEncoder {
         units
     }
 
+    /// Each text between raw added tokens is normalized on its own, as `tokenizers` does: a mark
+    /// right after a raw token has nothing to compose with.
     fn normalized_gaps<'t>(&self, text: &'t str, added: bool) -> Vec<Gap<'t>> {
         let mut gaps = Vec::new();
         let (form, quick) = (self.normalizer, self.nfc_quick.as_ref());

@@ -131,8 +131,8 @@ impl SpecialTokenBoundaries {
                 "special tokens the prefix cache does not split at: their splice is not the whole encode"
             );
         }
-        // Dropped specials and other added tokens are matched so that no boundary falls where the
-        // tokenizer extracts a longer token whole.
+        // Dropped specials and other added tokens that can hide a matched one are matched too, so
+        // no boundary falls where the tokenizer extracts a longer token whole.
         let mut pending: Vec<String> = Self::distinct(other_added_tokens)
             .into_iter()
             .chain(dropped)
@@ -397,6 +397,7 @@ pub struct L1Cache {
 }
 
 impl L1Cache {
+    /// A cache that charges at most `max_memory` bytes.
     pub fn new(max_memory: usize) -> Self {
         let shards = (0..NUM_SHARDS).map(|_| Arc::new(DashMap::new())).collect();
 
@@ -531,6 +532,8 @@ impl L1Cache {
         PrefixLookup::Miss(seeds)
     }
 
+    /// Insert geometrically spaced prefixes plus the deepest special-token boundary, subject to
+    /// admission.
     pub fn insert_at_boundaries<E: Encoder + ?Sized>(
         &self,
         input: &str,
@@ -549,6 +552,8 @@ impl L1Cache {
         Ok(())
     }
 
+    /// Encodes `input` exactly as an uncached `encode(input, add_special_tokens)` would and may
+    /// cache its geometrically spaced prefixes and deepest special-token boundary on the way.
     pub fn populate_and_encode<E: Encoder + ?Sized>(
         &self,
         input: &str,
@@ -779,6 +784,7 @@ impl L1Cache {
         }
     }
 
+    /// Clear retained entries and counters while excluding cache writers.
     pub fn clear(&self) {
         let mut index = self
             .admission

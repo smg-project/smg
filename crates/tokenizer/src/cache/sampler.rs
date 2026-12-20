@@ -20,8 +20,8 @@ impl Sampler {
         (x % len as u64) as usize
     }
 
-    /// Ties go to the first draw, and an entry gone from its map reads as the oldest; `None` when
-    /// `len` is zero.
+    /// Ties go to the first draw; `None` when `len` is zero. `timestamp_at` must read an entry gone
+    /// from its map as the oldest.
     pub(super) fn oldest(
         &self,
         len: usize,

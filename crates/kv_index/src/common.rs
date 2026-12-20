@@ -42,10 +42,13 @@ pub(super) fn ensure_tenant_row<V: Default>(
 
 /// Prefix match results of both the string-based and the token-based radix tree.
 pub trait MatchResult {
+    /// Get the tenant that owns the matched prefix.
     fn tenant(&self) -> &TenantId;
 
+    /// Get the number of units (chars or tokens) that matched.
     fn matched_count(&self) -> usize;
 
+    /// Get the total number of units in the input.
     fn input_count(&self) -> usize;
 
     /// Cache hit ratio (matched / input): 0.0 if the input is empty, otherwise in [0.0, 1.0].

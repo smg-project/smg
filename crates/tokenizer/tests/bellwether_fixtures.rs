@@ -980,7 +980,7 @@ where
         .mismatches
         .extend(set_mismatches(slug, &read, &listed));
     // The model's stale entries are judged with the whole list so a case counts as on the merged
-    // report; the `...` entries are judged once, there.
+    // report; the entries that span models (`*/...`) are judged once, there.
     let own_prefix = format!("{slug}/");
     let stale = report
         .healed(known)

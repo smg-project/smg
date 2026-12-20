@@ -17,6 +17,7 @@ pub enum LoadOutcome {
 }
 
 impl LoadOutcome {
+    /// The ID, for either outcome.
     pub fn id(&self) -> &str {
         match self {
             LoadOutcome::Loaded { id } => id,
@@ -40,6 +41,7 @@ pub enum LoadError {
     LoadFailed(String),
 }
 
+/// Metadata and tokenizer instance for a registered tokenizer.
 #[derive(Clone)]
 pub struct TokenizerEntry {
     pub id: String,
@@ -89,6 +91,7 @@ impl TokenizerRegistry {
         Uuid::now_v7().to_string()
     }
 
+    /// Load and register a tokenizer.
     pub async fn load<F, Fut>(
         &self,
         id: &str,
@@ -236,6 +239,7 @@ impl TokenizerRegistry {
         self.tokenizers.is_empty()
     }
 
+    /// List all registered tokenizers, sorted by name.
     pub fn list(&self) -> Vec<TokenizerEntry> {
         let mut entries: Vec<TokenizerEntry> =
             self.tokenizers.iter().map(|e| e.value().clone()).collect();
@@ -280,6 +284,7 @@ impl TokenizerRegistry {
         self.tokenizers.remove(id).map(|(_, entry)| entry)
     }
 
+    /// Remove a tokenizer by name; returns the entry if it was present.
     pub fn remove(&self, name: &str) -> Option<TokenizerEntry> {
         if let Some((_, id)) = self.name_to_id.remove(name) {
             self.tokenizers.remove(&id).map(|(_, e)| e)

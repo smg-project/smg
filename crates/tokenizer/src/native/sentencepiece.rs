@@ -201,6 +201,8 @@ impl CharSymbols {
             self.bridge[pair_entry(*pair)] = true;
             spells |= *pair == *b"<0";
         }
+        // The cuts are read from the tokens' text, so a token that spells a byte token inside it
+        // could merge across one.
         if spells && token.contains("<0x") && !is_byte_token(token) {
             return Err(Declined::from(format!(
                 "the token {token:?} spells a byte token inside it"
@@ -340,8 +342,8 @@ impl CharSymbols {
         !self.bridged(bytes[p - 1], bytes[p])
     }
 
-    /// Appends the ids `piece` (normalized text) merges to, written into `symbols` (a scratch list
-    /// of the thread).
+    /// Appends to `ids` the ids `piece` (normalized text) merges to; `symbols` is the thread's
+    /// scratch list for its first symbols.
     #[inline(never)]
     pub(super) fn merge(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
         self.merge_chars(piece.chars(), symbols, ids);

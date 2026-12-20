@@ -37,6 +37,7 @@ impl Activity {
     }
 }
 
+/// Cumulative activity for one cache layer across all tokenizer instances.
 #[derive(Debug, Clone, Copy)]
 pub struct CacheActivityStats {
     /// Either `l0` (whole input) or `l1` (special-token boundary prefix).
@@ -49,6 +50,8 @@ pub struct CacheActivityStats {
     pub reused_bytes: u64,
 }
 
+/// Process-lifetime totals of the `l0` and `l1` cache layers, counting activity from before a
+/// metrics recorder exists.
 pub fn cache_activity_stats() -> [CacheActivityStats; 2] {
     [("l0", &L0), ("l1", &L1)].map(|(layer, counters)| CacheActivityStats {
         layer,

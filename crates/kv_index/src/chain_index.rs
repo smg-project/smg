@@ -147,6 +147,7 @@ enum Hop {
 
 pub use crate::lane_map::{BlockRef, ChainBlockMap};
 
+/// Memory and shape counters, as the replay harness reports them and the gateway exports them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ChainIndexStats {
     pub runs_allocated: usize,
@@ -185,6 +186,8 @@ struct WorkerRegistry {
     free: Vec<u32>,
 }
 
+/// Index of the KV cache blocks each worker holds, which scores a request by the leading blocks
+/// each worker has.
 pub struct ChainIndex {
     slab: RunSlab,
     arena: WordArena,
@@ -204,8 +207,9 @@ pub struct ChainIndex {
     splits_mid_run: AtomicUsize,
     splits_prefix_holders: AtomicUsize,
     runs_died: AtomicUsize,
+    /// Drawn per index so that content hashes, which requests control, pick no slot or root shard.
     child_key_xor: u64,
-    /// Updated only on empty/non-empty transitions under that root's lock.
+    /// Bit `i` is updated only on root shard `i`'s empty/non-empty transitions, under its lock.
     root_nonempty: AtomicU64,
 }
 
@@ -277,6 +281,7 @@ struct Removal {
 }
 
 impl ChainIndex {
+    /// An index for up to 256 workers.
     pub fn new() -> Self {
         Self::with_max_workers(256)
     }
@@ -286,6 +291,7 @@ impl ChainIndex {
         self.arena.cap_words = words;
     }
 
+    /// An index for up to `max_workers` interned workers (at most 1024).
     pub fn with_max_workers(max_workers: usize) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
@@ -416,6 +422,7 @@ impl ChainIndex {
         self.ids_reused.load(Ordering::Acquire)
     }
 
+    /// Whether no worker holds any block: every root shard has an empty child table.
     pub fn is_empty(&self) -> bool {
         self.root_nonempty.load(Ordering::Acquire) == 0
     }
@@ -431,6 +438,7 @@ impl ChainIndex {
         self.root_for_key(first).0
     }
 
+    /// Blocks held across all workers (a block two workers hold counts twice).
     pub fn current_size(&self) -> usize {
         self.worker_blocks
             .iter()
@@ -438,6 +446,7 @@ impl ChainIndex {
             .sum()
     }
 
+    /// Distinct blocks held by at least one worker.
     pub fn entry_count(&self) -> usize {
         let total: isize = self
             .distinct_blocks
@@ -447,6 +456,8 @@ impl ChainIndex {
         total.max(0) as usize
     }
 
+    /// Acquire, paired with `credit`'s release: a reader that sees what an id's next worker stored
+    /// also sees [`Self::ids_reused`] moved.
     pub fn worker_block_count(&self, worker: u32) -> usize {
         self.worker_blocks
             .get(worker as usize)
@@ -588,6 +599,7 @@ impl ChainIndex {
         }
     }
 
+    /// Whether `map` holds the block with engine hash `key`.
     pub fn is_held(&self, map: &ChainBlockMap, key: SequenceHash) -> bool {
         let _ = self;
         map.contains_key(key)
@@ -824,6 +836,7 @@ impl ChainIndex {
                 > 0
     }
 
+    /// Callers take `before` after any split: a split moves blocks without changing what is held.
     fn settle_distinct(&self, worker: u32, before: usize, run_id: u32) {
         let after = self.held_len(run_id);
         if after > before {
@@ -834,7 +847,8 @@ impl ChainIndex {
     }
 
     /// Readers treat the coverage bit as the truth when both forms are visible, so a worker gains
-    /// its bit before its partial entry goes and gains an entry before its bit goes.
+    /// its bit before its partial entry goes and gains an entry before its bit goes. `false` where
+    /// no partial entry fits: the bit goes anyway, so the worker then holds nothing of the run.
     fn set_holding(&self, run_id: u32, worker: u32, cutoff: usize) -> bool {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
         let len = run.len();
@@ -1110,6 +1124,7 @@ impl ChainIndex {
         }
     }
 
+    /// Store `blocks` for `worker` after `parent` (position 0 when `None`).
     pub fn apply_stored(
         &self,
         worker: u32,
@@ -1731,6 +1746,7 @@ impl ChainIndex {
         Ok(())
     }
 
+    /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
         let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len());
         map.remove_all(hashes, |at| refs.push(at));
@@ -1842,6 +1858,7 @@ impl ChainIndex {
         forgot
     }
 
+    /// Forget every block of `worker` (the engine cleared its cache); the map is emptied.
     pub fn apply_cleared(&self, worker: u32, map: &mut ChainBlockMap) {
         let drained = std::mem::take(map);
         self.drop_worker(worker, drained);
@@ -1896,6 +1913,8 @@ impl ChainIndex {
         }
     }
 
+    /// Every block every worker holds, as `(worker, position, content hash, prefix hash)`; for
+    /// tests and for comparing against the reference indexer.
     #[doc(hidden)]
     pub fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
         let mut out = BTreeSet::new();
@@ -1942,6 +1961,8 @@ impl ChainIndex {
         out
     }
 
+    /// Counts runs whose only child has the same holders and no prefix holders, and the blocks of
+    /// only children whose holders all hold the parent too.
     #[doc(hidden)]
     pub fn debug_mergeable(&self) -> (usize, usize) {
         let (strict, _, blocks) = self.debug_mergeable_by_rule();

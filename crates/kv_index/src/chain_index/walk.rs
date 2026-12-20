@@ -1,6 +1,8 @@
 use super::*;
 
 impl ChainIndex {
+    /// Scores every worker by how many leading blocks of the request it holds; with `early_exit`,
+    /// scores 1 for each worker holding the first block.
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
         let mut out = OverlapScores::default();
         self.score_into(
@@ -31,8 +33,8 @@ impl ChainIndex {
         }
     }
 
-    /// `below` is asked for a value under its argument (at least two); an answer at or past it
-    /// reads as the last. A score the cap cuts is never listed.
+    /// Of the score the cap cuts, as many workers as fit are drawn by `below`, asked for a value
+    /// under its argument (at least two); an answer at or past it reads as the last.
     pub fn deepest_into<T>(
         &self,
         content_hashes: &[T],
@@ -305,6 +307,7 @@ impl Group {
     }
 }
 
+/// Built for `MAX_WORDS == 16`, as `Group::mask` is.
 struct WordTree {
     half: u16,
     quarter: [u16; 2],

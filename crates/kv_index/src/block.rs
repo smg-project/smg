@@ -5,6 +5,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 pub const XXH3_SEED: u64 = 1337;
 
+/// Position-independent XXH3-64 hash of one block's token IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct ContentHash(pub u64);
 
@@ -25,8 +26,10 @@ impl From<u64> for SequenceHash {
     }
 }
 
+/// Internal ID for a worker URL, from [`crate::ChainIndex::worker_id`].
 pub type WorkerId = u32;
 
+/// A block from a store event, with its prefix hash and its content hash.
 #[derive(Debug, Clone, Copy)]
 pub struct StoredBlock {
     pub seq_hash: SequenceHash,
@@ -60,6 +63,7 @@ impl fmt::Display for ApplyError {
 
 impl std::error::Error for ApplyError {}
 
+/// No slot for a new worker in [`crate::ChainIndex::intern_worker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerIdExhausted;
 

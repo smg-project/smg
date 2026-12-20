@@ -246,6 +246,7 @@ impl PythonChatRenderer {
         })
     }
 
+    /// Whether the task that owns the worker has stopped and cannot restart it.
     pub fn is_closed(&self) -> bool {
         self.requests.is_closed()
     }
@@ -262,6 +263,7 @@ impl PythonChatRenderer {
             .find(|key| self.declares(key.as_kwarg()))
     }
 
+    /// Render a single text conversation using the loaded Python tokenizer.
     pub async fn render(
         &self,
         messages: &[Value],

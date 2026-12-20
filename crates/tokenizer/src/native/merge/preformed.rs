@@ -1,5 +1,7 @@
 //! Characters pre-formed as one symbol before a byte-level merge, where the vocabulary proves it
-//! exact. The engines' reference encoders pre-form under the same three conditions.
+//! exact: its bytes alone merge to its token, every merge that takes the token ranks after those
+//! that form it, and no token covers part of it with the bytes beside it. The engines' reference
+//! encoders pre-form under the same three conditions.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 

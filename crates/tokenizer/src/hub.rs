@@ -78,6 +78,8 @@ fn is_chat_template_file(filename: &str) -> bool {
         || filename == "chat_template.json" // JSON file containing Jinja template
 }
 
+/// Downloads the tokenizer files of `model_id` from Hugging Face and returns the directory that
+/// holds them.
 pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
     Ok(
         download_tokenizer_snapshot(model_id.as_ref(), Readings::Released)

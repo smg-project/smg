@@ -92,7 +92,7 @@ const M31_TEMPLATE_PATH: &str = "tests/fixtures/minimax_m31/chat_template.jinja"
 const M31_TEMPLATE: &str = include_str!("../fixtures/minimax_m31/chat_template.jinja");
 
 /// The model id selects the MiniMax provider profile, the one that accepts the `root` role, for
-/// both templates; the profile goes by the vendor's name, not the checkpoint.
+/// every template; the profile goes by the vendor's name, not the checkpoint.
 const MODEL: &str = "MiniMax-M3";
 
 #[derive(Deserialize)]

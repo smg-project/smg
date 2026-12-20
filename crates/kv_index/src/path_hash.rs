@@ -2,6 +2,7 @@
 /// prefixes that hash to 0 are remapped to 1.
 pub const GLOBAL_EVICTION_HASH: u64 = 0;
 
+/// Compute a compact 8-byte hash of a prefix path.
 #[expect(
     clippy::unwrap_used,
     reason = "blake3 always returns 32 bytes; [..8] into [u8; 8] cannot fail"
@@ -16,6 +17,7 @@ pub fn hash_node_path(path: &str) -> u64 {
     }
 }
 
+/// Compute a compact 8-byte hash of a token-id sequence.
 #[expect(
     clippy::unwrap_used,
     reason = "blake3 always returns 32 bytes; [..8] into [u8; 8] cannot fail"

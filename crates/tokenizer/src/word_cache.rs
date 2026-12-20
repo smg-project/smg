@@ -417,8 +417,9 @@ impl<'de> Deserialize<'de> for LateBoundModel {
     }
 }
 
-/// A BPE section streams here only when its `type` key comes first; other sections go to the
-/// crate's own reader with the entries already read put back in front.
+/// A BPE section streams here only when its `type` key comes first, and the WordPiece and Unigram
+/// sections recognized below stream to their own readers; other sections go to the crate's own
+/// reader with the entries already read put back in front.
 struct ModelSection;
 
 impl<'de> Visitor<'de> for ModelSection {

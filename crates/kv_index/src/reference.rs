@@ -72,6 +72,8 @@ pub struct ReferenceIndexer {
     workers: BTreeMap<u32, WorkerBlocks>,
 }
 
+/// The chain of prefix hashes of a request: position 0 is the bare content hash, every later
+/// position chains the previous prefix with its content hash.
 pub fn request_prefix_hashes(content_hashes: &[ContentHash]) -> Vec<SequenceHash> {
     let mut chain = Vec::with_capacity(content_hashes.len());
     for (position, &content) in content_hashes.iter().enumerate() {
@@ -90,6 +92,8 @@ impl ReferenceIndexer {
         Self::default()
     }
 
+    /// Store `blocks` for `worker` after `parent`, with the production indexer's placement and
+    /// error rules.
     pub fn apply_stored(
         &mut self,
         worker: u32,
@@ -135,14 +139,18 @@ impl ReferenceIndexer {
         }
     }
 
+    /// Forget every block of `worker` (the engine cleared its cache).
     pub fn apply_cleared(&mut self, worker: u32) {
         self.workers.remove(&worker);
     }
 
+    /// Forget every block of `worker` (the worker left).
     pub fn remove_worker(&mut self, worker: u32) {
         self.workers.remove(&worker);
     }
 
+    /// Score every worker by the length of the longest matching prefix of the request, omitting
+    /// workers that match nothing.
     pub fn find_matches(&self, content_hashes: &[ContentHash]) -> BTreeMap<u32, u32> {
         let prefixes = request_prefix_hashes(content_hashes);
         let mut scores = BTreeMap::new();
@@ -162,6 +170,7 @@ impl ReferenceIndexer {
         scores
     }
 
+    /// Every block every worker holds, as `(worker, position, content hash, prefix hash)`.
     pub fn blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
         self.workers
             .iter()

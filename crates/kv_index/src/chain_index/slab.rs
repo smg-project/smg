@@ -14,7 +14,8 @@ pub(super) struct Window {
     pub(super) children: u32,
     pub(super) partials: u32,
     /// A block at `offset >= at` before a split lives in that split's suffix at `offset - at`; a
-    /// `GONE` suffix means nobody holds it. Split points decrease along the records.
+    /// `GONE` suffix means nobody holds it. Split points decrease along the records: a run with
+    /// records never grows.
     pub(super) forwards: u32,
 }
 

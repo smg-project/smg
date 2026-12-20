@@ -1122,8 +1122,8 @@ fn stripped_added_tokens_take_their_whitespace_as_tokenizers_does() {
     }
 }
 
-/// The library's matcher panics when a neighbour's whitespace runs past such a token, so there is
-/// nothing to compare against; the native path answers.
+/// The library's matcher panics when a neighbour's whitespace runs past a whitespace token under
+/// `lstrip`, so there is no reference to compare against.
 #[test]
 fn a_whitespace_token_inside_a_neighbors_whitespace_emits_no_id() {
     let mut state = 0x57A1_57A1_0000_0002u64;
@@ -2336,6 +2336,7 @@ fn a_pool_thread_takes_its_own_unit_of_a_long_text_first() {
     let last_was_ascii = pool.broadcast(|context| {
         if context.index() == 0 {
             met.wait();
+            // Waits until thread 1 has encoded, so this thread takes no unit of the text.
             drop(reading.lock());
             return false;
         }

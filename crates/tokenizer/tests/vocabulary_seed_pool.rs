@@ -1,5 +1,6 @@
-//! Read on rayon's global pool, the first load would build that pool and keep its threads idle for
-//! the process's life; the load reads on the caller's pool or one joined before it returns.
+//! A vocabulary read on rayon's global pool would build that pool at the first load and keep its
+//! threads idle for the process's life; the load reads on the rayon pool it runs on, else on one
+//! it joins before it returns.
 #![cfg(not(feature = "tokenizers-v1"))]
 
 mod common;

@@ -17,6 +17,7 @@ use kv_index::{
 mod common;
 use common::{blocks_of, content, Rng};
 
+/// Must equal `PARTIAL_CAP` of `src/chain_index.rs`, where the index splits a run.
 const PARTIAL_CAP: usize = 16;
 const EVERY: [u64; 16] = [u64::MAX; 16];
 const HEAD: u64 = 1;

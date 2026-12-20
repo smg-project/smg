@@ -552,8 +552,8 @@ impl ShortPieceTable {
     /// made it and this call: a cleared table keeps its slots, and the copy would sit off its key's
     /// probe path.
     // Keep this body separate from `Self::keep_empty`: delegating reorders the checks and costs
-    // instructions on short encodes. A refusal added to one body goes into the other and into the
-    // test.
+    // instructions on short encodes. A refusal added to one body goes into the other and into
+    // `keep_and_keep_empty_share_every_refusal_and_store`.
     #[inline(always)]
     pub(super) fn keep(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
         let slot = vacancy.slot as usize;

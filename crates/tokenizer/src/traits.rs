@@ -29,6 +29,7 @@ impl EncodeJob {
         Self(Box::new(f))
     }
 
+    /// Runs the deferred encode and returns the prompt's encoding.
     pub fn run(self) -> Result<Encoding> {
         (self.0)()
     }
@@ -40,6 +41,7 @@ impl std::fmt::Debug for EncodeJob {
     }
 }
 
+/// How the active renderer expects media content to reach its template.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MediaHandling {
     #[default]
@@ -48,14 +50,20 @@ pub enum MediaHandling {
     TextOnly,
 }
 
+/// One message of a chat request as [`Tokenizer::rendered_tool_result_order`] reads it, one per
+/// message in request order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolTurn<'a> {
+    /// An assistant message with a `tool_calls` list, an empty one too; one without a list is
+    /// `Other`.
     Calls(Vec<&'a str>),
     Result(&'a str),
     User,
     Other,
 }
 
+/// Renderer behaviours the gateway mirrors when it prepares a request, so the rendered prompt and
+/// the request handling never disagree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RendererCapabilities {
     pub media_handling: MediaHandling,
@@ -70,13 +78,16 @@ pub struct RendererCapabilities {
     /// must forward them as written instead of pre-parsing them.
     pub raw_tool_call_arguments: bool,
     /// A `system` message after the first renders as bare text with no role marker, so on the
-    /// Messages path the gateway renders it as a user turn at its position.
+    /// Messages path the gateway renders one past the leading run of system messages as a user turn
+    /// at its position.
     pub leading_system_only: bool,
     pub json_requires_separate_reasoning: bool,
     pub json_requires_empty_assistant_prefix: bool,
 }
 
 impl RendererCapabilities {
+    /// For a JSON response, fails when the renderer needs `separate_reasoning` and it is false, or
+    /// when `assistant_prefix` is nonempty and the renderer cannot continue it.
     pub fn validate_json_response(
         self,
         separate_reasoning: bool,
@@ -95,6 +106,7 @@ impl RendererCapabilities {
     }
 }
 
+/// How the `text` of a [`ChatTemplateOutput`] becomes token ids.
 #[derive(Debug)]
 pub enum PromptEncoding {
     FromText,
@@ -102,6 +114,7 @@ pub enum PromptEncoding {
     Deferred(EncodeJob),
 }
 
+/// The applied chat template: the flat prompt string plus how to encode it.
 #[derive(Debug)]
 pub struct ChatTemplateOutput {
     pub text: String,
@@ -125,11 +138,13 @@ pub struct ChatTemplateOutput {
     pub generation_prompt: bool,
 }
 
+/// Turns text into token ids, one input or a batch.
 pub trait Encoder: Send + Sync {
     fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding>;
     fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>>;
 }
 
+/// Per-stream state that turns generated token ids into text one at a time.
 pub trait IncrementalDecoder: Send + Sync {
     /// Returns empty text when the token only extends a multi-byte character or is skipped.
     fn step(&mut self, token_id: TokenIdType) -> Result<String>;
@@ -149,6 +164,7 @@ pub trait IncrementalDecoder: Send + Sync {
         Ok(false)
     }
 
+    /// Forget all state, as for a new stream.
     fn reset(&mut self);
 
     /// A decoder using the default may release seed-held text at `finish_into`, so a caller that
@@ -166,6 +182,7 @@ pub trait IncrementalDecoder: Send + Sync {
     }
 }
 
+/// What one incremental decode step, or finishing a sequence, produced.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DecodeStep {
     /// Newly decoded text; `None` while the step holds an incomplete character.
@@ -175,11 +192,14 @@ pub struct DecodeStep {
 }
 
 impl DecodeStep {
+    /// The step's text, empty when it held.
     pub fn into_text(self) -> String {
         self.text.unwrap_or_default()
     }
 }
 
+/// Whether one incremental decode step appended text to the caller's buffer, and whether it
+/// reported a [`DecodeStep::prefix_mismatch`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AppendedStep {
     pub appended: bool,
@@ -349,6 +369,7 @@ impl<'a> DecoderChain<'a> {
         Some(piece)
     }
 
+    /// The bytes the piece of `id` carries into the byte stage at its position.
     pub fn raw_bytes(&self, id: TokenIdType, first: bool) -> Option<Vec<u8>> {
         let stage = self.bytes?;
         let piece = self.spelling(id, first)?;
@@ -365,6 +386,8 @@ impl<'a> DecoderChain<'a> {
         })
     }
 
+    /// Whether a ByteLevel stage, dropping the unfinished final character of `raw`, cuts inside one
+    /// of the tokens whose byte lengths are `lengths`; false without a ByteLevel stage.
     pub fn end_cuts_token(&self, raw: &[u8], lengths: &[usize]) -> bool {
         if !matches!(self.bytes, Some(DecoderWrapper::ByteLevel(_))) {
             return false;
@@ -379,6 +402,8 @@ impl<'a> DecoderChain<'a> {
         false
     }
 
+    /// Whether a pending window ending with `id` still ends in U+FFFD that no later stage can
+    /// change, so the window can skip another render.
     pub fn holds_after_prefix(&self, id: TokenIdType) -> bool {
         if self.pattern_chars.contains(char::REPLACEMENT_CHARACTER) {
             return false;
@@ -403,6 +428,7 @@ impl<'a> DecoderChain<'a> {
         }
     }
 
+    /// The part of the raw bytes of `ids` that every later stage leaves in place after `window`.
     pub fn preserved_range(
         &self,
         window: impl Iterator<Item = TokenIdType> + Clone,
@@ -527,6 +553,8 @@ impl<'a> DecoderChain<'a> {
         suffix.is_empty()
     }
 
+    /// How many pending ByteFallback bytes the byte token `id` completes into a character, one
+    /// retained id each; 0 when it completes none.
     pub fn pending_tokens(&self, pending: &[u8], id: TokenIdType) -> usize {
         if pending.is_empty() || !matches!(self.bytes, Some(DecoderWrapper::ByteFallback(_))) {
             return 0;
@@ -541,6 +569,8 @@ impl<'a> DecoderChain<'a> {
         }
     }
 
+    /// For each of `ids`, one stretch of the stream, the latest index a window ending there may
+    /// begin at and still decode as the stream does; `None` while there is no such index.
     pub fn window_starts(&self, ids: &[TokenIdType]) -> Vec<Option<usize>> {
         let patterns = self.pattern_chars.as_str();
         let joins = |ch: char| patterns.contains(ch);
@@ -598,6 +628,7 @@ impl<'a> DecoderChain<'a> {
     }
 }
 
+/// Turns token ids back into text, whole or one generated token at a time.
 pub trait Decoder: Send + Sync {
     fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String>;
 
@@ -632,6 +663,7 @@ pub trait Decoder: Send + Sync {
         Ok(step)
     }
 
+    /// `finish_decode` for a window that has held every id since the stream began (no seed tokens).
     /// A decoder that wraps another and forwards `finish_decode` to it forwards this method too.
     fn finish_unseeded_decode(
         &self,
@@ -643,6 +675,8 @@ pub trait Decoder: Send + Sync {
         self.finish_decode(ids, prefix, prefix_index, skip_special_tokens)
     }
 
+    /// Called once per generated token with the stream's `ids`, `prefix` and `prefix_index`;
+    /// returns the text that became final, `None` while the step adds no complete text.
     fn decode_step(
         &self,
         token_id: TokenIdType,
@@ -693,6 +727,8 @@ pub trait Decoder: Send + Sync {
         self.decode_step(token_id, ids, prefix, prefix_index, skip_special_tokens)
     }
 
+    /// [`decode_step`](Self::decode_step), or [`decode_step_eager`](Self::decode_step_eager) when
+    /// `eager` is set, with a report of whether the backend recovered from a rewritten prefix.
     fn decode_step_reporting(
         &self,
         token_id: TokenIdType,
@@ -713,6 +749,8 @@ pub trait Decoder: Send + Sync {
         })
     }
 
+    /// [`decode_step_reporting`](Self::decode_step_reporting), with the step's text appended to
+    /// `out` instead of returned in a string of its own.
     #[expect(clippy::too_many_arguments)]
     fn decode_step_into(
         &self,
@@ -756,22 +794,28 @@ pub trait Decoder: Send + Sync {
     }
 }
 
+/// A model's encoder and decoder together, with its vocabulary, special tokens and chat template.
 pub trait Tokenizer: Encoder + Decoder {
     fn vocab_size(&self) -> usize;
     fn get_special_tokens(&self) -> &SpecialTokens;
     fn token_to_id(&self, token: &str) -> Option<TokenIdType>;
     fn id_to_token(&self, id: TokenIdType) -> Option<String>;
 
+    /// The tokenizer as `Any`, so a caller can downcast it to its concrete type.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// The `response_template` object of `tokenizer_config.json`, if any.
     fn response_template(&self) -> Option<&serde_json::Value> {
         None
     }
 
+    /// The async Python renderer of a registered checkpoint without a native or Jinja renderer;
+    /// `None` when none is loaded.
     fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
         None
     }
 
+    /// Whether starting the Python chat renderer failed, so a registration could retry it.
     fn python_chat_startup_failed(&self) -> bool {
         false
     }
@@ -786,6 +830,8 @@ pub trait Tokenizer: Encoder + Decoder {
         ))
     }
 
+    /// Renders as `apply_chat_template` does, with `assistant_prefix` appended when given, and
+    /// says how to encode the result.
     fn apply_chat_template_with_encoding(
         &self,
         messages: &[serde_json::Value],
@@ -807,6 +853,7 @@ pub trait Tokenizer: Encoder + Decoder {
         })
     }
 
+    /// [`Self::apply_chat_template_with_encoding`] on messages the caller hands over.
     fn apply_chat_template_with_encoding_owned(
         &self,
         messages: Vec<serde_json::Value>,
@@ -820,6 +867,8 @@ pub trait Tokenizer: Encoder + Decoder {
         ChatTemplateContentFormat::default()
     }
 
+    /// The content format of the template a request renders through, which can differ by whether
+    /// the request declares tools.
     fn chat_template_content_format_for_request(
         &self,
         has_tools: bool,
@@ -828,23 +877,27 @@ pub trait Tokenizer: Encoder + Decoder {
         self.chat_template_content_format()
     }
 
-    /// `None` when the renderer's role rewrites and merge leave the request order.
+    /// `None` when the renderer's role rewrites and merge leave the request order. `tools` is
+    /// `None` without a tools list and `Some(0)` for an empty one, which picks the with-tools
+    /// template; the places of merged messages whose media reach no prompt are left out.
     fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
         let _ = (roles, tools);
         None
     }
 
-    /// `None` when the renderer makes no such move, and when the move leaves this request in
-    /// request order.
+    /// `None` unless the renderer writes each run of tool results in the order of the last
+    /// `tool_calls` list ahead of it (a run behind an empty list stays) and that moves a message.
     fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
         let _ = turns;
         None
     }
 
+    /// Get the thinking toggle support for this template.
     fn thinking_toggle(&self) -> ThinkingToggle {
         ThinkingToggle::None
     }
 
+    /// The variable name the template uses for the thinking toggle.
     fn thinking_key_name(&self) -> Option<ThinkingKeyName> {
         None
     }
@@ -856,22 +909,30 @@ pub trait Tokenizer: Encoder + Decoder {
         &[]
     }
 
+    /// `chat_template_kwargs.reasoning_effort` values that switch this tokenizer's renderer out of
+    /// thinking mode.
     fn native_reasoning_effort_off_values(&self) -> &'static [&'static str] {
         &[]
     }
 
+    /// Whether the template injects `<think>` in the generation prompt.
     fn think_in_prefill(&self) -> bool {
         false
     }
 
+    /// Whether the generation prompt leaves a `<think>` block open; a closed `<think></think>`
+    /// makes `think_in_prefill` true and this false.
     fn prefill_opens_think_block(&self) -> bool {
         self.think_in_prefill()
     }
 
+    /// Renderer behaviours the gateway mirrors when it prepares a request.
     fn renderer_capabilities(&self) -> RendererCapabilities {
         RendererCapabilities::default()
     }
 
+    /// Whether the Messages API must pass its explicit thinking toggle in the renderer's boolean
+    /// kwarg, so that it takes precedence over the renderer's native reasoning effort.
     fn messages_thinking_overrides_effort(&self) -> bool {
         false
     }
@@ -906,6 +967,7 @@ pub trait Tokenizer: Encoder + Decoder {
             .map(|id| TokenIdType::try_from(id).unwrap_or(TokenIdType::MAX))
     }
 
+    /// EOS token IDs for stop detection.
     fn eos_token_ids(&self) -> &[TokenIdType] {
         &[]
     }
@@ -923,6 +985,7 @@ pub trait Tokenizer: Encoder + Decoder {
     }
 }
 
+/// The result of encoding text; every variant gives its token ids.
 #[derive(Debug, Clone)]
 pub enum Encoding {
     Hf(Box<tokenizers::tokenizer::Encoding>),
@@ -931,6 +994,7 @@ pub enum Encoding {
 }
 
 impl Encoding {
+    /// Returns a reference to token IDs - zero-copy operation.
     #[inline]
     pub fn token_ids(&self) -> &[TokenIdType] {
         match self {
@@ -940,6 +1004,7 @@ impl Encoding {
         }
     }
 
+    /// The token ids, moved out of the encoding without a copy except for `Hf`, which copies them.
     pub fn into_token_ids(self) -> Vec<TokenIdType> {
         match self {
             Encoding::Hf(inner) => inner.get_ids().to_vec(),
@@ -947,6 +1012,7 @@ impl Encoding {
         }
     }
 
+    /// Get a hash of the token IDs for caching purposes.
     pub fn get_hash(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.hash(&mut hasher);

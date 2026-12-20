@@ -13,6 +13,7 @@ use crate::{
     },
 };
 
+/// Mock tokenizer for testing purposes.
 pub struct MockTokenizer {
     vocab: HashMap<String, u32>,
     reverse_vocab: HashMap<u32, String>,
@@ -106,16 +107,20 @@ impl MockTokenizer {
         }
     }
 
+    /// Make `apply_chat_template_with_encoding` return `ids` as a deferred encode, the way a
+    /// renderer whose ids are not a function of its text does.
     pub fn with_deferred_chat_ids(mut self, ids: Vec<u32>) -> Self {
         self.deferred_chat_ids = Some(ids);
         self
     }
 
+    /// Run `probe` inside the deferred job, so a test can observe where the caller ran it.
     pub fn with_deferred_chat_probe(mut self, probe: impl Fn() + Send + Sync + 'static) -> Self {
         self.deferred_chat_probe = Some(Arc::new(probe));
         self
     }
 
+    /// Report `n` unbilled prompt tokens on every rendering.
     pub fn with_unbilled_prompt_tokens(mut self, n: u32) -> Self {
         self.unbilled_prompt_tokens = n;
         self
@@ -165,16 +170,21 @@ impl MockTokenizer {
         self
     }
 
+    /// Report `format` for a request that declares tools, as a checkpoint whose tools template
+    /// differs from its default one does.
     pub fn with_tool_content_format(mut self, format: ChatTemplateContentFormat) -> Self {
         self.tool_content_format = Some(format);
         self
     }
 
+    /// Render the chat as JSON of the messages, `add_generation_prompt`, and any tools and template
+    /// kwargs, so a test can assert on what the template received.
     pub fn with_json_chat_template(mut self) -> Self {
         self.json_chat_template = true;
         self
     }
 
+    /// Add `(token, id)` pairs to the vocabulary.
     pub fn with_tokens(mut self, tokens: &[(&str, u32)]) -> Self {
         for &(token, id) in tokens {
             self.vocab.insert(token.to_string(), id);
@@ -183,6 +193,8 @@ impl MockTokenizer {
         self
     }
 
+    /// Name `text` as the end-of-sequence token: the one `eos_token_ids` reports, in the vocabulary
+    /// under the `<eos>` id.
     pub fn with_eos_token(mut self, text: &str) -> Self {
         self.vocab.insert(text.to_string(), 999);
         self.reverse_vocab.insert(999, text.to_string());
@@ -195,6 +207,7 @@ impl MockTokenizer {
         self
     }
 
+    /// Render `apply_chat_template` with the Jinja `template`, as a checkpoint's tokenizer would.
     pub fn with_chat_template(mut self, template: &str) -> Result<Self> {
         self.chat_template = Some(ChatTemplateProcessor::new(template.to_string())?);
         Ok(self)
