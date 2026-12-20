@@ -3,12 +3,17 @@ use crate::{
     engine::{decision::Decision, SessionVerdict},
 };
 
+/// The kind of source one side's routing key came from, where that side's sessions rule read it as
+/// an override of the profile's own picker ([`Placement::key_read`](super::Placement::key_read)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyRead(u8);
 
 impl KeyRead {
+    /// The side states no key: no rule read one as an override.
     pub const NONE: Self = Self(0);
+    /// The key came from a request header.
     pub const HEADER: Self = Self(1);
+    /// The key came from the request's own id.
     pub const REQUEST_ID: Self = Self(2);
 
     #[must_use]

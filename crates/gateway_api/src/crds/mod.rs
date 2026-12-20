@@ -1,5 +1,5 @@
 //! Gateway API v1.5 and Inference Extension v1.5 resources the gateway reads; unnamed fields are
-//! ignored on read.
+//! ignored on read. Status types name every field, so a status patch writes back what it read.
 
 mod backend_tls_policy;
 mod common;

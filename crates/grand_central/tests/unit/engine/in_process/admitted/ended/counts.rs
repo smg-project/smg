@@ -607,6 +607,7 @@ fn a_load_limits_count_goes_on_with_the_count_its_load_limit_read_among_those_le
     let other = stock("least_load").profiles.get("least_load").cloned();
     let mut other = other.expect("the preset's profile");
     other.sent_report_delay_ms = Some(1_000);
+    // `a_other` sorts first, so a pick by position would take its shorter delay.
     document.profiles.insert("a_other".to_owned(), other);
     let engine = hosted(&document);
     let list = pool(1);
@@ -780,6 +781,7 @@ fn a_load_limits_count_goes_on_with_the_count_left_whatever_its_place() {
     let other = stock("least_load").profiles.get("least_load").cloned();
     let mut other = other.expect("the preset's profile");
     other.sent_report_delay_ms = Some(30_000);
+    // `a_other`, with no load limit, sorts first but cannot claim the count.
     next.profiles.insert("a_other".to_owned(), other);
     let next = applied(&next);
     engine.apply(next).expect("a number above the standing one");
@@ -894,6 +896,7 @@ fn a_count_that_went_on_is_found_under_the_settings_it_is_read_under() {
         let mut next = counting(number, None, Some(60_000));
         let plain = stock("least_load").profiles.get("least_load").cloned();
         let plain = plain.expect("the preset's profile");
+        // `a_plain` sorts first but has the original delay, so it gets a count of its own.
         next.profiles.insert("a_plain".to_owned(), plain);
         applied(&next)
     };
@@ -921,6 +924,7 @@ fn a_count_that_went_on_is_found_under_the_settings_it_is_read_under() {
 fn a_count_under_the_settings_a_count_that_went_on_was_made_under_takes_a_copy() {
     use crate::tracking::DispatchCredit;
     let engine = hosted(&counting(1, None, None));
+    // One worker: the later send lands on the row that holds the earlier one.
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
     let early = sent(engine, &members, 0);

@@ -28,10 +28,12 @@ thread_local! {
     static LIVE: RefCell<Vec<(u64, DecisionSlot)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// A host-assigned decider number, limited to [`DecisionSlot::COUNT`] distinct slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DecisionSlot(u8);
 
 impl DecisionSlot {
+    /// How many deciders a host can name.
     pub const COUNT: usize = 1 << u8::BITS;
 
     #[must_use]

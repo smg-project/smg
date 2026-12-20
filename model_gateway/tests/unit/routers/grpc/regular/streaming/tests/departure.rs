@@ -1,6 +1,5 @@
-//! Once the body is dropped, the first settlement, close or body guard drop wins for
-//! `SharedReservationHandle`; the current-thread runtime drops the body before the detached reader
-//! polls again.
+//! For `SharedReservationHandle` the first settlement, close or body guard drop wins; the
+//! current-thread runtime drops the body before the detached reader polls again.
 
 use std::time::Duration;
 

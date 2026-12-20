@@ -1,5 +1,5 @@
 //! Kimi K3: a turn of tagged regions, each between an `<|open|>` and a `<|close|>` tag of a special
-//! token, the region's word and `<|sep|>`, as recorded for `moonshotai/Kimi-K3`.
+//! token, the region's word, any attributes and `<|sep|>`, as recorded for `moonshotai/Kimi-K3`.
 
 use crate::{
     format::{CallSyntax, Emits, Format},

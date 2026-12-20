@@ -102,8 +102,8 @@ pub(super) fn canary_by(canary: &CanarySpec, view: &ViewSpec) -> Option<CanaryBy
     Some(CanaryBy::Header(HeaderAsked::of(place, &header.values)))
 }
 
-/// A pair's canary is asked once, at the pair's first decision, and decides both, so a decode
-/// decided again follows the first.
+/// A pair's canary is asked once, at the pair's first decision, and decides both of the pair's
+/// decisions, so a decode decided again must follow the first.
 pub(super) fn canary_lacks(
     b: &BindingSpec,
     canary: &CanarySpec,
@@ -165,7 +165,8 @@ pub(super) fn check_shadow(
         ShadowSpec::Profile(name) => {
             Err(at.bad("shadow", name, "a map of shadow profiles by side"))
         }
-        // Either would load as a spec that shadows nothing, where its writer meant one.
+        // A map under the single plan, and an empty map, would each load as a spec that
+        // shadows nothing, where its writer meant one.
         ShadowSpec::Sides(_) if plan == PlanName::Single => {
             Err(at.bad("shadow", "a map", "one shadow profile's name"))
         }

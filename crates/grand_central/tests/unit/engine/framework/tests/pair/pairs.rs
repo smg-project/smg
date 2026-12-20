@@ -454,8 +454,8 @@ fn a_pairs_refusal_where_nothing_pairs_is_made_for_the_decode_side() {
 
 #[test]
 fn a_prefill_whose_partners_fail_the_decode_filters_is_dropped_as_unpartnered() {
-    // The decode side never runs for a prefill without a kept partner, so the shed names the decode
-    // stage that dropped the partners.
+    // The decode side never runs for a prefill without a kept partner: the shed names the decode
+    // stage that dropped the partners, or `partnered` when no decode has the prefill's class.
     let engine = Engine::new(
         vec![strict_profile()],
         vec![pair_binding()],
@@ -583,6 +583,7 @@ fn a_single_binding_declines_a_pair_decision() {
     should_panic(expected = "a row's position is its index")
 )]
 fn a_misplaced_prefill_stops_a_debug_build_and_costs_a_release_build_its_target() {
+    // No hosted job builds with debug assertions off: run this by hand when the pair entry changes.
     let engine = Engine::new(
         vec![least_requests_profile()],
         vec![pair_binding()],

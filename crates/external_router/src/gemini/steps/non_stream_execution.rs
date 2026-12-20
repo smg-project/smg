@@ -85,7 +85,6 @@ pub(crate) async fn non_stream_request_execution(
 
     if !status.is_success() {
         let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
-        // An error body past the capped reader's bound is not passed on.
         let body = match read_response_body_limited(response, MAX_ERROR_RESPONSE_SIZE).await {
             ReadBodyResult::Ok(body) => error::sanitize_error_body(&body),
             ReadBodyResult::TooLarge => {

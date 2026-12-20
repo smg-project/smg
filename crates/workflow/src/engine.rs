@@ -399,6 +399,8 @@ impl BackoffImpl {
     }
 }
 
+/// Runs the workflows registered with it, each step once its dependencies allow, and keeps each
+/// instance's state in the store `S`.
 pub struct WorkflowEngine<D: WorkflowData, S: StateStore<D> = InMemoryStore<D>> {
     definitions: Arc<RwLock<HashMap<WorkflowId, Arc<WorkflowDefinition<D>>>>>,
     state_store: S,
@@ -429,7 +431,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         *self.shutdown_tx.borrow()
     }
 
-    /// Without a subscribed receiver the channel discards the signal. Running workflows can finish.
+    /// Takes effect only while a cleanup task is subscribed: without one the channel drops the
+    /// signal and new workflows still start. Running workflows can finish.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         tracing::info!("Workflow engine shutdown initiated");
@@ -464,6 +467,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
+    /// Running steps are not stopped and may still finish.
     pub async fn force_cancel_all(&self) -> usize {
         let active_states = match self.state_store.list_active().await {
             Ok(states) => states,
@@ -528,7 +532,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// The default TTL is one hour and the default cleanup interval is five minutes.
+    /// Spawns a task that every `interval` (five minutes by default) removes ended workflows older
+    /// than `ttl` (one hour by default), until [`Self::shutdown`].
     pub fn start_cleanup_task(
         &self,
         ttl: Option<Duration>,
@@ -561,6 +566,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         })
     }
 
+    /// Checks the dependencies of `definition` and registers it under its ID.
     #[must_use = "registration result should be checked"]
     pub fn register_workflow(
         &self,
@@ -581,6 +587,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         &self.state_store
     }
 
+    /// Returns `Err(WorkflowError::ShuttingDown)` if the engine is shutting down.
     #[must_use = "workflow instance ID should be stored or awaited"]
     pub async fn start_workflow(
         &self,
@@ -808,6 +815,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             Gate::Panic(error) => Completion::panicked(error, step.on_failure),
         };
 
+        // Record before `settle`, so a waiter never reads the finished workflow without this step's
+        // status and error.
         if let Some((status, last_error)) = completion.state {
             engine
                 .record_step_status(instance_id, &step_id, status, last_error)
@@ -1307,6 +1316,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Ok(())
     }
 
+    /// Marks the workflow `Cancelled` unless it has already ended, and returns whether it did.
     pub async fn cancel_workflow_if_active(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1355,6 +1365,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         self.state_store.load(instance_id).await
     }
 
+    /// Waits up to `timeout_duration` for the workflow to end: `Ok` with a message when it
+    /// completes, `Err` on failure, timeout or cancellation.
     pub async fn wait_for_completion(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1479,6 +1491,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> std::fmt::Debug for WorkflowEn
     }
 }
 
+/// `Ok` with a message when the workflow completed, else `Err` saying the step that failed, that it
+/// was cancelled or that it is still running.
 pub fn completion_outcome<D: WorkflowData>(
     state: &WorkflowState<D>,
     label: &str,

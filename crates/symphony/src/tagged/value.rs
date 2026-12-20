@@ -1,5 +1,6 @@
-//! What the text of a tagged parameter means as JSON. The caller removes exactly the one newline
-//! after the opening tag and the one before the closing tag; every other byte is the value's.
+//! What the text of a tagged parameter means as JSON. Where the template writes a newline after
+//! the opening tag and one before the closing tag, the caller removes exactly those two; every
+//! other byte is the value's.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +17,7 @@ pub(crate) const NULL_WORDS: [&str; 2] = ["null", "None"];
 /// The tag MiniMax M3 writes around each element of a list.
 pub(crate) const ITEM: &str = "item";
 
+/// The type a tool declares for one parameter, of the types that change how its text is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     String,
@@ -390,6 +392,7 @@ pub(crate) fn kind_of(root: &Value, schema: &Value) -> Option<Kind> {
     Kind::of(root, schema)
 }
 
+/// The JSON for one parameter's `text`, read as `kind` when the tool declares one.
 pub fn json(text: &str, kind: Option<Kind>) -> String {
     match kind {
         Some(Kind::String) => string(text),

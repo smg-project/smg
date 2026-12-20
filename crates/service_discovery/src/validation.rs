@@ -9,6 +9,7 @@ use super::{
 };
 
 impl DiscoveryConfig {
+    /// Check the selected provider's settings for the given worker roles.
     pub fn validate(&self, roles: Roles) -> DiscoveryConfigResult<()> {
         self.validate_for_roles(Some(roles))
     }

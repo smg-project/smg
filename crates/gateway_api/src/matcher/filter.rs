@@ -23,11 +23,13 @@ pub struct MirrorFraction {
 }
 
 impl MirrorFraction {
+    /// Mirror 100% of matched requests.
     pub const ALL: Self = Self {
         numerator: 1,
         denominator: 1,
     };
 
+    /// Whether to mirror a request, given a random `roll` from the caller.
     pub fn should_mirror(self, roll: u64) -> bool {
         if self.numerator == 0 {
             return false;
@@ -39,12 +41,14 @@ impl MirrorFraction {
     }
 }
 
+/// A compiled `RequestMirror` filter targeting a resolved Service or InferencePool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestMirror {
     pub target: BackendTarget,
     pub fraction: MirrorFraction,
 }
 
+/// Header edits, applied in the order `set`, `add`, `remove`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeaderModifier {
     pub set: Vec<(HeaderName, HeaderValue)>,
@@ -66,6 +70,7 @@ impl HeaderModifier {
     }
 }
 
+/// A path change of a redirect or rewrite.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathModifier {
     ReplaceFullPath(String),
@@ -170,6 +175,7 @@ fn well_known_port(scheme: &str) -> Option<u16> {
     }
 }
 
+/// A rewrite of the request before it is forwarded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UrlRewrite {
     pub hostname: Option<String>,

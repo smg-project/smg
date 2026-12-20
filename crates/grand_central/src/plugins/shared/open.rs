@@ -12,10 +12,12 @@ use super::breaker::Latency;
 use super::config::FrameBudget;
 use crate::engine::framework::{self, DecisionScope};
 
-/// Open and close each decision on the same thread; host stages must never nest decisions, as a
-/// nested open joins the outer decision's count and budget.
+/// Give every plugin runtime of a host this one value, so a decision has one remainder. Open and
+/// close each decision on the same thread; host stages must never nest decisions, as a nested open
+/// joins the outer decision's count and budget.
 #[derive(Debug, Default)]
 pub struct OpenDecisions {
+    /// `thread_local` recycles thread IDs: a new thread takes the exited one's cell and numbers on.
     threads: ThreadLocal<RefCell<Budget>>,
 }
 
@@ -124,8 +126,7 @@ impl Budget {
         self.remaining_micros.saturating_mul(fuel_per_micro)
     }
 
-    /// All kinds must use this test alone to decide whose bound a call exhausted; a partial frame
-    /// short of the budget means no plugin failure.
+    /// All kinds must use this test alone to decide whose bound a call exhausted.
     pub(crate) fn own_bound(
         &self,
         whole_frame: bool,

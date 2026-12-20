@@ -808,9 +808,9 @@ fn the_cache_aware_preset_decides_by_rank_its_whole_pass_under_mixed_reports() {
 
 #[test]
 fn the_rows_in_front_are_ordered_where_the_whole_pass_draws_among_them() {
-    // The eight's rates step by one token a second, so their waits are 2.56 microseconds apart,
-    // outside the load's one-microsecond tie; a queue of 200 on one row widens the cost span so
-    // their sums meet.
+    // The eight prefix holders' rates step by one token a second, so their waits are 2.56
+    // microseconds apart, outside the load's one-microsecond tie; a queue of 200 on one row widens
+    // the cost span so their sums meet.
     let engine = preset("cache_aware");
     let pool_of = |queued: u32| -> Vec<Candidate> {
         (0..32u32)

@@ -118,6 +118,8 @@ macro_rules! impl_admin_ops {
     () => {
         $crate::impl_flush_cache!();
 
+        /// Start the profiler on the backend scheduler; `DEADLINE_EXCEEDED` when it does not answer
+        /// within `PROFILE_RPC_DEADLINE`.
         pub async fn start_profile(
             &self,
             req: $crate::common_proto::StartProfileRequest,
@@ -140,6 +142,8 @@ macro_rules! impl_admin_ops {
             Ok(response.into_inner())
         }
 
+        /// Stop the profiler on the backend scheduler and export traces; `DEADLINE_EXCEEDED` when
+        /// it does not answer within `PROFILE_RPC_DEADLINE`.
         pub async fn stop_profile(
             &self,
         ) -> Result<$crate::common_proto::ProfileResponse, tonic::Status> {
@@ -170,6 +174,7 @@ pub const KV_EVENT_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 macro_rules! impl_subscribe_kv_events {
     () => {
+        /// Subscribe to KV cache events from the backend.
         pub async fn subscribe_kv_events(
             &self,
             start_sequence_number: u64,
@@ -229,13 +234,16 @@ macro_rules! impl_subscribe_kv_events {
 }
 pub(crate) use impl_subscribe_kv_events;
 
+/// Trait for injecting trace context into gRPC metadata.
 pub trait TraceInjector: Send + Sync {
+    /// Inject trace context into the given metadata map.
     fn inject(
         &self,
         metadata: &mut MetadataMap,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 }
 
+/// A no-op trace injector that does nothing.
 #[derive(Clone, Default)]
 pub struct NoopTraceInjector;
 
@@ -301,6 +309,7 @@ macro_rules! impl_engine_client_basics {
         );
     };
     ($proto:ident, $proto_client:path, $display_name:literal, $service:literal, $generated_service:expr, $receive_limit:expr) => {
+        /// Create a new client and connect to the backend.
         pub async fn connect(
             endpoint: &str,
         ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -311,6 +320,7 @@ macro_rules! impl_engine_client_basics {
             .await
         }
 
+        /// Create a new client with a custom trace injector.
         pub async fn connect_with_trace_injector(
             endpoint: &str,
             trace_injector: $crate::BoxedTraceInjector,
@@ -323,6 +333,8 @@ macro_rules! impl_engine_client_basics {
             .await
         }
 
+        /// Create a new client with a custom trace injector, over a channel that sends the worker's
+        /// API key of `dial` on every call.
         pub async fn connect_with(
             endpoint: &str,
             trace_injector: $crate::BoxedTraceInjector,
@@ -349,6 +361,8 @@ macro_rules! impl_engine_client_basics {
             })
         }
 
+        /// The client's own channel, the one its generated stub rides; a request sent as body
+        /// frames drives it directly.
         pub fn channel(&self) -> &$crate::channel::Channel {
             &self.channel
         }
@@ -464,6 +478,7 @@ pub(crate) use impl_abort_without_reason;
 
 macro_rules! impl_embed {
     ($proto:ident) => {
+        /// Submit an embedding request.
         pub async fn embed(
             &self,
             req: $proto::EmbedRequest,
@@ -532,6 +547,7 @@ macro_rules! impl_rank_load_conversions {
 }
 pub(crate) use impl_rank_load_conversions;
 
+/// The generated client and messages of SGLang's `sglang.grpc.encoder` gRPC service.
 #[expect(
     clippy::allow_attributes,
     reason = "the generator decides which lints fire, so these allows cannot be expects"

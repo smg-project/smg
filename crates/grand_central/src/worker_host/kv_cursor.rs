@@ -1,5 +1,6 @@
-//! Resync with `ResyncReason::Snapshot` before the first block; the subscriber must stop reading
-//! the rank's stream at the index lanes' capacity to avoid dropping batches.
+//! The collector resyncs every row of the engine with `ResyncReason::Snapshot` once, before a
+//! snapshot's first chunk. The subscriber must stop reading the rank's stream at the index lanes'
+//! capacity to avoid dropping batches.
 
 use smg_worker::kv_events::port::KvCursor;
 
@@ -7,6 +8,7 @@ use smg_worker::kv_events::port::KvCursor;
 /// sequence, so legitimate duplicates should be close to the cursor.
 pub const RESTART_WINDOW: u64 = 1_024;
 
+/// The count of missed batches above which an unrecovered gap clears the rank.
 pub const GAP_CLEAR_THRESHOLD: u64 = 1_024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +36,8 @@ pub struct RankCursor {
 }
 
 impl RankCursor {
+    /// What to do with the batch numbered `seq` ([`BatchAdmission`]); the first batch may start
+    /// anywhere.
     pub fn admit(&mut self, seq: u64, clears: bool) -> BatchAdmission {
         let fresh = std::mem::replace(&mut self.fresh, false);
         let Some(last) = self.applied else {
@@ -73,6 +77,8 @@ impl RankCursor {
         BatchAdmission::Unrecovered { missed, cleared }
     }
 
+    /// Moves the cursor to `seq` for a snapshot chunk, which bypasses admission, and marks the rank
+    /// degraded where the snapshot is `partial`.
     pub fn resync_to(&mut self, seq: u64, partial: bool) {
         self.applied = Some(seq);
         self.replay = None;
@@ -80,10 +86,12 @@ impl RankCursor {
         self.fresh = false;
     }
 
+    /// Marks a new connection; call it before the connection's first batch.
     pub fn reconnected(&mut self) {
         self.fresh = true;
     }
 
+    /// Batches a pending replay was asked for (`received - expected`), or 0 when none is pending.
     pub fn pending_gap(&self) -> u64 {
         self.replay
             .map_or(0, |(expected, received)| received - expected)

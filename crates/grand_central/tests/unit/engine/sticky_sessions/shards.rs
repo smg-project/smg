@@ -2,6 +2,7 @@ use super::*;
 
 impl SessionTable {
     pub(crate) fn one_room_left(&self) {
+        // Written out, not `KEYS - 1`, so the documented bound of 4,194,304 keys stays pinned.
         self.room.keys.store(4_194_303, Ordering::Relaxed);
     }
 }

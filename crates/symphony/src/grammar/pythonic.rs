@@ -187,7 +187,8 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
     })
 }
 
-/// A pointer that names nothing is any JSON value, since no grammar compiles such a pointer.
+/// In a dict, a value whose pointer names nothing is any JSON value, since no grammar compiles
+/// such a pointer.
 fn argument(
     key: &str,
     schema: &Value,

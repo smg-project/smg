@@ -11,6 +11,7 @@ use symphony::{formats::Table, Declared, Engine, Event, Events, Grammar, Input, 
 
 const CHILD: &str = "SYMPHONY_SCHEMA_CHAINS_CHILD";
 const ENTRIES: usize = 400;
+/// Within the nesting a request body allows, so a request could carry this chain.
 const NEST: usize = 120;
 const STACK: usize = 2 * 1024 * 1024;
 

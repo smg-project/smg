@@ -119,7 +119,7 @@ impl ChunkProcessor {
         }
     }
 
-    /// Release the borrow before the next call; consumed blocks are discarded on compaction.
+    /// The next complete, nonempty event block in the buffer; `None` until a blank line ends one.
     pub fn next_block(&mut self) -> Option<&str> {
         loop {
             let from = self.searched.max(self.read);

@@ -964,12 +964,14 @@ impl Door for HostDoor {
     }
 }
 
+/// Watches the policy spec file a host read at startup for its own engine.
 #[must_use = "the watch ends where its value is dropped"]
 pub struct SpecFileWatch {
     _stop: watch::Sender<bool>,
 }
 
 impl SpecFileWatch {
+    /// Call inside a Tokio runtime.
     pub fn start(
         path: PathBuf,
         engine: &'static InProcess,

@@ -1,5 +1,5 @@
 //! Holds a request to the workers whose rows carry every label its binding lists under `labels`;
-//! where none carries them, it is shed under [`BINDING_LABELS`].
+//! where none carries them and [`names_the_shed`] holds, it is shed under [`BINDING_LABELS`].
 
 use std::{cell::Cell, sync::Arc, time::Instant};
 
@@ -174,8 +174,8 @@ fn with_cells<S: Stepped>(
 }
 
 impl InProcess {
-    /// `None` where no one count holds for every request of the model at the phase; nought means
-    /// every such request is shed under `binding-labels`.
+    /// `None` where no one labelled binding places every request of the model at the phase; nought
+    /// means the labels leave such a request no worker of `list`.
     #[must_use]
     pub fn labelled_count(&self, model: &str, phase: Phase, list: LentList<'_>) -> Option<usize> {
         let document = self.in_force();
@@ -186,6 +186,8 @@ impl InProcess {
         Some(records.carrying(mask).len())
     }
 
+    /// Whether a binding of the document in force that a request of `model` at `phase` can take
+    /// states a plan with a side for it.
     #[must_use]
     pub fn plan_places(&self, model: &str, phase: Phase) -> bool {
         let document = self.in_force();

@@ -26,7 +26,7 @@ use crate::{
 pub(crate) trait EngineChoice:
     FrontendFinish + Stream<Item = Result<vllm::GenerateResponse, Status>> + Unpin + Send
 {
-    /// Returns engine start and end times in seconds; `None` without engine timing.
+    /// Computed tokens and engine start and end times in seconds; `None` without engine timing.
     fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         None
     }

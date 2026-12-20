@@ -115,6 +115,8 @@ fn a_stale_write_that_meets_a_held_record_is_not_kept() {
                 assert_eq!(held(&column_of)[1], at_the_picked, "leading: {leading}");
                 prefills.affinity.forget(prefills.ids[3]);
                 prefills.affinity.while_held(|| {
+                    // Eight writes fill `Waiting::MOST`, so a stale write kept beside them would
+                    // push one out.
                     for more in 1..9 {
                         write_for(&prompt(1_000 * more, 4), to);
                     }

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::common::RESPONSE_COLUMNS;
 
+/// Top-level schema configuration; drives SQL generation and key naming.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SchemaConfig {
@@ -26,6 +27,7 @@ pub struct SchemaConfig {
     pub conversation_item_links: TableConfig,
 }
 
+/// Per-table schema configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TableConfig {
@@ -41,6 +43,7 @@ pub struct TableConfig {
     pub skip_columns: HashSet<String>,
 }
 
+/// Column definition for extra (user-defined) columns declared in schema config.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ColumnDef {
     pub sql_type: String,
@@ -79,6 +82,7 @@ impl TableConfig {
         }
     }
 
+    /// The override for `field`, or `field` itself.
     pub fn col<'a>(&'a self, field: &'a str) -> &'a str {
         self.columns.get(field).map(String::as_str).unwrap_or(field)
     }
@@ -98,6 +102,7 @@ impl TableConfig {
 }
 
 impl SchemaConfig {
+    /// Uppercases table names, column override values and `extra_columns` keys in place.
     pub fn uppercase_for_oracle(&mut self) {
         for tc in [
             &mut self.conversations,
@@ -120,6 +125,7 @@ impl SchemaConfig {
         }
     }
 
+    /// Validates the owner and every table config at startup; returns the first violation.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref owner) = self.owner {
             validate_identifier(owner).map_err(|e| format!("owner: {e}"))?;

@@ -24,6 +24,7 @@ pub struct SchedulerState {
     pub tenant_labels: BoundedLabels,
 }
 
+/// Which admission path the protected routes use.
 #[derive(Clone)]
 pub enum AdmissionMode {
     Legacy,
@@ -31,6 +32,7 @@ pub enum AdmissionMode {
 }
 
 impl AdmissionMode {
+    /// The priority scheduler when enabled and it builds, else `Legacy` (a failed build is logged).
     pub fn from_config(
         rc: &RouterConfig,
         registry: Arc<WorkerRegistry>,
@@ -95,6 +97,7 @@ impl AdmissionMode {
     }
 }
 
+/// Startup error in the form `ConfigValidator` reports.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{field} `{value}`: {reason}")]
 pub struct SchedulerConfigError {
@@ -104,6 +107,8 @@ pub struct SchedulerConfigError {
     pub reason: String,
 }
 
+/// Read the scheduler settings from the flags and the optional YAML file; any invalid value is an
+/// error.
 pub fn settings_from_config(rc: &RouterConfig) -> Result<SchedulerSettings, SchedulerConfigError> {
     read_settings(
         &rc.priority_scheduler_default_max_class,

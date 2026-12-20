@@ -1,7 +1,7 @@
 use tonic::{metadata::MetadataValue, Status};
 
-/// A router reading this trailer answers 400 for the request's fault, 502 for its host's, and
-/// records no circuit-breaker sample against the worker.
+/// A router reading the [`Self::METADATA_KEY`] trailer answers 400 for the request's fault, 502
+/// for its host's, and records no circuit-breaker sample against the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerMediaFault {
     Client,
@@ -9,8 +9,10 @@ pub enum WorkerMediaFault {
 }
 
 impl WorkerMediaFault {
+    /// The gRPC trailer that names a worker's media fault.
     pub const METADATA_KEY: &'static str = "smg-media-fault";
 
+    /// The trailer's value for this fault.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Client => "client",
@@ -18,6 +20,7 @@ impl WorkerMediaFault {
         }
     }
 
+    /// `status` with this fault in its [`Self::METADATA_KEY`] trailer.
     pub fn stamp(self, mut status: Status) -> Status {
         status.metadata_mut().insert(
             Self::METADATA_KEY,
@@ -26,6 +29,7 @@ impl WorkerMediaFault {
         status
     }
 
+    /// The fault `status` carries; `None` when it carries none or an unknown value.
     pub fn from_status(status: &Status) -> Option<Self> {
         match status.metadata().get(Self::METADATA_KEY)?.to_str().ok()? {
             "client" => Some(Self::Client),
@@ -35,9 +39,11 @@ impl WorkerMediaFault {
     }
 }
 
-/// A router that reads no code (older worker, unknown code) answers `media_fetch_failed`.
+/// The gRPC trailer that carries the public API error code for the request's media failure, such
+/// as `media_fetch_failed` or `media_too_large`.
 pub const MEDIA_CODE_METADATA_KEY: &str = "smg-media-code";
 
+/// `status` with `code` on it; see [`MEDIA_CODE_METADATA_KEY`].
 pub fn stamp_media_code(mut status: Status, code: &'static str) -> Status {
     status
         .metadata_mut()
@@ -45,6 +51,7 @@ pub fn stamp_media_code(mut status: Status, code: &'static str) -> Status {
     status
 }
 
+/// The code `status` carries, if any; see [`MEDIA_CODE_METADATA_KEY`].
 pub fn media_code(status: &Status) -> Option<&str> {
     status
         .metadata()

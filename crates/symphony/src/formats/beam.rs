@@ -42,8 +42,8 @@ pub fn beam() -> Format {
         .close_ends_every_message()
 }
 
-/// That close ends every message of the conversation, so every generation prompt ends with it and
-/// the turn's opener.
+/// The thought's close, `<|end|>`, ends every message of the conversation, so every generation
+/// prompt ends with it and the turn's opener.
 fn layout() -> Layout {
     let written = |segments: &[Segment]| Written(segments.into());
     let piece = |text: &str| Segment::Lit(text.into());
@@ -80,8 +80,9 @@ fn layout() -> Layout {
     }
 }
 
-/// Values read as the tagged tables read theirs ([`Inferred`](crate::shape::Inferred)), not by the
-/// parser below, so a value read as text keeps the rest of its whitespace.
+/// The table names no reader, so values read as the tagged tables read theirs
+/// ([`Inferred`](crate::shape::Inferred)), not by the parser below: a value read as text keeps the
+/// rest of its whitespace.
 fn call_shape() -> CallShape {
     let name = Class::new([' ', '\t', '\n', '\x0C', '\r', '<'].map(|c| (c, c)), true);
     let not_gt = || none_of(">");

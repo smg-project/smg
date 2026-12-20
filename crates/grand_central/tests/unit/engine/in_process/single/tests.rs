@@ -1282,7 +1282,8 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_where_no_cache_event_ca
     );
 }
 
-/// The tuple is the word, the worker the lease booked, and a model bit for a leave of other models:
+/// The word, the worker the lease booked (the target at a dispatch) and the lease's target index;
+/// a membership word states 0, a leave of other models one bit a model it names:
 /// 1 for the cases' model, 2 for `model-b`, 4 for `model-c`, 128 for any other.
 pub(in crate::engine::in_process) type Heard = Arc<Mutex<Vec<(&'static str, WorkerId, u8)>>>;
 

@@ -31,6 +31,7 @@ pub struct SessionRule {
     pub sides: SessionSides,
 }
 
+/// The sides of a pair a sessions rule covers (its `sides` in a spec).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionSides {
@@ -72,6 +73,7 @@ impl SessionRule {
     }
 }
 
+/// What a decision under a sessions rule did with its key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionVerdict {
@@ -117,6 +119,7 @@ impl DecodeVerdict {
 /// A key's pins: the preferred worker, then the failover; `WorkerId(0)` is an empty slot.
 pub type SessionPins = [WorkerId; 2];
 
+/// When a table forgets a key, on the decision clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionExpiry {
@@ -550,6 +553,7 @@ pub(crate) fn shards_for_this_host() -> usize {
 #[repr(align(128))]
 struct Shard(Mutex<FxHashMap<u64, Entry>>, LastReplaced);
 
+/// Written and read only under its shard's mutex, which keeps the three values one claim's.
 #[derive(Debug, Default)]
 struct LastReplaced {
     key: AtomicU64,
@@ -597,6 +601,8 @@ pub struct SessionTable {
 }
 
 impl SessionTable {
+    /// An empty table swept every `sweep_micros`, the shortest interval among the rules using it,
+    /// `0` when none sweeps.
     pub fn new(sweep_micros: u64) -> Self {
         Self {
             shards: empty_shards(SHARDS),
@@ -1279,10 +1285,12 @@ impl SessionTable {
         })
     }
 
+    /// How many keys the table holds, read from a counter without locking a shard.
     pub fn len(&self) -> usize {
         self.room.keys.load(Ordering::Relaxed)
     }
 
+    /// Keyed decisions a full table turned away at lookup.
     pub fn turned_away(&self) -> u64 {
         self.room.turned_away.load(Ordering::Relaxed)
     }

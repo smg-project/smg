@@ -73,6 +73,7 @@ impl RlError {
         }
     }
 
+    /// JSON body with the code, message, and per-variant context fields.
     pub fn to_json(&self) -> Value {
         let mut body = json!({ "error": self.code(), "message": self.to_string() });
         match self {

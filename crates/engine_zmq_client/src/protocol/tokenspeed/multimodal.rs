@@ -101,6 +101,8 @@ impl TensorFields for TokenSpeedWireMmItem {
     }
 }
 
+/// The request's multimodal payload, the engine's `MultimodalInputs`, sent as a 7-slot positional
+/// array in field order with the last slot reserved.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TokenSpeedWireMmInputs {
     pub mm_items: Vec<TokenSpeedWireMmItem>,
@@ -127,7 +129,6 @@ impl Serialize for TokenSpeedWireMmInputs {
 }
 
 impl TensorFields for TokenSpeedWireMmInputs {
-    /// The slot order, so a table past the auxiliary-frame bar rides as a frame.
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData)) {
         self.mm_items.for_each_tensor(visit);
         self.mrope_positions.for_each_tensor(visit);

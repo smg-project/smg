@@ -12,21 +12,13 @@ pub struct ScriptedTokenizer {
     chunks: Vec<String>,
     final_answer: Option<(usize, String)>,
     use_final_answer: AtomicBool,
-    /// Chunk ids that decoding with `skip_special` drops.
     special_ids: Vec<u32>,
     eos_ids: Vec<u32>,
     response_template: Option<serde_json::Value>,
-    /// Where every prompt the template renders is kept, for a test that reads what the
-    /// template was handed.
     rendered: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
-    /// Appended to the rendered prompt.
     prompt_tail: String,
-    /// The rendered prompt ends inside a `<think>` block the model closes, as the gateway reads
-    /// it from a tokenizer ([`Tokenizer::think_in_prefill`]).
     think_in_prefill: bool,
-    /// A text that is one chunk encodes to that chunk's id ([`Self::encoding_chunks`]).
     encodes_chunks: bool,
-    /// The template writes media as text ([`Self::rendering_media_as_text`]).
     media_as_text: bool,
 }
 
@@ -35,7 +27,6 @@ impl ScriptedTokenizer {
         Self::from_chunks(vec![output.to_string()])
     }
 
-    /// Keep model chunks separate so a streamed batch exercises every tool call.
     pub fn from_chunks(chunks: Vec<String>) -> Self {
         Self {
             base: MockTokenizer::new(),
@@ -60,63 +51,47 @@ impl ScriptedTokenizer {
         self
     }
 
-    /// Treat chunks that look like `<|...|>` as special tokens, and the
-    /// chunks equal to `eos` as EOS tokens.
     pub fn with_special_tokens(mut self, eos: &str) -> Self {
         self.special_ids = self.ids_where(|chunk| chunk.starts_with("<|") && chunk.ends_with("|>"));
         self.eos_ids = self.ids_where(|chunk| chunk == eos);
         self
     }
 
-    /// Treat the chunks equal to one of `stops` as EOS tokens and no chunk as special: a
-    /// vocabulary whose markers stay in the decoded text while its stop tokens end a turn.
     pub fn with_eos_tokens(mut self, stops: &[&str]) -> Self {
         self.eos_ids = self.ids_where(|chunk| stops.contains(&chunk));
         self
     }
 
-    /// Encode a text that is one chunk as that chunk's id, the id `token_to_id` answers for
-    /// it: a vocabulary whose markers are one token each for a caller that encodes them. Any
-    /// other text encodes as before.
     pub fn encoding_chunks(mut self) -> Self {
         self.encodes_chunks = true;
         self
     }
 
-    /// Report `template` from `response_template()`.
     pub fn with_response_template(mut self, template: serde_json::Value) -> Self {
         self.response_template = Some(template);
         self
     }
 
-    /// Keep every prompt the template renders in `log`, in order.
     pub fn recording_prompts(mut self, log: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
         self.rendered = Some(log);
         self
     }
 
-    /// Render prompts with the Jinja `template`, as a checkpoint's tokenizer would.
     pub fn with_chat_template(mut self, template: &str) -> anyhow::Result<Self> {
         self.base = std::mem::take(&mut self.base).with_chat_template(template)?;
         Ok(self)
     }
 
-    /// End every rendered prompt with `tail`.
     pub fn with_prompt_tail(mut self, tail: &str) -> Self {
         self.prompt_tail = tail.to_string();
         self
     }
 
-    /// Report the rendered prompt as ending inside a `<think>` block the model closes, as the
-    /// gateway reads it from a tokenizer whose template opens one.
     pub fn with_think_in_prefill(mut self) -> Self {
         self.think_in_prefill = true;
         self
     }
 
-    /// Report a template that writes media as plain text: the gateway hands a request's media
-    /// parts to the template as authored and preprocesses none of them, which a scripted model,
-    /// with no vision configuration, could not take.
     pub fn rendering_media_as_text(mut self) -> Self {
         self.media_as_text = true;
         self

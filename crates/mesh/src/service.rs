@@ -40,6 +40,8 @@ pub struct MeshServerConfig {
     pub mtls_config: Option<MTLSConfig>,
 }
 
+/// A handle to a running mesh node: its membership table and watches, its key-value store, its
+/// quorum check and its shutdown.
 pub struct MeshServerHandler {
     pub state: ClusterState,
     pub self_name: String,
@@ -65,6 +67,7 @@ impl MeshServerHandler {
         self.membership_tx.subscribe()
     }
 
+    /// Returns a table writer that also notifies membership watchers on change.
     pub fn member_table(&self) -> MemberTable {
         MemberTable::new(Arc::clone(&self.state), self.self_name.clone())
             .with_membership_watch(Arc::clone(&self.membership_tx))
@@ -74,6 +77,7 @@ impl MeshServerHandler {
         self.partition_detector.as_ref()
     }
 
+    /// Whether this node should serve: it has a quorum, or no partition detector is configured.
     pub fn should_serve(&self) -> bool {
         self.partition_detector
             .as_ref()
@@ -81,10 +85,13 @@ impl MeshServerHandler {
             .unwrap_or(true) // If no partition detector, consider should serve
     }
 
+    /// Signal the mesh server to stop now, without telling peers that this node is leaving.
     pub fn shutdown(&self) {
         self.signal_tx.send(true).ok();
     }
 
+    /// Mark this node Leaving, send that to every alive node, wait briefly for it to spread, then
+    /// signal the mesh server to stop.
     pub async fn graceful_shutdown(&self) -> Result<()> {
         log::info!("Graceful shutdown for node {}", self.self_name);
 
@@ -144,6 +151,7 @@ impl MeshServerHandler {
         Ok(())
     }
 
+    /// The shared `MeshKV` handle; subscribers created from it see the gossip loop's events.
     pub fn mesh_kv(&self) -> &Arc<MeshKV> {
         &self.mesh_kv
     }
@@ -344,6 +352,8 @@ impl MeshServer {
     }
 }
 
+/// A mesh server with everything that can fail before it serves already done
+/// ([`MeshServer::prepare_with_listener`]); [`serve`](Self::serve) runs it until shutdown.
 pub struct PreparedMeshServer {
     self_name: String,
     bind_addr: SocketAddr,
@@ -354,6 +364,8 @@ pub struct PreparedMeshServer {
 }
 
 impl PreparedMeshServer {
+    /// Serves the gossip service and runs the gossip loop until the handler signals shutdown or
+    /// either of them fails.
     pub async fn serve(self) -> Result<()> {
         log::info!(
             "Mesh server listening on {} and advertising {}",

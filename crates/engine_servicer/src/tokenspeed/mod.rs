@@ -33,13 +33,17 @@ use crate::{
     ServicerConfig, ServicerError,
 };
 
+/// The gRPC service name, as the health service reports it.
 pub const SERVICE_NAME: &str = "tokenspeed.grpc.scheduler.TokenSpeedScheduler";
+/// The gRPC service name health reports when the servicer runs in the encode role.
 pub const ENCODER_SERVICE_NAME: &str = "tokenspeed.grpc.encoder.TokenSpeedEncoder";
 const WIRE: &str = "tokenspeed";
 /// The knob the Python servicer reads its health probe's bound from, in
 /// seconds; this servicer reads the same one.
 const HEALTH_CHECK_TIMEOUT_ENV: &str = "TOKENSPEED_HEALTH_CHECK_TIMEOUT";
 
+/// The model and server facts `GetModelInfo` and `GetServerInfo` report, as TokenSpeed's
+/// `ModelConfig` and `ServerArgs` hold them.
 #[derive(Debug, Clone, Default)]
 pub struct TokenSpeedModelInfo {
     pub model_path: String,
@@ -58,8 +62,8 @@ pub struct TokenSpeedModelInfo {
     pub supports_vision: bool,
     pub supports_multimodal: bool,
     pub supported_modalities: Vec<i32>,
-    /// Whether rotary positions are MRoPE; `Some(false)` lets a patch-layout grid through, `None`
-    /// (launcher does not say) refuses grid tensors.
+    /// Whether rotary positions are MRoPE; for a family without a position rule, `Some(false)` lets
+    /// a patch-layout grid through and `None` (launcher does not say) refuses grid tensors.
     pub mrope_positions: Option<bool>,
     pub spatial_merge_size: Option<u32>,
     pub image_token_id: Option<u32>,
@@ -99,8 +103,8 @@ impl TokenSpeedModelInfo {
     }
 }
 
-/// `grammar_backend` `none` enforces nothing and is refused before the scheduler; an unset or
-/// unknown backend judges nothing ahead of the engine.
+/// Under `grammar_backend` `none` a structured request is refused before the scheduler; an unset
+/// or unknown backend leaves the judgment to the engine.
 pub(super) fn structured_outputs_support(model: &TokenSpeedModelInfo) -> StructuredOutputsSupport {
     use StructuredOutputsBackendConfig::{Other, Pinned};
 
@@ -208,6 +212,7 @@ pub(super) fn check_role_against_wire(
     Ok(())
 }
 
+/// How to bind, where the engines dial in, and what to advertise.
 #[derive(Debug, Clone)]
 pub struct TokenSpeedServicerConfig {
     pub servicer: ServicerConfig,
@@ -259,16 +264,20 @@ impl State {
     }
 }
 
+/// A running Rust TokenSpeed servicer.
 pub struct TokenSpeedServicerServer {
     server: servicer::Server,
     state: Arc<State>,
 }
 
 impl TokenSpeedServicerServer {
+    /// Validate, bind, and serve on a dedicated runtime thread.
     pub fn start(config: TokenSpeedServicerConfig) -> Result<Self, ServicerError> {
         Self::start_inner(config, None)
     }
 
+    /// [`Self::start`] with the tokenizer supplied instead of loaded from `tokenizer_dir`, for a
+    /// lifecycle owner that already loaded it.
     pub fn start_with_tokenizer(
         config: TokenSpeedServicerConfig,
         tokenizer: Arc<dyn Tokenizer>,
@@ -357,10 +366,12 @@ impl TokenSpeedServicerServer {
         Ok(Self { server, state })
     }
 
+    /// The bound `ip:port`.
     pub fn address(&self) -> String {
         self.server.address()
     }
 
+    /// The metrics listener's bound `ip:port`; `None` when none was asked for.
     pub fn metrics_address(&self) -> Option<String> {
         self.server.metrics_address()
     }
@@ -369,6 +380,7 @@ impl TokenSpeedServicerServer {
         self.server.running()
     }
 
+    /// Whether the engine handshake completed.
     pub fn engine_ready(&self) -> bool {
         self.state.shared.engine_ready()
     }
@@ -383,10 +395,14 @@ impl TokenSpeedServicerServer {
         self.server.last_error()
     }
 
+    /// Announce SERVING (`true`) or drain (`false`): health flips at once, new admission closes
+    /// while in-flight streams keep running until `stop`.
     pub fn set_serving(&self, serving: bool) {
         self.state.shared.set_serving(serving);
     }
 
+    /// Holds (`false`) or releases (`true`) readiness: health flips as with `set_serving`, and
+    /// while held only warm-up requests (`smg-warmup-<nonce>-<n>`, else `smg-warmup-<n>`) get in.
     pub fn set_ready(&self, ready: bool) {
         self.state.shared.set_ready(ready);
     }
@@ -397,10 +413,13 @@ impl TokenSpeedServicerServer {
         self.state.shared.kv_relay_subscribed()
     }
 
+    /// Admitted requests still preprocessing, streaming, or unwinding an abort.
     pub fn active_requests(&self) -> usize {
         self.state.shared.registry.active()
     }
 
+    /// Signal shutdown and wait up to `timeout` for the server thread; in-flight streams are
+    /// cancelled with it (which aborts their engine requests).
     pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
         self.server.stop(&self.state.shared, timeout)
     }
