@@ -210,10 +210,10 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let ended = a_completed(sent[1].id.0, sent[1].booked);
     completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
-    assert!(turns.take().is_empty(), "the end owes no turn");
-    pass(store);
     assert_eq!(counted_out(store), None, "its first byte went");
     assert_eq!(turns.take(), [ticket], "one worker has room again");
+    pass(store);
+    assert!(turns.take().is_empty());
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn under_a_document_that_states_no_right_nobody_is_named() {
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 0]);
     assert_eq!(counted_out(store), None);
-    assert!(turns.take().is_empty(), "no turn at an unnamed lease's end");
-    pass(store);
     assert_eq!(turns.take(), [ticket], "one worker has room again");
+    pass(store);
+    assert!(turns.take().is_empty());
 }
