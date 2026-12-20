@@ -150,9 +150,9 @@ impl Dispatches {
 
 /// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
 /// another lane. The row's head has no word to spare, so the lane's spare 24 bytes (`ended`)
-/// hold, in the first three lanes only: the row's ended sends ([`Ended`]), what its far bound let
-/// go ([`RankCredit::gone`]) and its mark (`RankCredit::copied`). A send and an end read the
-/// mark only where a copy took the row's tally (`Credits::copy_told`).
+/// hold, in the first four lanes only: ended sends ([`Ended`]), what the far bound let go
+/// ([`RankCredit::gone`]), the copy mark (`RankCredit::copied`), and [`RankCredit::released_through`].
+/// A send and an end read the mark only where a copy took the row's tally (`Credits::copy_told`).
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -825,9 +825,10 @@ impl RankCredit {
     }
 
     /// Lock-free live sends: `min(ahead, behind)` absorbs concurrent ends and born-ended sends.
-    /// `release_held` raises `released_through` (`SeqCst`) before `start_ended` resets `ended` and
-    /// before `held` drops, so any report release past `max_since` returns `None`; an unreleased
-    /// row racing a release `<= max_since` still cannot undercount.
+    /// Report release callers (`release_through`, `each_through`) must `fetch_max` `released_through`
+    /// (`SeqCst`) before `release_held` resets `ended` and lowers `held`, so releases past `max_since`
+    /// return `None` (and `<= max_since` cannot undercount). `end_held` skips raising it because it
+    /// immediately marks the whole held balance ended.
     #[cfg(feature = "in-process")]
     pub(crate) fn flying_live(&self, max_since: u64) -> Option<(u32, u64)> {
         let e = self.ended();
