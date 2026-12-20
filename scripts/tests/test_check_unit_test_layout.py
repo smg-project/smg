@@ -1796,3 +1796,198 @@ def test_the_hook_set_runs_the_script_and_the_hosted_job_does_not_skip_it():
     step = next(step for step in steps if step.get("name") == "Run pre-commit checks")
     assert "unit-test-layout" not in step["env"]["SKIP"].split(",")
     assert "--all-files" in step["run"]
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "r#test",
+        "r#all(r#test)",
+        'r#all(r#test, feature = "a")',
+        "r#any(r#test)",
+        "r#not(r#not(r#test))",
+        "any(false, r#test)",
+        "r#not(r#any(r#not(r#test), unix))",
+    ],
+)
+def test_raw_identifier_and_equivalent_test_gates_are_caught_under_src(tmp_path, gate):
+    files = dict(VIEW)
+    files["src/lib.rs"] = f"mod view;\n#[cfg({gate})]\nmod tests {{\n}}\n"
+    assert faults(tmp_path, files) == [
+        "src/lib.rs:2: a test module's body under src: it stands in a file under tests/unit"
+    ]
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "r#not(r#test)",
+        'r#any(r#test, feature = "test-util")',
+        "any(r#false, r#test)",
+        "all(unix, not(unix))",
+        "any()",
+        "false",
+    ],
+)
+def test_raw_product_and_dead_non_test_gates_are_not_test_modules_under_src(tmp_path, gate):
+    files = dict(VIEW)
+    files["src/lib.rs"] = f"mod view;\n#[cfg({gate})]\nmod support {{\n    fn helper() {{}}\n}}\n"
+    assert faults(tmp_path, files) == []
+
+
+def test_raw_identifier_cfg_predicates_and_true_false_literal_semantics(tmp_path):
+    raw_ptr = dict(VIEW)
+    raw_ptr["src/view.rs"] = (
+        '#[cfg(r#all(r#test, r#not(r#test)))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
+    )
+    assert faults(tmp_path / "raw-ptr", raw_ptr) == [
+        f"src/view.rs:1: {DISABLED_LOAD} tests/unit/view/tests.rs"
+    ]
+
+    nested_not_raw_test = {
+        "tests/suite/main.rs": (
+            "#![cfg(r#test)]\n"
+            '#[cfg_attr(r#test, cfg(r#any()), cfg_attr(r#not(r#test), path = "cases.rs"))]\n'
+            'mod other;\ninclude!("cases.rs");\n'
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "nested-raw-test", nested_not_raw_test) == []
+
+    # r#true and r#false are cfg atoms, not boolean literals.
+    raw_atoms_live = {
+        "tests/suite/main.rs": (
+            "#[cfg(r#false)]\nmod a;\n"
+            "#[cfg(r#not(r#true))]\nmod b;\n"
+            '#[cfg_attr(r#true, path = "picked.rs")]\nmod c;\n'
+            '#[cfg(all(r#true = "x", not(r#true = "y")))]\nmod d;\n'
+        ),
+        "tests/suite/a.rs": "",
+        "tests/suite/b.rs": "",
+        "tests/suite/picked.rs": "",
+        "tests/suite/c.rs": "",
+        "tests/suite/d.rs": "",
+    }
+    assert faults(tmp_path / "raw-atoms-live", raw_atoms_live) == []
+
+    raw_atoms_dead = {
+        "tests/suite/main.rs": (
+            "#[cfg(r#all(r#true, r#not(r#true)))]\nmod a;\n"
+            "#[cfg(r#all(r#false, r#not(r#false)))]\nmod b;\n"
+            "#[cfg(r#not(true))]\nmod c;\n"
+            "#[cfg(r#any())]\nmod d;\n"
+            '#[cfg(r#all(r#true = "x", r#not(r#true = "x")))]\nmod e;\n'
+        ),
+        "tests/suite/a.rs": "",
+        "tests/suite/b.rs": "",
+        "tests/suite/c.rs": "",
+        "tests/suite/d.rs": "",
+        "tests/suite/e.rs": "",
+    }
+    assert faults(tmp_path / "raw-atoms-dead", raw_atoms_dead) == [
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/a.rs",
+        f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/b.rs",
+        f"tests/suite/main.rs:5: {DISABLED_LOAD} tests/suite/c.rs",
+        f"tests/suite/main.rs:7: {DISABLED_LOAD} tests/suite/d.rs",
+        f"tests/suite/main.rs:9: {DISABLED_LOAD} tests/suite/e.rs",
+    ]
+
+    raw_all_path = {
+        "tests/suite/main.rs": '#[cfg_attr(r#all(), path = "other.rs")]\nmod cases;\n',
+        "tests/suite/other.rs": "",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "raw-all-path", raw_all_path) == [f"tests/suite/cases.rs: {UNBUILT}"]
+
+
+def test_cfg_key_value_string_spans_direct_complements_and_malformed_predicates(tmp_path):
+    contradictions = {
+        "tests/suite/main.rs": (
+            '#[cfg(all(feature = "a", not(feature = "a")))]\nmod same;\n'
+            '#[cfg(all(feature = "a", not(r#feature = "\\x61")))]\nmod escaped;\n'
+            '#[cfg(all(feature = r#"a, b"#, not(feature = "a, b")))]\nmod raw_comma;\n'
+            '#[cfg(all(feature = "a" /* c */, not(feature = /* c */ "a")))]\nmod commented;\n'
+            "#[cfg(all(unix, not(unix)))]\nmod unix_comp;\n"
+            "#[cfg(any(all(a, not(a)), false))]\nmod nested_comp;\n"
+            "#[cfg(not(any(a, not(a))))]\nmod not_taut;\n"
+        ),
+        "tests/suite/same.rs": "",
+        "tests/suite/escaped.rs": "",
+        "tests/suite/raw_comma.rs": "",
+        "tests/suite/commented.rs": "",
+        "tests/suite/unix_comp.rs": "",
+        "tests/suite/nested_comp.rs": "",
+        "tests/suite/not_taut.rs": "",
+    }
+    assert faults(tmp_path / "contradictions", contradictions) == [
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/same.rs",
+        f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/escaped.rs",
+        f"tests/suite/main.rs:5: {DISABLED_LOAD} tests/suite/raw_comma.rs",
+        f"tests/suite/main.rs:7: {DISABLED_LOAD} tests/suite/commented.rs",
+        f"tests/suite/main.rs:9: {DISABLED_LOAD} tests/suite/unix_comp.rs",
+        f"tests/suite/main.rs:11: {DISABLED_LOAD} tests/suite/nested_comp.rs",
+        f"tests/suite/main.rs:13: {DISABLED_LOAD} tests/suite/not_taut.rs",
+    ]
+
+    distinct_and_opaque = {
+        "tests/suite/main.rs": (
+            '#[cfg(all(feature = "a", not(feature = "b")))]\nmod diff_val;\n'
+            '#[cfg(all(feature = "a", not(feature = "a, b")))]\nmod comma_val;\n'
+            '#[cfg(all(feature = "a", not(feature)))]\nmod bare_vs_kv;\n'
+            '#[cfg(all(feature = "a" extra, not(feature = "a" extra)))]\nmod trailing;\n'
+            "#[cfg(all(unknown(x), not(unknown(x))))]\nmod unknown_call;\n"
+            '#[cfg(all(true = "x", not(true = "x")))]\nmod bad_true_kv;\n'
+            "#[cfg(all(not(), not(not())))]\nmod bad_not;\n"
+            "#[cfg(all(unix\n)]\nmod unclosed;\n"
+            '#[cfg(feature = "\\u{110000}")]\nmod out_of_range_unicode;\n'
+            '#[cfg(feature = "\\u{80000000}")]\nmod huge_unicode;\n'
+        ),
+        "tests/suite/diff_val.rs": "",
+        "tests/suite/comma_val.rs": "",
+        "tests/suite/bare_vs_kv.rs": "",
+        "tests/suite/trailing.rs": "",
+        "tests/suite/unknown_call.rs": "",
+        "tests/suite/bad_true_kv.rs": "",
+        "tests/suite/bad_not.rs": "",
+        "tests/suite/unclosed.rs": "",
+        "tests/suite/out_of_range_unicode.rs": "",
+        "tests/suite/huge_unicode.rs": "",
+    }
+    assert faults(tmp_path / "distinct", distinct_and_opaque) == []
+
+
+def test_parse_cfg_and_simplify_normalize_raw_identifiers_and_fold_complements():
+    def parse(text):
+        return layout.parse_cfg(text, layout.blanked(text))
+
+    assert parse("true") == layout.CONST_TRUE
+    assert parse("false") == layout.CONST_FALSE
+    assert parse("r#true") == ("var", ("true", None))
+    assert parse("r#false") == ("var", ("false", None))
+    assert parse("r#test") == ("var", layout.TEST_ATOM)
+    assert parse('r#feature = "\\x61"') == ("var", ("feature", "a"))
+    assert parse('feature = r#"a, b"# /* c */') == ("var", ("feature", "a, b"))
+    assert parse('r#true = "x"') == ("var", ("true", "x"))
+    assert parse("r#all(r#any(r#test), r#not(unix,))") == (
+        "all",
+        (("any", (("var", layout.TEST_ATOM),)), ("not", ("var", ("unix", None)))),
+    )
+    for bad in (
+        'true = "x"',
+        "all(unix",
+        "not()",
+        "not(a, b)",
+        'feature = "\\u{110000}"',
+        'feature = "\\u{80000000}"',
+        'feature = "\\u{FFFFFFFFFFFFFFFF}"',
+        "",
+    ):
+        parsed = parse(bad)
+        assert parsed[0] == "var" and parsed[1][0] == "?", (bad, parsed)
+
+    p = layout.simplify(parse("any(a, b)"))
+    assert layout.simplify(("any", (p, ("not", p)))) == layout.CONST_TRUE
+    q = layout.simplify(parse("all(a, b)"))
+    assert layout.simplify(("all", (q, ("not", q)))) == layout.CONST_FALSE
+    assert layout.simplify(parse("any(false, r#test)")) == ("var", layout.TEST_ATOM)
+    assert layout.simplify(parse("r#not(r#not(r#test))")) == ("var", layout.TEST_ATOM)
