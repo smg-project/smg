@@ -5622,6 +5622,117 @@ fn responses_schema_passthrough_for_ptc_tool_search_web_search_and_optional_ids(
 }
 
 #[test]
+fn responses_normalize_and_vendor_rules_parity_across_tool_and_text_shapes() {
+    let mut plain: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!"
+    }))
+    .unwrap();
+    plain.normalize();
+    assert!(plain.tool_choice.is_none());
+    assert_eq!(plain.parallel_tool_calls, None);
+    assert_eq!(plain.store, Some(true));
+    assert!(plain.validate().is_ok());
+
+    let mut empty_tools: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!",
+        "tools": []
+    }))
+    .unwrap();
+    empty_tools.normalize();
+    assert!(matches!(
+        empty_tools.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::None))
+    ));
+    assert_eq!(empty_tools.parallel_tool_calls, Some(true));
+    assert!(empty_tools.validate().is_ok());
+
+    let mut invalid_discovered: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "tool_search_output", "call_id": "ts_1", "tools": [{"not_a_tool": true}]}
+        ]
+    }))
+    .unwrap();
+    invalid_discovered.normalize();
+    assert!(invalid_discovered.tool_choice.is_none());
+    assert_eq!(invalid_discovered.parallel_tool_calls, None);
+
+    let mut valid_discovered: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "tool_search_output", "call_id": "ts_1", "tools": [
+                {"type": "function", "name": "f", "strict": true, "parameters": {"type": "object"}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    valid_discovered.normalize();
+    assert!(matches!(
+        valid_discovered.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto))
+    ));
+    assert_eq!(valid_discovered.parallel_tool_calls, Some(true));
+    assert_eq!(
+        valid_discovered.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "invalid_function_parameters"
+    );
+
+    let mut inline_tools: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "additional_tools", "tools": [
+                {"type": "function", "name": "f", "strict": true, "parameters": {"type": "object"}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    inline_tools.normalize();
+    assert!(matches!(
+        inline_tools.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto))
+    ));
+    assert_eq!(
+        inline_tools.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "invalid_function_parameters"
+    );
+
+    let non_openai_strict: ResponsesRequest = serde_json::from_value(json!({
+        "model": "qwen3",
+        "input": "Hello!",
+        "tools": [
+            {"type": "function", "name": "f", "strict": true, "parameters": {"type": "object"}}
+        ],
+        "text": {"format": {"type": "json_object"}}
+    }))
+    .unwrap();
+    assert!(non_openai_strict.validate().is_ok());
+
+    let openai_json_object: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!",
+        "text": {"format": {"type": "json_object"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        openai_json_object.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "json_object_requires_json_in_input"
+    );
+
+    let openai_strict_schema: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!",
+        "text": {"format": {"type": "json_schema", "name": "out", "strict": true, "schema": {"type": "object"}}}
+    }))
+    .unwrap();
+    assert_eq!(
+        openai_strict_schema.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "invalid_json_schema"
+    );
+}
+
+#[test]
 fn responses_request_custom_deserialize_decodes_all_43_fields_and_preserves_defaults_and_errors() {
     let full = r#"{
         "include": ["reasoning.encrypted_content"],

@@ -13,6 +13,8 @@ use super::{super::Held, *};
 use crate::load::load_report::tests::{poll_steps, ranked_load};
 
 const ADDRESS: &str = "http://worker:8000";
+/// The poll interval of the cases that poll.
+const INTERVAL: Duration = Duration::from_secs(15);
 
 fn pushing(url: &str, start: Instant) -> (Room, Arc<WorkerMonitor>) {
     let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 100.0, None)], 0);
@@ -56,18 +58,6 @@ async fn each_push_of_one_rank_restates_the_workers_part() {
     }
 }
 
-#[tokio::test]
-async fn a_report_is_stale_by_its_silent_rank_while_another_rank_pushes() {
-    let start = Instant::now();
-    let (room, monitor) = pushing(ADDRESS, start);
-    push(&room, &monitor, 1, start);
-    room.staffed(&monitor.load_snapshot(), start);
-    assert_eq!(room.first(), (2.0, 100.0, 1));
-    let stale = start + MAX_AGE + Duration::from_secs(1);
-    push(&room, &monitor, 2, stale);
-    assert_eq!(room.first(), (0.0, 0.0, 0), "rank 1 is past the bound");
-}
-
 fn snapshot(room: &Room, pushed: Instant, ranks: &[(i32, Option<Instant>)]) -> Arc<LoadSnapshot> {
     let url = room.workers[0].url().to_owned();
     LoadSnapshot::from_loads_for_test(vec![(url, ranked_load(pushed, ranks))])
@@ -109,15 +99,15 @@ async fn two_polls_that_carry_the_same_push_each_refresh_the_quiet_rank() {
         connection_mode: ConnectionMode::Http,
     };
     let tick = now - Duration::from_secs(1);
-    let (room, monitor) = pushing(&url, tick - MAX_AGE);
+    let (room, monitor) = pushing(&url, tick - INTERVAL);
     push(&room, &monitor, 2, now);
     let loads = monitor.load_snapshot();
     room.staffed(&loads, now);
-    assert_eq!(room.first(), (0.0, 0.0, 0));
+    assert_eq!(room.first(), (3.0, 100.0, 1));
     let (_, pushed) = loads.report(&url).expect("rank 0 pushed");
     let mut totals = Vec::new();
     for _ in 0..2 {
-        poll_group_once_for_test(&monitor, &group, MAX_AGE, tick).await;
+        poll_group_once_for_test(&monitor, &group, INTERVAL, tick).await;
         let polled = monitor.load_snapshot();
         let (report, at) = polled.report(&url).expect("the poll answered");
         assert_eq!(at, pushed);

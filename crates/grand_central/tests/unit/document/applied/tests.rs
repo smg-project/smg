@@ -300,7 +300,7 @@ fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
         let bound = serde_json::from_str(r#"{"match":{"model":"s"},"profile":"s"}"#);
         spec.bindings.insert(0, bound.expect("a binding"));
     };
-    let view: Edit = |spec| spec.view.max_report_age_ms = Some(900);
+    let view: Edit = |spec| spec.view.max_block_hashes = 512;
     let signals: Edit = |spec| {
         let signal = serde_json::from_str(r#"{"unit":"tokens"}"#);
         spec.signals
@@ -369,11 +369,10 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
         assert_eq!(kept(&next, &standing), ([true; 3], true), "keys {at}");
     }
     type Edit = fn(&mut ViewSpec);
-    let fields: [Edit; 7] = [
+    let fields: [Edit; 6] = [
         |view| view.block_size = Some(32),
         |view| view.boundaries = vec![64],
         |view| view.max_block_hashes = 512,
-        |view| view.max_report_age_ms = Some(900),
         |view| view.labels = vec!["tier".to_owned()],
         |view| view.zones = vec!["east".to_owned()],
         |view| view.engines = vec!["alpha".to_owned()],

@@ -8,7 +8,6 @@ view:
   max_block_hashes: 2
   headers: [x-pin, x-setup]
   labels: [max_context_length=65536, max_context_length=49152, max_context_length=32768]
-  max_report_age_ms: 5000
 profiles:
   cache:
     filter: [healthy]
