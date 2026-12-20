@@ -204,6 +204,38 @@ async fn a_status_says_whether_the_worker_answered() {
     }
 }
 
+#[tokio::test]
+async fn request_transport_failure_excludes_worker_answers() {
+    use smg_grpc_client::h2::{Error, Reason};
+    use smg_worker::test_support::RefusedAddress;
+
+    let nobody = RefusedAddress::reserve();
+    let closed = format!("grpc://{}", nobody.addr());
+    let Err(refused) = smg_grpc_client::connect_channel(&closed).await else {
+        panic!("nothing listens on {closed}");
+    };
+    for (status, transport) in [
+        (
+            tonic::Status::from_error(Box::new(Error::from(Reason::PROTOCOL_ERROR))),
+            true,
+        ),
+        (tonic::Status::from_error(refused), true),
+        (smg_grpc_client::keep_alive_timeout_status(), true),
+        (tonic::Status::cancelled("operation was canceled"), false),
+        (tonic::Status::internal("the servicer failed"), false),
+        (tonic::Status::unavailable("draining"), false),
+        (tonic::Status::deadline_exceeded("too slow"), false),
+        (tonic::Status::invalid_argument("bad"), false),
+        (tonic::Status::resource_exhausted("kv cache full"), false),
+    ] {
+        assert_eq!(
+            is_request_transport_failure(&status),
+            transport,
+            "{status:?}"
+        );
+    }
+}
+
 /// Grand Central gets no end status for a failure the breaker skips.
 #[test]
 fn a_failure_tells_the_engine_what_the_breaker_samples_and_who_answered() {

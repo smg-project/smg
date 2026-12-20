@@ -826,6 +826,11 @@ fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: D
     }
 }
 
+/// Request-path transport failure: vetoes `worker` at once until its next contact.
+pub fn on_transport_failure(worker: &Arc<dyn Worker>, what: &'static str) {
+    on_contact_failed_with(worker, what, Duration::ZERO);
+}
+
 /// Periodic check: a worker whose transport failed and that has then stayed
 /// silent for the stall threshold is vetoed now, not at its next failed poll,
 /// so the exclusion lands at the threshold itself.
@@ -2716,6 +2721,25 @@ mod tests {
             !w.runtime_state().unwrap().transport_failure_pending(),
             "a contact forgets it"
         );
+    }
+
+    #[test]
+    fn a_request_transport_failure_vetoes_at_once_and_contact_clears_it() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        on_contact(&w);
+        assert!(w.routing_state().eligible());
+        on_transport_failure(&w, "request stream");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(!w.routing_state().eligible());
+        assert!(w.runtime_state().unwrap().transport_failure_pending());
+        on_contact(&w);
+        assert!(w.stall_reason().is_none());
+        assert!(w.routing_state().eligible());
+        assert!(!w.runtime_state().unwrap().transport_failure_pending());
     }
 
     #[test]

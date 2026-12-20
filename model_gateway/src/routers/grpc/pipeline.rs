@@ -739,15 +739,16 @@ impl RequestPipeline {
                         "pipeline attempt failed"
                     );
                 }
+                // A stream that failed after its call was taken is the worker's
+                // failure too: charged here before releasing load guards so a
+                // woken ticket sees the updated breaker state.
+                dctx.ledger.charge_pending(&failure);
                 // The failed attempt's worker load must not stay elevated through
                 // the backoff window (a fresh context dropped them here before).
                 // This releases its PD admission claim too, so the retry is not
                 // queued behind its own predecessor's bootstrap rooms.
                 dctx.load_guards = None;
                 dctx.pd_prefill_guard = None;
-                // A stream that failed after its call was taken is the worker's
-                // failure too: charged here, where the request's ledger is.
-                dctx.ledger.charge_pending(&failure);
                 // A worker's definitive answer closes the retry window on that
                 // worker: the next attempt goes to another available worker, or
                 // the answer stands as the client's response.

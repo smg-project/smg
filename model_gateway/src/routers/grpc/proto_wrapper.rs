@@ -45,7 +45,7 @@ use crate::routers::{
     },
     grpc::{
         multimodal::{log_mm_timing_enabled, mm_rdma_exporter},
-        utils::tonic_ext::TonicStatusExt,
+        utils::tonic_ext::{note_grpc_transport_failure, TonicStatusExt},
         zmq_client::ZmqGenerateStream,
     },
 };
@@ -1245,7 +1245,11 @@ impl TrackedStream {
                     ticket.first_response_at(u64::from(response.cached_tokens()), now_ms);
                 }
             }
-            Some(Err(_)) | None => self.output = None,
+            Some(Err(status)) => {
+                self.output = None;
+                note_grpc_transport_failure(&self.worker, status);
+            }
+            None => self.output = None,
         }
     }
 }

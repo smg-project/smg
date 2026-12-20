@@ -44,11 +44,13 @@ use smg_external_router::worker::ExternalWorker;
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
+    health::liveness,
     identity::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         endpoint::Endpoint,
     },
     metrics::writers::Metrics as WorkerMetrics,
+    runtime::StallReason,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -2434,9 +2436,13 @@ impl Router {
             }
             sent => sent,
         };
+        if sent.is_ok() {
+            clear_http_unreachable(placed.worker());
+        }
         match sent {
             Ok(res) => Ok(res),
             Err(e) => {
+                note_http_transport_failure(placed.worker(), &e);
                 error!(
                     "Failed to send multipart transcription request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2550,6 +2556,7 @@ impl Router {
         let res = match send_with_stale_conn_retry(request_builder).await {
             Ok(res) => res,
             Err(e) => {
+                note_http_transport_failure(source.worker_arc(), &e);
                 error!(
                     "Failed to send typed request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2588,6 +2595,7 @@ impl Router {
             keeps_frame,
         } = mode;
         let status = res.status();
+        clear_http_unreachable(source.worker_arc());
 
         if is_stream {
             // Preserve headers for streaming response
@@ -2694,6 +2702,11 @@ impl Router {
                     response
                 }
                 Err(mut error_response) => {
+                    if extract_error_code_from_response(&error_response)
+                        == "read_response_body_failed"
+                    {
+                        liveness::on_transport_failure(source.worker_arc(), "http body");
+                    }
                     // The worker's head promised a body the read did not
                     // finish: the outcome stays with the answer until it
                     // stands as the request's final one.
@@ -2803,6 +2816,7 @@ impl Router {
                 );
             }
             Err(e) => {
+                note_http_transport_failure(source.worker_arc(), &e);
                 error!(
                     "Failed to send streamed request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -3628,6 +3642,19 @@ pub(crate) async fn send_with_stale_conn_retry(
             None => Err(e),
         },
         other => other,
+    }
+}
+
+fn note_http_transport_failure(worker: &Arc<dyn Worker>, e: &reqwest::Error) {
+    let net = e.is_connect() || e.is_request() || e.is_body();
+    if net && e.status().is_none() && !is_request_timeout(e) {
+        liveness::on_transport_failure(worker, "http request");
+    }
+}
+
+fn clear_http_unreachable(worker: &Arc<dyn Worker>) {
+    if worker.stall_reason() == Some(StallReason::Unreachable) {
+        liveness::on_contact(worker);
     }
 }
 

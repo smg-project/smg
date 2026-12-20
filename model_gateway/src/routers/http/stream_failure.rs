@@ -8,7 +8,7 @@ use axum::{http::StatusCode, response::Response};
 use bytes::Bytes;
 use serde_json::json;
 use smg_external_router::retry::{is_request_timeout, REQUEST_TIMEOUT_CODE};
-use smg_worker::identity::basic::Worker;
+use smg_worker::{health::liveness, identity::basic::Worker};
 use tracing::warn;
 
 use crate::{
@@ -137,6 +137,10 @@ impl RelaySource {
         self.worker.as_ref()
     }
 
+    pub(crate) fn worker_arc(&self) -> &Arc<dyn Worker> {
+        &self.worker
+    }
+
     /// The route the response answers: its API shapes the answer's usage.
     pub(crate) fn route(&self) -> &'static str {
         self.route
@@ -160,6 +164,9 @@ impl RelaySource {
             "Stream ended by the worker before completion: {}",
             cut.cause
         );
+        if cut.status != StatusCode::GATEWAY_TIMEOUT {
+            liveness::on_transport_failure(&self.worker, "http stream");
+        }
         self.worker.record_outcome(cut.status.as_u16());
         Metrics::record_worker_error(
             self.worker_type,
