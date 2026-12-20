@@ -1,6 +1,11 @@
 //! LLaMA 4 Vision image processor: tile-based, with a canvas of tiles picked per image; behind more
 //! than one tile, a global view of the whole image follows the canvas.
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+use std::sync::OnceLock;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -9,6 +14,11 @@ use std::{
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use ndarray::Array4;
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+use crate::pixel_convert::StepsF16Formula;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
@@ -35,6 +45,64 @@ pub(crate) const PATCH_SIZE: usize = 14;
 
 pub(crate) const DEFAULT_TOKENS_PER_TILE: usize = (TILE_SIZE as usize / PATCH_SIZE).pow(2) / 4;
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+type StepsF16Key = (u32, [u32; 3], [u32; 3]);
+
+/// Lazy per-processor cache of the `float16` steps formula verdict; cloning resets.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+#[derive(Default)]
+struct Llama4F16Road(OnceLock<(StepsF16Key, Option<StepsF16Formula>)>);
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+impl std::fmt::Debug for Llama4F16Road {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Llama4F16Road").finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+impl Clone for Llama4F16Road {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+impl Llama4F16Road {
+    fn key(steps: &Bf16Steps) -> StepsF16Key {
+        (
+            steps.factor.to_bits(),
+            steps.mean.map(f32::to_bits),
+            steps.std.map(f32::to_bits),
+        )
+    }
+
+    fn get_or_init(&self, steps: &Bf16Steps) -> Option<StepsF16Formula> {
+        let key = Self::key(steps);
+        let (cached, formula) = self.0.get_or_init(|| {
+            #[cfg(test)]
+            tests::F16_VERDICT_CALLS.with(|c| c.set(c.get() + 1));
+            (key, StepsF16Formula::reproducing(steps))
+        });
+        (*cached == key).then_some(*formula).flatten()
+    }
+}
+
 /// LLaMA 4 Vision image processor.
 #[derive(Debug, Clone)]
 pub struct Llama4VisionProcessor {
@@ -47,6 +115,11 @@ pub struct Llama4VisionProcessor {
     mean: [f64; 3],
     std: [f64; 3],
     max_patches_refusal: Cow<'static, str>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    f16_road: Llama4F16Road,
 }
 
 impl Default for Llama4VisionProcessor {
@@ -65,6 +138,11 @@ impl Llama4VisionProcessor {
             mean: LLAMA4_MEAN,
             std: LLAMA4_STD,
             max_patches_refusal: "max_image_tiles must be positive".into(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            f16_road: Llama4F16Road::default(),
         }
     }
 
@@ -94,6 +172,11 @@ impl Llama4VisionProcessor {
                 .map(|v| [v[0], v[1], v[2]])
                 .unwrap_or(LLAMA4_STD),
             max_patches_refusal: "max_image_tiles must be positive".into(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            f16_road: Llama4F16Road::default(),
         }
     }
 
@@ -391,6 +474,45 @@ impl Llama4VisionProcessor {
         written
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    #[inline(never)]
+    fn preprocess_f16_formula_wire(
+        &self,
+        images: &[&DynamicImage],
+        formula: StepsF16Formula,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        if images.is_empty() {
+            return Err(TransformError::EmptyBatch);
+        }
+        let plans = self.plans(images);
+        let tile = self.tile_size as usize;
+        let tiles: usize = plans.iter().map(Plan::tiles).sum();
+        let block_bytes = output_len(&[tile, tile, 2])?;
+        let len = output_len(&[tiles, 3, block_bytes])?;
+        let mut wire = buffer_pool::try_take(len).map_err(refused)?;
+        let written = self.write_batch_patches(
+            images,
+            &plans,
+            block_bytes,
+            &mut wire,
+            |dst, rgb, layout| {
+                formula.write_patches(dst, rgb, layout);
+            },
+        );
+        debug_assert_eq!(written, wire.len(), "the tiles cover the wire");
+        EncoderInput::wire(
+            wire,
+            EncoderDtype::Float16,
+            vec![tiles, 3, tile, tile],
+            self.norm(),
+        )
+        .map(|encoder_input| self.outputs(images, &plans, encoder_input))
+        .map_err(TransformError::ShapeError)
+    }
+
     fn outputs(
         &self,
         images: &[&DynamicImage],
@@ -594,6 +716,15 @@ impl VisionPreProcessor for Llama4VisionProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        if dtype == EncoderDtype::Float16 {
+            if let Some(formula) = self.f16_road.get_or_init(&self.steps()) {
+                return Some(self.preprocess_f16_formula_wire(images, formula));
+            }
+        }
         let writer = StepsWriter::new(&self.steps(), dtype)?;
         if images.is_empty() {
             return Some(Err(TransformError::EmptyBatch));
@@ -880,6 +1011,214 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    thread_local! {
+        pub(super) static F16_VERDICT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn float16_wire_matches_oracle_across_planner_grids_and_dirty_pool() {
+        use crate::{
+            encoder_inputs::f16c_kernel_runs,
+            pixel_convert::tests::{f16_oracle, steps_f16_probe},
+        };
+
+        let make_img = |w: u32, h: u32| {
+            DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |x, y| {
+                Rgb([
+                    ((x * 13 + y * 7) % 256) as u8,
+                    ((x * 5 + y * 17) % 256) as u8,
+                    ((x * 19 + y * 3) % 256) as u8,
+                ])
+            }))
+        };
+        let processor = Llama4VisionProcessor {
+            tile_size: 28,
+            max_patches: 6,
+            ..Llama4VisionProcessor::new()
+        };
+        let expect_formula = f16c_kernel_runs();
+
+        // Sizes chosen to exercise 1x1 without global, multi-tile grids with global, and
+        // partial-tile margins over a 0xA5-poisoned buffer pool.
+        let mut seen_grids = HashSet::new();
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        let verdict_before = F16_VERDICT_CALLS.with(std::cell::Cell::get);
+        for (w, h) in [
+            (20u32, 20u32),
+            (28, 28),
+            (50, 28),
+            (28, 50),
+            (50, 50),
+            (80, 28),
+            (28, 80),
+            (80, 50),
+            (50, 80),
+            (110, 28),
+            (28, 110),
+            (140, 28),
+            (28, 140),
+            (168, 28),
+            (28, 168),
+        ] {
+            let img = make_img(w, h);
+            let plan = processor.plan((w, h));
+            seen_grids.insert((plan.grid, plan.has_global()));
+            let two_pass = processor.preprocess(&[&img]).unwrap();
+            let oracle = f16_oracle(&two_pass.encoder_input);
+            assert_eq!(
+                two_pass.encoder_input.write_as(EncoderDtype::Float16),
+                oracle,
+                "{w}x{h}: two-pass write_as(Float16) mismatch"
+            );
+            let dirty_len = plan.tiles() * 3 * 28 * 28 * 2;
+            let mut dirty = buffer_pool::take(dirty_len);
+            dirty.fill(0xA5);
+            buffer_pool::recycle(dirty);
+            let hits_before = steps_f16_probe::count();
+            let wire =
+                execution::on_caller(|| processor.preprocess_wire(&[&img], EncoderDtype::Float16))
+                    .unwrap()
+                    .unwrap();
+            let hits = steps_f16_probe::count() - hits_before;
+            let expected_calls = 1 + usize::from(plan.has_global());
+            assert_eq!(
+                hits,
+                if expect_formula { expected_calls } else { 0 },
+                "{w}x{h} grid={:?}: formula hit count",
+                plan.grid
+            );
+            assert_eq!(
+                wire.encoder_input.write_as(EncoderDtype::Float16),
+                oracle,
+                "{w}x{h} grid={:?}: float16 wire mismatch",
+                plan.grid
+            );
+        }
+        assert!(
+            seen_grids.contains(&((1, 1), false)) && seen_grids.len() >= 10,
+            "planner must hit 1x1 without global and multi-tile grids with global: {seen_grids:?}"
+        );
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        {
+            assert_eq!(
+                F16_VERDICT_CALLS.with(std::cell::Cell::get) - verdict_before,
+                1,
+                "repeated requests on one processor must evaluate verdict once"
+            );
+            let cloned = processor.clone();
+            let img = make_img(28, 28);
+            let _ = cloned
+                .preprocess_wire(&[&img], EncoderDtype::Float16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                F16_VERDICT_CALLS.with(std::cell::Cell::get) - verdict_before,
+                2,
+                "cloning processor must reset cached verdict"
+            );
+        }
+        assert!(matches!(
+            processor.preprocess_wire(&[], EncoderDtype::Float16),
+            Some(Err(TransformError::EmptyBatch))
+        ));
+    }
+
+    #[test]
+    fn float16_wire_key_fields_and_non_reproducing_fallback() {
+        use crate::pixel_convert::tests::{f16_oracle, steps_f16_probe};
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        {
+            let base_steps = Llama4VisionProcessor::new().steps();
+            let primed = Llama4F16Road::default();
+            assert_eq!(
+                primed.get_or_init(&base_steps).is_some(),
+                crate::encoder_inputs::f16c_kernel_runs()
+            );
+            let single_field_changes = [
+                Bf16Steps {
+                    factor: 1.0 / 127.0,
+                    ..base_steps
+                },
+                Bf16Steps {
+                    mean: [0.25, base_steps.mean[1], base_steps.mean[2]],
+                    ..base_steps
+                },
+                Bf16Steps {
+                    mean: [base_steps.mean[0], 0.25, base_steps.mean[2]],
+                    ..base_steps
+                },
+                Bf16Steps {
+                    mean: [base_steps.mean[0], base_steps.mean[1], 0.25],
+                    ..base_steps
+                },
+                Bf16Steps {
+                    std: [0.25, base_steps.std[1], base_steps.std[2]],
+                    ..base_steps
+                },
+                Bf16Steps {
+                    std: [base_steps.std[0], 0.25, base_steps.std[2]],
+                    ..base_steps
+                },
+                Bf16Steps {
+                    std: [base_steps.std[0], base_steps.std[1], 0.25],
+                    ..base_steps
+                },
+            ];
+            for (field_idx, other) in single_field_changes.iter().enumerate() {
+                assert!(
+                    primed.get_or_init(other).is_none(),
+                    "StepsF16Key field {field_idx} mismatch must decline cached formula"
+                );
+            }
+        }
+
+        let imagenet = Llama4VisionProcessor {
+            tile_size: 28,
+            max_patches: 4,
+            mean: [0.485, 0.456, 0.406],
+            std: [0.229, 0.224, 0.225],
+            ..Llama4VisionProcessor::new()
+        };
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_fn(50, 40, |x, y| {
+            Rgb([
+                ((x * 13 + y * 7) % 256) as u8,
+                ((x * 5 + y * 17) % 256) as u8,
+                ((x * 19 + y * 3) % 256) as u8,
+            ])
+        }));
+        let two_pass = imagenet.preprocess(&[&img]).unwrap();
+        let oracle = f16_oracle(&two_pass.encoder_input);
+        let hits_before = steps_f16_probe::count();
+        let wire =
+            execution::on_caller(|| imagenet.preprocess_wire(&[&img], EncoderDtype::Float16))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            steps_f16_probe::count() - hits_before,
+            0,
+            "non-reproducing norm must not run StepsF16Formula"
+        );
+        assert_eq!(
+            wire.encoder_input.write_as(EncoderDtype::Float16),
+            oracle,
+            "non-reproducing norm float16 wire mismatch"
+        );
     }
 
     fn tile_bytes(image: &DynamicImage) -> Vec<u8> {
