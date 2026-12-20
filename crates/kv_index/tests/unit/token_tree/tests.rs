@@ -3251,3 +3251,255 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
     make_split_case(false);
     make_split_case(true);
 }
+
+fn root_child_for(tree: &TokenTree, tokens: &[TokenId]) -> (TokenPageKey, NodeRef) {
+    let key = page_key_of(tokens, PAGE_SIZE);
+    let node = Arc::clone(
+        tree.root
+            .children
+            .get(&key)
+            .expect("inserted root child")
+            .value(),
+    );
+    (key, node)
+}
+
+fn wait_until_detached(tree: &TokenTree, key: TokenPageKey, done: &AtomicBool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+        if !tree.root.children.contains_key(&key) {
+            return true;
+        }
+        thread::yield_now();
+    }
+    !tree.root.children.contains_key(&key)
+}
+
+#[test]
+fn evict_by_size_converges_after_concurrent_cold_inserts_mid_pass() {
+    let tree = TokenTree::new();
+    let initial: Vec<Vec<TokenId>> = (0..4u32).map(|i| make_tokens(1_000 + i * 100, 1)).collect();
+    for tokens in &initial {
+        tree.insert_tokens(tokens, "t0");
+    }
+    let (first_key, _) = root_child_for(&tree, &initial[0]);
+    let (_, second_node) = root_child_for(&tree, &initial[1]);
+    let max_size = 2 * PAGE_SIZE;
+    let done = AtomicBool::new(false);
+
+    let wave: Vec<Vec<TokenId>> = (0..10u32)
+        .map(|i| make_tokens(10_000 + i * 100, 1))
+        .collect();
+
+    thread::scope(|scope| {
+        let guard = second_node.tokens.write();
+        let evictor = scope.spawn(|| {
+            tree.evict_tenant_by_size(max_size);
+            done.store(true, Ordering::Release);
+        });
+        assert!(
+            wait_until_detached(&tree, first_key, &done),
+            "evictor never evicted the oldest leaf"
+        );
+        for tokens in &wave {
+            tree.insert_tokens(tokens, "t1");
+        }
+        drop(guard);
+        evictor.join().unwrap();
+    });
+
+    assert!(
+        tree.total_token_size() <= max_size,
+        "total {} still exceeds max_size {max_size} after mid-pass cold inserts",
+        tree.total_token_size()
+    );
+    let sum: usize = tree.get_tenant_token_counts().values().sum();
+    assert_eq!(tree.total_token_size(), sum);
+    assert_eq!(tree.tenant_token_size(&tenant("t0")), 0);
+    for tokens in &wave[..8] {
+        assert_eq!(tree.match_prefix_with_counts(tokens).matched_token_count, 0);
+    }
+    for tokens in &wave[8..] {
+        assert_eq!(
+            tree.match_prefix_with_counts(tokens).matched_token_count,
+            PAGE_SIZE
+        );
+    }
+}
+
+#[test]
+fn evict_by_size_converges_after_concurrent_leaf_extensions_mid_pass() {
+    let tree = TokenTree::new();
+    let initial: Vec<Vec<TokenId>> = (0..4u32).map(|i| make_tokens(2_000 + i * 100, 1)).collect();
+    for tokens in &initial {
+        tree.insert_tokens(tokens, "t0");
+    }
+    let (first_key, _) = root_child_for(&tree, &initial[0]);
+    let (_, second_node) = root_child_for(&tree, &initial[1]);
+    let max_size = PAGE_SIZE;
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let guard = second_node.tokens.write();
+        let evictor = scope.spawn(|| {
+            tree.evict_tenant_by_size(max_size);
+            done.store(true, Ordering::Release);
+        });
+        assert!(
+            wait_until_detached(&tree, first_key, &done),
+            "evictor never evicted the oldest leaf"
+        );
+        for (i, base) in initial[2..].iter().enumerate() {
+            let mut extended = base.clone();
+            extended.extend(make_tokens(50_000 + i as u32 * 100, 1));
+            tree.insert_tokens(&extended, "t0");
+        }
+        drop(guard);
+        evictor.join().unwrap();
+    });
+
+    assert!(
+        tree.total_token_size() <= max_size,
+        "total {} still exceeds max_size {max_size} after mid-pass leaf extensions",
+        tree.total_token_size()
+    );
+    let sum: usize = tree.get_tenant_token_counts().values().sum();
+    assert_eq!(tree.total_token_size(), sum);
+}
+
+#[test]
+fn evict_by_size_promotes_shared_parent_when_sibling_tenant_remains() {
+    let tree = TokenTree::new();
+    let mut px1 = make_tokens(1, 1);
+    px1.extend(make_tokens(100, 1));
+    let mut px2 = make_tokens(1, 1);
+    px2.extend(make_tokens(150, 1));
+    let mut py = make_tokens(1, 1);
+    py.extend(make_tokens(200, 1));
+    let q = make_tokens(300, 1);
+
+    tree.insert_tokens(&px2, "t1");
+    tree.insert_tokens(&px1, "t1");
+    tree.insert_tokens(&px1, "t2");
+    tree.insert_tokens(&py, "t3");
+    tree.insert_tokens(&q, "t4");
+    assert_eq!(tree.total_token_size(), 8 * PAGE_SIZE);
+
+    tree.evict_tenant_by_size(5 * PAGE_SIZE);
+    assert_eq!(tree.total_token_size(), 5 * PAGE_SIZE);
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "t1's shared parent should be promoted after both of its children evict"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
+    assert_eq!(tree.tenant_token_size(&tenant("t3")), 2 * PAGE_SIZE);
+    assert_eq!(tree.tenant_token_size(&tenant("t4")), PAGE_SIZE);
+
+    tree.evict_tenant_by_size(0);
+    assert_eq!(tree.total_token_size(), 0);
+    assert!(tree.root.children.is_empty());
+}
+
+#[test]
+fn evict_by_size_converges_across_multiple_concurrent_insert_waves() {
+    let tree = TokenTree::new();
+    let wave0: Vec<Vec<TokenId>> = (0..4u32).map(|i| make_tokens(3_000 + i * 100, 1)).collect();
+    let wave1: Vec<Vec<TokenId>> = (0..6u32)
+        .map(|i| make_tokens(20_000 + i * 100, 1))
+        .collect();
+    let wave2: Vec<Vec<TokenId>> = (0..6u32)
+        .map(|i| make_tokens(30_000 + i * 100, 1))
+        .collect();
+    for tokens in &wave0 {
+        tree.insert_tokens(tokens, "t0");
+    }
+    let (w0_first_key, _) = root_child_for(&tree, &wave0[0]);
+    let (_, w0_second_node) = root_child_for(&tree, &wave0[1]);
+    let max_size = 2 * PAGE_SIZE;
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let w0_guard = w0_second_node.tokens.write();
+        let evictor = scope.spawn(|| {
+            tree.evict_tenant_by_size(max_size);
+            done.store(true, Ordering::Release);
+        });
+        assert!(wait_until_detached(&tree, w0_first_key, &done));
+        for tokens in &wave1 {
+            tree.insert_tokens(tokens, "t1");
+        }
+        let (w1_first_key, _) = root_child_for(&tree, &wave1[0]);
+        let (_, w1_second_node) = root_child_for(&tree, &wave1[1]);
+        let w1_guard = w1_second_node.tokens.write();
+        drop(w0_guard);
+
+        let reached_wave1 = wait_until_detached(&tree, w1_first_key, &done);
+        if reached_wave1 {
+            for tokens in &wave2 {
+                tree.insert_tokens(tokens, "t2");
+            }
+        }
+        drop(w1_guard);
+        evictor.join().unwrap();
+        assert!(
+            reached_wave1,
+            "evictor exited after wave 0 without re-scanning wave 1"
+        );
+    });
+
+    assert!(
+        tree.total_token_size() <= max_size,
+        "total {} still exceeds max_size {max_size} after two concurrent insert waves",
+        tree.total_token_size()
+    );
+    let sum: usize = tree.get_tenant_token_counts().values().sum();
+    assert_eq!(tree.total_token_size(), sum);
+}
+
+#[test]
+fn evict_by_size_terminates_and_keeps_consistent_counts_under_concurrent_inserts() {
+    let tree = TokenTree::new();
+    let writers_done = AtomicUsize::new(0);
+    let max_size = 32 * PAGE_SIZE;
+
+    thread::scope(|scope| {
+        let mut writers = Vec::new();
+        let tree_ref = &tree;
+        let done_ref = &writers_done;
+        for writer_id in 0..4u32 {
+            writers.push(scope.spawn(move || {
+                for seq in 0..500u32 {
+                    let base = (writer_id + 1) * 10_000_000 + seq * 200;
+                    let tokens = make_tokens(base, 4);
+                    let tenant_name = format!("worker-{}", (writer_id * 16 + seq % 16));
+                    tree_ref.insert_tokens(&tokens, &tenant_name);
+                    if seq % 8 == 0 {
+                        thread::yield_now();
+                    }
+                }
+                done_ref.fetch_add(1, Ordering::Release);
+            }));
+        }
+        let mut sweeps = 0usize;
+        while writers_done.load(Ordering::Acquire) < 4 {
+            if tree.total_token_size() > max_size {
+                tree.evict_tenant_by_size(if sweeps == 2 { 0 } else { max_size });
+                sweeps += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+        for handle in writers {
+            handle.join().unwrap();
+        }
+    });
+
+    let sum_before: usize = tree.get_tenant_token_counts().values().sum();
+    assert_eq!(tree.total_token_size(), sum_before);
+
+    tree.evict_tenant_by_size(max_size);
+    assert!(tree.total_token_size() <= max_size);
+    let sum_after: usize = tree.get_tenant_token_counts().values().sum();
+    assert_eq!(tree.total_token_size(), sum_after);
+}
