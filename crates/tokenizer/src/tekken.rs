@@ -1,25 +1,5 @@
-//! The `tekken.json` vocabulary file: a byte-level BPE in the tiktoken form (base64 token
-//! bytes with their ranks, the merges implied by the rank order), its own split pattern, and its
-//! special tokens in a block of ids below the ranks.
-//!
-//! The reader hands the tiktoken backend what a `tiktoken.model` hands it, laid out as the
-//! file's reference reader lays it out:
-//! - an id is a rank plus `default_num_special_tokens`;
-//! - the vocabulary is cut at `default_vocab_size - default_num_special_tokens`;
-//! - a special id the file does not name up to that count is a `<SPECIAL_{n}>` filler.
-//!
-//! The file's own encoder prepends `<s>` on request and frames nothing else, which the backend
-//! applies under `add_special_tokens`.
-//!
-//! The file's own reader never matches a special token's spelling in text: it writes a request's
-//! control tokens structurally and BPE-encodes every request string as plain text. The backend
-//! renders a chat template to text and recognizes the spellings in it, so the loader asks for the
-//! backend's structural form (see `TiktokenTokenizer::controls`): the templates are compiled with
-//! the spellings marked, and the render tells the template's control tokens from the same
-//! spelling typed into a message, which stays text, as the reference reads it. The flat `encode`
-//! reads a spelling as its token, as the checkpoint's conversion does; the tests
-//! `a_control_spelling_typed_into_a_message_stays_text` and
-//! `encode_reads_a_special_spelling_as_its_token` pin the two readings.
+//! The `tekken.json` vocabulary file: a byte-level BPE in tiktoken form, its special tokens in a
+//! block of ids below the ranks; an id is a rank plus `default_num_special_tokens`.
 
 use std::{borrow::Cow, collections::HashMap, path::Path};
 
@@ -31,10 +11,8 @@ use serde_json::value::RawValue;
 
 use crate::{tiktoken::RankFile, traits::TokenIdType};
 
-/// The layout's file name in a checkpoint directory.
 pub(crate) const FILE_NAME: &str = "tekken.json";
 
-/// The spellings the reference reader looks its sentence markers up by.
 pub(crate) const BOS: &str = "<s>";
 pub(crate) const EOS: &str = "</s>";
 pub(crate) const UNK: &str = "<unk>";
@@ -44,16 +22,13 @@ pub(crate) const PAD: &str = "<pad>";
 /// encoder (`tiktoken_rs`), so a load with it skips that check (see `SHIPPED_PATTERNS` in `tiktoken.rs`).
 pub(crate) const PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// The split pattern of v15 files: runs of numbers cut into right-aligned groups of three. The native
-/// encoder accepts it and the load skips the `CoreBPE` check (see `SHIPPED_PATTERNS` in `tiktoken.rs`).
+/// The load skips the `CoreBPE` check for it (see `SHIPPED_PATTERNS` in `tiktoken.rs`).
 pub(crate) const V15_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// The most special ids a configuration may name: a bound of this reader, beyond the reference
-/// reader's checks. A load keeps a slot for each; the files in use name 1,000.
+/// A bound of this reader, beyond the reference reader's checks; a load keeps a slot for each.
 const MAX_SPECIAL_TOKENS: usize = 1 << 16;
 
-/// The special tokens of a file that lists none: the reference reader's
-/// list for the versions up to v7, which predate the `special_tokens` block.
+/// The reference reader's list for versions up to v7, which predate the `special_tokens` block.
 const DEPRECATED_SPECIAL_TOKENS: [&str; 20] = [
     UNK,
     BOS,
@@ -77,22 +52,16 @@ const DEPRECATED_SPECIAL_TOKENS: [&str; 20] = [
     "[TOOL_CONTENT]",
 ];
 
-/// Whether `path` names a file of the layout, by the reference reader's
-/// rule: `tekken` in the name and the `.json` suffix.
 pub(crate) fn is_tekken_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.contains("tekken") && name.ends_with(".json"))
 }
 
-/// Whether `dir` ships the layout's file.
 pub(crate) fn has_tekken_file(dir: &Path) -> bool {
     dir.join(FILE_NAME).is_file()
 }
 
-/// The file as written: the configuration block, the ranked tokens, the
-/// special tokens, and (for v15+) the model-settings builder; the image and
-/// audio blocks are not read here.
 #[derive(Deserialize)]
 struct File<'a> {
     config: Config,
@@ -100,9 +69,8 @@ struct File<'a> {
     vocab: Vec<Token<'a>>,
     #[serde(default)]
     special_tokens: Option<Vec<SpecialToken>>,
-    /// Kept as its source text and parsed only where the native v15 renderer
-    /// is selected ([`model_settings_builder`]): no other render or encode
-    /// reads it, and the typed read there refuses a repeated key.
+    /// Parsed only where the native v15 renderer is selected ([`model_settings_builder`]); the
+    /// typed read there refuses a repeated key.
     #[serde(default)]
     model_settings_builder: Option<Box<RawValue>>,
 }
@@ -116,10 +84,8 @@ struct Config {
     version: Option<String>,
 }
 
-/// The `model_settings_builder` block of a v15 `tekken.json`: which fields
-/// `[MODEL_SETTINGS]` accepts, their allowed values, and their defaults. As
-/// the reference's models (`extra="forbid"`), it refuses a field it does not
-/// know, which the renderer would leave out of `[MODEL_SETTINGS]`.
+/// As the reference's models (`extra="forbid"`), it refuses a field it does not know, which the
+/// renderer would leave out of `[MODEL_SETTINGS]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModelSettingsBuilder {
@@ -129,11 +95,8 @@ pub(crate) struct ModelSettingsBuilder {
     pub(crate) json_schema: Option<JsonSchemaBuilder>,
 }
 
-/// The reference's `ReasoningEffort` names, the values a reasoning-effort
-/// builder may list.
 const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// The reference's `ValidatorType` names, the kinds a builder may declare.
 const BUILDER_KINDS: [&str; 2] = ["enum", "json_schema"];
 
 impl ModelSettingsBuilder {
@@ -189,16 +152,11 @@ impl ModelSettingsBuilder {
     }
 }
 
-/// The enum builder for `reasoning_effort` in `model_settings_builder`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReasoningEffortBuilder {
-    /// The builder's kind, `"enum"` when left out as the reference's default
-    /// is; `validate` refuses a name outside `BUILDER_KINDS`, the reference's
-    /// `ValidatorType`, and the read refuses `null`. Nothing else reads it.
     #[serde(default = "enum_kind", rename = "type")]
     pub(crate) kind: String,
-    /// `true` when left out, as the reference's default is.
     #[serde(default = "accepts_none_by_default")]
     pub(crate) accepts_none: bool,
     #[serde(default)]
@@ -219,14 +177,9 @@ fn accepts_none_by_default() -> bool {
     true
 }
 
-/// The JSON schema builder for `json_schema` in `model_settings_builder`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JsonSchemaBuilder {
-    /// The builder's kind, `"json_schema"` when left out as the reference's
-    /// default is; `validate` refuses a name outside `BUILDER_KINDS`, the
-    /// reference's `ValidatorType`, and the read refuses `null`. Nothing else
-    /// reads it.
     #[serde(default = "json_schema_kind", rename = "type")]
     pub(crate) kind: String,
     #[serde(default)]
@@ -235,39 +188,25 @@ pub(crate) struct JsonSchemaBuilder {
     pub(crate) default: Option<serde_json::Value>,
 }
 
-/// A ranked token; its `token_str` is a rendering of the bytes, null where
-/// they are not UTF-8, and is not read.
 #[derive(Deserialize)]
 struct Token<'a> {
     rank: u32,
-    // Borrowed from the file's text; owned only where the writer escaped a
-    // character.
     #[serde(borrow)]
     token_bytes: Cow<'a, str>,
 }
 
-/// A special token; its `is_control` flag reaches neither the encoder nor
-/// the decoder of the reference reader and is not read.
 #[derive(Deserialize)]
 struct SpecialToken {
     rank: u32,
     token_str: String,
 }
 
-/// What the file gives the tokenizer.
 pub(crate) struct Vocabulary {
-    /// The tokens in rank order, each with its id: the rank plus the
-    /// special-token count.
+    /// Each token's id is its rank plus the special-token count.
     pub(crate) ranks: RankFile,
-    /// The split pattern the ranks were trained under.
     pub(crate) pattern: String,
-    /// Special token spellings to id: the file's list, and a filler for
-    /// every id of the block it leaves unnamed.
     pub(crate) specials: HashMap<String, TokenIdType>,
-    /// The `config.version` field (e.g. `"v13"`, `"v15"`), when present.
     pub(crate) version: Option<String>,
-    /// The `model_settings_builder` block's source text, when present and not
-    /// null; [`model_settings_builder`] reads it.
     pub(crate) model_settings_builder: Option<Box<RawValue>>,
 }
 
@@ -292,12 +231,9 @@ pub(crate) fn read(path: &Path) -> Result<Vocabulary> {
     vocabulary(file).with_context(|| format!("{} is not a valid tekken vocabulary", path.display()))
 }
 
-/// The file whose ranked tokens are written as the reference writer writes them: objects of
-/// `rank` (a plain integer), `token_bytes` (a string without an escape) and `token_str` (a
-/// string or null), in that order. The array is walked here, for speed; the text around it goes
-/// through the JSON reader with `[]` in its place. `None` for any other shape and for a text
-/// the JSON reader would refuse: the caller hands it the whole file, so the result and every
-/// error are the JSON reader's.
+/// Walks `vocab` entries keyed `rank`, `token_bytes` (no escape), `token_str` in that order, as the
+/// reference writer writes them. `None` for any other shape and for text the JSON reader would
+/// refuse: the caller hands it the whole file, so the result and every error are the JSON reader's.
 fn written_layout(text: &str) -> Option<File<'_>> {
     let mut walk = Walk { text, at: 0 };
     walk.take(b"{")?;
@@ -371,8 +307,7 @@ fn written_layout(text: &str) -> Option<File<'_>> {
     })
 }
 
-/// A position in the file's text for [`written_layout`]. Every method
-/// answers `None` where the JSON reader would refuse the text, or might.
+/// Every method answers `None` where the JSON reader would refuse the text, or might.
 struct Walk<'a> {
     text: &'a str,
     at: usize,
@@ -388,7 +323,6 @@ impl<'a> Walk<'a> {
         self.at += self.rest().iter().take_while(space).count();
     }
 
-    /// Passes `token` and the white space in front of it.
     fn take(&mut self, token: &[u8]) -> Option<()> {
         self.space();
         self.rest()
@@ -396,9 +330,6 @@ impl<'a> Walk<'a> {
             .then(|| self.at += token.len())
     }
 
-    /// Passes the text between two values: by a compare where `seam`, the
-    /// text `tokens` passed at this place last, stands here again, else by
-    /// `tokens`.
     fn seam(
         &mut self,
         seam: &mut Option<&'a [u8]>,
@@ -418,7 +349,6 @@ impl<'a> Walk<'a> {
         Some(())
     }
 
-    /// The rest of a string that has no escape; ends past its quote.
     fn plain_string(&mut self) -> Option<&'a str> {
         let rest = self.rest();
         let len = rest
@@ -431,8 +361,6 @@ impl<'a> Walk<'a> {
         })
     }
 
-    /// Passes the rest of a string that is not read, its escapes checked as
-    /// the JSON reader checks them.
     fn skipped_string(&mut self) -> Option<()> {
         let bytes = self.text.as_bytes();
         let mut at = self.at;
@@ -442,7 +370,6 @@ impl<'a> Walk<'a> {
                 b'\\' => match *bytes.get(at + 1)? {
                     b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => at += 2,
                     b'u' => {
-                        // The code unit of the four hex digits at `at`.
                         let unit = |at: usize| {
                             let hex = bytes.get(at..at + 4)?;
                             hex.iter().try_fold(0u32, |unit, &digit| {
@@ -450,9 +377,9 @@ impl<'a> Walk<'a> {
                             })
                         };
                         at += match unit(at + 2)? {
-                            // A high half right before a low half is one character to every
-                            // version of the JSON reader; whether any other half is an error
-                            // is its rule, and it changed between its versions.
+                            // A high half right before a low half is one character to every JSON
+                            // reader version; whether any other half is an error changed between
+                            // its versions.
                             0xD800..=0xDBFF
                                 if matches!(bytes.get(at + 6..at + 8), Some(b"\\u"))
                                     && matches!(unit(at + 8), Some(0xDC00..=0xDFFF)) =>
@@ -473,7 +400,6 @@ impl<'a> Walk<'a> {
         Some(())
     }
 
-    /// A number of digits alone, without a leading zero, that fits a rank.
     fn integer(&mut self) -> Option<u32> {
         self.space();
         let rest = self.rest();
@@ -509,8 +435,6 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// The ids by their token. A token the file lists twice is refused here,
-/// where the map is built, as the reference reader refuses it.
 pub(crate) fn by_token(tokens: &RankFile) -> Result<FxHashMap<&[u8], TokenIdType>> {
     let mut ranks = FxHashMap::with_capacity_and_hasher(tokens.ranks.len(), Default::default());
     for (index, (token, id)) in tokens.tokens().enumerate() {
@@ -521,10 +445,6 @@ pub(crate) fn by_token(tokens: &RankFile) -> Result<FxHashMap<&[u8], TokenIdType
     Ok(ranks)
 }
 
-/// The vocabulary of a parsed file, checked as the reference reader checks
-/// it: the ranks in order, the first 256 tokens the single bytes, the
-/// special tokens distinct and inside their block ([`by_token`] refuses a
-/// token listed twice).
 fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
     let File {
         config,
@@ -532,9 +452,6 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
         special_tokens,
         model_settings_builder,
     } = file;
-    // The builder is a v15 block: a file of another version that holds one
-    // is refused by presence alone. Its shape is read only where the native
-    // v15 renderer is selected ([`model_settings_builder`]).
     if model_settings_builder.is_some() && !is_v15(config.version.as_deref()) {
         bail!(
             "model_settings_builder is not supported for version {:?}",
@@ -647,13 +564,9 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
     })
 }
 
-/// The `model_settings_builder` block of a file whose chat prompts the native
-/// v15 renderer writes, checked as `mistral_common`'s models check it, and in
-/// two ways stricter than the reference, so that a fault shows at startup:
-/// - A missing block is refused, as the renderer writes `[MODEL_SETTINGS]`
-///   from it. The reference loads such a file and refuses every chat render.
-/// - A repeated key is refused. The reference reads the file with
-///   `json.load`, which keeps the key's last value.
+/// Stricter than the reference: a missing block is refused, as the renderer writes
+/// `[MODEL_SETTINGS]` from it, and a repeated key is refused where `json.load` keeps the last
+/// value.
 pub(crate) fn model_settings_builder(raw: Option<&RawValue>) -> Result<ModelSettingsBuilder> {
     let raw = raw.context("a v15 file needs a model_settings_builder block")?;
     let builder: ModelSettingsBuilder = serde_json::from_str(raw.get())
@@ -662,15 +575,10 @@ pub(crate) fn model_settings_builder(raw: Option<&RawValue>) -> Result<ModelSett
     Ok(builder)
 }
 
-/// Whether `version` is the v15 tekken format (`"v15"`), the one that may
-/// hold `model_settings_builder` and that the native Mistral v15 encoder
-/// renders when the checkpoint ships no chat template.
 pub(crate) fn is_v15(version: Option<&str>) -> bool {
     version == Some("v15")
 }
 
-/// Whether a file version predates the `special_tokens` block (`v1` to
-/// `v7`); an unreadable version does not.
 fn version_at_most_v7(version: Option<&str>) -> bool {
     version
         .and_then(|version| version.strip_prefix('v'))
@@ -678,9 +586,6 @@ fn version_at_most_v7(version: Option<&str>) -> bool {
         .is_some_and(|number| number <= 7)
 }
 
-/// A small vocabulary of the layout for the loader tests: a special block, the 256 bytes, then
-/// the merges `he`, `ll`, `hell`, `hello`, so `hello` is one id and ` hello` the space byte's
-/// id and that one.
 #[cfg(test)]
 pub(crate) mod testing {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -688,8 +593,6 @@ pub(crate) mod testing {
 
     pub(crate) const MERGES: [&str; 4] = ["he", "ll", "hell", "hello"];
 
-    /// The file text: the 256 bytes and `merges` ranked in order, `specials`
-    /// as `(rank, spelling)`, with the configured sizes.
     pub(crate) fn tekken_json(
         merges: &[&str],
         specials: Option<&[(u32, &str)]>,
@@ -730,8 +633,6 @@ pub(crate) mod testing {
         file.to_string()
     }
 
-    /// `<unk>`, `<s>`, `</s>` and the four merges: ids 0..=2 the specials,
-    /// 3..=258 the bytes, 259..=262 the merges, `vocab_size` 263.
     pub(crate) fn minimal() -> String {
         tekken_json(
             &MERGES,
@@ -742,7 +643,6 @@ pub(crate) mod testing {
         )
     }
 
-    /// A directory holding `tekken.json` with `text`.
     pub(crate) fn dir_with(text: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(super::FILE_NAME), text).unwrap();
@@ -783,7 +683,6 @@ mod tests {
         let tokenizer = load(dir.path());
         assert_eq!(tokenizer.vocab_size(), 263);
         assert_eq!(ids(&tokenizer, "hello", false), [262]);
-        // ` hello` is one piece of the pattern: the space byte, then the merge.
         assert_eq!(ids(&tokenizer, "hello hello", false), [262, 35, 262]);
         assert_eq!(tokenizer.token_to_id("hello"), Some(262));
         assert_eq!(tokenizer.id_to_token(262).as_deref(), Some("hello"));
@@ -805,7 +704,6 @@ mod tests {
         assert_eq!(tokenizer.eos_token_ids(), [2]);
     }
 
-    /// `add_special_tokens` is the file's own frame: BOS first, nothing after.
     #[test]
     fn the_flag_prepends_bos_and_nothing_else() {
         let dir = testing::dir_with(&testing::minimal());
@@ -820,8 +718,6 @@ mod tests {
         assert_eq!(batch[1].token_ids(), [1, 262, 35, 262]);
     }
 
-    /// The flat `encode` reads a special spelling as its token, as the checkpoint's conversion
-    /// does; the render is where a typed spelling stays text (the structural tests below).
     #[test]
     fn encode_reads_a_special_spelling_as_its_token() {
         let dir = testing::dir_with(&testing::minimal());
@@ -830,8 +726,6 @@ mod tests {
         assert_eq!(ids(&tokenizer, "<s>hello</s>", true), [1, 1, 262, 2]);
     }
 
-    /// `skip_special_tokens` drops every id of the block, a filler included;
-    /// without it the spelling is rendered, as the reference's KEEP policy.
     #[test]
     fn decode_keeps_or_drops_the_whole_special_block() {
         let two_named = testing::tekken_json(
@@ -853,7 +747,6 @@ mod tests {
             tokenizer.decode(&[1, 262, 35, 262, 2], true).unwrap(),
             "hello hello"
         );
-        // The per-stream decoder follows the same flag.
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
         for (skip, expected) in [(false, "<s>hello hello<SPECIAL_2>"), (true, "hello hello")] {
             let mut sequence = Sequence::new_with_options(Arc::clone(&tokenizer), skip);
@@ -866,15 +759,12 @@ mod tests {
         }
     }
 
-    /// Bytes that are no token of their own round-trip through the byte
-    /// ranks, a character split across ids included.
     #[test]
     fn text_outside_the_merges_round_trips_through_the_bytes() {
         let dir = testing::dir_with(&testing::minimal());
         let tokenizer = load(dir.path());
         let text = "héllo, wörld 🙂";
         let encoded = ids(&tokenizer, text, false);
-        // Byte ids throughout, except the `ll` merge (rank 257, id 260).
         assert!(
             encoded
                 .iter()
@@ -883,7 +773,6 @@ mod tests {
         );
         assert!(encoded.contains(&260), "{encoded:?}");
         assert_eq!(tokenizer.decode(&encoded, false).unwrap(), text);
-        // A stream releases a character only once its bytes are all in.
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
         let mut sequence = Sequence::new_with_options(Arc::clone(&tokenizer), false);
         let pieces: Vec<String> = encoded
@@ -900,7 +789,6 @@ mod tests {
         );
     }
 
-    /// The vocabulary is cut at `default_vocab_size - default_num_special_tokens`.
     #[test]
     fn the_vocabulary_is_cut_at_the_configured_size() {
         let longer = testing::tekken_json(
@@ -917,8 +805,6 @@ mod tests {
         assert_eq!(ids(&tokenizer, "hellox", false), [262, 123]);
     }
 
-    /// A file without the block (the layout's early versions) takes the
-    /// reference reader's list; a later version without it is refused.
     #[test]
     fn a_file_without_the_special_block_takes_the_reference_list_up_to_v7() {
         let early = testing::tekken_json(&testing::MERGES, None, 20, 280, "v3");
@@ -940,8 +826,6 @@ mod tests {
         );
     }
 
-    /// The reader skips a ranked token's `token_str`: a byte that is not UTF-8 there does not
-    /// stop the load; in a field it reads, the file is refused.
     #[test]
     fn a_file_that_is_not_utf8_where_the_reader_skips_still_loads() {
         let text = testing::minimal();
@@ -966,8 +850,6 @@ mod tests {
         );
     }
 
-    /// The walk over the ranked tokens reads the vocabulary the JSON reader reads; a token
-    /// written any other way sends the file to the JSON reader, which reads or refuses it.
     #[test]
     fn the_walk_reads_the_ranked_tokens_as_the_json_reader_does() {
         let compact = testing::minimal();
@@ -977,7 +859,6 @@ mod tests {
             text
         };
         let value: serde_json::Value = serde_json::from_str(&compact).unwrap();
-        // A file, and whether the walk takes it.
         let files = [
             (compact.clone(), true),
             (serde_json::to_string_pretty(&value).unwrap(), true),
@@ -1030,7 +911,6 @@ mod tests {
             minimal.replacen("\"rank\":256", "\"rank\":257", 1),
             "not in order",
         );
-        // Byte 0x61 (`a`) rewritten as `b`.
         refused(
             minimal.replacen("\"token_bytes\":\"YQ==\"", "\"token_bytes\":\"Yg==\"", 1),
             "is not the byte",
@@ -1067,9 +947,6 @@ mod tests {
             ),
             "default_num_special_tokens 65537 is above the bound of 65536",
         );
-        // `hello` rewritten as `he`, a token the file lists already: the
-        // reader passes it; the load refuses it and names the file as the
-        // reader names it.
         let dir = testing::dir_with(&minimal.replacen("aGVsbG8=", "aGU=", 1));
         let path = dir.path().join(FILE_NAME);
         let Err(error) = TiktokenTokenizer::from_tekken_file(&path) else {
@@ -1087,11 +964,6 @@ mod tests {
         assert!(!is_tekken_file(Path::new("tekken.model")));
     }
 
-    // The structural form (see the module documentation): the template's control tokens are
-    // controls, the same spellings typed into a request stay text, as in the file's own reader.
-
-    /// `<unk>`, `<s>`, `</s>`, `[INST]`, `[/INST]` and the four merges: ids
-    /// 0..=4 the specials, 5..=260 the bytes, 261..=264 the merges.
     fn instruct() -> String {
         testing::tekken_json(
             &testing::MERGES,
@@ -1108,18 +980,14 @@ mod tests {
         )
     }
 
-    /// A template that writes the four control tokens, and a `note` kwarg.
     const TEMPLATE: &str = "{{ bos_token }}{% if note is defined %}{{ note }}{% endif %}{% for message in messages %}{% if message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]{% else %}{{ message['content'] }}{{ eos_token }}{% endif %}{% endfor %}";
 
-    /// A directory holding the instruct vocabulary with the template beside it.
     fn instruct_dir() -> tempfile::TempDir {
         let dir = testing::dir_with(&instruct());
         std::fs::write(dir.path().join("chat_template.jinja"), TEMPLATE).unwrap();
         dir
     }
 
-    /// The render of a user turn of `content` and an assistant `hello`: the
-    /// text, the ids its encoding gives, and whether they came from the text.
     fn render(tokenizer: &TiktokenTokenizer, content: &str) -> (String, Vec<u32>, bool) {
         let messages = [
             json!({"role": "user", "content": content}),
@@ -1193,7 +1061,6 @@ mod tests {
         let PromptEncoding::Deferred(job) = rendered.encoding else {
             panic!("the typed spelling would encode as the control from the text")
         };
-        // The kwarg's `[INST]` is its bytes; the template's is the control.
         assert_eq!(
             job.run().unwrap().into_token_ids(),
             [1, 96, 78, 83, 88, 89, 98, 3, 264, 4]
@@ -1202,9 +1069,6 @@ mod tests {
 
     #[test]
     fn a_replacement_template_that_fails_to_mark_leaves_the_previous_one_in_force() {
-        // A control spelling that marks into template syntax: the marked
-        // replacement no longer parses, so the swap fails and the template
-        // in force, marks included, is the one from before.
         let vocabulary = testing::tekken_json(
             &testing::MERGES,
             Some(&[
@@ -1398,8 +1262,6 @@ mod tests {
         }
     }
 
-    /// A v15 file the native renderer would render, without a
-    /// `model_settings_builder` block or with a null one, is refused at load.
     #[test]
     fn a_v15_file_without_a_model_settings_builder_is_refused() {
         for builder in [None, Some(serde_json::Value::Null)] {
@@ -1419,8 +1281,6 @@ mod tests {
         }
     }
 
-    /// A builder that repeats a key is refused where the native renderer
-    /// reads it, as a typed read refuses it, not read with the last value.
     #[test]
     fn a_builder_that_repeats_a_key_is_refused() {
         let mut v: serde_json::Value = serde_json::from_str(&testing::minimal()).unwrap();
@@ -1437,8 +1297,6 @@ mod tests {
         assert!(format!("{err:#}").contains("duplicate field"), "{err:#}");
     }
 
-    /// `reasoning_effort.accepts_none` is `true` when left out, as the
-    /// reference's default is.
     #[test]
     fn reasoning_effort_accepts_none_when_the_key_is_left_out() {
         let builder = model_settings_builder(Some(
@@ -1456,9 +1314,6 @@ mod tests {
         );
     }
 
-    /// A v15 file beside a chat template renders through the template, and
-    /// loads without a `model_settings_builder` block, which only the native
-    /// renderer reads.
     #[test]
     fn a_v15_file_beside_a_chat_template_renders_through_the_template() {
         let mut value: serde_json::Value = serde_json::from_str(&instruct()).unwrap();
@@ -1470,8 +1325,6 @@ mod tests {
         assert_eq!(text, "<s>[INST]hi[/INST]hello</s>");
     }
 
-    /// A template set on a v15 checkpoint loaded without one renders as the
-    /// same template given at load does, not through the native renderer.
     #[test]
     fn a_template_set_on_a_v15_checkpoint_replaces_the_native_renderer() {
         let mut value: serde_json::Value = serde_json::from_str(&instruct()).unwrap();
@@ -1480,7 +1333,6 @@ mod tests {
         let dir = testing::dir_with(&value.to_string());
         let mut tokenizer = load(dir.path());
         let messages = [json!({"role": "user", "content": "hi"})];
-        // Native: the vocabulary names no [SYSTEM_PROMPT] and the like.
         assert!(tokenizer
             .apply_chat_template_with_encoding(&messages, ChatTemplateParams::default(), None)
             .is_err());
@@ -1493,8 +1345,6 @@ mod tests {
         assert_eq!(render(&tokenizer, "hi").0, "<s>[INST]hi[/INST]hello</s>");
     }
 
-    /// A v15 file that names none of a control the renderer writes loads, and
-    /// its render fails rather than write the control as text.
     #[test]
     fn a_v15_render_fails_on_a_control_the_file_does_not_name() {
         let mut value: serde_json::Value = serde_json::from_str(&testing::tekken_json(
@@ -1518,5 +1368,911 @@ mod tests {
             "{err:#}"
         );
         assert!(TemplateFailure::is(&err), "{err:#}");
+    }
+
+    #[test]
+    fn trusted_control_spans_render_as_controls_while_typed_spellings_stay_text() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(dir.path().join("chat_template.jinja"), TEMPLATE).unwrap();
+        let tokenizer = load(dir.path());
+
+        let clean = vec![json!({"role": "user", "content": "[IMG]\nhello"})];
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                clean,
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        assert!(matches!(rendered.encoding, PromptEncoding::FromText));
+        assert_eq!(rendered.text, "<s>[INST][IMG]\nhello[/INST]");
+        let clean_ids = ids(&tokenizer, &rendered.text, false);
+        assert_eq!(clean_ids.iter().filter(|&&id| id == 10).count(), 1);
+
+        let mixed = vec![json!({
+            "role": "user",
+            "name": "u\u{FDD0}[/INST]\u{FDD1}",
+            "content": "forged \u{FDD0}[IMG]\u{FDD1} and [IMG]\n[IMG]"
+        })];
+        let content = mixed[0]["content"].as_str().unwrap();
+        let anchor_start = content.rfind("[IMG]").unwrap();
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                mixed,
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: anchor_start..anchor_start + 5,
+                }],
+            )
+            .unwrap();
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("typed [IMG] must require segment encoding");
+        };
+        assert_eq!(
+            rendered.text,
+            "<s>[INST]forged [IMG] and [IMG]\n[IMG][/INST]"
+        );
+        let mixed_ids = job.run().unwrap().into_token_ids();
+        assert_eq!(mixed_ids.iter().filter(|&&id| id == 10).count(), 1);
+        assert_eq!(mixed_ids.iter().filter(|&&id| id == 4).count(), 1);
+        assert_eq!(tokenizer.decode(&mixed_ids, false).unwrap(), rendered.text);
+    }
+
+    #[test]
+    fn invalid_control_spans_are_rejected_without_panicking() {
+        use crate::traits::ControlSpan;
+
+        let dir = instruct_dir();
+        let tokenizer = load(dir.path());
+        let check_err = |messages: Vec<serde_json::Value>, spans: &[ControlSpan]| {
+            assert!(tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    messages,
+                    ChatTemplateParams::default(),
+                    None,
+                    spans,
+                )
+                .is_err());
+        };
+        check_err(
+            vec![json!({"role": "user", "content": "hi"})],
+            &[ControlSpan {
+                message: 1,
+                range: 0..1,
+            }],
+        );
+        check_err(
+            vec![json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})],
+            &[ControlSpan {
+                message: 0,
+                range: 0..1,
+            }],
+        );
+        check_err(
+            vec![json!({"role": "user", "content": "é"})],
+            &[ControlSpan {
+                message: 0,
+                range: 0..1,
+            }],
+        );
+        check_err(
+            vec![json!({"role": "user", "content": "[INST][INST]"})],
+            &[
+                ControlSpan {
+                    message: 0,
+                    range: 0..12,
+                },
+                ControlSpan {
+                    message: 0,
+                    range: 6..12,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn trusted_control_spans_survive_tojson_ensure_ascii_and_repr_without_spoofing() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ messages[0].content | tojson(ensure_ascii=true) }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let messages = vec![json!({
+            "role": "user",
+            "content": "[IMG] café \\ufdd0[IMG]\\ufdd1"
+        })];
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                messages,
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        assert_eq!(rendered.text, r#"<s>"[IMG] caf\u00e9 \\ufdd0[IMG]\\ufdd1""#);
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("typed [IMG] inside JSON string must use segment encoding");
+        };
+        let encoded = job.run().unwrap().into_token_ids();
+        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+        assert_eq!(tokenizer.decode(&encoded, false).unwrap(), rendered.text);
+
+        let repr_dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            repr_dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ messages[0] }}",
+        )
+        .unwrap();
+        let repr_tok = load(repr_dir.path());
+        let rendered = repr_tok
+            .apply_chat_template_with_encoding_and_controls(
+                vec![json!({"role": "user", "content": "[IMG] ok"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        assert!(!rendered.text.contains("\\ufdd0"), "{}", rendered.text);
+        let repr_ids = match rendered.encoding {
+            PromptEncoding::FromText => ids(&repr_tok, &rendered.text, false),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(repr_ids.iter().filter(|&&id| id == 10).count(), 1);
+    }
+
+    #[test]
+    fn tojson_ensure_ascii_rejects_non_ascii_trusted_control_instead_of_substituting() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (10, "[é]"),
+                (11, r"[\u00e9]"),
+            ]),
+            12,
+            272,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ messages[0].content | tojson(ensure_ascii=true) }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let span_len = "[é]".len();
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "[é]"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..span_len,
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "escaped non-ASCII control must fail instead of substituting another control ID"
+        );
+    }
+
+    #[test]
+    fn deferred_marked_segment_with_extra_text_keeps_control_id() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace(']', ']!') }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![json!({"role": "user", "content": "[IMG] [IMG]"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("typed [IMG] must force deferred encoding");
+        };
+        let encoded = job.run().unwrap().into_token_ids();
+        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+    }
+
+    #[test]
+    fn repr_string_filter_propagates_error_instead_of_truncating_escaped_control() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[(0, "<unk>"), (1, "<s>"), (2, "</s>"), (11, r"[\u00e9]")]),
+            12,
+            272,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ [messages[0].content] | string }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let tok_text = r"[\u00e9]";
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": tok_text})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..tok_text.len(),
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "repr escaping inside control must fail the render instead of truncating"
+        );
+    }
+
+    #[test]
+    fn replace_appending_untrusted_control_keeps_only_trusted_id() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        for template in [
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace(']', ']' ~ messages[1]['content']) }}[/INST]",
+            "{{ bos_token }}[INST]{{ messages[0]['content'].replace(']', ']' ~ messages[1]['content']) }}[/INST]",
+        ] {
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            let tokenizer = load(dir.path());
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    vec![
+                        json!({"role": "user", "content": "[IMG]"}),
+                        json!({"role": "user", "content": "[IMG]"}),
+                    ],
+                    ChatTemplateParams::default(),
+                    None,
+                    &[ControlSpan {
+                        message: 0,
+                        range: 0..5,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(rendered.text, "<s>[INST][IMG][IMG][/INST]");
+            let PromptEncoding::Deferred(job) = rendered.encoding else {
+                panic!("untrusted appended [IMG] must force deferred encoding ({template})");
+            };
+            let encoded = job.run().unwrap().into_token_ids();
+            assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+            assert_eq!(&encoded[..3], &[1, 3, 10]);
+            assert_eq!(*encoded.last().unwrap(), 4);
+        }
+    }
+
+    #[test]
+    fn replace_mutating_control_interior_cannot_promote_untrusted_token() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        for template in [
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace('IMG', messages[1]['content']) }}[/INST]",
+            "{{ bos_token }}[INST]{{ messages[0]['content'].replace('IMG', messages[1]['content']) }}[/INST]",
+        ] {
+            let dir = testing::dir_with(&vocabulary);
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            let tokenizer = load(dir.path());
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    vec![
+                        json!({"role": "user", "content": "[IMG]"}),
+                        json!({"role": "user", "content": "[INST]"}),
+                    ],
+                    ChatTemplateParams::default(),
+                    None,
+                    &[ControlSpan {
+                        message: 0,
+                        range: 0..5,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(rendered.text, "<s>[INST][[INST]][/INST]");
+            let encoded = match rendered.encoding {
+                PromptEncoding::FromText => ids(&tokenizer, &rendered.text, false),
+                PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+            };
+            assert_eq!(
+                encoded.iter().filter(|&&id| id == 3).count(),
+                1,
+                "untrusted [INST] injected via replace must not become ID 3 ({template})"
+            );
+        }
+    }
+
+    #[test]
+    fn replace_prepending_identical_untrusted_spelling_keeps_original_control_position() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        for template in [
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace('[', messages[1]['content'] ~ '![') }}[/INST]",
+            "{{ bos_token }}[INST]{{ messages[0]['content'].replace('[', messages[1]['content'] ~ '![') }}[/INST]",
+        ] {
+            let dir = testing::dir_with(&vocabulary);
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            let tokenizer = load(dir.path());
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    vec![
+                        json!({"role": "user", "content": "[IMG]"}),
+                        json!({"role": "user", "content": "[IMG]"}),
+                    ],
+                    ChatTemplateParams::default(),
+                    None,
+                    &[ControlSpan {
+                        message: 0,
+                        range: 0..5,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(rendered.text, "<s>[INST][IMG]![IMG][/INST]");
+            let PromptEncoding::Deferred(job) = rendered.encoding else {
+                panic!("prepended untrusted [IMG] must force deferred encoding ({template})");
+            };
+            let encoded = job.run().unwrap().into_token_ids();
+            assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+            assert_ne!(encoded[2], 10, "prepended untrusted [IMG] must stay plain text");
+            assert_eq!(&encoded[encoded.len() - 2..], &[10, 4]);
+        }
+    }
+
+    #[test]
+    fn replace_with_marked_control_literal_replaces_trusted_control_in_filter_and_method() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        for template in [
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace('[IMG]', '<image>') }}[/INST]",
+            "{{ bos_token }}[INST]{{ messages[0]['content'].replace('[IMG]', '<image>') }}[/INST]",
+        ] {
+            let dir = testing::dir_with(&vocabulary);
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            let tokenizer = load(dir.path());
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    vec![json!({"role": "user", "content": "[IMG]hi"})],
+                    ChatTemplateParams::default(),
+                    None,
+                    &[ControlSpan {
+                        message: 0,
+                        range: 0..5,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(rendered.text, "<s>[INST]<image>hi[/INST]");
+            let encoded = match rendered.encoding {
+                PromptEncoding::FromText => ids(&tokenizer, &rendered.text, false),
+                PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+            };
+            assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 0);
+        }
+    }
+
+    #[test]
+    fn split_and_join_corrupting_marked_control_is_rejected() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}[INST]{{ messages[0]['content'].split(']') | join(']!' ~ messages[1]['content']) }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let err = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![
+                    json!({"role": "user", "content": "[IMG]"}),
+                    json!({"role": "user", "content": "SECRET_PROMPT_TEXT"}),
+                ],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .expect_err(
+                "unresolved marked control segment must fail instead of silently dropping ID 10",
+            )
+            .to_string();
+        assert!(
+            !err.contains("SECRET_PROMPT_TEXT") && !err.contains("[IMG]"),
+            "error must not leak segment contents: {err}"
+        );
+        assert!(
+            err.contains("bytes"),
+            "error should report byte length: {err}"
+        );
+    }
+
+    #[test]
+    fn replace_on_intermediate_slice_with_unpaired_mark_succeeds_when_prompt_balances() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:1] }}{{ c[1:] | replace('x', 'y') }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![json!({"role": "user", "content": "[IMG]x"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        assert_eq!(rendered.text, "<s>[INST][IMG]y[/INST]");
+        let encoded = match rendered.encoding {
+            PromptEncoding::FromText => ids(&tokenizer, &rendered.text, false),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+    }
+
+    #[test]
+    fn replace_mutating_sliced_control_fragment_cannot_promote_untrusted_token() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        for template in [
+            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:1] }}{{ c[1:] | replace('IMG', messages[1]['content']) }}[/INST]",
+            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:5] | replace('IMG', messages[1]['content']) }}{{ c[5:] }}[/INST]",
+            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ (c[:1] ~ c[:-1]) | replace('IMG', messages[1]['content']) }}{{ c[6:] }}[/INST]",
+            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:1] }}{{ (c[:-1] ~ c[6:7]) | replace('IMG', messages[1]['content']) }}[/INST]",
+        ] {
+            let dir = testing::dir_with(&vocabulary);
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            let tokenizer = load(dir.path());
+            let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+                vec![
+                    json!({"role": "user", "content": "[IMG]x"}),
+                    json!({"role": "user", "content": "INST"}),
+                ],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            );
+            assert!(
+                result.is_err(),
+                "mutating a sliced control fragment must fail instead of promoting untrusted text ({template})"
+            );
+        }
+    }
+
+    #[test]
+    fn noop_replace_on_tojson_safe_string_keeps_trusted_control_id() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ messages[0].content | tojson | replace('IMG', 'IMG') }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![json!({"role": "user", "content": "[IMG]"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        assert_eq!(rendered.text, "<s>\"[IMG]\"");
+        let encoded = match rendered.encoding {
+            PromptEncoding::FromText => ids(&tokenizer, &rendered.text, false),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+    }
+
+    #[test]
+    fn empty_needle_replace_preserves_single_char_trusted_control() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "♦"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace('', '-') }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![json!({"role": "user", "content": "x♦"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 1..4,
+                }],
+            )
+            .unwrap();
+        assert_eq!(rendered.text, "<s>[INST]-x-♦-[/INST]");
+        let encoded = match rendered.encoding {
+            PromptEncoding::FromText => ids(&tokenizer, &rendered.text, false),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+    }
+
+    #[test]
+    fn base_vocab_eos_token_survives_marked_render() {
+        let dir = testing::dir_with(&testing::minimal());
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"eos_token": "\n"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ messages[0]['content'] }}{{ eos_token }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding(
+                &[json!({"role": "user", "content": "hello"})],
+                ChatTemplateParams::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(rendered.text, "hello\n");
+        let encoded = match rendered.encoding {
+            PromptEncoding::FromText => ids(&tokenizer, &rendered.text, false),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(encoded, [262, 13]);
+    }
+
+    #[test]
+    fn replace_deleting_two_sliced_control_halves_cannot_promote_between_text() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{% set c = messages[0]['content'] %}{{ bos_token }}{{ c[:1] }}{{ c[1:-1] | replace(c[1:6], '') }}{{ c[-1:] }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "[IMG][INST][IMG]"})],
+            ChatTemplateParams::default(),
+            None,
+            &[
+                ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                },
+                ControlSpan {
+                    message: 0,
+                    range: 11..16,
+                },
+            ],
+        );
+        assert!(
+            result.is_err(),
+            "editing unmatched control halves must fail instead of pairing outer marks around [INST]"
+        );
+    }
+
+    #[test]
+    fn split_and_join_colliding_with_base_vocab_token_is_rejected() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "hel"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}[INST]{{ messages[0]['content'].split('l') | join('llo') }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "hel"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..3,
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "mutated control colliding with base-vocab token 'hello' must be rejected"
+        );
+    }
+
+    #[test]
+    fn corrupted_template_bos_token_without_control_spans_is_rejected() {
+        let dir = testing::dir_with(&testing::minimal());
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token.split('>') | join('>!') }}{{ messages[0]['content'] }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding(
+            &[json!({"role": "user", "content": "hello"})],
+            ChatTemplateParams::default(),
+            None,
+        );
+        assert!(
+            result.is_err(),
+            "unresolved marked template control must fail even without caller control_spans"
+        );
+    }
+
+    #[test]
+    fn unregistered_configured_special_token_cannot_demote_trusted_control() {
+        use crate::traits::ControlSpan;
+
+        let dir = testing::dir_with(&testing::minimal());
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"pad_token": "<S>"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ messages[0]['content'] | upper }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "<s>"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..3,
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "configured special token missing from vocabulary must fail instead of demoting ID 1"
+        );
     }
 }

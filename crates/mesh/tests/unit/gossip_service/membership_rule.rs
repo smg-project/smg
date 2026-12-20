@@ -33,7 +33,6 @@ fn table(entries: &[&NodeState]) -> ClusterState {
     ))
 }
 
-/// `node`'s gossip service, which merges a peer's table into `state`.
 fn gossip(state: &ClusterState, node: &str) -> GossipService {
     let address: SocketAddr = "127.0.0.1:39536".parse().unwrap();
     GossipService::new(Arc::clone(state), address, address, node)
@@ -47,7 +46,6 @@ fn answer(name: &str, address: &str, status: NodeStatus) -> NodeUpdate {
     }
 }
 
-/// The peer's entry after `write` acts on a Ready pod at version 5.
 fn peers_entry(write: impl Fn(&ClusterState, &NodeState)) -> NodeState {
     let pod = entry("r1", POD, NodeStatus::Alive, Some(""));
     let peer = table(&[&pod]);
@@ -351,7 +349,6 @@ fn only_a_probe_started_after_the_departure_can_restore_a_member() {
                     GossipController::record_in_table(&state, "m", &early, &reply);
                 }
                 After | Relayed | Alias => {
-                    // A Ready event supplies the socket for a probe after a leave.
                     let (name, socket) = if matches!(writer, Alias) {
                         ("pod", "10.1.0.3:7100")
                     } else {
@@ -444,7 +441,6 @@ fn an_alias_survives_a_leave_during_the_probe_until_a_fresh_answer() {
     }
 }
 
-/// Each `w` marks a changed entry in the order of `held`.
 #[test]
 fn each_writer_moves_only_the_held_entries_its_row_names() {
     use NodeStatus::{Alive, Down, Leaving, Suspected};
@@ -647,8 +643,6 @@ fn each_writer_moves_only_the_held_entries_its_row_names() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A ready pod at a retired alias's address is probed again unless the
-/// alias's member is live.
 #[test]
 fn a_ready_pod_replaces_an_alias_only_when_its_member_is_gone() {
     use NodeStatus::{Alive, Down, Leaving, Suspected};
@@ -688,8 +682,6 @@ fn confirm(state: &ClusterState, target: &NodeState, name: &str, address: &str) 
     GossipController::record_in_table(state, "m", &probe, &reply).expect("fresh reply");
 }
 
-/// The old pod's alias and its pending probes end with its UID, so a new
-/// pod at the same socket is probed while the old pod's member lives.
 #[test]
 fn only_a_fresh_reply_can_retire_a_replacement_at_the_same_socket() {
     type End = fn(&MemberTable);
@@ -722,7 +714,6 @@ fn only_a_fresh_reply_can_retire_a_replacement_at_the_same_socket() {
     }
 }
 
-/// A pod's end voids a join's reply sent before it, with no new version.
 #[test]
 fn a_pods_end_voids_a_join_reply_while_its_discovery_is_down() {
     type End = fn(&MemberTable);
@@ -763,11 +754,9 @@ fn a_pods_end_leaves_the_replies_of_probes_at_other_sockets() {
     }
 }
 
-/// A reply meets each pod end since its dial across the ring's wrap, and no more than it keeps.
 #[test]
 fn a_reply_is_checked_against_the_ring_of_pod_ends_to_its_bounds() {
     let mut wrong = Vec::new();
-    // Unrelated ends before and after the dial, an end at the probed socket, the verdict.
     for (before, after, ends_there, counts) in [
         (32, 64, false, true),
         (0, 65, false, false),
@@ -791,14 +780,11 @@ fn a_reply_is_checked_against_the_ring_of_pod_ends_to_its_bounds() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// A pod's end voids the probes sent before it to the address its member gave too.
 #[test]
 fn a_pods_end_voids_the_replies_of_probes_at_its_members_address() {
     use NodeStatus::{Down, Suspected};
 
     let mut wrong = Vec::new();
-    // A join sent while the pod terminates and answered after it is gone, or a
-    // probe of the member answered after a new pod, not yet ready, replaced it.
     for (case, gave, join, expected) in [
         ("join over termination", POD, true, Down),
         ("probe over a replacement", ELSEWHERE, false, Suspected),
@@ -827,8 +813,6 @@ fn a_pods_end_voids_the_replies_of_probes_at_its_members_address() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// A pod's end voids replies dialled where its watch saw it, Ready or not, or given under
-/// a name it answered as there, and clears every alias under its name.
 #[test]
 fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
     type Row = fn() -> bool;
@@ -1982,7 +1966,6 @@ fn a_reply_is_checked_against_the_pod_ends_kept_across_their_wrap_and_refused_pa
     assert!(!accepted(0, 65, false), "more pod ends than are kept");
 }
 
-/// A pod this node's watch never saw ready claims no peer's discovery of its name.
 #[test]
 fn a_never_ready_pods_end_leaves_a_peers_discovery_elsewhere() {
     let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
@@ -1994,7 +1977,6 @@ fn a_never_ready_pods_end_leaves_a_peers_discovery_elsewhere() {
     assert_eq!(state.read()["r1"], discovery);
 }
 
-/// A peer's suspicion of the old pod's member, at that version, stays a verdict.
 #[test]
 fn a_suspicion_at_a_retired_discoverys_version_leaves_it_down() {
     let (state, members, _) = watched_pod();
@@ -2016,7 +1998,6 @@ fn a_suspicion_at_a_retired_discoverys_version_leaves_it_down() {
     assert_eq!(state.read()["r1"], down);
 }
 
-/// Whatever the new pod shows, no late reply of the old pod ends the member.
 #[test]
 fn a_replacement_retires_the_old_pods_discovery_and_voids_its_probes() {
     use NodeStatus::{Alive, Down, Leaving, Suspected};
@@ -2049,8 +2030,6 @@ fn a_replacement_retires_the_old_pods_discovery_and_voids_its_probes() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A probe sent while the old pod was not ready gives no verdict on its replacement:
-/// neither its late reply nor its failure counts.
 #[test]
 fn a_replacement_voids_a_probe_sent_while_the_old_pod_was_not_ready() {
     let (state, members, pod) = watched_pod();
@@ -2074,7 +2053,6 @@ fn a_replacement_voids_a_probe_sent_while_the_old_pod_was_not_ready() {
     );
 }
 
-/// Another gateway can hold a new pod at the same version as this node's Down one.
 #[test]
 fn a_late_deletion_leaves_a_down_discovery_at_its_version() {
     let (state, members, _) = watched_pod();
@@ -2093,7 +2071,6 @@ fn a_late_deletion_leaves_a_down_discovery_at_its_version() {
     assert_eq!(other.read()["r1"], confirmed);
 }
 
-/// Under any name and at the final removal too.
 #[test]
 fn a_pods_end_voids_a_restart_probe_of_the_member_it_answered_as() {
     use NodeStatus::{Alive, Leaving};
@@ -2137,8 +2114,6 @@ fn a_pods_end_voids_a_restart_probe_of_the_member_it_answered_as() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// A pod's end voids the probes of the member its discovery answered as before the watch
-/// saw the pod, though a peer's discovery elsewhere took the pod's name since.
 #[test]
 fn a_pods_end_voids_probes_of_the_member_its_discovery_answered_as_before_its_watch() {
     type Sight = fn(&MemberTable);
@@ -2174,7 +2149,6 @@ fn a_pods_end_voids_probes_of_the_member_its_discovery_answered_as_before_its_wa
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// A termination reported again ends only what is at the socket it carries, a member too.
 #[test]
 fn a_termination_reported_again_ends_a_member_at_the_socket_it_carries_alone() {
     use NodeStatus::{Alive, Down};
@@ -2193,8 +2167,6 @@ fn a_termination_reported_again_ends_a_member_at_the_socket_it_carries_alone() {
     }
 }
 
-/// A restart probe that a Down discovery's socket answers under another name binds the
-/// alias there alone: the socket is probed again once that member is gone, another at once.
 #[test]
 fn a_restart_answered_under_another_name_binds_a_down_discoverys_alias() {
     use NodeStatus::{Alive, Down, Leaving};
@@ -2215,7 +2187,6 @@ fn a_restart_answered_under_another_name_binds_a_down_discoverys_alias() {
     GossipController::record_in_table(&state, "m", &probe, &reply).expect("a new member");
     assert_eq!(state.read()["r1"].metadata[DISCOVERED], b"Mesh_a");
 
-    // The alias holds back the reports at its own socket alone.
     let elsewhere = NodeState {
         version: 1,
         ..entry("r1", ANOTHER_POD, Alive, Some(""))
@@ -2237,8 +2208,6 @@ fn a_restart_answered_under_another_name_binds_a_down_discoverys_alias() {
     assert!(again);
 }
 
-/// A pod's restart report answered under another name away from the held discovery stays
-/// suppressed only while that responder lives, and probes again once it goes Down.
 #[test]
 fn a_restart_report_survives_an_answer_under_another_name_away_from_the_held_discovery() {
     use NodeStatus::{Alive, Down};
@@ -2280,7 +2249,6 @@ fn a_restart_report_survives_an_answer_under_another_name_away_from_the_held_dis
     assert_eq!((restored.status(), restored.address.as_str()), (Alive, POD));
 }
 
-/// An alias at one socket leaves a restart probe at another to its own entry.
 #[test]
 fn a_restart_at_another_socket_counts_though_the_aliass_member_changed() {
     use NodeStatus::{Alive, Down};
@@ -2319,7 +2287,6 @@ fn a_restart_at_another_socket_counts_though_the_aliass_member_changed() {
     assert!(GossipController::record_in_table(&state, "m", &probe, &reply).is_some());
 }
 
-/// Gossip carries no pod UID, so only this node's own probe binds an alias.
 #[test]
 fn a_peers_verdict_keeps_the_alias_held_at_its_socket() {
     use NodeStatus::{Alive, Down};
@@ -2347,7 +2314,6 @@ fn a_peers_verdict_keeps_the_alias_held_at_its_socket() {
     }
 }
 
-/// A peer's verdict on a member it confirmed carries no alias key, and keeps the held one.
 #[test]
 fn a_members_verdict_keeps_the_alias_held_at_its_socket() {
     use NodeStatus::{Alive, Down};
@@ -2369,7 +2335,6 @@ fn a_members_verdict_keeps_the_alias_held_at_its_socket() {
     }
 }
 
-/// A relist can move the pod while the old socket still answers.
 #[test]
 fn a_late_reply_leaves_an_entry_that_moved_while_the_probe_ran() {
     use NodeStatus::{Alive, Down};
@@ -2435,7 +2400,6 @@ fn a_failed_pod_probe_keeps_the_confirmed_name_and_address() {
     }
 }
 
-/// This node protects its name and socket and raises its version past a peer's later one.
 #[tokio::test(start_paused = true)]
 async fn this_nodes_own_entry_moves_by_its_own_writes_alone() {
     use NodeStatus::{Alive, Down, Leaving, Suspected};
@@ -2485,9 +2449,6 @@ async fn this_nodes_own_entry_moves_by_its_own_writes_alone() {
     assert_eq!(state.read()["m"], leaving, "its leave");
 }
 
-/// During a rolling upgrade an older gateway, which has no rule, takes a
-/// newer one's ready pod over a member's word; the member, probed by it,
-/// raises its own word past the pod's, and every table takes that word.
 #[test]
 fn a_ready_pod_an_older_gateway_took_gives_way_to_its_members_raised_word() {
     use NodeStatus::Alive;
@@ -2524,8 +2485,6 @@ fn a_ready_pod_an_older_gateway_took_gives_way_to_its_members_raised_word() {
     );
 }
 
-/// The name a socket answered as before the watch first saw the terminating pod there
-/// ends with the pod, for probes sent before that sight and after it.
 #[test]
 fn a_name_answered_at_a_socket_first_seen_while_terminating_ends_with_the_pod() {
     use NodeStatus::{Alive, Leaving};
@@ -2554,8 +2513,6 @@ fn a_name_answered_at_a_socket_first_seen_while_terminating_ends_with_the_pod() 
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// A report that came again while a restart probe ran leaves its answer good to bind
-/// the alias, as it leaves it good to count.
 #[test]
 fn a_restart_answer_binds_its_alias_though_its_report_came_again() {
     use NodeStatus::{Alive, Down};
@@ -2581,8 +2538,6 @@ fn a_restart_answer_binds_its_alias_though_its_report_came_again() {
     assert_eq!(state.read()["r1"].metadata[DISCOVERED], b"Mesh_a");
 }
 
-/// A termination reported again at a socket the pod held already ends nothing there: a
-/// newer discovery at it is another pod's.
 #[test]
 fn a_termination_reported_again_at_a_socket_it_held_leaves_a_newer_discovery_there() {
     use NodeStatus::Alive;
@@ -2599,7 +2554,6 @@ fn a_termination_reported_again_at_a_socket_it_held_leaves_a_newer_discovery_the
     assert_eq!(state.read()["r1"].status(), Alive);
 }
 
-/// A reply as this node, dialed before a pod's end under the probed name, retires nothing.
 #[test]
 fn a_reply_as_this_node_dialed_before_a_pods_end_retires_no_discovery() {
     let (state, members, _) = watched_pod();
@@ -2617,8 +2571,6 @@ fn a_reply_as_this_node_dialed_before_a_pods_end_retires_no_discovery() {
     assert_eq!(state.read()["r1"], target);
 }
 
-/// A peer's discovery of `r1` at `POD` answers as `old` while the watch sees `r1` at
-/// `first_sight`; that pod goes, and a new `r1` at `POD` answers as `new`.
 fn old_then_new_at_pod(first_sight: Option<&str>) -> Option<(ClusterState, MemberTable)> {
     let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
     let members = MemberTable::new(Arc::clone(&state), "m");
@@ -2635,7 +2587,6 @@ fn old_then_new_at_pod(first_sight: Option<&str>) -> Option<(ClusterState, Membe
     Some((state, members))
 }
 
-/// The restart probe of the member the waiting pod's discovery answered as.
 fn restart_probe_of(state: &ClusterState, member: &str) -> NodeState {
     use NodeStatus::{Alive, Leaving};
 
@@ -2654,8 +2605,6 @@ fn restart_probe_of(state: &ClusterState, member: &str) -> NodeState {
         .expect("a peer's report of a restart")
 }
 
-/// A waiting pod's end voids the probes of the member its discovery answered as, also
-/// those sent while it terminated, so a late reply cannot restore it.
 #[test]
 fn a_waiting_pods_end_voids_a_restart_probe_of_the_member_its_discovery_answered_as() {
     for terminated_first in [false, true] {
@@ -2678,7 +2627,6 @@ fn a_waiting_pods_end_voids_a_restart_probe_of_the_member_its_discovery_answered
     }
 }
 
-/// A not-ready pod with no IP leaves a peer's discovery away from every socket its watch saw.
 #[test]
 fn a_pod_not_ready_with_no_ip_leaves_a_peers_discovery_elsewhere() {
     let (state, members, _) = watched_pod();
@@ -2691,7 +2639,6 @@ fn a_pod_not_ready_with_no_ip_leaves_a_peers_discovery_elsewhere() {
     assert_eq!(state.read()["r1"], discovery);
 }
 
-/// A pod that answered as a member already leaving ends with that member's probes too.
 #[test]
 fn a_pods_end_voids_the_probes_of_a_leaving_member_it_answered_as() {
     let (state, members, pod) = watched_pod();

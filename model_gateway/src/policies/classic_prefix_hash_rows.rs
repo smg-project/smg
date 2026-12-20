@@ -1,24 +1,9 @@
-//! Record gateway prefix hash placements for Grand Central replay
-//! (`crates/grand_central/tests/classic/prefix_hash.rs`). Sequence rows must agree across
-//! 20 fresh pools and policies. Run each pairs or spread row twice on an idle pool.
-//! The two results must agree.
-//! Avoid ties when choosing the fewest requests because pool order breaks them.
-//!
-//! Rings can assign the same request to different workers. With `ring`, loads, readiness,
-//! tried lists and answers use that request's failover order (`ring_order`), starting at
-//! 0 for its owner. `levels` records the shallower head's order relative to that ring.
-//! Replay looks for its own prompt with the same relation. Without `ring`, use pool order.
-//!
-//! A request supplies tokens, text, a routing key or nothing to hash. Text uses four hex digits
-//! per ID to match the policy's four characters per token. Replay must generate the same
-//! IDs for pairs and spread rows, including the substitution in each twin.
-//!
-//! Run from the repository root.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib policies::classic_prefix_hash_rows -- --ignored --nocapture
-//! ```
+//! Records gateway prefix hash placements for Grand Central replay; avoid ties on fewest requests
+//! because pool order breaks them. Text uses four hex digits per ID to match the policy's four
+//! characters per token. With `ring`, loads, readiness, tried lists and answers use the request's
+//! failover order, 0 being its owner; without it, pool order. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib policies::classic_prefix_hash_rows --
+//! --ignored --nocapture`.
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -98,7 +83,6 @@ struct Request {
     tokens: Option<Runs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<Runs>,
-    /// The workers an earlier attempt of the request already tried.
     #[serde(skip_serializing_if = "<[usize]>::is_empty")]
     tried: &'static [usize],
 }
@@ -128,9 +112,7 @@ const fn text(runs: Runs) -> Request {
 #[serde(rename_all = "snake_case")]
 enum Step {
     Pick(Request),
-    /// The requests the router holds on each worker, from here on.
     Loads(Vec<u32>),
-    /// Whether each worker is ready, from here on.
     Ready(Vec<bool>),
 }
 
@@ -138,7 +120,6 @@ enum Step {
 struct Prompts {
     count: u32,
     tokens: u32,
-    /// A pairs row: the one place a prompt's twin differs at.
     #[serde(skip_serializing_if = "Option::is_none")]
     differ_at: Option<u32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -184,7 +165,6 @@ struct Row {
     ring: Option<Request>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     levels: Vec<Level>,
-    /// The requests the router holds on each worker at the start.
     workers: Vec<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steps: Vec<Step>,
@@ -328,7 +308,6 @@ fn in_order(workers: usize) -> Vec<usize> {
     (0..workers).collect()
 }
 
-/// Find failover order on an idle pool by marking each successive owner down.
 fn ring_order(config: Config, workers: usize, request: Request) -> Vec<usize> {
     let mut order: Vec<usize> = Vec::with_capacity(workers);
     while order.len() < workers {
@@ -435,7 +414,6 @@ fn prompts_row(name: &'static str, config: Config, prompts: Prompts) -> Row {
     }
 }
 
-/// A head of 256 tokens with one tail, and the same head with another.
 const A1: Runs = &[[100, 256], [9_000, 44]];
 const A2: Runs = &[[100, 256], [9_500, 300]];
 const B: Runs = &[[20_000, 300]];
@@ -733,9 +711,6 @@ fn run(first: u32, count: usize) -> Runs {
 /// How many tokens a level row's prompt holds: past the deeper boundary.
 const LEVEL_TOKENS: usize = 300;
 
-/// Find the first prompt whose shallower head visits workers in `want` order relative
-/// to its full ring order. Return that ring order in pool indices with the request.
-/// The search relies on the ring spreading keys across workers.
 fn level_request(workers: usize, want: &[usize]) -> (Request, Vec<usize>) {
     let boundary = LEVELLED.cache_boundaries[0];
     (0..1_000u32)
@@ -780,10 +755,7 @@ fn level_row(name: &'static str, want: &[usize], workers: &[u32], before: Vec<St
     }
 }
 
-/// Try reached boundaries deepest first. An owner over the bound passes the key to
-/// the next shallower boundary. If no owner keeps it, use fewest in flight.
 fn level_rows() -> Vec<Row> {
-    // `apart` distinguishes the shallower owner from the deep owner and its successor.
     let apart = [2, 0, 1, 3];
     vec![
         level_row(

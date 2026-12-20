@@ -514,7 +514,7 @@ The scheduler uses only those that count sends.
   Where an end takes nothing, it lasts until the worker's own change, or until the tally's far bound lets the send go.
 
 - **A send leaves a load limit at its request's end**, where its host tells that end.
-  The load limit reads the tally less the ended sends, from its worker's next restate on: a second at most.
+  Every limit check reads the tally less the ended sends, and an end on an overloaded worker rejudges that worker at once.
   `has-room` and a profile's other stages read the tally whole, and keep their answers.
 
 - **Where an end takes nothing**, a send counts until a report states the work, or to its time limit.
@@ -694,9 +694,9 @@ Each decision checks the next expiry against its clock.
 After that instant the engine checks the affected workers before judging the request.
 The periodic check also runs once a second.
 
-A request's end is none of the four: it restates nothing.
-It adds the request's part to its worker's ended sends in the tally, behind one lookup of the worker's row.
-Each restate of that worker reads the tally less them, and the first read of its next report starts them anew.
+A request's end adds the request's part to its worker's ended sends in the tally, behind one lookup of the worker's row.
+If any worker stands overloaded, the end rejudges its own worker at once, reading the tally less the ended sends.
+Every overload check and restate reads the tally less them, and the first read of its next report starts them anew.
 
 An arrival checks a flag for its model and band.
 With the gateway count known, an open flag lets it pass without a lock or a write.
@@ -750,11 +750,10 @@ This section is a host's own process.
 - **Pacing.**
   A turn counts its ticket, the pick puts the part on a worker, and the tally counts the send.
   So two tickets woken together never take one worker's capacity, and no booking waits on a timer.
-  Between two reports the upkeep's pass finds what ended requests free.
+  Between two reports, an end on an overloaded worker rejudges it and wakes waiting tickets in the same call.
 
-- **The pass paces the turns between two reports.**
-  A turn comes up to a second behind the end that freed a worker for it.
-  Every turn of one pass is given at one instant: under a controller, to the tickets of every gateway.
+- **An end on an overloaded worker wakes waiting tickets at once.**
+  Under a controller, the wake runs when the gateway's completion reaches the controller; the upkeep's pass remains the fallback.
 
 - **A dispatch that shrinks a booking or moves it to another worker** can wake a waiting ticket in the same call.
   So can a prefill's end when it releases a booking for an unsent decode.
@@ -1463,7 +1462,7 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
 | Word | On the wire today | For this step |
 |---|---|---|
 | `Decision.queue`, with `ticket` and `max_wait_micros` | Carried. A controller issues one. It gives up a ticket whose answer does not leave. | Used as it is. |
-| `Released.ticket`, with a reason | A gateway can send it. The controller gives that ticket up in its engine's file. | Used as it is: the client left, the gateway gave up, or an answer that is no queue ended the ticket. |
+| `Released.ticket`, with a reason | A gateway can send it. The controller gives that ticket up in its engine's file. | Used as it is: the client left, the gateway gave up, or an answer that is no queue ended the ticket. A wait that ran out is said as expired, and the controller counts that ticket as `waited`. |
 | `RequestFacts.priority` | The number the request asks for, before the gateway's cap. | The controller applies its tenant's cap to that number. |
 | A turn | A `Session` frame from a controller lists the tickets whose turn has come. A session that starts is told each turn that stands. The library's link reads it. | Used as it is. |
 | The ticket on an ask | `DecideRequest.ticket` carries it. The library's call under a controller states it, and a controller reads it. | Used as it is. The ask is that ticket's request, decided again. |
@@ -1638,6 +1637,7 @@ A number keeps its meaning.
 - **A host that states no count is one host alone.**
   Its catalog does not say `stating_hosts`: `auto` reads the whole there, and the host says so in one line at a document's start.
   Several such hosts each take the whole, so their operator writes a number.
+  Two gateway cases measure that for a rate limit: [`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto) and [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half).
 
 - **A controller takes `auto` as it takes a number**: it judges at the whole, as ever, and says no such line.
 

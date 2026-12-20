@@ -1,5 +1,3 @@
-//! Replay from each snapshot's position must reproduce the next snapshot without gaps.
-
 use std::{
     net::SocketAddr,
     sync::{
@@ -43,7 +41,6 @@ async fn a_snapshot_and_the_batches_after_it_are_the_next_snapshot_under_a_write
                 .await
                 .expect("a stream");
             let taken = standby.restored().await.expect("a snapshot");
-            // Require a write between snapshots even if the writer was delayed.
             written_past(&leader, taken.replication_seq).await;
             streams.push((standby, taken));
         }
@@ -91,8 +88,6 @@ async fn the_snapshot_call_restores_no_standby() {
         let rows: Vec<u64> = restored.workers.iter().map(|row| row.id).collect();
         assert_eq!(rows, [id.0]);
         assert!(restored.loads.is_empty());
-        // Here only control serves this operator call. Omitting slices requests all of them.
-        // Without a spec source, control refuses the spec slice by name.
         for (addr, code) in [
             (leader.replication, Code::PermissionDenied),
             (leader.gateway, Code::PermissionDenied),
@@ -168,7 +163,6 @@ async fn a_store_past_one_message_restores_a_standby_whole_on_its_stream() {
         let told: Vec<u64> = restored.workers.iter().map(|row| row.id).collect();
         let rows: Vec<u64> = held.rows.iter().map(|row| row.id.0).collect();
         assert_eq!(told, rows);
-        // The order is held here: the snapshot was sent from such a cut.
         let keys: Vec<&str> = held.rows.iter().map(|row| &*row.facts.key).collect();
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "by key");
         assert!(restored.loads.is_empty());

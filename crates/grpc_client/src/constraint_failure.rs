@@ -1,21 +1,5 @@
 //! A worker's report that the engine could not continue a request under the request's own
-//! constraint (a JSON schema, a regular expression, a grammar, a structural tag), carried on the
-//! status that ends its `Generate` stream.
-//!
-//! An engine otherwise ends such a request as it ends any it cannot serve (an abort with no status
-//! of its own, an error finish), which a router reads as a server fault it retries (the same
-//! tokens fail the same way on every replay, each one a prefill) or as a completion with nothing
-//! in it. Where the engine itself attributes the failure to the constraint, the wire instead ends
-//! the request with:
-//! - the code `FAILED_PRECONDITION` (a router that predates the trailer answers a 400 for it and
-//!   retries nothing);
-//! - a message that names the constraint and keeps the engine's own words;
-//! - the trailer [`CONSTRAINT_FAILED_METADATA_KEY`], which a router reads to answer the client for
-//!   the constraint (a 422 under the code `constraint_failed`), terminal for its retry layer, with
-//!   no circuit-breaker sample against a worker that is healthy.
-//!
-//! A failure the engine does not attribute is never inferred from the request carrying a
-//! constraint: it keeps the status it has on any request.
+//! constraint, carried on the status that ends its `Generate` stream.
 
 use std::fmt;
 
@@ -25,11 +9,10 @@ use tonic::{metadata::MetadataValue, Status};
 /// reports it (`engine`: the engine's own account, relayed by the wire).
 pub const CONSTRAINT_FAILED_METADATA_KEY: &str = "smg-constraint-failed";
 
-/// The trailer's value: the engine's own report.
 const REPORTED_BY_ENGINE: &str = "engine";
 
-/// The status a wire ends a constrained request with when the engine could not continue it under
-/// the constraint; `detail` is the engine's own account (its abort message, its finish reason).
+/// The `FAILED_PRECONDITION` status that ends a constrained request the engine could not continue
+/// under its constraint; `detail` is the engine's own account.
 pub fn constraint_failed_status(detail: impl fmt::Display) -> Status {
     let mut status = Status::failed_precondition(format!(
         "the engine could not continue the request under its constraint: {detail}"
@@ -50,23 +33,14 @@ pub fn is_constraint_failure(status: &Status) -> bool {
         .is_some_and(|value| value == REPORTED_BY_ENGINE)
 }
 
-/// The gRPC trailer on a worker's refusal of a constraint its engine cannot enforce: before the
-/// engine sees the request (an xgrammar backend that would drop a schema keyword, a backend that
-/// does not compile the kind, a disabled backend) or once the engine has failed to compile its
-/// grammar, after the call returned (a vLLM `validation_error` whose words start
-/// `Invalid structured outputs:`; any other `validation_error` is a plain `INVALID_ARGUMENT`
-/// with no trailer).
+/// The gRPC trailer that marks a worker's refusal of a constraint its engine cannot enforce or
+/// failed to compile.
 pub const CONSTRAINT_REFUSED_METADATA_KEY: &str = "smg-constraint-refused";
 
-/// The trailer's value: the worker refused the constraint itself.
 const REFUSED_BY_WORKER: &str = "worker";
 
 /// The status a wire refuses a request with when its engine cannot enforce the request's
-/// constraint; `message` names the constraint and why. The code is `INVALID_ARGUMENT`.
-///
-/// A router that predates the trailer answers a 400 under the code of whatever failed (on a
-/// disaggregated pair, `prefill_worker_failed_to_start`). A router that reads it answers a 400
-/// under the code `unsupported_constraint`, with the worker's words.
+/// constraint; `message` names the constraint and why.
 pub fn constraint_refused_status(message: impl Into<String>) -> Status {
     let mut status = Status::invalid_argument(message);
     status.metadata_mut().insert(

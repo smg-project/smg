@@ -1,6 +1,3 @@
-//! Admission load limits, covering use and ceiling after each of the four
-//! events, the latch, judgments for held bands and the counts.
-
 use std::{
     cell::RefCell,
     cmp::Reverse,
@@ -45,9 +42,11 @@ use crate::{
 mod charged;
 mod drift;
 mod follows;
+mod index;
 mod interleaved;
 mod limited;
 mod load_gates;
+pub(super) mod load_panics;
 pub(super) mod look;
 mod measure;
 mod ranks;
@@ -60,20 +59,34 @@ pub(super) use interleaved::run_the_crossing_step;
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
-/// The age past which a report is stale in these cases.
 const MAX_AGE: Duration = Duration::from_secs(15);
-/// The words of an admission that counts and holds nothing (`mode:
-/// count-only`): it issues no ticket, so it states no ticket's terms.
 const COUNT_ONLY: Hold = Hold::NONE;
 
-/// What the crate's cases read of the admissions' own counts of sends.
 impl Admitted {
-    /// How many counts of sends the admissions keep as their own.
+    pub(crate) fn staffed(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        listed: (&super::Workers, &[WorkerId], Option<&[u32]>),
+        loads: Option<&LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
+        let mut deferred = super::DeferredDrops::default();
+        self.staffed_into(
+            load_limits,
+            pool,
+            listed,
+            loads,
+            (clock, now),
+            &mut deferred,
+        )
+    }
+
     pub(crate) fn untold_counts(&self) -> usize {
         self.untold.len()
     }
 
-    /// The sends the admissions' own counts of `pool` hold of `row`.
     pub(crate) fn untold_sent(&self, pool: usize, row: &Candidate) -> u32 {
         let facts = RequestFacts::default();
         let counts = self.untold.iter().filter(|(of, _)| *of == pool);
@@ -82,8 +95,6 @@ impl Admitted {
             .sum()
     }
 
-    /// Whether one of the admissions' own counts holds an entry of any
-    /// row: a row enters at its first send.
     pub(crate) fn untold_holds(&self) -> bool {
         let facts = RequestFacts::default();
         let mut counts = self.untold.iter();
@@ -91,8 +102,6 @@ impl Admitted {
     }
 }
 
-/// A load limit of the plan's one role over `terms`, each worker holding
-/// `capacity`.
 fn load_limit(
     terms: &[(CostTerm, f64)],
     capacity: f64,
@@ -139,13 +148,10 @@ fn room(rules: Vec<LoadLimitRule>, workers: usize) -> Room {
     room_of(|_| rules, workers)
 }
 
-/// [`room`] whose rules are made over the admissions as they stand: a rule
-/// that reads the admissions' own count of sends asks them for it.
 fn room_of(rules: impl FnOnce(&mut Admitted) -> Vec<LoadLimitRule>, workers: usize) -> Room {
     room_holding(COUNT_ONLY, rules, workers)
 }
 
-/// [`room_of`], under the words `hold` of its admission.
 fn room_holding(
     hold: Hold,
     rules: impl FnOnce(&mut Admitted) -> Vec<LoadLimitRule>,
@@ -175,8 +181,6 @@ impl Room {
             .expect("a worker with a limit")
     }
 
-    /// A snapshot in which each worker of `queued` reports that queue
-    /// depth, sampled at `at`.
     fn loads(&self, queued: &[(usize, i32)], at: Instant) -> Arc<LoadSnapshot> {
         let each: Vec<_> = queued
             .iter()
@@ -185,8 +189,6 @@ impl Room {
         self.loads_each(&each)
     }
 
-    /// A snapshot of reports, each a worker, its queue depth and the
-    /// instant of its sample.
     fn loads_each(&self, reports: &[(usize, i32, Instant)]) -> Arc<LoadSnapshot> {
         let reports = reports.iter().map(|&(worker, queued, at)| {
             let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
@@ -196,7 +198,6 @@ impl Room {
         LoadSnapshot::from_loads_for_test(reports.collect())
     }
 
-    /// The room's list is asked first, under `loads`, at `now`.
     fn staffed(&self, loads: &LoadSnapshot, now: Instant) {
         self.staffed_among(None, loads, now);
     }
@@ -209,8 +210,6 @@ impl Room {
         admitted.staffed(&self.load_limits, 0, list, Some(loads), clock, now);
     }
 
-    /// The first load limit as a reader is told it: its use, its ceiling
-    /// and the workers it counts.
     fn first(&self) -> (f64, f64, u32) {
         let mut first = None;
         self.admitted.uses(|load_limit| {
@@ -223,7 +222,6 @@ impl Room {
         first.expect("a load limit of a model that was asked")
     }
 
-    /// One pick of `part` for `worker`, kept under the seed `seed`, as a placing call records it.
     fn pick(&self, seed: u64, worker: usize, part: Part) -> bool {
         let target = Target {
             id: self.ids[worker],
@@ -234,8 +232,6 @@ impl Room {
             .record(Key::Seed(seed), load_limits, part, FIRST, &target)
     }
 
-    /// One send of `tokens` tokens to `worker`, told to `tally` and then
-    /// to the load limits, as the engine tells a dispatch.
     fn send(&self, tally: &DispatchCredit, worker: usize, tokens: u32, at: Instant) {
         let lease = Lease {
             issued_micros: self.clock.micros(at),
@@ -254,10 +250,6 @@ impl Room {
         self.admitted.sent(self.ids[worker], 0, part);
     }
 
-    /// One send of `tokens` tokens to `worker` that no count of sends
-    /// takes, told to the admissions' own count and then to the load limits, as
-    /// the engine tells the dispatch of a pick its sessions rule keeps
-    /// from the profile.
     fn send_untold(&self, worker: usize, tokens: u32, at: Instant) {
         let lease = Lease {
             issued_micros: self.clock.micros(at),
@@ -278,8 +270,6 @@ impl Room {
     }
 }
 
-/// A room of one load limit over `terms` that reads `tally`, its side's
-/// count of sends, and the admissions' own count beside it.
 fn keeping(
     terms: &[(CostTerm, f64)],
     capacity: f64,
@@ -296,7 +286,6 @@ fn keeping(
     room_of(rules, workers)
 }
 
-/// A request of `priority` at its call's first decision.
 fn request(priority: i32) -> RequestFacts<'static> {
     RequestFacts {
         model: MODEL,
@@ -306,11 +295,6 @@ fn request(priority: i32) -> RequestFacts<'static> {
     }
 }
 
-/// The judgment of the request `facts` state under an admission that
-/// keeps no booking, as the step makes it over load limits that count a
-/// worker: the latch alone, which each restate, pick and send sets by the
-/// workers that have room. The answer is counted. `None` for a request the
-/// admission does not hold.
 fn judge(load_limits: &LoadLimits, facts: &RequestFacts<'_>) -> Option<Judged> {
     if !load_limits.holds(facts.priority) || facts.attempt != 0 {
         return None;
@@ -334,8 +318,6 @@ fn a_load_limit_tells_its_workers_together_and_a_report_restates_its_own_workers
         (3.0, 8.0, 2),
         "what the two workers hold together, and two capacities"
     );
-    // The second worker's report is the one it was told: its part stands
-    // though the snapshot states another depth under the same sample.
     let later = start + Duration::from_secs(1);
     let next = room.loads_each(&[(0, 5, later), (1, 9, start)]);
     room.admitted.reported(&next, &room.clock, later);
@@ -364,7 +346,6 @@ fn a_worker_is_overloaded_at_its_limit_and_has_room_again_at_its_reopen_mark() {
     );
 }
 
-/// A limit of 100 clears at 29 under a mark of 29 percent, and at 99 under one of 100 percent.
 #[test]
 fn a_crossed_load_limit_is_back_at_its_mark_and_under_its_ceiling() {
     for (reopen, stays, back) in [(29_u8, 30, 29), (100, 100, 99)] {
@@ -442,7 +423,6 @@ fn a_use_within_the_slack_of_a_bound_is_at_it() {
     assert!(super::fits(large + 1.0, 1.0, large) && !super::fits(large + 2.0, 1.0, large));
 }
 
-/// In ten-thousandths both sides are whole, for 1 to 512 workers and one request either side.
 #[test]
 fn the_tests_of_a_bound_read_sums_and_weighted_uses_as_whole_numbers_do() {
     for limit in 1..=400_u32 {
@@ -568,10 +548,8 @@ fn a_send_counts_at_once_and_ends_at_the_report_that_states_it() {
         151.0,
         "one request and 300 tokens, with no restate"
     );
-    // The upkeep reads the send in the tally: it is counted once.
     room.admitted.swept(&room.clock, sent);
     assert_eq!(room.first().0, 151.0, "counted once behind a restate");
-    // A report sampled behind the send states it: the tally lets it go.
     let reported = sent + Duration::from_secs(1);
     let loads = room.loads(&[(0, 0)], reported);
     room.admitted.reported(&loads, &room.clock, reported);
@@ -635,8 +613,6 @@ fn a_request_of_a_held_band_is_judged_and_any_other_reads_its_band_alone() {
 
 #[test]
 fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
-    // One worker under a load limit of 1000 tokens: what was sent ahead,
-    // the part's tokens, and whether the request passes.
     let table = [
         (0, 499, true),
         (0, 5000, true),
@@ -646,8 +622,6 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
         (1000, 1, false),
     ];
     for (sent, tokens, passes) in table {
-        // The three ways: a turn that is given back, the latch alone, a
-        // look.
         let judged = |way: u8| {
             let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
             let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
@@ -827,8 +801,6 @@ fn a_pool_is_the_workers_of_its_lists_that_stand() {
     room.ids.truncate(2);
     room.staffed(&loads, start);
     assert_eq!(room.first().2, 2);
-    // The next list holds one worker of the first and one more. While
-    // both lists stand the pool is their union.
     let first = std::mem::replace(&mut room.workers, next);
     room.ids = room
         .workers
@@ -841,13 +813,11 @@ fn a_pool_is_the_workers_of_its_lists_that_stand() {
         (3.0, 12.0, 3),
         "three workers, the first one's report kept"
     );
-    // The first list falls: its worker that no list names leaves.
     drop(first);
     room.admitted.swept(&room.clock, start);
     assert_eq!(room.first(), (2.0, 8.0, 2));
 }
 
-/// A worker object of `ranks` ranks at `url`, or of the one rank `rank`.
 fn ranked(url: &str, rank: Option<usize>, ranks: Option<usize>) -> Arc<dyn Worker> {
     let mut spec = WorkerSpec::new(url.to_owned());
     (spec.dp_rank, spec.dp_size) = (rank, ranks);
@@ -858,11 +828,6 @@ fn ranked(url: &str, rank: Option<usize>, ranks: Option<usize>) -> Arc<dyn Worke
     Arc::new(worker)
 }
 
-/// A worker object is known by its address and its first rank, as a count
-/// of sends names its rows. Two objects of one address, a rank each, are
-/// two members of a pool: each brings its limit, and a send to either
-/// rank stays counted behind a restate. An object that stands for several
-/// ranks is one member, whichever of its ranks a send names.
 #[test]
 fn a_worker_object_is_known_by_its_address_and_its_first_rank() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -946,14 +911,11 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
         [("batch".to_owned(), 1)],
         "the name stands"
     );
-    // The two engines count into the same cells: a request judged under
-    // the standing one behind the call is in the later one's count.
     assert_eq!(
         judge(&standing.load_limits, &request(-100)),
         Some(Judged::Passed)
     );
     assert_eq!(passed(&later.admitted), [("batch".to_owned(), 2)]);
-    // A name that left starts at zero where it comes back.
     let mut other = Admitted::new(1, 0);
     other.admit("other", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
     other.succeed(&later.admitted);
@@ -963,13 +925,6 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
     assert_eq!(passed(&back), [("batch".to_owned(), 0)]);
 }
 
-/// An admission's tickets as a scrape reads them. Each end is counted
-/// under the request's band, and its wait in the first bucket whose bound
-/// it does not pass: a wait at a bound is under it, and one past the last
-/// bound is behind them all. A band the range can hold is told at zero. A
-/// band it cannot hold is told once a ticket of it was counted, so the
-/// waits told are as many as the ends told. A later engine that keeps the
-/// name reads the same cells.
 #[test]
 fn an_admissions_tickets_are_told_by_band_and_by_end_with_their_waits() {
     let rules = || vec![load_limit(&[(QUEUED, 1.0)], 2.0, None)];
@@ -1023,10 +978,6 @@ fn an_admissions_tickets_are_told_by_band_and_by_end_with_their_waits() {
     assert_eq!(told(&later.admitted), all, "the name stands");
 }
 
-/// A ticket that a document holds no more is counted under its
-/// admission's name, where an admission of that name is on: under
-/// `count-only` too, since a name keeps its counts through a push that ends
-/// a hold. A name no admission bears counts nothing.
 #[test]
 fn a_ticket_the_document_holds_no_more_counts_under_its_admissions_name() {
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 2.0, None)], 1);
@@ -1041,15 +992,11 @@ fn a_ticket_the_document_holds_no_more_counts_under_its_admissions_name() {
         let name = tickets.admission.to_owned();
         told.push((name, tickets.ended[3], tickets.waits, tickets.waited_micros));
     });
-    // Two seconds stand under the bound of five.
     let waits = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
     let turn = Some((Some(-100), [1, 0, 0, 0, 0, 0]));
     assert_eq!(told, [(batch.to_owned(), turn, waits, 2_000_000)]);
 }
 
-/// A worker that registers again at its address is a new object under the
-/// same key. The list asked last holds the object that stands: the load limit
-/// counts that one, and not the one that left.
 #[test]
 fn a_worker_registered_again_at_its_address_is_counted_by_its_new_object() {
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)], 1);
@@ -1057,8 +1004,6 @@ fn a_worker_registered_again_at_its_address_is_counted_by_its_new_object() {
     let loads = room.loads(&[(0, 2)], start);
     room.staffed(&loads, start);
     assert_eq!(room.first(), (2.0, 10.0, 1));
-    // The object leaves its registry, and a new one takes its address:
-    // the next list holds the new one under the same key.
     room.workers[0].set_status(WorkerStatus::NotReady);
     let again = list(0, 1);
     let (admitted, load_limits) = (&room.admitted, &room.load_limits);
@@ -1073,19 +1018,11 @@ fn a_worker_registered_again_at_its_address_is_counted_by_its_new_object() {
     assert_eq!(room.first(), (2.0, 10.0, 1), "the object that stands");
 }
 
-/// The list of the object that left may be asked first behind the list of
-/// the one that took its address: a request was lent it ahead of the
-/// change. The entry holds the object of the list asked last only while
-/// that list stands. Once it falls, the upkeep's pass gives the entry the
-/// object that a standing list names, and the load limit counts that one from
-/// its next report on.
 #[test]
 fn a_list_asked_behind_its_successor_holds_its_object_only_while_it_stands() {
     let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)], 1);
     let start = Instant::now();
     let loads = room.loads(&[(0, 2)], start);
-    // The object that left its registry, in the list that request holds,
-    // and the list of the one that took its address, asked first.
     let left = std::mem::replace(&mut room.workers, list(0, 1));
     left[0].set_status(WorkerStatus::NotReady);
     room.staffed(&loads, start);
@@ -1110,17 +1047,12 @@ fn a_list_asked_behind_its_successor_holds_its_object_only_while_it_stands() {
     );
 }
 
-/// Where the bindings of a load limit's admission hold their workers to labels,
-/// a list's first ask enters the workers of its cut and no other: the
-/// load limit sums and counts those. A report and a send of another worker of
-/// the list move nothing.
 #[test]
 fn a_list_asked_under_a_cut_enters_the_workers_of_the_cut_alone() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
     let room = room(vec![load_limit(&terms, 4.0, Some(&tally))], 3);
     let start = Instant::now();
-    // The first and the third worker carry the labels.
     let loads = room.loads(&[(0, 1), (1, 3), (2, 2)], start);
     room.staffed_among(Some(&[0, 2]), &loads, start);
     assert_eq!(room.first(), (3.0, 8.0, 2), "the two of the cut");
@@ -1131,25 +1063,16 @@ fn a_list_asked_under_a_cut_enters_the_workers_of_the_cut_alone() {
     assert_eq!(room.first(), (3.0, 8.0, 2), "the second moves nothing");
     room.send(&tally, 2, 100, later);
     assert_eq!(room.first().0, 4.0, "a send to a worker of the cut");
-    // The upkeep keeps the pool: the cut's two, while the list stands.
     room.admitted.swept(&room.clock, later);
     assert_eq!(room.first(), (4.0, 8.0, 2));
 }
 
-/// Under a cut a standing list keeps each member's place in it beside the
-/// member's key. The pass behind a fallen list gives an entry the object
-/// at that place: its own worker's, and not the object that stands at the
-/// member's place among the cut.
 #[test]
 fn an_entry_takes_the_object_at_its_members_place_in_a_list_under_a_cut() {
     let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)], 3);
     let start = Instant::now();
-    // The second worker stands outside the cut, and reports a depth that
-    // no member does.
     let loads = room.loads(&[(0, 1), (1, 7), (2, 2)], start);
     let cut = Some(&[0, 2][..]);
-    // The objects that left, in the list a request holds, and the list of
-    // those that took their addresses, asked first.
     let left = std::mem::replace(&mut room.workers, list(0, 3));
     for worker in left.iter() {
         worker.set_status(WorkerStatus::NotReady);
@@ -1166,18 +1089,11 @@ fn an_entry_takes_the_object_at_its_members_place_in_a_list_under_a_cut() {
     assert_eq!(room.first(), (3.0, 20.0, 2), "each member's own object");
 }
 
-/// A standing list names the workers of its cut, and no other object it
-/// holds. A list of another model may still hold the object that left,
-/// outside its own cut: that list keeps no entry on the object. The pass
-/// behind the fall of the list asked last gives the entry the object that
-/// a standing list counts.
 #[test]
 fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
     let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)], 2);
     let start = Instant::now();
     let loads = room.loads(&[(0, 2), (1, 5)], start);
-    // Another model's load limits, under labels that the second worker carries
-    // alone: that model's list holds the first worker outside its cut.
     let other = room
         .admitted
         .load_limits(0, "model-b")
@@ -1202,31 +1118,14 @@ fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
     drop(left);
     admitted.swept(clock, start);
     admitted.reported(&loads, clock, start);
-    // The other model's list stands, and holds the object that left.
     assert_eq!(both.len(), 2);
     assert_eq!(room.first(), (2.0, 10.0, 1), "the object a list counts");
 }
 
 thread_local! {
-    /// What a case runs where two writers of a worker's state may meet:
-    /// between a send's read of its table and its adds, inside a worker's
-    /// restate behind what it states, and inside a turn behind its count.
-    /// It sends or judges inside a restate, takes a turn inside a turn, or
-    /// lets a member leave under a send.
     static BETWEEN: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
-/// Runs the case's step, where one is set. The step is taken out while it
-/// runs, so a send, a restate or a turn of its own runs none.
-///
-/// Four places of the source call it under the test gate:
-/// `Admitted::sent_as`, between the table's read and the adds;
-/// `Held::restate`, between what the restate states of a worker and its
-/// read of what the host put on that worker; `LoadLimits::book`, between
-/// a turn's count and its judgment; and `Tally::shift`, behind each of
-/// its two moves. A case reaches the instant
-/// between two writers by those calls alone. A hook that every build kept
-/// would cost each turn and each send a load and a branch.
 pub(super) fn run_the_set_step() {
     if let Some(mut step) = BETWEEN.with(RefCell::take) {
         step();
@@ -1234,8 +1133,6 @@ pub(super) fn run_the_set_step() {
     }
 }
 
-/// Runs `step` at each place of the source that runs a case's step
-/// ([`run_the_set_step`]) on this thread, until the case takes it back.
 fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
@@ -1243,22 +1140,16 @@ fn between(step: impl FnMut() + 'static) {
 #[test]
 fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A send adds 7 to the load limit.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
     let mut room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 2);
     let start = Instant::now();
     let loads = room.loads(&[(0, 5), (1, 2)], start);
     room.staffed(&loads, start);
     assert_eq!(room.first(), (7.0, 20.0, 2));
-    // The list that held both falls, and no pass has read that yet: the
-    // table of senders names the second worker still.
     let second = room.ids[1];
     let stays: Arc<[Arc<dyn Worker>]> = room.workers[..1].iter().cloned().collect();
     drop(std::mem::replace(&mut room.workers, stays));
     room.ids.truncate(1);
-    // A send to the second worker reads that table. Ahead of its adds the
-    // next list is asked first, so the second worker leaves, and the upkeep
-    // passes.
     let room = Rc::new(room);
     let (inside, mut leaves) = (Rc::clone(&room), Some(loads));
     between(move || {
@@ -1274,8 +1165,6 @@ fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
     };
     room.admitted.sent(second, 0, part);
     drop(BETWEEN.with(RefCell::take));
-    // The send landed on the member that left, which no load limit counts:
-    // nothing of it is told.
     assert_eq!(room.first(), (5.0, 10.0, 1), "no send behind its member");
     room.admitted.swept(&room.clock, start);
     assert_eq!(room.first(), (5.0, 10.0, 1));
@@ -1284,8 +1173,6 @@ fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
 #[test]
 fn a_judgment_inside_a_restate_reads_the_worker_as_it_stood() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // The first load limit reads the queue and this host's sends, and the
-    // second the requests that run.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
     let running = [(CostTerm::Load(LoadField::Running), 1.0)];
     let first = load_limit(&terms, 20.0, Some(&tally));
@@ -1298,8 +1185,6 @@ fn a_judgment_inside_a_restate_reads_the_worker_as_it_stood() {
         LoadSnapshot::from_loads_for_test(vec![(url, report)])
     };
     let start = Instant::now();
-    // The worker stands at the first load limit's mark, and under the
-    // second's.
     room.staffed(&report(20, 12, start), start);
     let member = room
         .admitted
@@ -1312,10 +1197,6 @@ fn a_judgment_inside_a_restate_reads_the_worker_as_it_stood() {
         held,
         "the first, at 20"
     );
-    // The next report lowers the first load limit to 7, under its reopen
-    // mark of 10, and raises the second to its mark of 20. A request is
-    // judged and a look is taken inside the worker's restate under each
-    // load limit: the first load limit states 7 there already.
     let part = Part::of(&request(-100));
     let judged = Rc::new(RefCell::new(Vec::new()));
     let (load_limits, inside) = (Arc::clone(&room.load_limits), Rc::clone(&judged));
@@ -1349,16 +1230,12 @@ fn a_judgment_inside_a_restate_reads_the_worker_as_it_stood() {
 #[test]
 fn a_send_inside_a_restate_is_read_by_it_and_marks_its_worker() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A send adds 8 to the worker's load.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 8.0)];
     let room = Rc::new(room(vec![load_limit(&terms, 20.0, Some(&tally))], 1));
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 12)], start), start);
     let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
     assert_eq!(judge(&room.load_limits, &request(-100)), passed, "12 of 20");
-    // The upkeep's pass runs the step once, inside the worker's restate:
-    // behind the 12 that it states. There a send brings the worker to its
-    // mark, and a request finds it there.
     let (inside, sender, mut steps) = (Rc::clone(&room), Arc::clone(&tally), 0);
     between(move || {
         steps += 1;
@@ -1372,8 +1249,6 @@ fn a_send_inside_a_restate_is_read_by_it_and_marks_its_worker() {
     assert_eq!(room.first(), (20.0, 20.0, 1), "the restate read the send");
     let judged = judge(&room.load_limits, &request(-100));
     assert_eq!(judged, held, "the worker stands at its mark");
-    // A report sampled behind the send states the worker at 12 again: over
-    // the reopen mark of 10.
     let later = start + Duration::from_secs(1);
     let loads = room.loads(&[(0, 12)], later);
     room.admitted.reported(&loads, &room.clock, later);
@@ -1385,8 +1260,6 @@ fn a_send_inside_a_restate_is_read_by_it_and_marks_its_worker() {
 #[test]
 fn a_restate_writes_its_word_over_no_mark_that_a_send_set_inside_it() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A send adds 8 to the worker's load under the first load limit. The
-    // second load limit stands far under its mark.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 8.0)];
     let first = load_limit(&terms, 20.0, Some(&tally));
     let room = Rc::new(room(
@@ -1398,10 +1271,6 @@ fn a_restate_writes_its_word_over_no_mark_that_a_send_set_inside_it() {
     assert_eq!(room.first(), (12.0, 20.0, 1));
     let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
     assert_eq!(judge(&room.load_limits, &request(-100)), passed, "12 of 20");
-    // The upkeep's pass runs the step twice, inside the worker's restate
-    // under each load limit. At the second the first load limit is judged
-    // already, with no send read, and the worker's word is not written
-    // yet. There a send brings the worker to the first load limit's mark.
     let (inside, sender, mut steps) = (Rc::clone(&room), Arc::clone(&tally), 0);
     between(move || {
         steps += 1;
@@ -1415,8 +1284,6 @@ fn a_restate_writes_its_word_over_no_mark_that_a_send_set_inside_it() {
     assert_eq!(room.first(), (20.0, 20.0, 1), "the send is on the worker");
     let judged = judge(&room.load_limits, &request(-100));
     assert_eq!(judged, held, "the mark stands beside the restate's word");
-    // A report sampled behind the send states the worker at 12 again: over
-    // the reopen mark of 10.
     let later = start + Duration::from_secs(1);
     let loads = room.loads(&[(0, 12)], later);
     room.admitted.reported(&loads, &room.clock, later);
@@ -1444,7 +1311,6 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
         judge(&room.load_limits, &request(-100)),
         Some(Judged::Passed)
     );
-    // The worker's next report reads its load at its mark.
     let later = start + Duration::from_secs(1);
     let loads = room.loads(&[(0, 4)], later);
     room.admitted.reported(&loads, &room.clock, later);
@@ -1475,7 +1341,6 @@ fn a_request_that_finds_its_pool_emptied_has_no_room() {
         .admitted
         .member_of(&room.load_limits, 0, (room.ids[0], 0))
         .expect("the worker is a member of its pool");
-    // The worker is not ready: its restate counts it no more.
     room.workers[0].set_status(WorkerStatus::NotReady);
     room.admitted.swept(&room.clock, start);
     assert_eq!(member.load.over.load(Relaxed), super::NOT_READY);
@@ -1518,7 +1383,6 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_takes_no_turn() {
     assert_eq!(out(), 1, "its turn is out");
     room.load_limits.unbook(FIRST);
     assert_eq!(out(), 0, "the turn ended");
-    // The worker's next report reads its load at its mark.
     let later = start + Duration::from_secs(1);
     let loads = room.loads(&[(0, 4)], later);
     room.admitted.reported(&loads, &room.clock, later);
@@ -1544,7 +1408,6 @@ fn a_request_that_finds_its_pool_emptied_takes_no_turn() {
     let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
     assert!(room.load_limits.book(part, FIRST), "under both marks");
     room.load_limits.unbook(FIRST);
-    // The worker is not ready: neither load limit counts it.
     room.workers[0].set_status(WorkerStatus::NotReady);
     room.admitted.swept(&room.clock, start);
     assert!(!room.load_limits.book(part, FIRST), "nobody is counted");
@@ -1557,8 +1420,6 @@ fn a_request_that_finds_its_pool_emptied_takes_no_turn() {
 #[test]
 fn two_turns_asked_at_once_take_the_one_worker_with_room_once() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A request adds 7 to a worker's load. The first worker stands at 5 of
-    // 10, and the second at its mark.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
     let room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 2);
     let start = Instant::now();
@@ -1569,8 +1430,6 @@ fn two_turns_asked_at_once_take_the_one_worker_with_room_once() {
     assert_eq!((free(), out()), (1, 0), "one worker has room");
     assert!(room.load_limits.open());
     let part = Part::of(&request(-100));
-    // A second request asks its turn inside the first one's, behind the
-    // first one's count.
     let booked = Rc::new(RefCell::new(Vec::new()));
     let (load_limits, inside) = (Arc::clone(&room.load_limits), Rc::clone(&booked));
     between(move || inside.borrow_mut().push(load_limits.book(part, FIRST)));
@@ -1601,7 +1460,6 @@ fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
     assert_eq!(room.first(), (2.0, 8.0, 2));
     assert!(!room.load_limits.unstaffed() && !room.load_limits.unlisted());
 
-    // The host holds the next list, and no request asked it yet.
     let next = list(2, 2);
     drop(std::mem::replace(&mut room.workers, Arc::clone(&next)));
     room.admitted.swept(&room.clock, start);
@@ -1612,13 +1470,11 @@ fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
     room.admitted.swept(&room.clock, start);
     assert!(room.load_limits.unlisted(), "and again by the next pass");
 
-    // The next list is asked: its workers stand in the pool.
     room.ids = next.iter().map(|worker| worker_id(&**worker)).collect();
     room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
     assert_eq!(room.first(), (2.0, 8.0, 2));
     assert!(!room.load_limits.unstaffed() && !room.load_limits.unlisted());
 
-    // A list that stands empty: the pool holds no worker at all.
     let empty = list(4, 0);
     drop(std::mem::replace(&mut room.workers, Arc::clone(&empty)));
     drop(next);
@@ -1627,8 +1483,6 @@ fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
     assert!(room.load_limits.unstaffed(), "its list stands empty");
     assert!(!room.load_limits.unlisted());
 
-    // That list falls too. The pool holds no worker still, by the count
-    // its last list left, whether the word that none stands was taken.
     drop(empty);
     drop(std::mem::replace(&mut room.workers, list(6, 2)));
     room.admitted.swept(&room.clock, start);
@@ -1657,13 +1511,11 @@ fn load_limits_no_request_asked_say_once_a_pass_that_no_list_stands() {
     room.admitted.swept(&room.clock, start);
     assert!(room.load_limits.unlisted(), "and again by the next pass");
 
-    // The list is asked: its workers stand in the pool.
     room.admitted.swept(&room.clock, start);
     room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
     assert_eq!(room.first(), (2.0, 8.0, 2));
     assert!(!room.load_limits.unstaffed() && !room.load_limits.unlisted());
 
-    // A second load limit reads the other pool, which no request asks.
     let other = LoadLimitRule {
         pool: 1,
         ..queued_and_sent(4.0)
@@ -1682,11 +1534,6 @@ fn load_limits_no_request_asked_say_once_a_pass_that_no_list_stands() {
     );
 }
 
-/// A send that no count of sends takes, of a pick its sessions rule keeps
-/// from the profile, is in its load limit from its dispatch on and behind each
-/// restate: the admissions' own count states it there. It stands beside a
-/// send its side's count holds, in one sum. A report sampled behind the
-/// two ends both.
 #[test]
 fn a_send_kept_from_its_profile_counts_until_the_report_that_states_it() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -1703,32 +1550,21 @@ fn a_send_kept_from_its_profile_counts_until_the_report_that_states_it() {
     );
     let facts = RequestFacts::default();
     assert!(!tally.pass(&facts).holds_any(), "no count of sends took it");
-    // Each restate reads the send in the admissions' own count: once.
     room.admitted.swept(&room.clock, sent);
     assert_eq!(room.first().0, 151.0, "behind a restate");
     room.admitted
         .swept(&room.clock, sent + Duration::from_millis(500));
     assert_eq!(room.first().0, 151.0, "and behind the next");
-    // A send its stages hear stands beside it, in its side's count.
     room.send(&tally, 0, 100, sent);
     room.admitted
         .swept(&room.clock, sent + Duration::from_millis(600));
     assert_eq!(room.first().0, 202.0, "the two counts, one sum");
-    // A report sampled behind both states them: each count lets go.
     let reported = sent + Duration::from_secs(1);
     let loads = room.loads(&[(0, 0)], reported);
     room.admitted.reported(&loads, &room.clock, reported);
     assert_eq!(room.first().0, 0.0, "ended by the report");
 }
 
-/// A later engine goes on from the admissions' own count of sends: a send
-/// the standing engine counted there is in the later one's load limit at its
-/// first restate. So under the same two settings, by the standing count's
-/// entries, and under two others, by a copy of the sends that stand. The
-/// step is the own counts' ([`Admitted::succeed_untold`]), which an
-/// engine runs with its rule for a count's ends: here with none, as
-/// under a document that states no load limit. The cases of a push hold that
-/// rule (`engine::in_process::admitted::tests::ended`).
 #[test]
 fn a_later_engine_goes_on_from_the_admissions_own_count_of_sends() {
     let terms = [(CostTerm::SentRequests, 1.0)];
@@ -1752,8 +1588,6 @@ fn a_later_engine_goes_on_from_the_admissions_own_count_of_sends() {
     }
 }
 
-/// One kept send to the first worker of `room` at `at`, told as
-/// [`Room::send_untold`] tells one, and its lease: an end names it.
 fn kept_send(room: &Room, at: Instant) -> Lease {
     let lease = Lease {
         issued_micros: room.clock.micros(at),
@@ -1773,11 +1607,6 @@ fn kept_send(room: &Room, at: Instant) -> Lease {
     lease
 }
 
-/// A kept send told to the standing admissions behind the take-over, as
-/// its worker's first, lands in the entries both own counts read: the
-/// later count follows the standing one under the same two settings. So
-/// the later load limit reads it beside a send of its own, and the end of the
-/// early send, told to the later admissions, finds its row.
 #[test]
 fn a_kept_send_told_to_the_standing_engine_behind_the_take_over_ends_in_its_own_row() {
     let terms = [(CostTerm::SentRequests, 1.0)];
@@ -1799,11 +1628,6 @@ fn a_kept_send_told_to_the_standing_engine_behind_the_take_over_ends_in_its_own_
     assert_eq!(later.first().0, 1.0, "the early send's end finds its row");
 }
 
-/// A second push under the same two settings: the next own count follows
-/// the count its standing one follows, so the three read one set of
-/// entries and no chain of followers grows. A push's second run finds
-/// the count as the first left it. A count under two other settings takes
-/// its copy of the count the standing one follows.
 #[test]
 fn an_own_count_follows_the_count_its_standing_one_follows() {
     let terms = [(CostTerm::SentRequests, 1.0)];
@@ -1811,7 +1635,6 @@ fn an_own_count_follows_the_count_its_standing_one_follows() {
     let plain = SentSettings::default();
     let rooms = [(); 3].map(|()| keeping(&terms, 4.0, &own(plain), 1));
     for at in [1, 2] {
-        // Both runs of a push.
         for _ in 0..2 {
             let stood = Some(&rooms[at - 1].admitted);
             rooms[at].admitted.succeed_untold(stood, |_, _| {});
@@ -1839,9 +1662,6 @@ fn an_own_count_follows_the_count_its_standing_one_follows() {
     assert_eq!(last.first().0, 0.0, "and its end, told to the last");
 }
 
-/// A worker that leaves takes its sends out of the admissions' own count,
-/// as out of a count of sends: that count hears the change of membership,
-/// and the load limit's next restate reads the worker's row empty.
 #[test]
 fn a_worker_that_leaves_takes_its_sends_out_of_the_admissions_own_count() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -1868,8 +1688,6 @@ fn an_encoder_limit_never_holds_a_ticket() {
     let room = room(vec![queued_and_sent(4.0), encoders], 2);
     let start = Instant::now();
     let part = Part::of(&request(-100));
-    // A snapshot: each prefill reports one request, and each encoder of
-    // `encoders` what is stated beside it.
     let reports = |encoders: &[(&Arc<dyn Worker>, i32)]| {
         let stated = |url: &str, queued: i32| {
             let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
@@ -1881,7 +1699,6 @@ fn an_encoder_limit_never_holds_a_ticket() {
         let encoders = encoders.map(|(worker, queued)| stated(worker.url(), *queued));
         LoadSnapshot::from_loads_for_test(prefills.chain(encoders).collect())
     };
-    // A list of the encoders is asked first, under `loads`.
     let asked = |list: &Arc<[Arc<dyn Worker>]>, loads: &LoadSnapshot| {
         let ids: Vec<WorkerId> = list.iter().map(|worker| worker_id(&**worker)).collect();
         let (admitted, clock, pool) = (&room.admitted, &room.clock, LoadLimits::ENCODERS);
@@ -1914,15 +1731,12 @@ fn an_encoder_limit_never_holds_a_ticket() {
     asked(&one, &reports(&[(&one[0], 4)]));
     closes_nothing("a report-only limit cannot hold a ticket");
 
-    // No list of the encoders stands: the encoder's word went with the list.
     drop((empty, one));
     room.admitted.swept(&room.clock, start);
     closes_nothing("between two lists of the encoders");
     room.admitted.swept(&room.clock, start);
     closes_nothing("and at each later pass");
 
-    // The next list's encoder reports three: over the reopen mark of two,
-    // and under the limit of four.
     let next = list(20, 1);
     asked(&next, &reports(&[(&next[0], 3)]));
     assert!(
@@ -1931,11 +1745,6 @@ fn an_encoder_limit_never_holds_a_ticket() {
     );
 }
 
-/// A worker that leaves its host is among the workers a pool took no more:
-/// the one that is removed, the one that is replaced, and each one that a
-/// snapshot of the standing ids leaves out. The set takes a new number
-/// where a pool takes a worker, and keeps its number where one leaves: a
-/// worker that leaves turns no list's kept no into a yes.
 #[test]
 fn a_worker_that_leaves_is_among_the_workers_a_pool_took_no_more() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -1962,11 +1771,6 @@ fn a_worker_that_leaves_is_among_the_workers_a_pool_took_no_more() {
     assert_eq!(room.admitted.listed_born(), took, "nobody was taken since");
 }
 
-/// Whether `admitted` hears each of `changes` within `wait` while this
-/// thread holds the restates' lock. A second thread tells them, and ends
-/// inside the wait only where none of them asks that lock. The lock is
-/// given back ahead of the join: a change that asks it ends behind the
-/// wait, and hangs no case.
 fn heard_under_the_lock(admitted: &Admitted, changes: &[Membership<'_>], wait: Duration) -> bool {
     thread::scope(|scope| {
         let held = admitted.kept.lock();
@@ -1985,10 +1789,6 @@ fn heard_under_the_lock(admitted: &Admitted, changes: &[Membership<'_>], wait: D
     })
 }
 
-/// A change that can take no worker from the set asks no lock: a snapshot
-/// and a removed id while no pool took a list, each kind that names no
-/// leaver, and a removed or replaced id that no pool took. A listed worker
-/// that leaves is written under the lock, as every write of the set is.
 #[test]
 fn a_change_that_takes_no_listed_worker_asks_no_lock() {
     const LONG: Duration = Duration::from_secs(5);
@@ -2025,10 +1825,6 @@ fn a_change_that_takes_no_listed_worker_asks_no_lock() {
     assert!(!admitted.lists_one(&ids[..1]), "and is written behind it");
 }
 
-/// A snapshot keeps each listed worker it names, in whatever order it
-/// names them and beside ids that no pool took, and each listed worker it
-/// leaves out leaves the set: the set is tested against a sorted copy of
-/// the snapshot's ids.
 #[test]
 fn a_snapshot_in_any_order_keeps_the_listed_workers_it_names() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -2039,14 +1835,12 @@ fn a_snapshot_in_any_order_keeps_the_listed_workers_it_names() {
     room.staffed(&room.loads(&[(0, 0)], start), start);
     assert_eq!(listed(), [true; 6], "the pool's first list");
     let took = room.admitted.listed_born();
-    // Every listed worker and two ids that no pool took, the greatest id
-    // first: an order that a search of ascending ids misses.
+    // The greatest id comes first, an order that a search of ascending ids misses.
     let mut all = room.ids.clone();
     all.extend([WorkerId(0), WorkerId(u64::MAX)]);
     all.sort_unstable_by_key(|id| Reverse(id.0));
     room.admitted.membership(&Membership::Snapshot(&all));
     assert_eq!(listed(), [true; 6], "each listed worker is named");
-    // Three of them beside a stranger, in no order.
     let some = [room.ids[4], WorkerId(9_001), room.ids[0], room.ids[2]];
     room.admitted.membership(&Membership::Snapshot(&some));
     assert_eq!(listed(), [true, false, true, false, true, false]);
@@ -2210,7 +2004,6 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
     );
     admitted.reported(&initial, &clock, now);
 
-    // Push a single worker's load past its ceiling and reset read counters before intake.
     let later = now + Duration::from_millis(10);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(6), later);
     monitor.flush_pushed_for_test();
@@ -2230,7 +2023,6 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
         "unchanged workers must not be re-read on a single-worker load publish"
     );
 
-    // Coalesced snapshots within the delta window read only the workers changed across them.
     let t2 = later + Duration::from_millis(10);
     for idx in [2, 3, 4] {
         monitor.apply_pushed_load(&workers[idx], 0, &QueuedSample(6), t2);
@@ -2256,7 +2048,6 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
         "coalesced publish must skip unchanged workers"
     );
 
-    // Skipping past the delta window falls back to a full scan and applies every change.
     let t3 = t2 + Duration::from_millis(10);
     monitor.apply_pushed_load(&workers[1], 0, &QueuedSample(1), t3);
     monitor.flush_pushed_for_test();
@@ -2381,7 +2172,6 @@ async fn a_worker_restored_by_a_sweep_reads_its_report_at_the_next_unrelated_pub
         Some(true)
     );
 
-    // An older list naming a1 wins until it drops and a sweep restores a2 without reading a snapshot.
     let t1 = t0 + Duration::from_millis(10);
     let old_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a1)]);
     let old_ids = [worker_id(&*a1)];
@@ -2396,7 +2186,6 @@ async fn a_worker_restored_by_a_sweep_reads_its_report_at_the_next_unrelated_pub
     drop(old_list);
     admitted.swept(&clock, t1);
 
-    // The next publish changes only `other`; a2 must still recover its overloaded report.
     let t2 = t1 + Duration::from_millis(10);
     monitor.apply_pushed_load(&other, 0, &QueuedSample(2), t2);
     monitor.flush_pushed_for_test();
@@ -2495,7 +2284,6 @@ async fn joining_an_empty_or_new_list_does_not_rebuild_existing_workers_url_inde
         "joining a new list must not rebuild the URL index for existing workers"
     );
 
-    // Incremental publication after incremental joins still routes updates via `by_url`.
     admitted.reported(&initial, &clock, now);
     let later = now + Duration::from_millis(10);
     monitor.apply_pushed_load(&extra, 0, &QueuedSample(6), later);
@@ -2557,7 +2345,6 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
     admitted.staffed(&lim1, 0, (&list, &ids, None), Some(&s0), &clock, t0);
     admitted.reported(&s0, &clock, t0);
 
-    // Flip worker health between the first and second membership during restate.
     let t1 = t0 + Duration::from_millis(10);
     monitor.apply_pushed_load(&worker, 0, &QueuedSample(2), t1);
     monitor.flush_pushed_for_test();
@@ -2573,7 +2360,6 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
     admitted.reported(&s1, &clock, t1);
     BETWEEN.with(|slot| *slot.borrow_mut() = None);
 
-    // A report-only sweep must reconcile every membership to NotReady.
     admitted.swept(&clock, t1 + Duration::from_secs(1));
     let m0 = admitted
         .member_of(&lim0, 0, (ids[0], 0))
@@ -2594,7 +2380,7 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
+async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_sweep() {
     use std::sync::atomic::AtomicUsize;
 
     const EXISTING: usize = 16;
@@ -2661,9 +2447,15 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
         empty_reads, 0,
         "joining an empty list after a pool drops must not read departing workers' URLs"
     );
+    assert_eq!(
+        admitted.kept.lock().by_url.len(),
+        0,
+        "the join's pass must drop the index entries of the keys it retires"
+    );
+    assert!(index::index_matches_bindings(&admitted));
 
-    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune departed entries
-    // and the old deadline while keeping worker 0's current binding and deadline.
+    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune the old
+    // deadline while keeping worker 0's current binding and deadline.
     let t1 = t0 + Duration::from_secs(1);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t1);
     monitor.flush_pushed_for_test();
@@ -2682,13 +2474,14 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     admitted.swept(&clock, t2);
     {
         let kept = admitted.kept.lock();
-        assert_eq!(kept.by_url.len(), 1, "sweep must prune departed URLs");
+        assert_eq!(kept.by_url.len(), 1, "only the rejoined worker is indexed");
         assert_eq!(
             kept.expiries.len(),
             1,
             "sweep must prune departed and superseded deadlines"
         );
     }
+    assert!(index::index_matches_bindings(&admitted));
 
     let restates_0 = admitted
         .member_of(&lim_a, 0, (ids_a[0], 0))
@@ -2752,7 +2545,6 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     let departed_reads: usize = reads[1..].iter().map(|c| c.load(Relaxed)).sum();
     assert_eq!(departed_reads, 0);
 
-    // A stale expiry from an earlier departure that fires before a sweep must skip the rejoined worker.
     let t5 = t4 + Duration::from_millis(10);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t5);
     monitor.flush_pushed_for_test();
@@ -2854,7 +2646,6 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
     admitted.reported(&s0, &clock, t0);
 
-    // Retire the pool via an empty join without sweeping.
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
     admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
@@ -2864,7 +2655,6 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
         "retiring the only pool must not leave retired deadlines in valid_through"
     );
 
-    // Rejoin the pool with later deadlines before any sweep.
     let t1 = t0 + Duration::from_secs(1);
     for worker in &workers {
         monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t1);
@@ -2881,8 +2671,6 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
         t1,
     );
 
-    // At the retired pool's deadline, valid_through must already stand at the live deadline so
-    // refresh returns on the atomic check without popping the retired entries under `kept`.
     let t_old = t0 + MAX_AGE + Duration::from_millis(1);
     assert!(
         admitted.valid_through.load(Relaxed) > clock.micros(t_old),
@@ -2895,7 +2683,6 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
         "refresh at a retired deadline must not run restate_expired or pop obsolete entries"
     );
 
-    // An incremental background publish before the sweep must also keep valid_through live.
     let t2 = t1 + MAX_AGE + Duration::from_secs(1);
     for worker in &workers {
         monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t2);
@@ -3219,7 +3006,6 @@ async fn mixed_age_signal_expiry_does_not_grow_expiries_during_refresh() {
     assert_eq!(counts(&admitted), [16, 16, 1]);
     assert_eq!(admitted.kept.lock().expiries.len(), FLEET + 1);
 
-    // Phase 1: signal expiry during request refresh must not grow expiries; background publish promotes.
     let t1 = t0 + SIGNAL_AGE + Duration::from_millis(1);
     admitted.refresh(&clock, t1);
     assert_eq!(counts(&admitted), [16, 0, 1]);
@@ -3268,7 +3054,6 @@ async fn mixed_age_signal_expiry_does_not_grow_expiries_during_refresh() {
         "promoted report deadline must fire on incremental publication"
     );
 
-    // Phase 2: sweep before any publication must also promote successor deadlines.
     let t2 = t_exp + Duration::from_secs(1);
     for worker in &fleet {
         monitor.apply_pushed_load(worker, 0, &SignalSample(1, 2.0), t2);

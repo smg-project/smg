@@ -1,33 +1,23 @@
-//! Resolved per-worker resilience configuration.
-//!
-//! Merges router-level defaults with per-worker overrides from `ResilienceUpdate`. Created at
-//! worker construction time and immutable after that.
-
 use std::{collections::HashSet, time::Duration};
 
 use crate::{
     health::circuit_breaker::CircuitBreakerConfig, settings::RetryConfig, worker::ResilienceUpdate,
 };
 
-/// Default retryable HTTP status codes.
 pub const DEFAULT_RETRYABLE_STATUS_CODES: &[u16] = &[408, 429, 500, 502, 503, 504];
 
-/// Default capacity-pushback status codes: retried elsewhere but recorded as neither success nor
-/// failure by the circuit breaker. 429 is unambiguous backpressure; 503 stays a fault by default
-/// (indistinguishable from an outage) and can be added per worker for backends that use it as
-/// pushback.
+/// Retried elsewhere but recorded as neither success nor failure by the circuit breaker; 503 stays
+/// a fault by default, indistinguishable from an outage.
 pub const DEFAULT_CAPACITY_STATUS_CODES: &[u16] = &[429];
 
 /// Resilience configuration for a worker: `RouterConfig` defaults merged with
-/// `WorkerSpec.resilience` overrides. Immutable after construction.
+/// `WorkerSpec.resilience` overrides.
 #[derive(Debug, Clone)]
 pub struct ResolvedResilience {
     pub retry: RetryConfig,
     pub retry_enabled: bool,
     pub circuit_breaker_enabled: bool,
     pub retryable_status_codes: HashSet<u16>,
-    /// Statuses treated as capacity pushback: retryable, but excluded from circuit-breaker
-    /// accounting entirely.
     pub capacity_status_codes: HashSet<u16>,
 }
 
@@ -44,21 +34,16 @@ impl Default for ResolvedResilience {
 }
 
 impl ResolvedResilience {
-    /// Whether `status` is in `retryable_status_codes`.
     pub(crate) fn is_retryable_status(&self, status: u16) -> bool {
         self.retryable_status_codes.contains(&status)
     }
 
-    /// Whether `status` is in `capacity_status_codes`.
     pub(crate) fn is_capacity_status(&self, status: u16) -> bool {
         self.capacity_status_codes.contains(&status)
     }
 }
 
-/// The two status sets of a [`ResolvedResilience`] as bit tables of the codes below 1024, made
-/// with the worker that keeps them: a question of the outcome record tests a bit where a set
-/// hashes the code. A code from 1024 up has no bit and is asked of its set. Workers whose tables
-/// are those of the default sets share one static pair; other workers keep theirs in a box.
+/// Bit tables of the codes below 1024; a code from 1024 up has no bit and is asked of its set.
 #[derive(Clone, Debug)]
 pub(crate) struct StatusTables(Option<Box<Tables>>);
 
@@ -68,7 +53,6 @@ struct Tables {
     capacity: [u64; 16],
 }
 
-/// The tables of the default sets, made at compile time.
 static DEFAULT_TABLES: Tables = Tables {
     retryable: table_of(DEFAULT_RETRYABLE_STATUS_CODES),
     capacity: table_of(DEFAULT_CAPACITY_STATUS_CODES),
@@ -87,12 +71,10 @@ impl StatusTables {
         self.0.as_deref().unwrap_or(&DEFAULT_TABLES)
     }
 
-    /// Whether `status` is retryable; `None` for a code past the tables.
     pub(crate) fn is_retryable(&self, status: u16) -> Option<bool> {
         bit(&self.tables().retryable, status)
     }
 
-    /// Whether `status` is capacity pushback; `None` for a code past the tables.
     pub(crate) fn is_capacity(&self, status: u16) -> Option<bool> {
         bit(&self.tables().capacity, status)
     }
@@ -114,7 +96,6 @@ fn set_table(codes: &HashSet<u16>) -> [u64; 16] {
         .fold([0; 16], |table, &code| with_bit(table, code))
 }
 
-/// `table` with the bit of `code` set; a code from 1024 up has none.
 const fn with_bit(mut table: [u64; 16], code: u16) -> [u64; 16] {
     let word = (code / 64) as usize;
     if word < table.len() {
@@ -129,7 +110,8 @@ fn bit(table: &[u64; 16], code: u16) -> Option<bool> {
         .map(|word| (word >> (code % 64)) & 1 == 1)
 }
 
-/// Resolve per-worker resilience config by merging router defaults with worker overrides.
+/// Merge the router's retry and circuit-breaker defaults with a worker's overrides into its
+/// resilience and circuit-breaker configs.
 pub fn resolve_resilience(
     base_retry: &RetryConfig,
     base_cb: &CircuitBreakerConfig,
@@ -174,7 +156,6 @@ pub fn resolve_resilience(
             .unwrap_or(base_cb.window_duration),
     };
 
-    // A per-worker flag overrides the router-level one.
     let retry_enabled = overrides
         .disable_retry
         .map(|d| !d)
@@ -185,14 +166,9 @@ pub fn resolve_resilience(
         .map(|d| !d)
         .unwrap_or(base_cb_enabled);
 
-    // Both sets replace their defaults wholesale; the capacity set is deliberately not unioned
-    // into the retryable one. Retryability is not decided here: every retry path goes through
-    // `routers::common::retry::is_retryable_status`, a router-global rule that always covers
-    // 429, so a partial override cannot make capacity pushback non-retryable.
-    // `retryable_status_codes` is read only for circuit-breaker failure classification, in
-    // `Worker::record_outcome` (capacity codes return early above it) and
-    // `Worker::is_breaker_failure` (capacity codes are excluded beside it). Merging would add
-    // no behaviour and break the documented replace-the-default contract.
+    // Both sets replace their defaults wholesale; retryability goes through
+    // `routers::common::retry::is_retryable_status`, which always covers 429, so
+    // `retryable_status_codes` only classifies breaker failures.
     let retryable_status_codes = overrides
         .retryable_status_codes
         .as_ref()
@@ -296,7 +272,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Router has retries disabled, but the worker explicitly enables them.
         let (resolved, _) = resolve_resilience(&base_retry, &base_cb, false, true, &overrides);
 
         assert!(resolved.retry_enabled);
@@ -336,8 +311,6 @@ mod tests {
         assert_eq!(cb_config.success_threshold, base_cb.success_threshold);
     }
 
-    /// A worker registered with its breaker disabled gets the threshold the router's flag gives
-    /// every worker, whatever threshold stands beside the flag.
     #[test]
     fn a_worker_with_its_breaker_disabled_keeps_its_circuit_closed() {
         let overrides = ResilienceUpdate {
@@ -366,15 +339,13 @@ mod tests {
         let resolved = ResolvedResilience::default();
         assert!(resolved.capacity_status_codes.contains(&429));
         assert_eq!(resolved.capacity_status_codes.len(), 1);
-        // 503 stays a plain retryable fault by default.
         assert!(!resolved.capacity_status_codes.contains(&503));
         assert!(resolved.retryable_status_codes.contains(&503));
     }
 
     #[test]
     fn capacity_codes_override_replaces_default() {
-        // The override omits the default 429 so this pins replacement, not union: a superset
-        // override would pass either way.
+        // The override omits the default 429 so this pins replacement, not union.
         let overrides = ResilienceUpdate {
             capacity_status_codes: Some(vec![503]),
             ..Default::default()

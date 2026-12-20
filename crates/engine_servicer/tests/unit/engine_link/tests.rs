@@ -20,7 +20,6 @@ async fn a_slot_already_set_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let slot = TokenizerSlot::new();
     let _ = slot.set(None);
-    // Nothing is loaded for a set slot (the directory is not read).
     load_tokenizer_once(&slot, Some(dir.path().to_str().unwrap())).await;
     assert!(matches!(slot.get(), Some(None)));
 }

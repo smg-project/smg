@@ -6,9 +6,6 @@ fn test_manager() -> ApprovalManager {
     ApprovalManager::new(policy_engine, audit_log)
 }
 
-/// The approval parameters of the request `req-1` for `tool_name` on
-/// `server` (the elicitation `elicit-1`), with `message` for the user,
-/// under `hints` and `tenant`.
 fn approval_params<'a>(
     tool_name: &'a str,
     message: &'a str,
@@ -142,9 +139,6 @@ fn test_evict_expired() {
     assert_eq!(manager.pending_count(), 0);
 }
 
-/// With pending approvals that nobody decides and none of them expired, an
-/// eviction reads one head of the creation queue at either size, and every
-/// approval stays.
 #[tokio::test]
 async fn eviction_reads_one_head_at_either_size() {
     let tenant = TenantContext::new("test");
@@ -169,9 +163,6 @@ async fn eviction_reads_one_head_at_either_size() {
     }
 }
 
-/// A decided approval at the head of the creation queue leaves it at the
-/// next eviction, and an expired one leaves the pending map and the queue
-/// there.
 #[tokio::test]
 async fn decided_and_expired_approvals_leave_the_queue() {
     let tenant = TenantContext::new("test");
@@ -207,10 +198,6 @@ async fn decided_and_expired_approvals_leave_the_queue() {
     }
 }
 
-/// A decided approval leaves the creation queue only as its head: behind
-/// one approval that nobody decides the decided ones keep their items and
-/// an eviction reads that one head; once the head is decided, the next
-/// eviction leaves none.
 #[tokio::test]
 async fn decided_approvals_wait_behind_an_undecided_head() {
     let tenant = TenantContext::new("test");
@@ -227,7 +214,6 @@ async fn decided_approvals_wait_behind_an_undecided_head() {
                 .await
                 .unwrap(),
         );
-        // The first approval stays undecided: it is the head.
         if i > 0 {
             manager
                 .resolve("req-1", "server", &elicitation, true, None, &tenant)
@@ -249,10 +235,6 @@ async fn decided_approvals_wait_behind_an_undecided_head() {
     assert_eq!(held.len(), 9);
 }
 
-/// A key that is decided and created again behind an undecided head holds
-/// two items of the queue. Once the head and the older item are expired,
-/// eviction takes them and leaves the later approval under that key
-/// pending.
 #[tokio::test]
 async fn an_expired_item_of_an_older_approval_leaves_the_later_one_pending() {
     let tenant = TenantContext::new("test");
@@ -268,8 +250,6 @@ async fn an_expired_item_of_an_older_approval_leaves_the_later_one_pending() {
                 .await
                 .unwrap(),
         );
-        // The first approval under the second key is decided: its item
-        // stays behind the undecided head.
         if held.len() == 2 {
             manager
                 .resolve("req-1", "server", elicitation, true, None, &tenant)
@@ -281,7 +261,6 @@ async fn an_expired_item_of_an_older_approval_leaves_the_later_one_pending() {
     let again = ApprovalKey::new("req-1", "server", "elicit-again");
     assert_eq!(manager.creation_order.lock().len(), 3);
 
-    // The head and the older item are dated one timeout back: no wait.
     let expired = Instant::now() - DEFAULT_APPROVAL_TIMEOUT;
     manager.pending.get_mut(&head).unwrap().created_at = expired;
     for item in manager.creation_order.lock().iter_mut().take(2) {

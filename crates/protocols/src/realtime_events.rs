@@ -1,12 +1,3 @@
-// OpenAI Realtime API wire-format event types
-// https://platform.openai.com/docs/api-reference/realtime
-//
-// Client-to-server and server-to-client events, sent over WebSocket, WebRTC or SIP.
-//
-// Session configuration types live in `realtime_session`, conversation items in
-// `realtime_conversation`, responses and usage in `realtime_response`, and event type
-// string constants in `event_types`.
-
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -16,10 +7,6 @@ use crate::{
     realtime_session::{RealtimeSessionCreateRequest, RealtimeTranscriptionSessionCreateRequest},
 };
 
-/// A client-to-server event in the OpenAI Realtime API, tagged by `type`.
-///
-/// Large payloads (`SessionConfig` 624 B, `RealtimeResponseCreateParams` 384 B) are
-/// `Box`-ed so the enum stays ≈224 bytes instead of ≈648.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -49,7 +36,6 @@ pub enum ClientEvent {
         event_id: Option<String>,
     },
 
-    /// Truncates a previous assistant message's audio.
     #[serde(rename = "conversation.item.truncate")]
     ConversationItemTruncate {
         audio_end_ms: u32,
@@ -69,7 +55,6 @@ pub enum ClientEvent {
     #[serde(rename = "input_audio_buffer.clear")]
     InputAudioBufferClear { event_id: Option<String> },
 
-    /// Commits the buffer as a user message.
     #[serde(rename = "input_audio_buffer.commit")]
     InputAudioBufferCommit { event_id: Option<String> },
 
@@ -89,21 +74,18 @@ pub enum ClientEvent {
         response: Option<Box<RealtimeResponseCreateParams>>,
     },
 
-    /// Any unrecognized `type`; no data is kept. A proxy should forward the raw frame instead of
-    /// re-serializing.
+    /// No data is kept; a proxy should forward the raw frame instead of re-serializing.
     #[serde(other)]
     Unknown,
 }
 
 impl ClientEvent {
-    /// The event type string (e.g. `"session.update"`), or `"unknown"` for `Unknown`.
     pub fn event_type(&self) -> &str {
         self.to_event_type()
             .map(|e| e.as_str())
             .unwrap_or("unknown")
     }
 
-    /// The matching `RealtimeClientEvent` constant, or `None` for `Unknown`.
     pub fn to_event_type(&self) -> Option<RealtimeClientEvent> {
         match self {
             ClientEvent::SessionUpdate { .. } => Some(RealtimeClientEvent::SessionUpdate),
@@ -138,36 +120,28 @@ impl ClientEvent {
     }
 }
 
-/// A server-to-client event in the OpenAI Realtime API, tagged by `type`.
-///
-/// Large payloads (`SessionConfig` 624 B, `RealtimeResponse` 352 B) are
-/// `Box`-ed so the enum stays ≈232 bytes instead of ≈656.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ServerEvent {
-    /// Emitted when a connection is established, with the default session config.
     #[serde(rename = "session.created")]
     SessionCreated {
         event_id: String,
         session: Box<SessionConfig>,
     },
 
-    /// Emitted after a successful `session.update`.
     #[serde(rename = "session.updated")]
     SessionUpdated {
         event_id: String,
         session: Box<SessionConfig>,
     },
 
-    /// Emitted right after session creation, when the conversation is created.
     #[serde(rename = "conversation.created")]
     ConversationCreated {
         conversation: Conversation,
         event_id: String,
     },
 
-    /// Legacy event: a conversation item was created.
     #[serde(rename = "conversation.item.created")]
     ConversationItemCreated {
         event_id: String,
@@ -175,7 +149,6 @@ pub enum ServerEvent {
         previous_item_id: Option<String>,
     },
 
-    /// Emitted when an item is added to the default conversation.
     #[serde(rename = "conversation.item.added")]
     ConversationItemAdded {
         event_id: String,
@@ -193,14 +166,12 @@ pub enum ServerEvent {
     #[serde(rename = "conversation.item.deleted")]
     ConversationItemDeleted { event_id: String, item_id: String },
 
-    /// Emitted in response to `conversation.item.retrieve`.
     #[serde(rename = "conversation.item.retrieved")]
     ConversationItemRetrieved {
         event_id: String,
         item: RealtimeConversationItem,
     },
 
-    /// An assistant audio message item was truncated.
     #[serde(rename = "conversation.item.truncated")]
     ConversationItemTruncated {
         audio_end_ms: u32,
@@ -217,8 +188,7 @@ pub enum ServerEvent {
         transcript: String,
         usage: TranscriptionUsage,
         logprobs: Option<Vec<LogProbProperties>>,
-        /// The languages detected in the audio; an empty list means none
-        /// could be detected reliably.
+        /// An empty list means no language could be detected reliably.
         languages: Option<Vec<TranscriptionLanguage>>,
     },
 
@@ -239,7 +209,6 @@ pub enum ServerEvent {
         item_id: String,
     },
 
-    /// A transcription segment was identified; used with diarization models.
     #[serde(rename = "conversation.item.input_audio_transcription.segment")]
     InputAudioTranscriptionSegment {
         id: String,
@@ -264,7 +233,6 @@ pub enum ServerEvent {
         previous_item_id: Option<String>,
     },
 
-    /// Speech detected in the audio buffer (server VAD mode).
     #[serde(rename = "input_audio_buffer.speech_started")]
     InputAudioBufferSpeechStarted {
         audio_start_ms: u32,
@@ -272,7 +240,6 @@ pub enum ServerEvent {
         item_id: String,
     },
 
-    /// End of speech detected (server VAD mode).
     #[serde(rename = "input_audio_buffer.speech_stopped")]
     InputAudioBufferSpeechStopped {
         audio_end_ms: u32,
@@ -280,7 +247,6 @@ pub enum ServerEvent {
         item_id: String,
     },
 
-    /// The server VAD idle timeout (`idle_timeout_ms`) fired.
     #[serde(rename = "input_audio_buffer.timeout_triggered")]
     InputAudioBufferTimeoutTriggered {
         audio_end_ms: u32,
@@ -294,29 +260,24 @@ pub enum ServerEvent {
     #[serde(rename = "input_audio_buffer.dtmf_event_received")]
     InputAudioBufferDtmfEventReceived { event: String, received_at: i64 },
 
-    /// WebRTC/SIP only: the server began streaming audio to the client.
     #[serde(rename = "output_audio_buffer.started")]
     OutputAudioBufferStarted {
         event_id: String,
         response_id: String,
     },
 
-    /// WebRTC/SIP only: the output audio buffer was completely drained.
     #[serde(rename = "output_audio_buffer.stopped")]
     OutputAudioBufferStopped {
         event_id: String,
         response_id: String,
     },
 
-    /// WebRTC/SIP only: the output audio buffer was cleared (user interrupt or explicit
-    /// `output_audio_buffer.clear`).
     #[serde(rename = "output_audio_buffer.cleared")]
     OutputAudioBufferCleared {
         event_id: String,
         response_id: String,
     },
 
-    /// A response was created, with status `in_progress`.
     #[serde(rename = "response.created")]
     ResponseCreated {
         event_id: String,
@@ -385,8 +346,7 @@ pub enum ServerEvent {
         text: String,
     },
 
-    /// WARNING: `delta` is a base64 audio chunk. Avoid logging this variant with `Debug` in
-    /// production; prefer `event_type()`.
+    /// `delta` is a base64 audio chunk; avoid logging this variant with `Debug` in production.
     #[serde(rename = "response.output_audio.delta")]
     ResponseOutputAudioDelta {
         content_index: u32,
@@ -496,34 +456,29 @@ pub enum ServerEvent {
     #[serde(rename = "mcp_list_tools.failed")]
     McpListToolsFailed { event_id: String, item_id: String },
 
-    /// Emitted at the beginning of a response with updated rate limit info.
     #[serde(rename = "rate_limits.updated")]
     RateLimitsUpdated {
         event_id: String,
         rate_limits: Vec<RealtimeRateLimit>,
     },
 
-    /// Emitted when an error occurs. Most errors are recoverable.
     #[serde(rename = "error")]
     Error {
         error: RealtimeError,
         event_id: String,
     },
 
-    /// Any unrecognized `type`; no data is kept (see [`ClientEvent::Unknown`]).
     #[serde(other)]
     Unknown,
 }
 
 impl ServerEvent {
-    /// The event type string (e.g. `"session.created"`), or `"unknown"` for `Unknown`.
     pub fn event_type(&self) -> &str {
         self.to_event_type()
             .map(|e| e.as_str())
             .unwrap_or("unknown")
     }
 
-    /// The matching `RealtimeServerEvent` constant, or `None` for `Unknown`.
     pub fn to_event_type(&self) -> Option<RealtimeServerEvent> {
         match self {
             ServerEvent::SessionCreated { .. } => Some(RealtimeServerEvent::SessionCreated),
@@ -654,12 +609,10 @@ impl ServerEvent {
         }
     }
 
-    /// Whether this is a `response.function_call_arguments.done` event.
     pub fn is_function_call_done(&self) -> bool {
         matches!(self, ServerEvent::ResponseFunctionCallArgumentsDone { .. })
     }
 
-    /// For `response.function_call_arguments.done`, returns `(call_id, item_id, arguments)`.
     pub fn get_function_call(&self) -> Option<(&str, &str, &str)> {
         match self {
             ServerEvent::ResponseFunctionCallArgumentsDone {
@@ -673,11 +626,8 @@ impl ServerEvent {
     }
 }
 
-/// Union of realtime and transcription session configurations, as carried by the
-/// `session.update`, `session.created` and `session.updated` events.
-///
-/// The session's `type` (`"realtime"` or `"transcription"`) picks the variant, which reads
-/// the whole object, `type` included. It is written the same way, so `type` appears once.
+/// The session's `type` picks the variant, which reads the whole object, `type` included; it is
+/// written the same way, so `type` appears once.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum SessionConfig {
@@ -701,8 +651,7 @@ impl<'de> Deserialize<'de> for SessionConfig {
                 other,
                 &["realtime", "transcription"],
             )),
-            // A `type` that is there but no string is the wrong type, not a
-            // missing field.
+            // A `type` that is there but no string is the wrong type, not a missing field.
             None if session.get("type").is_some() => Err(D::Error::invalid_type(
                 serde::de::Unexpected::Other("a non-string `type`"),
                 &"`realtime` or `transcription`",
@@ -712,13 +661,11 @@ impl<'de> Deserialize<'de> for SessionConfig {
     }
 }
 
-/// A language detected in transcribed audio.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TranscriptionLanguage {
     pub code: String,
 }
 
-/// Conversation metadata returned in `conversation.created` events.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
@@ -726,7 +673,6 @@ pub struct Conversation {
     pub object: Option<String>,
 }
 
-/// A content part within a response (used in `response.content_part.*` events).
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseContentPart {
@@ -737,12 +683,10 @@ pub struct ResponseContentPart {
     pub r#type: Option<String>,
 }
 
-/// Log probability entry for input audio transcription.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogProbProperties {
     pub token: String,
-    /// UTF-8 byte values of the token. Serializes as a JSON array of integers
-    /// (e.g. `[104, 101, 108, 108, 111]`), matching the OpenAI spec.
+    /// Serializes as a JSON array of integers, matching the OpenAI spec.
     pub bytes: Vec<u8>,
     pub logprob: f64,
 }
@@ -754,12 +698,10 @@ pub struct TranscriptionTokenInputDetails {
     pub text_tokens: Option<u32>,
 }
 
-/// Usage statistics for input audio transcription.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum TranscriptionUsage {
-    /// Token-based usage (e.g. for `gpt-4o-transcribe`).
     #[serde(rename = "tokens")]
     Tokens {
         input_tokens: u32,
@@ -767,12 +709,10 @@ pub enum TranscriptionUsage {
         total_tokens: u32,
         input_token_details: Option<TranscriptionTokenInputDetails>,
     },
-    /// Duration-based usage (e.g. for `whisper-1`).
     #[serde(rename = "duration")]
     Duration { seconds: f64 },
 }
 
-/// Error details for a failed input audio transcription.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptionError {
@@ -783,7 +723,6 @@ pub struct TranscriptionError {
     pub r#type: Option<String>,
 }
 
-/// Rate limit information returned in `rate_limits.updated` events.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RealtimeRateLimit {
@@ -793,7 +732,6 @@ pub struct RealtimeRateLimit {
     pub reset_seconds: Option<f64>,
 }
 
-/// Error details returned in the `error` server event.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RealtimeError {
@@ -811,8 +749,6 @@ mod tests {
 
     use super::*;
 
-    /// A session event reads its session into the variant its `type` names and writes that
-    /// `type` back once; a `type` no API names is refused, naming it.
     #[test]
     fn a_session_event_reads_its_session_and_writes_its_type_once() {
         let update = json!({
@@ -878,8 +814,6 @@ mod tests {
         }
     }
 
-    /// A transcription event keeps its languages (an empty list too) and its segment times at
-    /// full precision; a failed response keeps its error message. Each is written back as sent.
     #[test]
     fn server_events_keep_languages_segment_times_and_an_error_message() {
         let completed = json!({

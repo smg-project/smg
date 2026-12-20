@@ -1,5 +1,3 @@
-//! What wakes an idle stream: a watched write, the role's word, its beat.
-
 use std::task::{Wake, Waker};
 
 use axum::body::Bytes;
@@ -23,7 +21,6 @@ impl Wake for Counted {
     }
 }
 
-/// One `Replicate` stream polled by the case with a waker that counts.
 struct Driven {
     _frames: mpsc::Sender<Result<http_body::Frame<Bytes>, Status>>,
     batches: Batches,
@@ -101,7 +98,6 @@ impl Driven {
         Pin::new(&mut self.batches).poll_next(&mut Context::from_waker(&waker))
     }
 
-    /// The wakes in `span`, the stream polled at each as its task is.
     async fn idle_for(&mut self, span: Duration) -> usize {
         let step = Duration::from_millis(10);
         let begun = self.woken();
@@ -119,7 +115,6 @@ impl Driven {
     }
 }
 
-/// The paused clock moved to the first whole millisecond past the take.
 async fn to_the_take(leader: &Leader) {
     let gap = leader
         .at
@@ -129,7 +124,6 @@ async fn to_the_take(leader: &Leader) {
     tokio::time::advance(whole).await;
 }
 
-/// No wake between writes and heartbeats; a burst is one wake and one batch.
 #[tokio::test(start_paused = true)]
 async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
     let leader = Leader::leading();
@@ -145,7 +139,6 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
     let woken = stream.idle_for(Duration::from_millis(500)).await;
     assert_eq!(woken, 0, "an idle stream was woken");
 
-    // A burst of three writes wakes the stream once, from the feed's task.
     let mut told = leader.feed.moved();
     for n in 0..3 {
         let key = format!("http://b{n}:8000");
@@ -177,7 +170,6 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
     );
     assert!(stream.poll().is_pending(), "nothing follows the burst");
 
-    // The heartbeat a beat after the batch, and no wake before it.
     let woken = stream.idle_for(BEAT - Duration::from_millis(10)).await;
     assert_eq!(woken, 0, "a wake ahead of the heartbeat");
     tokio::time::advance(Duration::from_millis(10)).await;
@@ -195,7 +187,6 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
 async fn a_named_hand_off_counts_each_copy_the_standby_held_before_the_redial_sample() {
     use super::rate_limits::{follows_from, passes, redial, source, standby};
 
-    // Every request changes the tenant limit. Only a positive token count changes the shared limit.
     for (missing, tokens, met) in [
         (0, 0, true),
         (0, 1, true),
@@ -342,10 +333,8 @@ async fn a_redial_at_the_same_position_distinguishes_a_copy_from_a_pointer() {
 fn a_batch_puts_the_heartbeat_off_a_second() {
     let leader = Leader::leading();
     let mut feed = leader.feed(START, RING);
-    // The take's own event, sent 600 ms after the hello.
     let sent = leader.at + Duration::from_millis(600);
     assert!(!batch(feed.look(sent)).events.is_empty());
-    // A second after the hello, 600 ms after the batch: silent still.
     assert!(matches!(
         feed.look(leader.at + Duration::from_millis(1_200)),
         Step::Idle
@@ -377,7 +366,6 @@ async fn the_beat_sends_changed_spending_without_a_worker_write() {
     assert_eq!(copy.tenant_fingerprints, [7]);
 }
 
-/// A write that wakes the stream inside a failed sample's wait samples nothing.
 #[tokio::test(start_paused = true)]
 async fn a_failed_sample_is_taken_again_on_its_clock_not_at_a_write() {
     let mut leader = Leader::leading();
@@ -389,18 +377,15 @@ async fn a_failed_sample_is_taken_again_on_its_clock_not_at_a_write() {
     };
     assert_eq!(baseline.events.len(), 2);
     assert!(stream.poll().is_pending());
-    // The same samples behind a door ahead of the store: a changed limit cannot be published.
     stream.batches.feed.source = source.clone().telling(restores::door_ahead());
     assert!(rate_limits::passes(&leader.store, 7, 0, leader.at));
     tokio::time::advance(BEAT).await;
     assert!(stream.poll().is_pending(), "a failed sample sends nothing");
-    // The retry falls past the take's renew deadline.
     let renewed = leader.elector.tick(stream_now());
     assert!(
         matches!(renewed, Ok(TickOutcome::Renewed { .. })),
         "{renewed:?}"
     );
-    // The cause clears, and a write wakes the stream half a beat ahead of the retry.
     stream.batches.feed.source = source;
     tokio::time::advance(BEAT / 2).await;
     let woken = stream.woken();
@@ -423,7 +408,6 @@ async fn a_failed_sample_is_taken_again_on_its_clock_not_at_a_write() {
     assert_eq!(copy.tenant_fingerprints, [7]);
 }
 
-/// The role's word ends an idle stream whose lead ended, with no tick.
 #[tokio::test(start_paused = true)]
 async fn an_idle_stream_ends_at_the_roles_word_where_the_lead_ends() {
     let mut leader = Leader::leading();
@@ -444,7 +428,6 @@ async fn an_idle_stream_ends_at_the_roles_word_where_the_lead_ends() {
     }
 }
 
-/// A stream waiting for restore room is woken when a restore ends.
 #[tokio::test(start_paused = true)]
 async fn a_stream_waiting_for_restore_room_is_woken_when_a_restore_ends() {
     let leader = Leader::leading();
@@ -473,7 +456,6 @@ async fn a_stream_waiting_for_restore_room_is_woken_when_a_restore_ends() {
     }
 }
 
-/// A restore's end leaves a caught-up stream asleep.
 #[tokio::test(start_paused = true)]
 async fn a_restores_end_leaves_a_caught_up_stream_asleep() {
     let leader = Leader::leading();
