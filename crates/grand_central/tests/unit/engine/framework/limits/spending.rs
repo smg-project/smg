@@ -210,7 +210,6 @@ fn a_sweep_overlapping_an_install_cannot_return_places_from_the_new_table() {
     assert_eq!(tenants.places(), sampled.len());
 }
 
-/// Fails, rather than spins, where `worker` ends before `done` holds.
 fn spin_until(worker: &thread::ScopedJoinHandle<'_, ()>, done: impl Fn() -> bool) {
     loop {
         let ended = worker.is_finished();

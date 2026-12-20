@@ -1,10 +1,6 @@
-//! Each replica subscribes independently. A cursor belongs to one worker row (one rank).
-//! The row id selects it and the rank checks it. The collector reports a new connection or
-//! snapshot start to every row of the engine, including ranks absent from the snapshot.
-//! Resync with `ResyncReason::Snapshot` before the first block. Chunks only add blocks.
-//!
-//! The subscriber must stop reading the rank's stream at the index lanes' capacity to avoid
-//! dropping batches. The worker crate defines the port types in `smg_worker::kv_events::port`.
+//! The collector resyncs every row of the engine with `ResyncReason::Snapshot` once, before a
+//! snapshot's first chunk. The subscriber must stop reading the rank's stream at the index lanes'
+//! capacity to avoid dropping batches.
 
 use smg_worker::kv_events::port::KvCursor;
 
@@ -12,7 +8,7 @@ use smg_worker::kv_events::port::KvCursor;
 /// sequence, so legitimate duplicates should be close to the cursor.
 pub const RESTART_WINDOW: u64 = 1_024;
 
-/// For an unrecovered gap, clear above this many missed batches, as on servicer replay overflow.
+/// The count of missed batches above which an unrecovered gap clears the rank.
 pub const GAP_CLEAR_THRESHOLD: u64 = 1_024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,16 +30,14 @@ pub enum BatchAdmission {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RankCursor {
     applied: Option<u64>,
-    /// Expected sequence and the sequence that exposed the gap.
     replay: Option<(u64, u64)>,
     degraded: bool,
     fresh: bool,
 }
 
 impl RankCursor {
-    /// The first batch may start anywhere. At or below the cursor an engine cache clear
-    /// (`clears`) signals restart. Below it, also restart on the first batch of a new connection,
-    /// at counter start or at least [`RESTART_WINDOW`] behind.
+    /// What to do with the batch numbered `seq` ([`BatchAdmission`]); the first batch may start
+    /// anywhere.
     pub fn admit(&mut self, seq: u64, clears: bool) -> BatchAdmission {
         let fresh = std::mem::replace(&mut self.fresh, false);
         let Some(last) = self.applied else {
@@ -83,8 +77,8 @@ impl RankCursor {
         BatchAdmission::Unrecovered { missed, cleared }
     }
 
-    /// Snapshot chunks bypass admission. Set the cursor to the chunk's stamp and discard pending
-    /// replay. `partial` means the snapshot could not cover the engine's whole life.
+    /// Moves the cursor to `seq` for a snapshot chunk, which bypasses admission, and marks the rank
+    /// degraded where the snapshot is `partial`.
     pub fn resync_to(&mut self, seq: u64, partial: bool) {
         self.applied = Some(seq);
         self.replay = None;
@@ -92,7 +86,7 @@ impl RankCursor {
         self.fresh = false;
     }
 
-    /// Call before the first batch of each new connection.
+    /// Marks a new connection; call it before the connection's first batch.
     pub fn reconnected(&mut self) {
         self.fresh = true;
     }

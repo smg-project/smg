@@ -1,8 +1,3 @@
-//! The worker errors: what a worker operation reports when it fails, the
-//! worker's address redacted where the message names it (its credentials
-//! masked, a query or fragment dropped, an unparsable one replaced by a
-//! marker; a plain address passes through).
-
 use super::endpoint::Endpoint;
 
 /// Worker-related errors. An arm that names a worker writes its address
@@ -37,10 +32,6 @@ pub enum WorkerError {
     },
 }
 
-/// The address as an error message writes it: masked when it carries
-/// userinfo, cut at a query or fragment, a marker when the parser refuses
-/// it; an error without one (a network error whose request had no URL)
-/// writes nothing where the address goes.
 fn shown(url: &str) -> String {
     if url.is_empty() {
         String::new()
@@ -49,12 +40,11 @@ fn shown(url: &str) -> String {
     }
 }
 
-/// Result type for worker operations
+/// Result type for worker operations.
 pub type WorkerResult<T> = Result<T, WorkerError>;
 
-/// A client error as a worker error. The client's text would repeat the
-/// request URL as the client holds it, so the URL moves to `url` (kept
-/// raw; the message writes it redacted) and the text goes without it.
+/// The client's text would repeat the request URL, so the URL moves to `url` and the text goes
+/// without it.
 impl From<reqwest::Error> for WorkerError {
     fn from(err: reqwest::Error) -> Self {
         let url = err.url().map(|u| u.to_string()).unwrap_or_default();
@@ -260,11 +250,9 @@ mod tests {
                 "{line}"
             );
         }
-        // The field keeps the registered address for the code that matches on it.
         assert!(
             matches!(&errors[1], WorkerError::WorkerNotFound { url } if url.contains("secret"))
         );
-        // A query may carry a token: cut, as a log line cuts it.
         let error = WorkerError::ConnectionFailed {
             url: "http://worker:3000/v1?token=secret".to_string(),
             reason: "refused".to_string(),

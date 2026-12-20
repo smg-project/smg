@@ -6,9 +6,6 @@ use serde_json::json;
 use super::*;
 use crate::routers::grpc::context::PreparationOutput;
 
-/// The build is the preparation's last reader, so the prepared ids move into
-/// the engine's request: over a mebibyte of ids the build allocates less than
-/// the ids, and the request carries every one of them.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),

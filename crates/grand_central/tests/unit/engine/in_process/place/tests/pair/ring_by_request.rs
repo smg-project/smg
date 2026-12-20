@@ -1,17 +1,8 @@
-//! When the model's first binding matches on request facts and the spec has one ring profile,
-//! that profile determines the lent ring positions even for pairs whose binding skips the ring.
-//! Only sides using that profile read the positions. An allowed override can select it for both.
-//!
-//! Two sides using the same ring rule share positions even under different profiles.
-//! When bindings use different rules, the request's binding determines the positions.
-//! Each side walking the lent ring here takes the first worker it reaches on its own list.
-
 use super::{
     super::{lent_ring_shadows::Walked, overriding::naming},
     *,
 };
 
-/// The ring counts walks. Each starts at the requested position and follows `owners` in order.
 pub(in super::super) fn owned_by(owners: &[&Arc<dyn Worker>]) -> Walked {
     let urls = owners.iter().map(|owner| owner.url().to_owned());
     Walked(Lent(urls.collect()), AtomicU32::new(0))
@@ -21,8 +12,6 @@ pub(in super::super) fn walks(ring: &Walked) -> u32 {
     ring.1.load(atomic::Ordering::Relaxed)
 }
 
-/// `long` matches prompts of at least 512 tokens. `short` catches the rest.
-/// Both bindings include `rule`. `idle` picks the worker with the fewest requests.
 pub(in super::super) fn by_ring(
     plan: &str,
     ring: &str,
@@ -47,9 +36,7 @@ pub(in super::super) fn by_ring(
 }
 
 pub(in super::super) const BY_HEADS: &str = r#"{"consistent-hash":{"prefix_tokens":256}}"#;
-/// The ring by the routing key's own text.
 pub(in super::super) const BY_KEY: &str = r#""consistent-hash""#;
-/// A sessions rule that reads the header `x-talk`.
 pub(in super::super) const BY_TALK: &str = r#","sessions":"sticky""#;
 pub(in super::super) const ALLOWED: &str = r#","override":"allowed""#;
 
@@ -61,7 +48,6 @@ fn pairs_by_ring(ring: &str, long: &str, rule: &str) -> &'static InProcess {
 
 type Labels = (&'static str, Option<&'static str>);
 
-/// Returns list positions and profile labels, each in prefill then decode order.
 fn asked(
     engine: &'static InProcess,
     lists: &Lists,
@@ -147,7 +133,6 @@ fn both_sides_of_a_pair_walk_the_lent_ring_beside_a_request_match() {
     assert!(walks(&ring) > 0, "the two sides walk the ring");
 }
 
-/// The view leaves the routing key to the sessions rules, which both read `x-talk`.
 #[test]
 fn a_pairs_decode_side_takes_its_keys_place_on_the_lent_ring_beside_a_request_match() {
     let sides = r#""prefill":"turns","decode":"ring""#;
@@ -167,7 +152,6 @@ fn a_pairs_decode_side_takes_its_keys_place_on_the_lent_ring_beside_a_request_ma
     assert!(homes.len() > 1, "eight keys on one decode: {homes:?}");
 }
 
-/// Only prefill is pinned. This host uses each call's binding for the key, even on `decode_again`.
 #[test]
 fn a_pairs_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     let sides = r#""prefill":"turns","decode":"ring""#;
@@ -224,7 +208,6 @@ fn a_pairs_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// When `ring` overrides both sides without a lent ring, each side uses its stage's own ring.
 #[test]
 fn a_pair_that_names_the_ring_profile_is_placed_by_it_on_both_sides_beside_a_request_match() {
     for (form, rule) in [
@@ -243,7 +226,6 @@ fn a_pair_that_names_the_ring_profile_is_placed_by_it_on_both_sides_beside_a_req
         assert_eq!(named, ((1, 1), ringed), "{form}: over the lent ring");
         let walked = walks(&ring);
         assert!(walked > 0, "{form}: the named pair's sides walk the ring");
-        // With `BY_TALK`, the same key would keep its pin with or without the override.
         let (places, labels) = asked(engine, &lists, Some(&ring), 1024, &(), None);
         assert_eq!(labels, ("turns", Some("idle")), "{form}: no name");
         assert_eq!(places.1, 0, "{form}: the idle decode");
@@ -260,7 +242,6 @@ fn a_pair_that_names_the_ring_profile_is_placed_by_it_on_both_sides_beside_a_req
 const LONG: &[u32] = &[7; 1024];
 const SHORT: &[u32] = &[7; 64];
 
-/// On a long prompt, `decode_again` uses the long binding's ring and keeps the first decode label.
 #[test]
 fn a_canarys_pair_decided_again_under_a_ring_binding_walks_the_lent_ring() {
     let sides = r#""prefill":"turns","decode":"ring""#;
@@ -321,7 +302,6 @@ fn a_pairs_two_sides_of_two_profiles_of_one_rule_walk_the_lent_ring() {
     assert_eq!(walks(&ring), walked, "a short prompt's pair walks none");
 }
 
-/// `ByDepth` maps only 16-token prefixes to decode 0. The stage's ring would spread these picks.
 #[test]
 fn two_pair_bindings_each_read_the_lent_ring_by_their_own_decode_rule() {
     let long = r#""prefill":"turns","decode":"ring""#;

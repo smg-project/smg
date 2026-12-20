@@ -1,5 +1,4 @@
 //! Run the gateway as a process because `main` builds the runtime before `startup`.
-//! Reject zero and counts above the host-independent ceiling before creating threads or binding.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
 #[path = "common/gateway_launch.rs"]
@@ -94,15 +93,12 @@ fn a_runtime_worker_thread_count_above_the_ceiling_refuses_to_start() {
         log.contains("runtime_worker_threads") && log.contains("Must be at most"),
         "the error does not name the field and the bound\n{log}"
     );
-    // Allow for a busy host when timing validation.
     assert!(
         elapsed < Duration::from_secs(20),
         "the refusal took {elapsed:?}\n{log}"
     );
 }
 
-/// Within the ceiling, the available CPU count is advisory so operators can oversubscribe.
-/// The child inherits this process's affinity mask and cgroup.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -142,7 +138,6 @@ fn a_runtime_worker_thread_count_above_four_per_cpu_serves_with_a_warning() {
     );
 }
 
-/// Log the pinned size after the subscriber starts so the smallest valid count is observable.
 #[test]
 fn a_runtime_worker_thread_count_of_one_serves() {
     let _serial = serial();
@@ -151,7 +146,6 @@ fn a_runtime_worker_thread_count_of_one_serves() {
         &["--runtime-worker-threads", "1", "--log-json"],
         &dir.path().join("one.log"),
     );
-    // Match the JSON field exactly. A default count such as 16 also starts with 1.
     let sized = logged(&gateway, |message| message == "Tokio runtime sized").unwrap_or_else(|| {
         panic!(
             "the runtime's size did not reach the log\n{}",

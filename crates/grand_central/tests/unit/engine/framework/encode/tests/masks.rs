@@ -1,6 +1,5 @@
 use super::*;
 
-/// Pair masks keep pool positions. If liveness alone rules out a whole side, its veto is lifted.
 #[test]
 fn a_mask_is_read_by_where_each_row_stood() {
     let engine = engine();
@@ -57,7 +56,6 @@ fn a_mask_is_read_by_where_each_row_stood() {
     }
 }
 
-/// Only the soft filter reads the mask, so a masked encoder can still be offered.
 fn masked_softly() -> Engine {
     let mut engine = engine();
     let encode = engine
@@ -145,7 +143,6 @@ impl framework::Filter for MaskedSoftly {
 #[test]
 fn a_mask_is_numbered_with_the_encoders_offered() {
     let engine = masked_softly();
-    // Pool row 1 becomes row 0 among the offered encoders. Its mask must move with it.
     let mut bed = Bed::new();
     bed.encoders = (0..3)
         .map(|at| row(at, Role::Encode, 0, 9 * (at / 2)))
@@ -159,7 +156,6 @@ fn a_mask_is_numbered_with_the_encoders_offered() {
     assert_eq!(placed.encoders().first().map(|t| t.position), Some(2));
 }
 
-/// Offering the whole pool preserves even mask entries outside the pool.
 #[test]
 fn a_mask_over_every_encoder_offered_is_read_as_it_is_handed() {
     let mut engine = engine();
@@ -188,7 +184,6 @@ fn a_mask_over_every_encoder_offered_is_read_as_it_is_handed() {
     assert!(read.iter().all(|note| note.mask == [1, 9]), "{read:?}");
 }
 
-/// A mask without a hold excludes no row through this filter.
 #[derive(Debug)]
 struct HeldOut {
     soft: bool,
@@ -234,7 +229,6 @@ fn the_held_rows_of_a_mask_are_numbered_with_it() {
             ..Constraints::default()
         },
     );
-    // The held row has pool index 1 on both sides but comes first among admitted rows.
     let mut narrowed = Bed::new();
     narrowed.prefills = (0..3)
         .map(|at| row(at, Role::Prefill, 1, 9 * (at / 2)))
@@ -303,7 +297,6 @@ fn the_held_rows_of_a_mask_are_numbered_with_it() {
     assert_eq!(through(&masked), Some(1));
 }
 
-/// The first hold reserves room for every admitted row, even if only one is held.
 #[test]
 fn the_held_list_is_sized_once_where_a_hold_is_numbered() {
     let mut offered = Admitted::default();

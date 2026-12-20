@@ -1,37 +1,5 @@
-//! Calls written as Python dict literals with no markers: the whole output is
-//! `[{'name': 'NAME', 'arguments': {…}}, …]`, one such dict alone, or content. Sarashina writes
-//! this, with single-quoted strings and Python's words for a boolean and a null.
-//!
-//! The format's one state is an arguments state entered at the output's start, so the assembler
-//! sees every byte and decides at the first one that is not whitespace:
-//! - `[` followed by `{` (whitespace between them or none) opens the list; `{` is one call alone.
-//!   Each dict is held until its own `}` (brackets counted, strings skipped; the hold is one
-//!   call's bytes, bounded by the output's length), then read whole as a Python literal
-//!   ([`literal_with_json_strings`]: a double-quoted string that is a JSON string keeps JSON's
-//!   reading).
-//! - A dict whose `name` is a string is a call, sent whole: the start with every byte of the dict
-//!   as its source, its `arguments` as one JSON fragment (`{}` where it has none), the end.
-//!   `name` or `tool_name` and `arguments`, `parameters` or `args` are found as the outline of a
-//!   JSON call finds them (the first of each). The arguments are the literal's own bytes as JSON,
-//!   every digit as written, nested no deeper than the crate's JSON reader lets a call's
-//!   arguments nest, their own object the first container.
-//! - Any other dict is malformed text and spends no index: `Malformed { InvalidArguments }` where
-//!   it names its call and its arguments nest deeper, `Malformed { CallWithoutName }` where it is
-//!   no literal or names none. The whitespace before the calls, the `[`, the commas, the
-//!   whitespace between dicts and the `]` are the template's: `Dropped { Wrapper }`.
-//! - Anything else is content, a `[` that no dict follows included, with the whitespace before it.
-//!
-//! Text where the next dict or the `]` should stand ends the calls: it and every byte after it
-//! (also after the `]` or the lone dict once text follows) is `Malformed { TextAfterTheList }`;
-//! whitespace that ends the output there is the template's wrapping.
-//!
-//! Where the table names a call marker (`<|tool_calls|>`, usually left out by the decoder), the
-//! model may write it before the calls, at the start or after its prose: the text before it is
-//! content, it is dropped as wrapping, and what follows decides as the first byte did. It is
-//! read once; a delta that ends inside it is held until the next decides.
-//!
-//! At the end, what is held comes back as what it is; a dict, or the wrapping of a list, the
-//! output never closed is `Malformed { UnterminatedRegion }`: no call is made of a partial dict.
+//! Calls written as Python dict literals with no markers, as Sarashina writes them: single-quoted
+//! strings and Python's words for a boolean and a null.
 
 use serde_json::Value;
 
@@ -43,43 +11,30 @@ use crate::{
     Declared,
 };
 
-/// The events of an output of Python dict literals, each call with its own index from `first`
-/// and its id from the engine's [`CallIds`].
 #[derive(Debug)]
 pub(crate) struct Assembler {
     next_index: u32,
     ids: CallIds,
     stage: Stage,
-    /// Bytes no event has accounted for yet; the next event takes them as its source.
     carried: String,
-    /// The family's call marker, until the output wrote it or began its calls.
     opener: Option<&'static str>,
-    /// Whether a `[` opened a list, so that a dict's end returns to the list.
     listed: bool,
     /// Whether text followed the calls: from then on every byte, whitespace included, is prose.
     /// Before that, whitespace is held, the template's wrapping if nothing follows.
     prose_after: bool,
-    /// Whether content left already, so that whitespace before the opener is content too.
     said: bool,
 }
 
 #[derive(Debug)]
 enum Stage {
-    /// Before the first byte that is not whitespace, of the output or behind the opener.
     Start,
-    /// After a `[` whose next byte that is not whitespace says whether it opens the list.
     Opening,
-    /// The model's prose: content.
     Prose,
-    /// Inside a dict, held until its own `}`.
     Dict(Extent),
-    /// Between two dicts of the list.
     Between,
-    /// After the list's `]` or the dict alone.
     After,
 }
 
-/// Where a held dict ends: its brackets counted, its strings skipped.
 #[derive(Debug, Default)]
 struct Extent {
     depth: u32,
@@ -88,7 +43,6 @@ struct Extent {
 }
 
 impl Extent {
-    /// Whether `c`, the dict's next character, is the bracket that closes it.
     fn ends_at(&mut self, c: char) -> bool {
         if let Some(quote) = self.quote {
             if self.escaped {
@@ -113,7 +67,6 @@ impl Extent {
     }
 }
 
-/// How many bytes at the end of `text` begin `marker` without being all of it.
 fn beginning_held(marker: &str, text: &str) -> usize {
     (1..marker.len())
         .rev()
@@ -122,8 +75,6 @@ fn beginning_held(marker: &str, text: &str) -> usize {
 }
 
 impl Assembler {
-    /// The assembler of an output whose calls count from `first`; `opener` is the family's call
-    /// marker, where the table names one.
     pub(crate) fn new(first: u32, ids: CallIds, opener: Option<&'static str>) -> Self {
         Self {
             next_index: first,
@@ -137,9 +88,6 @@ impl Assembler {
         }
     }
 
-    /// Append the next bytes of the output and push the events they complete. Content with no
-    /// marker left to read is the delta's own text; a dict, the whitespace around the calls and
-    /// what may still begin the opener stay held.
     pub(crate) fn feed<'d>(&mut self, bytes: &'d str, out: &mut Events<'d>) {
         for (at, c) in bytes.char_indices() {
             if matches!(self.stage, Stage::Prose) && self.opener.is_none() {
@@ -184,8 +132,6 @@ impl Assembler {
                     self.end_dict(out);
                 }
             }
-            // A dict begins: the whitespace before the calls, the `[` and what stands between
-            // two dicts are the template's, and the opener has no place left.
             Stage::Start | Stage::Opening | Stage::Between if c == '{' => {
                 self.listed |= matches!(self.stage, Stage::Opening);
                 drop_carried(std::mem::take(&mut self.carried), out);
@@ -213,8 +159,6 @@ impl Assembler {
                 drop_carried(std::mem::take(&mut self.carried), out);
                 self.stage = Stage::After;
             }
-            // Text where a dict or the list's end should stand, or after the calls: the model's
-            // prose from here on, with what was held before it.
             Stage::Between | Stage::After => {
                 self.carried.push(c);
                 self.prose_after = true;
@@ -223,8 +167,6 @@ impl Assembler {
         }
     }
 
-    /// The held dict, whole: the call it is, or the bytes of a dict that is none, under the
-    /// reason it is none.
     fn end_dict(&mut self, out: &mut Events) {
         let source = std::mem::take(&mut self.carried);
         self.stage = if self.listed {
@@ -232,13 +174,8 @@ impl Assembler {
         } else {
             Stage::After
         };
-        // The literal must be JSON a strict reader takes whole; the outline of a JSON call finds
-        // the name and the arguments' bytes in it, so the arguments leave as written (an integer
-        // past 64 bits keeps every digit, which re-serialising would round). `json::Prefix`
-        // judges nesting on those bytes alone, as for every table's arguments, so the arguments
-        // object is the first container and the dict around it takes none. With no more brackets
-        // than the bound they cannot fail it: one scan, never the judge. A refused dict that has
-        // a name is `InvalidArguments`; a nameless one is not judged.
+        // The outline of a JSON call finds the arguments' bytes so they leave as written: an
+        // integer past 64 bits keeps every digit, which re-serialising would round.
         let call = literal_with_json_strings(&source)
             .filter(|json| serde_json::from_str::<Value>(json).is_ok())
             .ok_or(MalformedReason::CallWithoutName)
@@ -294,9 +231,6 @@ impl Assembler {
         });
     }
 
-    /// The opener where the prose just wrote its last byte: the text before it is content, the
-    /// marker the template's wrapping (with the whitespace before it where no content stands
-    /// there), and what follows decides as the output's start did.
     fn read_opener(&mut self, out: &mut Events) {
         let Some(opener) = self.opener else {
             return;
@@ -340,8 +274,6 @@ impl Assembler {
         ))));
     }
 
-    /// What is held after the calls, given back: the model's prose once text followed them,
-    /// whitespace included; whitespace nothing followed as the template's wrapping.
     fn release_after(&mut self, out: &mut Events) {
         if self.carried.is_empty() {
             return;

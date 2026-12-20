@@ -1,15 +1,6 @@
-//! A fleet behind one system prompt: every conversation starts with the same head, a worker
-//! holds its own conversations, and a request is a conversation's turn or a new conversation.
-//!
-//! The conversation stored first is one run of the index, and every other worker leaves that
-//! run where the head ends, holding a prefix of it. Past `PARTIAL_CAP` such holders the head
-//! must be a run of its own: a lookup then reads the head's holders as coverage words, not an
-//! entry a worker, and the capped lookup asks one draw a worker kept, not one a holder.
-//!
-//! The measure is a fleet whose every worker stored the head alone before any conversation:
-//! there the head is a run of its own from the start, on any revision. What the capped lookup
-//! tells its caller (the workers kept, and each value its draw is asked under) must be the same
-//! in both fleets.
+//! A fleet behind one system prompt: every conversation starts with the same head; past
+//! `PARTIAL_CAP` prefix holders the head must be a run of its own, and the capped lookup must tell
+//! the same as for a fleet that stored the head first.
 #![expect(clippy::expect_used)]
 
 use std::{
@@ -26,16 +17,13 @@ use kv_index::{
 mod common;
 use common::{blocks_of, content, Rng};
 
-/// The prefix holders a run carries before it is split: the index's `PARTIAL_CAP`.
+/// Must equal `PARTIAL_CAP` of `src/chain_index.rs`, where the index splits a run.
 const PARTIAL_CAP: usize = 16;
-/// Every worker an index numbers.
 const EVERY: [u64; 16] = [u64::MAX; 16];
-/// Content streams: the head, blocks no worker holds, and the conversations from there up.
 const HEAD: u64 = 1;
 const UNHELD: u64 = 2;
 const FIRST: u64 = 3;
 
-/// An index, its workers' lane maps, and the reference fed the same stores.
 struct Fleet {
     index: ChainIndex,
     maps: Vec<ChainBlockMap>,
@@ -58,8 +46,6 @@ impl Fleet {
         }
     }
 
-    /// Stores `chain` as the worker's event stream does: the blocks its map does not hold yet,
-    /// under the last one it holds.
     fn hold(&mut self, worker: usize, chain: &[StoredBlock]) {
         let (known, parent) = unheld(&self.maps[worker], chain);
         let id = worker as u32;
@@ -72,8 +58,6 @@ impl Fleet {
     }
 }
 
-/// How many leading blocks of `chain` the map holds, and the last of them as the parent of
-/// the rest.
 fn unheld(map: &ChainBlockMap, chain: &[StoredBlock]) -> (usize, Option<SequenceHash>) {
     let known = chain
         .iter()
@@ -82,8 +66,6 @@ fn unheld(map: &ChainBlockMap, chain: &[StoredBlock]) -> (usize, Option<Sequence
     (known, known.checked_sub(1).map(|last| chain[last].seq_hash))
 }
 
-/// A fleet's content: `workers` behind a head of `head` blocks. Conversation `c` is `lens[c]`
-/// blocks, the head among them, and worker `c % workers` holds it.
 struct Shape {
     workers: usize,
     head: usize,
@@ -122,8 +104,6 @@ impl Shape {
             .collect()
     }
 
-    /// The fleet with its conversations stored in order, and the head alone on every worker
-    /// before them (`head_first`) or behind them.
     fn fleet(&self, head_first: bool) -> Fleet {
         let mut fleet = Fleet::new(self.workers);
         let head = blocks_of(&self.head());
@@ -139,8 +119,6 @@ impl Shape {
         fleet
     }
 
-    /// Requests that follow conversation `c`: all of it, a turn of it past the head, and all of
-    /// it with blocks no worker holds behind.
     fn turns(&self, rng: &mut Rng, c: usize) -> Vec<Vec<ContentHash>> {
         let whole = self.conversation(c);
         let turn = whole[..rng.range(self.head + 1, whole.len())].to_vec();
@@ -149,8 +127,6 @@ impl Shape {
         vec![whole, turn, longer]
     }
 
-    /// Requests that leave every stored chain inside the head or at its end: the head, a part
-    /// of it, and a new conversation.
     fn heads(&self, rng: &mut Rng) -> Vec<Vec<ContentHash>> {
         let head = self.head();
         let part = head[..rng.range(1, self.head)].to_vec();
@@ -160,8 +136,6 @@ impl Shape {
     }
 }
 
-/// What the capped lookup tells its caller: the workers kept with their scores, by worker, and
-/// each value its draw was asked under. The draw answers from the fixed stream of `seed`.
 fn told(
     index: &ChainIndex,
     request: &[ContentHash],
@@ -186,7 +160,6 @@ fn told(
     (kept, asked)
 }
 
-/// Every holder of `request` with its score, by the index's uncapped lookup.
 fn scores(index: &ChainIndex, request: &[ContentHash]) -> BTreeMap<u32, u32> {
     index
         .find_matches(request, false)
@@ -195,13 +168,10 @@ fn scores(index: &ChainIndex, request: &[ContentHash]) -> BTreeMap<u32, u32> {
         .collect()
 }
 
-/// Half the workers, by the stream of `rng`.
 fn some_workers(rng: &mut Rng) -> [u64; 16] {
     std::array::from_fn(|_| rng.next())
 }
 
-/// Asserts that both fleets tell `request` the same: under each cap, among every worker and
-/// among half of them.
 fn assert_told_alike(
     first: &Fleet,
     second: &Fleet,
@@ -226,7 +196,6 @@ fn assert_told_alike(
     }
 }
 
-/// Asserts that no run of `fleet` carries more prefix holders than the cap.
 fn assert_capped(fleet: &Fleet, what: &str) {
     let most = fleet.index.stats().max_partials;
     assert!(
@@ -235,17 +204,12 @@ fn assert_capped(fleet: &Fleet, what: &str) {
     );
 }
 
-/// The fleets a case generates: small ones, ones just past the prefix-holder cap, and ones of
-/// several coverage words.
 fn sizes(rng: &mut Rng) -> Vec<usize> {
     let mut sizes = vec![2, 8, PARTIAL_CAP + 1, PARTIAL_CAP + 2, 64, 65, 200, 512];
     sizes.extend((0..12).map(|_| rng.range(2, 90)));
     sizes
 }
 
-/// Every turn but those of the conversation stored first, a new conversation, and the head
-/// alone: told the same whichever the fleet stored first, at any size, whether the head has
-/// become a run of its own or not.
 #[test]
 fn a_turn_is_told_the_same_whether_the_fleet_stored_a_conversation_or_the_head_first() {
     let mut rng = Rng::new(0x5ea_1ed);
@@ -263,14 +227,10 @@ fn a_turn_is_told_the_same_whether_the_fleet_stored_a_conversation_or_the_head_f
     }
 }
 
-/// The conversation stored first is the run every other worker holds a prefix of. Past the cap
-/// of prefix holders its turns are told as any other conversation's: the head's holders come
-/// as coverage words, so the draw is asked once a worker kept and not once a holder.
 #[test]
 fn the_conversation_stored_first_is_told_as_any_other_past_the_prefix_holder_cap() {
     let mut rng = Rng::new(0xf1_25_70);
     for workers in sizes(&mut rng) {
-        // Every worker holds a conversation, so none stores the head alone behind them.
         let mut shape = Shape::generated(&mut rng, workers);
         let more = workers.saturating_sub(shape.lens.len());
         shape.lens.extend((0..more).map(|_| shape.head + 2));
@@ -294,9 +254,6 @@ fn the_conversation_stored_first_is_told_as_any_other_past_the_prefix_holder_cap
     }
 }
 
-/// Workers that leave shared prompts at many depths, and evict their tails: whatever shape the
-/// stores and the prefix-holder cap give the runs, the capped lookup keeps the deepest scores
-/// of the reference, each on a worker that holds it, and asks no draw where every holder fits.
 #[test]
 fn the_capped_lookup_keeps_the_deepest_scores_of_the_reference_at_any_shape() {
     let mut rng = Rng::new(0xdee_9e57);
@@ -371,10 +328,6 @@ fn the_capped_lookup_keeps_the_deepest_scores_of_the_reference_at_any_shape() {
     assert!(split > 0, "no round split a run at its prefix holders");
 }
 
-/// Forty lanes store their conversations behind one head at once while a reader looks them
-/// up: the cap splits the first run under the other lanes' stores. A lookup made meanwhile
-/// scores a worker the head or all of its own conversation, all of it once the lane has stored
-/// it, and the fleet ends as the reference, the head a run of its own.
 #[test]
 fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own() {
     const LANES: usize = 40;
@@ -478,9 +431,6 @@ impl Drop for Ends<'_> {
     }
 }
 
-/// Holds a thread until `start` is set, so that a scope's threads begin together. False where
-/// `done` is set and `start` is not: a later spawn failed, and the thread ends without a step.
-/// `start` is read again behind `done`: a round that ended while the thread was held did begin.
 fn begins(start: &AtomicBool, done: &AtomicBool) -> bool {
     while !start.load(Ordering::Acquire) {
         if done.load(Ordering::Acquire) {
@@ -507,9 +457,6 @@ fn join_all<'scope>(
     }
 }
 
-/// How the seventeenth prefix holder of a run, the one the cap splits it at, came to hold its
-/// prefix. Past the cut the watched holder has a child of its own in the first case, and a part
-/// of the run in the other two.
 #[derive(Clone, Copy, Debug)]
 enum Seventeenth {
     LeavesTheRun,
@@ -519,7 +466,6 @@ enum Seventeenth {
 
 impl Seventeenth {
     const HEAD: usize = 4;
-    /// The worker a reader watches: the last to store before the seventeenth holder.
     const WATCHED: u32 = 16;
 
     fn run(round: usize) -> Vec<ContentHash> {
@@ -528,12 +474,10 @@ impl Seventeenth {
             .collect()
     }
 
-    /// The content stream of the run of `round`; its holders' own streams follow it.
     fn stream(round: usize) -> u64 {
         (1 << 32) + 32 * round as u64
     }
 
-    /// What `worker` stores of the run of `round`, and how many leading blocks of that it keeps.
     fn stores(self, run: &[ContentHash], round: usize, worker: u32) -> (Vec<ContentHash>, usize) {
         let head = &run[..Self::HEAD];
         match self {
@@ -549,9 +493,6 @@ impl Seventeenth {
     }
 }
 
-/// A lookup beside the split at the cap of prefix holders scores a holder all that it stored: it
-/// must not end at the cut a holder that the split has not made whole yet. Sixteen workers hold a
-/// prefix of worker 0's run; readers look up what the last stored while the seventeenth arrives.
 fn a_lookup_beside_the_split_scores_a_holder_all_it_stored(last: Seventeenth) {
     const ROUNDS: usize = 200;
     let Fleet {
@@ -563,7 +504,6 @@ fn a_lookup_beside_the_split_scores_a_holder_all_it_stored(last: Seventeenth) {
                 .0
         })
         .collect();
-    // The round whose request the readers look up, and one past the last round they looked up.
     let (watched, looked) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(0));
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -611,8 +551,6 @@ fn a_lookup_beside_the_split_scores_a_holder_all_it_stored(last: Seventeenth) {
                 hold(0, &run, run.len());
                 for worker in 1..=17 {
                     if worker == 17 {
-                        // A reader is in its loop on what the watched worker stored before the
-                        // split. The wait is bounded: a reader that failed looks up no more.
                         watched.store(round, Ordering::Release);
                         let until = Instant::now() + Duration::from_millis(10);
                         while looked.load(Ordering::Acquire) <= round && Instant::now() < until {

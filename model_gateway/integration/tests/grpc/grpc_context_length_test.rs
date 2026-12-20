@@ -1,17 +1,3 @@
-//! An input longer than the model's context window is a client error, and
-//! the gateway says so before any engine sees it.
-//!
-//! Before this check, an over-long prompt on the disaggregated gRPC path was
-//! forwarded to the prefill engine, whose rejection came back as
-//! `500 prefill_worker_failed_to_start` -- a server error for a client
-//! mistake, blamed on a healthy worker (#2380). The mock engines here accept
-//! anything, so a 400 can only have come from the gateway, and a 200 for the
-//! same request means the gateway forwarded it.
-//!
-//! Workers advertise the window on their model card; the mock tokenizer
-//! yields one token per known word, so `"Hello ".repeat(n)` is exactly `n`
-//! input tokens.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
@@ -32,12 +18,10 @@ use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 use crate::common;
 
 const MODEL: &str = "context-length-test-model";
-/// Context window every worker in these tests advertises.
 const CONTEXT_LENGTH: u32 = 16;
 const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 const PREFILL_FAILED: &str = "prefill_worker_failed_to_start";
 
-/// Spawn an in-process mock gRPC worker that accepts any prompt length.
 async fn start_mock_grpc_worker() -> u16 {
     serve_canned_worker(Canned {
         model: MODEL,
@@ -162,7 +146,6 @@ async fn assert_context_length_rejection(response: axum::response::Response) {
     );
 }
 
-/// The headline case from #2380: over-long prompt, disaggregated gRPC.
 #[tokio::test]
 async fn pd_over_long_prompt_is_a_400_not_a_prefill_failure() {
     let router = pd_router(Some(CONTEXT_LENGTH), Some(CONTEXT_LENGTH)).await;
@@ -179,8 +162,6 @@ async fn pd_over_long_prompt_is_a_400_not_a_prefill_failure() {
     assert_context_length_rejection(response).await;
 }
 
-/// A streaming request is rejected the same way, as a JSON error rather
-/// than an event stream (the client has to be able to read the error).
 #[tokio::test]
 async fn pd_over_long_streaming_prompt_is_a_json_400() {
     let router = pd_router(Some(CONTEXT_LENGTH), Some(CONTEXT_LENGTH)).await;
@@ -197,8 +178,6 @@ async fn pd_over_long_streaming_prompt_is_a_json_400() {
     assert_context_length_rejection(response).await;
 }
 
-/// The window is a capacity: a prompt that fits (even exactly) goes through
-/// to the engines untouched.
 #[tokio::test]
 async fn pd_prompt_within_the_window_is_forwarded() {
     let router = pd_router(Some(CONTEXT_LENGTH), Some(CONTEXT_LENGTH)).await;
@@ -213,8 +192,6 @@ async fn pd_prompt_within_the_window_is_forwarded() {
     }
 }
 
-/// A disaggregated prompt must fit both engines; the decode side's tighter
-/// window governs even when the prefill side would have taken it.
 #[tokio::test]
 async fn pd_is_bounded_by_the_tighter_side() {
     let router = pd_router(Some(CONTEXT_LENGTH * 8), Some(CONTEXT_LENGTH)).await;
@@ -231,8 +208,6 @@ async fn pd_is_bounded_by_the_tighter_side() {
     assert_context_length_rejection(response).await;
 }
 
-/// Workers that never advertised a window keep today's behavior: the gateway
-/// has no opinion and the engine remains the arbiter.
 #[tokio::test]
 async fn pd_without_an_advertised_window_forwards_as_before() {
     let router = pd_router(None, None).await;
@@ -250,8 +225,6 @@ async fn pd_without_an_advertised_window_forwards_as_before() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// The window bounds each prompt of a batch, not the batch total: three
-/// prompts that together exceed it are fine, one that alone exceeds it is not.
 #[tokio::test]
 async fn pd_batched_completion_is_bounded_per_prompt() {
     let router = pd_router(Some(CONTEXT_LENGTH), Some(CONTEXT_LENGTH)).await;
@@ -280,7 +253,6 @@ async fn pd_batched_completion_is_bounded_per_prompt() {
     assert_context_length_rejection(response).await;
 }
 
-/// The same check guards the single-worker gRPC path.
 #[tokio::test]
 async fn regular_over_long_prompt_is_a_400() {
     let router = regular_router(Some(CONTEXT_LENGTH)).await;
@@ -308,7 +280,6 @@ async fn regular_over_long_prompt_is_a_400() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// Chat requests are bounded on their rendered, tokenized prompt.
 #[tokio::test]
 async fn regular_over_long_chat_prompt_is_a_400() {
     let router = regular_router(Some(CONTEXT_LENGTH)).await;
@@ -326,11 +297,6 @@ async fn regular_over_long_chat_prompt_is_a_400() {
     assert_context_length_rejection(response).await;
 }
 
-/// A disaggregated pair's budget is the decode side's to hold: the prefill
-/// side runs one token. With a prefill window narrower than the decode
-/// window, a budget within the decode window is forwarded and one beyond it
-/// is refused naming the decode window; the prompt stays bound by the
-/// narrower side.
 #[tokio::test]
 async fn pd_budget_is_bound_by_the_decode_window_not_the_prefill_window() {
     let (prefill_window, decode_window) = (CONTEXT_LENGTH, CONTEXT_LENGTH * 8);
@@ -369,11 +335,6 @@ async fn pd_budget_is_bound_by_the_decode_window_not_the_prefill_window() {
     assert_context_length_rejection(over_long).await;
 }
 
-/// A completion budget the window could never hold is a client mistake on
-/// every route that names one, whatever the model's provider profile: the
-/// gateway refuses it before any engine sees it (the mock engines accept
-/// anything), naming the window and the budget, and forwards a budget that
-/// fits. The input's share of the window stays with the engine, as before.
 #[tokio::test]
 async fn regular_budget_beyond_the_window_is_a_400_on_every_route() {
     use openai_protocol::{

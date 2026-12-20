@@ -1,26 +1,9 @@
-//! The recorder of the gateway's sticky rank: each row is one grouped data-parallel worker
-//! (several engines behind one connection, no rank of its own) and the rank each request is
-//! pinned to under hash placement (`--grouped-dp-sticky hash`). A row of steps lists its requests
-//! by sticky key and records the rank each carries after the gateway's pin, `null` where the
-//! gateway sets none and the connection places the request on any engine. A counted row asks
-//! `keys.count` keys, `key-0` upward: a pairs row asks each twice and counts the keys whose two
-//! requests took one rank, then the others; a spread row counts what each rank took, the largest
-//! count first. The Grand Central crate replays the rows over the rank rows of one worker
-//! (`crates/grand_central/tests/classic/sticky_rank.rs`).
-//!
-//! This file is an ignored test of the gateway crate, kept beside the code it runs. It records
-//! from the checkout it is built in and writes the sheet under `CLASSIC_ROWS_OUT`, naming
-//! `CLASSIC_ROWS_COMMIT` as the commit it recorded from. The sheets Grand Central replays are in
-//! `crates/grand_central/tests/classic/sheets`; to record this one again:
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib routers::grpc::common::stages::request_execution::classic_sticky_rank_rows -- --ignored --nocapture
-//! ```
-//!
-//! Nothing in a row draws: a key's rank is its hash. The recorder runs each
-//! row twice, each time with a fresh worker, and stops if the two runs
-//! differ.
+//! Ignored test recording the gateway's sticky rank under hash placement for Grand Central replay
+//! (`crates/grand_central/tests/classic/sticky_rank.rs`); it writes the sheet under
+//! `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! routers::grpc::common::stages::request_execution::classic_sticky_rank_rows -- --ignored
+//! --nocapture`.
 
 use std::{fs, path::PathBuf};
 
@@ -36,7 +19,6 @@ const URL: &str = "ipc:///tmp/classic-sticky-rank.ipc";
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// A request with this sticky key, or with none.
     Pick { key: Option<&'static str> },
 }
 
@@ -44,8 +26,6 @@ const fn pick(key: &'static str) -> Step {
     Step::Pick { key: Some(key) }
 }
 
-/// A counted row's keys, `key-0` to `key-<count - 1>`: asked twice each in a
-/// pairs row, once each in a spread row.
 #[derive(Clone, Copy, Serialize)]
 struct Keys {
     count: u32,
@@ -55,12 +35,10 @@ struct Keys {
 #[derive(PartialEq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    /// The rank each request carries, in order: `null` where the gateway
-    /// sets none.
+    /// `null` where the gateway sets no rank.
     Sequence(Vec<Option<usize>>),
-    /// A pairs row: the keys whose two requests took one rank, then the
-    /// other keys. A spread row: what each rank took, the largest count
-    /// first.
+    /// Pairs row: keys whose two requests took one rank, then the others. Spread row: what each
+    /// rank took, largest count first.
     Counts { draws: u32, counts: Vec<u32> },
 }
 
@@ -69,8 +47,7 @@ struct Row {
     name: &'static str,
     /// The engines the worker names; `null` where it names no count.
     ranks: Option<usize>,
-    /// The ranks the worker's connection places a pin on; `null` where the
-    /// connection does not say.
+    /// `null` where the connection does not say.
     pinnable: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steps: Vec<Step>,
@@ -86,7 +63,6 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// A fresh grouped worker of `ranks` engines, or one that names no count.
 fn worker(ranks: Option<usize>) -> WorkerSelection {
     let builder = BasicWorkerBuilder::new(URL)
         .runtime_type(RuntimeType::TokenSpeed)
@@ -100,8 +76,6 @@ fn worker(ranks: Option<usize>) -> WorkerSelection {
     }
 }
 
-/// The rank one single generate request with `key` carries after the
-/// gateway's pin under hash placement.
 fn pinned(worker: &WorkerSelection, pinnable: Option<usize>, key: Option<&str>) -> Option<usize> {
     let mut plan = ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::TokenSpeed(
         Box::new(ts::GenerateRequest {

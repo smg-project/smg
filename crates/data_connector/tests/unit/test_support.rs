@@ -1,5 +1,4 @@
-//! What the crate's unit tests share: fixtures with no home in one store.
-//! Compiled for the crate's own tests only.
+//! Test fixtures shared across the crate's unit tests.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 
@@ -14,10 +13,6 @@ use crate::{
     memory::MemoryConversationItemStorage,
 };
 
-/// The in-memory item store as a store that cannot tell where its list ends: its
-/// page read lists the rows asked and never says the list ended, where the trait's
-/// own rule over its list read would. A wrapper that hands the page read through
-/// answers this store's word.
 pub(crate) struct NeverSaysEnded(pub(crate) MemoryConversationItemStorage);
 
 #[async_trait]
@@ -78,7 +73,6 @@ impl ConversationItemStorage for NeverSaysEnded {
     }
 }
 
-/// A conversation of `rows` linked items in `store`, oldest first: its id and theirs.
 pub(crate) async fn a_conversation_of(
     store: &dyn ConversationItemStorage,
     rows: usize,
@@ -109,12 +103,9 @@ pub(crate) async fn a_conversation_of(
     (conversation_id, ids)
 }
 
-/// A loopback address that refuses every connection at once, as an
-/// unreachable peer's port does, for as long as this value lives (the shape
-/// of the gRPC client's `channel::testing::RefusedEndpoint`): it holds both
-/// ends of a connection dialed from the port, where nothing has ever
-/// listened. No bind to port 0 draws the port meanwhile. Keep the value in a
-/// named binding: a `_` pattern or a temporary drops it.
+/// Refuses connections at once and keeps its port taken: it holds both ends of a connection to the
+/// port, and nothing listens there. A dropped listener would free the port for another test's
+/// stub to answer.
 #[must_use = "the address is refused only while this value lives"]
 pub(crate) struct RefusedAddress {
     _connection: (TcpStream, TcpStream),
@@ -122,7 +113,6 @@ pub(crate) struct RefusedAddress {
 }
 
 impl RefusedAddress {
-    /// Reserve a loopback port of the system's choice, and refuse it.
     pub(crate) fn reserve() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
@@ -136,12 +126,10 @@ impl RefusedAddress {
         }
     }
 
-    /// The address, `127.0.0.1:<port>`.
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// The port alone, for a URL built around it.
     pub(crate) fn port(&self) -> u16 {
         self.addr.port()
     }
@@ -155,8 +143,6 @@ mod tests {
 
     use super::RefusedAddress;
 
-    /// A connection to the address is refused at once, and a bind without
-    /// `SO_REUSEADDR` cannot take the port while the value lives.
     #[test]
     fn the_address_refuses_connections_and_keeps_its_port() {
         let refused = RefusedAddress::reserve();

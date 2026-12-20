@@ -15,7 +15,6 @@ mod prefix_affinity;
 mod tempered;
 mod warmup_slice;
 
-/// A row and its entry of the affinity column, as a case writes a pool.
 type Held = (Candidate, AffinityFacts);
 
 fn candidate(position: u32, in_flight: u32, overlap_blocks: u32) -> Held {
@@ -68,13 +67,11 @@ fn affinity(spill: Option<SpillParams>) -> PrefixAffinity {
     PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
 }
 
-/// The scores of `pool`'s rows, the facts carrying the pool's column.
 fn scores(scorer: &dyn Scorer, facts: &RequestFacts<'_>, pool: &[Held]) -> Vec<f32> {
     let column = column(pool);
     scores_beside(scorer, facts, &rows(pool), &column)
 }
 
-/// The scores of `rows` beside a column of the case's own length.
 fn scores_beside(
     scorer: &dyn Scorer,
     facts: &RequestFacts<'_>,
@@ -91,13 +88,6 @@ fn scores_beside(
     out
 }
 
-/// A request the engine makes of a prompt's token ids with no block hashed is sized as the one it
-/// makes with its list. The stage reads the list's length alone, under a `max` with the count the
-/// prompt's size gives ([`Gates::whole`], [`RequestFacts::blocks`]), and the list the engine makes
-/// is never longer than that count: one hash per whole block, as deep as the document reads at
-/// most, one for a shorter prompt, none for an empty one. So prompts of no tokens, under one block,
-/// ending on a block's edge, ending inside a block and longer than the document reads each state
-/// one size both ways: the prompt's own.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_request_made_with_no_block_hashed_is_sized_as_the_one_hashed() {
@@ -108,7 +98,6 @@ fn a_request_made_with_no_block_hashed_is_sized_as_the_one_hashed() {
     let document = PolicySpec::preset("cache_aware").expect("a preset");
     let spec = AppliedSpec::validate(&document).expect("the preset validates");
     let gates = Gates::of(None, None, Some(16));
-    // A prompt's tokens, the hashes of its list and its size in blocks.
     let prompts = [
         (0_u32, 0, 1),
         (7, 1, 1),
@@ -139,16 +128,6 @@ fn a_request_made_with_no_block_hashed_is_sized_as_the_one_hashed() {
     }
 }
 
-/// A request the engine makes of a prompt's text with no window hashed is sized as the one it makes
-/// with its list, and states the same lengths. The list the engine makes of a text is never longer
-/// than the count its bytes give: one hash per whole window, as deep as the document reads at most,
-/// one for a shorter text, none for an empty one. A window is sixty-four bytes here, four a token.
-/// So texts that are empty, under one window, ending on a window's edge, ending inside a window, of
-/// two bytes a character and longer than the document reads each state one size both ways. The
-/// whole list, hashed where a lookup reads it, is the one the making with its list holds: the same
-/// windows in the same order, under the same cache partition. A document whose prefix stage reads
-/// cache events alone reads no window of a text: behind such a making no list is hashed of one,
-/// though it reads token blocks.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_text_made_with_no_window_hashed_is_sized_as_the_one_hashed() {
@@ -156,17 +135,14 @@ fn a_text_made_with_no_window_hashed_is_sized_as_the_one_hashed() {
         document::spec::{AppliedSpec, ScoreSpec},
         engine::prompt_hashes::{HashSeeds, PromptHashes},
     };
-    // A cache partition's seeds: the plain ones would hide a list hashed under no partition.
     let seeds = HashSeeds {
         event: 11,
         partition: 13,
     };
-    // Five windows of sixty-four bytes and a tail, no two windows alike.
     let varied = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(9);
     let document = PolicySpec::preset("cache_aware").expect("a preset");
     let spec = AppliedSpec::validate(&document).expect("the preset validates");
     let gates = Gates::of(None, None, Some(16));
-    // A text, the hashes of its list and its size in windows.
     let texts = [
         (String::new(), 0, 1),
         ("a".repeat(7), 1, 1),
@@ -201,7 +177,6 @@ fn a_text_made_with_no_window_hashed_is_sized_as_the_one_hashed() {
         let (full, bare) = (gates.whole(&with_list), gates.whole(&without));
         assert_eq!((full.block, full.size), size, "{bytes}");
         assert_eq!((bare.block, bare.size), size, "{bytes}");
-        // The list a lookup asks for behind such a making is the same, under the same partition.
         let whole = unhashed.whole(&spec, None, Some(&text), seeds);
         let whole = whole.expect("the preset reads a text's windows");
         let asked = whole.over(&without);
@@ -218,11 +193,9 @@ fn a_text_made_with_no_window_hashed_is_sized_as_the_one_hashed() {
                 PromptHashes::under_document(&spec, Some(16), None, Some(&text), HashSeeds::PLAIN);
             let mut under_none = RequestFacts::default();
             plain.write_to(&mut under_none);
-            // A partition's list is none the plain seeds hash.
             assert_ne!(under_none.block_hashes, hashes);
         }
     }
-    // A document that reads token blocks and no window of a text.
     let mut index_alone = PolicySpec::preset("cache_aware").expect("a preset");
     let stages = index_alone.profiles.values_mut();
     for stage in stages.flat_map(|profile| &mut profile.score) {
@@ -272,7 +245,6 @@ fn under_the_fleet_kv_gate_affinity_yields_to_load() {
     assert_eq!(scores(&gated, &facts(16), &spread), vec![1.0, 1.0]);
     let ceiling = [reporting(0, 0, 8, 950), reporting(1, 0, 0, 900)];
     assert_eq!(scores(&gated, &facts(16), &ceiling), vec![1.0, 1.0]);
-    // The gate at its defaults never fires, whatever the usage.
     let off = affinity(None);
     assert_eq!(scores(&off, &facts(16), &ceiling), vec![1.0, 0.5]);
     assert!(KvPressure.needs().loads);
@@ -301,9 +273,6 @@ fn sized(position: u32, in_flight: u32, overlap_blocks: u32, indexed: u32) -> He
     )
 }
 
-/// The stages read the column and never the row: a decision fed no column reads as a miss for every
-/// row, and leaves the warm-up stage neutral before any counter moves, the answer its pass gives
-/// over rows that all read as just admitted.
 #[test]
 fn no_column_is_a_miss_for_every_row_and_slices_nothing() {
     let pool = [candidate(0, 1, 8), candidate(1, 1, 8), candidate(2, 1, 8)];
@@ -318,8 +287,6 @@ fn no_column_is_a_miss_for_every_row_and_slices_nothing() {
         vec![0.5, 0.5, 0.5],
         "no column: a miss for every row, the spill gate alone orders"
     );
-    // The warm-up stage: a thin worker takes a miss beside its column, and nothing is sliced
-    // without one.
     let slice = warmup(1.0, 0);
     let thin = [sized(0, 3, 0, 64), sized(1, 2, 0, 64), sized(2, 2, 0, 0)];
     let (thin_rows, thin_column) = (rows(&thin), column(&thin));
@@ -374,7 +341,6 @@ fn the_gates_read_their_parameters_and_their_defaults() {
     assert_eq!(tuned.kv_ceiling, 1.0);
     assert_eq!(tuned.block_size, 32);
     assert!(tuned.kv_configured());
-    // Eight blocks of 32 tokens at 16 a request price at 16 requests, capped at the configured 8.
     let tokens = RequestFacts::default();
     assert_eq!(tuned.margin(0.0, tuned.tokens_of(8, &tokens)), 8.0);
     let text = RequestFacts {
@@ -382,9 +348,7 @@ fn the_gates_read_their_parameters_and_their_defaults() {
         ..RequestFacts::default()
     };
     assert_eq!(tuned.tokens_of(8, &text), 64.0);
-    // The block size the host counted with (an index's learned 128) overrides the view's: eight
-    // blocks are 1024 tokens, and a hashless request of 1024 tokens is eight blocks, not the view's
-    // 32.
+    // The block size the host counted with (an index's learned 128) overrides the view's 32.
     let learned = RequestFacts {
         block_size: 128,
         prompt_tokens: 1024,
@@ -398,11 +362,8 @@ fn the_gates_read_their_parameters_and_their_defaults() {
     );
 }
 
-/// One index, one worker: with the pool's FIRST rows dropped, each kept row scores by its own entry
-/// of the column, not by the entry at its place among the kept.
 #[test]
 fn a_narrowed_pool_scores_each_kept_row_by_its_own_entry() {
-    // The dropped rows hold the deepest matches; of the two kept, the last holds more.
     let pool = [
         candidate(0, 1, 8),
         candidate(1, 1, 6),
@@ -419,8 +380,6 @@ fn a_narrowed_pool_scores_each_kept_row_by_its_own_entry() {
     assert_eq!(out, [0.5, 1.0]);
 }
 
-/// The same for the slice: with the pool's FIRST row dropped, the thin
-/// worker among the kept is found by its own entry.
 #[test]
 fn a_narrowed_pool_finds_the_thin_worker_by_its_own_entry() {
     let params = WarmupSliceParams {
@@ -431,7 +390,6 @@ fn a_narrowed_pool_finds_the_thin_worker_by_its_own_entry() {
         ..WarmupSliceParams::default()
     };
     let slice = WarmupSlice::new(&params, Gates::of(None, None, Some(16)));
-    // Thin at the first and at the last index; the first is dropped.
     let pool = [
         sized(0, 0, 0, 0),
         sized(1, 3, 0, 64),
@@ -448,9 +406,6 @@ fn a_narrowed_pool_finds_the_thin_worker_by_its_own_entry() {
     assert_eq!(out, [0.0, 0.0, 1.0]);
 }
 
-/// A decision fed no column reads as one whose column holds nothing for every candidate: the whole
-/// score vector of each stage is the same, and it is the vector the stage wrote when the five facts
-/// were fields of the row and every one of them was zero.
 #[test]
 fn an_empty_column_scores_as_a_column_of_nothing_held() {
     let rows: Vec<Candidate> = (0..)
@@ -482,9 +437,6 @@ fn an_empty_column_scores_as_a_column_of_nothing_held() {
     }
 }
 
-/// The warm-up stage takes one entry a candidate. A column that ends before the candidates is a
-/// host's mistake and fails the stage, as an index past its end does: walked as it stands it would
-/// read as a smaller fleet.
 #[test]
 #[should_panic(expected = "out of range")]
 fn the_warmup_stage_fails_on_a_column_that_ends_before_the_candidates() {
@@ -493,9 +445,6 @@ fn the_warmup_stage_fails_on_a_column_that_ends_before_the_candidates() {
     scores_beside(&warmup(1.0, 0), &facts(16), &rows(&pool), &column);
 }
 
-/// What a stage reads of the host it declares under its own name. The affinity stage reads the
-/// column on every source: the predictor's placements are entries of it, and that source asks for
-/// no events. The warm-up stage reads it too. The KV gate reads loads alone.
 #[test]
 fn every_reader_of_the_column_declares_it_whatever_feeds_it() {
     for source in [
@@ -525,10 +474,6 @@ fn every_reader_of_the_column_declares_it_whatever_feeds_it() {
     assert!(!KvPressure.needs().affinity);
 }
 
-/// The two stages that read the prompt's size declare it, under every source: a host may state zero
-/// where no stage declares the size ([`Needs::prompt_size`]), and a zero size reads every sent
-/// prefix as the whole prompt. The classic policy is handed the prompt's length always
-/// (`select_worker_with_tokens`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn the_stages_that_read_the_prompts_size_declare_it() {
     for source in [
@@ -547,7 +492,6 @@ fn the_stages_that_read_the_prompts_size_declare_it() {
     assert!(!KvPressure.needs().prompt_size);
 }
 
-/// `row` named as holding `blocks` by the index.
 fn holder(row: u32, blocks: u32) -> AffinityHolder {
     AffinityHolder {
         row,
@@ -556,7 +500,6 @@ fn holder(row: u32, blocks: u32) -> AffinityHolder {
     }
 }
 
-/// The rows a host names: the `holders`, and the `warming` rows, thin or young.
 fn named<'a>(holders: &'a [AffinityHolder], warming: &'a [u32], thin: bool) -> AffinityRows<'a> {
     AffinityRows {
         holders,
@@ -569,7 +512,6 @@ fn named<'a>(holders: &'a [AffinityHolder], warming: &'a [u32], thin: bool) -> A
     }
 }
 
-/// The scores of `rows` beside the rows a host named and no column.
 fn scores_named(
     scorer: &dyn Scorer,
     facts: &RequestFacts<'_>,
@@ -592,8 +534,6 @@ fn scores_named(
 /// column they were derived from, turn by turn.
 #[test]
 fn every_holder_named_scores_as_the_column_past_any_cap() {
-    // Rows 0 to 23 hold the deepest match and rows 24 to 31 a shallower one; rows 38 and 39 are
-    // thin, and row 38 holds the deepest too.
     let pool: Vec<Held> = (0..40u32)
         .map(|row| match row {
             0..=23 => sized(row, row % 3, 12, 64),
@@ -639,7 +579,6 @@ fn every_holder_named_scores_as_the_column_past_any_cap() {
 /// rows a filter kept.
 #[test]
 fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
-    // Two holders of the deepest match, a shallower holder, a miss.
     let pool = [
         candidate(0, 1, 8),
         candidate(1, 1, 2),
@@ -654,8 +593,6 @@ fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
         scores_named(&stage, &facts(16), &rows(&pool), named(&each, &[], false)),
         by_column
     );
-    // A filter drops the deepest holders (a retry's tried rows): the shallower holder is the
-    // deepest kept and leads on either feed.
     let over = |facts: RequestFacts<'_>| {
         let mut out = vec![0.0; 2];
         stage.score(&facts, &rows(&pool), &[1, 3], &mut out);
@@ -679,8 +616,6 @@ fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
         scores_named(&stage, &facts(16), &rows(&miss), named(&[], &[], false)),
         scores(&stage, &facts(16), &miss)
     );
-    // A placement the predictor made rides a named row as it rides a column's entry, for a source
-    // that reads it.
     let params = PrefixAffinityParams {
         threshold: Some(0.5),
         source: Some(AffinitySource::Merged),
@@ -720,7 +655,6 @@ fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
         scores_named(&merged, &facts(16), &rows(&pool), named(&each, &[], false)),
         by_column
     );
-    // One thin worker: a miss in a period goes to it on either feed.
     let thin = [sized(0, 3, 0, 64), sized(1, 2, 0, 64), sized(2, 2, 0, 0)];
     let (by_column, by_named) = (warmup(0.25, 0), warmup(0.25, 0));
     for turn in 0..8 {
@@ -731,8 +665,6 @@ fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
         );
     }
     assert_eq!(by_named.misses.load(Ordering::Relaxed), 8);
-    // Three thin workers: the miss goes to the least loaded one, the middle of the warming rows
-    // named.
     let thin = [
         sized(0, 3, 0, 64),
         sized(1, 2, 0, 64),
@@ -759,7 +691,6 @@ fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
         taken += usize::from(scored == vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     }
     assert!(taken > 0, "the middle warming row takes a miss");
-    // A deep hit on worker 0 is diverted to the thin worker on the same turns.
     let hit = [sized(0, 2, 12, 64), sized(1, 1, 0, 64), sized(2, 0, 0, 0)];
     let (by_column, by_named) = (warmup(0.25, 4), warmup(0.25, 4));
     let mut now = facts(16);
@@ -776,7 +707,6 @@ fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
         diverted += usize::from(scored == vec![0.0, 0.0, 1.0]);
     }
     assert_eq!(diverted, 2);
-    // Young rows among warm ones take the misses and no diverted hit.
     let young = [sized(0, 1, 0, 0), sized(1, 1, 0, 0), sized(2, 0, 0, 2)];
     let slice = warmup(1.0, 1);
     assert_eq!(
@@ -794,8 +724,6 @@ fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
     );
 }
 
-/// Kept rows a narrowing stage swapped: a pass's walk starts over at a row behind its cursor, so
-/// each kept row scores by its own entry on either feed, at the prefix stage and at the slice.
 #[test]
 fn kept_rows_out_of_order_score_alike_on_either_feed() {
     let pool = [
@@ -819,7 +747,6 @@ fn kept_rows_out_of_order_score_alike_on_either_feed() {
         affinity(None).score(facts, &rows(&pool), &[3, 1, 2], &mut out);
         assert_eq!(out, [0.5, 1.0, 0.5], "{feed}");
     }
-    // Two thin workers, the less loaded behind the other among the kept.
     let pool = [
         sized(0, 5, 0, 64),
         sized(1, 1, 0, 0),
@@ -842,14 +769,8 @@ fn kept_rows_out_of_order_score_alike_on_either_feed() {
     }
 }
 
-/// Behind a draw the rows handed are the drawn rows and the rows a host named. The gate's mean is
-/// the drawn rows' alone: a busy holder lifts a mean taken over the rows handed, and passes the
-/// gate it is judged by.
 #[test]
 fn the_spill_gate_reads_the_drawn_rows_mean_where_the_engine_set_one() {
-    // The holder has 8 in flight and the two drawn rows 2 each. Over the rows handed the mean is 4:
-    // 8 is not past 4 + 4, the holder stays. Over the drawn rows it is 2: 8 is past 1.5 times 2 and
-    // past 2 + 4, the holder spills.
     let pool = rows(&[candidate(0, 8, 0), candidate(1, 2, 0), candidate(2, 2, 0)]);
     let stage = affinity(None);
     let holders = [holder(0, 8)];
@@ -866,8 +787,6 @@ fn the_spill_gate_reads_the_drawn_rows_mean_where_the_engine_set_one() {
         scores_named(&stage, &facts(16), &pool, behind_a_draw),
         vec![0.0, 0.5, 0.5]
     );
-    // A warming row busier than its peers takes no miss either whole or behind a draw, and leaves
-    // the miss counter untouched.
     let warming = named(&[], &[0], true);
     let slice = warmup(1.0, 0);
     assert_eq!(
@@ -885,19 +804,14 @@ fn the_spill_gate_reads_the_drawn_rows_mean_where_the_engine_set_one() {
     assert_eq!(slice.misses.load(Ordering::Relaxed), 0);
 }
 
-/// Behind a draw the rows handed stand in the draw's order, and both stages read the rows a host
-/// named as the walk of a whole read asked in that order reads them: the two read the same scores.
-/// That a read behind a draw keeps no cursor is the feed's own case.
 #[test]
 fn behind_a_draw_the_stages_read_the_rows_named_as_a_whole_read_does() {
     let pool: Vec<Held> = (0..6).map(|row| candidate(row, 2, 0)).collect();
     let pool = rows(&pool);
-    // A draw's order. The holders are shallow, so the slice takes the miss and asks its warming
-    // rows.
     let order = [4u32, 1, 5, 0, 3, 2];
     let holders = [holder(1, 4), holder(4, 4), holder(5, 3)];
+    // The deepest holder has 4 of 16 blocks: the slice takes the miss and reads its warming rows.
     let whole = named(&holders, &[0, 3], true);
-    // The mean of the rows handed, so both reads judge by one mean.
     let drawn = AffinityRows {
         mean_in_flight: Some(2.0),
         ..whole
@@ -917,8 +831,6 @@ fn behind_a_draw_the_stages_read_the_rows_named_as_a_whole_read_does() {
     }
 }
 
-/// A pass that orders nothing under the fleet's KV gate takes back the word an earlier pass of its
-/// stage left: the price did not keep the pick behind it.
 #[test]
 fn a_pass_under_the_kv_gate_takes_the_stages_word_back() {
     let kv = KvPressureParams {
@@ -960,8 +872,6 @@ fn a_pass_under_the_kv_gate_takes_the_stages_word_back() {
     assert!(!held());
 }
 
-/// The front pass takes the word back as the whole pass does: under the fleet's KV gate it says
-/// every row alike, and the price an earlier pass judged by is not said.
 #[test]
 fn a_front_pass_under_the_kv_gate_takes_the_stages_word_back() {
     let kv = KvPressureParams {
@@ -1033,10 +943,6 @@ fn the_affinity_stages_answer_row_by_row_unless_the_fleet_kv_gate_is_configured(
     assert!(KvPressure.row_wise());
 }
 
-/// The two ranks say the word their scores read as ([`ScoreFront::of`]), and score a row alike by
-/// either entry. Seeded pools of one to forty rows, a part of them kept: nobody, some or every row
-/// holds the request, rows stand over and under the spill gate, and some rows warm. Two builds of
-/// each stage are asked side by side, one by each entry, so the slice's counters turn alike.
 #[test]
 fn the_ranks_say_the_word_their_scores_read_as() {
     let spill = || {
@@ -1049,7 +955,6 @@ fn the_ranks_say_the_word_their_scores_read_as() {
     let plain: [Box<dyn Scorer>; 2] = [Box::new(affinity(spill())), Box::new(warmup(0.25, 3))];
     let said: [Box<dyn Scorer>; 2] = [Box::new(affinity(spill())), Box::new(warmup(0.25, 3))];
     let mut draw = Draw::new(0x51ce);
-    // The words said, a stage: alike, no row at the ceiling, one, more.
     let mut words = [[0u32; 4]; 2];
     for round in 0..4_000u64 {
         let n = 1 + draw.below(40) as u32;
@@ -1062,7 +967,6 @@ fn the_ranks_say_the_word_their_scores_read_as() {
             })
             .collect();
         let (rows, column) = (rows(&pool), column(&pool));
-        // One row in four is left out, and never every row.
         let mut kept: Vec<u32> = (0..n).filter(|_| draw.below(4) != 0).collect();
         if kept.is_empty() {
             kept.push(draw.below(n as usize) as u32);
@@ -1094,12 +998,9 @@ fn the_ranks_say_the_word_their_scores_read_as() {
             words[stage][which] += 1;
         }
     }
-    // Each stage said each of its words in some rounds: the holders' stage every one, the slice
-    // alike and its one row.
     assert!(words[0].iter().all(|&rounds| rounds > 50), "{words:?}");
     assert!(words[1][0] > 50 && words[1][2] > 50, "{words:?}");
     assert_eq!((words[1][1], words[1][3]), (0, 0), "{words:?}");
-    // A lone kept row that takes the request stands at the ceiling, which reads alike.
     let pool = [sized(0, 3, 0, 64), sized(1, 2, 0, 64), sized(2, 5, 0, 0)];
     let (three, held) = (rows(&pool), column(&pool));
     let fed = RequestFacts {
@@ -1109,16 +1010,12 @@ fn the_ranks_say_the_word_their_scores_read_as() {
     let mut lone = [0.0];
     let (_, word) = warmup(0.25, 0).score_front(&fed, &three, &[2], &[2], &mut lone);
     assert_eq!((lone, word), ([1.0], ScoreFront::Alike));
-    // A decision fed no column: the slice stands alike, and no row holds the request.
     let unfed = facts(16);
     let (mut slices, mut holds) = ([0.0; 3], [0.0; 3]);
     let (_, word) = warmup(0.25, 0).score_front(&unfed, &three, &kept(3), &kept(3), &mut slices);
     assert_eq!((slices, word), ([1.0; 3], ScoreFront::Alike));
     let (_, word) = affinity(None).score_front(&unfed, &three, &kept(3), &kept(3), &mut holds);
     assert_eq!((holds, word), ([0.5; 3], ScoreFront::At(0)));
-    // Of the rows a host named the holders' stage says its one row, a count under a decision's
-    // targets, and the slice says nothing. Both score as by the plain entry: the second row holds
-    // the request and the third warms.
     let holders = [holder(1, 8)];
     let naming = RequestFacts {
         named: Some(named(&holders, &[2], true)),
@@ -1145,7 +1042,6 @@ fn the_ranks_say_the_word_their_scores_read_as() {
         );
         assert_eq!(by_front, by_score, "{}", plain.name());
     }
-    // Under the fleet's KV gate both ranks stand alike.
     let kv = KvPressureParams {
         spread: Some(0.3),
         ceiling: Some(0.9),
@@ -1167,7 +1063,6 @@ fn the_ranks_say_the_word_their_scores_read_as() {
         affinity: &usage,
         ..facts(16)
     };
-    // Over the rows a host named the gate's answer stays unsaid: the first row holds the request.
     let first = [holder(0, 8)];
     let pressed_named = RequestFacts {
         named: Some(named(&first, &[], false)),
@@ -1193,13 +1088,6 @@ fn the_ranks_say_the_word_their_scores_read_as() {
     }
 }
 
-/// Of the rows a host named the holders' stage says its count of the rows at its ceiling where that
-/// count is under a decision's targets ([`MAX_TARGETS`]) and not every row, and nothing of any
-/// other rows. It scores a row alike by either entry. Seeded pools of one to twelve rows, a part of
-/// them kept, are read by each naming: the holders with what each holds, the same behind a draw,
-/// and a lent tree's match. Nobody, some or every row holds the request, at one of two depths, and
-/// one row in two reports a backlog. Three builds of the stage are asked: the plain one, one under
-/// a decay, and one under a decay and a temperature.
 #[test]
 fn the_holders_stage_says_a_count_under_the_targets_of_rows_a_host_named() {
     let spill = || {
@@ -1209,7 +1097,6 @@ fn the_holders_stage_says_a_count_under_the_targets_of_rows_a_host_named() {
             ..SpillParams::default()
         })
     };
-    // The stage's second type, under a decay and the temperature named.
     let decaying = |temperature: Option<f32>| {
         let params = PrefixAffinityParams {
             decay: Some(0.5),
@@ -1225,7 +1112,6 @@ fn the_holders_stage_says_a_count_under_the_targets_of_rows_a_host_named() {
         [Box::new(decaying(Some(0.5))), Box::new(decaying(Some(0.5)))],
     ];
     let mut draw = Draw::new(0x2155);
-    // The words said, a stage and a naming: no row at the ceiling, one, two or three, and nothing.
     let mut words = [[[0u32; 4]; 3]; 3];
     for round in 0..3_000u64 {
         let n = 1 + draw.below(12) as u32;
@@ -1236,8 +1122,6 @@ fn the_holders_stage_says_a_count_under_the_targets_of_rows_a_host_named() {
                 let depth = [8, 4][draw.below(2)];
                 let (row, held) =
                     sized(i, draw.below(12) as u32, if holds { depth } else { 0 }, 64);
-                // One row in two reports a backlog, of up to four requests' tokens: what a decay
-                // reads.
                 let load = (draw.below(2) == 0).then(|| LoadRow {
                     waiting_uncached_tokens: 64 * draw.below(16) as u32,
                     live_rate: 1000,
@@ -1252,7 +1136,6 @@ fn the_holders_stage_says_a_count_under_the_targets_of_rows_a_host_named() {
             .filter(|(_, held)| held.overlap_blocks > 0)
             .map(|(row, held)| holder(row.position, held.overlap_blocks))
             .collect();
-        // One row in four is left out, and never every row.
         let mut kept: Vec<u32> = (0..n).filter(|_| draw.below(4) != 0).collect();
         if kept.is_empty() {
             kept.push(draw.below(n as usize) as u32);
@@ -1284,8 +1167,6 @@ fn the_holders_stage_says_a_count_under_the_targets_of_rows_a_host_named() {
                     said.score_front(&facts, &rows, &kept, &kept, &mut by_front);
                 assert_eq!(by_front, by_score, "{at}");
                 assert_eq!(front_band, band, "{at}");
-                // The word the scores read as is said where it is a count under the targets, and
-                // nothing is said of any other.
                 let read = ScoreFront::of(plain.spread(), &by_score);
                 let expected = match read {
                     ScoreFront::At(count) if (count as usize) < MAX_TARGETS => read,
@@ -1302,7 +1183,6 @@ fn the_holders_stage_says_a_count_under_the_targets_of_rows_a_host_named() {
             }
         }
     }
-    // Each stage said each of its words under each naming in some rounds, and nothing in others.
     assert!(
         words.iter().flatten().flatten().all(|&rounds| rounds > 20),
         "{words:?}"

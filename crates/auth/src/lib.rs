@@ -1,10 +1,5 @@
-//! Authentication and authorization module for control plane APIs.
-//!
-//! This module provides:
-//! - JWT/OIDC authentication for external IDP integration
-//! - API key authentication with role-based access
-//! - Audit logging for control plane operations
-//! - Middleware for securing admin and worker routes
+//! Authentication and authorization for control plane APIs: JWT/OIDC, API keys with roles, audit
+//! logging and middleware.
 
 mod audit;
 mod config;
@@ -23,9 +18,5 @@ pub use middleware::{
 };
 
 /// Request ID for correlation in audit logs.
-///
-/// This type can be added to request extensions to provide request IDs
-/// for audit logging. The middleware will extract this from request
-/// extensions if present.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RequestId(pub String);
