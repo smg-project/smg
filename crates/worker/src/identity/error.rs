@@ -40,6 +40,34 @@ fn shown(url: &str) -> String {
     }
 }
 
+impl WorkerError {
+    /// Formats this error with `redacted_url` when its `url` field equals `raw_url`.
+    pub(crate) fn display_redacted(&self, raw_url: &str, redacted_url: &str) -> String {
+        match self {
+            Self::HealthCheckFailed { url, reason } if url == raw_url => {
+                format!("Health check failed for worker {redacted_url}: {reason}")
+            }
+            Self::WorkerNotFound { url } if url == raw_url => {
+                format!("Worker not found: {redacted_url}")
+            }
+            Self::NetworkError { url, error } if url == raw_url => {
+                format!("Network error for worker {redacted_url}: {error}")
+            }
+            Self::ConnectionFailed { url, reason } if url == raw_url => {
+                format!("Connection failed for worker {redacted_url}: {reason}")
+            }
+            Self::OperationFailed {
+                url,
+                operation,
+                reason,
+            } if url == raw_url => {
+                format!("{operation} failed for worker {redacted_url}: {reason}")
+            }
+            _ => self.to_string(),
+        }
+    }
+}
+
 /// Result type for worker operations.
 pub type WorkerResult<T> = Result<T, WorkerError>;
 

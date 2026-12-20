@@ -1804,36 +1804,38 @@ impl WorkerManager {
             .collect()
     }
 
-    async fn admin_fan_out<K, N, F, Fut>(
+    async fn admin_fan_out<F, Fut>(
         workers: Vec<Arc<dyn Worker>>,
-        name: N,
         op: F,
-    ) -> (Vec<K>, Vec<(K, String)>)
+    ) -> (Vec<String>, Vec<(String, String)>)
     where
-        N: Fn(&dyn Worker) -> K,
         F: Fn(Arc<dyn Worker>) -> Fut,
         Fut: Future<Output = WorkerResult<()>>,
     {
         let futures: Vec<_> = workers
             .into_iter()
             .map(|worker| {
-                let key = name(worker.as_ref());
+                let redacted = worker.redacted_url().to_string();
+                let raw = worker.url().to_string();
                 let fut = op(worker);
-                async move { (key, fut.await) }
+                async move { (redacted, raw, fut.await) }
             })
             .collect();
 
-        let results: Vec<(K, WorkerResult<()>)> = stream::iter(futures)
+        let results: Vec<(String, String, WorkerResult<()>)> = stream::iter(futures)
             .buffer_unordered(MAX_CONCURRENT)
             .collect()
             .await;
 
         let mut successful = Vec::new();
         let mut failed = Vec::new();
-        for (key, result) in results {
+        for (redacted, raw, result) in results {
             match result {
-                Ok(()) => successful.push(key),
-                Err(e) => failed.push((key, e.to_string())),
+                Ok(()) => successful.push(redacted),
+                Err(e) => {
+                    let err = e.display_redacted(&raw, &redacted);
+                    failed.push((redacted, err));
+                }
             }
         }
         (successful, failed)
@@ -2191,7 +2193,8 @@ impl WorkerManager {
         (result, successful_keys)
     }
 
-    /// Start a profiling run on all workers, or only on the one matching `worker_url`.
+    /// Start a profiling run on all workers, or only on the one matching `worker_url`; the result
+    /// names workers by redacted URL.
     pub async fn start_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         options: &ProfileOptions,
@@ -2205,7 +2208,8 @@ impl WorkerManager {
         .await
     }
 
-    /// Stop the in-flight profiling run on all workers, or only on the one matching `worker_url`.
+    /// Stop the in-flight profiling run on all workers, or only on the one matching `worker_url`;
+    /// the result names workers by redacted URL.
     pub async fn stop_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         worker_url: Option<&str>,
@@ -2245,7 +2249,7 @@ impl WorkerManager {
 
         info!("{} profiling on {} workers", verb.doing, total_workers);
 
-        let (successful, failed) = Self::admin_fan_out(workers, |w| w.url().to_string(), op).await;
+        let (successful, failed) = Self::admin_fan_out(workers, op).await;
 
         let message = if failed.is_empty() {
             format!(
