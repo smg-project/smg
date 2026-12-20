@@ -1,15 +1,28 @@
 //! Booking and token charge counts for the hold and rate limit tests.
 
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{atomic::Ordering::SeqCst, Arc};
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Standing, SHARDS};
+use super::{Admitted, Bookings, Standing, SHARDS};
+
+/// The bookings of the document of `admitted`, and each other document's that its engine keeps.
+fn kept(admitted: &Admitted) -> Vec<Arc<Bookings>> {
+    let documents = admitted.active().documents.read();
+    let others = documents.iter().map(|(_, kept)| Arc::clone(kept));
+    let others = others.filter(|kept| !Arc::ptr_eq(kept, &admitted.bookings));
+    others.chain([Arc::clone(&admitted.bookings)]).collect()
+}
+
+/// The documents whose bookings the engine of `admitted` keeps: no more for more documents gone.
+pub(crate) fn tables(admitted: &Admitted) -> usize {
+    admitted.active().documents.read().len()
+}
 
 /// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
     let mut parts = 0;
-    for kept in &admitted.bookings.0 {
+    for kept in kept(admitted).iter().flat_map(|kept| &kept.0) {
         let kept = kept.lock();
         let booked = kept.booked.values();
         parts += booked.filter(|booking| booking.pools != 0).count();
@@ -52,13 +65,15 @@ pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
 /// A decode call may leave a pair's record with no pool booked until its next event.
 /// No booking record may outlive its pair.
 pub(crate) fn records(admitted: &Admitted) -> usize {
-    let shards = admitted.bookings.0.iter();
+    let kept = kept(admitted);
+    let shards = kept.iter().flat_map(|kept| &kept.0);
     shards.map(|kept| kept.lock().booked.len()).sum()
 }
 
 /// Capacity in entries must stay zero until the first booking, even on a missed lookup.
 pub(crate) fn room(admitted: &Admitted) -> usize {
-    let shards = admitted.bookings.0.iter();
+    let kept = kept(admitted);
+    let shards = kept.iter().flat_map(|kept| &kept.0);
     shards.map(|kept| kept.lock().booked.capacity()).sum()
 }
 

@@ -32,7 +32,7 @@ use std::{
     },
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 
 pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
@@ -43,8 +43,8 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, BookedSlot, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since,
+    WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -605,7 +605,7 @@ const SHARDS: usize = 16;
 /// picked: the member it stands on in each pool, the pools where it still
 /// stands, whether its decodes' part stands on to the decode's send
 /// ([`Admitted::books_to_send`]), and whether a decode call issued the
-/// side ([`Admitted::asked_by_call`]).
+/// side ([`Bookings::asked_by_call`]).
 #[derive(Debug)]
 struct Booking {
     /// The member that the part stands on in the first pool and in the
@@ -614,14 +614,14 @@ struct Booking {
     on: [Option<Arc<Since>>; 2],
     part: Part,
     /// The tokens of the part left to prefill, as the first pool's member
-    /// counts them: zero under load limits that read none.
+    /// counts them: its whole prompt where it states none, for a later document that reads them.
     left: i64,
     pools: u8,
     to_send: bool,
     /// A decode call issued the pair's decode, and no other word of the
     /// pair came since but a release of that side alone. The record then
     /// stands with no pool left too: a call that takes no decode puts
-    /// the part on its worker again from it ([`Admitted::books_again`]).
+    /// the part on its worker again from it ([`Bookings::books_again`]).
     asked: bool,
     /// State of this single booking's `sent.in_flight` unsent unit once a
     /// primary `Placed::guard` or `Placed::ahead` transfers it to `worker.load()`.
@@ -786,6 +786,8 @@ pub(crate) enum Key {
     Lease(u64),
 }
 
+pub(crate) type BookingKey = (u64, Key);
+
 /// The pool of a plan's one list, and of a pair's prefills, as a booking
 /// on an admission's load limits names its pools: the pool a single's word or a
 /// prefill's ends a booking on.
@@ -814,12 +816,13 @@ pub(crate) const fn pool_of(side: Side) -> u8 {
 /// It takes the two by themselves and not the held decision whole: a
 /// caller on a cold road that hands that value on by its address has it
 /// built in memory on its road in line too.
-pub(crate) fn booked(decision: &Decision, lease: &Lease) -> Option<Key> {
+pub(crate) fn booked(decision: &Decision, lease: &Lease) -> Option<BookingKey> {
     let pick = decision.pick()?;
-    pick.targets.booked().then_some(match lease.side {
+    let key = match lease.side {
         Side::Single => Key::Seed(pick.trace.seed),
         Side::Prefill | Side::Decode | Side::Encode => Key::Lease(lease.id.0),
-    })
+    };
+    pick.targets.booked().then_some((lease.generation, key))
 }
 
 /// The key an admission keeps what the limits charged a request under,
@@ -871,7 +874,7 @@ impl Standing {
         }
     }
 
-    /// One lookup lets [`Admitted::unbook`] and [`Admitted::left`] read and remove a booking.
+    /// One lookup lets [`Admitted::unbook`] and [`Bookings::left`] read and remove a booking.
     /// Skip empty maps because a vacant entry can allocate even on the first miss.
     /// A miss in a nonempty map may grow it as the next booking would. Expect misses
     /// on release after dispatch, a second end of the same pool, or a lease with no booking.
@@ -887,10 +890,25 @@ impl Standing {
     }
 }
 
+type SlotKey = (Arc<(Box<str>, Box<str>)>, usize, super::Key);
+
+/// Each member's slot by its admission, model, pool and worker, and the count to drop dead ones at.
+#[derive(Debug, Default)]
+pub(super) struct Slots(Mutex<(FxHashMap<SlotKey, Weak<BookedSlot>>, usize)>);
+
+/// What an engine keeps across its documents: each one's bookings by its number, for a lease's
+/// word behind a later document, a table that stays empty for a document gone, and the slots.
+#[derive(Debug, Default)]
+pub(crate) struct ActiveBookings {
+    documents: RwLock<Vec<(u64, Arc<Bookings>)>>,
+    none: Arc<Bookings>,
+    pub(super) slots: Arc<Slots>,
+}
+
 /// What stands under one engine until the words of each request's lease
 /// end it, by the key of each one's request.
 #[derive(Debug, Default)]
-pub(super) struct Bookings([Mutex<Standing>; SHARDS]);
+pub(crate) struct Bookings([Mutex<Standing>; SHARDS]);
 
 impl Bookings {
     fn of(&self, key: Key) -> &Mutex<Standing> {
@@ -962,6 +980,16 @@ impl Admitted {
         bands.reduce(|(least, most), (low, high)| (least.min(low), most.max(high)))
     }
 
+    /// What the engine keeps across its documents: under no engine, the slots alone.
+    pub(crate) fn active(&self) -> &ActiveBookings {
+        self.active.get_or_init(Arc::default)
+    }
+
+    /// This document's own bookings, where the words of its own leases end them.
+    pub(crate) fn bookings(&self) -> &Bookings {
+        &self.bookings
+    }
+
     /// A request's placing call picked its workers: its `part` goes on
     /// the workers that `picked` names in `pools` of `load_limits`, and
     /// stands there under `key`, so that the words of its request's lease
@@ -998,7 +1026,7 @@ impl Admitted {
         let left = if load_limits.sized() {
             i64::from(Left(part).whole().uncached)
         } else {
-            0
+            i64::from(part.tokens)
         };
         let mut booking = Booking {
             on: [None, None],
@@ -1062,11 +1090,15 @@ impl Admitted {
     /// either way, as at [`Self::unbook`].
     pub(crate) fn sent_booked(
         &self,
-        key: Key,
+        (generation, key): BookingKey,
         pool: u8,
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
     ) -> bool {
+        // Another document's booking: the caller counts the send, and its lease's word ends it.
+        if generation != self.generation {
+            return false;
+        }
         let mut kept = self.bookings.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return false;
@@ -1087,7 +1119,7 @@ impl Admitted {
     /// decode call, and no count of sends took it there, since its
     /// sessions rule keeps it from the profile. The admissions' own count
     /// takes it at its send, which ends the part ([`Self::unbook`]), as
-    /// its release does. Its prefill's end leaves it ([`Self::left`]).
+    /// its release does. Its prefill's end leaves it ([`Bookings::left`]).
     pub(crate) fn books_to_send(&self, key: Key) {
         if let Some(booking) = self.bookings.of(key).lock().booked.get_mut(&key) {
             booking.to_send = true;
@@ -1100,7 +1132,7 @@ impl Admitted {
     /// an earlier document's engine, or a request that booked none. What
     /// the limits charged the request stands until its own end.
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
-        self.end(key, pools, false);
+        self.bookings.unbook(key, pools);
     }
 
     /// Unwind-safe rollback of a newly recorded booking in `Booking::keep` /
@@ -1119,6 +1151,51 @@ impl Admitted {
             record.remove();
         }
     }
+}
+
+impl Slots {
+    /// The slot of `key`'s worker in `pool` of `limits`, which a member of another document's
+    /// limits of that admission and model shares. A member that joins again starts a new one.
+    pub(super) fn of(&self, limits: &LoadLimits, pool: usize, key: super::Key) -> Arc<BookedSlot> {
+        let (slots, drop_at) = &mut *self.0.lock();
+        let key = (Arc::clone(&limits.family), pool, key);
+        let kept = slots.get(&key).and_then(Weak::upgrade);
+        if let Some(slot) = kept.filter(|slot| slot.generation.load(SeqCst) != limits.generation) {
+            return slot;
+        }
+        if slots.len() >= *drop_at {
+            slots.retain(|_, slot| slot.strong_count() != 0);
+            *drop_at = 2 * slots.len() + 16;
+        }
+        let slot = Arc::default();
+        slots.insert(key, Arc::downgrade(&slot));
+        slot
+    }
+}
+
+impl ActiveBookings {
+    /// Keeps `bookings`, the document `generation`'s, and lets an earlier document's go once
+    /// that document is gone and its last booking ended.
+    pub(super) fn keep(&self, generation: u64, bookings: &Arc<Bookings>) {
+        let books = |kept: &Bookings| kept.0.iter().any(|kept| !kept.lock().booked.is_empty());
+        let mut kept = self.documents.write();
+        kept.retain(|(_, kept)| Arc::strong_count(kept) > 1 || books(kept));
+        kept.push((generation, Arc::clone(bookings)));
+    }
+
+    /// The bookings of the document `generation`, the newest first.
+    pub(crate) fn of(&self, generation: u64) -> Arc<Bookings> {
+        let kept = self.documents.read();
+        let found = kept.iter().rev().find(|(of, _)| *of == generation);
+        Arc::clone(found.map_or(&self.none, |(_, kept)| kept))
+    }
+}
+
+impl Bookings {
+    /// [`Admitted::unbook`], under the document that keeps these bookings.
+    pub(crate) fn unbook(&self, key: Key, pools: u8) {
+        self.end(key, pools, false);
+    }
 
     /// [`Self::unbook`], by a word that is the release of the decode alone
     /// where `released`. Behind a decode call such a release may be the
@@ -1132,7 +1209,7 @@ impl Admitted {
     /// reads it takes it out. Read by one find and removed by a second,
     /// the end of a booking hashed its key and probed the map twice.
     fn end(&self, key: Key, pools: u8, released: bool) {
-        let mut kept = self.bookings.of(key).lock();
+        let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return;
         };
@@ -1146,7 +1223,7 @@ impl Admitted {
 
     /// Moves the booking kept under the seed `seed` to the number `lease`
     /// of its request's lease. A controller keeps a request's booking
-    /// under its seed at the decision ([`Self::record`]). From the filing
+    /// under its seed at the decision ([`Admitted::record`]). From the filing
     /// on it keeps it under the lease's number: the words the file tells
     /// of that lease end it there ([`Self::unbook`]). Nothing moves where
     /// no booking stands under the seed.
@@ -1158,10 +1235,10 @@ impl Admitted {
     #[cfg(feature = "controller")]
     pub(crate) fn rekey(&self, seed: u64, lease: u64) {
         let (from, to) = (Key::Seed(seed), Key::Lease(lease));
-        let Some(mut booking) = self.bookings.of(from).lock().booked.remove(&from) else {
+        let Some(mut booking) = self.of(from).lock().booked.remove(&from) else {
             return;
         };
-        match self.bookings.of(to).lock().booked.entry(to) {
+        match self.of(to).lock().booked.entry(to) {
             Entry::Occupied(_) => booking.ends(FIRST | DECODES),
             Entry::Vacant(free) => {
                 free.insert(booking);
@@ -1172,12 +1249,12 @@ impl Admitted {
     /// A decode call issued the decode of the pair booked under `key`. A
     /// count of sends took the side at that issue where its stages hear
     /// of it: its part leaves the decodes' load limits. A side `kept` from the
-    /// profile books on to its send ([`Self::books_to_send`]). Either way
+    /// profile books on to its send ([`Admitted::books_to_send`]). Either way
     /// the record stays until the pair's next word: the call may take no
     /// decode, and the part then stands again ([`Self::books_again`]).
     /// One lock, the one this word took before it kept the record.
     pub(crate) fn asked_by_call(&self, key: Key, kept: bool) {
-        let mut records = self.bookings.of(key).lock();
+        let mut records = self.of(key).lock();
         let Some(booking) = records.booked.get_mut(&key) else {
             return;
         };
@@ -1197,7 +1274,7 @@ impl Admitted {
     /// a side that goes at its own instant is cleared. A pair that no call
     /// asked, or that keeps no record under this engine, books nothing.
     pub(crate) fn books_again(&self, key: Key) {
-        let mut kept = self.bookings.of(key).lock();
+        let mut kept = self.of(key).lock();
         let Some(booking) = kept.booked.get_mut(&key) else {
             return;
         };
@@ -1219,7 +1296,7 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     pub(crate) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
-        if let Some(key) = booked(held.decision, held.lease) {
+        if let Some((_, key)) = booked(held.decision, held.lease) {
             // A release that ends the prefill is the pair's last word.
             self.end(key, pools, pools & FIRST == 0);
         }
@@ -1229,19 +1306,19 @@ impl Admitted {
     /// at its prefill's end, or at the release of a prefill that never
     /// went: a decode that never went leaves with its prefill. A part
     /// that books on to its decode's send stays
-    /// ([`Self::books_to_send`]): that decode goes at its own later
+    /// ([`Admitted::books_to_send`]): that decode goes at its own later
     /// instant, and the load limits read it until then. Out of line and cold,
     /// as [`Self::ended`] is.
     #[cold]
     #[inline(never)]
     pub(crate) fn left(&self, held: &HeldDecision<'_>) {
-        let Some(key) = booked(held.decision, held.lease) else {
+        let Some((_, key)) = booked(held.decision, held.lease) else {
             return;
         };
         // The record's one lock holds the read of a part that stays and
         // the end of one that leaves. The prefill's end is no release of
         // the decode: a call's wait ends here.
-        let mut kept = self.bookings.of(key).lock();
+        let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return;
         };
@@ -1255,7 +1332,9 @@ impl Admitted {
             record.remove();
         }
     }
+}
 
+impl Admitted {
     /// Keeps what the limits charged a request, `charged`, under `key`: a
     /// single request's seed, a pair's lease. The end of the request's
     /// lease takes the word and trues the limits up ([`Self::settled`]),
@@ -1539,7 +1618,7 @@ impl Admitted {
     /// it.
     pub(crate) fn pair_primary_guard<R>(
         &self,
-        key: Option<Key>,
+        key: Option<BookingKey>,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
@@ -1547,9 +1626,10 @@ impl Admitted {
         if !self.reads_in_flight {
             return (make_guard(), None, false);
         }
-        if let Some(key) = key {
+        if let Some((generation, key)) = key {
             let _defer = super::defer_in_flight_observers();
-            let mut kept = self.bookings.of(key).lock();
+            let other = (generation != self.generation).then(|| self.active().of(generation));
+            let mut kept = other.as_deref().unwrap_or(&self.bookings).of(key).lock();
             let paired = kept
                 .booked
                 .get_mut(&key)

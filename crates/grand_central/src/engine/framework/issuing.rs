@@ -25,7 +25,7 @@
 //! [`Takers`].
 
 #[cfg(feature = "in-process")]
-use super::admission::booked::pool_of;
+use super::admission::booked::{pool_of, ActiveBookings, BookingKey};
 // `Takers` is named only by doc links of this module.
 #[cfg(doc)]
 use super::Takers;
@@ -780,6 +780,7 @@ pub(crate) struct Stood<'a> {
     /// A profile made under a generation below this one stood. With
     /// none, every profile stood: the engine whole.
     pub(super) below: Option<u64>,
+    pub(super) bookings: Option<&'a ActiveBookings>,
 }
 
 #[cfg(feature = "in-process")]
@@ -790,13 +791,18 @@ impl<'a> Stood<'a> {
     /// hearing from a generation below the bound ([`Engine::keep_from`]).
     #[inline]
     fn stages(self, takers: &'a [StagePlace]) -> impl Iterator<Item = &'a dyn Lifecycle> {
-        let Self { engine, below } = self;
+        let Self { engine, below, .. } = self;
         takers.iter().filter_map(move |place| {
             if below.is_none_or(|below| engine.born[place.profile()] < below) {
                 return Some(place.stage(&engine.profiles));
             }
             engine.heard_on(*place, below?)
         })
+    }
+
+    pub(crate) const fn with_bookings(mut self, bookings: &'a ActiveBookings) -> Self {
+        self.bookings = Some(bookings);
+        self
     }
 }
 
@@ -816,7 +822,7 @@ pub(crate) trait Stated {
     /// ([`Targets::book`](crate::engine::decision::Targets::book)).
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    fn booked(&self) -> Option<super::admission::booked::Key> {
+    fn booked(&self) -> Option<BookingKey> {
         None
     }
 }
@@ -905,14 +911,14 @@ impl Issuing for &Engine {
     #[inline(always)]
     fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.ended(held, pools);
+            admitted.bookings().ended(held, pools);
         }
     }
 
     #[inline(always)]
     fn left(self, held: &HeldDecision<'_>) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.left(held);
+            admitted.bookings().left(held);
         }
     }
 
@@ -1007,6 +1013,20 @@ impl Issuing for Apart<'_> {
 // of. A word's stages are the ones that take it and whose profile stood.
 #[cfg(feature = "in-process")]
 impl Issuing for Stood<'_> {
+    const BOOKS: bool = true;
+
+    fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
+        if let Some(bookings) = self.bookings {
+            bookings.of(held.lease.generation).ended(held, pools);
+        }
+    }
+
+    fn left(self, held: &HeldDecision<'_>) {
+        if let Some(bookings) = self.bookings {
+            bookings.of(held.lease.generation).left(held);
+        }
+    }
+
     #[inline]
     fn dispatched_table(self, lease: &Lease, target: &Target, side: Side) {
         self.engine.dispatched_table(lease, target, side);

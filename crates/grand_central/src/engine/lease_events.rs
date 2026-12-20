@@ -28,7 +28,9 @@
 
 use std::time::Instant;
 
-pub(crate) use super::framework::admission::booked::{booked, key, DECODE_POOL, FIRST_POOL};
+pub(crate) use super::framework::admission::booked::{
+    booked, key, BookingKey, DECODE_POOL, FIRST_POOL,
+};
 use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
@@ -118,7 +120,7 @@ impl Stated for SingleSend<'_, '_> {
     }
 
     #[inline(always)]
-    fn booked(&self) -> Option<Key> {
+    fn booked(&self) -> Option<BookingKey> {
         booked(self.held.decision, self.held.lease)
     }
 }
@@ -144,9 +146,11 @@ impl Stated for PairSend<'_> {
     }
 
     #[inline(always)]
-    fn booked(&self) -> Option<Key> {
+    fn booked(&self) -> Option<BookingKey> {
         let pick = self.decision.pick()?;
-        pick.targets.booked().then_some(Key::Lease(self.lease.id.0))
+        pick.targets
+            .booked()
+            .then_some((self.lease.generation, Key::Lease(self.lease.id.0)))
     }
 }
 

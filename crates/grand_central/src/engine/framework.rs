@@ -11673,6 +11673,7 @@ impl Engine {
         Stood {
             engine: self,
             below: Some(generation.saturating_add(1).min(self.generation)),
+            bookings: None,
         }
     }
 
@@ -11686,6 +11687,7 @@ impl Engine {
         Stood {
             engine: self,
             below: None,
+            bookings: None,
         }
     }
 

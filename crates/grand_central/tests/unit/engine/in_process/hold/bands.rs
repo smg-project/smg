@@ -133,14 +133,14 @@ fn a_request_behind_the_store_of_a_later_document_waits_for_its_push() {
 /// A request behind a later document's store passes no waiting ticket.
 #[test]
 fn a_request_behind_the_store_of_a_later_document_passes_no_waiting_ticket() {
-    let load_limits =
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
-    let of = |number: u64, own: i32| {
+    let of = |number: u64, own: i32, limit: u32| {
+        let load_limits =
+            json!({ "single": [{ "limit": limit, "metrics": [{ "name": "sent.requests" }] }] });
         let queues = json!([{ "priority": own, "size": 3, "timeout_ms": 1000 }]);
-        let document = holding(stock("round_robin"), number, load_limits.clone(), 3);
+        let document = holding(stock("round_robin"), number, load_limits, 3);
         queued(document, queues)
     };
-    let engine = hosted(&of(1, -1));
+    let engine = hosted(&of(1, -1, 1));
     let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(1))));
     let place = move |ticket: Option<Ticket>| {
         let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
@@ -152,7 +152,8 @@ fn a_request_behind_the_store_of_a_later_document_passes_no_waiting_ticket() {
         panic!("the load limit is full: {waits:?}");
     };
 
-    let behind = asked_behind_the_store(engine, &of(2, -50), move || place(None).map(drop));
+    // Raising the limit from 1 to 2 opens one slot beside the live gen 1 booking.
+    let behind = asked_behind_the_store(engine, &of(2, -50, 2), move || place(None).map(drop));
     assert!(
         matches!(behind, Err(Unplaced::Held(_))),
         "the place went to the ticket that waited: {behind:?}"
