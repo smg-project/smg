@@ -25,16 +25,12 @@ fn first_splittable(class: usize) -> usize {
     class + 1 + usize::from(class < 2)
 }
 
-fn pop_freed(list: &SegQueue<u32>) -> Option<u32> {
-    let block = list.pop()?;
-    fence(Ordering::Release);
-    Some(block)
-}
-
 /// Per-class table free lists paired with a bitmask of classes that may be non-empty.
 pub(super) struct FreeTables {
     lists: Vec<SegQueue<u32>>,
     bits: AtomicU32,
+    #[cfg(test)]
+    splits: AtomicUsize,
 }
 
 impl FreeTables {
@@ -42,6 +38,8 @@ impl FreeTables {
         Self {
             lists: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             bits: AtomicU32::new(0),
+            #[cfg(test)]
+            splits: AtomicUsize::new(0),
         }
     }
 
@@ -55,22 +53,43 @@ impl FreeTables {
 
     pub(super) fn push(&self, class: usize, table: u32) {
         self.lists[class].push(table);
-        self.bits.fetch_or(1u32 << class, Ordering::SeqCst);
+        let bit = 1u32 << class;
+        // SeqCst after the push's tail CAS: a racing `clear_empty_bit` sees the push or we see its
+        // clear.
+        if self.bits.load(Ordering::SeqCst) & bit == 0 {
+            self.bits.fetch_or(bit, Ordering::SeqCst);
+        }
     }
 
-    /// Take a freed table of `class`, else carve one from a larger freed table.
+    /// Take a freed table of `class`, else carve one from a larger freed table when `allow_split`.
     #[inline(always)]
-    pub(super) fn take(&self, class: usize) -> Option<u32> {
+    pub(super) fn take(&self, class: usize, allow_split: impl FnOnce() -> bool) -> Option<u32> {
         let bits = self.bits.load(Ordering::Relaxed);
         if bits & (1u32 << class) != 0 {
-            if let Some(table) = pop_freed(&self.lists[class]) {
+            if let Some(table) = WordArena::freed(&self.lists[class]) {
                 return Some(table);
             }
             self.clear_empty_bit(class);
         }
         let first_big = first_splittable(class);
-        if bits >> first_big != 0 {
+        if bits >> first_big != 0 && allow_split() {
             return self.split_freed(class);
+        }
+        None
+    }
+
+    /// Exhaustion fallback: probe exact then splittable queues directly, ignoring any cleared bit.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn take_unmasked(&self, class: usize) -> Option<u32> {
+        if let Some(table) = WordArena::freed(&self.lists[class]) {
+            return Some(table);
+        }
+        let first_big = first_splittable(class);
+        for big in first_big..=MAX_TABLE_CLASS {
+            if let Some(base) = WordArena::freed(&self.lists[big]) {
+                return Some(self.carve(base, class, big));
+            }
         }
         None
     }
@@ -94,38 +113,43 @@ impl FreeTables {
         if first_big > MAX_TABLE_CLASS {
             return None;
         }
-        let need = table_words(wanted);
         let mask = ((1u32 << (MAX_TABLE_CLASS + 1)) - 1) & !((1u32 << first_big) - 1);
         let mut candidates = self.bits.load(Ordering::Relaxed) & mask;
         while candidates != 0 {
             let big = candidates.trailing_zeros() as usize;
             candidates &= candidates - 1;
-            let Some(base) = pop_freed(&self.lists[big]) else {
+            let Some(base) = WordArena::freed(&self.lists[big]) else {
                 self.clear_empty_bit(big);
                 continue;
             };
-            let mut rem = table_words(big) - need;
-            debug_assert!(can_tile(rem));
-            let mut pos = base as usize + need;
-            let mut pushed_bits = 0u32;
-            for k in (0..big).rev() {
-                if rem == 0 {
-                    break;
-                }
-                let w = table_words(k);
-                while w <= rem && can_tile(rem - w) {
-                    self.lists[k].push(pos as u32);
-                    pushed_bits |= 1u32 << k;
-                    pos += w;
-                    rem -= w;
-                }
-            }
-            if pushed_bits != 0 {
-                self.bits.fetch_or(pushed_bits, Ordering::SeqCst);
-            }
-            return Some(base);
+            return Some(self.carve(base, wanted, big));
         }
         None
+    }
+
+    fn carve(&self, base: u32, wanted: usize, big: usize) -> u32 {
+        #[cfg(test)]
+        self.splits.fetch_add(1, Ordering::Relaxed);
+        let need = table_words(wanted);
+        let mut rem = table_words(big) - need;
+        debug_assert!(can_tile(rem));
+        let mut pos = base as usize + need;
+        let mut pushed_bits = 0u32;
+        for k in (0..big).rev() {
+            if rem == 0 {
+                break;
+            }
+            let w = table_words(k);
+            while w <= rem && can_tile(rem - w) {
+                // Pushed after popping `base`, so `WordArena::freed`'s fence chain holds transitively.
+                self.lists[k].push(pos as u32);
+                pushed_bits |= 1u32 << k;
+                pos += w;
+                rem -= w;
+            }
+        }
+        self.bits.fetch_or(pushed_bits, Ordering::SeqCst);
+        base
     }
 
     #[cfg(test)]
@@ -136,5 +160,10 @@ impl FreeTables {
     #[cfg(test)]
     pub(super) fn bits(&self) -> u32 {
         self.bits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn splits(&self) -> usize {
+        self.splits.load(Ordering::Relaxed)
     }
 }

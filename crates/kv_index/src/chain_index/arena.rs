@@ -41,6 +41,10 @@ pub(super) fn slots_for(needed: usize) -> usize {
     slots
 }
 
+/// Below this word offset, at least three full chunks remain before the arena cap, so eager table
+/// splitting cannot starve a later table allocation in the same operation.
+pub(super) const SPLIT_BUMP_LIMIT: u64 = ((WORD_DIR - 3) * WORD_CHUNK) as u64;
+
 /// An allocation never crosses a chunk, so any array is one slice.
 pub(super) struct WordArena {
     pub(super) dir: Box<[OnceLock<Box<[AtomicU64]>>]>,
@@ -101,7 +105,7 @@ impl WordArena {
     /// an array. The list hands the block from its push to this pop in order.
     /// The fence covers only the taker's stores; any other holder must write the block by release,
     /// by a read-modify-write behind a store of the taker's, or behind a step's start.
-    fn freed(list: &SegQueue<u32>) -> Option<u32> {
+    pub(super) fn freed(list: &SegQueue<u32>) -> Option<u32> {
         let block = list.pop()?;
         fence(Ordering::Release);
         Some(block)
@@ -222,11 +226,23 @@ impl WordArena {
         }
     }
 
+    #[inline(always)]
+    fn take_table(&self, slots: usize) -> Option<u32> {
+        let class = table_class(slots);
+        if let Some(table) = self
+            .free_tables
+            .take(class, || self.used() < SPLIT_BUMP_LIMIT)
+        {
+            return Some(table);
+        }
+        if let Some(table) = self.bump(2 + 2 * slots) {
+            return Some(table);
+        }
+        self.free_tables.take_unmasked(class)
+    }
+
     pub(super) fn alloc_table(&self, slots: usize) -> Option<u32> {
-        let table = match self.free_tables.take(table_class(slots)) {
-            Some(table) => table,
-            None => self.bump(2 + 2 * slots)?,
-        };
+        let table = self.take_table(slots)?;
         for word in self.words(table + 2, 2 * slots) {
             word.store(0, Ordering::Relaxed);
         }
@@ -577,10 +593,7 @@ impl WordArena {
     // by release after the record. Same word count as a child table, so the two share free lists.
 
     pub(super) fn alloc_forwards(&self, slots: usize) -> Option<u32> {
-        let table = match self.free_tables.take(table_class(slots)) {
-            Some(table) => table,
-            None => self.bump(2 + 2 * slots)?,
-        };
+        let table = self.take_table(slots)?;
         self.word(table + 1).store(0, Ordering::Relaxed);
         self.word(table).store(slots as u64, Ordering::Release);
         Some(table)
