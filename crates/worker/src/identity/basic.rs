@@ -1336,6 +1336,7 @@ pub struct BasicWorker {
     /// The handles of the series this worker writes for its requests and
     /// its engine load; shared by clones, which write the same series.
     pub metric_handles: Arc<WorkerHandles>,
+    pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 
 impl Clone for BasicWorker {
@@ -1368,6 +1369,7 @@ impl Clone for BasicWorker {
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
+            operator_card: self.operator_card.clone(),
         }
     }
 }

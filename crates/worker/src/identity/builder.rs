@@ -106,6 +106,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// The labels discovery read from the engine, recorded on the worker so a
     /// later refresh replaces exactly these; empty when none were discovered.
     discovered_labels: HashMap<String, String>,
+    pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -140,6 +141,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            operator_card: None,
         }
     }
 
@@ -179,6 +181,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
+            builder.operator_card.clone_from(&previous.operator_card);
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
@@ -619,6 +622,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
+            operator_card: self.operator_card,
         }
     }
 }

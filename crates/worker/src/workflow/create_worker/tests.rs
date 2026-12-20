@@ -1642,41 +1642,188 @@ fn a_skipped_context_window_label_names_its_worker_by_the_specs_own_mask() {
     assert!(logs_contain("worker=grpc://***@1 label=context_length"));
 }
 
-fn registered_card(window_by_hand: Option<u32>, labels: &HashMap<String, String>) -> ModelCard {
+async fn registered_local(
+    own: Option<ModelCard>,
+    discovered: &[(&str, &str)],
+    host: &Arc<ProbingHost>,
+) -> Arc<dyn Worker> {
     let mut spec = WorkerSpec::new("http://worker:8080");
-    if let Some(window) = window_by_hand {
-        let own = ModelCard::new("m").with_context_length(window);
-        spec.models = WorkerModels::Single(Box::new(own));
+    if let Some(card) = own {
+        spec.models = WorkerModels::Single(Box::new(card));
     }
-    build_model_card("m", &spec, labels, &HashMap::new())
+    let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(host));
+    data.discovered_labels = labels_of(discovered);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    Arc::clone(&ctx.data.actual_workers.as_ref().unwrap()[0])
 }
 
-/// A label update takes a window for the labels' own where it equals the
-/// count they gave before: registration builds the same card from a window
-/// set by hand and from that count (#13445).
-#[test]
-fn a_context_window_set_by_hand_to_its_first_labels_count_follows_a_label_update() {
-    let before = labels_of(&[("context_length", "4096")]);
-    let now = labels_of(&[("context_length", "8192")]);
-    let card = registered_card(Some(4096), &before);
-    let (followed, _) = model_card_for_labels(&card, &before, &now);
-    assert_eq!(followed.context_length, Some(8192));
-    assert_eq!(card, registered_card(None, &before));
+async fn updated_registered(
+    own: ModelCard,
+    before: &[(&str, &str)],
+    now: &[(&str, &str)],
+    host: &Arc<ProbingHost>,
+) -> (ModelCard, Vec<&'static str>) {
+    let worker = registered_local(Some(own), before, host).await;
+    let card = worker.models().remove(0);
+    card_for_worker_labels(worker.as_ref(), &card, &labels_of(before), &labels_of(now))
 }
 
-/// The same behind a label with no count. A window set by hand to another
-/// count stands.
-#[test]
-fn a_context_window_set_by_hand_to_a_later_labels_count_follows_a_label_update() {
-    let before = labels_of(&[("context_length", "abc"), ("max_model_len", "4096")]);
-    let now = labels_of(&[("context_length", "abc"), ("max_model_len", "8192")]);
-    let card = registered_card(Some(4096), &before);
-    let (followed, _) = model_card_for_labels(&card, &before, &now);
-    assert_eq!(followed.context_length, Some(8192));
-    assert_eq!(card, registered_card(None, &before));
-    let apart = registered_card(Some(2048), &before);
-    let (stands, changed) = model_card_for_labels(&apart, &before, &now);
-    assert_eq!((stands.context_length, changed), (Some(2048), Vec::new()));
+#[tokio::test]
+async fn a_context_window_set_by_hand_stands_over_a_label_update() {
+    let host = ordinary_host();
+    let (first, first_changed) = updated_registered(
+        ModelCard::new("m").with_context_length(4096),
+        &[("context_length", "4096")],
+        &[("context_length", "8192")],
+        &host,
+    )
+    .await;
+    let (fallback, fallback_changed) = updated_registered(
+        ModelCard::new("m").with_context_length(4096),
+        &[("context_length", "abc"), ("max_model_len", "4096")],
+        &[("context_length", "abc"), ("max_model_len", "8192")],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (
+            first.context_length,
+            first_changed,
+            fallback.context_length,
+            fallback_changed
+        ),
+        (Some(4096), Vec::new(), Some(4096), Vec::new())
+    );
+    let (other, other_changed) = updated_registered(
+        ModelCard::new("m")
+            .with_tokenizer_path("/tok/a")
+            .with_reasoning_parser("qwen3"),
+        &[("tokenizer_path", "/tok/a"), ("reasoning_parser", "qwen3")],
+        &[
+            ("tokenizer_path", "/tok/b"),
+            ("reasoning_parser", "deepseek-r1"),
+        ],
+        &host,
+    )
+    .await;
+    assert_eq!(other.tokenizer_path.as_deref(), Some("/tok/a"));
+    assert_eq!(other.reasoning_parser.as_deref(), Some("qwen3"));
+    assert!(other_changed.is_empty());
+}
+
+#[tokio::test]
+async fn a_context_window_from_a_label_follows_a_label_update() {
+    let host = ordinary_host();
+    let before = labels_of(&[
+        ("served_model_name", "m"),
+        ("context_length", "abc"),
+        ("max_model_len", "4096"),
+        ("tool_parser", "json"),
+    ]);
+    let now = labels_of(&[
+        ("served_model_name", "m"),
+        ("context_length", "abc"),
+        ("max_model_len", "8192"),
+        ("tool_parser", "steptml"),
+    ]);
+    let raw = [
+        ("served_model_name", "m"),
+        ("context_length", "abc"),
+        ("max_model_len", "4096"),
+        ("tool_parser", "json"),
+    ];
+    let wildcard = registered_local(None, &raw, &host).await;
+    let card = wildcard.models().remove(0);
+    let (next, changed) = card_for_worker_labels(wildcard.as_ref(), &card, &before, &now);
+    assert_eq!(next.context_length, Some(8192));
+    assert_eq!(changed, vec!["context_length", "tool_parser"]);
+
+    let pinned_parser = registered_local(
+        Some(ModelCard::new("m").with_tool_parser("json")),
+        &raw,
+        &host,
+    )
+    .await;
+    let card = pinned_parser.models().remove(0);
+    let (next, changed) = card_for_worker_labels(pinned_parser.as_ref(), &card, &before, &now);
+    assert_eq!(next.context_length, Some(8192));
+    assert_eq!(next.tool_parser.as_deref(), Some("json"));
+    assert_eq!(changed, vec!["context_length"]);
+}
+
+#[tokio::test]
+async fn carrying_a_worker_keeps_its_card_record_and_reregistering_replaces_it() {
+    let host = ordinary_host();
+    let before = labels_of(&[
+        ("served_model_name", "m"),
+        ("context_length", "abc"),
+        ("max_model_len", "4096"),
+    ]);
+    let now = labels_of(&[
+        ("served_model_name", "m"),
+        ("context_length", "abc"),
+        ("max_model_len", "8192"),
+    ]);
+    let raw = [
+        ("served_model_name", "m"),
+        ("context_length", "abc"),
+        ("max_model_len", "4096"),
+    ];
+    let pinned = registered_local(
+        Some(ModelCard::new("m").with_context_length(4096)),
+        &raw,
+        &host,
+    )
+    .await;
+    let id = host
+        .worker_registry()
+        .register(Arc::clone(&pinned))
+        .unwrap();
+
+    // Carrying a live worker on a property rebuild keeps its operator-card record.
+    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&pinned).build());
+    assert!(host.worker_registry().replace_claiming_local(
+        &id,
+        Arc::clone(&carried),
+        pinned.revision()
+    ));
+    let card = carried.models().remove(0);
+    let (next, changed) = card_for_worker_labels(carried.as_ref(), &card, &before, &now);
+    assert_eq!((next.context_length, changed), (Some(4096), Vec::new()));
+
+    // A full replacement without a hand-set window drops the old record with the old card.
+    let replacement = registered_local(None, &raw, &host).await;
+    assert!(
+        host.worker_registry()
+            .replace_claiming_local_unless_draining(
+                &id,
+                Arc::clone(&replacement),
+                carried.revision(),
+            )
+    );
+    let card = replacement.models().remove(0);
+    let (next, changed) = card_for_worker_labels(replacement.as_ref(), &card, &before, &now);
+    assert_eq!(
+        (next.context_length, changed),
+        (Some(8192), vec!["context_length"])
+    );
+
+    // Re-registering with a hand-set window records the new card.
+    let reregistered = registered_local(
+        Some(ModelCard::new("m").with_context_length(4096)),
+        &raw,
+        &host,
+    )
+    .await;
+    host.worker_registry()
+        .register_or_replace_clearing_drain(Arc::clone(&reregistered));
+    let card = reregistered.models().remove(0);
+    let (next, changed) = card_for_worker_labels(reregistered.as_ref(), &card, &before, &now);
+    assert_eq!((next.context_length, changed), (Some(4096), Vec::new()));
 }
 
 #[tokio::test]

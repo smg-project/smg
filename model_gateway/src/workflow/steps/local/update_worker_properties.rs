@@ -9,7 +9,7 @@ use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
     workflow::{
-        kv_transfer_value, model_card_for_labels, report_for_rank, unnamed_grammar_start_warning,
+        card_for_worker_labels, kv_transfer_value, report_for_rank, unnamed_grammar_start_warning,
         validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
     },
 };
@@ -444,7 +444,7 @@ fn models_for_labels(
     let spec = &worker.metadata().spec;
     match &spec.models {
         WorkerModels::Single(card) if spec.runtime_type != RuntimeType::External => {
-            let (card, changed) = model_card_for_labels(card, labels_before, labels_now);
+            let (card, changed) = card_for_worker_labels(worker, card, labels_before, labels_now);
             (WorkerModels::Single(Box::new(card)), changed)
         }
         models => (models.clone(), Vec::new()),
