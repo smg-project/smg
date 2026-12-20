@@ -668,6 +668,8 @@ impl Config {
         params
     }
 
+    /// The worker's limits and overrides, without the tokenizer's output table (so no tokenizer
+    /// load); spawn an engine from [`Config::engine_for`], which attaches it.
     pub(crate) fn engine_params_for(&self, worker: &str) -> EngineParams {
         let mut params = self.engine.clone();
         if let Some(&tokens) = self.worker_kv_tokens.get(worker) {

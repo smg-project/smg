@@ -404,12 +404,13 @@ pub async fn serve_until(
     ready.max_num_seqs = u64::try_from(params.max_running).unwrap_or(u64::MAX);
     ready.block_size = u64::from(params.block_size);
     ready.max_num_batched_tokens = i64::from(params.max_batched_tokens);
-    ready.num_gpu_blocks = params
-        .kv_capacity_tokens
-        .checked_div(u64::from(params.block_size))
-        .unwrap_or(0);
-    ready.kv_cache_size_tokens =
-        (params.kv_capacity_tokens > 0).then_some(params.kv_capacity_tokens);
+    if params.kv_capacity_tokens > 0 {
+        ready.num_gpu_blocks = params.capacity_blocks();
+        ready.kv_cache_size_tokens = Some(params.kv_capacity_tokens);
+    } else {
+        ready.num_gpu_blocks = 0;
+        ready.kv_cache_size_tokens = None;
+    }
     // A lockstep group states its size in its HELLO (a frontend not told the count awaits the whole
     // group) and in the ready response (which makes the connector wake the group).
     let group_size = cfg.zmq_lockstep.then(|| usize::from(cfg.zmq_count));
@@ -2053,7 +2054,7 @@ mod tests {
                     max_running: 160,
                     block_size: 64,
                     max_batched_tokens: 4096,
-                    kv_capacity_tokens: 64_000,
+                    kv_capacity_tokens: 64_001,
                     ..EngineParams::default()
                 },
                 ..test_config()
@@ -2061,7 +2062,7 @@ mod tests {
             let ready = &handshake_ready(cfg, &[index]).await[&index];
             assert_eq!(
                 ready_limits(ready),
-                (160, 64, 4096, 1_000, Some(64_000)),
+                (160, 64, 4096, 1_000, Some(64_001)),
                 "realistic={realistic}"
             );
         }
@@ -2090,7 +2091,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_zero_kv_pool_or_block_size_states_no_kv_capacity_without_panicking() {
+    async fn a_zero_or_sub_block_kv_pool_matches_the_engines_block_floor() {
         let zero_kv = Config {
             realistic: false,
             engine: EngineParams {
@@ -2105,18 +2106,19 @@ mod tests {
             ready_limits(&handshake_ready(zero_kv, &[4_226]).await[&4_226]),
             (12, 16, 8192, 0, None)
         );
-        let zero_block = Config {
+        let sub_block = Config {
             realistic: false,
             engine: EngineParams {
-                block_size: 0,
-                kv_capacity_tokens: 65_536,
+                max_running: 12,
+                block_size: 16,
+                kv_capacity_tokens: 12,
                 ..EngineParams::default()
             },
             ..test_config()
         };
         assert_eq!(
-            ready_limits(&handshake_ready(zero_block, &[4_227]).await[&4_227]),
-            (256, 0, 8192, 0, Some(65_536))
+            ready_limits(&handshake_ready(sub_block, &[4_227]).await[&4_227]),
+            (12, 16, 8192, 1, Some(12))
         );
     }
 
