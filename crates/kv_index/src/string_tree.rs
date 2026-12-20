@@ -326,6 +326,30 @@ pub struct Tree {
     clear_epoch: Arc<AtomicU64>,
     active_merges: Arc<AtomicUsize>,
     merge_epoch: Arc<AtomicU64>,
+    mutations_started: AtomicU64,
+    mutations_finished: AtomicU64,
+    quiesce_waiters: AtomicUsize,
+    quiesce_lock: RwLock<()>,
+}
+
+struct MutationGuard<'a> {
+    tree: &'a Tree,
+}
+
+impl Drop for MutationGuard<'_> {
+    fn drop(&mut self) {
+        self.tree.mutations_finished.fetch_add(1, Ordering::Release);
+    }
+}
+
+struct QuiesceWaitersGuard<'a> {
+    tree: &'a Tree,
+}
+
+impl Drop for QuiesceWaitersGuard<'_> {
+    fn drop(&mut self) {
+        self.tree.quiesce_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for Tree {
@@ -495,7 +519,20 @@ impl Tree {
             clear_epoch: Arc::new(AtomicU64::new(0)),
             active_merges: Arc::new(AtomicUsize::new(0)),
             merge_epoch: Arc::new(AtomicU64::new(0)),
+            mutations_started: AtomicU64::new(0),
+            mutations_finished: AtomicU64::new(0),
+            quiesce_waiters: AtomicUsize::new(0),
+            quiesce_lock: RwLock::new(()),
         }
+    }
+
+    #[inline]
+    fn enter_mutation(&self) -> MutationGuard<'_> {
+        while self.quiesce_waiters.load(Ordering::Acquire) != 0 {
+            drop(self.quiesce_lock.read());
+        }
+        self.mutations_started.fetch_add(1, Ordering::SeqCst);
+        MutationGuard { tree: self }
     }
 
     pub fn insert_text(&self, text: &str, tenant: &str) {
@@ -628,6 +665,7 @@ impl Tree {
     }
 
     fn insert_text_hashed(&self, text: &str, tenant: &str, naming: Naming) {
+        let _mutation = self.enter_mutation();
         let tenant_id = intern_tenant(tenant);
 
         ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
@@ -995,6 +1033,7 @@ impl Tree {
         let Some(tenant) = select(&result) else {
             return result;
         };
+        let _mutation = self.enter_mutation();
         let tenant_id = intern_tenant(tenant);
 
         ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
@@ -1193,6 +1232,7 @@ impl Tree {
         if self.total_char_size() <= max_size {
             return;
         }
+        let _mutation = self.enter_mutation();
 
         let mut stack = vec![Arc::clone(&self.root)];
         let mut pq = BinaryHeap::new();
@@ -1314,12 +1354,14 @@ impl Tree {
             return;
         }
 
+        let _mutation = self.enter_mutation();
         self.evict_tenant_entries(tenant, current_count - max_chars);
     }
 
     /// Remove a tenant from all nodes in the tree (including root), detach nodes the removal
     /// emptied, and drop the tenant's char-count entry once it reads zero.
     pub fn remove_tenant_all(&self, tenant_id: &TenantId) {
+        let _mutation = self.enter_mutation();
         let expected_chars = self.tenant_char_size(tenant_id);
 
         // collect_tenant_nodes skips root (root is never LRU-evicted),
@@ -1550,6 +1592,7 @@ impl Tree {
     }
 
     fn clear_inner(&self, between_children_and_tenants: impl FnOnce()) {
+        let _mutation = self.enter_mutation();
         self.root.children.clear();
         between_children_and_tenants();
         self.root.tenant_last_access_time.clear();
@@ -2098,57 +2141,6 @@ fn snapshot_tenant_map(node: &NodeRef) -> FxHashMap<TenantId, u64> {
         .collect()
 }
 
-fn child_reachable_under(parent: &NodeRef, key: char, child: &NodeRef, tid: &TenantId) -> bool {
-    if parent
-        .children
-        .get(&key)
-        .is_some_and(|entry| Arc::ptr_eq(entry.value(), child))
-    {
-        return true;
-    }
-
-    let mut cur = Arc::clone(child);
-    loop {
-        let (first_char, next) = {
-            let text = cur.text.read();
-            let Some(next) = cur.parent.read().as_ref().and_then(Weak::upgrade) else {
-                return false;
-            };
-            let Some(first_char) = text.first_char() else {
-                return false;
-            };
-            (first_char, next)
-        };
-        if Arc::ptr_eq(&next, parent) {
-            if parent
-                .children
-                .get(&key)
-                .is_some_and(|entry| Arc::ptr_eq(entry.value(), &cur))
-            {
-                return true;
-            }
-            if !node_parent_is(&cur, parent) {
-                continue;
-            }
-            return false;
-        }
-        let linked = next
-            .children
-            .get(&first_char)
-            .is_some_and(|entry| Arc::ptr_eq(entry.value(), &cur));
-        if !linked {
-            if !node_parent_is(&cur, &next) {
-                continue;
-            }
-            return false;
-        }
-        if !next.tenant_last_access_time.contains_key(tid.as_ref()) {
-            return false;
-        }
-        cur = next;
-    }
-}
-
 fn snapshot_tenants(node: &NodeRef) -> Vec<(TenantId, u64)> {
     let mut tenants: Vec<(TenantId, u64)> = node
         .tenant_last_access_time
@@ -2276,11 +2268,15 @@ impl Tree {
     /// (remote wins on newer epoch) and reconciles children using the
     /// three-case edge comparison.
     pub fn merge_tree(&self, remote: &Tree) {
-        let remote_nodes = Self::clone_remote_for_merge(&remote.root);
+        if Arc::ptr_eq(&self.root, &remote.root) {
+            return;
+        }
+        let remote_nodes = Self::clone_remote_for_merge(remote);
         #[cfg(test)]
         if let Some(hook) = MERGE_AFTER_CLONE_HOOK.with(|cell| cell.borrow_mut().take()) {
             hook();
         }
+        let _mutation = self.enter_mutation();
         self.active_merges.fetch_add(1, Ordering::AcqRel);
         self.merge_epoch.fetch_add(1, Ordering::Release);
         let _guard = MergeEpochGuard {
@@ -2290,21 +2286,24 @@ impl Tree {
         self.merge_nodes(&self.root, &remote_nodes);
     }
 
-    fn clone_remote_for_merge(remote_root: &NodeRef) -> Vec<RemoteNode> {
+    fn capture_remote_tree(remote_root: &NodeRef) -> Vec<RemoteNode> {
         struct CapturedChild {
             key: char,
             source: NodeRef,
             text: NodeText,
             tenants: FxHashMap<TenantId, u64>,
             last_tenant: Option<TenantId>,
-            parent_held: Vec<TenantId>,
         }
 
         let (root_text, root_tenants, root_last_tenant) = {
             let text_guard = remote_root.text.read();
             let text = text_guard.clone_text();
             let tenants = snapshot_tenant_map(remote_root);
-            let last_tenant = remote_root.last_tenant.read().clone();
+            let last_tenant = remote_root
+                .last_tenant
+                .read()
+                .clone()
+                .filter(|t| tenants.contains_key(t));
             (text, tenants, last_tenant)
         };
 
@@ -2314,42 +2313,30 @@ impl Tree {
             last_tenant: root_last_tenant,
             children: Vec::new(),
         }];
-        let mut parents = vec![0usize];
-        let mut edge_keys = vec!['\0'];
         let mut sources = vec![Arc::clone(remote_root)];
-        let mut parent_held_at_capture: Vec<Vec<TenantId>> = vec![Vec::new()];
         let mut captured: Vec<CapturedChild> = Vec::new();
 
-        // Pass 1: iterative BFS snapshot (parent < child) under each parent's shard guard.
         let mut cursor = 0usize;
         while cursor < nodes.len() {
             captured.clear();
-            let parent_tenants = &nodes[cursor].tenants;
             captured.extend(sources[cursor].children.iter().map(|entry| {
                 let key = *entry.key();
                 let source = Arc::clone(entry.value());
                 let text_guard = source.text.read();
                 let text = text_guard.clone_text();
                 let tenants = snapshot_tenant_map(&source);
-                let last_tenant = source.last_tenant.read().clone();
+                let last_tenant = source
+                    .last_tenant
+                    .read()
+                    .clone()
+                    .filter(|t| tenants.contains_key(t));
                 drop(text_guard);
-                let mut parent_held = Vec::new();
-                for tid in tenants.keys() {
-                    if !parent_tenants.contains_key(tid)
-                        && sources[cursor]
-                            .tenant_last_access_time
-                            .contains_key(tid.as_ref())
-                    {
-                        parent_held.push(Arc::clone(tid));
-                    }
-                }
                 CapturedChild {
                     key,
                     source,
                     text,
                     tenants,
                     last_tenant,
-                    parent_held,
                 }
             }));
             captured.sort_by_key(|child| child.key);
@@ -2362,145 +2349,46 @@ impl Tree {
                     last_tenant: child.last_tenant,
                     children: Vec::new(),
                 });
-                parents.push(cursor);
-                edge_keys.push(child.key);
                 sources.push(child.source);
-                parent_held_at_capture.push(child.parent_held);
                 child_links.push((child.key, child_idx));
             }
             nodes[cursor].children = child_links;
             cursor += 1;
         }
 
-        // Pass 2: top-down reconciliation preserving static gaps while dropping purged branches.
-        let mut dropped_any = vec![false; nodes.len()];
-        let mut dropped_mid_clone: Vec<Vec<TenantId>> = vec![Vec::new(); nodes.len()];
-        let mut to_drop: Vec<(TenantId, bool)> = Vec::new();
-        let mut ancestor_fills: Vec<(usize, TenantId, u64)> = Vec::new();
-        for i in 1..nodes.len() {
-            let p = parents[i];
-            let key_i = edge_keys[i];
-            let (prefix, rest) = dropped_mid_clone.split_at_mut(i);
-            if !prefix[p].is_empty() {
-                rest[0].clone_from(&prefix[p]);
-            }
-            to_drop.clear();
-            ancestor_fills.clear();
-            for tid in nodes[i].tenants.keys() {
-                if nodes[p].tenants.contains_key(tid) {
-                    continue;
-                }
-                if dropped_mid_clone[p].iter().any(|t| t == tid) {
-                    to_drop.push((Arc::clone(tid), true));
-                    continue;
-                }
-                let born_mid_clone = parent_held_at_capture[i].iter().any(|t| t == tid);
-                // Check parent membership before child link/membership to reject purge-then-reinsert ABA.
-                let parent_epoch = sources[p]
-                    .tenant_last_access_time
-                    .get(tid.as_ref())
-                    .map(|e| *e);
-                if let Some(parent_epoch) = parent_epoch {
-                    if child_reachable_under(&sources[p], key_i, &sources[i], tid)
-                        && sources[i]
-                            .tenant_last_access_time
-                            .contains_key(tid.as_ref())
-                    {
-                        let fill_start = ancestor_fills.len();
-                        ancestor_fills.push((p, Arc::clone(tid), parent_epoch));
-                        let mut cur = p;
-                        while cur > 0 {
-                            let gp = parents[cur];
-                            if nodes[gp].tenants.contains_key(tid) {
-                                break;
-                            }
-                            if dropped_mid_clone[gp].iter().any(|t| t == tid) {
-                                ancestor_fills.truncate(fill_start);
-                                to_drop.push((Arc::clone(tid), true));
-                                break;
-                            }
-                            let Some(gp_epoch) = sources[gp]
-                                .tenant_last_access_time
-                                .get(tid.as_ref())
-                                .map(|e| *e)
-                            else {
-                                // Removal/clear clears root; eviction never removes a tenant from root.
-                                if born_mid_clone
-                                    && !sources[0]
-                                        .tenant_last_access_time
-                                        .contains_key(tid.as_ref())
-                                {
-                                    ancestor_fills.truncate(fill_start);
-                                    to_drop.push((Arc::clone(tid), true));
-                                }
-                                break;
-                            };
-                            if !child_reachable_under(
-                                &sources[gp],
-                                edge_keys[cur],
-                                &sources[cur],
-                                tid,
-                            ) || !sources[cur]
-                                .tenant_last_access_time
-                                .contains_key(tid.as_ref())
-                            {
-                                ancestor_fills.truncate(fill_start);
-                                to_drop.push((Arc::clone(tid), born_mid_clone));
-                                break;
-                            }
-                            ancestor_fills.push((gp, Arc::clone(tid), gp_epoch));
-                            cur = gp;
-                        }
-                    } else {
-                        to_drop.push((Arc::clone(tid), born_mid_clone));
-                    }
-                } else if born_mid_clone
-                    || !child_reachable_under(&sources[p], key_i, &sources[i], tid)
-                    || !sources[i]
-                        .tenant_last_access_time
-                        .contains_key(tid.as_ref())
-                {
-                    to_drop.push((Arc::clone(tid), born_mid_clone));
-                }
-            }
-            for (ancestor, tid, epoch) in ancestor_fills.drain(..) {
-                nodes[ancestor].tenants.insert(tid, epoch);
-            }
-            for (tid, record_mid_clone) in to_drop.drain(..) {
-                nodes[i].tenants.remove(&tid);
-                dropped_any[i] = true;
-                if record_mid_clone && !dropped_mid_clone[i].iter().any(|t| t == &tid) {
-                    dropped_mid_clone[i].push(tid);
-                }
-            }
-        }
-
-        // Pass 3: bottom-up prune of reconcile-emptied leaves and stale `last_tenant` cleanup.
-        let mut pruned = vec![false; nodes.len()];
-        for i in (0..nodes.len()).rev() {
-            nodes[i].last_tenant = nodes[i]
-                .last_tenant
-                .take()
-                .filter(|t| nodes[i].tenants.contains_key(t));
-            if !nodes[i].children.is_empty() {
-                let before = nodes[i].children.len();
-                nodes[i]
-                    .children
-                    .retain(|&(_, child_idx)| !pruned[child_idx]);
-                if nodes[i].children.len() < before {
-                    dropped_any[i] = true;
-                }
-            }
-            if i > 0
-                && nodes[i].tenants.is_empty()
-                && nodes[i].children.is_empty()
-                && dropped_any[i]
-            {
-                pruned[i] = true;
-            }
-        }
-
         nodes
+    }
+
+    fn clone_remote_for_merge(remote: &Tree) -> Vec<RemoteNode> {
+        const OPTIMISTIC_ATTEMPTS: usize = 8;
+        // Declared before `waiters_guard` so drop clears `quiesce_waiters` before unlocking.
+        let mut quiesce_guard = None;
+        let mut waiters_guard = None;
+        let mut attempts = 0usize;
+
+        loop {
+            if attempts == OPTIMISTIC_ATTEMPTS {
+                quiesce_guard = Some(remote.quiesce_lock.write());
+                remote.quiesce_waiters.fetch_add(1, Ordering::SeqCst);
+                waiters_guard = Some(QuiesceWaitersGuard { tree: remote });
+            }
+
+            let f0 = remote.mutations_finished.load(Ordering::Acquire);
+            let s0 = remote.mutations_started.load(Ordering::SeqCst);
+            if s0 != f0 {
+                attempts = attempts.saturating_add(1);
+                std::thread::yield_now();
+                continue;
+            }
+
+            let arena = Self::capture_remote_tree(&remote.root);
+            if remote.mutations_started.load(Ordering::SeqCst) == s0 {
+                drop(waiters_guard);
+                drop(quiesce_guard);
+                return arena;
+            }
+            attempts = attempts.saturating_add(1);
+        }
     }
 
     fn merge_nodes(&self, local_root: &NodeRef, remote_nodes: &[RemoteNode]) {

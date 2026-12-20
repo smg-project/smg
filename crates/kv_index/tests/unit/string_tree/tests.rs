@@ -3263,6 +3263,20 @@ fn assert_reciprocal_merge_result(a: &Tree, b: &Tree) {
     }
 }
 
+fn assert_tenant_counts_match(tree: &Tree) {
+    let used = tree.get_used_size_per_tenant();
+    assert_eq!(
+        tree.total_char_size(),
+        used.values().copied().sum::<usize>()
+    );
+    for (tenant, &chars) in &used {
+        assert_eq!(tree.tenant_char_size(&Arc::from(tenant.as_str())), chars);
+    }
+    for (tenant, &chars) in &tree.get_tenant_char_count() {
+        assert_eq!(used.get(tenant).copied().unwrap_or(0), chars);
+    }
+}
+
 fn wait_until(cond: impl Fn() -> bool) -> bool {
     for _ in 0..10_000 {
         if cond() {
@@ -4148,24 +4162,22 @@ fn merge_tree_drops_evicted_mid_clone_descendants_without_orphans() {
     handle.join().expect("merge panicked");
 
     let local_a = Arc::clone(local.root.children.get(&'a').unwrap().value());
-    assert!(local_a.tenant_last_access_time.contains_key("R"));
+    assert!(local_a.tenant_last_access_time.contains_key("L"));
+    assert!(!local_a.tenant_last_access_time.contains_key("R"));
     assert!(!local_a.tenant_last_access_time.contains_key("T"));
     assert!(local_a.children.get(&'b').is_none());
     assert_eq!(local.prefix_match_tenant("abc", "T"), "");
     assert_eq!(local.prefix_match_tenant("x", "T"), "x");
     assert_eq!(local.tenant_char_size(&Arc::from("T")), 1 + NODE_WEIGHT);
-    assert_eq!(
-        local.get_tenant_char_count(),
-        local.get_used_size_per_tenant()
-    );
+    assert_tenant_counts_match(&local);
 
+    let t: TenantId = Arc::from("T");
     let local2 = Arc::new(Tree::new());
     local2.insert_text("a", "L");
     local2.insert_text("x", "T");
     let remote2 = Arc::new(Tree::from_snapshot(&snap));
     let r2_0 = Arc::clone(remote2.root.children.get(&'0').unwrap().value());
     let r2_z = Arc::clone(r2_0.children.get(&'z').unwrap().value());
-    let r2_a = Arc::clone(remote2.root.children.get(&'a').unwrap().value());
     let r2_q = Arc::clone(remote2.root.children.get(&'q').unwrap().value());
     let r2_w = Arc::clone(r2_q.children.get(&'w').unwrap().value());
     let r2_u = Arc::clone(r2_w.children.get(&'u').unwrap().value());
@@ -4189,15 +4201,13 @@ fn merge_tree_drops_evicted_mid_clone_descendants_without_orphans() {
     }
     remote2.insert_text("ab", "T");
     remote2.insert_text("abc", "T");
-    let r2_b = Arc::clone(r2_a.children.get(&'b').unwrap().value());
     drop(hold_z2);
 
     if !wait_until(|| r2_u.children.try_get_mut(&'v').is_locked()) {
         drop(hold_v2);
         panic!("clone never parked on gate `v`");
     }
-    r2_a.tenant_last_access_time.remove("T");
-    r2_b.tenant_last_access_time.remove("T");
+    remote2.remove_tenant_all(&t);
     drop(hold_v2);
 
     rx2.recv_timeout(Duration::from_secs(10))
@@ -4247,18 +4257,18 @@ fn merge_tree_drops_evicted_mid_clone_descendants_without_orphans() {
         drop(hold_v3);
         panic!("clone never parked on gate `v`");
     }
-    remote3.root.tenant_last_access_time.remove("T");
+    remote3.clear();
     drop(hold_v3);
 
     rx3.recv_timeout(Duration::from_secs(10))
-        .expect("root-gap merge timed out");
-    h3.join().expect("root-gap merge panicked");
+        .expect("clear merge timed out");
+    h3.join().expect("clear merge panicked");
 
     let local3_a = Arc::clone(local3.root.children.get(&'a').unwrap().value());
     assert!(!local3_a.tenant_last_access_time.contains_key("T"));
     assert!(local3_a.children.get(&'b').is_none());
     assert_eq!(local3.prefix_match_tenant("ab", "T"), "");
-    assert_eq!(local3.tenant_char_size(&Arc::from("T")), 1 + NODE_WEIGHT);
+    assert_eq!(local3.tenant_char_size(&t), 1 + NODE_WEIGHT);
     assert_eq!(
         local3.get_tenant_char_count(),
         local3.get_used_size_per_tenant()
@@ -4483,11 +4493,12 @@ fn merge_tree_does_not_fabricate_purged_suffix_on_parent_reinsert() {
         handle.join().expect("merge panicked");
 
         let l_a = Arc::clone(local.root.children.get(&'a').unwrap().value());
-        assert_ne!(local.prefix_match_tenant("ab", "T"), "ab");
+        assert_eq!(local.prefix_match_tenant("ab", "T"), "a");
+        assert!(l_a.tenant_last_access_time.contains_key("T"));
         assert!(l_a.children.get(&'b').is_none());
-        assert_eq!(local.tenant_char_size(&t), 0);
+        assert_eq!(local.tenant_char_size(&t), 1 + NODE_WEIGHT);
         let used = local.get_used_size_per_tenant();
-        assert_eq!(used.get("T").copied().unwrap_or(0), 0);
+        assert_eq!(used.get("T").copied().unwrap_or(0), 1 + NODE_WEIGHT);
         assert_eq!(
             local.total_char_size(),
             used.values().copied().sum::<usize>()
@@ -4539,12 +4550,13 @@ fn merge_tree_does_not_fabricate_purged_suffix_on_parent_reinsert() {
 
         let l_a = Arc::clone(local.root.children.get(&'a').unwrap().value());
         let l_b = Arc::clone(l_a.children.get(&'b').unwrap().value());
-        assert_ne!(local.prefix_match_tenant("ab", "T"), "ab");
+        assert_eq!(local.prefix_match_tenant("ab", "T"), "a");
+        assert!(l_a.tenant_last_access_time.contains_key("T"));
         assert!(l_b.tenant_last_access_time.contains_key("R"));
         assert!(!l_b.tenant_last_access_time.contains_key("T"));
-        assert_eq!(local.tenant_char_size(&t), 0);
+        assert_eq!(local.tenant_char_size(&t), 1 + NODE_WEIGHT);
         let used = local.get_used_size_per_tenant();
-        assert_eq!(used.get("T").copied().unwrap_or(0), 0);
+        assert_eq!(used.get("T").copied().unwrap_or(0), 1 + NODE_WEIGHT);
         assert_eq!(
             local.total_char_size(),
             used.values().copied().sum::<usize>()
@@ -4566,10 +4578,6 @@ fn merge_tree_drops_mid_clone_insert_when_purge_strips_ancestors_first() {
         remote.insert_text("0z", "R");
         remote.insert_text("0", "R");
         remote.insert_text("a", "R");
-        remote.insert_text("qwuv", "R");
-        remote.insert_text("qwu", "R");
-        remote.insert_text("qw", "R");
-        remote.insert_text("q", "R");
         remote
     };
 
@@ -4582,14 +4590,9 @@ fn merge_tree_drops_mid_clone_insert_when_purge_strips_ancestors_first() {
         let r_0 = Arc::clone(remote.root.children.get(&'0').unwrap().value());
         let r_z = Arc::clone(r_0.children.get(&'z').unwrap().value());
         let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
-        let r_q = Arc::clone(remote.root.children.get(&'q').unwrap().value());
-        let r_w = Arc::clone(r_q.children.get(&'w').unwrap().value());
-        let r_u = Arc::clone(r_w.children.get(&'u').unwrap().value());
-        let r_v = Arc::clone(r_u.children.get(&'v').unwrap().value());
 
         let (tx, rx) = mpsc::channel();
         let hold_z = r_z.text.write();
-        let hold_v = r_v.text.write();
         let handle = {
             let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
             thread::spawn(move || {
@@ -4600,25 +4603,47 @@ fn merge_tree_drops_mid_clone_insert_when_purge_strips_ancestors_first() {
 
         if !wait_until(|| r_0.children.try_get_mut(&'z').is_locked()) {
             drop(hold_z);
-            drop(hold_v);
             panic!("clone never parked on gate `z`");
         }
         remote.insert_text("ab", "T");
-        if insert_three_levels {
+        let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
+        let (leaf_parent, leaf_key, leaf) = if insert_three_levels {
             remote.insert_text("abc", "T");
+            let r_c = Arc::clone(r_b.children.get(&'c').unwrap().value());
+            (r_b, 'c', r_c)
+        } else {
+            (r_a, 'b', r_b)
+        };
+
+        let (purge_tx, purge_rx) = mpsc::channel();
+        let hold_leaf = leaf.text.write();
+        let purge_handle = {
+            let (remote, t) = (Arc::clone(&remote), Arc::clone(&t));
+            thread::spawn(move || {
+                remote.remove_tenant_all(&t);
+                let _ = purge_tx.send(());
+            })
+        };
+
+        if !wait_until(|| !remote.root.tenant_last_access_time.contains_key("T")) {
+            drop(hold_z);
+            drop(hold_leaf);
+            panic!("remove_tenant_all never stripped root before pausing");
         }
         drop(hold_z);
 
-        if !wait_until(|| r_u.children.try_get_mut(&'v').is_locked()) {
-            drop(hold_v);
-            panic!("clone never parked on gate `v`");
+        if !wait_until(|| leaf_parent.children.try_get_mut(&leaf_key).is_locked()) {
+            drop(hold_leaf);
+            panic!("clone never reached paused leaf during active purge");
         }
-        remote.root.tenant_last_access_time.remove("T");
-        r_a.tenant_last_access_time.remove("T");
-        drop(hold_v);
+        drop(hold_leaf);
 
+        purge_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("remove_tenant_all timed out");
         rx.recv_timeout(Duration::from_secs(10))
             .expect("merge timed out");
+        purge_handle.join().expect("remove_tenant_all panicked");
         handle.join().expect("merge panicked");
 
         let query = if insert_three_levels { "abc" } else { "ab" };
@@ -4653,8 +4678,6 @@ fn merge_tree_cascades_mid_clone_drop_across_untagged_intermediate() {
     let r_2 = Arc::clone(r_1.children.get(&'2').unwrap().value());
     let r_3 = Arc::clone(r_2.children.get(&'3').unwrap().value());
     let r_4 = Arc::clone(r_3.children.get(&'4').unwrap().value());
-    let r_x = Arc::clone(remote.root.children.get(&'x').unwrap().value());
-    let r_a = Arc::clone(r_x.children.get(&'a').unwrap().value());
 
     let (tx, rx) = mpsc::channel();
     let hold_1 = r_1.text.write();
@@ -4689,9 +4712,7 @@ fn merge_tree_cascades_mid_clone_drop_across_untagged_intermediate() {
         drop(hold_4);
         panic!("clone never parked on gate `4`");
     }
-    remote.root.tenant_last_access_time.remove("T");
-    r_x.tenant_last_access_time.remove("T");
-    r_a.tenant_last_access_time.remove("T");
+    remote.remove_tenant_all(&t);
     drop(hold_4);
 
     rx.recv_timeout(Duration::from_secs(10))
@@ -4753,12 +4774,15 @@ fn merge_tree_backfills_ancestors_across_mid_clone_edge_split() {
         assert_eq!(remote.prefix_match_tenant("pabd", "T"), "pabd");
         assert_eq!(local.prefix_match_tenant("pabd", "T"), "pabd");
         let l_p = Arc::clone(local.root.children.get(&'p').unwrap().value());
-        let l_ab = Arc::clone(l_p.children.get(&'a').unwrap().value());
-        let l_d = Arc::clone(l_ab.children.get(&'d').unwrap().value());
+        let l_a = Arc::clone(l_p.children.get(&'a').unwrap().value());
+        let l_b = Arc::clone(l_a.children.get(&'b').unwrap().value());
+        let l_d = Arc::clone(l_b.children.get(&'d').unwrap().value());
         assert!(l_p.tenant_last_access_time.contains_key("T"));
-        assert!(l_ab.tenant_last_access_time.contains_key("T"));
+        assert!(l_a.tenant_last_access_time.contains_key("T"));
+        assert!(l_b.tenant_last_access_time.contains_key("T"));
         assert!(l_d.tenant_last_access_time.contains_key("T"));
-        assert_eq!(local.tenant_char_size(&t), 4 + 3 * NODE_WEIGHT);
+        assert_eq!(local.tenant_char_size(&t), 4 + 4 * NODE_WEIGHT);
+        assert_eq!(local.tenant_char_size(&t), remote.tenant_char_size(&t));
         assert_eq!(
             local.get_tenant_char_count(),
             local.get_used_size_per_tenant()
@@ -4801,7 +4825,8 @@ fn merge_tree_backfills_ancestors_across_mid_clone_edge_split() {
 
         assert_eq!(remote.prefix_match_tenant("pabcde", "T"), "pabcde");
         assert_eq!(local.prefix_match_tenant("pabcde", "T"), "pabcde");
-        assert_eq!(local.tenant_char_size(&t), 6 + 3 * NODE_WEIGHT);
+        assert_eq!(local.tenant_char_size(&t), 6 + 5 * NODE_WEIGHT);
+        assert_eq!(local.tenant_char_size(&t), remote.tenant_char_size(&t));
         assert_eq!(
             local.get_tenant_char_count(),
             local.get_used_size_per_tenant()
@@ -4819,7 +4844,6 @@ fn merge_tree_backfills_ancestors_across_mid_clone_edge_split() {
         let r_1 = Arc::clone(r_0.children.get(&'1').unwrap().value());
         let r_2 = Arc::clone(r_1.children.get(&'2').unwrap().value());
         let r_3 = Arc::clone(r_2.children.get(&'3').unwrap().value());
-        let r_p = Arc::clone(remote.root.children.get(&'p').unwrap().value());
 
         let (tx, rx) = mpsc::channel();
         let hold_2 = r_2.text.write();
@@ -4844,7 +4868,7 @@ fn merge_tree_backfills_ancestors_across_mid_clone_edge_split() {
             drop(hold_3);
             panic!("clone never parked on gate `3`");
         }
-        r_p.children.remove(&'a');
+        remote.remove_tenant_all(&t);
         drop(hold_3);
 
         rx.recv_timeout(Duration::from_secs(10))
@@ -4875,7 +4899,6 @@ fn merge_tree_backfills_ancestors_across_mid_clone_edge_split() {
         let r_1 = Arc::clone(r_0.children.get(&'1').unwrap().value());
         let r_2 = Arc::clone(r_1.children.get(&'2').unwrap().value());
         let r_3 = Arc::clone(r_2.children.get(&'3').unwrap().value());
-        let r_p = Arc::clone(remote.root.children.get(&'p').unwrap().value());
 
         let (tx, rx) = mpsc::channel();
         let hold_2 = r_2.text.write();
@@ -4901,8 +4924,7 @@ fn merge_tree_backfills_ancestors_across_mid_clone_edge_split() {
             drop(hold_3);
             panic!("clone never parked on gate `3`");
         }
-        let split_a = Arc::clone(r_p.children.get(&'a').unwrap().value());
-        split_a.tenant_last_access_time.remove("T");
+        remote.remove_tenant_all(&t);
         drop(hold_3);
 
         rx.recv_timeout(Duration::from_secs(10))
@@ -4910,10 +4932,12 @@ fn merge_tree_backfills_ancestors_across_mid_clone_edge_split() {
         handle.join().expect("merge panicked");
 
         let l_p = Arc::clone(local.root.children.get(&'p').unwrap().value());
-        let l_ab = Arc::clone(l_p.children.get(&'a').unwrap().value());
+        let l_a = Arc::clone(l_p.children.get(&'a').unwrap().value());
+        let l_b = Arc::clone(l_a.children.get(&'b').unwrap().value());
         assert!(!l_p.tenant_last_access_time.contains_key("T"));
-        assert!(!l_ab.tenant_last_access_time.contains_key("T"));
-        assert!(l_ab.children.get(&'d').is_none());
+        assert!(!l_a.tenant_last_access_time.contains_key("T"));
+        assert!(!l_b.tenant_last_access_time.contains_key("T"));
+        assert!(l_b.children.get(&'d').is_none());
         assert_eq!(local.prefix_match_tenant("pabd", "T"), "");
         assert_eq!(local.tenant_char_size(&t), 0);
         assert_eq!(
@@ -4940,6 +4964,7 @@ fn merge_tree_drops_depth3_mid_clone_insert_when_purge_strips_root_and_ancestor(
         let r_3 = Arc::clone(r_2.children.get(&'3').unwrap().value());
         let r_4 = Arc::clone(r_3.children.get(&'4').unwrap().value());
         let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
+        let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
 
         let (tx, rx) = mpsc::channel();
         let hold_2 = r_2.text.write();
@@ -4958,21 +4983,43 @@ fn merge_tree_drops_depth3_mid_clone_insert_when_purge_strips_root_and_ancestor(
             panic!("clone never parked on gate `2`");
         }
         remote.insert_text("abc", "T");
-        if four_levels {
+        let r_c = Arc::clone(r_b.children.get(&'c').unwrap().value());
+        let leaf = if four_levels {
             remote.insert_text("abcd", "T");
-        }
+            Arc::clone(r_c.children.get(&'d').unwrap().value())
+        } else {
+            r_c
+        };
         drop(hold_2);
 
         if !wait_until(|| r_3.children.try_get_mut(&'4').is_locked()) {
             drop(hold_4);
             panic!("clone never parked on gate `4`");
         }
-        remote.root.tenant_last_access_time.remove("T");
-        r_a.tenant_last_access_time.remove("T");
+        let (purge_tx, purge_rx) = mpsc::channel();
+        let hold_leaf = leaf.text.write();
+        let purge_handle = {
+            let (remote, t) = (Arc::clone(&remote), Arc::clone(&t));
+            thread::spawn(move || {
+                remote.remove_tenant_all(&t);
+                let _ = purge_tx.send(());
+            })
+        };
+        if !wait_until(|| !remote.root.tenant_last_access_time.contains_key("T")) {
+            drop(hold_4);
+            drop(hold_leaf);
+            panic!("remove_tenant_all never stripped root");
+        }
         drop(hold_4);
+        let _ = wait_until(|| !r_3.children.try_get_mut(&'4').is_locked());
+        drop(hold_leaf);
 
+        purge_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("remove_tenant_all timed out");
         rx.recv_timeout(Duration::from_secs(10))
             .expect("merge timed out");
+        purge_handle.join().expect("remove_tenant_all panicked");
         handle.join().expect("merge panicked");
 
         let query = if four_levels { "abcd" } else { "abc" };
@@ -4989,4 +5036,284 @@ fn merge_tree_drops_depth3_mid_clone_insert_when_purge_strips_root_and_ancestor(
             local.get_used_size_per_tenant()
         );
     }
+}
+
+#[test]
+fn merge_tree_mid_clone_purge_and_sibling_reinsert_does_not_leak_purged_sibling() {
+    let t: TenantId = Arc::from("T");
+    let local = Arc::new(Tree::new());
+    let remote = Arc::new(Tree::new());
+    for text in ["ab", "a"] {
+        remote.insert_text(text, "R");
+    }
+    remote.insert_text("ab", "T");
+    remote.insert_text("ac", "T");
+    remote.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+    for text in ["qwu", "qw", "q"] {
+        remote.insert_text(text, "G");
+    }
+
+    let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
+    let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
+    let r_c = Arc::clone(r_a.children.get(&'c').unwrap().value());
+    assert!(!r_a.tenant_last_access_time.contains_key("T"));
+    assert!(r_b.tenant_last_access_time.contains_key("T"));
+    assert!(r_c.tenant_last_access_time.contains_key("T"));
+
+    let r_q = Arc::clone(remote.root.children.get(&'q').unwrap().value());
+    let r_w = Arc::clone(r_q.children.get(&'w').unwrap().value());
+    let r_u = Arc::clone(r_w.children.get(&'u').unwrap().value());
+
+    let (tx, rx) = mpsc::channel();
+    let hold_u = r_u.text.write();
+    let handle = {
+        let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
+        thread::spawn(move || {
+            local.merge_tree(&remote);
+            let _ = tx.send(());
+        })
+    };
+
+    if !wait_until(|| r_w.children.try_get_mut(&'u').is_locked()) {
+        drop(hold_u);
+        panic!("clone never parked on gate `u`");
+    }
+    remote.remove_tenant_all(&t);
+    remote.insert_text("ab", "T");
+    drop(hold_u);
+
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("merge timed out");
+    handle.join().expect("merge panicked");
+
+    let l_a = Arc::clone(local.root.children.get(&'a').unwrap().value());
+    assert_eq!(local.prefix_match_tenant("ab", "T"), "ab");
+    assert_eq!(local.prefix_match_tenant("ac", "T"), "a");
+    assert!(l_a.children.get(&'c').is_none());
+    assert_eq!(local.tenant_char_size(&t), 2 + 2 * NODE_WEIGHT);
+    assert_eq!(local.tenant_char_size(&t), remote.tenant_char_size(&t));
+    assert_eq!(
+        local.get_tenant_char_count(),
+        local.get_used_size_per_tenant()
+    );
+}
+
+#[test]
+fn merge_tree_mid_clone_temporary_parent_reattach_preserves_child_tenant() {
+    let t: TenantId = Arc::from("T");
+    let local = Arc::new(Tree::new());
+    local.insert_text("a", "T");
+
+    let remote = Arc::new(Tree::new());
+    for text in ["0z", "0", "a"] {
+        remote.insert_text(text, "R");
+    }
+    remote.insert_text("ab", "T");
+    remote.evict_by_tenant(&t, 1 + NODE_WEIGHT);
+
+    let r_0 = Arc::clone(remote.root.children.get(&'0').unwrap().value());
+    let r_z = Arc::clone(r_0.children.get(&'z').unwrap().value());
+    let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
+    let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
+    assert!(!r_a.tenant_last_access_time.contains_key("T"));
+    assert!(r_b.tenant_last_access_time.contains_key("T"));
+
+    let (tx, rx) = mpsc::channel();
+    let hold_z = r_z.text.write();
+    let handle = {
+        let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
+        thread::spawn(move || {
+            local.merge_tree(&remote);
+            let _ = tx.send(());
+        })
+    };
+
+    if !wait_until(|| r_0.children.try_get_mut(&'z').is_locked()) {
+        drop(hold_z);
+        panic!("clone never parked on gate `z`");
+    }
+    remote.insert_text("ax", "T");
+    remote.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+    assert!(!r_a.tenant_last_access_time.contains_key("T"));
+    assert!(r_b.tenant_last_access_time.contains_key("T"));
+    drop(hold_z);
+
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("merge timed out");
+    handle.join().expect("merge panicked");
+
+    assert_eq!(local.prefix_match_tenant("ab", "T"), "ab");
+    assert_eq!(local.prefix_match_tenant("ax", "T"), "ax");
+    assert_eq!(
+        local.get_tenant_char_count(),
+        local.get_used_size_per_tenant()
+    );
+}
+
+#[test]
+fn merge_tree_waits_for_in_flight_remove_tenant_all_without_orphans() {
+    let t: TenantId = Arc::from("T");
+    let local = Arc::new(Tree::new());
+    let remote = Arc::new(Tree::new());
+    remote.insert_text("a", "R");
+    remote.insert_text("ab", "T");
+
+    let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
+    let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
+
+    let (purge_tx, purge_rx) = mpsc::channel();
+    let (merge_tx, merge_rx) = mpsc::channel();
+    let hold_b = r_b.text.write();
+    let purge_handle = {
+        let (remote, t) = (Arc::clone(&remote), Arc::clone(&t));
+        thread::spawn(move || {
+            remote.remove_tenant_all(&t);
+            let _ = purge_tx.send(());
+        })
+    };
+
+    if !wait_until(|| !remote.root.tenant_last_access_time.contains_key("T")) {
+        drop(hold_b);
+        panic!("remove_tenant_all never stripped root before pausing");
+    }
+
+    let merge_handle = {
+        let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
+        thread::spawn(move || {
+            local.merge_tree(&remote);
+            let _ = merge_tx.send(());
+        })
+    };
+
+    // Wait until the cloner has escalated to quiesce fallback while the purge is paused.
+    if !wait_until(|| remote.quiesce_waiters.load(Ordering::Acquire) > 0) {
+        drop(hold_b);
+        panic!("merge_tree never waited on paused remove_tenant_all");
+    }
+    drop(hold_b);
+
+    purge_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("remove_tenant_all timed out");
+    merge_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("merge_tree timed out");
+    purge_handle.join().expect("remove_tenant_all panicked");
+    merge_handle.join().expect("merge_tree panicked");
+
+    let l_a = Arc::clone(local.root.children.get(&'a').unwrap().value());
+    assert!(!local.root.tenant_last_access_time.contains_key("T"));
+    assert!(!l_a.tenant_last_access_time.contains_key("T"));
+    assert!(l_a.children.get(&'b').is_none());
+    assert_eq!(local.prefix_match_tenant("ab", "T"), "");
+    assert_eq!(local.tenant_char_size(&t), 0);
+    assert_eq!(remote.quiesce_waiters.load(Ordering::Acquire), 0);
+    assert_eq!(
+        local.get_tenant_char_count(),
+        local.get_used_size_per_tenant()
+    );
+}
+
+#[test]
+fn merge_tree_completes_under_continuous_remote_writers_via_quiesce() {
+    let remote = Arc::new(Tree::new());
+    for i in 0..64usize {
+        remote.insert_text(&format!("seed/{i:02}/alpha/beta"), "seed");
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for worker in 0..4usize {
+        let remote = Arc::clone(&remote);
+        let stop = Arc::clone(&stop);
+        writers.push(thread::spawn(move || {
+            let tenant = format!("w{worker}");
+            let tenant_id: TenantId = Arc::from(tenant.as_str());
+            let mut step = 0usize;
+            while !stop.load(Ordering::Acquire) {
+                let key = format!("k{worker}/{:02}/msg/{}", step % 32, step % 7);
+                if step.is_multiple_of(2) {
+                    remote.insert_text(&key, &tenant);
+                } else {
+                    let _ = remote.match_and_insert(&key, &tenant);
+                }
+                if step % 16 == 15 {
+                    remote.evict_by_tenant(&tenant_id, 4 * NODE_WEIGHT);
+                }
+                if step % 64 == 63 {
+                    remote.remove_tenant_all(&tenant_id);
+                }
+                step = step.wrapping_add(1);
+            }
+        }));
+    }
+
+    assert!(
+        wait_until(|| remote.mutations_started.load(Ordering::Acquire) >= 128),
+        "writers never reached active contention"
+    );
+
+    let local = Arc::new(Tree::new());
+    let (done_tx, done_rx) = mpsc::channel();
+    let merge_handle = {
+        let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
+        thread::spawn(move || {
+            for _ in 0..8 {
+                local.merge_tree(&remote);
+            }
+            let _ = done_tx.send(());
+        })
+    };
+
+    let merged = done_rx.recv_timeout(Duration::from_secs(10));
+    stop.store(true, Ordering::Release);
+    for handle in writers {
+        handle.join().expect("writer thread panicked");
+    }
+    merged.expect("merge_tree starved under continuous writers");
+    merge_handle.join().expect("merge_tree thread panicked");
+
+    assert_eq!(remote.quiesce_waiters.load(Ordering::Acquire), 0);
+    remote.insert_text("post_quiesce_probe", "post");
+    assert_eq!(
+        remote.prefix_match_tenant("post_quiesce_probe", "post"),
+        "post_quiesce_probe"
+    );
+    assert_tenant_counts_match(&local);
+    assert_tenant_counts_match(&remote);
+
+    let mut stack = vec![Arc::clone(&local.root)];
+    while let Some(node) = stack.pop() {
+        if let Some(ref last) = *node.last_tenant.read() {
+            assert!(
+                node.tenant_last_access_time.contains_key(last.as_ref()),
+                "stale last_tenant `{last}` on merged node"
+            );
+        }
+        for child in &node.children {
+            stack.push(Arc::clone(child.value()));
+        }
+    }
+}
+
+#[test]
+fn merge_tree_self_merge_is_immediate_noop() {
+    let tree = Tree::new();
+    tree.insert_text("ab", "t1");
+    tree.insert_text("ac", "t2");
+
+    let started_before = tree.mutations_started.load(Ordering::Relaxed);
+    let merge_epoch_before = tree.merge_epoch.load(Ordering::Relaxed);
+    let snap_before = tree.snapshot();
+    let counts_before = tree.get_tenant_char_count();
+
+    tree.merge_tree(&tree);
+
+    assert_eq!(
+        tree.mutations_started.load(Ordering::Relaxed),
+        started_before
+    );
+    assert_eq!(tree.merge_epoch.load(Ordering::Relaxed), merge_epoch_before);
+    assert_eq!(tree.snapshot(), snap_before);
+    assert_eq!(tree.get_tenant_char_count(), counts_before);
 }
