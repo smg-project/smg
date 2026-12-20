@@ -2970,7 +2970,10 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
         let held = node.text.write_lock.lock();
         scope.spawn(|| tree.insert_text("aaaaaaaa", "tenant2"));
         while Arc::strong_count(&node) < 3 {
-            assert!(Instant::now() < until, "the split never asked to write");
+            assert!(
+                Instant::now() < until,
+                "the split never cloned the target node"
+            );
             thread::yield_now();
         }
         scope.spawn(|| {
@@ -2981,10 +2984,7 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
         while !entered.load(Ordering::Relaxed) {
             thread::yield_now();
         }
-        let waited = Instant::now() + Duration::from_millis(50);
-        while node.tenant_last_access_time.contains_key("tenant1") && Instant::now() < waited {
-            thread::yield_now();
-        }
+        thread::sleep(Duration::from_millis(50));
         drop(held);
     });
 
@@ -3356,8 +3356,14 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
     let tree = Tree::new();
     tree.insert_text("abcdef", "stale-w");
     let child = Arc::clone(tree.root.children.get(&'a').unwrap().value());
-    assert_eq!(child.snapshot_span().3, Arc::as_ptr(&tree.root) as usize);
-    assert_ne!(child.snapshot_span().3, Arc::as_ptr(&child) as usize);
+    assert_eq!(
+        child.text.snapshot(Some(&child.parent_ptr)).3,
+        Arc::as_ptr(&tree.root) as usize
+    );
+    assert_ne!(
+        child.text.snapshot(Some(&child.parent_ptr)).3,
+        Arc::as_ptr(&child) as usize
+    );
 
     let fresh_key = intern_tenant("fresh-w");
     let split_node = Arc::new(Node {
@@ -3407,11 +3413,17 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
     assert_eq!(result.matched_char_count, 6);
     assert_eq!(result.tenant.as_ref(), "stale-w");
     assert_eq!(
-        split_node.snapshot_span().3,
+        split_node.text.snapshot(Some(&split_node.parent_ptr)).3,
         Arc::as_ptr(&tree.root) as usize
     );
-    assert_eq!(child.snapshot_span().3, Arc::as_ptr(&split_node) as usize);
-    assert_ne!(child.snapshot_span().3, Arc::as_ptr(&tree.root) as usize);
+    assert_eq!(
+        child.text.snapshot(Some(&child.parent_ptr)).3,
+        Arc::as_ptr(&split_node) as usize
+    );
+    assert_ne!(
+        child.text.snapshot(Some(&child.parent_ptr)).3,
+        Arc::as_ptr(&tree.root) as usize
+    );
 
     let rendered = Tree::node_to_string(&tree.root, "", true);
     assert!(rendered.contains("'abc'"));
@@ -3452,7 +3464,7 @@ fn seqlock_snapshot_fast_path_and_odd_version_retry() {
         .enumerate()
     {
         let expected_odd = (step as u64) * 2 + 1;
-        text.write_span(&wguard, base, chars, || {
+        wguard.write_span(base, chars, || {
             assert_eq!(text.version.load(Ordering::Relaxed), expected_odd);
         });
         assert_eq!(text.version.load(Ordering::Relaxed), expected_odd + 1);
@@ -3466,23 +3478,26 @@ fn seqlock_snapshot_fast_path_and_odd_version_retry() {
 
     let text = NodeText::new("héllo世界");
     let p_ptr = AtomicUsize::new(11);
-    let entered = AtomicBool::new(false);
+    let retrying = Arc::new(AtomicBool::new(false));
     let done = AtomicBool::new(false);
 
     let (span, retries) = thread::scope(|scope| {
         let wguard = text.write_lock.lock();
         text.version.store(1, Ordering::Release);
-        let reader = scope.spawn(|| {
+        let (text_r, p_ptr_r, done_r, retrying_r) = (&text, &p_ptr, &done, Arc::clone(&retrying));
+        let reader = scope.spawn(move || {
             SNAPSHOT_RETRIES.set(0);
-            entered.store(true, Ordering::Release);
-            let s = text.snapshot(Some(&p_ptr));
-            done.store(true, Ordering::Release);
+            SNAPSHOT_RETRY_SIGNAL.with(|slot| *slot.borrow_mut() = Some(retrying_r));
+            let s = text_r.snapshot(Some(p_ptr_r));
+            SNAPSHOT_RETRY_SIGNAL.with(|slot| *slot.borrow_mut() = None);
+            done_r.store(true, Ordering::Release);
             ((s.0, s.1, s.2, s.3), SNAPSHOT_RETRIES.get())
         });
-        while !entered.load(Ordering::Acquire) {
-            thread::yield_now();
-        }
-        for _ in 0..512 {
+        while !retrying.load(Ordering::Acquire) {
+            assert!(
+                !done.load(Ordering::Acquire),
+                "reader bypassed odd-version retry"
+            );
             thread::yield_now();
         }
         assert!(!done.load(Ordering::Acquire));
@@ -3503,38 +3518,48 @@ fn seqlock_snapshot_fast_path_and_odd_version_retry() {
 fn seqlock_plan_split_multi_step_utf8_and_fallback() {
     let text = NodeText::new("αβγδεζη");
     let wguard = text.write_guard();
-    assert!(text.plan_split(&wguard, "zzz", None).is_none());
-    assert!(text.plan_split(&wguard, "αβγδεζη", None).is_none());
+    assert!(wguard.plan_split("zzz", None).is_none());
+    assert!(wguard.plan_split("αβγδεζη", None).is_none());
 
     SPLIT_WALK_CHARS.set(0);
-    let first = text
-        .plan_split(&wguard, "αβγδx", Some((0, 4, 8)))
+    let first = wguard
+        .plan_split("αβγδx", Some((0, 4, 8)))
         .expect("first split");
     assert_eq!(SPLIT_WALK_CHARS.get(), 0);
-    assert!(Arc::ptr_eq(&first.prefix.buf, &text.buf));
-    assert_eq!(first.prefix.as_str_consistent(), "αβγδ");
-    assert_eq!(first.prefix.char_count(), 4);
-    assert_eq!(first.prefix.end, 8);
-    assert_eq!(first.suffix_base, 8);
-    assert_eq!(first.suffix_chars, 3);
-    assert_eq!(first.first_char, 'ε');
-    text.write_span(&wguard, first.suffix_base, first.suffix_chars, || {});
+    assert!(Arc::ptr_eq(&first.0.buf, &text.buf));
+    assert_eq!(first.0.as_str_consistent(), "αβγδ");
+    assert_eq!(first.0.char_count(), 4);
+    assert_eq!(first.0.end, 8);
+    assert_eq!(first.1, 8);
+    assert_eq!(first.3, 3);
+    assert_eq!(first.4, 'ε');
+    wguard.write_span(first.1, first.3, || {});
     assert_eq!(text.as_str_consistent(), "εζη");
 
+    let prefix_guard = first.0.write_guard();
+    let copied = prefix_guard
+        .plan_split("αβx", None)
+        .expect("copy split below half");
+    assert!(!Arc::ptr_eq(&copied.0.buf, &first.0.buf));
+    assert_eq!(copied.0.as_str_consistent(), "αβ");
+    assert_eq!(copied.0.buf.len(), 4);
+    assert_eq!(copied.0.char_count(), 2);
+    drop(prefix_guard);
+
     SPLIT_WALK_CHARS.set(0);
-    let second = text
-        .plan_split(&wguard, "εx", Some((0, 99, 99)))
+    let second = wguard
+        .plan_split("εx", Some((0, 99, 99)))
         .expect("second split with stale known");
     assert_eq!(SPLIT_WALK_CHARS.get(), 1);
-    assert!(!Arc::ptr_eq(&second.prefix.buf, &text.buf));
-    assert_eq!(second.prefix.as_str_consistent(), "ε");
-    assert_eq!(second.prefix.char_count(), 1);
-    assert_eq!(second.shared_bytes, 2);
-    assert_eq!(second.prefix.end, 2);
-    assert_eq!(second.suffix_base, 10);
-    assert_eq!(second.suffix_chars, 2);
-    assert_eq!(second.first_char, 'ζ');
-    text.write_span(&wguard, second.suffix_base, second.suffix_chars, || {});
+    assert!(Arc::ptr_eq(&second.0.buf, &text.buf));
+    assert_eq!(second.0.as_str_consistent(), "ε");
+    assert_eq!(second.0.char_count(), 1);
+    assert_eq!(second.2, 2);
+    assert_eq!(second.0.end, 10);
+    assert_eq!(second.1, 10);
+    assert_eq!(second.3, 2);
+    assert_eq!(second.4, 'ζ');
+    wguard.write_span(second.1, second.3, || {});
     assert_eq!(text.as_str_consistent(), "ζη");
     assert_eq!(text.char_count(), 2);
 }
@@ -3727,13 +3752,23 @@ fn split_prefix_bounds_retained_text_buffers() {
         (bufs.values().sum(), live_bytes, bufs.len())
     }
 
-    let half_copy = Tree::new();
-    half_copy.insert_text("abcdefgh", "t1");
-    half_copy.insert_text("abcdX", "t2");
-    let p_half = Arc::clone(half_copy.root.children.get(&'a').unwrap().value());
+    let under_half_copy = Tree::new();
+    under_half_copy.insert_text("abcdefgh", "t1");
+    under_half_copy.insert_text("abcX", "t2");
+    let p_under = Arc::clone(under_half_copy.root.children.get(&'a').unwrap().value());
+    let s_under = Arc::clone(p_under.children.get(&'d').unwrap().value());
+    assert!(!Arc::ptr_eq(&p_under.text.buf, &s_under.text.buf));
+    assert_eq!(p_under.text.buf.len(), 3);
+    assert_eq!(p_under.text.as_str_consistent(), "abc");
+    assert_eq!(s_under.text.as_str_consistent(), "defgh");
+
+    let half_share = Tree::new();
+    half_share.insert_text("abcdefgh", "t1");
+    half_share.insert_text("abcdX", "t2");
+    let p_half = Arc::clone(half_share.root.children.get(&'a').unwrap().value());
     let s_half = Arc::clone(p_half.children.get(&'e').unwrap().value());
-    assert!(!Arc::ptr_eq(&p_half.text.buf, &s_half.text.buf));
-    assert_eq!(p_half.text.buf.len(), 4);
+    assert!(Arc::ptr_eq(&p_half.text.buf, &s_half.text.buf));
+    assert_eq!(p_half.text.buf.len(), 8);
     assert_eq!(p_half.text.as_str_consistent(), "abcd");
     assert_eq!(s_half.text.as_str_consistent(), "efgh");
 
@@ -3751,32 +3786,45 @@ fn split_prefix_bounds_retained_text_buffers() {
     multi.insert_text("abcdefghij", "t1");
     multi.insert_text("abcdefX", "t2");
     multi.insert_text("abcdefghY", "t3");
-    assert_eq!(
-        multi
-            .match_prefix_with_counts("abcdefghij")
-            .matched_char_count,
-        10
-    );
-    assert_eq!(
-        multi.match_prefix_with_counts("abcdefX").matched_char_count,
-        7
-    );
-    assert_eq!(
-        multi
-            .match_prefix_with_counts("abcdefghY")
-            .matched_char_count,
-        9
-    );
+    multi.insert_text("abcZ", "t4");
+    for (text, len) in [
+        ("abcdefghij", 10),
+        ("abcdefX", 7),
+        ("abcdefghY", 9),
+        ("abcZ", 4),
+    ] {
+        assert_eq!(multi.match_prefix_with_counts(text).matched_char_count, len);
+    }
     let m_a = Arc::clone(multi.root.children.get(&'a').unwrap().value());
-    let m_g = Arc::clone(m_a.children.get(&'g').unwrap().value());
+    let m_d = Arc::clone(m_a.children.get(&'d').unwrap().value());
+    let m_g = Arc::clone(m_d.children.get(&'g').unwrap().value());
     let m_i = Arc::clone(m_g.children.get(&'i').unwrap().value());
-    assert_eq!(m_a.text.as_str_consistent(), "abcdef");
+    assert_eq!(m_a.text.as_str_consistent(), "abc");
+    assert_eq!(m_d.text.as_str_consistent(), "def");
     assert_eq!(m_g.text.as_str_consistent(), "gh");
     assert_eq!(m_i.text.as_str_consistent(), "ij");
-    assert!(!Arc::ptr_eq(&m_g.text.buf, &m_i.text.buf));
+    assert!(!Arc::ptr_eq(&m_a.text.buf, &m_d.text.buf));
+    assert!(Arc::ptr_eq(&m_d.text.buf, &m_g.text.buf));
+    assert!(Arc::ptr_eq(&m_g.text.buf, &m_i.text.buf));
+
+    let full = "a".repeat(128);
+    let balanced = Tree::new();
+    balanced.insert_text(&full, "t0");
+    let mut step = full.len() / 2;
+    while step > 0 {
+        for pos in (step..full.len()).step_by(step * 2) {
+            balanced.insert_text(&full[..pos], "t0");
+        }
+        step /= 2;
+    }
+    let (bal_retained, bal_live, bal_bufs) = retained_and_live_bytes(&balanced);
+    assert_eq!(bal_live, full.len());
+    assert!(
+        bal_retained <= 2 * bal_live,
+        "balanced retained {bal_retained} bytes for {bal_live} live across {bal_bufs} buffers"
+    );
 
     let descending = Tree::new();
-    let full = "a".repeat(128);
     descending.insert_text(&full, "t0");
     for len in (1..full.len()).rev() {
         descending.insert_text(&full[..len], "t0");
@@ -3784,10 +3832,29 @@ fn split_prefix_bounds_retained_text_buffers() {
     let (retained, live, unique_bufs) = retained_and_live_bytes(&descending);
     assert_eq!(live, full.len());
     assert!(
-        retained < 2 * live,
+        retained <= 2 * live,
         "retained {retained} bytes for {live} live bytes across {unique_bufs} buffers"
     );
     assert!(unique_bufs <= 8);
+
+    let ascending = Tree::new();
+    ascending.insert_text(&full, "t0");
+    for len in 1..full.len() {
+        ascending.insert_text(&full[..len], "t0");
+    }
+    let (asc_retained, asc_live, _) = retained_and_live_bytes(&ascending);
+    assert_eq!(asc_live, full.len());
+    assert!(asc_retained <= 2 * asc_live);
+
+    let repeated_copy = Tree::new();
+    let hundred = "b".repeat(100);
+    repeated_copy.insert_text(&hundred, "t0");
+    for cut in [50, 49, 23, 10, 4, 1] {
+        repeated_copy.insert_text(&hundred[..cut], "t0");
+    }
+    let (rep_retained, rep_live, _) = retained_and_live_bytes(&repeated_copy);
+    assert_eq!(rep_live, hundred.len());
+    assert!(rep_retained <= 2 * rep_live);
 
     let evict = Tree::new();
     let large = format!("p{}", "x".repeat(4095));
@@ -3805,4 +3872,83 @@ fn split_prefix_bounds_retained_text_buffers() {
     let (retained_after, live_after, _) = retained_and_live_bytes(&evict);
     assert_eq!(live_after, 2);
     assert_eq!(retained_after, 2);
+}
+
+#[test]
+fn merge_tree_concurrent_split_and_exact_edge_preserve_paths_and_counts() {
+    fn assert_parent_links_valid(node: &NodeRef) {
+        let expected = Arc::as_ptr(node) as usize;
+        for entry in &node.children {
+            let child = entry.value();
+            assert_eq!(child.parent_ptr.load(Ordering::Acquire), expected);
+            assert_parent_links_valid(child);
+        }
+    }
+
+    let cases = [
+        ("abax", "aby", "abc"),
+        ("aab", "ac", "aaZ"),
+        ("abcd", "abcd", "abX"),
+        ("abcd", "abcdef", "abX"),
+    ];
+    for (local_text, remote_text, insert_text) in cases {
+        for round in 0..64 {
+            let tree = Tree::new();
+            tree.insert_text(local_text, "t_local");
+            let remote = Tree::new();
+            remote.insert_text(remote_text, "t_rem");
+            let node = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+
+            let barrier = std::sync::Barrier::new(2);
+            let merge_first = round % 4 < 2;
+            thread::scope(|scope| {
+                let held = (round % 2 == 0).then(|| node.text.write_lock.lock());
+                let h1 = scope.spawn(|| {
+                    barrier.wait();
+                    if merge_first {
+                        tree.merge_tree(&remote);
+                    } else {
+                        tree.insert_text(insert_text, "t_ins");
+                    }
+                });
+                let h2 = scope.spawn(|| {
+                    barrier.wait();
+                    if merge_first {
+                        tree.insert_text(insert_text, "t_ins");
+                    } else {
+                        tree.merge_tree(&remote);
+                    }
+                });
+                if let Some(guard) = held {
+                    while Arc::strong_count(&node) < 3 {
+                        thread::yield_now();
+                    }
+                    drop(guard);
+                }
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+
+            assert_parent_links_valid(&tree.root);
+            for text in [local_text, remote_text, insert_text] {
+                assert_eq!(
+                    tree.match_prefix_with_counts(text).matched_char_count,
+                    text.chars().count(),
+                    "lost path {text} in case ({local_text}, {remote_text}, {insert_text})"
+                );
+            }
+            assert_eq!(
+                tree.get_tenant_char_count(),
+                tree.get_used_size_per_tenant(),
+                "count mismatch in case ({local_text}, {remote_text}, {insert_text})"
+            );
+            for name in ["t_rem", "t_local", "t_ins"] {
+                let t = tenant(name);
+                tree.remove_tenant_all(&t);
+                assert_eq!(tree.tenant_char_size(&t), 0);
+                assert!(!tree.tenant_char_count.contains_key(name));
+            }
+            assert_eq!(tree.total_char_size(), 0);
+        }
+    }
 }
