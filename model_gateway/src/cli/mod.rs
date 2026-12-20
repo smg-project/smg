@@ -30,7 +30,10 @@ use crate::{
         ConfigError, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
         DEFAULT_CB_FAILURE_THRESHOLD, DEFAULT_CB_SUCCESS_THRESHOLD,
         DEFAULT_CB_TIMEOUT_DURATION_SECS, DEFAULT_CB_WINDOW_DURATION_SECS,
-        DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
+        DEFAULT_HEALTH_CHECK_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+        DEFAULT_HEALTH_FAILURE_THRESHOLD, DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -1639,23 +1642,23 @@ struct ServingArgs {
 
     /// Consecutive probe failures before a worker is taken out of rotation
     /// (at least 1)
-    #[arg(long, default_value_t = 3, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_HEALTH_FAILURE_THRESHOLD, help_heading = "Health Checks")]
     health_failure_threshold: u32,
 
     /// Consecutive probe successes before a taken-out or failed worker returns
     /// to rotation (at least 1), its reads a probe timeout apart (or an
     /// interval, if that is shorter) once one passes; a pending worker enters on
     /// its first passing probe
-    #[arg(long, default_value_t = 2, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_HEALTH_SUCCESS_THRESHOLD, help_heading = "Health Checks")]
     health_success_threshold: u32,
 
     /// Timeout in seconds for a single health probe (at least 1)
-    #[arg(long, default_value_t = 5, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_HEALTH_CHECK_TIMEOUT_SECS, help_heading = "Health Checks")]
     health_check_timeout_secs: u64,
 
     /// Interval in seconds between health probes of each worker (at least
     /// 1; --disable-health-check turns probing off)
-    #[arg(long, default_value_t = 60, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_HEALTH_CHECK_INTERVAL_SECS, help_heading = "Health Checks")]
     health_check_interval_secs: u64,
 
     /// HTTP path probed on each worker
@@ -1690,7 +1693,7 @@ struct ServingArgs {
     /// `--remove-unhealthy-workers`, manual API). Per-worker overrides are
     /// supported via `WorkerSpec::health.drain_settle_secs`. Set to `0` to
     /// remove immediately without draining.
-    #[arg(long, default_value_t = 5, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_DRAIN_SETTLE_SECS, help_heading = "Health Checks")]
     drain_settle_secs: u64,
 }
 
