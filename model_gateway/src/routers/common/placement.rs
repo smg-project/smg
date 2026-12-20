@@ -1224,7 +1224,7 @@ fn target_declined(keeps_target: bool, headers: Option<&HeaderMap>, len: usize) 
 #[derive(Clone, Copy)]
 enum FallbackMode<'a> {
     Retry,
-    Declined,
+    Targeted(&'a Arc<dyn Worker>),
     Resolve { tried: &'a [String] },
 }
 
@@ -1332,28 +1332,20 @@ fn select_pass(
             else {
                 return Err(Miss::TargetDeclined);
             };
-            if targeted.is_healthy_and_eligible() && targeted.circuit_breaker_can_execute() {
-                Metrics::record_worker_selection(
-                    metrics_labels::WORKER_REGULAR,
-                    targeted.connection_mode().as_metric_label(),
-                    model_id,
-                    policy.name(),
-                );
-                return Ok(Arc::clone(targeted));
-            }
             let fallback = Fallback {
-                mode: FallbackMode::Declined,
+                mode: FallbackMode::Targeted(targeted),
                 read: overload::VetoRead::Live,
             };
             return veto_fallback(
                 registry, policies, &policy, model_id, candidates, &mut info, fallback,
             );
         }
-        let mode = if policy_misses_only_on_availability(policy.as_ref()) || info.overload_lifted {
-            mode
-        } else {
-            FallbackMode::Declined
-        };
+        if !(policy_misses_only_on_availability(policy.as_ref()) || info.overload_lifted) {
+            return Err(Miss::Declined);
+        }
+        // Recover by the read the policy judged by: the allowlisted policies and a lifted veto
+        // read `routing_state()`, the rest read live facts, so a lagging publish cannot hand
+        // recovery a worker the policy just rejected.
         let read = if !policy_filters_unavailable_workers(policy.as_ref()) && !info.overload_lifted
         {
             overload::VetoRead::Live
@@ -1403,11 +1395,20 @@ fn veto_fallback(
         STAGE_SELECTION,
         registry.overload_shed_enabled(),
         info.overload_lifted,
-        matches!(fallback.mode, FallbackMode::Resolve { .. }),
+        matches!(
+            fallback.mode,
+            FallbackMode::Resolve { .. } | FallbackMode::Targeted(_)
+        ),
         fallback.read,
     );
     let selected = match (outcome, fallback.mode) {
         (VetoOutcome::Steered(w), _) => w,
+        (VetoOutcome::AvailableNow(picked, _), FallbackMode::Targeted(targeted)) => {
+            match picked.into_iter().find(|w| Arc::ptr_eq(w, targeted)) {
+                Some(worker) => worker,
+                None => return Err(Miss::TargetDeclined),
+            }
+        }
         (VetoOutcome::AvailableNow(mut picked, any_unvetoed), FallbackMode::Resolve { tried }) => {
             let keeps_target = strict_target(policy.as_ref(), info.headers);
             if !tried.is_empty() && !keeps_target {
@@ -1436,9 +1437,7 @@ fn veto_fallback(
         }
         (VetoOutcome::AllOverloaded, _) => return Err(Miss::AllOverloaded),
         (VetoOutcome::AvailableNow(..), FallbackMode::Retry) => return Err(Miss::AvailableNow),
-        (VetoOutcome::Unavailable, _) | (VetoOutcome::AvailableNow(..), FallbackMode::Declined) => {
-            return Err(Miss::Declined);
-        }
+        (VetoOutcome::Unavailable, _) => return Err(Miss::Declined),
     };
     Metrics::record_worker_selection(
         metrics_labels::WORKER_REGULAR,

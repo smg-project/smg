@@ -756,14 +756,11 @@ fn classic_overload_shed_in_range_strict_target_preserves_live_overload_shed() {
         "delayed-publish target 0 overload must shed as AllOverloaded, got {failure:?}"
     );
 
-    // Pre-filter false -> target_among true -> targeted live re-check true -> live veto true.
+    // Pre-filter false -> target_among true -> live veto true (trailing false unread).
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(true);
-    let (worker, reads) = ScriptedOverload::with_counter(
-        "grpc://target-live:2",
-        MODEL,
-        &[false, true, true, true, false],
-    );
+    let (worker, reads) =
+        ScriptedOverload::with_counter("grpc://target-live:2", MODEL, &[false, true, true, false]);
     registry.register(worker).unwrap();
     let miss = select_single(
         &registry,
@@ -786,7 +783,7 @@ fn classic_overload_shed_in_range_strict_target_preserves_live_overload_shed() {
         matches!(failure, PlacementFailure::AllOverloaded(_)),
         "sustained target 0 overload must preserve AllOverloaded without resampling, got {failure:?}"
     );
-    assert_eq!(reads.load(Ordering::Relaxed), 4);
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -1638,6 +1635,117 @@ fn classic_in_range_strict_target_recovers_same_worker_and_never_shifts() {
     )
     .expect("target0_all_vetoed_steer: all-vetoed pool with shedding off must steer");
     assert_eq!(placed.url(), "grpc://t:0", "target0_all_vetoed_steer");
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(false);
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://t:0",
+            &[false, true, true, false],
+        ))
+        .unwrap();
+    let placed = select_single(
+        &registry,
+        &ch,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            headers: Some(&target0),
+            ..Default::default()
+        },
+        Stated::nothing,
+    )
+    .expect(
+        "target0_shed_off_veto_read_recovery: must not return 503 on [false, true, true, false]",
+    );
+    assert_eq!(
+        placed.url(),
+        "grpc://t:0",
+        "target0_shed_off_veto_read_recovery"
+    );
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(false);
+    let (worker, reads) =
+        ScriptedOverload::with_counter("grpc://t:0", MODEL, &[false, true, false]);
+    registry.register(worker).unwrap();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let placed = metrics::with_local_recorder(&recorder, || {
+        select_single(
+            &registry,
+            &ch,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            PlacementInputs {
+                headers: Some(&target0),
+                ..Default::default()
+            },
+            Stated::nothing,
+        )
+    })
+    .expect("target0_shed_off_three_read_recovery: must recover target 0 directly");
+    assert_eq!(
+        placed.url(),
+        "grpc://t:0",
+        "target0_shed_off_three_read_recovery"
+    );
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        3,
+        "target0_shed_off_three_read_recovery"
+    );
+    assert_eq!(
+        overload_fallbacks(&handle.render()),
+        0,
+        "target0_shed_off_three_read_recovery: recovered target must not count as overload fallback"
+    );
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://t:0",
+            &[false, true, true],
+        ))
+        .unwrap();
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://t:1",
+            &[false, false, true],
+        ))
+        .unwrap();
+    let miss = match select_single(
+        &registry,
+        &ch,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            headers: Some(&target0),
+            ..Default::default()
+        },
+        Stated::nothing,
+    ) {
+        Err(miss) => miss,
+        Ok(placed) => panic!(
+            "target0_stays_out_no_trailing_shed: must decline instead of shifting to {}",
+            placed.url()
+        ),
+    };
+    let failure = single_failure(
+        &registry,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        miss,
+    );
+    assert!(
+        matches!(failure, PlacementFailure::Unavailable),
+        "target0_stays_out_no_trailing_shed: expected Unavailable, got {failure:?}"
+    );
 }
 
 #[test]
@@ -2061,4 +2169,88 @@ fn classic_genuine_policy_declines_remain_declined_without_retry() {
         1,
         "a genuine policy decline must not retry"
     );
+
+    for (label, shedding, overloaded, stall) in [
+        (
+            "delayed_stalled_shed_off",
+            false,
+            false,
+            Some(StallReason::Wedged),
+        ),
+        (
+            "delayed_stalled_shed_on",
+            true,
+            false,
+            Some(StallReason::Wedged),
+        ),
+        ("delayed_overloaded_shed_off", false, true, None),
+    ] {
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(shedding);
+        registry
+            .register(ScriptedOverload::delayed_publish(
+                "grpc://decl-delayed:1",
+                WorkerStatus::Ready,
+                overloaded,
+                stall,
+            ))
+            .unwrap();
+        let declining = PolicyRegistry::for_engine(
+            PolicyConfig::ConsistentHashing,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let pool = candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, None);
+        let drawn = pool.as_slice();
+        let whole = pool.shared().map(|list| NamedList {
+            list,
+            positions: None,
+        });
+        assert_eq!(
+            select_pass(
+                &registry,
+                &declining,
+                MODEL,
+                drawn,
+                whole,
+                PlacementInputs::default(),
+                false,
+            )
+            .err(),
+            Some(Miss::Declined),
+            "{label}: genuine policy refusal must return Miss::Declined"
+        );
+        assert_eq!(declining.classic_made_or_asked(), 1, "{label}");
+
+        let declining = PolicyRegistry::for_engine(
+            PolicyConfig::ConsistentHashing,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let miss = match select_single(
+            &registry,
+            &declining,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        ) {
+            Err(miss) => miss,
+            Ok(placed) => panic!(
+                "{label}: genuine policy refusal must not dispatch {}",
+                placed.url()
+            ),
+        };
+        let failure = single_failure(
+            &registry,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            miss,
+        );
+        assert!(
+            matches!(failure, PlacementFailure::Unavailable),
+            "{label}: expected Unavailable, got {failure:?}"
+        );
+        assert_eq!(declining.classic_made_or_asked(), 1, "{label}");
+    }
 }
