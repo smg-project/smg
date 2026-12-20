@@ -28,7 +28,10 @@ use std::{
 use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
     common::{invalid, Tool, ToolChoice},
-    ext::retain_if,
+    ext::{
+        kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
+        ProviderExt,
+    },
 };
 
 /// What the configured model aliases record for a name. An alias is resolved
@@ -544,41 +547,13 @@ impl ProviderProfile {
     /// the client omitted.
     pub fn normalize_chat(self, req: &mut ChatCompletionRequest) {
         match self {
-            ProviderProfile::Minimax => minimax::normalize_chat(req),
-            ProviderProfile::DeepSeek
-            | ProviderProfile::Kimi
-            | ProviderProfile::Zai
-            | ProviderProfile::OpenAi
-            | ProviderProfile::Generic => {}
-        }
-        let mut dropped_count = 0usize;
-        let mut dropped_mask = 0u8;
-        for message in &mut req.messages {
-            let bit = match message {
-                ChatMessage::System { ext, .. } => u8::from(retain_if(ext, self)) * DROPPED_SYSTEM,
-                ChatMessage::User { ext, .. } => u8::from(retain_if(ext, self)) * DROPPED_USER,
-                ChatMessage::Assistant { ext, .. } => {
-                    u8::from(retain_if(ext, self)) * DROPPED_ASSISTANT
-                }
-                ChatMessage::Developer { ext, .. } => {
-                    u8::from(retain_if(ext, self)) * DROPPED_DEVELOPER
-                }
-                ChatMessage::Tool { .. }
-                | ChatMessage::Function { .. }
-                | ChatMessage::Root { .. } => 0,
-            };
-            dropped_count += usize::from(bit != 0);
-            dropped_mask |= bit;
-        }
-        if dropped_count > 0 {
-            warn_dropped_extensions(&req.model, self, dropped_count, dropped_mask);
-        }
-        match self {
-            ProviderProfile::DeepSeek => deepseek::normalize_chat(req),
-            ProviderProfile::Kimi => kimi::normalize_chat(req),
-            ProviderProfile::Minimax => minimax::apply_defaults(req),
-            ProviderProfile::Zai => zai::normalize_chat(req),
-            ProviderProfile::OpenAi | ProviderProfile::Generic => {}
+            ProviderProfile::Generic | ProviderProfile::OpenAi => {
+                strip_foreign_chat_extensions(req, self);
+            }
+            ProviderProfile::Kimi => normalize_kimi_chat(req),
+            ProviderProfile::DeepSeek => normalize_deepseek_chat(req),
+            ProviderProfile::Minimax => normalize_minimax_chat(req),
+            ProviderProfile::Zai => normalize_zai_chat(req),
         }
     }
 
@@ -707,6 +682,108 @@ impl ProviderProfile {
     }
 }
 
+const ALL_CHAT_EXTENSIONS_ARE_KIMI: () = {
+    assert!(matches!(KimiSystemExt::PROFILE, ProviderProfile::Kimi));
+    assert!(matches!(KimiUserExt::PROFILE, ProviderProfile::Kimi));
+    assert!(matches!(KimiAssistantExt::PROFILE, ProviderProfile::Kimi));
+    assert!(matches!(KimiDeveloperExt::PROFILE, ProviderProfile::Kimi));
+};
+
+#[inline]
+fn strip_foreign_chat_extensions(req: &mut ChatCompletionRequest, active: ProviderProfile) {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    let mut tail = req.messages.as_mut_slice();
+    while let Some((first, rest)) = tail.split_first_mut() {
+        let populated = match first {
+            ChatMessage::System { ext, .. } => !ext.is_empty(),
+            ChatMessage::User { ext, .. } => !ext.is_empty(),
+            ChatMessage::Assistant { ext, .. } => !ext.is_empty(),
+            ChatMessage::Developer { ext, .. } => !ext.is_empty(),
+            ChatMessage::Tool { .. } | ChatMessage::Function { .. } | ChatMessage::Root { .. } => {
+                false
+            }
+        };
+        if populated {
+            drop_foreign_chat_extensions(&req.model, active, first, rest);
+            return;
+        }
+        tail = rest;
+    }
+}
+
+#[inline]
+fn clear_if_populated<E: ProviderExt>(ext: &mut E) -> bool {
+    if ext.is_empty() {
+        return false;
+    }
+    ext.clear();
+    true
+}
+
+#[inline]
+fn clear_chat_extension_bit(message: &mut ChatMessage) -> u8 {
+    match message {
+        ChatMessage::System { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_SYSTEM,
+        ChatMessage::User { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_USER,
+        ChatMessage::Assistant { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_ASSISTANT,
+        ChatMessage::Developer { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_DEVELOPER,
+        ChatMessage::Tool { .. } | ChatMessage::Function { .. } | ChatMessage::Root { .. } => 0,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_foreign_chat_extensions(
+    model: &str,
+    active: ProviderProfile,
+    first: &mut ChatMessage,
+    rest: &mut [ChatMessage],
+) {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    debug_assert_ne!(active, ProviderProfile::Kimi);
+    let mut dropped_mask = clear_chat_extension_bit(first);
+    let mut dropped_count = usize::from(dropped_mask != 0);
+    for message in rest {
+        let bit = clear_chat_extension_bit(message);
+        dropped_count += usize::from(bit != 0);
+        dropped_mask |= bit;
+    }
+    if dropped_count > 0 {
+        tracing::warn!(
+            model = %model,
+            active = ?active,
+            dropped = dropped_count,
+            roles = %DROPPED_ROLES[usize::from(dropped_mask & 0x0f)],
+            "dropped message extensions that belong to another provider's profile"
+        );
+    }
+}
+
+#[inline(never)]
+fn normalize_kimi_chat(req: &mut ChatCompletionRequest) {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    kimi::normalize_chat(req);
+}
+
+#[inline(never)]
+fn normalize_deepseek_chat(req: &mut ChatCompletionRequest) {
+    deepseek::normalize_chat(req);
+    strip_foreign_chat_extensions(req, ProviderProfile::DeepSeek);
+}
+
+#[inline(never)]
+fn normalize_minimax_chat(req: &mut ChatCompletionRequest) {
+    minimax::normalize_chat(req);
+    minimax::apply_defaults(req);
+    strip_foreign_chat_extensions(req, ProviderProfile::Minimax);
+}
+
+#[inline(never)]
+fn normalize_zai_chat(req: &mut ChatCompletionRequest) {
+    zai::normalize_chat(req);
+    strip_foreign_chat_extensions(req, ProviderProfile::Zai);
+}
+
 /// Bitmask entries for message roles whose foreign extensions were stripped by
 /// [`ProviderProfile::normalize_chat`], ordered alphabetically for logging.
 const DROPPED_ASSISTANT: u8 = 1 << 0;
@@ -714,41 +791,24 @@ const DROPPED_DEVELOPER: u8 = 1 << 1;
 const DROPPED_SYSTEM: u8 = 1 << 2;
 const DROPPED_USER: u8 = 1 << 3;
 
-fn format_dropped_roles(mask: u8) -> String {
-    let mut roles = String::new();
-    for (bit, name) in [
-        (DROPPED_ASSISTANT, "assistant"),
-        (DROPPED_DEVELOPER, "developer"),
-        (DROPPED_SYSTEM, "system"),
-        (DROPPED_USER, "user"),
-    ] {
-        if mask & bit != 0 {
-            if !roles.is_empty() {
-                roles.push(',');
-            }
-            roles.push_str(name);
-        }
-    }
-    roles
-}
-
-/// Logs once per request when [`ProviderProfile::normalize_chat`] drops
-/// message extensions belonging to another provider. Kept out of line so the
-/// common path with no dropped extensions stays small and allocates nothing.
-#[cold]
-#[inline(never)]
-fn warn_dropped_extensions(model: &str, active: ProviderProfile, count: usize, mask: u8) {
-    // One line per request with distinct roles: the path is client controlled,
-    // so line count and line size must stay bounded. The model id makes a miss
-    // diagnosable.
-    tracing::warn!(
-        model = %model,
-        active = ?active,
-        dropped = count,
-        roles = %format_dropped_roles(mask),
-        "dropped message extensions that belong to another provider's profile"
-    );
-}
+const DROPPED_ROLES: [&str; 16] = [
+    "",
+    "assistant",
+    "developer",
+    "assistant,developer",
+    "system",
+    "assistant,system",
+    "developer,system",
+    "assistant,developer,system",
+    "user",
+    "assistant,user",
+    "developer,user",
+    "assistant,developer,user",
+    "system,user",
+    "assistant,system,user",
+    "developer,system,user",
+    "assistant,developer,system,user",
+];
 
 /// The count of call ids of one assistant turn up to which a tool result
 /// searches their list; a turn of more calls answers its results from a set.
@@ -2060,6 +2120,131 @@ mod tests {
                 (Some(1), Some("user".to_string())),
             ]
         );
+    }
+
+    #[test]
+    fn normalize_chat_preserves_vendor_rules_and_kimi_extensions() {
+        let tool = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+
+        let mut kimi: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "", "tools": tool},
+                {"role": "user", "content": "u", "tools": tool},
+                {"role": "assistant", "content": "a", "tools": tool},
+                {"role": "developer", "content": "d", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Kimi.normalize_chat(&mut kimi);
+        for message in &kimi.messages {
+            match message {
+                ChatMessage::System { ext, .. } => assert!(ext.tools.is_some()),
+                ChatMessage::User { ext, .. } => assert!(ext.tools.is_some()),
+                ChatMessage::Assistant { ext, .. } => assert!(ext.tools.is_some()),
+                ChatMessage::Developer { ext, .. } => assert!(ext.tools.is_some()),
+                _ => {}
+            }
+        }
+        assert_eq!(kimi.temperature, Some(1.0));
+        assert_eq!(
+            kimi.stream_options.as_ref().and_then(|o| o.include_usage),
+            Some(true)
+        );
+
+        let mut minimax: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "minimax-m2.5",
+            "stream": true,
+            "messages": [
+                {"role": "user", "content": "u", "tools": tool},
+                {"role": "root", "content": "r1"},
+                {"role": "root", "content": "r2"}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Minimax.normalize_chat(&mut minimax);
+        assert!(matches!(
+            minimax.messages.first(),
+            Some(ChatMessage::Root { .. })
+        ));
+        assert_eq!(minimax.messages.len(), 2);
+        assert!(matches!(
+            &minimax.messages[1],
+            ChatMessage::User { ext, .. } if ext.tools.is_none()
+        ));
+        assert_eq!(
+            minimax
+                .stream_options
+                .as_ref()
+                .and_then(|o| o.include_usage),
+            Some(true)
+        );
+
+        let mut deepseek: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "deepseek-v4",
+            "reasoning_effort": "minimal",
+            "thinking": {"type": "adaptive"},
+            "messages": [
+                {"role": "system", "content": "s", "tools": tool},
+                {"role": "user", "content": "u"}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::DeepSeek.normalize_chat(&mut deepseek);
+        assert!(matches!(
+            &deepseek.messages[0],
+            ChatMessage::System { ext, .. } if ext.tools.is_none()
+        ));
+        assert_eq!(deepseek.reasoning_effort.as_deref(), Some("low"));
+        assert!(deepseek
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.get("thinking"))
+            .is_some());
+
+        let mut zai: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "glm-5.3-flash",
+            "tool_stream": true,
+            "thinking": {"type": "enabled", "clear_thinking": false},
+            "messages": [
+                {"role": "developer", "content": "d", "tools": tool},
+                {"role": "user", "content": "u"}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Zai.normalize_chat(&mut zai);
+        assert!(matches!(
+            &zai.messages[0],
+            ChatMessage::Developer { ext, .. } if ext.tools.is_none()
+        ));
+        assert!(!zai.other.contains_key("tool_stream"));
+        assert_eq!(
+            zai.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.get("clear_thinking")),
+            Some(&serde_json::Value::Bool(false))
+        );
+
+        let mut openai: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a", "tools": tool},
+                {"role": "user", "content": "u2", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::OpenAi.normalize_chat(&mut openai);
+        assert!(matches!(
+            &openai.messages[2],
+            ChatMessage::Assistant { ext, .. } if ext.tools.is_none()
+        ));
+        assert!(matches!(
+            &openai.messages[3],
+            ChatMessage::User { ext, .. } if ext.tools.is_none()
+        ));
     }
 
     #[test]

@@ -85,8 +85,13 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
         if thinking.r#type == Some(ThinkingType::Adaptive) {
             thinking.r#type = Some(ThinkingType::Enabled);
         }
+        if let Some(effort) = thinking.effort.as_mut() {
+            if let Some(level) = vendor_alias(effort) {
+                *effort = level.into();
+            }
+        }
     }
-    for effort in super::effort_fields(req) {
+    if let Some(effort) = req.reasoning_effort.as_mut() {
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
         }
@@ -250,26 +255,26 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
 /// (`thinking.effort`, else the top-level field) is what the gateway renders
 /// in that kwarg's place.
 fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
-    let kwargs = req.chat_template_kwargs.as_ref();
-    kwargs
-        .and_then(|kwargs| {
-            kwargs
-                .get("thinking")
-                .and_then(Value::as_bool)
-                .or_else(|| kwargs.get("enable_thinking").and_then(Value::as_bool))
-        })
-        .or_else(|| {
-            if req.effective_reasoning_effort().is_some() {
-                return None;
+    if let Some(kwargs) = req.chat_template_kwargs.as_ref() {
+        if let Some(enabled) = kwargs
+            .get("thinking")
+            .and_then(Value::as_bool)
+            .or_else(|| kwargs.get("enable_thinking").and_then(Value::as_bool))
+        {
+            return enabled;
+        }
+        if req.effective_reasoning_effort().is_none() {
+            if let Some(effort) = kwargs.get("reasoning_effort").and_then(Value::as_str) {
+                match effort {
+                    "none" => return false,
+                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
+                        return true;
+                    }
+                    _ => {}
+                }
             }
-            kwargs
-                .and_then(|kwargs| kwargs.get("reasoning_effort").and_then(Value::as_str))
-                .and_then(|effort| match effort {
-                    "none" => Some(false),
-                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => Some(true),
-                    _ => None,
-                })
-        })
-        .or_else(|| req.thinking_toggle())
+        }
+    }
+    req.thinking_toggle()
         .unwrap_or_else(|| req.effective_reasoning_effort() != Some("none"))
 }
