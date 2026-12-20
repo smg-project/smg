@@ -16,7 +16,7 @@ use std::{
 
 use smg_worker::{
     identity::basic::{RequestCompletionSink, Worker},
-    load::state::LoadSnapshot,
+    load::state::{LoadCursor, LoadSnapshot},
     test_support::{counting_url_reads, ready_worker, WorkerMonitor, WorkerRegistry},
 };
 
@@ -24,6 +24,7 @@ use super::{
     load_limit, worker_id, Admitted, DecisionClock, IncrementalSink, LoadLimits, QueuedSample,
     Role, WorkerId, WorkerVerdict, COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
 };
+use crate::engine::framework::admission::{over_bit, UNCOUNTED, UNREPORTED};
 
 /// Every bound key is filed once under its registration's address, no other key is filed, and no
 /// bucket is empty.
@@ -280,7 +281,7 @@ async fn a_join_that_moves_every_key_updates_only_moved_keys_and_routes_publicat
     const COUNT: usize = 32;
     let registry = Arc::new(WorkerRegistry::new());
     let outgoing_reads = Arc::new(AtomicUsize::new(0));
-    let neighbor_reads = Arc::new(AtomicUsize::new(0));
+    let bystander_reads = Arc::new(AtomicUsize::new(0));
     let incoming_reads = Arc::new(AtomicUsize::new(0));
 
     let ids: Vec<WorkerId> = (0..COUNT).map(|at| WorkerId(at as u64 + 1)).collect();
@@ -310,7 +311,7 @@ async fn a_join_that_moves_every_key_updates_only_moved_keys_and_routes_publicat
     let bystander_id = WorkerId(1001);
     let bystander = counting_url_reads(
         ready_worker("http://move-stay:8000", MODEL),
-        Arc::clone(&neighbor_reads),
+        Arc::clone(&bystander_reads),
     );
     assert!(registry.register(Arc::clone(&bystander)).is_some());
 
@@ -341,7 +342,7 @@ async fn a_join_that_moves_every_key_updates_only_moved_keys_and_routes_publicat
     let _bystander_list = f.staffed(&f.other, bystander_id, &bystander);
 
     outgoing_reads.store(0, Relaxed);
-    neighbor_reads.store(0, Relaxed);
+    bystander_reads.store(0, Relaxed);
     incoming_reads.store(0, Relaxed);
     f.admitted.staffed(
         &f.plain,
@@ -358,7 +359,7 @@ async fn a_join_that_moves_every_key_updates_only_moved_keys_and_routes_publicat
         "moving keys must not read outgoing workers' URLs"
     );
     assert_eq!(
-        neighbor_reads.load(Relaxed),
+        bystander_reads.load(Relaxed),
         0,
         "moving keys must not read unrelated workers' URLs"
     );
@@ -402,11 +403,17 @@ async fn a_join_that_moves_every_key_updates_only_moved_keys_and_routes_publicat
     monitor.apply_pushed_load(&old_workers[1], 0, &QueuedSample(6), t1);
     monitor.flush_pushed_for_test();
     outgoing_reads.store(0, Relaxed);
+    incoming_reads.store(0, Relaxed);
+    bystander_reads.store(0, Relaxed);
     f.admitted.reported(&monitor.load_snapshot(), &f.clock, t1);
     assert_eq!(
-        outgoing_reads.load(Relaxed),
-        1,
-        "only the surviving neighbor at old-0 reads the snapshot; old-1 visits nothing"
+        (
+            outgoing_reads.load(Relaxed),
+            incoming_reads.load(Relaxed),
+            bystander_reads.load(Relaxed),
+        ),
+        (1, 0, 0),
+        "only the surviving neighbor at old-0 reads the snapshot; old-1, moved keys, and bystander are skipped"
     );
     assert_eq!(
         f.admitted
@@ -430,7 +437,19 @@ async fn a_join_that_moves_every_key_updates_only_moved_keys_and_routes_publicat
     let t2 = f.now + Duration::from_millis(20);
     monitor.apply_pushed_load(&new_workers[0], 0, &QueuedSample(6), t2);
     monitor.flush_pushed_for_test();
+    outgoing_reads.store(0, Relaxed);
+    incoming_reads.store(0, Relaxed);
+    bystander_reads.store(0, Relaxed);
     f.admitted.reported(&monitor.load_snapshot(), &f.clock, t2);
+    assert_eq!(
+        (
+            outgoing_reads.load(Relaxed),
+            incoming_reads.load(Relaxed),
+            bystander_reads.load(Relaxed),
+        ),
+        (0, 1, 0),
+        "only moved key 0 at new-0 reads the snapshot"
+    );
     assert_eq!(
         f.admitted
             .verdicts(&f.plain, Some(-100))
@@ -468,7 +487,7 @@ fn a_drop_panic_in_a_retirement_leaves_the_index_matching_bindings() {
             armed.store(false, SeqCst);
 
             assert!(fired.load(SeqCst), "the retiring worker's drop must run");
-            assert!(result.is_err(), "the drop panic unwinds in step 1");
+            assert!(result.is_err(), "the drop panic reaches the caller");
             assert!(
                 index_matches_bindings(&f.admitted),
                 "via_sweep={via_sweep} with_neighbor={with_neighbor}: index must match bindings after drop panic"
@@ -542,6 +561,149 @@ fn a_drop_panic_in_a_move_leaves_the_key_filed_where_it_is_bound() {
         drop(kept);
         assert!(index_matches_bindings(&f.admitted));
     }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_drop_panic_in_a_rebind_still_resets_cursor_and_deadline() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let incoming = ready_worker("http://drop-recover-b:8000", MODEL);
+    let outgoing = ready_worker("http://drop-recover-a:8000", MODEL);
+    let unrelated = ready_worker("http://drop-recover-other:8000", MODEL);
+    assert!(registry.register(Arc::clone(&incoming)).is_some());
+    assert!(registry.register(Arc::clone(&unrelated)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let f = Fixture::new();
+    monitor.apply_pushed_load(&incoming, 0, &QueuedSample(6), f.now);
+    monitor.apply_pushed_load(&unrelated, 0, &QueuedSample(1), f.now);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let id = worker_id(&*outgoing);
+    let key = (id, 0);
+    let (armed, fired) = arm_drop_panic(&outgoing);
+    let _unrelated = f.staffed(&f.other, worker_id(&*unrelated), &unrelated);
+    let _standing = f.staffed(&f.plain, id, &incoming);
+    let outgoing_list = f.staffed(&f.plain, id, &outgoing);
+    f.admitted.reported(&s0, &f.clock, f.now);
+    assert_ne!(f.admitted.kept.lock().last_cursor, LoadCursor::default());
+
+    drop(outgoing_list);
+    assert_eq!(
+        Arc::strong_count(&outgoing),
+        2,
+        "only Held and local remain"
+    );
+    drop(outgoing);
+    armed.store(true, SeqCst);
+    let t_sweep = f.now + Duration::from_secs(1);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        f.admitted.swept(&f.clock, t_sweep);
+    }));
+    armed.store(false, SeqCst);
+    assert!(fired.load(SeqCst) && result.is_err());
+
+    {
+        let kept = f.admitted.kept.lock();
+        assert_eq!(
+            kept.last_cursor,
+            LoadCursor::default(),
+            "sweep rebind must reset the cursor before dropping the outgoing worker"
+        );
+        assert_eq!(
+            kept.workers.get(&key).expect("held survives").valid_through,
+            0,
+            "rebind must mark the replacement due before dropping the outgoing worker"
+        );
+        assert!(kept.expiries.contains(&(0, key)));
+        assert_eq!(f.admitted.valid_through.load(Relaxed), 0);
+    }
+
+    // An unrelated incremental publication must scan and recover incoming's existing report.
+    let t1 = t_sweep + Duration::from_millis(10);
+    monitor.apply_pushed_load(&unrelated, 0, &QueuedSample(2), t1);
+    monitor.flush_pushed_for_test();
+    f.admitted.reported(&monitor.load_snapshot(), &f.clock, t1);
+    {
+        let kept = f.admitted.kept.lock();
+        let held = kept.workers.get(&key).expect("held survives");
+        assert!(
+            held.report.is_some(),
+            "unrelated publication must recover the restored worker's existing report"
+        );
+        let word = held.of[0].since.load.over.load(SeqCst);
+        assert_eq!(
+            word & (UNCOUNTED | UNREPORTED),
+            0,
+            "recovered report must clear uncounted/unreported marks"
+        );
+        assert_ne!(
+            word & over_bit(0, 0),
+            0,
+            "recovered report must mark the worker overloaded"
+        );
+    }
+    f.admitted.swept(&f.clock, t1 + Duration::from_secs(1));
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.plain, Some(-100))
+            .overloaded(Role::Single, key),
+        Some(true),
+        "after senders republish, verdict reflects the recovered report"
+    );
+
+    // Join-rebind drop panic: refresh must restate the rebound binding from its due deadline.
+    let f2 = Fixture::new();
+    let incoming2 = ready_worker("http://drop-refresh-b:8000", MODEL);
+    let outgoing2 = ready_worker("http://drop-refresh-a:8000", MODEL);
+    let id2 = worker_id(&*outgoing2);
+    let key2 = (id2, 0);
+    let (armed2, fired2) = arm_drop_panic(&outgoing2);
+    drop(f2.staffed(&f2.plain, id2, &outgoing2));
+    drop(outgoing2);
+    armed2.store(true, SeqCst);
+    let result2 = catch_unwind(AssertUnwindSafe(|| {
+        let _ = f2.staffed(&f2.plain, id2, &incoming2);
+    }));
+    armed2.store(false, SeqCst);
+    assert!(fired2.load(SeqCst) && result2.is_err());
+
+    {
+        let kept = f2.admitted.kept.lock();
+        assert_eq!(
+            kept.workers
+                .get(&key2)
+                .expect("held survives")
+                .valid_through,
+            0
+        );
+        assert!(kept.expiries.contains(&(0, key2)));
+        assert_eq!(f2.admitted.valid_through.load(Relaxed), 0);
+    }
+    f2.admitted
+        .refresh(&f2.clock, f2.now + Duration::from_millis(10));
+    let restates = f2
+        .admitted
+        .kept
+        .lock()
+        .workers
+        .get(&key2)
+        .expect("held survives")
+        .of[0]
+        .since
+        .load
+        .restating
+        .load(Relaxed);
+    assert!(
+        restates > 0,
+        "refresh must restate the rebound binding after an outgoing drop panic"
+    );
 }
 
 #[test]

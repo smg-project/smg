@@ -1810,12 +1810,13 @@ impl Held {
     }
 
     /// Keep pool memberships but discard the previous registration's report.
-    fn stand_as(&mut self, incoming: Self, key: Key, wake: Option<&InFlightWake>) {
-        let old = std::mem::replace(self, incoming);
+    fn stand_as(&mut self, new: Self, key: Key, wake: Option<&InFlightWake>) -> Arc<dyn Worker> {
+        let old = std::mem::replace(self, new);
         for member in old.of {
             member.since.gone();
             self.join(&member.load_limits, member.pool, key, wake);
         }
+        old.worker
     }
 
     fn join(
@@ -1994,19 +1995,22 @@ fn next_live_expiry(workers: &FxHashMap<Key, Held>, expiries: &mut BTreeSet<(u64
 
 fn index_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
     if let Some(keys) = by_url.get_mut(url) {
-        keys.insert(key);
+        let added = keys.insert(key);
+        debug_assert!(added, "{key:?} was already filed under {url}");
     } else {
         by_url.insert(url.into(), FxHashSet::from_iter([key]));
     }
 }
 
 fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
+    let mut removed = false;
     if let Some(keys) = by_url.get_mut(url) {
-        keys.remove(&key);
+        removed = keys.remove(&key);
         if keys.is_empty() {
             by_url.remove(url);
         }
     }
+    debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
 fn rebind_held(
@@ -2016,17 +2020,17 @@ fn rebind_held(
     wake: Option<&InFlightWake>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
-) {
+) -> Arc<dyn Worker> {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
-    let incoming = Held::of(worker);
+    let mut incoming = Held::of(worker);
+    incoming.valid_through = 0;
     if held.filed != incoming.filed {
         unindex_url(by_url, &held.filed, key);
         index_url(by_url, &incoming.filed, key);
     }
-    held.stand_as(incoming, key, wake);
-    held.valid_through = 0;
     update_expiry(expiries, key, old_valid, 0);
+    held.stand_as(incoming, key, wake)
 }
 
 enum Update<'a> {
@@ -2589,7 +2593,8 @@ impl Admitted {
                         // The last list asked wins, even an older registration. While unready it
                         // does not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report, so a later snapshot must supply it.
-                        rebind_held(held, worker, key, wake, by_url, expiries);
+                        let _outgoing = rebind_held(held, worker, key, wake, by_url, expiries);
+                        self.valid_through.store(0, Release);
                     }
                     held
                 }
@@ -2834,7 +2839,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        rebind_held(
+                        let _outgoing = rebind_held(
                             held,
                             stands,
                             *key,
@@ -2845,6 +2850,7 @@ impl Admitted {
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
                         }
+                        self.valid_through.store(0, Release);
                     }
                 }
                 for member in leave {
