@@ -632,7 +632,7 @@ async fn openai_mode_two_call_events(
     openai_mode_tool_turn_events("ask for two tools in one turn", max_tool_calls).await
 }
 
-/// `instructions` choose the mock worker's turn by a trigger text of `mock_worker.rs`.
+/// `instructions` choose the mock worker's turn by a trigger text of `mock_worker/responses.rs`.
 async fn openai_mode_tool_turn_events(
     instructions: &str,
     max_tool_calls: Option<u32>,

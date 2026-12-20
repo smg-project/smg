@@ -881,7 +881,7 @@ fn a_client_leaving_after_the_first_chunk_records_no_stream_metrics() {
             .expect("a frame");
         assert!(first.is_data(), "the first frame carries the first chunk");
         drop(body);
-        // The gateway sees the client gone only at its next send; the runtime ends with this case.
+        // The engine ends its stream within this time: a gateway that read on would have recorded.
         tokio::time::sleep(POST_FIRST_DELAY * 3).await;
     });
     for family in [

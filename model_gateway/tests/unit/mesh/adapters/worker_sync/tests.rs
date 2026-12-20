@@ -414,7 +414,7 @@ async fn outbound_never_publishes_https_inference_pool_worker() {
     );
     let http_pool_id = registry.register(http_pool_worker).unwrap();
 
-    // The ordering fence: once this worker's key is published, the pool workers' events are past.
+    // The control: a sync that published nothing at all would pass the two checks below it.
     let http_id = registry
         .register(local_worker("http://local:8080"))
         .unwrap();

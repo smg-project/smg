@@ -89,7 +89,7 @@ async fn reserve_is_admitted_once_and_cached_on_the_cell() {
     let stage = RateLimitReserveStage::new(Some(manager));
 
     assert!(stage.execute(&mut ctx).await.is_ok());
-    // A budget of 6 takes one 5-token reservation, so this pass needs the cell's cached outcome.
+    // A budget of 6 takes one 5-token charge, so this pass was admitted without a second one.
     assert!(stage.execute(&mut ctx).await.is_ok());
 
     assert!(matches!(

@@ -1393,8 +1393,9 @@ fn the_string_tree_prices_a_held_prefix_at_four_characters_a_token() {
     }
 }
 
-/// Each size is chosen so that counting chars instead of UTF-8 bytes, or sizing the text
-/// before its leading `\u{1}` markers are stripped, picks the other worker.
+/// The 87,382-char, mixed and marked texts are sized so that counting chars instead of UTF-8
+/// bytes, or counting the leading `\u{1}` markers, picks the other worker. The 10,923-char text
+/// spills either way.
 #[test]
 fn the_string_tree_prices_multibyte_utf8_prefixes_in_bytes() {
     let cfg = CacheAwareConfig {
