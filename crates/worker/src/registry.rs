@@ -1236,7 +1236,11 @@ impl<G: Generation> WorkerRegistry<G> {
         model_ids: impl IntoIterator<Item = &'a str>,
     ) {
         let ptr = Arc::as_ptr(worker).addr();
-        let models: Arc<[Arc<str>]> = model_ids.into_iter().map(Arc::from).collect();
+        let models: Arc<[Arc<str>]> = model_ids
+            .into_iter()
+            .filter(|id| !id.is_empty() && *id != UNKNOWN_MODEL_ID)
+            .map(Arc::from)
+            .collect();
         self.worker_registered_models
             .insert(ptr, (Arc::downgrade(worker), models));
     }
@@ -1664,7 +1668,6 @@ impl<G: Generation> WorkerRegistry<G> {
         // Read before `new_worker` is current, so no refresh of its cards
         // falls between the fleet's read of them and the index's.
         let (new_model_ids, new_alias_claims) = registration_models(&new_worker);
-        let new_models: HashSet<String> = new_model_ids.into_iter().collect();
         let new_self_hosted = is_self_hosted(new_worker.as_ref());
 
         // Release the verdict while `old_worker` is still the current handle and before the swap,
@@ -1728,7 +1731,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
         };
-        self.record_registered_models(&new_worker, new_models.iter().map(String::as_str));
+        self.record_registered_models(&new_worker, new_model_ids.iter().map(String::as_str));
+        let new_models: HashSet<String> = new_model_ids.into_iter().collect();
         let (left, mut update) =
             self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
         self.note_entering(&mut update, new_worker.as_ref(), left.is_some());

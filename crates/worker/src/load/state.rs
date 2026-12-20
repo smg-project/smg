@@ -84,53 +84,17 @@ struct DecodeContribution {
     clean: bool,
 }
 
-#[cfg_attr(test, derive(Debug))]
-#[derive(Clone)]
-enum DecodeMeanModels {
-    None,
-    One(Arc<str>),
-    Many(Vec<Arc<str>>),
-}
-
-impl DecodeMeanModels {
-    fn contains(&self, model: &str) -> bool {
-        match self {
-            Self::None => false,
-            Self::One(existing) => existing.as_ref() == model,
-            Self::Many(models) => models.iter().any(|existing| existing.as_ref() == model),
-        }
-    }
-
-    fn push(&mut self, model: Arc<str>) {
-        match self {
-            Self::None => *self = Self::One(model),
-            Self::One(_) => {
-                if let Self::One(first) = std::mem::replace(self, Self::None) {
-                    *self = Self::Many(vec![first, model]);
-                }
-            }
-            Self::Many(models) => models.push(model),
-        }
-    }
-
-    fn for_each(&self, mut f: impl FnMut(&str)) {
-        match self {
-            Self::None => {}
-            Self::One(model) => f(model),
-            Self::Many(models) => {
-                for model in models {
-                    f(model);
-                }
-            }
-        }
-    }
-}
+/// High bit of a `denom_pages` entry marks a clean sample (`reported > 0` with a known
+/// `local_at_sample <= reported`); the low 31 bits hold the request denominator (`0` when idle,
+/// unscored, or retired).
+const DECODE_DENOM_CLEAN_BIT: u32 = 1 << 31;
+const DECODE_DENOM_MASK: u32 = !DECODE_DENOM_CLEAN_BIT;
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
 struct DecodeMeanSample {
     contrib: DecodeContribution,
-    models: DecodeMeanModels,
+    models: Arc<[Arc<str>]>,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -179,25 +143,31 @@ impl Reading {
         &mut self,
         worker: &dyn Worker,
         counts: &mut DecodeCounts,
-        for_each_model: impl FnOnce(&mut dyn FnMut(&str)),
+        models: Arc<[Arc<str>]>,
     ) {
         if worker.worker_type() == &WorkerType::Decode {
             if let Some(tokens) = self.load.decode_active_kv_tokens(&worker.metadata().spec) {
                 self.decode_slot = counts.insert(tokens);
-                if self.decode_slot.is_some() && self.scored() {
-                    let reported = u64::try_from(self.load.total_running_reqs().max(0))
-                        .unwrap_or(0)
-                        + u64::try_from(self.load.total_waiting_reqs().max(0)).unwrap_or(0);
-                    let local = self.local_at_sample.unwrap_or_else(|| worker.load()) as u64;
-                    let effective = reported.max(local);
-                    if effective > 0 {
-                        let contrib = DecodeContribution {
-                            active_tokens: tokens,
-                            reported_requests: reported,
-                            effective_requests: effective,
-                            clean: reported > 0 && local <= reported,
+                if let Some(slot) = self.decode_slot {
+                    if self.scored() {
+                        let reported = u64::try_from(self.load.total_running_reqs().max(0))
+                            .unwrap_or(0)
+                            + u64::try_from(self.load.total_waiting_reqs().max(0)).unwrap_or(0);
+                        let (local, known_baseline) = match self.local_at_sample {
+                            Some(local) => (local as u64, true),
+                            None => (worker.load() as u64, false),
                         };
-                        self.decode_mean = Some(counts.add_mean(contrib, for_each_model));
+                        let effective = reported.max(local);
+                        if effective > 0 {
+                            let contrib = DecodeContribution {
+                                active_tokens: tokens,
+                                reported_requests: reported,
+                                effective_requests: effective,
+                                clean: known_baseline && reported > 0 && local <= reported,
+                            };
+                            counts.set_slot_denom(slot, contrib);
+                            self.decode_mean = Some(counts.add_mean(contrib, models));
+                        }
                     }
                 }
             } else {
@@ -210,17 +180,25 @@ impl Reading {
 
     #[cfg(any(test, feature = "test-util"))]
     fn measure_decode(&mut self, worker: &dyn Worker, counts: &mut DecodeCounts) {
-        self.measure_decode_with_models(worker, counts, |record| {
-            let mut saw_card = false;
-            worker.any_model(&mut |card| {
-                saw_card = true;
-                record(&card.id);
-                false
-            });
-            if !saw_card {
-                record(worker.model_id());
+        let mut models: Vec<Arc<str>> = Vec::new();
+        let mut push = |model_id: &str| {
+            if !model_id.is_empty()
+                && model_id != UNKNOWN_MODEL_ID
+                && !models.iter().any(|existing| existing.as_ref() == model_id)
+            {
+                models.push(Arc::from(model_id));
             }
+        };
+        let mut saw_card = false;
+        worker.any_model(&mut |card| {
+            saw_card = true;
+            push(&card.id);
+            false
         });
+        if !saw_card {
+            push(worker.model_id());
+        }
+        self.measure_decode_with_models(worker, counts, Arc::from(models));
     }
 
     fn scored(&self) -> bool {
@@ -406,13 +384,12 @@ fn add_model_totals(
     by_model: &mut PersistentMap<DecodeModelTotals>,
     model: &str,
     contrib: DecodeContribution,
-) -> Arc<str> {
+) {
     if let Some(totals) = by_model.get_mut(model) {
         totals.add_contrib(contrib);
-        return by_model.key(model).unwrap_or_else(|| Arc::from(model));
+        return;
     }
     by_model.upsert(model, DecodeModelTotals::from_contrib(contrib), |_| {});
-    by_model.key(model).unwrap_or_else(|| Arc::from(model))
 }
 
 fn sub_model_totals(
@@ -435,6 +412,7 @@ fn sub_model_totals(
 #[derive(Clone, Default)]
 struct DecodeCounts {
     pages: Arc<Vec<Arc<[u32; 256]>>>,
+    denom_pages: Arc<Vec<Arc<[u32; 256]>>>,
     used: u32,
     free: Option<NonZeroU32>,
     unmeasured: usize,
@@ -452,6 +430,30 @@ impl DecodeCounts {
         &mut Arc::make_mut(&mut pages[i / 256])[i % 256]
     }
 
+    fn denom_cell(&mut self, slot: NonZeroU32) -> &mut u32 {
+        let i = (slot.get() - 1) as usize;
+        let pages = Arc::make_mut(&mut self.denom_pages);
+        if i / 256 == pages.len() {
+            pages.push(Arc::new([0; 256]));
+        }
+        &mut Arc::make_mut(&mut pages[i / 256])[i % 256]
+    }
+
+    fn set_slot_denom(&mut self, slot: NonZeroU32, contrib: DecodeContribution) {
+        let denom = if contrib.clean {
+            contrib.reported_requests
+        } else {
+            contrib.effective_requests
+        };
+        let packed = denom.min(u64::from(DECODE_DENOM_MASK)) as u32
+            | if contrib.clean {
+                DECODE_DENOM_CLEAN_BIT
+            } else {
+                0
+            };
+        *self.denom_cell(slot) = packed;
+    }
+
     fn insert(&mut self, tokens: u32) -> Option<NonZeroU32> {
         let slot = if let Some(slot) = self.free {
             self.free = NonZeroU32::new(*self.cell(slot));
@@ -461,38 +463,36 @@ impl DecodeCounts {
             NonZeroU32::new(self.used)?
         };
         *self.cell(slot) = tokens;
+        *self.denom_cell(slot) = 0;
         Some(slot)
     }
 
     fn add_mean(
         &mut self,
         contrib: DecodeContribution,
-        for_each_model: impl FnOnce(&mut dyn FnMut(&str)),
+        models: Arc<[Arc<str>]>,
     ) -> DecodeMeanSample {
         self.fleet.add_contrib(contrib);
-        let mut models = DecodeMeanModels::None;
-        let mut record = |model_id: &str| {
-            if model_id.is_empty() || model_id == UNKNOWN_MODEL_ID || models.contains(model_id) {
-                return;
-            }
-            let key_arc = add_model_totals(&mut self.by_model, model_id, contrib);
-            models.push(key_arc);
-        };
-        for_each_model(&mut record);
+        for model_id in models.iter() {
+            add_model_totals(&mut self.by_model, model_id, contrib);
+        }
         DecodeMeanSample { contrib, models }
     }
 
     fn subtract_mean(&mut self, sample: &DecodeMeanSample) {
         self.fleet.sub_contrib(sample.contrib);
-        sample.models.for_each(|model| {
-            sub_model_totals(&mut self.by_model, model, sample.contrib);
-        });
+        for model_id in sample.models.iter() {
+            sub_model_totals(&mut self.by_model, model_id, sample.contrib);
+        }
     }
 
     /// Retires a sample's mean contribution when it leaves scored state before eviction.
     fn retire_mean(&mut self, sample: &mut Reading) {
         if let Some(mean) = sample.decode_mean.take() {
             self.subtract_mean(&mean);
+        }
+        if let Some(slot) = sample.decode_slot {
+            *self.denom_cell(slot) = 0;
         }
     }
 
@@ -504,6 +504,7 @@ impl DecodeCounts {
             self.subtract_mean(mean);
         }
         if let Some(slot) = sample.decode_slot {
+            *self.denom_cell(slot) = 0;
             *self.cell(slot) = self.free.map_or(0, NonZeroU32::get);
             self.free = Some(slot);
         }
@@ -717,6 +718,37 @@ impl LoadSnapshot {
         totals.mean_active_tokens()
     }
 
+    /// Mean active KV tokens per decode request across the given one-based `slots` in
+    /// [`Self::decode_pages`], preferring clean samples just like [`Self::decode_active_kv_mean`].
+    pub fn decode_active_kv_mean_for_slots(
+        &self,
+        slots: impl IntoIterator<Item = NonZeroU32>,
+    ) -> u32 {
+        let mut totals = DecodeModelTotals::default();
+        for slot in slots {
+            let i = (slot.get() - 1) as usize;
+            let (page, offset) = (i / 256, i % 256);
+            let Some(packed) = self.counts.denom_pages.get(page).map(|p| p[offset]) else {
+                continue;
+            };
+            let denom = u64::from(packed & DECODE_DENOM_MASK);
+            if denom == 0 {
+                continue;
+            }
+            let Some(active_tokens) = self.counts.pages.get(page).map(|p| p[offset]) else {
+                continue;
+            };
+            let clean = (packed & DECODE_DENOM_CLEAN_BIT) != 0;
+            totals.add_contrib(DecodeContribution {
+                active_tokens,
+                reported_requests: if clean { denom } else { 0 },
+                effective_requests: denom,
+                clean,
+            });
+        }
+        totals.mean_active_tokens()
+    }
+
     /// `worker`'s live or retained report for scoring, with its sample instant and its one-based
     /// position in [`Self::decode_pages`].
     pub fn decode_report(
@@ -891,6 +923,7 @@ impl LoadSnapshot {
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
                 if let Some(worker) = source.upgrade() {
+                    sample.local_at_sample = Some(worker.load());
                     sample.measure_decode(worker.as_ref(), &mut counts);
                 } else {
                     sample.unmeasured_decode = true;
@@ -1175,12 +1208,15 @@ impl<G: Generation> LoadState<G> {
             let sample = match outcome {
                 LoadOutcome::Start => {
                     if snapshot.update_for(&worker).is_some() {
+                        self.reconcile_decode_models(snapshot, &worker, changed);
                         continue;
                     }
                     let idle = Arc::new(idle_load(worker.as_ref()));
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
+                    // Read after `is_current_incarnation`: a replace or removal in between forgets
+                    // the set, and measuring without it would leave the named buckets short.
                     let registered_models = if worker.worker_type() == &WorkerType::Decode {
                         let Some(models) = self.registry.registered_models(&worker) else {
                             continue;
@@ -1197,6 +1233,9 @@ impl<G: Generation> LoadState<G> {
                     if report.replayed
                         && earlier.is_some_and(|old| same_published_push(old, &report))
                     {
+                        if let Some(models) = registered_models {
+                            Self::reconcile_decode_models_with(snapshot, &worker, models, changed);
+                        }
                         skipped += report.load.loads.len();
                         continue;
                     }
@@ -1205,15 +1244,11 @@ impl<G: Generation> LoadState<G> {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
                     }
-                    if let Some(models) = &registered_models {
+                    if let Some(models) = registered_models {
                         report.measure_decode_with_models(
                             worker.as_ref(),
                             &mut snapshot.counts,
-                            |record| {
-                                for model_id in models.iter() {
-                                    record(model_id);
-                                }
-                            },
+                            models,
                         );
                     }
                     Some(report)
@@ -1287,6 +1322,55 @@ impl<G: Generation> LoadState<G> {
         skipped
     }
 
+    fn reconcile_decode_models(
+        &self,
+        snapshot: &mut LoadSnapshot,
+        worker: &Arc<dyn Worker>,
+        changed: &mut ChangedBuilder,
+    ) {
+        if worker.worker_type() != &WorkerType::Decode {
+            return;
+        }
+        let Some(models) = self.registry.registered_models(worker) else {
+            return;
+        };
+        Self::reconcile_decode_models_with(snapshot, worker, models, changed);
+    }
+
+    fn reconcile_decode_models_with(
+        snapshot: &mut LoadSnapshot,
+        worker: &Arc<dyn Worker>,
+        models: Arc<[Arc<str>]>,
+        changed: &mut ChangedBuilder,
+    ) {
+        let url = worker.url();
+        let needs_update = snapshot.entries.get(url).is_some_and(|entry| {
+            entry.came_from(worker)
+                && entry.sample.as_ref().is_some_and(|sample| {
+                    sample.decode_mean.as_ref().is_some_and(|mean| {
+                        !Arc::ptr_eq(&mean.models, &models)
+                            && mean.models.as_ref() != models.as_ref()
+                    })
+                })
+        });
+        if !needs_update {
+            return;
+        }
+        let key = snapshot.entries.key(url);
+        if let Some(entry) = snapshot.entries.get_mut(url) {
+            if let Some(sample) = entry.sample.as_mut() {
+                if let Some(old_mean) = sample.decode_mean.take() {
+                    let contrib = old_mean.contrib;
+                    snapshot.counts.subtract_mean(&old_mean);
+                    sample.decode_mean = Some(snapshot.counts.add_mean(contrib, models));
+                    if let Some(key) = key {
+                        changed.record(key);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn is_current_incarnation(&self, worker: &Arc<dyn Worker>) -> bool {
         self.registry.is_current_handle(worker) && worker.status() == WorkerStatus::Ready
     }
@@ -1313,6 +1397,7 @@ impl<G: Generation> LoadState<G> {
         self.rebuild(|snapshot, changed| {
             for worker in &pending {
                 if self.is_current_incarnation(worker) {
+                    self.reconcile_decode_models(snapshot, worker, changed);
                     continue;
                 }
                 let url = worker.url();
@@ -2179,6 +2264,7 @@ mod tests {
                     .build(),
             );
             w.set_status(WorkerStatus::Ready);
+            w.enable_load_timeline();
             registry.register(Arc::clone(&w)).expect("registered");
             w
         };
@@ -2198,7 +2284,6 @@ mod tests {
             })
         };
 
-        let now = Instant::now();
         let d0 = make_decode("grpc://d0:50051", &["long-model"]);
         let d1 = make_decode("grpc://d1:50051", &["long-model"]);
         let short_w = make_decode("grpc://s0:50051", &["short-model"]);
@@ -2208,6 +2293,7 @@ mod tests {
             d1.increment_load();
         }
         short_w.increment_load();
+        let now = Instant::now();
         state.publish(vec![
             (
                 Arc::clone(&d0),
@@ -2241,6 +2327,7 @@ mod tests {
 
         // When no worker is clean, fallback divides by reported.max(local_at_sample) = 4 + 3 = 7.
         d1.decrement_load();
+        let now = Instant::now();
         state.publish(vec![(
             Arc::clone(&d1),
             LoadOutcome::report(report_at(2, 0.45, now)),
@@ -2436,8 +2523,8 @@ mod tests {
             "idle rank reconciled at fresh rank time does not dilute unclean peer fallback mean"
         );
 
-        // Re-registering the same Arc via register_or_replace preserves its registered model IDs.
-        let same_arc = make_decode("grpc://same-arc:50051", &["same-arc-model"]);
+        // Re-registering the same Arc via register_or_replace preserves and reconciles its model buckets.
+        let same_arc = make_decode("grpc://same-arc:50051", &["same-arc-a"]);
         for _ in 0..4 {
             same_arc.increment_load();
         }
@@ -2447,9 +2534,81 @@ mod tests {
             LoadOutcome::report(report_at(4, 0.60, now)),
         )]);
         assert_eq!(
-            state.snapshot().decode_active_kv_mean("same-arc-model"),
+            state.snapshot().decode_active_kv_mean("same-arc-a"),
+            150_000
+        );
+        assert_eq!(state.snapshot().decode_active_kv_mean("same-arc-b"), 0);
+        same_arc.set_models(vec![
+            ModelCard::new("same-arc-a"),
+            ModelCard::new("same-arc-b"),
+        ]);
+        registry.register_or_replace(Arc::clone(&same_arc));
+        state.enqueue_eviction(Arc::clone(&same_arc));
+        state.apply_pending_evictions();
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-a"),
+            150_000
+        );
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-b"),
             150_000,
-            "repeated register_or_replace with the same Arc keeps its named model bucket"
+            "same-Arc model refresh populates added bucket on eviction reconcile before next report"
+        );
+        same_arc.set_models(vec![ModelCard::new("same-arc-b")]);
+        registry.register_or_replace(Arc::clone(&same_arc));
+        start_idle(&state, &same_arc);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-a"),
+            0,
+            "same-Arc model refresh retires removed bucket on Start before next report"
+        );
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-b"),
+            150_000
+        );
+
+        // A sample predating retained timeline history has an unknown baseline and cannot enter the clean pool.
+        let clean_peer = make_decode("grpc://known-clean:50051", &["unknown-base"]);
+        let stale_transfer = make_decode("grpc://unknown-base:50051", &["unknown-base"]);
+        for _ in 0..4 {
+            clean_peer.increment_load();
+        }
+        stale_transfer.increment_load();
+        let predated = Instant::now() - Duration::from_secs(60);
+        clean_peer.enable_load_timeline();
+        stale_transfer.enable_load_timeline();
+        let fresh = Instant::now();
+        state.publish(vec![
+            (
+                Arc::clone(&clean_peer),
+                LoadOutcome::report(report_at(4, 0.60, fresh)),
+            ),
+            (
+                Arc::clone(&stale_transfer),
+                LoadOutcome::report(report_at(1, 0.60, predated)),
+            ),
+        ]);
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.decode_active_kv_mean("unknown-base"),
+            150_000,
+            "unknown sample-time baseline does not pollute clean peer mean"
+        );
+        let (_, _, clean_slot) = snap
+            .decode_report(clean_peer.as_ref())
+            .expect("clean peer scored");
+        let (_, _, stale_slot) = snap
+            .decode_report(stale_transfer.as_ref())
+            .expect("stale transfer scored");
+        assert_eq!(
+            snap.decode_active_kv_mean_for_slots([clean_slot.unwrap(), stale_slot.unwrap()]),
+            150_000,
+            "slot-scoped mean preserves clean preference"
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean_for_slots([stale_slot.unwrap()]),
+            600_000,
+            "unknown baseline still participates in fallback when no clean peer is present"
         );
 
         // Grouped multi-rank decoders keep the envelope timestamp for unstamped ranks in both orders.

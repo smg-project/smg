@@ -512,3 +512,141 @@ fn session_affinity_sticky_hit_checks_admits_once() {
         "sticky hit should check admits once"
     );
 }
+
+async fn decode_kv_sent_to(encode: bool, ruled: bool) -> usize {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        test_support::{no_health_check, BasicWorkerBuilder},
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+    };
+
+    let make = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .models(vec![ModelCard::new(MODEL)])
+                .worker_type(worker_type)
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker
+    };
+    let prefills: Arc<[Arc<dyn Worker>]> = Arc::from([make("http://p0:8000", WorkerType::Prefill)]);
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([
+        make("http://d0:8000", WorkerType::Decode),
+        make("http://d1:8000", WorkerType::Decode),
+        make("http://d2:8000", WorkerType::Decode),
+    ]);
+    let encoders: Arc<[Arc<dyn Worker>]> = Arc::from([make("http://e0:8000", WorkerType::Regular)]);
+    for _ in 0..4 {
+        decodes[0].increment_load();
+    }
+    for _ in 0..5 {
+        decodes[1].increment_load();
+    }
+    for _ in 0..100 {
+        decodes[2].increment_load();
+    }
+    let decode_report = |running: i32, active: f64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: false,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            max_total_num_tokens: 1_000_000,
+            token_usage: active,
+            active_token_usage: Some(active),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let reports = HashMap::from([
+        (decodes[0].url().to_owned(), decode_report(4, 0.60)),
+        (decodes[1].url().to_owned(), decode_report(0, 0.0)),
+        (decodes[2].url().to_owned(), decode_report(100, 0.10)),
+    ]);
+
+    let mut document = if encode {
+        PolicySpec::epd_presets("random", "random", "least_load").expect("epd presets")
+    } else {
+        PolicySpec::pair_presets("random", "least_load").expect("pair presets")
+    };
+    document.generation = 1;
+    let engine = hosted(engine_of(&document));
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish_with_workers(&decodes, &reports);
+    engine.set_loads(channel.expect("the feed's channel"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    sleep(Duration::from_millis(1)).await;
+
+    let id = |at: usize| worker_id(decodes[at].as_ref());
+    let refused = id(2);
+    let rule = |worker: &dyn Worker| worker_id(worker) != refused;
+    let prefill_list = PublishedList::new(prefills);
+    let decode_list = PublishedList::new(Arc::clone(&decodes));
+    let narrowed_decodes = PublishedList::new(decodes[..2].iter().cloned().collect());
+    let encode_list = PublishedList::new(encoders);
+    let partner_slots: &[u32] = if ruled { &[0, 1, 2] } else { &[0, 1] };
+    let classes = PartnerClasses::number(partner_slots.len(), [partner_slots]);
+    let pair = PairLists::of(
+        prefill_list.lent(),
+        if ruled {
+            decode_list.lent()
+        } else {
+            narrowed_decodes.lent()
+        },
+        &classes,
+        &Open,
+    );
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let encoder_facts = [crate::engine::EncoderFacts {
+        class: 1,
+        ..crate::engine::EncoderFacts::default()
+    }];
+    let lists = if encode {
+        WorkerLists::Encode(EncodeLists::of(
+            pair,
+            encode_list.lent(),
+            &encoder_facts,
+            &[1],
+        ))
+    } else {
+        WorkerLists::Pair(pair)
+    };
+    let request = PlaceRequest {
+        admits: ruled.then_some(&rule as &dyn Fn(&dyn Worker) -> bool),
+        encode: encode.then_some(items),
+        ..PlaceRequest::of(MODEL, lists)
+    };
+    let placed = engine
+        .place(&request)
+        .expect("a placement")
+        .decode_id()
+        .expect("a decode id");
+    task.abort();
+    (0..3)
+        .find(|&at| id(at) == placed)
+        .expect("a decode worker of the list")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_decoder_does_not_skew_active_kv_mean_in_pair_or_encode_placement() {
+    for encode in [false, true] {
+        let alone = decode_kv_sent_to(encode, false).await;
+        let ruled = decode_kv_sent_to(encode, true).await;
+        assert_eq!(
+            (alone, ruled),
+            (0, 0),
+            "encode={encode}: rejected decoder must match absent decoder"
+        );
+    }
+}

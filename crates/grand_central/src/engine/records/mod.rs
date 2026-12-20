@@ -197,6 +197,44 @@ impl<'a> Live<'a> {
         })
     }
 
+    pub(crate) fn decode_kv_for_rows(
+        &self,
+        engine: &Engine,
+        decodes: &[Candidate],
+        places: Option<&[u32]>,
+        excluded: &[WorkerId],
+    ) -> Option<DecodeKv<'a>> {
+        if !engine.needs_for_phase(Phase::Decode).loads {
+            return None;
+        }
+        reserve_decode_waits(decodes.len());
+        let loads = self.loads?;
+        let pages = loads.decode_pages();
+        if pages.is_empty() {
+            return None;
+        }
+        let mean_active_tokens = match places {
+            Some(places) => loads.decode_active_kv_mean_for_slots(
+                places
+                    .iter()
+                    .filter_map(|&at| decodes.get(at as usize))
+                    .filter(|row| excluded.is_empty() || !excluded.contains(&row.id))
+                    .filter_map(|row| row.decode_slot),
+            ),
+            None => loads.decode_active_kv_mean_for_slots(
+                decodes
+                    .iter()
+                    .filter(|row| excluded.is_empty() || !excluded.contains(&row.id))
+                    .filter_map(|row| row.decode_slot),
+            ),
+        };
+        Some(DecodeKv {
+            pages,
+            covered: loads.all_decodes_measured(),
+            mean_active_tokens,
+        })
+    }
+
     #[must_use]
     pub(crate) fn judged_by(
         mut self,

@@ -652,12 +652,7 @@ impl<'a> PairLists<'a> {
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let view = decode_live.decode_kv(spec.engine(), decode_workers.len(), facts.model);
-            let measured = view.as_ref().map(|kv| RequestFacts {
-                decode_kv: Some(kv),
-                ..*facts
-            });
-            let mut facts = measured.as_ref().unwrap_or(facts);
+            let mut facts = facts;
             if spec.engine().pairs_drawn()
                 && held.is_none()
                 && PoolRecords::pair_drawn_now(
@@ -686,6 +681,13 @@ impl<'a> PairLists<'a> {
                 && !spec.engine().needs_for_phase(Phase::Prefill).affinity
                 && !spec.engine().needs_for_phase(Phase::Decode).affinity
             {
+                let drawn_view =
+                    decode_live.decode_kv(spec.engine(), decode_workers.len(), facts.model);
+                let drawn_measured = drawn_view.as_ref().map(|kv| RequestFacts {
+                    decode_kv: Some(kv),
+                    ..*facts
+                });
+                let drawn_facts = drawn_measured.as_ref().unwrap_or(facts);
                 let (classes, admission) = (self.classes, self.admission);
                 let GatesRead {
                     prefills: asked_prefills,
@@ -707,7 +709,7 @@ impl<'a> PairLists<'a> {
                 };
                 let Err(fallback) = PoolRecords::decide_pair_drawn(
                     spec.engine(),
-                    facts,
+                    drawn_facts,
                     cx,
                     [
                         (prefill_records, (workers, &live, &mut prefill_stamp)),
@@ -889,6 +891,13 @@ impl<'a> PairLists<'a> {
                     Some([cx, &decode_own])
                 }
             };
+            let decode_places = stated.map_or(cx.places, |sides| sides[1].places);
+            let view = decode_live.decode_kv_for_rows(engine, decodes, decode_places, cx.excluded);
+            let measured = view.as_ref().map(|kv| RequestFacts {
+                decode_kv: Some(kv),
+                ..*facts
+            });
+            let facts = measured.as_ref().unwrap_or(facts);
             let unmet = [prefill_side.unmet, decode_side.unmet];
             let lists = PairPools {
                 prefills,

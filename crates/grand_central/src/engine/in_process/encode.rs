@@ -411,12 +411,6 @@ impl EncodeLists<'_> {
                     [&live; 2]
                 };
             let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
-            let view = decode_live.decode_kv(spec.engine(), decode_workers.len(), facts.model);
-            let measured = view.as_ref().map(|kv| RequestFacts {
-                decode_kv: Some(kv),
-                ..*facts
-            });
-            let facts = measured.as_ref().unwrap_or(facts);
             stamp(prefills, decodes, pair.classes, pair.admission);
             // The host's admission was asked between the word's read and this write: where a
             // published state moved meanwhile, the encoders are read whole.
@@ -540,6 +534,17 @@ impl EncodeLists<'_> {
                 }
                 None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
+            let view = decode_live.decode_kv_for_rows(
+                spec.engine(),
+                decodes,
+                decode_cx.places,
+                decode_cx.excluded,
+            );
+            let measured = view.as_ref().map(|kv| RequestFacts {
+                decode_kv: Some(kv),
+                ..*facts
+            });
+            let facts = measured.as_ref().unwrap_or(facts);
             let placed = RefCell::new(&mut *placed);
             let over_columns = |scratch: &mut Scratch,
                                 prefill_column: &[AffinityFacts],
