@@ -5495,6 +5495,7 @@ async fn test_profile_all_redacts_credentialed_urls() {
     let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail@1234#local");
     let dp_ok_base = format!("http://dpuser:dpsecret@{ok_addr}?token=qdp");
     let grpc_digit_url = "grpc://pebble@2130706433";
+    let grpc_ranked_base = "grpc://dpfailuser:dpfailsecret@ranked-fail:8000";
 
     let registry = WorkerRegistry::new();
     registry.register(make_worker(&ok_url, 1, 1)).unwrap();
@@ -5514,6 +5515,14 @@ async fn test_profile_all_redacts_credentialed_urls() {
                 .build(),
         ))
         .unwrap();
+    registry
+        .register(Arc::new(
+            <builder::BasicWorkerBuilder>::new(grpc_ranked_base)
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(1, 2)
+                .build(),
+        ))
+        .unwrap();
 
     let options = ProfileOptions::default();
     let expected_ok = {
@@ -5528,6 +5537,7 @@ async fn test_profile_all_redacts_credentialed_urls() {
         let mut v = vec![
             format!("http://***@{fail_addr}"),
             "grpc://***@2130706433".to_string(),
+            "grpc://***@ranked-fail:8000@1".to_string(),
         ];
         v.sort();
         v
@@ -5542,6 +5552,8 @@ async fn test_profile_all_redacts_credentialed_urls() {
         "dpuser",
         "dpsecret",
         "qdp",
+        "dpfailuser",
+        "dpfailsecret",
         "pebble",
     ];
 
@@ -5555,7 +5567,7 @@ async fn test_profile_all_redacts_credentialed_urls() {
             WorkerManager::stop_profile_all(&registry, None).await,
         ),
     ] {
-        assert_eq!(result.total_workers, 4, "{label}");
+        assert_eq!(result.total_workers, 5, "{label}");
         let mut successful = result.successful.clone();
         successful.sort();
         assert_eq!(successful, expected_ok, "{label}");
@@ -5564,6 +5576,15 @@ async fn test_profile_all_redacts_credentialed_urls() {
             result.failed.iter().map(|(w, _)| w.clone()).collect();
         failed_workers.sort();
         assert_eq!(failed_workers, expected_failed, "{label}");
+        let ranked_err = result
+            .failed
+            .iter()
+            .find_map(|(w, e)| (w == "grpc://***@ranked-fail:8000@1").then_some(e.as_str()))
+            .expect("ranked gRPC failure");
+        assert!(
+            ranked_err.contains("grpc://***@ranked-fail:8000@1"),
+            "{label}: ranked failure must preserve host and rank: {ranked_err}"
+        );
         for (worker, err) in &result.failed {
             for secret in secrets {
                 assert!(

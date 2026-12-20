@@ -382,6 +382,21 @@ mod tests {
             );
         }
 
+        let ranked = "grpc://user@worker:8000@1";
+        let masked_ranked = "grpc://***@worker:8000@1";
+        let ranked_err = WorkerError::ConnectionFailed {
+            url: ranked.to_string(),
+            reason: "refused".to_string(),
+        };
+        assert_eq!(
+            ranked_err.display_redacted(ranked, masked_ranked),
+            "Connection failed for worker grpc://***@worker:8000@1: refused"
+        );
+        assert_eq!(
+            ranked_err.display_redacted("grpc://other:8000@0", "grpc://other:8000@0"),
+            "Connection failed for worker grpc://***@1: refused"
+        );
+
         let routed = WorkerError::OperationFailed {
             url: "http://user:secret@worker:3000/start_profile?token=@1234".to_string(),
             operation: "start_profile".to_string(),
