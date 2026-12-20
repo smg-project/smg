@@ -123,6 +123,9 @@ impl<'de, T: ByKind + Deserialize<'de>> DeserializeSeed<'de> for Item<'_, 'de, T
     }
 }
 
+/// Stashes a non-kind first key with a temporary `Held::Null` placeholder;
+/// `collect_before` replaces that slot with the key's real value before reading
+/// the next key.
 #[cold]
 #[inline(never)]
 fn push_first_before<'de>(slot: &mut Option<Before<'de>>, key: Cow<'de, str>) {
@@ -140,6 +143,8 @@ fn collect_before<'a, 'de, A: MapAccess<'de>, T: ByKind>(
         return Err(de::Error::missing_field(T::KEY));
     }
     let before = before_slot.get_or_insert_with(Vec::new);
+    // `FirstKey` kept the first key with a temporary `Held::Null` placeholder;
+    // its real value is read here before advancing to the next key.
     if let Some((_, slot)) = before.last_mut() {
         *slot = map.next_value_seed(Hold)?;
     }
@@ -1197,17 +1202,27 @@ mod tests {
     #[test]
     fn mixed_order_and_escaped_keys_match_derived_read() {
         let cases = [
-            r#"{"model":"m","messages":[]}"#,
-            r#"{"model":"m","messages":[{"role":"user","content":"a"},{"content":"b","role":"assistant"},{"role":"user","\u0063ontent":"c"},{"\u0063ontent":"d","\u0072ole":"user"}]}"#,
-            r#"{"model":"m","messages":[{"\u0072ole":"user","content":"a"},{"role":"user","content":"b","\u0072ole":"user"}]}"#,
-            r#"{"model":"m","messages":[{"content":"a","role":"user","role":"user"}]}"#,
+            (r#"{"model":"m","messages":[]}"#, true),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"a"},{"content":"b","role":"assistant"},{"role":"user","\u0063ontent":"c"},{"\u0063ontent":"d","\u0072ole":"user"}]}"#,
+                true,
+            ),
+            (
+                r#"{"model":"m","messages":[{"\u0072ole":"user","content":"a"},{"role":"user","content":"b","\u0072ole":"user"}]}"#,
+                false,
+            ),
+            (
+                r#"{"model":"m","messages":[{"content":"a","role":"user","role":"user"}]}"#,
+                false,
+            ),
         ];
-        for body in cases {
+        for (body, accepted) in cases {
             let direct_res = direct::<ChatCompletionRequest, _>(|| {
                 serde_json::from_str::<ChatCompletionRequest>(body)
             });
             let derived_res = serde_json::from_str::<ChatCompletionRequest>(body);
-            assert_eq!(direct_res.is_ok(), derived_res.is_ok(), "{body}");
+            assert_eq!(derived_res.is_ok(), accepted, "{body}");
+            assert_eq!(direct_res.is_ok(), accepted, "{body}");
             if let (Ok(d), Ok(s)) = (direct_res, derived_res) {
                 assert_eq!(format!("{:?}", d.messages), format!("{:?}", s.messages));
             }
