@@ -262,6 +262,55 @@ fn a_channel_closed_behind_a_hand_over_ends_the_loop_with_no_further_take() {
 }
 
 #[test]
+fn a_stop_queued_behind_a_named_successor_ends_the_loop_with_no_take() {
+    let leader = "x@127.0.0.1:9";
+    let held = LeaseRecord {
+        holder: leader.to_owned(),
+        term: 1,
+        acquired_at_micros: 1,
+        renewed_at_micros: 1,
+        duration_ms: 60_000,
+        ..LeaseRecord::default()
+    };
+    let released = LeaseRecord {
+        holder: String::new(),
+        term: 1,
+        acquired_at_micros: 1,
+        renewed_at_micros: 2,
+        duration_ms: 30_000,
+        released_by: Some((leader.to_owned(), 1)),
+    };
+    let take = held.take();
+    for closed in [false, true] {
+        let lease = Losable::default();
+        lease.put(&held);
+        lease.ahead([Ahead::Read(None), Ahead::Read(Some(released.clone()))]);
+        let store = Arc::new(MemoryStore::new());
+        let elector = Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", unhurried())
+            .expect("the settings are in order");
+        let (standing, stood) = watch::channel(ElectionObservation::default());
+        let mut ahead = vec![Word::Named(true, 1, take.clone())];
+        if !closed {
+            ahead.push(Word::Stop);
+        }
+        let looping = looping_on(elector, Arc::clone(&store), standing, ahead, closed);
+        let text = looping.ended();
+        assert_eq!(store.term(), 0, "closed={closed}: {text}");
+        assert_eq!(lease.landed(), 0, "closed={closed}: {text}");
+        assert_eq!(
+            *stood.borrow(),
+            ElectionObservation {
+                holder: String::new(),
+                term: 1,
+                looked: true,
+                takeovers: [0; 2],
+            },
+            "closed={closed}: {text}"
+        );
+    }
+}
+
+#[test]
 fn a_stop_that_finds_the_lease_moved_says_so_and_releases_nothing() {
     const MOVED: &str = "the lease moved; the fence is closed";
     let settings = ElectionSettings {

@@ -3,7 +3,7 @@ use std::{
     future::pending,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc as sync_mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -614,6 +614,115 @@ async fn a_serve_that_leaves_by_an_error_while_it_leads_has_released_its_lease()
     assert!(
         record.holder.is_empty(),
         "the lease is released when the serve has returned: {record:?}"
+    );
+}
+
+struct StallsRenewal {
+    lease: MemoryLease,
+    armed: Arc<AtomicBool>,
+    entered: Option<oneshot::Sender<()>>,
+    resume: sync_mpsc::Receiver<()>,
+}
+
+impl LeaseBackend for StallsRenewal {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        self.lease.read()
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        if expected.is_some() && !record.is_released() && self.armed.load(Ordering::SeqCst) {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                let _ = self.resume.recv();
+            }
+        }
+        self.lease.write(expected, record)
+    }
+
+    fn place(&self) -> String {
+        self.lease.place()
+    }
+}
+
+#[tokio::test]
+async fn a_stop_during_a_stalled_renewal_waits_and_releases_the_lease() {
+    let mut lease = MemoryLease::new();
+    let prior = LeaseRecord {
+        term: 1,
+        ..LeaseRecord::default()
+    };
+    assert_eq!(
+        lease.write(None, &prior).expect("seed"),
+        ConditionalWriteOutcome::Done
+    );
+    let armed = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = sync_mpsc::channel();
+    let mut config = valid();
+    config.shutdown_settle = Duration::ZERO;
+    config.shutdown_grace = Duration::from_secs(30);
+    let mut controller = Controller::bind(config).await.expect("the listeners bind");
+    controller.elector = Elector::new(
+        Box::new(StallsRenewal {
+            lease: lease.clone(),
+            armed: Arc::clone(&armed),
+            entered: Some(entered_tx),
+            resume: resume_rx,
+        }),
+        "controller-0@127.0.0.1:1",
+        ElectionSettings {
+            duration: Duration::from_millis(600),
+            renew_period: Duration::from_millis(50),
+            renew_deadline: Duration::from_millis(400),
+        },
+    )
+    .expect("the settings are in order");
+    let fence = controller.elector.fence();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let returned = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&returned);
+    let serve = async move {
+        let served = controller
+            .serve(async {
+                let _ = stopped.await;
+            })
+            .await;
+        done.store(true, Ordering::SeqCst);
+        served
+    };
+    let driver = async {
+        while fence.leader_term(Instant::now()) != Some(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        armed.store(true, Ordering::SeqCst);
+        entered_rx.await.expect("a renewal stalls");
+        stop.send(()).expect("the serve waits for its stop");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !returned.load(Ordering::SeqCst),
+            "the serve still waits for the stalled renewal and release"
+        );
+        drop(resume_tx);
+    };
+    let wait = timeout(Duration::from_secs(30), async {
+        tokio::join!(serve, driver)
+    });
+    let (served, ()) = Box::pin(wait)
+        .await
+        .expect("the serve ends within its grace period");
+    served.expect("a clean stop");
+    let record = lease.read().expect("a read").expect("a record");
+    assert!(record.is_released(), "{record:?}");
+    assert_eq!(record.term, 2);
+    assert_eq!(
+        record.released_by,
+        Some(("controller-0@127.0.0.1:1".to_owned(), 2))
     );
 }
 
