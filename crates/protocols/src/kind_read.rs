@@ -1,13 +1,10 @@
-//! The read of a list whose items are objects of several kinds, the kind named
-//! by one key: today the `messages` of a chat request, by `role`. While a
+//! Direct deserialization of tagged list items (`messages` by `role`). While a
 //! [`DirectGuard`] from [`enter_direct`] for `ChatCompletionRequest` is live,
-//! an item is read straight into the variant its kind names; a value that
-//! stands before that key is kept as it was parsed until the kind is known. An
-//! item that is no object and every read outside such a guard take the derived
-//! read of the type, which first copies the whole item into a generic tree.
-//! Both read a body into the same value and refuse the same bodies: a value the
-//! variant ignores is parsed before it is dropped, as the derived read parses
-//! it. Every refusal is worded by the derived read.
+//! object items are read straight into the variant their kind names, buffering
+//! values that precede the kind key. Non-objects and reads outside such a guard
+//! use the derived read, which copies into a generic tree first. Both produce
+//! identical values and refusals; ignored values are still parsed, and refusals
+//! are worded by the derived read.
 
 use std::{borrow::Cow, cell::Cell, fmt, marker::PhantomData};
 
@@ -42,11 +39,10 @@ impl Drop for DirectGuard {
     }
 }
 
-/// Switches direct message reading on for `ChatCompletionRequest` and off for
-/// every other type, returning a guard that restores the prior setting on drop.
-/// On refusal, the caller parses again outside the guard so errors carry full
-/// paths; other types switch it off because nested chat requests may not retry.
-/// Returning a guard avoids moving large deserialized values across a closure.
+/// Enables direct message reading for `ChatCompletionRequest` (off for other
+/// types), restoring the prior state on drop without moving `T` across a
+/// closure. On refusal, re-parse outside the guard for full error paths; other
+/// types disable it because nested chat requests may not retry.
 #[cfg(feature = "axum")]
 #[inline]
 pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {

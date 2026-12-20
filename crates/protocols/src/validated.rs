@@ -1244,11 +1244,8 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
     })
 }
 
-/// A body under the plain JSON content type, parsed, normalized, and validated as `T`.
-///
-/// Keeps `T` in one stack slot: `#[inline(always)]`, in-place `check(&mut T)`,
-/// and moving out of `parsed` (always `Ok` after `check`) avoid copying large
-/// request structs across helper boundaries (`read/chat`: 8 -> 5 `memcpy` calls).
+/// Plain-JSON body parsed, normalized, and validated in place (`#[inline(always)]`,
+/// `&mut parsed`, and `check(&mut T)` keep `T` in one stack slot: `read/chat` 8 -> 5 `memcpy`).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
@@ -1263,19 +1260,29 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
         drop(guard);
         if let Ok(data) = &mut parsed {
             if de.end().is_ok() {
-                // Release the deserializer's scratch buffer and raw body bytes
-                // before normalization and validation.
+                // Drop de's scratch and this reader's Bytes handle before check.
                 drop(de);
                 drop(bytes);
                 check(data)?;
-                if let Ok(data) = parsed {
-                    return Ok(ValidatedJson(data));
-                }
-                return stock(Bytes::new());
+                return match parsed {
+                    Ok(data) => Ok(ValidatedJson(data)),
+                    Err(err) => Err(json_parse_rejection(&err)),
+                };
             }
         }
     }
     stock(bytes)
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn json_parse_rejection(err: &serde_json::Error) -> Response {
+    rejection(
+        StatusCode::BAD_REQUEST,
+        "invalid_json",
+        None,
+        err.to_string(),
+    )
 }
 
 /// Whether axum's extractor takes a body under `content_type`, answered by
@@ -1722,10 +1729,8 @@ mod tests {
         }
     }
 
-    /// Trailing non-whitespace bytes after a valid JSON value are refused with
-    /// 400 `invalid_json` (`param: null`) on both generic and direct-read types,
-    /// trailing whitespace succeeds, and non-UTF-8 fallback bodies still run
-    /// validation.
+    /// Refuses trailing bytes (400 `invalid_json`, `param: null`), accepts
+    /// trailing whitespace, and validates non-UTF-8 fallback bodies.
     #[tokio::test]
     async fn typed_refuses_trailing_bytes_and_validates_utf8_fallback() {
         for trailing in [
