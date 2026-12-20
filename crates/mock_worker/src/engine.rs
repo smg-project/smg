@@ -744,6 +744,16 @@ fn publish_to_global_l3(p: &EngineParams, inserted: &[(u64, u8)], restored_token
     l3.write_pass(&keys, restored_tokens, p.global_l3_blocks);
 }
 
+fn apply_mirror(mirror: &mut KeyMap<u8>, cleared: bool, evicted: &[u64], inserted: &[(u64, u8)]) {
+    if cleared {
+        mirror.clear();
+    }
+    for k in evicted {
+        mirror.remove(k);
+    }
+    mirror.extend(inserted.iter().copied());
+}
+
 fn restorable_blocks(
     keys: &[u64],
     cached_blocks: usize,
@@ -1433,13 +1443,7 @@ async fn run(
                 .cache_mirror
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
-            if step.cleared {
-                mirror.clear();
-            }
-            for k in &step.evicted {
-                mirror.remove(k);
-            }
-            mirror.extend(step.inserted.iter().copied());
+            apply_mirror(&mut mirror, step.cleared, &step.evicted, &step.inserted);
         }
         let admitted_at = SystemTime::now();
         for admitted in step.admitted {
@@ -2219,10 +2223,11 @@ impl SchedulerState {
             let chunk = restored + computed_part;
             let completes = chunk == remaining;
             let resumed_generated = front.resume.as_ref().map_or(0, |r| r.generated);
-            let first = u32::from(samples_first_token(resumed_generated, front.req.max_new));
-            let add = chunk + u32::from(completes) * first;
+            let first = samples_first_token(resumed_generated, front.req.max_new);
+            let add = chunk + u32::from(completes && first);
             let need = blocks_for(cached + add, bs) - cached_blocks as u64;
-            let need_full = blocks_for(cached + remaining + first, bs) - cached_blocks as u64;
+            let need_full =
+                blocks_for(cached + remaining + u32::from(first), bs) - cached_blocks as u64;
             // Reference the cached prefix before making room, so the eviction
             // cannot take the very blocks this request is about to reuse.
             for k in &front.keys[..cached_blocks] {
@@ -2329,9 +2334,7 @@ impl SchedulerState {
             largest_chunk = largest_chunk.max(computed_part);
             restored_tokens += restored;
             budget -= computed_part;
-            if completes
-                && samples_first_token(self.running[idx].generated, self.running[idx].max_new)
-            {
+            if completes && first {
                 completed.extend(self.emit_token(idx, &mut sends, p));
             }
             inserted.extend(completed.iter().map(|c| c.key));
@@ -6710,16 +6713,6 @@ mod tests {
         (tokens, done)
     }
 
-    fn apply_mirror(mirror: &mut KeyMap<u8>, step: &Step) {
-        if step.cleared {
-            mirror.clear();
-        }
-        for k in &step.evicted {
-            mirror.remove(k);
-        }
-        mirror.extend(step.inserted.iter().copied());
-    }
-
     #[test]
     fn empty_prompt_prefill_first_does_not_preempt_finished_request() {
         for prefix_cache in [false, true] {
@@ -6780,7 +6773,7 @@ mod tests {
         let mut st = SchedulerState::new();
         let mut mirror: KeyMap<u8> = KeyMap::default();
         let check = |pass: usize, st: &SchedulerState, step: &Step, mirror: &mut KeyMap<u8>| {
-            apply_mirror(mirror, step);
+            apply_mirror(mirror, step.cleared, &step.evicted, &step.inserted);
             assert_eq!(
                 mirror.len(),
                 st.pool.refs.len(),
@@ -6927,14 +6920,34 @@ mod tests {
         st.enqueue(r0, &p);
         let step0 = st.step(&p);
         let k12 = step0.inserted[0].0;
-        apply_mirror(&mut mirror_evict_first, &step0);
-        apply_mirror(&mut mirror_insert_first, &step0);
+        apply_mirror(
+            &mut mirror_evict_first,
+            step0.cleared,
+            &step0.evicted,
+            &step0.inserted,
+        );
+        apply_mirror(
+            &mut mirror_insert_first,
+            step0.cleared,
+            &step0.evicted,
+            &step0.inserted,
+        );
 
         let (r_pad, _rx_pad) = req("pad", vec![9, 10], 0);
         st.enqueue(r_pad, &p);
         let step1 = st.step(&p);
-        apply_mirror(&mut mirror_evict_first, &step1);
-        apply_mirror(&mut mirror_insert_first, &step1);
+        apply_mirror(
+            &mut mirror_evict_first,
+            step1.cleared,
+            &step1.evicted,
+            &step1.inserted,
+        );
+        apply_mirror(
+            &mut mirror_insert_first,
+            step1.cleared,
+            &step1.evicted,
+            &step1.inserted,
+        );
 
         let (r1, _rx1) = req("r1", vec![3, 4, 5, 6], 0);
         let (r2, _rx2) = req("r2", vec![1, 2], 0);
@@ -6951,7 +6964,12 @@ mod tests {
             !step2.evicted.contains(&k12),
             "re-inserted key must not also be reported in step.evicted"
         );
-        apply_mirror(&mut mirror_evict_first, &step2);
+        apply_mirror(
+            &mut mirror_evict_first,
+            step2.cleared,
+            &step2.evicted,
+            &step2.inserted,
+        );
         mirror_insert_first.extend(step2.inserted.iter().copied());
         for k in &step2.evicted {
             mirror_insert_first.remove(k);
