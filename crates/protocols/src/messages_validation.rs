@@ -31,7 +31,7 @@ use crate::{
     common::{invalid, json_type_name, validate_stop_sequence_len},
     messages::{
         CreateMessageRequest, InputContent, InputContentBlock, InputMessage, MessageThread,
-        MessagesBetas, Role, ThinkingConfig, Tool,
+        MessagesBetas, Role, ThinkingConfig, Tool, ToolUseBlock,
     },
 };
 
@@ -45,13 +45,28 @@ const PASSTHROUGH_CUSTOM_TOOL_FIELDS: &[&str] = &[
 ];
 
 pub(crate) fn validate(req: &CreateMessageRequest) -> Result<(), ValidationError> {
-    validate_sampling(req)?;
+    if req.temperature.is_some() || req.top_p.is_some() || req.top_k.is_some() {
+        validate_sampling(req)?;
+    }
     validate_message_contents(&req.messages)?;
     validate_thread(req)?;
-    validate_stop_sequences(req.stop_sequences.as_deref())?;
-    validate_tools(req.tools.as_deref())?;
-    validate_output_format(req)?;
-    validate_thinking(req)
+    if let Some(sequences) = req.stop_sequences.as_deref() {
+        if !sequences.is_empty() {
+            validate_stop_sequences(sequences)?;
+        }
+    }
+    if let Some(tools) = req.tools.as_deref() {
+        if !tools.is_empty() {
+            validate_tools(tools)?;
+        }
+    }
+    if req.output_config.is_some() || req.output_format.is_some() {
+        validate_output_format(req)?;
+    }
+    if req.thinking.is_some() {
+        validate_thinking(req)?;
+    }
+    Ok(())
 }
 
 /// The rules that read the request's betas ([`MessagesBetas`]) beside its body, refused with the
@@ -111,6 +126,7 @@ fn validate_thread_beta(
 /// to -1 or to a negative number the engine refuses). The `top_p` upper bound is judged on the
 /// value given, as the public API states it: a value within one rounding step above 1 passes the
 /// Chat and Responses requests as 1.0 and is refused here.
+#[inline(never)]
 fn validate_sampling(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     if req.temperature.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
         return Err(invalid(
@@ -144,6 +160,12 @@ fn validate_thread(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     if !matches!(req.thread, Some(MessageThread::Continue { .. })) {
         return validate_tool_pairing(&req.messages);
     }
+    validate_thread_continue_fields(req)
+}
+
+#[cold]
+#[inline(never)]
+fn validate_thread_continue_fields(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     let kept = match (req.system.is_some(), req.tools.is_some()) {
         (false, false) => return Ok(()),
         (true, false) => "system",
@@ -166,6 +188,95 @@ fn role_name(role: &Role) -> &'static str {
     }
 }
 
+/// Matches `text.trim().is_empty()` while checking ASCII bytes inline.
+#[inline(always)]
+fn is_blank(text: &str) -> bool {
+    for &byte in text.as_bytes() {
+        if byte >= 0x80 {
+            return is_blank_non_ascii(text);
+        }
+        // `char::is_whitespace` includes `0x0B` (VT), which `u8::is_ascii_whitespace` omits.
+        if !matches!(byte, b' ' | b'\t'..=b'\r') {
+            return false;
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn is_blank_non_ascii(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+/// Matches `text.ends_with(char::is_whitespace)` with an inline ASCII check.
+#[inline(always)]
+fn ends_with_whitespace(text: &str) -> bool {
+    let Some(&last) = text.as_bytes().last() else {
+        return false;
+    };
+    if last < 0x80 {
+        matches!(last, b' ' | b'\t'..=b'\r')
+    } else {
+        ends_with_whitespace_non_ascii(text)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ends_with_whitespace_non_ascii(text: &str) -> bool {
+    text.ends_with(char::is_whitespace)
+}
+
+#[cold]
+#[inline(never)]
+fn empty_content_error(index: usize, role: &Role) -> ValidationError {
+    invalid(
+        "empty_content",
+        format!(
+            "messages.{index}: {} messages must have non-empty content",
+            role_name(role)
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn empty_text_block_error(index: usize) -> ValidationError {
+    invalid(
+        "empty_text_block",
+        format!("messages.{index}: text content blocks must be non-empty"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn tool_use_input_not_an_object_error(
+    index: usize,
+    position: usize,
+    tool_use: &ToolUseBlock,
+) -> ValidationError {
+    invalid(
+        "tool_use_input_not_an_object",
+        format!(
+            "messages.{index}.content.{position}.tool_use.input: Input should be a valid \
+             dictionary (the tool_use block {} for {} carries {})",
+            tool_use.id,
+            tool_use.name,
+            json_type_name(&tool_use.input)
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn prefill_trailing_whitespace_error() -> ValidationError {
+    invalid(
+        "prefill_trailing_whitespace",
+        "messages: final assistant content cannot end with trailing whitespace".to_owned(),
+    )
+}
+
 /// Every message carries content, except the optional final assistant
 /// message (a prefill), which may be empty but may not end in whitespace;
 /// every text block carries text, and every `tool_use` block's `input` is
@@ -178,68 +289,50 @@ fn validate_message_contents(messages: &[InputMessage]) -> Result<(), Validation
             continue;
         }
         let final_assistant = index == last && message.role == Role::Assistant;
-        let empty = match &message.content {
-            InputContent::String(text) => text.trim().is_empty(),
-            InputContent::Blocks(blocks) => blocks.is_empty(),
-        };
-        if empty && !final_assistant {
-            return Err(invalid(
-                "empty_content",
-                format!(
-                    "messages.{index}: {} messages must have non-empty content",
-                    role_name(&message.role)
-                ),
-            ));
-        }
-        if let InputContent::Blocks(blocks) = &message.content {
-            let empty_text = blocks.iter().any(|block| {
-                matches!(block, InputContentBlock::Text(text) if text.text.trim().is_empty())
-            });
-            if empty_text {
-                return Err(invalid(
-                    "empty_text_block",
-                    format!("messages.{index}: text content blocks must be non-empty"),
-                ));
+        match &message.content {
+            InputContent::String(text) => {
+                if is_blank(text) && !final_assistant {
+                    return Err(empty_content_error(index, &message.role));
+                }
+                if final_assistant && ends_with_whitespace(text) {
+                    return Err(prefill_trailing_whitespace_error());
+                }
             }
-            // A `tool_use` `input` is an object, as the public API requires; checked before a
-            // string would be rendered as the call's arguments.
-            let not_an_object =
-                blocks
-                    .iter()
-                    .enumerate()
-                    .find_map(|(position, block)| match block {
-                        InputContentBlock::ToolUse(tool_use) if !tool_use.input.is_object() => {
-                            Some((position, tool_use))
+            InputContent::Blocks(blocks) => {
+                if blocks.is_empty() {
+                    if !final_assistant {
+                        return Err(empty_content_error(index, &message.role));
+                    }
+                    continue;
+                }
+                // Single pass preserving `empty_text_block` precedence over
+                // `tool_use_input_not_an_object`.
+                let mut first_bad_tool_use: Option<(usize, &ToolUseBlock)> = None;
+                for (position, block) in blocks.iter().enumerate() {
+                    match block {
+                        InputContentBlock::Text(text) if is_blank(&text.text) => {
+                            return Err(empty_text_block_error(index));
                         }
-                        _ => None,
-                    });
-            if let Some((position, tool_use)) = not_an_object {
-                return Err(invalid(
-                    "tool_use_input_not_an_object",
-                    format!(
-                        "messages.{index}.content.{position}.tool_use.input: Input should be a \
-                         valid dictionary (the tool_use block {} for {} carries {})",
-                        tool_use.id,
-                        tool_use.name,
-                        json_type_name(&tool_use.input)
-                    ),
-                ));
-            }
-        }
-        if final_assistant {
-            let tail = match &message.content {
-                InputContent::String(text) => Some(text.as_str()),
-                InputContent::Blocks(blocks) => blocks.last().and_then(|block| match block {
-                    InputContentBlock::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                }),
-            };
-            if tail.is_some_and(|text| text.ends_with(char::is_whitespace)) {
-                return Err(invalid(
-                    "prefill_trailing_whitespace",
-                    "messages: final assistant content cannot end with trailing whitespace"
-                        .to_owned(),
-                ));
+                        InputContentBlock::ToolUse(tool_use)
+                            if first_bad_tool_use.is_none() && !tool_use.input.is_object() =>
+                        {
+                            first_bad_tool_use = Some((position, tool_use));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((position, tool_use)) = first_bad_tool_use {
+                    return Err(tool_use_input_not_an_object_error(
+                        index, position, tool_use,
+                    ));
+                }
+                if final_assistant {
+                    if let Some(InputContentBlock::Text(text)) = blocks.last() {
+                        if ends_with_whitespace(&text.text) {
+                            return Err(prefill_trailing_whitespace_error());
+                        }
+                    }
+                }
             }
         }
     }
@@ -402,8 +495,8 @@ const MAX_STOP_SEQUENCES: usize = 64;
 
 /// A stop sequence is matched against generated text, so it needs text; the request's stop matcher
 /// holds every one, so their count and each length are bounded.
-fn validate_stop_sequences(sequences: Option<&[String]>) -> Result<(), ValidationError> {
-    let sequences = sequences.unwrap_or_default();
+#[inline(never)]
+fn validate_stop_sequences(sequences: &[String]) -> Result<(), ValidationError> {
     if sequences.len() > MAX_STOP_SEQUENCES {
         return Err(invalid(
             "too_many_stop_sequences",
@@ -414,7 +507,7 @@ fn validate_stop_sequences(sequences: Option<&[String]>) -> Result<(), Validatio
             ),
         ));
     }
-    if sequences.iter().any(|sequence| sequence.trim().is_empty()) {
+    if sequences.iter().any(|sequence| is_blank(sequence)) {
         return Err(invalid(
             "invalid_stop_sequence",
             "stop_sequences: each stop sequence must contain non-whitespace".to_owned(),
@@ -436,65 +529,91 @@ fn tool_name(tool: &Tool) -> Option<&str> {
     }
 }
 
+fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), ValidationError> {
+    let Tool::Custom(custom) = tool else {
+        return Ok(());
+    };
+    if custom.name.len() > 128 && custom.name.chars().count() > 128 {
+        return Err(invalid(
+            "tool_name_too_long",
+            format!("tools.{index}.custom.name: String should have at most 128 characters"),
+        ));
+    }
+    let well_formed = !custom.name.is_empty()
+        && custom
+            .name
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-');
+    if !well_formed {
+        return Err(invalid(
+            "invalid_tool_name",
+            format!(
+                "tools.{index}.custom.name: String should match pattern '^[a-zA-Z0-9_-]{{1,128}}$'"
+            ),
+        ));
+    }
+    if custom.input_schema.schema_type != "object" {
+        return Err(invalid(
+            "invalid_input_schema_type",
+            format!("tools.{index}.custom.input_schema.type: Input should be 'object'"),
+        ));
+    }
+    if let Some(field) = custom
+        .extra
+        .keys()
+        .find(|key| !PASSTHROUGH_CUSTOM_TOOL_FIELDS.contains(&key.as_str()))
+    {
+        return Err(invalid(
+            "unknown_tool_field",
+            format!("tools.{index}.custom.{field}: Extra inputs are not permitted"),
+        ));
+    }
+    Ok(())
+}
+
 /// Tool names are unique; a custom tool's name matches
 /// `^[a-zA-Z0-9_-]{1,128}$`, its input schema describes an object, and its
 /// definition carries only the public API's fields.
-fn validate_tools(tools: Option<&[Tool]>) -> Result<(), ValidationError> {
-    let mut names: HashSet<&str> = HashSet::new();
-    for (index, tool) in tools.unwrap_or_default().iter().enumerate() {
-        if let Some(name) = tool_name(tool) {
-            if !names.insert(name) {
-                return Err(invalid(
-                    "duplicate_tool_names",
-                    "tools: Tool names must be unique.".to_owned(),
-                ));
+#[inline(never)]
+fn validate_tools(tools: &[Tool]) -> Result<(), ValidationError> {
+    match tools {
+        [] => Ok(()),
+        [only] => validate_single_tool(0, only),
+        [first, second] => {
+            validate_single_tool(0, first)?;
+            if let (Some(a), Some(b)) = (tool_name(first), tool_name(second)) {
+                if a == b {
+                    return Err(invalid(
+                        "duplicate_tool_names",
+                        "tools: Tool names must be unique.".to_owned(),
+                    ));
+                }
             }
+            validate_single_tool(1, second)
         }
-        let Tool::Custom(custom) = tool else {
-            continue;
-        };
-        if custom.name.chars().count() > 128 {
-            return Err(invalid(
-                "tool_name_too_long",
-                format!("tools.{index}.custom.name: String should have at most 128 characters"),
-            ));
-        }
-        let well_formed = !custom.name.is_empty()
-            && custom
-                .name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if !well_formed {
-            return Err(invalid(
-                "invalid_tool_name",
-                format!(
-                    "tools.{index}.custom.name: String should match pattern '^[a-zA-Z0-9_-]{{1,128}}$'"
-                ),
-            ));
-        }
-        if custom.input_schema.schema_type != "object" {
-            return Err(invalid(
-                "invalid_input_schema_type",
-                format!("tools.{index}.custom.input_schema.type: Input should be 'object'"),
-            ));
-        }
-        if let Some(field) = custom
-            .extra
-            .keys()
-            .find(|key| !PASSTHROUGH_CUSTOM_TOOL_FIELDS.contains(&key.as_str()))
-        {
-            return Err(invalid(
-                "unknown_tool_field",
-                format!("tools.{index}.custom.{field}: Extra inputs are not permitted"),
-            ));
+        _ => {
+            let mut names: HashSet<&str> = HashSet::with_capacity(tools.len());
+            for (index, tool) in tools.iter().enumerate() {
+                if let Some(name) = tool_name(tool) {
+                    if !names.insert(name) {
+                        return Err(invalid(
+                            "duplicate_tool_names",
+                            "tools: Tool names must be unique.".to_owned(),
+                        ));
+                    }
+                }
+                validate_single_tool(index, tool)?;
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 /// An output format's schema is a JSON object, under either field it comes
 /// in ([`CreateMessageRequest::output_schema`]); the format's `type` is the
 /// deserializer's to refuse.
+#[inline(never)]
 fn validate_output_format(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     let under = [
         (
@@ -520,6 +639,7 @@ fn validate_output_format(req: &CreateMessageRequest) -> Result<(), ValidationEr
 /// `max_tokens` depends on the betas, the rule of [`validate_with_betas`]);
 /// `between_tools` takes `type` alone (the public API refuses `display`,
 /// `budget_tokens` or `block_binding` sent with it).
+#[inline(never)]
 fn validate_thinking(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     match &req.thinking {
         Some(ThinkingConfig::Enabled { budget_tokens, .. }) if *budget_tokens < 1024 => {
@@ -1161,5 +1281,136 @@ mod tests {
             refused.contains("thread: count_tokens takes no thread"),
             "{refused}"
         );
+    }
+
+    /// `is_blank` and `ends_with_whitespace` match `str::trim().is_empty()` and
+    /// `str::ends_with(char::is_whitespace)` for all 128 ASCII bytes (including
+    /// `0x0B` vertical tab) and all 19 non-ASCII Unicode `White_Space` chars.
+    #[test]
+    fn ascii_and_unicode_whitespace_helpers_match_std() {
+        assert!(is_blank(""));
+        assert!(!ends_with_whitespace(""));
+        for byte in 0u8..=0x7Fu8 {
+            let s = (byte as char).to_string();
+            assert_eq!(is_blank(&s), s.trim().is_empty(), "byte {byte:#04x}");
+            let trailed = format!("x{}", byte as char);
+            assert_eq!(
+                ends_with_whitespace(&trailed),
+                trailed.ends_with(char::is_whitespace),
+                "trailing byte {byte:#04x}"
+            );
+        }
+        let unicode_samples = [
+            "\u{0085}",
+            "\u{00A0}",
+            "\u{1680}",
+            "\u{2000}",
+            "\u{2001}",
+            "\u{2002}",
+            "\u{2003}",
+            "\u{2004}",
+            "\u{2005}",
+            "\u{2006}",
+            "\u{2007}",
+            "\u{2008}",
+            "\u{2009}",
+            "\u{200A}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{202F}",
+            "\u{205F}",
+            "\u{3000}",
+            " \t\x0b\u{00A0}",
+            " \t\u{00A0}x",
+            "\u{200B}",
+            "\u{FEFF}",
+            "é",
+            "中",
+        ];
+        for sample in unicode_samples {
+            assert_eq!(is_blank(sample), sample.trim().is_empty(), "{sample:?}");
+            let trailed = format!("ok{sample}");
+            assert_eq!(
+                ends_with_whitespace(&trailed),
+                trailed.ends_with(char::is_whitespace),
+                "trailing {sample:?}"
+            );
+        }
+    }
+
+    /// Single-pass block validation preserves `empty_text_block` precedence over
+    /// `tool_use_input_not_an_object`, and lazy `validate_tools` preserves exact
+    /// error order across 0, 1, 2, 3, and 10 tools (including multi-byte names).
+    #[test]
+    fn single_pass_blocks_and_lazy_tools_preserve_precedence() {
+        let bad_tool_then_vt_text = rejection(json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "f", "input": "not_obj"},
+                {"type": "text", "text": "\x0b"}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "r"}]}
+        ]}));
+        assert!(
+            bad_tool_then_vt_text.contains("text content blocks must be non-empty"),
+            "{bad_tool_then_vt_text}"
+        );
+
+        let two_bad_tools = rejection(json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "f1", "input": 123},
+                {"type": "tool_use", "id": "t2", "name": "f2", "input": "str"}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "r1"},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "r2"}
+            ]}
+        ]}));
+        assert!(
+            two_bad_tools.contains("messages.1.content.0.tool_use.input"),
+            "{two_bad_tools}"
+        );
+
+        // 128 multi-byte chars (>128 bytes) must report pattern mismatch, not length.
+        let utf8_128 = "é".repeat(128);
+        assert!(rejection(
+            json!({"tools": [{"name": utf8_128, "input_schema": {"type": "object"}}]})
+        )
+        .contains("String should match pattern"));
+        let utf8_129 = "é".repeat(129);
+        assert!(rejection(
+            json!({"tools": [{"name": utf8_129, "input_schema": {"type": "object"}}]})
+        )
+        .contains("String should have at most 128 characters"));
+
+        // On 2 tools, tool 0's invalid name must fail before tool 1's duplicate check.
+        assert!(rejection(json!({"tools": [
+            {"name": "bad!", "input_schema": {"type": "object"}},
+            {"name": "bad!", "input_schema": {"type": "object"}}
+        ]}))
+        .contains("tools.0.custom.name: String should match pattern"));
+        assert!(rejection(json!({"tools": [
+            {"name": "ok", "input_schema": {"type": "object"}},
+            {"name": "ok", "input_schema": {"type": "object"}}
+        ]}))
+        .contains("Tool names must be unique."));
+        accepted(json!({"tools": []}));
+        accepted(json!({"tools": [{"name": "a", "input_schema": {"type": "object"}}]}));
+        accepted(json!({"tools": [
+            {"name": "a", "input_schema": {"type": "object"}},
+            {"name": "b", "input_schema": {"type": "object"}}
+        ]}));
+        let tool = |name: &str| json!({"name": name, "input_schema": {"type": "object"}});
+        accepted(json!({"tools": [tool("a"), tool("b"), tool("c")]}));
+        assert!(
+            rejection(json!({"tools": [tool("a"), tool("b"), tool("a")]}))
+                .contains("Tool names must be unique.")
+        );
+        let ten_ok: Vec<Value> = (0..10).map(|i| tool(&format!("tool_{i}"))).collect();
+        accepted(json!({"tools": ten_ok}));
+        let mut ten_dup: Vec<Value> = (0..10).map(|i| tool(&format!("tool_{i}"))).collect();
+        ten_dup[9] = tool("tool_3");
+        assert!(rejection(json!({"tools": ten_dup})).contains("Tool names must be unique."));
     }
 }
