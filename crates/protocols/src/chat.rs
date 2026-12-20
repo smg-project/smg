@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     builders::{ChatCompletionResponseBuilder, ChatCompletionStreamResponseBuilder},
-    ext::kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
+    ext::kimi::{DeclaredTools, KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
     profile::ProviderProfile,
     routing_marker::{
         fnv1a, fold_members, fold_sampled, push_marker, FNV_OFFSET, PART_DIGEST_BYTES,
@@ -36,6 +36,7 @@ crate::kind_read::by_kind! {
 #[serde(tag = "role")]
 pub enum ChatMessage {
     #[serde(rename = "system")]
+    #[kind_read(via = read_system_message)]
     System {
         /// Defaults to empty text: K3 tools-only system messages omit content entirely
         #[serde(default)]
@@ -45,6 +46,7 @@ pub enum ChatMessage {
         ext: KimiSystemExt,
     },
     #[serde(rename = "user")]
+    #[kind_read(via = read_user_message)]
     User {
         content: MessageContent,
         name: Option<String>,
@@ -62,6 +64,7 @@ pub enum ChatMessage {
     /// pointer each, which keeps a turn under 192 bytes (a history of four
     /// turns in the allocator's 768-byte class, of eight in the 1,536 one).
     #[serde(rename = "assistant")]
+    #[kind_read(via = read_assistant_message)]
     Assistant {
         content: Option<MessageContent>,
         refusal: Option<String>,
@@ -92,6 +95,7 @@ pub enum ChatMessage {
         name: String,
     },
     #[serde(rename = "developer")]
+    #[kind_read(via = read_developer_message)]
     Developer {
         content: MessageContent,
         name: Option<String>,
@@ -147,9 +151,226 @@ pub struct AssistantReasoning {
     pub text: Option<String>,
 }
 
+#[cold]
+#[inline(never)]
+fn reasoning_disagree_error<E: de::Error>() -> E {
+    // Opens with serde's words, so the public code is `invalid_value`.
+    de::Error::custom(
+        "invalid value: `reasoning_content` and `reasoning` disagree; \
+         send one of them, or the same text in both",
+    )
+}
+
+impl AssistantReasoning {
+    #[inline]
+    fn from_pair<E: de::Error>(
+        reasoning_content: Option<String>,
+        reasoning: Option<String>,
+    ) -> Result<Self, E> {
+        let text = match (reasoning_content, reasoning) {
+            (Some(content), Some(alias))
+                if !content.is_empty() && !alias.is_empty() && content != alias =>
+            {
+                return Err(reasoning_disagree_error());
+            }
+            (Some(content), Some(alias)) => Some(if content.is_empty() { alias } else { content }),
+            (Some(text), None) | (None, Some(text)) => Some(text),
+            (None, None) => None,
+        };
+        Ok(AssistantReasoning { text })
+    }
+}
+
+// Flat `ByKind::of_kind` readers for `ChatMessage` variants carrying flattened
+// extensions (`Kimi*Ext`, `AssistantReasoning`), avoiding serde's `FlatMap`
+// buffering while keeping public fields, `Serialize`, schema, and derive intact.
+#[inline]
+fn read_system_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    struct SystemFields {
+        #[serde(default)]
+        content: MessageContent,
+        name: Option<String>,
+        tools: Option<DeclaredTools>,
+    }
+    let fields = SystemFields::deserialize(rest)?;
+    Ok(ChatMessage::System {
+        content: fields.content,
+        name: fields.name,
+        ext: KimiSystemExt {
+            tools: fields.tools,
+        },
+    })
+}
+
+#[inline]
+fn read_user_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    struct UserFields {
+        content: MessageContent,
+        name: Option<String>,
+        tools: Option<Value>,
+    }
+    let fields = UserFields::deserialize(rest)?;
+    Ok(ChatMessage::User {
+        content: fields.content,
+        name: fields.name,
+        ext: KimiUserExt {
+            tools: fields.tools,
+        },
+    })
+}
+
+fn read_assistant_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(field_identifier, rename_all = "snake_case")]
+    enum Field {
+        Content,
+        Refusal,
+        Name,
+        Audio,
+        ToolCalls,
+        FunctionCall,
+        ReasoningContent,
+        Reasoning,
+        Tools,
+        #[serde(other)]
+        Other,
+    }
+
+    struct FittedToolCalls(Option<Vec<ToolCall>>);
+
+    impl<'de> Deserialize<'de> for FittedToolCalls {
+        #[inline]
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            crate::kind_read::fitted(deserializer).map(Self)
+        }
+    }
+
+    struct AssistantVisitor;
+
+    impl<'de> de::Visitor<'de> for AssistantVisitor {
+        type Value = ChatMessage;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an assistant chat message")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut content: Option<Option<MessageContent>> = None;
+            let mut refusal: Option<Option<String>> = None;
+            let mut name: Option<Option<String>> = None;
+            let mut audio: Option<Option<ChatAssistantAudio>> = None;
+            let mut tool_calls: Option<FittedToolCalls> = None;
+            let mut function_call: Option<Option<Box<FunctionCallResponse>>> = None;
+            let mut reasoning_content: Option<Option<String>> = None;
+            let mut reasoning: Option<Option<String>> = None;
+            let mut tools: Option<Option<Box<Value>>> = None;
+
+            while let Some(key) = map.next_key()? {
+                match key {
+                    Field::Content => {
+                        if content.is_some() {
+                            return Err(de::Error::duplicate_field("content"));
+                        }
+                        content = Some(map.next_value()?);
+                    }
+                    Field::Refusal => {
+                        if refusal.is_some() {
+                            return Err(de::Error::duplicate_field("refusal"));
+                        }
+                        refusal = Some(map.next_value()?);
+                    }
+                    Field::Name => {
+                        if name.is_some() {
+                            return Err(de::Error::duplicate_field("name"));
+                        }
+                        name = Some(map.next_value()?);
+                    }
+                    Field::Audio => {
+                        if audio.is_some() {
+                            return Err(de::Error::duplicate_field("audio"));
+                        }
+                        audio = Some(map.next_value()?);
+                    }
+                    Field::ToolCalls => {
+                        if tool_calls.is_some() {
+                            return Err(de::Error::duplicate_field("tool_calls"));
+                        }
+                        tool_calls = Some(map.next_value()?);
+                    }
+                    Field::FunctionCall => {
+                        if function_call.is_some() {
+                            return Err(de::Error::duplicate_field("function_call"));
+                        }
+                        function_call = Some(map.next_value()?);
+                    }
+                    Field::ReasoningContent => {
+                        if reasoning_content.is_some() {
+                            return Err(de::Error::duplicate_field("reasoning_content"));
+                        }
+                        reasoning_content = Some(map.next_value()?);
+                    }
+                    Field::Reasoning => {
+                        if reasoning.is_some() {
+                            return Err(de::Error::duplicate_field("reasoning"));
+                        }
+                        reasoning = Some(map.next_value()?);
+                    }
+                    Field::Tools => {
+                        if tools.is_some() {
+                            return Err(de::Error::duplicate_field("tools"));
+                        }
+                        tools = Some(map.next_value()?);
+                    }
+                    Field::Other => {
+                        map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+            }
+
+            let reasoning =
+                AssistantReasoning::from_pair(reasoning_content.flatten(), reasoning.flatten())?;
+            Ok(ChatMessage::Assistant {
+                content: content.flatten(),
+                refusal: refusal.flatten(),
+                name: name.flatten(),
+                audio: audio.flatten(),
+                tool_calls: tool_calls.and_then(|v| v.0),
+                function_call: function_call.flatten(),
+                reasoning,
+                ext: KimiAssistantExt {
+                    tools: tools.flatten(),
+                },
+            })
+        }
+    }
+
+    rest.deserialize_map(AssistantVisitor)
+}
+
+#[inline]
+fn read_developer_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    struct DeveloperFields {
+        content: MessageContent,
+        name: Option<String>,
+        tools: Option<DeclaredTools>,
+    }
+    let fields = DeveloperFields::deserialize(rest)?;
+    Ok(ChatMessage::Developer {
+        content: fields.content,
+        name: fields.name,
+        ext: KimiDeveloperExt {
+            tools: fields.tools,
+        },
+    })
+}
+
 /// Reads each key by its own name, with no alias between them.
 /// `deserialize_struct` names the two keys. Under `#[serde(flatten)]` serde then
 /// gives this reader only those keys; the provider extension keeps its own.
+/// Mirror any key or serde change in `read_assistant_message`.
 impl<'de> Deserialize<'de> for AssistantReasoning {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         const FIELDS: &[&str] = &["reasoning_content", "reasoning"];
@@ -194,23 +415,7 @@ impl<'de> Deserialize<'de> for AssistantReasoning {
                         }
                     }
                 }
-                let text = match (reasoning_content.flatten(), reasoning.flatten()) {
-                    (Some(content), Some(alias))
-                        if !content.is_empty() && !alias.is_empty() && content != alias =>
-                    {
-                        // Opens with serde's words, so the public code is `invalid_value`.
-                        return Err(de::Error::custom(
-                            "invalid value: `reasoning_content` and `reasoning` disagree; \
-                             send one of them, or the same text in both",
-                        ));
-                    }
-                    (Some(content), Some(alias)) => {
-                        Some(if content.is_empty() { alias } else { content })
-                    }
-                    (Some(text), None) | (None, Some(text)) => Some(text),
-                    (None, None) => None,
-                };
-                Ok(AssistantReasoning { text })
+                AssistantReasoning::from_pair(reasoning_content.flatten(), reasoning.flatten())
             }
         }
 

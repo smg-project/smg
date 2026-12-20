@@ -1180,8 +1180,46 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Fitted<T> {
     }
 }
 
+pub(crate) struct MapOnly<T>(pub(crate) T);
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for MapOnly<D> {
+    type Error = D::Error;
+
+    #[inline]
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(MapOnly(visitor))
+    }
+
+    #[inline]
+    fn is_human_readable(&self) -> bool {
+        self.0.is_human_readable()
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for MapOnly<V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+
+    #[inline]
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<V::Value, A::Error> {
+        self.0.visit_map(map)
+    }
+}
+
 /// Field attributes may not stand behind `cfg_attr` or come from another macro as a fragment, since
 /// either could hide a serde attribute; `Self` in a field's type would mean the per-variant struct.
+/// A variant carrying `#[kind_read(via = <fn>)]` (at most one) skips the generated struct and
+/// dispatches [`ByKind::of_kind`] to `<fn>(MapOnly(rest))` (map form only), leaving field parity
+/// and [`fitted`] to `<fn>`.
 macro_rules! by_kind {
     (@key #[serde(tag = $key:literal)] $($more:tt)*) => { $key };
     (@key #[$($other:tt)*] $($more:tt)*) => { $crate::kind_read::by_kind!(@key $($more)*) };
@@ -1245,25 +1283,86 @@ macro_rules! by_kind {
         let fields = <__ByKindFields as serde::Deserialize>::deserialize($rest)?;
         Ok($name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* })
     }};
-    (
-        $(#[$($emeta:tt)*])*
-        $vis:vis enum $name:ident {
-            $( $(#[$($vmeta:tt)*])* $variant:ident { $($body:tt)* } ),* $(,)?
-        }
+    (@v $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+    ) => {
+        $crate::kind_read::by_kind!(@emit $emeta $vis $name [$($ev)*] [$($kv)*] [$($vcheck)*] [$($arms)*]);
+    };
+    (@v $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+        $(#[$($vmeta:tt)*])* $variant:ident { $($body:tt)* } $(, $($more:tt)*)?
+    ) => {
+        $crate::kind_read::by_kind!(@vm $emeta $vis $name
+            [$($ev)*] [$($kv)*] [$($vcheck)*] [$($arms)*]
+            $variant { $($body)* } [] [] [$(#[$($vmeta)*])*] [$($($more)*)?]
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        $ev:tt $kv:tt $vcheck:tt $arms:tt
+        $variant:ident $body:tt [$($kept:tt)*] []
+        [#[kind_read(via = $reader:path)] $($rest:tt)*] $more:tt
+    ) => {
+        $crate::kind_read::by_kind!(@vm $emeta $vis $name
+            $ev $kv $vcheck $arms
+            $variant $body [$($kept)*] [$reader] [$($rest)*] $more
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        $ev:tt $kv:tt $vcheck:tt $arms:tt
+        $variant:ident $body:tt [$($kept:tt)*] $via:tt
+        [#[$($attr:tt)*] $($rest:tt)*] $more:tt
+    ) => {
+        $crate::kind_read::by_kind!(@vm $emeta $vis $name
+            $ev $kv $vcheck $arms
+            $variant $body [$($kept)* #[$($attr)*]] $via [$($rest)*] $more
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+        $variant:ident { $($body:tt)* } [$($kept:tt)*] [$reader:path] [] [$($more:tt)*]
+    ) => {
+        $crate::kind_read::by_kind!(@v $emeta $vis $name
+            [$($ev)* $($kept)* $variant { $($body)* },]
+            [$($kv)* $($kept)* $variant,]
+            [$($vcheck)* [$($kept)*]]
+            [$($arms)* (via $variant $reader)]
+            $($more)*
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+        $variant:ident { $($body:tt)* } [$($kept:tt)*] [] [] [$($more:tt)*]
+    ) => {
+        $crate::kind_read::by_kind!(@v $emeta $vis $name
+            [$($ev)* $($kept)* $variant { $($body)* },]
+            [$($kv)* $($kept)* $variant,]
+            [$($vcheck)* [$($kept)*]]
+            [$($arms)* (gen $variant { $($body)* })]
+            $($more)*
+        );
+    };
+    (@arm $name:ident $rest:ident (via $variant:ident $reader:path)) => {
+        $reader($crate::kind_read::MapOnly($rest))
+    };
+    (@arm $name:ident $rest:ident (gen $variant:ident { $($body:tt)* })) => {
+        $crate::kind_read::by_kind!(@f ($name $variant $rest) [] [] [] $($body)*)
+    };
+    (@emit [$(#[$($emeta:tt)*])*] $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$([$($vcheck:tt)*])*] [$(($kind:ident $av:ident $($adata:tt)*))*]
     ) => {
         #[derive(serde::Deserialize)]
         $(#[$($emeta)*])*
         $vis enum $name {
-            $( $(#[$($vmeta)*])* $variant { $($body)* } ),*
+            $($ev)*
         }
 
         const _: () = {
             $crate::kind_read::by_kind!(@known $(#[$($emeta)*])*);
-            $( $crate::kind_read::by_kind!(@vknown $(#[$($vmeta)*])*); )*
+            $( $crate::kind_read::by_kind!(@vknown $($vcheck)*); )*
 
             // A field's type is named again inside `of_kind`, where these items
             // are in scope too: they carry names no type of a caller has.
-            $crate::kind_read::by_kind!(@kind [] [$( $(#[$($vmeta)*])* $variant ),*] $(#[$($emeta)*])*);
+            $crate::kind_read::by_kind!(@kind [] [$($kv)*] $(#[$($emeta)*])*);
 
             impl $crate::kind_read::ByKind for $name {
                 const KEY: &'static str = $crate::kind_read::by_kind!(@key $(#[$($emeta)*])*);
@@ -1275,11 +1374,19 @@ macro_rules! by_kind {
                     rest: __D,
                 ) -> ::std::result::Result<Self, __D::Error> {
                     match kind {
-                        $( __ByKindKind::$variant => $crate::kind_read::by_kind!(@f ($name $variant rest) [] [] [] $($body)*), )*
+                        $( __ByKindKind::$av => $crate::kind_read::by_kind!(@arm $name rest ($kind $av $($adata)*)), )*
                     }
                 }
             }
         };
+    };
+    (
+        $(#[$($emeta:tt)*])*
+        $vis:vis enum $name:ident {
+            $($variants:tt)*
+        }
+    ) => {
+        $crate::kind_read::by_kind!(@v [$(#[$($emeta)*])*] $vis $name [] [] [] [] $($variants)*);
     };
 }
 pub(crate) use by_kind;
@@ -1338,6 +1445,22 @@ mod tests {
             r#"["tool","result","c1"]"#,
             r#"["function","text","f"]"#,
             r#"["root","r","n"]"#,
+            r#"{"role":"system","content":"x","tools":[{"type":"function","function":{"name":"f"}}],"zz":1}"#,
+            r#"{"tools":[{"type":"function","function":{"name":"f"}}],"role":"system","content":"x"}"#,
+            r#"{"role":"system","content":"x","tools":null}"#,
+            r#"{"role":"user","content":"x","tools":null,"zz":1}"#,
+            r#"{"role":"developer","content":"rules","tools":[{"type":"function","function":{"name":"f"}}]}"#,
+            r#"{"tools":7,"role":"developer","content":"rules"}"#,
+            r#"{"role":"developer","content":"rules","tools":null}"#,
+            r#"{"role":"assistant","reasoning_content":"why"}"#,
+            r#"{"role":"assistant","reasoning":"why"}"#,
+            r#"{"role":"assistant","reasoning_content":"","reasoning":"why"}"#,
+            r#"{"role":"assistant","reasoning_content":"why","reasoning":""}"#,
+            r#"{"role":"assistant","reasoning_content":null,"reasoning":"why"}"#,
+            r#"{"role":"assistant","reasoning_content":"why","reasoning":null}"#,
+            r#"{"role":"assistant","reasoning_content":"","reasoning":""}"#,
+            r#"{"role":"assistant","reasoning_content":null,"reasoning":null,"tools":null}"#,
+            r#"{"reasoning_content":"why","tools":{"k":1},"zz":2,"role":"assistant","content":"a"}"#,
         ];
         let bad = [
             r#"{"role":"nobody","content":"x"}"#,
@@ -1385,6 +1508,35 @@ mod tests {
             r#"{"role":"assistant","tool_calls":[],"tool_calls":[]}"#,
             r#"{"tool_calls":5,"role":"assistant"}"#,
             r#"{"tool_calls":[7],"role":"assistant"}"#,
+            r#"{"role":"system","content":"x","tools":1,"tools":2}"#,
+            r#"{"role":"user","content":"x","tools":1,"tools":2}"#,
+            r#"{"role":"user","content":"x","tools":null,"tools":1}"#,
+            r#"{"role":"developer","content":"x","tools":1,"tools":2}"#,
+            r#"{"role":"assistant","tools":1,"tools":2}"#,
+            r#"{"role":"assistant","reasoning_content":"a","reasoning_content":"a"}"#,
+            r#"{"role":"assistant","reasoning_content":null,"reasoning_content":"a"}"#,
+            r#"{"role":"assistant","reasoning":"a","reasoning":"a"}"#,
+            r#"{"role":"assistant","reasoning_content":5}"#,
+            r#"{"role":"assistant","reasoning":5}"#,
+            r#"{"role":"user","content":"x","zz":"\udc00"}"#,
+            r#"{"role":"system","content":"x","zz":"\udc00"}"#,
+            r#"{"role":"assistant","content":"x","zz":"\udc00"}"#,
+            r#"["system","x"]"#,
+            r#"["system","hi",null]"#,
+            r#"["system","hi",null,null]"#,
+            r#"["system","",null,[{"type":"function","function":{"name":"f"}}]]"#,
+            r#"["user","hi",null,null]"#,
+            r#"["assistant","x"]"#,
+            r#"["assistant","hi",null,null,null,null]"#,
+            r#"["assistant","hi",null,null,null,null,null,null,null,null]"#,
+            r#"["developer","x"]"#,
+            r#"["developer","hi",null]"#,
+            r#"["developer","hi",null,null]"#,
+            r#"{"role":"assistant","content":"a","content":"b"}"#,
+            r#"{"role":"assistant","refusal":"a","refusal":null}"#,
+            r#"{"name":"a","role":"assistant","name":"b"}"#,
+            r#"{"role":"assistant","audio":{"id":"a"},"audio":{"id":"b"}}"#,
+            r#"{"function_call":{"name":"f","arguments":"{}"},"role":"assistant","function_call":null}"#,
         ];
         let read = |message: &str, direct_road: bool| {
             let body = format!(
@@ -1416,6 +1568,65 @@ mod tests {
             assert_eq!(direct.is_ok(), derived.is_ok(), "{message}");
         }
         assert!(misplaced.is_empty(), "in the wrong list: {misplaced:#?}");
+    }
+
+    #[tokio::test]
+    async fn chat_via_array_forms_are_refused_as_the_derive_refuses_them() {
+        use axum::{body::Body, extract::FromRequest, http::Request};
+
+        use crate::validated::ValidatedJson;
+
+        let array_messages = [
+            r#"["system","hi",null]"#,
+            r#"["system","hi",null,null]"#,
+            r#"["system","",null,[{"type":"function","function":{"name":"f"}}]]"#,
+            r#"["user","hi",null,null]"#,
+            r#"["developer","hi",null]"#,
+            r#"["developer","hi",null,null]"#,
+            r#"["assistant","hi",null,null,null,null]"#,
+            r#"["assistant","hi",null,null,null,null,null,null,null,null]"#,
+        ];
+
+        let extract = |body: String, content_type: &'static str| async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .expect("request builds");
+            match ValidatedJson::<ChatCompletionRequest>::from_request(request, &()).await {
+                Ok(_) => Ok(()),
+                Err(response) => {
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .expect("error body reads");
+                    Err((status, bytes.to_vec()))
+                }
+            }
+        };
+
+        for message in array_messages {
+            let body = format!(r#"{{"model":"m","messages":[{message}]}}"#);
+            assert!(
+                serde_json::from_str::<ChatCompletionRequest>(&body).is_err(),
+                "derived ChatMessage should refuse {message}"
+            );
+            assert!(
+                direct::<ChatCompletionRequest, _>(|| {
+                    serde_json::from_str::<ChatCompletionRequest>(&body)
+                })
+                .is_err(),
+                "direct road should refuse {message}"
+            );
+            let via_direct = extract(body.clone(), "application/json").await;
+            let via_stock = extract(body.clone(), "application/problem+json").await;
+            assert!(via_stock.is_err(), "stock road should refuse {message}");
+            assert_eq!(
+                via_direct, via_stock,
+                "entry-check refusal differs: {message}"
+            );
+        }
     }
 
     crate::kind_read::by_kind! {
