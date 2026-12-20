@@ -1,5 +1,5 @@
 {
-  "recorded_from": "4ba2a6431357be5411a2383cdc4916b41471d722",
+  "recorded_from": "beb90858007f246ae9462bd7c41be89f7c678db9",
   "policy": "pair-select",
   "rows": [
     {
@@ -96,12 +96,12 @@
             [
               1,
               1,
-              2958
+              3015
             ],
             [
               1,
               2,
-              3042
+              2985
             ]
           ]
         }
@@ -353,12 +353,12 @@
             [
               1,
               1,
-              3003
+              3019
             ],
             [
               1,
               2,
-              2997
+              2981
             ]
           ]
         }
@@ -662,12 +662,12 @@
             [
               0,
               0,
-              2981
+              2928
             ],
             [
               0,
               2,
-              3019
+              3072
             ]
           ]
         }
@@ -1011,12 +1011,12 @@
             [
               0,
               0,
-              2989
+              2975
             ],
             [
               0,
               2,
-              3011
+              3025
             ]
           ]
         }
@@ -1116,12 +1116,12 @@
             [
               0,
               0,
-              2998
+              2996
             ],
             [
               1,
               1,
-              3002
+              3004
             ]
           ]
         }
@@ -1169,17 +1169,17 @@
             [
               0,
               2,
-              2981
+              3010
             ],
             [
               1,
               1,
-              1489
+              1524
             ],
             [
               1,
               2,
-              1530
+              1466
             ]
           ]
         }
@@ -1190,6 +1190,7 @@
       "prefill_policy": "power_of_two:least_requests",
       "decode_policy": "power_of_two:least_requests",
       "shed": false,
+      "wire": "grpc",
       "prefills": [
         {
           "in_flight": 0,
@@ -1254,6 +1255,7 @@
       "prefill_policy": "power_of_two:least_requests",
       "decode_policy": "power_of_two:least_requests",
       "shed": false,
+      "wire": "grpc",
       "prefills": [
         {
           "in_flight": 0,
@@ -1318,6 +1320,7 @@
       "prefill_policy": "power_of_two:least_requests",
       "decode_policy": "random",
       "shed": false,
+      "wire": "grpc",
       "prefills": [
         {
           "in_flight": 0,
@@ -1378,6 +1381,7 @@
       "prefill_policy": "power_of_two:least_requests",
       "decode_policy": "random",
       "shed": false,
+      "wire": "grpc",
       "prefills": [
         {
           "in_flight": 4,
