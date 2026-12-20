@@ -1243,7 +1243,8 @@ fn a_sampled_best_clamps_its_sample_to_one_through_max_sample() {
     assert_eq!(SampledBest::new(u32::MAX).needs().sample, MAX_SAMPLE);
 
     let max = MAX_SAMPLE as usize;
-    let pool: Vec<Candidate> = (0..401u32).map(|i| candidate(i, 0)).collect();
+    let wide_sample = 3 * MAX_SAMPLE;
+    let pool: Vec<Candidate> = (0..2 * wide_sample + 1).map(|i| candidate(i, 0)).collect();
     let request = RequestFacts {
         seed: 9,
         ..RequestFacts::default()
@@ -1277,7 +1278,7 @@ fn a_sampled_best_clamps_its_sample_to_one_through_max_sample() {
     once.dedup();
     assert_eq!(once.len(), got.1.len());
 
-    let wide = SampledBest::new(200);
+    let wide = SampledBest::new(wide_sample);
     let wide_got = run(&wide, pool.len(), &mut |_| true);
     let wide_want = run(&capped, pool.len(), &mut |_| true);
     assert!(wide_got.0);
