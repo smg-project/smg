@@ -1,16 +1,7 @@
-//! On gRPC, `PdWire::mismatch` separates different known runtimes. An unknown runtime
-//! can pair with any runtime, subject to transport compatibility.
-//!
-//! If any eligible prefill has an open partner on its own known runtime, `pair_pass`
-//! considers only such prefills, with no preference between known runtimes. Only those
-//! prefills face any admission bound, and the decode must share the pick's runtime.
-//! Otherwise each eligible prefill can use any of its open partners.
-//! The least-loaded default ignores this preference.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib classic_pair_select_rows::classic_pair_runtime_rows -- --ignored --nocapture
-//! ```
+//! On gRPC an unknown runtime pairs with any runtime; prefills with an open partner on their own
+//! known runtime are preferred, except by the least-loaded default. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! classic_pair_select_rows::classic_pair_runtime_rows -- --ignored --nocapture`.
 
 use super::{member, write, Cell, Member, Row, State};
 
@@ -60,7 +51,6 @@ fn rows() -> Vec<Row> {
             busier,
         )
         .sequence(2),
-        // The route waits for the known pair even though the other prefill has room.
         mixed(
             "runtime-the-known-prefill-at-its-bound-keeps-the-request",
             false,
@@ -90,7 +80,6 @@ fn rows() -> Vec<Row> {
             [(0, Free), (0, Down)],
         )
         .sequence(2),
-        // With all decodes overloaded, runtime outranks load unless shedding blocks the pool.
         mixed(
             "runtime-every-decode-over-keeps-the-known-pair",
             false,

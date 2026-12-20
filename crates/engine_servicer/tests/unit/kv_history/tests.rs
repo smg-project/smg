@@ -63,7 +63,6 @@ fn evicts_by_count_and_by_bytes_keeping_the_window_contiguous() {
         (history.oldest(), history.newest(), history.len()),
         (Some(3), Some(5), 3)
     );
-    // Cursor 2 wants 3, the oldest kept; cursor 1 wants 2, gone.
     assert_eq!(seqs(&history.after(2).unwrap()), vec![3, 4, 5]);
     assert_eq!(history.after(1), Err(Window::Behind { oldest: 3 }));
 
@@ -93,7 +92,6 @@ fn holes_keep_their_slot_and_are_skipped_on_resume() {
         !history.complete_from_start(),
         "a hole means a batch is missing"
     );
-    // Evicting the holes restores completeness-from-start? No: the start moved.
     let mut small = History::new(2, usize::MAX);
     small.push(0, EncodedBatch::new(&batch(0, 1)));
     small.push_lost(1);
@@ -128,11 +126,9 @@ fn a_run_of_lost_sequences_keeps_only_what_the_window_would() {
     assert_eq!((history.oldest(), history.newest()), (Some(6), Some(9)));
     assert_eq!((history.len(), history.holes()), (4, 4));
     history.push(10, EncodedBatch::new(&batch(10, 1)));
-    // The batch evicts the oldest hole: the window is 7..=10.
     assert_eq!(history.after(5), Err(Window::Behind { oldest: 7 }));
     assert_eq!(seqs(&history.after(6).unwrap()), vec![10]);
     assert!(!history.complete_from_start());
-    // A short run after batches stays contiguous with them.
     let mut short = History::new(10, usize::MAX);
     short.push(0, EncodedBatch::new(&batch(0, 1)));
     short.push_lost_range(1, 3);

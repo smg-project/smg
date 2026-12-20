@@ -1,18 +1,3 @@
-//! Handler-side preemption integration.
-//!
-//! `priority_admission_middleware` inserts the admission cancel token into
-//! request extensions. Long-running handlers opt into preemption by taking a
-//! `PreemptionGuard` extractor and running their upstream work through
-//! [`PreemptionGuard::guard`], which races the work against the token: if the
-//! request is preempted before the response is produced, the work future is
-//! dropped (cancelling the upstream call) and a `Preempted` response is
-//! returned instead.
-//!
-//! Once a streaming response has been produced, preemption is handled by the
-//! response body wrapper (see `middleware/edge_body.rs`), not here — so `guard`
-//! only needs to cover the pre-response window, which is exactly the pre-TTFT
-//! window a preemption victim sits in.
-
 use std::{
     convert::Infallible,
     future::Future,
@@ -30,11 +15,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::SchedulerError;
 
-/// Infallible extractor for the per-request preemption token. In priority
-/// mode the admission middleware inserts the token; in legacy mode it is
-/// absent and the guard holds none, so wrapped handlers run their work as
-/// they would unguarded. (A fresh token in its place was one allocation per
-/// request that nothing could ever cancel.)
+/// Infallible extractor for the per-request preemption token.
 #[derive(Clone, Default)]
 pub struct PreemptionGuard(Option<CancellationToken>);
 
@@ -50,17 +31,12 @@ where
 }
 
 impl PreemptionGuard {
-    /// The request's token where the admission layer put one; none otherwise
-    /// (legacy admission). What the extractor reads, for a layer that holds
-    /// the request itself.
+    /// Takes the preemption token the admission layer put in `extensions`, if any.
     pub fn from_extensions(extensions: &Extensions) -> Self {
         Self(extensions.get::<CancellationToken>().cloned())
     }
 
-    /// Run `fut`, returning its response — unless the request is preempted
-    /// first, in which case `fut` is dropped (cancelling the upstream call)
-    /// and a `Preempted` response is returned. Not an `async fn`, whose
-    /// future would hold `fut` twice: the argument and the copy it polls.
+    /// Not an `async fn`, whose future would hold `fut` twice: the argument and the copy it polls.
     pub fn guard<F>(self, fut: F) -> impl Future<Output = Response>
     where
         F: Future<Output = Response>,
@@ -73,7 +49,6 @@ impl PreemptionGuard {
 }
 
 pin_project! {
-    /// [`PreemptionGuard::guard`]'s future: the work, polled in place beside the token's wait.
     struct Guarded<F> {
         #[pin]
         work: Option<F>,
@@ -98,7 +73,6 @@ where
             .is_some_and(|cancelled| cancelled.poll(cx).is_ready());
         match this.work.as_mut().as_pin_mut() {
             Some(work) if !preempted => work.poll(cx),
-            // Preempted, now or at an earlier poll: the work is dropped before the answer.
             _ => {
                 this.work.set(None);
                 Poll::Ready(SchedulerError::Preempted.into_response())

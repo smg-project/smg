@@ -1,5 +1,3 @@
-//! A lease can leave its queue place behind until it reaches the front. Held leases have no place.
-
 use std::time::{Duration, Instant};
 
 use super::{Key, Remembered, Tables, AGED_AN_END};
@@ -51,7 +49,6 @@ fn single(key: Key, now: Instant) -> Sides {
     }
 }
 
-/// Returns whether this lease took the first place in the queue.
 fn keep(table: &mut Remembered, id: u64, ended: Instant) -> bool {
     let key = key(1, id);
     table.keep(key, single(key, ended), false, (false, 0), ended)
@@ -132,12 +129,10 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
     }
     let other = key(2, 9);
     table.keep(other, single(other, t0), true, (true, 7), t0);
-    // A dispatch takes the lease out, with what its filing said.
     let taken = table.take(&key(1, 1)).expect("remembered");
     assert_eq!((taken.sides, taken.keyed), (single(key(1, 1), t0), false));
     assert_eq!((taken.canary, taken.prefill_row), (false, 0));
     assert!(!remembers(&mut table, 1, t0), "taken once");
-    // A release or an end forgets it.
     table.forget(&key(1, 2));
     assert!(!remembers(&mut table, 2, t0));
     table.forget_gateways(&[GatewayId(1)]);
@@ -164,7 +159,6 @@ fn a_lease_kept_again_under_its_key_outlives_the_place_of_its_first_end() {
     assert_eq!(table.held(), (0, 0));
 }
 
-/// Taking the last held lease frees both tables only if no queue places remain.
 #[cfg(feature = "controller")]
 #[test]
 fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {

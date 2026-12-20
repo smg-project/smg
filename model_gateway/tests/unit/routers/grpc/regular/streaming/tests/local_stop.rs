@@ -1,20 +1,6 @@
-//! A stop the gateway fires itself (a stop string or stop token id matched in
-//! the gateway) ends the client's stream and, when the engine did not see it,
-//! the engine's request: the next engine message after the stop decides. The
-//! choice's Complete means the engine ended it on that step (an EOS id, a stop
-//! the request also gave it): the stream is read to its end as always and the
-//! Complete's counts are the usage. A chunk means the engine is generating
-//! past the stop: the stream is not read further, and it is released
-//! un-marked, which is the abort path a client disconnect takes, so an engine
-//! that would have run to `max_tokens` for nobody gives its slot back within a
-//! step. The client's semantics stay: finish "stop" with the matched stop, and
-//! the usage through the stop's step with the counts of that chunk. Proven on
-//! scripted frames whose Complete is held behind a gate that never opens (a
-//! stream read past the tail would wait on it), on the mock worker crate's
-//! engine over gRPC (its batch empties long before its tail would have ended)
-//! and on a mock engine over the ZMQ link (the abort frame arrives before the
-//! engine's script runs out; none comes for a stop the engine ended the
-//! request on).
+//! A stop the gateway fires itself ends the client's stream; the next engine message decides the
+//! engine's request: a Complete is read to its end, a chunk means the request is released
+//! un-marked (abort path).
 
 use std::{
     sync::Arc,
@@ -52,8 +38,6 @@ use crate::routers::{
     },
 };
 
-/// A chunk of `text` (one token per character) that carries the prompt count
-/// every engine chunk carries.
 fn counted_chunk(index: u32, text: &str, prompt_tokens: u32) -> vllm::GenerateResponse {
     let token_ids: Vec<_> = text.chars().map(u32::from).collect();
     vllm::GenerateResponse {
@@ -69,7 +53,6 @@ fn counted_chunk(index: u32, text: &str, prompt_tokens: u32) -> vllm::GenerateRe
     }
 }
 
-/// A single-choice chat spec that asks for the usage chunk.
 fn single_choice_spec() -> ChatResponseSpec {
     let mut spec = chat_spec(false);
     spec.symphony = Assignment::plain();
@@ -79,7 +62,6 @@ fn single_choice_spec() -> ChatResponseSpec {
     spec
 }
 
-/// The stop params of a request with the stop string `stop`.
 fn stop_string(stop: &str) -> (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool) {
     (
         Some(StringOrArray::String(stop.to_string())),
@@ -110,11 +92,8 @@ fn usage(events: &[Value]) -> Value {
         .expect("the usage chunk")
 }
 
-/// A single-choice stream that streams on past the local stop (`ab`, `cSTOPd`,
-/// then `zzzz`: a stop the engine did not see); the rest of its tail and its
-/// Complete wait behind the returned gate, and a read past the tail's first
-/// chunk would wait with them. Each chunk ahead of the gate states four of
-/// its seven prompt tokens as its engine's cache hit.
+/// The tail behind the gate comes only once the returned sender sends or drops: a read past the
+/// stop waits on it, so hold the sender until the read has ended.
 async fn stream_past_a_local_stop() -> (oneshot::Sender<()>, ProtoStream, JoinHandle<()>) {
     let (gate_tx, gate) = oneshot::channel::<()>();
     let ahead = ["ab", "cSTOPd", "zzzz"].map(|text| {
@@ -165,18 +144,11 @@ async fn a_local_stop_ends_the_chat_read_and_the_engine_request() {
         .find(|event| event["choices"][0]["finish_reason"] == "stop")
         .unwrap();
     assert_eq!(finish["choices"][0]["matched_stop"], "STOP");
-    // The usage is the choice's through the step the stop matched in, with
-    // that chunk's prompt count: what the engine's own server reports; the
-    // tail chunk read before the abort is nobody's usage.
     let usage = usage(&events);
     assert_eq!(usage["prompt_tokens"], 7);
     assert_eq!(usage["completion_tokens"], 8, "{usage}");
 }
 
-/// The gateway's entry copies nothing of a request's stop rules: the stream
-/// reads them from the spec it borrows when it opens, and builds them there
-/// once. So the entry allocates the same for a request with stop strings and
-/// stop ids as for one with none, and the stream still stops at the string.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -191,7 +163,6 @@ fn the_chat_entry_copies_no_stop_rule_and_the_stream_stops_by_the_spec() {
         .build()
         .expect("a runtime");
     let processor = Arc::new(processor());
-    // The bytes the entry allocates for one request, its body not yet polled.
     let entry = |spec: ChatResponseSpec| {
         let (gate_tx, stream, server) = runtime.block_on(stream_past_a_local_stop());
         let dispatch = dispatch();
@@ -224,7 +195,6 @@ fn the_chat_entry_copies_no_stop_rule_and_the_stream_stops_by_the_spec() {
     ]));
     with_rules.stop_token_ids = Some(vec![900_001]);
 
-    // The first request pays for what is built lazily.
     let (_, warm, warm_gate, warm_server) = entry(single_choice_spec());
     drop((warm, warm_gate));
     warm_server.abort();
@@ -264,14 +234,6 @@ fn the_chat_entry_copies_no_stop_rule_and_the_stream_stops_by_the_spec() {
     );
 }
 
-/// A stop the gateway hits with the engine streaming on leaves a whole
-/// answer. The reader lets the engine go there, and Grand Central hears
-/// one good end, the worker's 200, though the stream is dropped before its
-/// own end. That end states this reader's two counts: the output of the
-/// usage its client is told, and the prompt whole, which is that usage's
-/// own where its provider bills every prompt token. The tail chunk that
-/// passed ahead of the abort is in neither. Behind the two it states the
-/// cached part of that prompt, as the chunk the stop matched in states it.
 #[tokio::test]
 async fn a_local_stop_is_heard_as_the_workers_good_end() {
     let (heard, guard, end) = heard_request();
@@ -310,9 +272,6 @@ async fn a_local_stop_is_heard_as_the_workers_good_end() {
     );
 }
 
-/// The completion read lets the engine go at the gateway's stop as the chat
-/// read does, and Grand Central hears the same good end, behind the two
-/// counts of the unit's outcome and the cached part its chunks state.
 #[tokio::test]
 async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
     let request: openai_protocol::completion::CompletionRequest = serde_json::from_value(json!({
@@ -358,11 +317,6 @@ async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
     );
 }
 
-/// The messages read lets the engine go at the gateway's stop too, and
-/// Grand Central hears the same good end, behind this reader's two
-/// counts: the output of the message's final usage, and the prompt whole,
-/// which that usage states as its input tokens with its cache hit apart.
-/// The end states that hit as the prompt's cached part.
 #[tokio::test]
 async fn a_messages_local_stop_is_heard_as_the_workers_good_end() {
     let (heard, guard, end) = heard_request();
@@ -410,10 +364,6 @@ async fn a_messages_local_stop_is_heard_as_the_workers_good_end() {
 
 #[tokio::test]
 async fn a_batched_request_is_aborted_only_when_every_choice_has_closed() {
-    // Choice 0 stops locally on its second chunk while choice 1 goes on: its
-    // later chunks (the engine streaming past a stop it did not see) are
-    // ignored, not the stream. Choice 1's Complete closes the request; the
-    // frames behind the gate are the rest of choice 0's tail, never read.
     let (gate_tx, gate) = oneshot::channel::<()>();
     let (stream, server) = gated_stream(
         vec![
@@ -456,22 +406,16 @@ async fn a_batched_request_is_aborted_only_when_every_choice_has_closed() {
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(chat_text(&events, 0, "content"), "abc");
     assert_eq!(chat_text(&events, 1, "content"), "xyz");
-    // The finish chunks go out in choice order, whatever order the choices
-    // closed in (choice 0 stopped before choice 1 completed here).
     assert_eq!(
         finish_reasons(&events),
         [(0, "stop".to_string()), (1, "length".to_string())],
         "{events:?}"
     );
-    // Choice 0 counts through its stop's step (2 + 5), choice 1 its three
-    // tokens; the ignored "tail" chunk is nobody's usage.
     let usage = usage(&events);
     assert_eq!(usage["prompt_tokens"], 7);
     assert_eq!(usage["completion_tokens"], 10, "{usage}");
 }
 
-/// An engine message for a choice the request did not ask for ends the read
-/// as a decoding failure: the stream keeps one entry per expected choice.
 #[tokio::test]
 async fn a_choice_index_past_the_expected_choices_is_a_decoding_failure() {
     let (gate_tx, gate) = oneshot::channel::<()>();
@@ -548,7 +492,6 @@ async fn a_local_stop_ends_the_completion_read_and_the_engine_request() {
         .filter_map(|event| event["choices"][0]["finish_reason"].as_str())
         .collect();
     assert_eq!(finishes, ["stop"], "{events:?}");
-    // The stop settled the choice's usage as a Complete would have.
     assert!(outcome.saw_complete);
     assert_eq!(outcome.prompt_tokens, 7);
     assert_eq!(outcome.completion_tokens, 8);
@@ -558,8 +501,6 @@ async fn a_local_stop_ends_the_completion_read_and_the_engine_request() {
 async fn a_local_stop_ends_the_messages_read_and_the_engine_request() {
     let (gate_tx, stream, server) = stream_past_a_local_stop().await;
     let (tx, rx) = sse_channel();
-    // The spec carries the rendered prompt's count, as request building
-    // sets it: the seven tokens the engine below counts.
     let mut spec = messages_spec(false);
     spec.prompt_tokens = 7;
     let result = timeout(
@@ -586,8 +527,6 @@ async fn a_local_stop_ends_the_messages_read_and_the_engine_request() {
         .filter_map(|event| event["delta"]["text"].as_str())
         .collect();
     assert_eq!(text, "abc");
-    // The start reports the rendered prompt's count before the engine has
-    // said anything, and no output yet.
     let start = events
         .iter()
         .find(|event| event["type"] == "message_start")
@@ -600,16 +539,11 @@ async fn a_local_stop_ends_the_messages_read_and_the_engine_request() {
         .expect("message_delta");
     assert_eq!(final_delta["delta"]["stop_reason"], "stop_sequence");
     assert_eq!(final_delta["delta"]["stop_sequence"], "STOP");
-    // The input count is the chunk's, as settled as a Complete's, less the
-    // chunk's cache hit, which the usage states apart.
     assert_eq!(final_delta["usage"]["input_tokens"], 3, "{final_delta}");
     assert_eq!(final_delta["usage"]["cache_read_input_tokens"], 4);
     assert_eq!(final_delta["usage"]["output_tokens"], 8, "{final_delta}");
 }
 
-/// The mock worker crate's engine on a loopback port, one decode step every
-/// `step_ms`: a request is generated token by token until its `max_tokens`
-/// or an `Abort` takes it out of the batch.
 #[expect(
     clippy::disallowed_methods,
     reason = "bounded test fixture; server task is explicitly aborted"
@@ -639,14 +573,11 @@ async fn mock_engine_worker(step_ms: f64) -> (String, JoinHandle<()>) {
         },
         ..mock_worker::config::Config::default()
     });
-    // A port an earlier test's engine served on keeps that engine's
-    // overrides; this engine starts from fresh ones.
     mock_worker::overrides::fresh_for_port(port);
     let server = tokio::spawn(mock_worker::grpc::serve_with_listener(config, listener));
     (format!("http://127.0.0.1:{port}"), server)
 }
 
-/// A streamed generation of `max_new` tokens for the engine's request `id`.
 fn engine_request(id: &str, max_new: u32) -> tokenspeed_proto::GenerateRequest {
     tokenspeed_proto::GenerateRequest {
         request_id: id.to_string(),
@@ -663,7 +594,6 @@ fn engine_request(id: &str, max_new: u32) -> tokenspeed_proto::GenerateRequest {
     }
 }
 
-/// The engine's batch as its `GetLoads` reports it.
 async fn running_requests(client: &TokenSpeedSchedulerClient) -> i32 {
     let loads = client.get_loads(Vec::new()).await.expect("loads");
     loads
@@ -677,9 +607,8 @@ async fn running_requests(client: &TokenSpeedSchedulerClient) -> i32 {
 async fn the_engine_is_aborted_at_the_local_stop_over_grpc() {
     const STEP_MS: f64 = 50.0;
     const MAX_TOKENS: u32 = 1000;
-    // Each wait below takes a quarter of the generation's tail, `STEP_MS * MAX_TOKENS` (50 s).
-    // The engine sleeps every step, so a wait that ends inside the tail was the stop's at any
-    // load.
+    // Each wait below takes a quarter of the generation's tail, `STEP_MS * MAX_TOKENS` (50 s). The
+    // engine sleeps every step, so a wait that ends inside the tail was the stop's at any load.
     let tail = Duration::from_millis((STEP_MS * f64::from(MAX_TOKENS)) as u64);
     let (url, server) = mock_engine_worker(STEP_MS).await;
     let client = TokenSpeedSchedulerClient::connect(&url)
@@ -723,7 +652,6 @@ async fn the_engine_is_aborted_at_the_local_stop_over_grpc() {
     )
     .await
     .expect("the stream ends at the stop, not at the tail");
-    // The engine's batch empties once the abort reaches it.
     let idle_after = Instant::now();
     let mut running = running_requests(&client).await;
     while running > 0 && idle_after.elapsed() < tail / 4 {
@@ -747,7 +675,6 @@ async fn the_engine_is_aborted_at_the_local_stop_over_grpc() {
     assert_eq!(running, 0, "the engine still holds the request");
 }
 
-/// One engine step's output: `token_ids` for `request_id`, not finished.
 fn engine_step(request_id: &str, token_ids: Vec<u32>) -> EngineCoreOutputs {
     EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
@@ -760,8 +687,6 @@ fn engine_step(request_id: &str, token_ids: Vec<u32>) -> EngineCoreOutputs {
     })
 }
 
-/// A ZMQ engine client and the mock engine it is linked to over ipc sockets
-/// in a fresh temp dir; the dir handle keeps the sockets' paths alive.
 async fn connected_zmq_pair() -> (tempfile::TempDir, ZmqEngineClient, MockEngine) {
     let base = tempfile::tempdir().unwrap();
     let ep = |name: &str| format!("ipc://{}", base.path().join(name).display());
@@ -817,10 +742,6 @@ async fn the_engine_is_aborted_at_the_local_stop_over_the_zmq_link() {
         .await
         .expect("generation");
 
-    // The engine: one token per step, "abSTOPxyz..." (the stop completes on
-    // the sixth), until the gateway's abort frame arrives; the tokens sent
-    // after the stop's are the tail it generated for nobody, and the script
-    // has ten of them.
     const SCRIPT: &str = "abSTOPxyzwvutsrq";
     const AFTER_STOP: u32 = (SCRIPT.len() - "abSTOP".len()) as u32;
     let engine_task = tokio::spawn(async move {
@@ -879,19 +800,14 @@ async fn the_engine_is_aborted_at_the_local_stop_over_the_zmq_link() {
         .expect("the engine task ends")
         .expect("the engine task")
         .expect("the abort frame reached the engine");
-    // The frame came before the script ran out (a loaded runner's scheduler
-    // decides how many steps that takes, so the bound is the script's, not a
-    // step's).
+    // The frame came before the script ran out; a loaded runner decides how many steps that takes,
+    // so the bound is the script's, not a step's.
     assert!(
         sent_after_stop < AFTER_STOP,
         "the abort arrived {sent_after_stop} steps after the stop"
     );
 }
 
-/// The frames of a choice the engine ends on the step the gateway's stop
-/// matches in (the EOS id `$` in the last chunk, as an engine sends it), its
-/// Complete right behind them with a prompt count of its own, to tell its
-/// usage from the chunks'.
 fn ended_on_the_stop(prompt_of_complete: u32) -> Vec<vllm::GenerateResponse> {
     vec![
         counted_chunk(0, "ab", 7),
@@ -900,16 +816,10 @@ fn ended_on_the_stop(prompt_of_complete: u32) -> Vec<vllm::GenerateResponse> {
     ]
 }
 
-/// The stop params of a request without stops of its own: the tokenizer's
-/// EOS ids are the decoder's stops.
 fn no_stops() -> (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool) {
     (None, None, false, false, false)
 }
 
-/// A stop the engine saw as well (its EOS id here) ends the choice on the
-/// step it matches in: the engine's Complete is the next message, the stream
-/// is read to its end as always, nothing is aborted, and the Complete's counts
-/// are the usage.
 #[tokio::test]
 async fn a_stop_the_engine_ends_the_chat_choice_on_is_read_to_the_engines_end() {
     let (stream, server) = scripted_stream(ended_on_the_stop(9), "0").await;
@@ -938,8 +848,6 @@ async fn a_stop_the_engine_ends_the_chat_choice_on_is_read_to_the_engines_end() 
         [(0, "stop".to_string())],
         "{events:?}"
     );
-    // The Complete was read: its prompt count is the usage's, not the chunk's;
-    // the output count has the EOS token in it, as the engine counts it.
     let usage = usage(&events);
     assert_eq!(usage["prompt_tokens"], 9, "{usage}");
     assert_eq!(usage["completion_tokens"], 4, "{usage}");
@@ -984,8 +892,6 @@ async fn a_stop_the_engine_ends_the_completion_choice_on_is_read_to_the_engines_
         .filter_map(|event| event["choices"][0]["finish_reason"].as_str())
         .collect();
     assert_eq!(finishes, ["stop"], "{events:?}");
-    // The Complete was read: its prompt count is the unit's, not the chunk's;
-    // the output count has the EOS token in it, as the engine counts it.
     assert!(outcome.saw_complete);
     assert_eq!(outcome.prompt_tokens, 9);
     assert_eq!(outcome.completion_tokens, 4);
@@ -1022,15 +928,10 @@ async fn a_stop_the_engine_ends_the_message_on_is_read_to_the_engines_end() {
         .iter()
         .find(|event| event["type"] == "message_delta")
         .expect("message_delta");
-    // The Complete was read: its input count is the message's, not the
-    // chunk's; the output count has the EOS token in it, as the engine
-    // counts it.
     assert_eq!(final_delta["usage"]["input_tokens"], 9, "{final_delta}");
     assert_eq!(final_delta["usage"]["output_tokens"], 4, "{final_delta}");
 }
 
-/// The engine's finishing step: `token_ids` for `request_id`, ended on the
-/// stop id among them, as an engine ends a request on a stop it was given.
 fn finished_step(request_id: &str, token_ids: Vec<u32>, stop_id: u32) -> EngineCoreOutputs {
     EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
@@ -1045,9 +946,6 @@ fn finished_step(request_id: &str, token_ids: Vec<u32>, stop_id: u32) -> EngineC
     })
 }
 
-/// A stop id the request gave the engine as well ends the request on the
-/// engine's side on the step it matches in: the Complete follows the chunk,
-/// the stream ends on its own, and no abort frame goes to the engine.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -1076,8 +974,6 @@ async fn the_zmq_link_sends_no_abort_for_a_stop_the_engine_ends_the_request_on()
         .await
         .expect("generation");
 
-    // The engine: "ab", then the stop id as its finishing step; then it
-    // listens for an abort frame that must not come.
     let engine_task = tokio::spawn(async move {
         let (mut input, mut output) = engine.split();
         let request = match input.recv().await.expect("the request") {
@@ -1135,11 +1031,6 @@ async fn the_zmq_link_sends_no_abort_for_a_stop_the_engine_ends_the_request_on()
     );
 }
 
-/// A long stream over the ZMQ link reaches the client whole and in order: the
-/// engine sends one token a step for 512 steps, each a different character,
-/// and then its finishing step; every token's text stands in the content in
-/// the order the engine sent it, the choice ends once, and the usage counts
-/// every token of the stream.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -1169,10 +1060,6 @@ async fn a_long_stream_over_the_zmq_link_arrives_whole_and_in_order() {
         .await
         .expect("generation");
 
-    // The engine: one character a step and no character twice, so that a
-    // step out of its place shows in the text wherever it lands; then the
-    // stop id as its finishing step; it keeps the link up until the reader
-    // has the whole stream.
     let script: String = (0x100..).filter_map(char::from_u32).take(STEPS).collect();
     let sent = script.clone();
     let (read_tx, read_rx) = oneshot::channel::<()>();
@@ -1200,8 +1087,6 @@ async fn a_long_stream_over_the_zmq_link_arrives_whole_and_in_order() {
             .expect("the reader says when it has the stream");
     });
 
-    // The events are read while the stream runs: the channel holds fewer
-    // than the stream sends.
     let (tx, rx) = sse_channel();
     let (result, events) = tokio::join!(
         async move {

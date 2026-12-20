@@ -1,8 +1,3 @@
-//! For the operator's health view, the holder keeps a word beside each object recording
-//! when this replica observed its status. Decisions never read it. Neither the store
-//! nor its journal keeps it. [`Since::follow`], [`Since::anew`] and `Since::of` state the
-//! dating rules.
-
 #[cfg(any(test, feature = "controller"))]
 use std::time::Duration;
 use std::{
@@ -33,23 +28,19 @@ impl Since {
         Self(AtomicU64::new(word(status, at)))
     }
 
-    /// After a status write, sample the status and time under the object's mutation lock
-    /// so the timestamp cannot precede the move. An unchanged status keeps its time,
-    /// including a move rolled back to the recorded status.
+    /// Sample the status and time under the object's mutation lock so the timestamp cannot precede
+    /// the move; an unchanged status keeps its time.
     pub(super) fn follow(&self, status: ObjectStatus, at: Instant) {
         if self.0.load(Acquire) >> STATUS != code(status) {
             self.anew(status, at);
         }
     }
 
-    /// After a whole cut, sample each row as in [`Self::follow`] and reset its time
-    /// even on a match. This replica may have missed a change and its reversal.
+    /// Reset the time even on a match: this replica may have missed a change and its reversal.
     pub(super) fn anew(&self, status: ObjectStatus, at: Instant) {
         self.0.store(word(status, at), Release);
     }
 
-    /// Pass the object's current status. A mismatch may mean a move is underway or a writer
-    /// bypassed the holder. Return no time then or on overflow, to avoid overstating the age.
     #[cfg(any(test, feature = "controller"))]
     pub(super) fn of(&self, status: ObjectStatus) -> Option<Instant> {
         let word = self.0.load(Acquire);
@@ -63,7 +54,6 @@ fn base() -> Instant {
     *BASE.get_or_init(Instant::now)
 }
 
-/// A status in a word's high bits. No status reads zero.
 const fn code(status: ObjectStatus) -> u64 {
     match status {
         ObjectStatus::Pending => 1,
@@ -74,7 +64,6 @@ const fn code(status: ObjectStatus) -> u64 {
     }
 }
 
-/// The first word initializes the base, so earlier samples read back at that instant.
 fn word(status: ObjectStatus, at: Instant) -> u64 {
     let nanos = at.saturating_duration_since(base()).as_nanos();
     let nanos = u64::try_from(nanos).unwrap_or(INSTANT).min(INSTANT);

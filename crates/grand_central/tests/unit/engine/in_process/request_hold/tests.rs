@@ -1,8 +1,3 @@
-//! Keep at most one held answer per attempt. Immediately release tickets no hold accepts.
-//! Dropping a hold releases its ticket, including an unused turn. Dropping an unfinished
-//! wait releases its ticket even before the first poll. A full queue sheds the next
-//! request needing a ticket.
-
 use std::{sync::Arc, time::Instant};
 
 use serde_json::json;
@@ -51,7 +46,6 @@ fn one_worker() -> PublishedList {
     PublishedList::new(Arc::from(workers))
 }
 
-/// As in the host, use the same hold to state a ticket and to keep an unplaced answer.
 fn ask<'a>(
     engine: &'static InProcess,
     members: &'a PublishedList,
@@ -76,7 +70,6 @@ fn held(answer: Result<Placement<'_>, Unplaced>) -> Ticket {
     }
 }
 
-/// After the earlier request releases its place, upkeep grants the turn.
 #[tokio::test]
 async fn a_hold_keeps_the_ticket_of_its_ask_and_states_it_at_the_turn() {
     let engine = holding(1, 60_000);
@@ -100,7 +93,6 @@ async fn a_hold_keeps_the_ticket_of_its_ask_and_states_it_at_the_turn() {
     assert!(hold.turn().is_none(), "a placed request waits no more");
 }
 
-/// With two slots, a third ticket requires that at least one of the first two was released.
 #[test]
 fn a_ticket_that_no_hold_takes_is_given_up_at_once() {
     let engine = holding(2, 60_000);
@@ -127,7 +119,6 @@ fn a_ticket_that_no_hold_takes_is_given_up_at_once() {
     assert_eq!(full, Err(refused), "two tickets stand on file");
 }
 
-/// If the turn lapses and another request takes the slot, the new ticket inherits the wait left.
 #[tokio::test]
 async fn a_request_that_is_held_again_states_no_longer_wait() {
     let engine = holding(1, 60_000);
@@ -182,7 +173,6 @@ async fn a_wait_with_no_turn_answers_the_engines_word() {
     assert_eq!(wait.await.err(), Some(closed), "the step was closed");
 }
 
-/// The timeout simulates a client disconnect while the host waits.
 #[tokio::test(start_paused = true)]
 async fn a_wait_dropped_ahead_of_its_end_gives_the_ticket_up() {
     let engine = holding(1, 60_000);
@@ -239,7 +229,6 @@ async fn a_hold_dropped_behind_its_turn_gives_the_turned_ticket_up() {
     drop(placed);
 }
 
-/// Both parts share a box allocated only when the request is held.
 #[test]
 fn a_hold_is_two_words_in_its_host_whatever_it_keeps() {
     let words = 2 * size_of::<usize>();

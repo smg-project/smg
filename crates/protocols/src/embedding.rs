@@ -7,10 +7,6 @@ use super::{
     validated::Normalizable,
 };
 
-// ============================================================================
-// Embedding API
-// ============================================================================
-
 /// A request to the embeddings route: the model, the input (a text, texts,
 /// token ids, a batch of them, or the serving engine's structured members) and
 /// the encoding format of the vectors. Its rules are shape rules: `input` in
@@ -205,7 +201,6 @@ impl GenerationRequest for EmbeddingRequest {
     }
 
     fn is_stream(&self) -> bool {
-        // Embeddings are non-streaming
         false
     }
 

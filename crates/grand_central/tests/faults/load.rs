@@ -1,5 +1,3 @@
-//! A load on the gateways, and what its client saw.
-
 use std::{
     collections::HashMap,
     future::{ready, Future},
@@ -35,10 +33,8 @@ pub fn gateway_index(id: usize) -> usize {
     id % 2
 }
 
-/// One request, as its client saw it.
 #[derive(Clone, Debug)]
 pub struct Outcome {
-    /// The answer's status, or why there was none.
     status: Result<u16, String>,
     route: Option<(usize, SocketAddr, String, WriteTimes)>,
 }
@@ -52,9 +48,6 @@ fn record_join_failure(outcomes: &Mutex<Vec<Outcome>>, result: Result<(), JoinEr
     }
 }
 
-/// One chat request every `1 / rate` seconds, sent to the gateways in
-/// turn, each with no wait for the ones before. The rate may change while
-/// the load runs.
 pub struct Load {
     outcomes: Arc<Mutex<Vec<Outcome>>>,
     rate: Arc<AtomicU32>,
@@ -146,7 +139,6 @@ impl Load {
         self.outcomes.lock().len()
     }
 
-    /// Waits until `count` more requests than now have been answered.
     pub async fn until_answered(&self, count: usize) -> Result<(), String> {
         let target = self.answered() + count;
         let started = Instant::now();
@@ -167,7 +159,6 @@ impl Load {
         Ok(self.stop().await)
     }
 
-    /// Stop sending and return every outcome once all outstanding requests finish.
     pub async fn stop(mut self) -> Outcomes {
         self.stop.store(true, Ordering::Relaxed);
         while let Some(result) = self.driver.join_next().await {
@@ -177,7 +168,6 @@ impl Load {
     }
 }
 
-/// Every request of a load.
 pub struct Outcomes(Vec<Outcome>);
 
 impl Outcomes {
@@ -185,7 +175,6 @@ impl Outcomes {
         self.0.len()
     }
 
-    /// The requests that got no answer, or one other than 200.
     pub fn failed(&self) -> Vec<&Outcome> {
         self.0
             .iter()
@@ -217,8 +206,7 @@ impl Outcomes {
     }
 }
 
-/// The requests `admission` holds on the controller's metrics `page`, and an error for
-/// none: the driver skips sends it misses, so only a held request shows overload.
+/// The driver skips sends it misses, so only a held request shows overload.
 pub fn held_over_room(page: &str, admission: &str) -> Result<u32, String> {
     let gauge = format!("smg_policy_admission_held{{admission=\"{admission}\"}} ");
     let held = page
@@ -232,7 +220,6 @@ pub fn held_over_room(page: &str, admission: &str) -> Result<u32, String> {
     }
 }
 
-/// A connection can predate the leader's death even when the request does not.
 async fn write_request(
     writer: &mut (impl AsyncWrite + Unpin),
     request: &[u8],
@@ -271,7 +258,6 @@ async fn chat(
     Ok((status, worker, write))
 }
 
-/// A 200 needs the whole framed assistant reply and must match a supplied request ID.
 fn answer_of(response: &[u8], request_id: Option<usize>) -> Result<(u16, Option<String>), String> {
     let split = response
         .windows(4)
@@ -313,8 +299,7 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// The body as `Content-Length` or chunks frame it: an error where it ends
-/// short. With neither, the connection's close ends it.
+/// With neither `Content-Length` nor chunks, the connection's close ends the body.
 fn framed_body(head: &str, rest: &[u8]) -> Result<Vec<u8>, String> {
     if let Some(length) = header(head, "content-length") {
         let length: usize = length
@@ -338,7 +323,6 @@ fn framed_body(head: &str, rest: &[u8]) -> Result<Vec<u8>, String> {
         let size =
             usize::from_str_radix(size, 16).map_err(|_| format!("a chunk size of {size:?}"))?;
         if size == 0 {
-            // The trailers, if any, end at an empty line.
             loop {
                 let trailer = line_at(rest, at).ok_or("a chunked body cut before its end")?;
                 if trailer.is_empty() {
@@ -360,7 +344,6 @@ fn framed_body(head: &str, rest: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The bytes from `at` up to the next line end, or none where no line ends.
 fn line_at(rest: &[u8], at: usize) -> Option<&[u8]> {
     let from = rest.get(at..)?;
     let end = from.windows(2).position(|window| window == b"\r\n")?;

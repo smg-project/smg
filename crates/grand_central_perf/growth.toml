@@ -29,6 +29,7 @@ full_pass = [
   "score-least-requests",
   "score-fewest-sessions",
   "score-session-affinity",
+  "score-session-affinity-pinned",
   "score-prefix-affinity",
   "score-kv-pressure",
   "score-warmup-slice",

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-/// Before storage operations the gateway populates this context from sources such as HTTP
-/// headers and middleware. Hooks read it through [`current_request_context`].
+/// String values about the current request, such as HTTP headers, that the gateway sets for storage
+/// operations to read.
 #[derive(Debug, Clone, Default)]
 pub struct RequestContext {
     data: HashMap<String, String>,
@@ -34,8 +34,7 @@ impl RequestContext {
     }
 }
 
-/// Hooks can supply values for schema-defined extra columns on writes.
-/// On reads, `after` receives the values from `before`.
+/// Values that hooks supply for schema-defined extra columns on writes, keyed by column name.
 pub type ExtraColumns = HashMap<String, Value>;
 
 tokio::task_local! {
@@ -43,7 +42,7 @@ tokio::task_local! {
     static HOOK_EXTRA_COLUMNS: ExtraColumns;
 }
 
-/// Scope the gateway's request context to `f` in this task.
+/// Run `f` with `ctx` as the request context of this task.
 pub async fn with_request_context<F, T>(ctx: RequestContext, f: F) -> T
 where
     F: std::future::Future<Output = T>,
@@ -56,7 +55,7 @@ pub fn current_request_context() -> Option<RequestContext> {
     REQUEST_CONTEXT.try_with(|ctx| ctx.clone()).ok()
 }
 
-/// Hook wrappers scope extra columns to the backend write in `f`.
+/// Run `f` with `extra` as the extra column values for the backend writes it makes.
 pub async fn with_extra_columns<F, T>(extra: ExtraColumns, f: F) -> T
 where
     F: std::future::Future<Output = T>,
@@ -64,8 +63,7 @@ where
     HOOK_EXTRA_COLUMNS.scope(extra, f).await
 }
 
-/// Backends read hook values here during INSERT. Returns `None` outside
-/// a [`with_extra_columns`] scope.
+/// Returns `None` outside a [`with_extra_columns`] scope.
 pub fn current_extra_columns() -> Option<ExtraColumns> {
     HOOK_EXTRA_COLUMNS.try_with(|ec| ec.clone()).ok()
 }

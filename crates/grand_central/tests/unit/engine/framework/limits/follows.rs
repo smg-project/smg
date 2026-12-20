@@ -1,6 +1,3 @@
-//! With `share: auto`, the divisor is the number of hosts that decide independently.
-//! A turn settles at the old rate before applying the new share to the remaining spend.
-
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::{at_default::hint, *};
@@ -44,8 +41,6 @@ fn bits(budget: &Budget) -> Vec<[u64; 4]> {
     budget.0.iter().map(words).collect()
 }
 
-/// Until the first count, the share reads as zero. Enforcement gives even zero tokens a one-second
-/// wait, but no retry above the stated amount. The first count starts the counter full.
 #[test]
 fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
     let limit = awaiting(6_000, 60);
@@ -56,7 +51,6 @@ fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
     assert_eq!(limit.spent(NOBODY), Some(0.0), "nothing taken");
     assert_eq!(limit.counted("refused"), 5);
     assert_eq!(limit.counted("passed"), 0);
-    // An hour on nothing has filled: a count ends the wait, and no refill.
     assert_eq!(hint(&limit, 1, 61 * MINUTE), Some(1));
 
     let counting = Limit::new(RateLimitBy::Admission, Some(60), Some(6_000), 1.0);
@@ -67,7 +61,6 @@ fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
     assert_eq!(named, Some(LimitAmount::Requests), "the first it states");
     assert_eq!(counting.counted("would-refuse"), 1);
 
-    // At zero share, both refusals and would-refuse counts use the first stated amount.
     let refusal = |limit: &Limit| {
         let limits = std::slice::from_ref(limit);
         judge(limits, limit.enforces(), NOBODY, 10, MINUTE, |_| ())
@@ -92,7 +85,6 @@ fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
     assert_eq!(hint(&limit, 1, 62 * MINUTE), Some(1));
 }
 
-/// Each amount must match direct division by host count bit for bit, with `SLACK` even at one host.
 #[test]
 fn a_turn_states_each_amount_over_the_count_itself() {
     let built = || {
@@ -145,7 +137,6 @@ fn an_amount_that_the_count_divides_whole_holds_that_whole_number() {
     assert!(hint(&limit, 10, MINUTE).is_some(), "and no third");
 }
 
-/// Both short bursts give exactly two requests per host before slack.
 #[test]
 fn a_bucket_that_the_count_divides_whole_holds_that_whole_number() {
     for (requests, seconds, hosts) in [(24_u32, 55_u32, 11_u32), (120, 11, 11)] {
@@ -205,7 +196,6 @@ fn a_request_has_room_at_the_exact_instant_its_refill_ends() {
     }
 }
 
-/// Over the bucket but within the stated amount, the request needs a full counter.
 #[test]
 fn a_request_over_its_bucket_has_room_at_the_exact_instant_its_counter_is_full() {
     let among_seven = awaiting(60_000, 6);
@@ -248,7 +238,6 @@ fn a_limit_awaiting_its_first_count_defers_the_whole_refusal() {
     assert_eq!(list[0].counted("refused"), 1, "no second count");
 }
 
-/// Slack must preserve the integer floor for every burst duration.
 #[test]
 fn a_bucket_among_hosts_holds_no_whole_request_over_its_part() {
     let stated = [1_u32, 6, 98, 120, 1_000, 65_537, u32::MAX];
@@ -344,7 +333,6 @@ fn a_count_that_moves_under_traffic_refuses_no_request_for_good() {
     assert!(limit.counted("passed") >= 44, "each large request passed");
 }
 
-/// A turn drops fully refilled tenant counters just as a sweep does.
 #[test]
 fn a_table_by_tenant_keeps_what_each_tenant_spent_across_a_turn() {
     let limit = Limit::new(RateLimitBy::Tenant, None, Some(6_000), 1.0);
@@ -361,7 +349,6 @@ fn a_table_by_tenant_keeps_what_each_tenant_spent_across_a_turn() {
     assert!(hint_of(&limit, busy, 200, turned).is_some());
 }
 
-/// The first count gives each tenant its full share.
 #[test]
 fn a_table_by_tenant_awaits_a_first_count_and_keeps_no_counter() {
     let limit = Limit::new(RateLimitBy::Tenant, None, Some(6_000), 1.0);
@@ -376,10 +363,8 @@ fn a_table_by_tenant_awaits_a_first_count_and_keeps_no_counter() {
     assert_eq!(limit.held(), 2);
 }
 
-/// Under the counter lock, a judgment must see the amount, bucket and refill from one turn.
 #[test]
 fn a_read_beside_a_turn_reads_one_budget() {
-    // Told a count ahead of the two threads: no read meets the wait.
     let limit = following(60_000, 6);
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -396,7 +381,6 @@ fn a_read_beside_a_turn_reads_one_budget() {
                 bits(&twin.budget)[1]
             };
             let (whole, half) = (of(1), of(2));
-            // One read at the least: the writer may end ahead of the first.
             loop {
                 let read = limit.locked(|| bits(&limit.budget)[1]);
                 assert!(read == whole || read == half, "{read:?}");

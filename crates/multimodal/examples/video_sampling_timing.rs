@@ -1,18 +1,7 @@
-//! Times the media connector's video path on local clips and digests the
-//! frames it samples, so two builds can be compared for speed and for
-//! bitwise parity of the sampled frames.
-//!
-//! ```text
-//! cargo run --release -p llm-multimodal --example video_sampling_timing -- \
-//!     [--sampling up_to_32|even|even_rounded|interval|temporal_groups]... <clip>...
-//! ```
-//!
-//! Without `--sampling` every rule runs. One tab-separated line per clip and
-//! rule: the clip, the rule, the frames sampled, the source frame rate, the
-//! wall time in milliseconds, this process's peak resident size in MB (the
-//! decoder processes' own is not in it), a digest over the width, height and
-//! RGB bytes of every sampled frame in order, and the first source indices.
-//! A failed fetch prints `ERROR` and the message in place of the frames.
+//! Times the media connector's video path on local clips and digests the sampled frames to compare
+//! builds for speed and bitwise parity. Run: `cargo run --release -p llm-multimodal --example
+//! video_sampling_timing -- [--sampling up_to_32|even|even_rounded|interval|temporal_groups]...
+//! <clip>...`.
 
 use std::{process::ExitCode, time::Instant};
 
@@ -29,9 +18,6 @@ const SAMPLINGS: [&str; 5] = [
     "temporal_groups",
 ];
 
-/// The connector's configuration for a named sampling rule, in the shape the
-/// families use it: the loader's budget of 32, the rate-based rules at the
-/// connector's defaults, one frame a second for the interval rule.
 fn sampling(name: &str) -> Option<VideoFetchConfig> {
     let base = VideoFetchConfig::default();
     Some(match name {
@@ -71,7 +57,6 @@ fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
-/// A digest over every sampled frame's size and RGB bytes, in order.
 fn frame_digest(clip: &VideoClip) -> Result<String, String> {
     let mut hasher = blake3::Hasher::new();
     if let Some(video) = &clip.rgb_video {
@@ -91,7 +76,6 @@ fn frame_digest(clip: &VideoClip) -> Result<String, String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// This process's peak resident size in MB, from the kernel's accounting.
 fn peak_rss_mb() -> f64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()

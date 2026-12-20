@@ -129,6 +129,7 @@ Profiles that score `resident-work` get a resident token count for each worker.
 |---|---|
 | `pick-...` | One picker alone, with no filter, and `least-load` where the picker needs a scorer. |
 | `filter-...`, `score-...` | One built-in filter or scorer alone, under the `best` picker, beside `pick-best`. |
+| `score-session-affinity-pinned` | `session-affinity` alone under `best` over a keyed returning request with its session's pin armed, beside `score-session-affinity`. |
 | `plugins-1`, `plugins-4`, `plugins-16` | That many host filters that keep every worker and scorers that score one: the framework's cost a stage. |
 | `filters-16`, `plugins-16-plain-stages` | The filters' share of `plugins-16`, and its stages with no word of their own. |
 | `compose-...` | A profile a user writes, beside the preset it differs from. |
@@ -220,6 +221,17 @@ head_dir=target/grand-central-perf/head
 IN_PROCESS="$head_dir/$(cat "$head_dir/current.build")/in_process" python3 crates/grand_central_perf/tests/test_in_process.py
 ```
 
+A count must not follow where a build puts the strings a decision compares.
+`test_layout.py` holds that for every cell whose count the gate judges, at the smallest pool size, under valgrind:
+
+```sh
+IN_PROCESS="$head_dir/$(cat "$head_dir/current.build")/in_process" python3 crates/grand_central_perf/tests/test_layout.py
+```
+
+It runs each cell plain and with strings planted outside every decision's path (`--planted`), twice each.
+A cell whose two counts agree within one instruction is steady, and a steady cell's count may move by two instructions at the most.
+`CELLS=a,b` names cells in the place of every gated one, and `JOBS` the counted runs at a time.
+
 A change that turns a word of the policy spec turns its cells' lines and sentences here too.
 The table, the bars and this page write the spec's words as they stand today.
 
@@ -241,6 +253,14 @@ Ids are `<cell>/<workers>/<metric>`.
 A cell at one pool size is two plain runs of two lengths, and two counted runs more where instructions are counted.
 For instructions and allocation calls, what one decision costs is the difference of the two runs over the difference of their lengths.
 The setup and the untimed first decisions are in both runs, so they are in neither figure.
+A count follows a decision's code and its data, and not where its strings lie.
+For 2 to 31 bytes, glibc's x86-64 `memcmp` costs 18 instructions.
+It costs 4 to 9 more where a 32-byte read of an operand could cross a page.
+So the `in_process` bench defines `memcmp` and `bcmp` for its whole program ([`short_compare.rs`](../grand_central/benches/common/short_compare.rs)).
+For those lengths they cost 14 to 18 instructions, by the length and the bytes alone.
+A compare of 32 bytes or more goes on to the library's.
+Two builds of one engine then differ as one build counted twice does: by 0.002 % in the middle of 255 gated ids.
+Before, two builds read `round-robin` 0.8 % apart ([`gates.toml`](gates.toml) has the figures).
 A conversation's caller prepares its prompts by the run's length: `cache-aware` and `cache-aware-held` prepare the longer run's in both runs (`--prepared`), and state their own lengths.
 The time is the long run's mean, and the memory is the whole process's: the difference takes nothing out of them.
 Memory is read from `/proc/<pid>/status` from outside the process, with half a millisecond between two reads.

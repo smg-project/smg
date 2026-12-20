@@ -1,10 +1,5 @@
-//! `gateway-e2e`: runs the end-to-end cells of the policy spec (see the
-//! crate's README and `lib.rs`). It runs on Unix only.
-
 use std::process::ExitCode;
 
-/// The exit code of a run that could not be made: no measurement of the
-/// cells. A run that was made ends with the code its outcomes give.
 const NO_RUN: u8 = 2;
 
 #[cfg(unix)]

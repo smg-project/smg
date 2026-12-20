@@ -1,6 +1,5 @@
-//! Connecting the headless scheduler(s), in the background of a server that
-//! is already listening. Failures gate health and surface as the last error;
-//! nothing here retries, the lifecycle owner restarts the pair.
+//! Failures gate health and surface as the last error; nothing here retries, the lifecycle owner
+//! restarts the pair.
 
 use std::sync::Arc;
 
@@ -13,13 +12,6 @@ use crate::{
     load_report::rank_windows,
 };
 
-/// This wire's connect ([`engine_link::connect_engine`] with its words): the
-/// connected scheduler takes the structured-outputs support the launcher's
-/// arguments say, the note that it truncates long prompts and the note that
-/// it is a prefill side placing a disaggregated request by its room, when
-/// they say so. Over `tcp://`, per-rank KV-event publisher endpoints reported
-/// in the handshake install or disable the deferred KV-event relay. The
-/// start-up and silence bounds are the link's.
 pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
     let locality = EndpointLocality::from_base_url(&inputs.ipc_base_url);
     engine_link::connect_engine(

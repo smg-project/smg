@@ -1,8 +1,5 @@
-//! The call's answer behind the one decision more of a pair's rule ([`answer_of_decision_more`]).
-
 use super::*;
 
-/// The answer for a decode list the rule emptied, kept for the decision more.
 const TOLD: Unplaced = Unplaced::Shed {
     reason: ShedReason::NoEndpoints,
     emptied_by: "admits",
@@ -10,7 +7,6 @@ const TOLD: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// A shed as saturated, made on a thread whose last decision stated no list it was over.
 const SATURATED: Unplaced = Unplaced::Shed {
     reason: ShedReason::Saturated,
     emptied_by: "not-overloaded",

@@ -1,5 +1,3 @@
-//! Request building stage for chat and generate endpoints
-
 use async_trait::async_trait;
 use axum::response::Response;
 use tracing::error;
@@ -13,13 +11,6 @@ use crate::routers::{
     },
 };
 
-/// Request building stage for chat and generate pipelines
-///
-/// These two request types share a single pipeline instance and are dispatched
-/// here, through the inner stages' inherent futures: the stage call boxes once
-/// (this stage's `async_trait` future), not once more for the inner stage. All
-/// other request types have dedicated pipelines and wire their own request
-/// building stages directly.
 pub(crate) struct ChatGenerateRequestBuildingStage {
     chat_stage: ChatRequestBuildingStage,
     generate_stage: GenerateRequestBuildingStage,

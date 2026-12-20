@@ -1,10 +1,5 @@
-//! If the client leaves before the first decode response, KV transfer may still be underway.
-//! Defer abort until that response confirms handoff or the wait expires. Streaming keeps
-//! the usual cap. Here a non-streaming decode sends only the whole answer, so its abort
-//! waits at most the decode bound from departure.
-//!
-//! Both mocks finish prefill immediately. The registered runtime selects parallel dispatch
-//! for TokenSpeed and sequential dispatch for vLLM.
+//! If the client leaves before the first decode response, KV transfer may still be underway. Defer
+//! abort until that response confirms handoff or the wait expires.
 
 use std::{
     future::Future,
@@ -34,22 +29,18 @@ use crate::common;
 
 const MODEL: &str = "pd-client-departure-test-model";
 const OUTPUT_TOKENS: u32 = 3;
-/// Default decode wedge threshold for these short prompts.
+/// The default wedge bound (`worker_wedge_secs`) for a short prompt; no config here sets it.
 const BOUND: Duration = Duration::from_secs(3);
-/// Allowed delay beyond `BOUND` before the test treats the abort as waiting for the answer.
 const SLACK: Duration = Duration::from_secs(1);
 const LEAVE_AFTER: Duration = Duration::from_millis(500);
-/// Delay from departure past `BOUND + SLACK` but within the case, so a late abort is detectable.
+/// Past `BOUND + SLACK`, so an abort that waits for the answer falls outside the window.
 const ANSWER_AFTER: Duration = Duration::from_secs(6);
-/// Delay from departure short enough to test handoff before the bound expires.
 const FIRST_TOKEN_AFTER: Duration = Duration::from_secs(1);
 const CASE_CAP: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy)]
 enum Answer {
-    /// One `Complete` after [`ANSWER_AFTER`] (a non-streaming generation).
     WholeAnswerLate,
-    /// The first token after [`FIRST_TOKEN_AFTER`], the rest at once.
     FirstTokenLate,
 }
 
@@ -80,7 +71,6 @@ impl Instants {
     }
 }
 
-/// `at` records abort times. Start the answer delay at `client_left` to keep departure first.
 #[derive(Clone, Default)]
 struct Aborts {
     calls: Instants,
@@ -89,7 +79,6 @@ struct Aborts {
 }
 
 impl Aborts {
-    /// Anchor departure to the engine taking the request so a slow host cannot reverse the order.
     #[expect(clippy::expect_used, reason = "test helper")]
     async fn leave(&self, after: Duration) {
         let called_at = self
