@@ -31,11 +31,11 @@ use kv_index::{StringMatchResult, StringTree, TenantId, TokenMatchResult, TokenT
 mod common;
 use common::Rng;
 
-/// Text units: UTF-8 scalar values (`StringTree`) or token IDs (`TokenTree`).
+/// Text units: Unicode scalar values (`StringTree`) or token IDs (`TokenTree`).
 type Text = Vec<u32>;
 type Entries = BTreeMap<Text, BTreeSet<String>>;
 
-/// Per-non-root-node weight charged by `StringTree::total_char_size`.
+/// Weight charged per tenant on each non-root node in `StringTree`'s size counts.
 const NODE_WEIGHT: usize = 1024;
 /// Mirrors `MATCHED_TENANTS_CAP` (not re-exported).
 const HOLDERS_LISTED: usize = 8;
@@ -61,7 +61,7 @@ fn string_of(text: &[u32]) -> String {
 struct Reference {
     /// Alignment unit: 1 for `StringTree`, `page_size` for `TokenTree`.
     unit: usize,
-    /// Extra per-non-root-entry size weight (`NODE_WEIGHT` or 0).
+    /// Size weight charged per tenant on each non-root entry (`NODE_WEIGHT` or 0).
     weight: usize,
     /// Always contains the empty root entry.
     entries: Entries,
