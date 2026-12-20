@@ -12,8 +12,8 @@ use crate::{
         common::json_response,
         error,
         grpc::common::responses::{
-            ensure_mcp_connection, load_history, streaming::with_issued_session, BackgroundStream,
-            ResponsesContext,
+            ensure_mcp_connection, load_history_mapped, streaming::with_issued_session,
+            BackgroundStream, ResponsesContext,
         },
     },
     tenant::storage_tenant,
@@ -105,16 +105,16 @@ async fn route_responses_streaming(
     background: Option<BackgroundStream>,
 ) -> Response {
     let tenant = storage_tenant(&params.tenant_request_meta);
-    let modified_request =
-        match load_history(ctx.history_stores(), &request, tenant.as_deref()).await {
-            Ok(req) => req,
-            Err(response) => return response,
-        };
+    let loaded = match load_history_mapped(ctx.history_stores(), &request, tenant.as_deref()).await
+    {
+        Ok(loaded) => loaded,
+        Err(response) => return response,
+    };
 
     let (has_mcp_tools, mcp_servers) = match ensure_mcp_connection(
         &ctx.mcp_orchestrator,
         &ctx.mcp_format_registry,
-        modified_request.tools.as_deref(),
+        loaded.request.tools.as_deref(),
     )
     .await
     {
@@ -127,7 +127,7 @@ async fn route_responses_streaming(
 
         return streaming::execute_tool_loop_streaming(
             ctx,
-            modified_request,
+            loaded,
             &request,
             params,
             mcp_servers,
@@ -136,8 +136,10 @@ async fn route_responses_streaming(
         .await;
     }
 
-    let chat_request = match conversions::responses_to_chat(&modified_request) {
-        Ok(req) => Arc::new(req),
+    let converted =
+        conversions::responses_to_chat_mapped(&loaded.request, &loaded.input_item_indices);
+    let (chat_request, input_indices) = match converted {
+        Ok((req, indices)) => (Arc::new(req), Arc::new(indices)),
         Err(e) => {
             return error::bad_request(e.code(), e.to_string());
         }
@@ -146,7 +148,8 @@ async fn route_responses_streaming(
     streaming::convert_chat_stream_to_responses_stream(
         ctx,
         chat_request,
-        modified_request.tools,
+        input_indices,
+        loaded.request.tools,
         params,
         &request,
         background,

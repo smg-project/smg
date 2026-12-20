@@ -154,6 +154,7 @@ pub(crate) async fn prepare_chat_like(
                 media.placeholders(),
                 media_order,
                 provider,
+                ctx.input.message_index_map.as_ref(),
                 &|| reading::call_turns(&ctx.components, &ctx.input.model_id, &request.model),
                 &|| {
                     reading::needs_tool_descriptions(
