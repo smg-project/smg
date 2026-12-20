@@ -34,9 +34,8 @@ use smg_grand_central::{
     },
 };
 
-/// A holder whose fence is open, as a leader's is. It takes a lease that a
-/// leader released, which a candidate takes and leads at once: a take of a
-/// lease that no record held leads one renew deadline later by the clock.
+/// It takes a lease that a leader released, which it leads at once; a take of a lease that no
+/// record held leads one renew deadline later by the clock.
 fn holder(mut backend: Box<dyn LeaseBackend>, identity: &str) -> Elector {
     let mut released = LeaseRecord::default();
     released.holder = String::new();
@@ -97,9 +96,6 @@ fn file(c: &mut Criterion) {
     group.finish();
 }
 
-/// A holder renewing its lease file every renew period on a thread of its
-/// own, the way the controller's election thread steps its elector; stopped
-/// and joined when dropped.
 struct Renewing {
     stop: mpsc::Sender<()>,
     thread: Option<thread::JoinHandle<()>>,
@@ -130,7 +126,6 @@ impl Renewing {
 
 impl Drop for Renewing {
     fn drop(&mut self) {
-        // A thread that is gone has nothing to stop.
         let _ = self.stop.send(());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -138,10 +133,6 @@ impl Drop for Renewing {
     }
 }
 
-/// The decision beside the election: the election is one thread that wakes
-/// once a renew period, and no read of the decision path is its. The three
-/// arms run in one process, pinned by the caller to one core, so the thread
-/// renews on the core the decisions run on.
 fn decide_beside(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_elector/decide_beside");
     let engine = engine_of("least_load");
@@ -184,8 +175,6 @@ mod kubernetes {
     use parking_lot::Mutex;
     use smg_grand_central::service::elector::KubernetesLease;
 
-    /// One `Lease` object and its resource version: a GET answers it, a
-    /// POST creates it, a PUT replaces it under the version it names.
     #[derive(Default)]
     struct Server {
         state: Mutex<(Option<Lease>, u64)>,

@@ -1,10 +1,3 @@
-//! A canary profile that alone reads who holds a prompt, in a gateway. A
-//! `single` binding whose own profile reads no cached block names the
-//! `cache_aware` preset's profile as its canary. The gateway's check takes
-//! such a spec. A request the canary takes is placed by the workers that
-//! hold its prompt, and every other request by the binding's own profile,
-//! which is named nobody.
-
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::json;
 use smg_grand_central::{document::PolicySpec, engine::fingerprint};
@@ -15,14 +8,8 @@ use super::{
 };
 use crate::{config::RouterConfig, routers::grpc::backend_client::BasicWorkerBuilder};
 
-/// The tenant whose requests the canary takes.
 const PILOT: &str = "auth:pilot";
 
-/// The `least_load` preset's spec under a hash index, as a gateway is
-/// supplied one. Its binding names the `cache_aware` preset's profile as
-/// its canary, for the requests of [`PILOT`]. That profile stands without
-/// its warm-up stage, as a gateway's own settings write it under a hash
-/// index.
 fn supplied() -> RouterConfig {
     let aware = PolicySpec::preset("cache_aware").expect("a stock preset");
     let aware = serde_json::to_value(aware).expect("the preset's text");
@@ -45,17 +32,6 @@ fn supplied() -> RouterConfig {
     }
 }
 
-/// A gateway takes a spec whose canary profile reads who holds a prompt
-/// behind a profile that reads none, and names the canary's requests their
-/// holders. No cache event reaches these workers, and every request stays
-/// in flight.
-///
-/// The canary's tenant sends a prompt twice: the second goes back to the
-/// worker of the first, by the engine's record of the prompts the canary
-/// sent, though that worker alone has a request in flight. Another caller
-/// sends the same prompt twice: each is the binding's own profile's and is
-/// named nobody, so it goes to a worker with fewer requests. The canary's
-/// tenant still finds its worker behind them.
 #[test]
 fn a_canary_that_alone_reads_the_holders_places_its_requests_by_them() {
     let config = supplied();
@@ -84,8 +60,6 @@ fn a_canary_that_alone_reads_the_holders_places_its_requests_by_them() {
             .register(Arc::new(worker))
             .expect("worker registers");
     }
-    // Sends the prompt for `tenant` and keeps it in flight: its worker's
-    // address. An empty `tenant` states none.
     let prompt: Vec<u32> = (0..300).collect();
     let mut in_flight = Vec::new();
     let mut sent = |tenant: &str| {

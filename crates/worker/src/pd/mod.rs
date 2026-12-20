@@ -1,7 +1,5 @@
-//! Prefill and decode on separate workers: the prepared-input capability an
-//! encoder, a prefill or a decode reports and its pair rule, a worker's end
-//! of the encode handoff (both always built), and, with `runtime`, what a
-//! worker says of its side of a pair.
+//! Prefill and decode on separate workers: prepared-input capability, the encode handoff, and, with
+//! `runtime`, a worker's side of a pair.
 
 pub mod encode;
 #[cfg(feature = "runtime")]

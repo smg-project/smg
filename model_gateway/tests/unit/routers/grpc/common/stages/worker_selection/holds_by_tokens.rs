@@ -1,5 +1,3 @@
-//! A prefill counts the uncached tokens of each cold prompt until its pair ends.
-
 use axum::http::StatusCode;
 use smg_grand_central::{document::PolicySpec, engine::AdmissionResult};
 
@@ -14,24 +12,11 @@ use crate::routers::common::placement::{
 
 const MODEL: &str = "test-model";
 
-/// The tokens that the cases' load limit takes a prefill: one large
-/// prompt.
 const ROOM: usize = 12;
 
-/// The time a case sleeps where no turn may come: five seconds. The
-/// engine's upkeep comes once a second, so four whole passes of it read
-/// the load limit meanwhile.
+/// Several of the engine's one-second upkeeps run in this sleep, so a wrong turn would show.
 const NO_TURN: Duration = Duration::from_secs(5);
 
-/// A stage of the pair mode over one prefill and one decode of [`MODEL`],
-/// with the engine in process and no controller. Its admission holds a
-/// pair in `enforce` behind a load limit of the binding's prefill side
-/// that reads the tokens left to prefill (`sent.uncached_tokens`),
-/// [`ROOM`] of them a worker. The admission keeps `tickets` tickets, each
-/// for `wait_ms` at the longest, and hints three seconds. The gateway's
-/// own check takes the spec over its own table, as its start does, and
-/// the engine's task runs on the case's runtime, so a turn comes at its
-/// upkeep ([`engine_under`]).
 fn token_stage(wait_ms: u32, tickets: u32) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 1);
@@ -59,8 +44,6 @@ fn token_stage(wait_ms: u32, tickets: u32) -> (WorkerSelectionStage, Arc<WorkerR
     (stage, registry)
 }
 
-/// A generate request's context for [`MODEL`], accepted now, whose prompt
-/// is `tokens` token ids. It carries no item.
 fn sized(registry: &Arc<WorkerRegistry>, tokens: usize) -> RequestContext {
     let body = serde_json::json!({"model": MODEL, "text": "Hello"});
     let mut ctx = prepared_ctx_of(Arc::clone(registry), Some(AcceptedAt::clock_now()), body);
@@ -71,8 +54,6 @@ fn sized(registry: &Arc<WorkerRegistry>, tokens: usize) -> RequestContext {
     ctx
 }
 
-/// The requests that the stage's engine counts as passed at once, and the
-/// tickets it gave.
 fn passed_and_tickets(stage: &WorkerSelectionStage) -> (u64, u64) {
     let engine = stage.policy_registry.engine();
     let (mut passes, mut tickets) = (0, 0);

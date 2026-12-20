@@ -1,10 +1,3 @@
-//! Cases of a document a gateway is given beside its routing settings:
-//! which document is in force, and where the two disagree. The generation
-//! numbers the document and is no part of the comparison. Beside settings
-//! that state a policy, a kind in an otherwise equal document is refused
-//! by name. A given document is compared with the document of many
-//! routers and with a pair mode's two bindings too.
-
 use super::*;
 
 #[test]
@@ -160,7 +153,6 @@ fn a_kind_in_an_otherwise_equal_document_is_refused_by_name() {
 fn a_given_document_is_compared_with_the_document_of_many_routers() {
     let given = preset("round_robin");
     for mode in [ModeSettings::Regular, pair_mode(None, None)] {
-        // No routing setting is set: the given document is in force.
         let unset = many_routers(RoutingSettings {
             mode: mode.clone(),
             policy_spec: Some(given.clone()),
@@ -171,8 +163,6 @@ fn a_given_document_is_compared_with_the_document_of_many_routers() {
             Ok(given.clone())
         );
 
-        // A setting that says another document is refused, and one that
-        // says the given document is not.
         let set = many_routers(RoutingSettings {
             mode,
             ..config(PolicySettings::RoundRobin)
@@ -194,11 +184,6 @@ fn a_given_document_is_compared_with_the_document_of_many_routers() {
     }
 }
 
-/// A pair mode of one router says two bindings, so a given document is
-/// compared with both. Beside a stated policy, the pair's own document
-/// is refused at the single request's profile, which it lacks, and the
-/// document of two bindings is in force. Where no routing setting is
-/// set, the pair's own document is in force.
 #[test]
 fn a_given_document_is_compared_with_the_two_bindings_of_a_pair_mode() {
     let stated = round_robin_pairs_under(at_flag_defaults("least_load"));

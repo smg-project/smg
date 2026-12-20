@@ -1,15 +1,9 @@
-//! The families a document binds ([`PolicySpec::binds`]), held to the
-//! engine's own answer: a request of a family the document binds is one
-//! the engine finds a binding for, and no other.
-
 use super::*;
 use crate::document::{
     spec::{PlanName, PRESETS},
     ConnectionModeSetting,
 };
 
-/// Whether the engine declined the decision for its binding, under its own name and ahead of
-/// either side. A host answers such a request that no plan is bound for its model.
 fn unbound(decision: &Decision) -> bool {
     let Decision::Shed(shed) = decision else {
         return false;
@@ -18,8 +12,6 @@ fn unbound(decision: &Decision) -> bool {
     said == (ShedReason::PolicyDeclined, "binding", None)
 }
 
-/// Whether the engine of `document` finds a binding for a single request, a pair and an encode
-/// request, over one bed. `None` for a document the check refuses.
 fn engine_binds(document: &PolicySpec) -> Option<[bool; 3]> {
     let engine = document.validate().ok()?;
     let bed = Bed::new();
@@ -42,14 +34,10 @@ fn document_binds(document: &PolicySpec) -> [bool; 3] {
     [PlanName::Single, PlanName::PdPair, PlanName::Epd].map(|family| document.binds(family))
 }
 
-/// The document's rule for the families it binds is the engine's, family by family: held over a
-/// document with no binding, three of one plan each, and every stock policy in each mode.
 #[test]
 fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
     let preset = |document: Result<PolicySpec, spec::SpecError>| document.expect("the presets");
     let turns = "round_robin";
-    // A document with no binding: its one profile takes every request
-    // under the `single` plan.
     let mut bare = preset(PolicySpec::preset(turns));
     bare.bindings.clear();
     for (document, binds) in [
@@ -115,9 +103,6 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
     }
     assert_eq!(held, 240, "documents were held to the engine");
 
-    // The pair's own document, which a pair mode keeps where its main policy has no document (here
-    // it reads a setting no document says): it binds neither a single request nor an encode
-    // request, of one router or many.
     let mut unsaid = PolicySettings::of_label("cache_aware").expect("the policy");
     if let PolicySettings::CacheAware {
         selection_policy, ..
@@ -138,8 +123,6 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
     }
 }
 
-/// A binding that takes some requests of its models alone, by a fact of the request does not end
-/// the walk; one that lists labels and no such fact ends it, as its labels choose no request.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_binding_narrowed_by_a_request_fact_does_not_end_the_walk() {
@@ -160,13 +143,9 @@ fn a_binding_narrowed_by_a_request_fact_does_not_end_the_walk() {
         );
         serde_json::from_str(&text).expect("a well-formed document")
     };
-    // A binding of the single plan stands ahead of a pair's. Narrowed by a tenant, the document
-    // binds pairs.
     let by_tenant = ahead_of_a_pair(r#","tenant":"acme""#, "");
     assert_eq!(document_binds(&by_tenant), [true, true, false]);
     let catalog = StageRegistry::builtin().holding_labels();
-    // With labels in the tenant's place it binds none, as with neither, and the engine of a
-    // host that holds a binding's labels declines its pair.
     for labels in ["", r#","labels":["tier=gold"]"#] {
         let document = ahead_of_a_pair("", labels);
         let binds = document_binds(&document);

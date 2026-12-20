@@ -1,0 +1,30 @@
+# The limits hold no pair: the scheduler only counts. They are here for
+# their gauge, each role's use. A report sampled within 600 seconds of a
+# send leaves it counted, so the use reads the sends whose requests have
+# not ended. One such send on a role's one worker reads 0.25.
+apiVersion: smg.policy/v1
+profiles:
+  prefill_rr:
+    pick: round-robin
+    sent_report_delay_ms: 600000
+  decode_rr:
+    pick: round-robin
+    sent_report_delay_ms: 600000
+admissions:
+  gate:
+    load_limits:
+      prefill:
+        - limit: 4
+          metrics: [{ name: sent.requests }]
+      decode:
+        - limit: 4
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      mode: count-only
+      retry_after_s: { min: 1, max: 1 }
+      queues: [{ size: 1, timeout_ms: 1000 }]
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_rr, decode: decode_rr }
+    admission: gate
