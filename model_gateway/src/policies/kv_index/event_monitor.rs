@@ -21,7 +21,7 @@ mod gateway_tests;
 mod index_sink;
 mod recovery;
 
-use index_sink::{IndexSink, OpenRow};
+use index_sink::{IndexSink, OpenRow, PendingEngine};
 // Kept at this path for the submodules' `event_monitor::port` imports.
 use smg_worker::kv_events::port;
 pub use smg_worker::kv_events::SubscriptionKind;
@@ -54,22 +54,15 @@ struct IndexHost {
     indexers: Arc<DashMap<String, Arc<KvIndex>>>,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
     sink: Arc<IndexSink>,
+    /// Stays `false` until shared engine streams (#12782) enroll DP siblings as members.
+    shared_engines: bool,
 }
 
 /// What `enroll` hands a task: the model's index as the enroll found or made it, the one
 /// the task feeds. Dropped unopened, it takes back the engine's pending entry.
 struct Enrolled {
     index: Arc<KvIndex>,
-    sink: Arc<IndexSink>,
-    pending_engine: Option<String>,
-}
-
-impl Drop for Enrolled {
-    fn drop(&mut self) {
-        if let Some(engine) = self.pending_engine.take() {
-            self.sink.take_pending(&engine);
-        }
-    }
+    pending: Option<PendingEngine>,
 }
 
 impl KvEventHost for IndexHost {
@@ -99,24 +92,22 @@ impl KvEventHost for IndexHost {
                 );
             }
         }
-        self.sink.prepare_engine(worker.base_url());
         Enrolled {
             index: indexer,
-            sink: Arc::clone(&self.sink),
-            pending_engine: Some(worker.base_url().to_string()),
+            pending: (self.shared_engines && worker.dp_rank().is_some())
+                .then(|| self.sink.prepare_engine(worker.base_url())),
         }
     }
 
     fn open(
         &self,
-        mut ticket: Enrolled,
+        ticket: Enrolled,
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> Option<KvEventFeed<OpenRow>> {
-        let (engine, url, rank) = (worker.base_url(), worker.url(), worker.dp_rank());
-        ticket.pending_engine = None;
-        let index = Arc::clone(&ticket.index);
-        match self.sink.open(index, model, engine, url, rank, false) {
+        let (url, rank) = (worker.url(), worker.dp_rank());
+        let Enrolled { index, pending } = ticket;
+        match self.sink.open(index, model, url, rank, pending) {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
                 warn!(
@@ -171,6 +162,7 @@ impl KvEventMonitor {
             indexers: Arc::clone(&indexers),
             sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
             block_sizes: Arc::clone(&block_sizes),
+            shared_engines: false,
         });
         Self {
             indexers,
