@@ -239,6 +239,8 @@ fn true_up_by_kind(
     }
 }
 
+/// A retry settles against a wholly uncached body, so the unconfirmed cached part is charged as
+/// uncached.
 #[cold]
 #[inline(never)]
 pub(crate) fn untrued(limits: &[Limit], charged: Charged, now: impl FnOnce() -> u64) {

@@ -10,8 +10,11 @@ use std::{
 use bytes::Bytes;
 use dashmap::DashMap;
 
+/// Default cap on partial assemblies held at once across all peers, so a sender that keeps using
+/// new keys cannot grow them without bound.
 pub const DEFAULT_MAX_CONCURRENT_ASSEMBLIES: usize = 20;
 
+/// Default byte budget across all partial assemblies, independent of sender payload limits.
 pub const DEFAULT_MAX_ASSEMBLER_BYTES: usize = 512 * 1024 * 1024;
 
 /// Check the advertised count before allocating slots. Otherwise a single header could
@@ -206,6 +209,7 @@ impl ChunkAssembler {
             .map(|e| (e.key().clone(), e.value().generation))
     }
 
+    /// Keys are collected first: removing during `DashMap` iteration can deadlock on a shard lock.
     /// Recheck on removal: a concurrent receive may have started a fresh generation or completed
     /// one that `receive_chunk` is about to take.
     pub fn gc(&self, timeout: Duration) {
@@ -221,6 +225,8 @@ impl ChunkAssembler {
             .collect()
     }
 
+    /// Discard any partial assembly for `peer_id` and `key` at once, as when a single-chunk value
+    /// supersedes it.
     pub fn drop_pending(&self, peer_id: &str, key: &str) {
         let asm_key: AssemblyKey = (peer_id.to_string(), key.to_string());
         self.assemblies.remove(&asm_key);

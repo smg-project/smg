@@ -67,6 +67,7 @@ const DESTRUCTOR_FRAME_MICROS: u32 = 100;
 const DESTRUCTOR_BOUND_MILLIS: u32 = 2;
 const DESTRUCTOR_BOUND_MICROS: u32 = DESTRUCTOR_BOUND_MILLIS * 1_000;
 
+/// Why a component is refused at load.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LoadError {
@@ -108,6 +109,7 @@ pub enum LoadError {
     Trap { name: String, reason: String },
 }
 
+/// Which world a module exports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum World {
@@ -187,6 +189,7 @@ enum Fault {
     Invalid,
 }
 
+/// The counters of one plugin, read through [`Plugin::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
@@ -341,6 +344,7 @@ impl Drop for Lent<'_> {
     }
 }
 
+/// A loaded plugin, shared by every profile that binds it and every thread that decides.
 pub struct Plugin {
     runtime: Arc<Runtime>,
     name: &'static str,
@@ -505,6 +509,8 @@ impl Plugin {
         Ok(plugin)
     }
 
+    /// Refuses `specs` whose `memory_mib` add up to more than `budget_mib`: the check behind the
+    /// spec's `plugins.memory_budget_mib`.
     pub fn check_memory_budget(specs: &[PluginSpec], budget_mib: u32) -> Result<(), LoadError> {
         let asked: u64 = specs.iter().map(|s| u64::from(s.memory_mib)).sum();
         if asked > u64::from(budget_mib) {
@@ -535,12 +541,16 @@ impl Plugin {
         Ok(())
     }
 
+    /// Whether the decider the calling thread acts as (the thread itself where it names none) holds
+    /// a kept instance, so its next decision makes none.
     pub fn is_warm(&self) -> bool {
         let lent = self.lent_here();
         let kept = lent.working.slot.borrow().is_some();
         kept || (DecisionSlot::acting().is_none() && self.spare_is_mine())
     }
 
+    /// Forgets the kept instance of the decider the calling thread acts as, so its next decision or
+    /// `observe` instantiates again.
     #[doc(hidden)]
     pub fn forget_instance(&self) {
         let lent = self.lent_here();
@@ -566,14 +576,17 @@ impl Plugin {
         self.failure
     }
 
+    /// What the host must feed the plugin's stages, as declared.
     pub fn needs(&self) -> Needs {
         self.needs
     }
 
+    /// The kinds of lifecycle event the plugin observes, as its spec lists.
     pub fn observes(&self) -> EventSet {
         self.observes
     }
 
+    /// The counters the plugin adds to.
     pub fn counters(&self) -> &Counters {
         &self.counters
     }
@@ -601,6 +614,8 @@ impl Plugin {
         }
     }
 
+    /// One engine build's hold on the plugin: every profile of the build that binds the plugin
+    /// takes its bound set from this one binder; a later build takes its own.
     pub fn binder(self: &Arc<Self>) -> Binder {
         Binder {
             plugin: Arc::clone(self),
@@ -608,6 +623,8 @@ impl Plugin {
         }
     }
 
+    /// Binds the plugin for a build that binds it to one profile: the stage set that shares one
+    /// `decision` resource per decision.
     pub fn bind(self: &Arc<Self>) -> Arc<PluginBinding> {
         self.binder().bind()
     }
@@ -675,8 +692,9 @@ impl Plugin {
             return false;
         };
         match now.lent {
-            // Other calls keep the hold only if the rest still names this place, else it is stale
-            // (a close that did not return can leave one) and the rest's state replaces it.
+            // The decision that brought or last checked the hold takes it as is; other calls keep
+            // it only if the rest still names this place, else it is stale (a close that did not
+            // return can leave one) and the rest's state replaces it.
             Some(held) if held == decider => {
                 if decision != 0 && working.checked.get() == decision {
                     return false;

@@ -24,6 +24,7 @@ const ANSWER: &str = "{\"probe\": 1}";
 /// The keys of `fn_alpha`'s parameters, in the order of its schema.
 const ALPHA_KEYS: [&str; 7] = ["s", "i", "n", "b", "a", "o", "z"];
 
+/// The request `tools` the chat template renders every case of the probe with.
 pub fn tools() -> Value {
     json!([
         {
@@ -82,6 +83,7 @@ fn probe_calls() -> [Value; 2] {
     ]
 }
 
+/// Assistant message fields chat templates may read for reasoning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThoughtField {
     ReasoningContent,
@@ -90,6 +92,7 @@ pub enum ThoughtField {
 }
 
 impl ThoughtField {
+    /// Every field, in the order [`learn`] tries them.
     pub const ALL: [Self; 3] = [Self::ReasoningContent, Self::Reasoning, Self::Thinking];
 
     pub fn key(self) -> &'static str {
@@ -101,6 +104,7 @@ impl ThoughtField {
     }
 }
 
+/// One conversation of the probe, which the chat template renders with the probe's [`tools`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Case {
     Prompt,
@@ -113,6 +117,7 @@ pub enum Case {
 }
 
 impl Case {
+    /// Every case, the prompt first.
     pub const ALL: [Self; 13] = [
         Self::Prompt,
         Self::Calls,
@@ -129,6 +134,8 @@ impl Case {
         Self::ThoughtAnswer(ThoughtField::Thinking),
     ];
 
+    /// The case's name for logs, such as `calls`; a case with a thought appends the field name, as
+    /// in `calls+reasoning_content`.
     pub fn name(self) -> String {
         match self {
             Self::Prompt => "prompt".to_owned(),
@@ -184,6 +191,7 @@ impl fmt::Display for Case {
     }
 }
 
+/// Why [`learn`] could not infer a layout.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum NoLayout {
@@ -238,6 +246,7 @@ pub struct Learned {
 }
 
 impl Learned {
+    /// Apply the layout and mark [`Format::thinks_first`] when learned.
     pub fn apply(self, format: Format) -> Format {
         let format = format.with_layout(self.layout);
         if self.thinks_first {
@@ -278,6 +287,8 @@ pub fn learn(
     .learn()
 }
 
+/// Describe `layout` on one line for logs and tests, with `{name}`, `{key}` and `{value}` as
+/// placeholders.
 pub fn summary(layout: &Layout) -> String {
     let call = &layout.call;
     let message = |message: Option<&Message>| match message {

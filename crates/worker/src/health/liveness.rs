@@ -302,6 +302,7 @@ fn decode_side_bound_with(
     side_bound_with(prefills, prompt_tokens, wedge, 1)
 }
 
+/// Where a prefill side past its own bound stands (see [`prefill_side_reprieve`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SideReprieve {
     WithinBound(Duration),
@@ -314,6 +315,7 @@ pub enum SideReprieve {
 }
 
 impl SideReprieve {
+    /// Whether the side is no longer within its bound: every case but `WithinBound`.
     pub fn past_bound(self) -> bool {
         !matches!(self, Self::WithinBound(_))
     }
@@ -439,12 +441,15 @@ impl Warmup {
                 || (age < self.secs && growth.is_none_or(|blocks| blocks < self.blocks)))
     }
 
+    /// Whether an index of `indexed` blocks is empty or below `thin_ratio` of `fleet_level`, once
+    /// `fleet_level` reaches `blocks`; never when `thin_ratio` is zero.
     pub fn is_thin(&self, indexed: usize, fleet_level: usize) -> bool {
         self.thin_ratio > 0.0
             && fleet_level >= self.blocks
             && (indexed == 0 || (indexed as f64) < fleet_level as f64 * f64::from(self.thin_ratio))
     }
 
+    /// One miss in every `period` goes to a warming worker; `u64::MAX` when `share` is not above 0.
     pub fn period(&self) -> u64 {
         if self.share <= 0.0 {
             return u64::MAX;
@@ -474,6 +479,8 @@ pub(crate) fn configure(stall: Duration, wedge: Duration, stale: Duration) {
     let _ = THRESHOLDS.set((stall, wedge, stale));
 }
 
+/// Set this process's liveness budgets, the stall, wedge and stale thresholds and the warm-up
+/// slice; the first call wins.
 pub fn configure_from(budgets: Budgets) {
     configure(budgets.stall, budgets.wedge, budgets.stale);
     configure_warmup(Warmup {
@@ -492,6 +499,8 @@ fn thresholds() -> (Duration, Duration, Duration) {
         .unwrap_or((DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE))
 }
 
+/// A set of liveness budgets: what a host hands `configure_from`, and what `budgets()` reports as
+/// in force in this process (the first set configured, or the defaults).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Budgets {
     pub stall: Duration,
@@ -504,6 +513,7 @@ pub struct Budgets {
     pub warmup_divert_every: u64,
 }
 
+/// The liveness budgets in force in this process: the first set configured, or the defaults.
 pub fn budgets() -> Budgets {
     let (stall, wedge, stale) = thresholds();
     let warmup = warmup();
@@ -519,11 +529,13 @@ pub fn budgets() -> Budgets {
     }
 }
 
-/// Milliseconds since the gateway started.
+/// Milliseconds since this process took its first stamp.
 pub fn now_ms() -> u64 {
     ms_at(Instant::now())
 }
 
+/// `at` in milliseconds on the clock [`now_ms`] reads, for a stamp read once and shared by several
+/// notes.
 pub fn ms_at(at: Instant) -> u64 {
     let epoch = *EPOCH.get_or_init(Instant::now);
     u64::try_from(at.saturating_duration_since(epoch).as_millis()).unwrap_or(u64::MAX)
@@ -582,8 +594,8 @@ pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
     }
 }
 
-/// A wedged veto becomes `Unreachable` here: the failure took the connection its pile was on, so
-/// only a contact can say the worker is back.
+/// Once nothing is heard for the stall threshold, a wedged veto becomes `Unreachable` here: the
+/// failure took the connection its pile was on, so only a contact can say the worker is back.
 pub fn on_contact_failed(worker: &Arc<dyn Worker>, what: &'static str) {
     on_contact_failed_with(worker, what, thresholds().0);
 }
@@ -700,6 +712,8 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
     }
 }
 
+/// Note token progress on the `runtime` a stream captured from `worker` at its start, and clear a
+/// stall veto through `worker` when one stands.
 pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
     runtime.note_token_progress_at(now_ms);
     if runtime.stall_reason().is_some() {

@@ -202,8 +202,8 @@ pub(crate) fn map_oracle_error(err: oracle::Error) -> Failure {
     }
 }
 
-/// Set `TNS_ADMIN` once during [`OracleStore::new`], before pool creation and worker threads;
-/// `set_var` is unsafe with concurrent environment access.
+/// Call once during [`OracleStore::new`], before pool creation and worker threads: setting
+/// `TNS_ADMIN` is unsafe with concurrent environment access.
 pub(crate) fn configure_oracle_env(config: &OracleConfig) -> Result<(), String> {
     if let Some(wallet_path) = &config.wallet_path {
         let path = Path::new(wallet_path);

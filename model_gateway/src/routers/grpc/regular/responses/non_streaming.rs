@@ -38,9 +38,8 @@ use crate::{
     tenant::storage_tenant,
 };
 
-/// Return the chat completion's session header, if issued, alongside the body.
-/// A foreground response with `store` true or unset must be stored before success.
-/// Chat pipeline errors already carry the HTTP status to return.
+/// A foreground response with `store` true or unset must be stored before success. Chat pipeline
+/// errors already carry the HTTP status to return.
 pub(super) async fn route_responses_internal(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -79,7 +78,6 @@ pub(super) async fn route_responses_internal(
     Ok((responses_response, issued))
 }
 
-/// A request without MCP may still use client functions.
 async fn execute_without_mcp(
     ctx: &ResponsesContext,
     modified_request: &ResponsesRequest,
@@ -126,13 +124,8 @@ async fn execute_without_mcp(
     })
 }
 
-/// Return the session header, if any, from the turn that produced the answer.
-/// Both MCP loops start with the request after `load_history`. Use that tool list for both
-/// approval and server connections, including MCP tools declared in input items.
-/// Keep stored calls and outputs ahead of new ones (`build_next_request`). On later turns
-/// `FoldedInput` folds only appended items. See `ToolLoopState` for reasoning placement.
-/// A truncated or failed generation or an unfinished server call blocks dispatch of the
-/// whole batch, even complete calls. Hide and skip server calls proposed on `final_turn`.
+/// Both MCP loops use the post-`load_history` tool list for approval and server connections. A
+/// truncated or failed generation or unfinished server call blocks the whole batch.
 pub(super) async fn execute_tool_loop(
     ctx: &ResponsesContext,
     mut current_request: ResponsesRequest,
@@ -287,7 +280,6 @@ pub(super) async fn execute_tool_loop(
             let (mcp_tool_calls, function_tool_calls, tool_call_limit) =
                 partition_tool_calls(tool_calls, &session, &state, max_tool_calls, false);
 
-            // Reuse each format for arguments and output to avoid two extra `Arc<str>` allocations.
             // `execute_tools` must preserve input order and length for the format zip.
             let prepared: Vec<(ToolExecutionInput, ResponseFormat)> = mcp_tool_calls
                 .into_iter()
@@ -346,9 +338,8 @@ pub(super) async fn execute_tool_loop(
                 state.total_calls += 1;
             }
 
-            // The safety cap ends the response with an error. Otherwise a client call ends it
-            // with the generation's status. The user cap alone allows one final turn on the
-            // results with server tools withheld.
+            // The safety cap ends the response with an error; a client call ends it. The user cap
+            // alone allows one final turn on the results with server tools withheld.
             if tool_call_limit == Some(McpToolCallLimit::Safety) || !function_tool_calls.is_empty()
             {
                 let mut responses_response = conversions::chat_to_responses(
@@ -394,9 +385,8 @@ pub(super) async fn execute_tool_loop(
 
             state.final_turn = tool_call_limit == Some(McpToolCallLimit::User);
 
-            // Start timing before building the next request to exclude earlier generations and
-            // tool calls from `context::dispatch_wait`. The first turn uses request entry. Without
-            // an entry stamp (as in background sync work), no turn records a wait.
+            // Start timing before building the next request to exclude earlier generations and tool
+            // calls from `context::dispatch_wait`.
             turn_entered = RequestStarted::current().map(|_| RequestStarted::now());
 
             current_request = build_next_request(&mut state, current_request);

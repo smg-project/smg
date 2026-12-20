@@ -1,5 +1,5 @@
 //! [`PriorityScheduler::admit`] handles incoming requests. The dispatcher drains queued
-//! waiters on slot releases, capacity growth and starvation ticks.
+//! waiters on slot releases, capacity changes and starvation ticks.
 
 use std::{
     sync::{
@@ -29,6 +29,7 @@ const PREEMPTION_WAIT_BUDGET: Duration = Duration::from_millis(50);
 
 const PREEMPTION_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
+/// Why [`PriorityScheduler::new`] refuses the settings: class reservations that exceed capacity.
 #[derive(Debug, Error, PartialEq)]
 pub enum SchedulerInitError {
     #[error("sum of class reservations ({reserved}) exceeds capacity ({capacity})")]
@@ -40,6 +41,7 @@ pub enum AdmitOutcome {
     Rejected(RejectionReason),
 }
 
+/// Why the scheduler refused a request; the client gets the matching [`super::SchedulerError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectionReason {
     QueueFull,
@@ -69,6 +71,8 @@ impl Drop for PriorityScheduler {
 }
 
 impl PriorityScheduler {
+    /// Builds a scheduler of `capacity` slots; errors when the classes' reservations, each capped
+    /// at `capacity`, together exceed it.
     pub fn new(
         settings: &SchedulerSettings,
         capacity: u16,
@@ -101,6 +105,7 @@ impl PriorityScheduler {
         }))
     }
 
+    /// Takes a free slot for `class` without queueing; `None` when no slot is free.
     pub fn acquire_inflight(
         self: &Arc<Self>,
         class: Class,
@@ -222,9 +227,7 @@ impl PriorityScheduler {
     }
 
     fn leave_ahead_count(&self, handle: &InflightHandle) {
-        if handle.leave_ahead_count() {
-            self.ahead_of_first_byte[handle.class() as usize].fetch_sub(1, Ordering::AcqRel);
-        }
+        handle.leave_ahead_count(&self.ahead_of_first_byte);
     }
 
     #[cfg(test)]
@@ -338,13 +341,14 @@ impl PriorityScheduler {
                 continue;
             }
             let permit = self.register_inflight(class, request_id);
+            // A failed send drops the permit, which releases the slot: the caller must not.
             let _ = permit_tx.send(permit);
             return true;
         }
     }
 
     /// Drain until no further progress on notifications or starvation ticks. Apply watched
-    /// capacity changes and trigger another drain on growth.
+    /// capacity changes and trigger another drain on each one.
     pub fn spawn_dispatcher(self: &Arc<Self>, capacity_watch: watch::Receiver<u16>) {
         self.spawn_dispatcher_inner(capacity_watch, None);
     }
@@ -413,6 +417,8 @@ impl PriorityScheduler {
         });
     }
 
+    /// Spawns a task that samples the capacity and autoscaling gauges every `interval` until the
+    /// scheduler is dropped.
     pub fn spawn_sampler(self: &Arc<Self>, interval: Duration) {
         let weak = Arc::downgrade(self);
         #[expect(
@@ -481,10 +487,6 @@ impl PriorityScheduler {
         queue_pressure.max(slot_pressure).min(1.0)
     }
 
-    /// Capacity and reservations are separate atomics. Publish reservations first on growth
-    /// so new slots aren't exposed before higher classes can claim their share. On shrink,
-    /// lower capacity first. `slots_available_to` saturates, so temporary excess reservations
-    /// can restrict admissions without creating extra headroom.
     fn apply_new_capacity(&self, new_capacity: u16) {
         let old = self.slot_pool.capacity();
         if new_capacity == old {
@@ -513,20 +515,9 @@ impl PriorityScheduler {
             desired
         };
 
-        if new_capacity > old {
-            for class in Class::ALL {
-                self.slot_pool
-                    .set_reserved(class, new_reserved[class as usize]);
-            }
-            self.slot_pool.set_capacity(new_capacity);
-            self.release_notify.notify_one();
-        } else {
-            self.slot_pool.set_capacity(new_capacity);
-            for class in Class::ALL {
-                self.slot_pool
-                    .set_reserved(class, new_reserved[class as usize]);
-            }
-        }
+        self.slot_pool.resize(new_capacity, new_reserved);
+        // A shrink can open slots too, when the reservations drop by more than the capacity.
+        self.release_notify.notify_one();
     }
 }
 
@@ -598,6 +589,8 @@ fn queue_for(settings: &SchedulerSettings, class: Class) -> Arc<dyn ClassQueue> 
     ))
 }
 
+/// Holds one slot until drop, which unregisters the handle, releases the slot and wakes the
+/// dispatcher.
 pub struct SchedulerPermit {
     scheduler: Arc<PriorityScheduler>,
     handle: Arc<InflightHandle>,
@@ -619,8 +612,14 @@ impl SchedulerPermit {
         marked
     }
 
+    /// Returns the token the scheduler cancels when it preempts this request.
     pub fn cancel_token(&self) -> CancellationToken {
         self.handle.cancel_token()
+    }
+
+    /// See [`InflightHandle::is_preemptible`].
+    pub fn is_preemptible(&self) -> bool {
+        self.handle.is_preemptible()
     }
 }
 

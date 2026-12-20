@@ -4934,6 +4934,7 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
                 ));
             }
         }
+        // Hosted, MCP, custom, `apply_patch` and `shell` choices are resolved at routing time.
         ResponsesToolChoice::Options(_)
         | ResponsesToolChoice::Types { .. }
         | ResponsesToolChoice::Mcp { .. }

@@ -15,6 +15,8 @@ pub async fn connect_static_server(
     Ok(())
 }
 
+/// Connect a dynamic MCP server and record its tools' formats in `registry`; returns the server's
+/// assigned key and the outcome of its tool listing.
 pub async fn connect_dynamic_server(
     orchestrator: &McpOrchestrator,
     registry: &FormatRegistry,

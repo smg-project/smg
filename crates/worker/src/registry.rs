@@ -52,6 +52,7 @@ mod snapshot;
 #[cfg(feature = "workflow")]
 mod zmq_ranks;
 
+/// Unique identifier for a worker.
 #[derive(Debug, Clone, Eq)]
 pub struct WorkerId(String);
 
@@ -76,10 +77,12 @@ impl PartialEq for WorkerId {
 }
 
 impl WorkerId {
+    /// Create an id from a fresh time-ordered UUID (v7).
     pub fn new() -> Self {
         Self(Uuid::now_v7().to_string())
     }
 
+    /// Wrap `s` as an id as it is, without checking that it is a UUID.
     pub fn from_string(s: String) -> Self {
         Self(s)
     }
@@ -142,6 +145,8 @@ pub enum WorkerOrigin {
     Mesh,
 }
 
+/// A worker's id, status and health-check settings, copied for a subscriber that starts late or
+/// fell behind the event stream.
 #[derive(Debug, Clone)]
 pub struct WorkerDescriptor {
     pub worker_id: WorkerId,
@@ -155,8 +160,9 @@ pub struct WorkerDescriptor {
 pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
     /// Build a per-model value under its model index guard (and the fleet value
     /// when [`Self::of_fleet`] returns `None`).
-    /// Only the worker crate's routing projection reads members here and
-    /// attaches each pool's `PoolRoutingSummary` without blocking (using a
+    /// Only the worker crate reads members here: its routing projection and
+    /// [`by_worker_type`](crate::runtime::PoolRoutingSummary::by_worker_type).
+    /// Each attaches a pool's `PoolRoutingSummary` without blocking (using a
     /// nonblocking `try_lock` with a lock-free pending handoff). Take no
     /// blocking lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
@@ -196,6 +202,7 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         Self::of_fleet(self.members(), aliases)
     }
 
+    /// The generation's members, as [`Self::of`] took them.
     fn members(&self) -> &Arc<[Arc<dyn Worker>]>;
 }
 
@@ -205,6 +212,8 @@ struct ModelRetry {
     derived: bool,
 }
 
+/// The registry's maps hash with `FxBuildHasher` because their keys are the server's own: a
+/// request's model string is only looked up, never inserted.
 type ModelIndex<G> = Arc<DashMap<String, Arc<G>, FxBuildHasher>>;
 
 /// Iterating a map costs one lock and one allocation per shard, so the count must not follow the
@@ -411,7 +420,8 @@ pub struct WorkerRegistry<G> {
 
 impl<G: Generation> WorkerRegistry<G> {
     pub fn new() -> Self {
-        // Unbounded so a worker's detached handshake task never blocks on a busy manager.
+        // Unbounded so a worker's detached handshake task never blocks on a busy manager; signals
+        // must stay rare, since nothing drains them while no manager loop runs.
         let (connect_signal_tx, connect_signal_rx) = mpsc::unbounded_channel();
         let empty_generation = Arc::new(G::of(Arc::from(Self::EMPTY_WORKERS)));
         let capped_shards =
@@ -474,6 +484,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// Set the engine connector that workers imported from mesh peers connect through.
     #[must_use]
     pub fn with_engine_connector(mut self, connector: Arc<dyn EngineConnector>) -> Self {
         self.engine_connector = Some(connector);
@@ -487,6 +498,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.worker_origins.get(worker_id).map(|entry| *entry)
     }
 
+    /// Whether a worker this node owns serves the canonical model `model_id`.
     pub fn serves_model_locally(&self, model_id: &str) -> bool {
         let Some(indexed) = self
             .model_index
@@ -517,6 +529,8 @@ impl<G: Generation> WorkerRegistry<G> {
         self.monitor_event_tx.subscribe()
     }
 
+    /// A sender through which a worker signals the manager's loop, such as when its backend
+    /// connection completes.
     pub fn connect_signal_sender(&self) -> mpsc::UnboundedSender<WorkerSignal> {
         self.connect_signal_tx.clone()
     }
@@ -543,16 +557,21 @@ impl<G: Generation> WorkerRegistry<G> {
         self.connect_signal_home.notified().await;
     }
 
+    /// True if any registered ZMQ worker is still `Pending`, waiting on its connect signal rather
+    /// than a health poll to reach `Ready`.
     pub fn has_workers_awaiting_connect_signal(&self) -> bool {
         self.get_by_connection(ConnectionMode::Zmq)
             .iter()
             .any(|w| w.status() == WorkerStatus::Pending)
     }
 
+    /// Look up a worker by its ID.
     pub fn get(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
         self.workers.get(worker_id).map(|entry| entry.clone())
     }
 
+    /// Under the worker's mutation lock, which a replacement holds to change revision and status,
+    /// so the fields read describe one instance.
     pub(crate) fn snapshot_for_probe(&self, worker_id: &WorkerId) -> Option<ProbeSnapshot> {
         let lock = self
             .worker_mutation_locks
@@ -577,14 +596,20 @@ impl<G: Generation> WorkerRegistry<G> {
         })
     }
 
+    /// Look up a live worker by its URL; a URL without a scheme also matches its `http://` or
+    /// `grpc://` form.
     pub fn get_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
         self.resolve_url_to_id(url).and_then(|id| self.get(&id))
     }
 
+    /// Look up a live worker's id by its URL; a URL without a scheme also matches its `http://` or
+    /// `grpc://` form.
     pub fn get_id_by_url(&self, url: &str) -> Option<WorkerId> {
         self.resolve_url_to_id(url)
     }
 
+    /// The id `url` maps to, a reservation from [`Self::reserve_id_for_url`] included, where
+    /// [`Self::get_id_by_url`] answers for live workers alone.
     pub fn get_id_by_url_or_reservation(&self, url: &str) -> Option<WorkerId> {
         self.url_to_id.get(url).map(|id| id.clone())
     }
@@ -619,6 +644,7 @@ impl<G: Generation> WorkerRegistry<G> {
         None
     }
 
+    /// Reverse-lookup the URL for a given worker ID.
     pub fn get_url_by_id(&self, worker_id: &WorkerId) -> Option<String> {
         if let Some(worker) = self.get(worker_id) {
             return Some(worker.url().to_string());
@@ -630,6 +656,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     const EMPTY_WORKERS: &'static [Arc<dyn Worker>] = &[];
 
+    /// Return all workers serving a canonical model or alias.
     pub fn get_by_model(&self, model_id: &str) -> Arc<[Arc<dyn Worker>]> {
         if let Some(workers) = self.model_index.get(model_id) {
             return Arc::clone(workers.members());
@@ -644,6 +671,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .unwrap_or_else(|| Arc::from(Self::EMPTY_WORKERS))
     }
 
+    /// Return workers directly serving `model_id` in `model_index`, ignoring `model_alias_index`.
     pub fn get_canonical_by_model(&self, model_id: &str) -> Arc<[Arc<dyn Worker>]> {
         self.model_index
             .get(model_id)
@@ -651,6 +679,8 @@ impl<G: Generation> WorkerRegistry<G> {
             .unwrap_or_else(|| Arc::clone(self.empty_generation.members()))
     }
 
+    /// The model's generation, an alias looked up as its canonical model; `None` for a model no
+    /// worker serves.
     pub fn model_generation(&self, model_id: &str) -> Option<Arc<G>> {
         // Bind the clone via a `let` so the shard `Ref` drops at the end of the statement: what a
         // host builds from the value must not run under the shard read guard.
@@ -665,6 +695,7 @@ impl<G: Generation> WorkerRegistry<G> {
         canonical_id.and_then(|canonical_id| self.canonical_model_generation(canonical_id.as_ref()))
     }
 
+    /// Canonical-only generation lookup (`model_index` only, ignoring aliases).
     pub fn canonical_model_generation(&self, model_id: &str) -> Option<Arc<G>> {
         let snapshot = self
             .model_index
@@ -673,6 +704,8 @@ impl<G: Generation> WorkerRegistry<G> {
         snapshot
     }
 
+    /// The model's generation (alias-aware): the global one for [`UNKNOWN_MODEL_ID`], the shared
+    /// empty one for a model nobody serves.
     pub fn generation(&self, model_id: &str) -> Arc<G> {
         if model_id == UNKNOWN_MODEL_ID {
             return self.global_generation();
@@ -681,6 +714,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .unwrap_or_else(|| Arc::clone(&self.empty_generation))
     }
 
+    /// Like [`Self::generation`], consulting `model_index` only (never aliases).
     pub fn canonical_generation(&self, model_id: &str) -> Arc<G> {
         if model_id == UNKNOWN_MODEL_ID {
             return self.global_generation();
@@ -689,10 +723,13 @@ impl<G: Generation> WorkerRegistry<G> {
             .unwrap_or_else(|| Arc::clone(&self.empty_generation))
     }
 
+    /// Whether an all-overloaded candidate pool is refused (`true`) or steered to its least-loaded
+    /// worker (the default).
     pub fn overload_shed_enabled(&self) -> bool {
         self.overload_shed.load(Ordering::Relaxed)
     }
 
+    /// Set `--worker-overload-shed` for every router reading this registry.
     pub fn set_overload_shed(&self, shed: bool) {
         self.overload_shed.store(shed, Ordering::Relaxed);
     }
@@ -735,6 +772,8 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// Flag transitions since the registry was built, including each flag lowered by a clear,
+    /// removal or replacement.
     pub fn overload_edges(&self) -> u64 {
         self.overload_edges.load(Ordering::Relaxed)
     }
@@ -748,6 +787,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .is_some_and(|current| Arc::ptr_eq(current.value(), worker))
     }
 
+    /// Lower the overload flag on every registered worker, returning how many were lowered.
     pub fn clear_all_overload_flags(&self) -> usize {
         let workers: Vec<Arc<dyn Worker>> = self
             .workers
@@ -760,6 +800,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .count()
     }
 
+    /// Workers of `model_id` currently flagged overloaded.
     pub fn overloaded_worker_count(&self, model_id: &str) -> usize {
         if let Some(count) = self.model_overloaded.get(model_id) {
             return count.load(Ordering::Acquire);
@@ -799,6 +840,8 @@ impl<G: Generation> WorkerRegistry<G> {
         self.resolve_alias(model_id, false)
     }
 
+    /// The canonical model a self-hosted alias names; `None` for a canonical model, an unknown name
+    /// or an external provider's alias.
     pub fn resolve_self_hosted_model_alias(&self, model_id: &str) -> Option<Arc<str>> {
         self.resolve_alias(model_id, true)
     }
@@ -864,6 +907,7 @@ impl<G: Generation> WorkerRegistry<G> {
         aliases
     }
 
+    /// Return all workers of a given type as an immutable shared slice.
     pub fn get_by_type(&self, worker_type: WorkerType) -> Arc<[Arc<dyn Worker>]> {
         let workers: Vec<Arc<dyn Worker>> = self
             .type_workers
@@ -873,6 +917,7 @@ impl<G: Generation> WorkerRegistry<G> {
         Arc::from(workers.into_boxed_slice())
     }
 
+    /// Return all workers using a given connection mode (HTTP, gRPC or ZMQ).
     pub fn get_by_connection(&self, connection_mode: ConnectionMode) -> Arc<[Arc<dyn Worker>]> {
         let workers: Vec<Arc<dyn Worker>> = self
             .connection_workers
@@ -882,14 +927,17 @@ impl<G: Generation> WorkerRegistry<G> {
         Arc::from(workers.into_boxed_slice())
     }
 
+    /// Return every prefill worker, regardless of which model they serve.
     pub fn get_prefill_workers(&self) -> Arc<[Arc<dyn Worker>]> {
         self.get_by_type(WorkerType::Prefill)
     }
 
+    /// Return every decode worker, regardless of which model they serve.
     pub fn get_decode_workers(&self) -> Arc<[Arc<dyn Worker>]> {
         self.get_by_type(WorkerType::Decode)
     }
 
+    /// Return workers matching every supplied filter.
     pub fn get_workers_filtered(
         &self,
         model_id: Option<&str>,
@@ -932,6 +980,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// Return an owned snapshot of every registered worker.
     pub fn get_all(&self) -> Vec<Arc<dyn Worker>> {
         self.workers
             .iter()
@@ -939,6 +988,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
+    /// Return every worker paired with its ID.
     pub fn get_all_with_ids(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
         self.workers
             .iter()
@@ -946,6 +996,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
+    /// Return every worker's URL as a freshly allocated `Vec`.
     pub fn get_all_urls(&self) -> Vec<String> {
         self.workers
             .iter()
@@ -953,6 +1004,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
+    /// Return every worker's URL paired with its optional API key.
     pub fn get_all_urls_with_api_key(&self) -> Vec<(String, Option<String>)> {
         self.workers
             .iter()
@@ -965,6 +1017,8 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
+    /// Return each registered worker's id, status and health-check settings, for a subscriber
+    /// rebuilding its view of the registry.
     pub fn reconcile_snapshot(&self) -> Vec<WorkerDescriptor> {
         self.workers
             .iter()
@@ -980,6 +1034,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
+    /// Return the set of model IDs that currently have at least one worker serving them.
     pub fn get_models(&self) -> Vec<String> {
         self.model_index
             .iter()
@@ -988,12 +1043,15 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
+    /// Counts the models the published fleet ([`Self::global_generation`]) shows: each worker's
+    /// cards and its primary model, `unknown` once for untagged workers.
     pub fn model_count(&self) -> usize {
         self.fleet_models.load(Ordering::Relaxed)
     }
 
-    /// The flag is read first: a publication swaps in the fleet showing that write before it clears
-    /// the flag.
+    /// The flag says whether a write has made a regular HTTP worker or alias routable before the
+    /// fleet shows it. The flag is read first: a publication swaps in the fleet showing that write
+    /// before it clears the flag.
     pub fn fleet_and_held_back_body_edit(&self) -> (Arc<G>, bool) {
         let held_back = self.unpublished_body_edit.load(Ordering::SeqCst);
         #[cfg(test)]
@@ -1031,6 +1089,8 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// Counts the keys of the model index that hold a worker, as [`Self::get_models`] lists them,
+    /// without locking the index.
     pub fn indexed_model_count(&self) -> usize {
         self.indexed_models.load(Ordering::Relaxed)
     }
@@ -1098,6 +1158,8 @@ impl<G: Generation> WorkerRegistry<G> {
         .flatten()
     }
 
+    /// Returns `true` for the model IDs listed by [`Self::get_models`] and their registered
+    /// aliases.
     pub fn contains_model(&self, model_id: &str) -> bool {
         if self.model_has_workers(model_id) {
             return true;
@@ -1107,6 +1169,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .is_some_and(|resolved| self.model_has_workers(resolved.canonical_id.as_ref()))
     }
 
+    /// Whether `model_id` itself is directly served in `model_index`, ignoring `model_alias_index`.
     pub fn contains_canonical_model(&self, model_id: &str) -> bool {
         self.model_has_workers(model_id)
     }
@@ -1117,6 +1180,8 @@ impl<G: Generation> WorkerRegistry<G> {
             .is_some_and(|workers| !workers.members().is_empty())
     }
 
+    /// The `model` label of request metrics: `model_id` while a worker serves it (an alias
+    /// included) or it is [`UNKNOWN_MODEL_ID`], else [`metrics_labels::MODEL_OTHER`].
     pub fn metric_model_label<'a>(&self, model_id: &'a str) -> &'a str {
         if model_id == UNKNOWN_MODEL_ID || self.contains_model(model_id) {
             model_id
@@ -1133,6 +1198,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.workers.is_empty()
     }
 
+    /// Return a consolidated snapshot of registry statistics.
     pub fn stats(&self) -> WorkerRegistryStats {
         let total_workers = self.workers.len();
         let total_models = self.indexed_model_count();
@@ -1194,6 +1260,8 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// Return `(regular_count, pd_count)`, where `pd_count` counts every worker that is not
+    /// regular, encode workers included.
     pub fn get_worker_distribution(&self) -> (usize, usize) {
         let regular_count = self
             .type_workers
@@ -1257,17 +1325,23 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
-    // Every method in this section holds the per-worker mutation lock and emits exactly one
-    // `WorkerEvent` before releasing it; new mutation methods must follow this pattern.
+    // The register, replace, status and remove methods hold the per-worker mutation lock and emit
+    // at most one `WorkerEvent` before releasing it (a batch sends it after its publication); new
+    // mutation methods must follow this pattern.
 
+    /// Register a new local worker under its URL's id, a reserved one included; `None` when a
+    /// worker already stands there.
     pub fn register(&self, worker: Arc<dyn Worker>) -> Option<WorkerId> {
         self.register_inner(worker, WorkerOrigin::Local, true)
     }
 
+    /// Register or replace a worker (upsert).
     pub fn register_or_replace(&self, worker: Arc<dyn Worker>) -> WorkerId {
         self.upsert(worker, ReplacementStatus::Inherit)
     }
 
+    /// [`Self::register_or_replace`] that lifts a drain: a `Draining` worker it replaces reads
+    /// `Pending`, a `Failed` one starts its probes anew.
     pub fn register_or_replace_clearing_drain(&self, worker: Arc<dyn Worker>) -> WorkerId {
         self.upsert(
             worker,
@@ -1275,6 +1349,8 @@ impl<G: Generation> WorkerRegistry<G> {
         )
     }
 
+    /// [`Self::register_or_replace`] for a registration of the URL as another worker than the one
+    /// that stands there: the replacement is admitted anew.
     pub fn register_or_replace_starting_anew(
         &self,
         worker: Arc<dyn Worker>,
@@ -1341,10 +1417,14 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// Replace the worker under `worker_id` with `new_worker` at the same URL; `false` when it is
+    /// gone or the URL differs.
     pub fn replace(&self, worker_id: &WorkerId, new_worker: Arc<dyn Worker>) -> bool {
         self.replace_inner(worker_id, new_worker, None, None, None)
     }
 
+    /// Replace an existing worker and claim local ownership of its URL; `false` when it is gone or
+    /// its revision is not `expected_revision`.
     pub fn replace_claiming_local(
         &self,
         worker_id: &WorkerId,
@@ -1367,6 +1447,8 @@ impl<G: Generation> WorkerRegistry<G> {
         )
     }
 
+    /// [`Self::replace_claiming_local`] for `PUT /workers/{worker_id}`, which also returns `false`
+    /// when the worker reads `Draining` under its lock.
     pub fn replace_claiming_local_unless_draining(
         &self,
         worker_id: &WorkerId,
@@ -1656,6 +1738,8 @@ impl<G: Generation> WorkerRegistry<G> {
         true
     }
 
+    /// Set a worker's lifecycle status under its lock and announce `StatusChanged`; `Some((old,
+    /// new))` only when the status changed.
     pub fn transition_status(
         &self,
         worker_id: &WorkerId,
@@ -1664,6 +1748,8 @@ impl<G: Generation> WorkerRegistry<G> {
         self.transition_status_inner(worker_id, None, new_status)
     }
 
+    /// [`Self::transition_status`] that changes nothing and returns `None` when the worker's
+    /// revision is no longer `expected_revision`.
     pub fn transition_status_if_revision(
         &self,
         worker_id: &WorkerId,
@@ -1673,6 +1759,8 @@ impl<G: Generation> WorkerRegistry<G> {
         self.transition_status_inner(worker_id, Some(expected_revision), new_status)
     }
 
+    /// Run `f` on the worker under its lock and set the status `f` returns; `None` when the worker
+    /// is gone or its revision is not `expected_revision`.
     pub fn apply_if_revision<T, F>(
         &self,
         worker_id: &WorkerId,
@@ -1754,6 +1842,8 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// Write a host's own retry config for a model group over any stored one; with `enabled` false
+    /// it stores `max_retries` 1.
     pub fn set_model_retry_config(&self, model_id: &str, mut config: RetryConfig, enabled: bool) {
         if !enabled {
             config.max_retries = 1;
@@ -1903,6 +1993,8 @@ impl<G: Generation> WorkerRegistry<G> {
             || overrides.disable_retry.is_some()
     }
 
+    /// Write refreshed model cards if `worker` is still the current handle; `false` when it is not
+    /// or the cards are unchanged.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
         if worker.models() == models {
             return false;
@@ -1940,6 +2032,7 @@ impl<G: Generation> WorkerRegistry<G> {
         true
     }
 
+    /// Publish every model's generation again over its same workers, and the global generation.
     pub fn publish_again(&self) {
         let mut previous = Vec::with_capacity(self.model_index.len());
         for mut entry in self.model_index.iter_mut() {
@@ -1978,19 +2071,25 @@ impl<G: Generation> WorkerRegistry<G> {
         model_ids
     }
 
+    /// Reserve (or retrieve) a stable UUID for a worker URL.
     pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
         self.url_to_id.entry(url.to_string()).or_default().clone()
     }
 
+    /// Drop the id [`Self::reserve_id_for_url`] reserved for `url` unless a worker registered under
+    /// it.
     pub fn release_reservation(&self, url: &str) {
         self.url_to_id
             .remove_if(url, |_, id| !self.workers.contains_key(id));
     }
 
+    /// Remove a worker by ID and clean up every index entry.
     pub fn remove(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
         self.remove_inner(worker_id, None, None, false)
     }
 
+    /// Remove the worker only while `condition` holds of it, read under the per-worker lock that
+    /// the removal takes.
     pub fn remove_if<F>(&self, worker_id: &WorkerId, mut condition: F) -> Option<Arc<dyn Worker>>
     where
         F: Fn(&Arc<dyn Worker>) -> bool,
@@ -1998,8 +2097,8 @@ impl<G: Generation> WorkerRegistry<G> {
         self.remove_inner(worker_id, None, Some(&mut condition), false)
     }
 
-    /// The origin is re-checked under the mutation lock: a lock-free pre-check alone races
-    /// `replace_inner`'s promotion to Local.
+    /// With `expect_origin`, the origin is re-checked under the mutation lock: a lock-free
+    /// pre-check alone races `replace_as`'s promotion to Local.
     fn remove_inner(
         &self,
         worker_id: &WorkerId,
@@ -2131,6 +2230,8 @@ impl<G: Generation> WorkerRegistry<G> {
         self.remove(&worker_id)
     }
 
+    /// Remove a mesh-imported worker on a peer's tombstone; `None`, and nothing removed, when this
+    /// node owns the worker.
     pub fn remove_remote(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
         match self.origin_of(worker_id) {
             Some(WorkerOrigin::Mesh) => {
@@ -2147,6 +2248,8 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// The models whose policy `worker` keeps: the models it serves, the models its registration
+    /// listed and its primary model.
     pub fn policy_model_ids(worker: &Arc<dyn Worker>) -> Vec<String> {
         let mut model_ids = worker_model_ids(worker);
         let registered = worker.metadata().spec.models.all().iter();
@@ -2457,6 +2560,8 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// Group synchronous writes on this thread, so a pass that adds or removes several workers
+    /// builds the fleet once.
     pub fn batch_membership<T>(&self, count: usize, write: impl FnOnce() -> T) -> T {
         let _batch = if count > 1 {
             let mut update = self.global_routing_update.lock();
@@ -2522,6 +2627,8 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         update.shown = models_shown_by(&members);
         let models = update.shown.len();
+        // Raised before the swap and lowered after, so a reader that loads the fleet and then
+        // `model_count` is never told fewer models than the fleet shows.
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
         let next = match G::of_fleet(&members, || self.active_aliases(&update)) {
             Some(generation) => generation,
@@ -2567,10 +2674,12 @@ impl<G: Generation> WorkerRegistry<G> {
         let _ = self.event_tx.send(event);
     }
 
+    /// The last complete generation of all registered workers.
     pub fn global_generation(&self) -> Arc<G> {
         self.global_routing_snapshot.load_full()
     }
 
+    /// How many fleet generations this registry has built.
     #[cfg(any(test, feature = "test-util"))]
     pub fn fleet_builds(&self) -> usize {
         self.global_routing_update.lock().builds
@@ -2827,6 +2936,8 @@ impl<G: Generation> WorkerRegistry<G> {
 
 #[cfg(any(test, feature = "test-util"))]
 impl<G: Generation> WorkerRegistry<G> {
+    /// Run `transition` on another thread, pause it before it takes the worker's lock, run
+    /// `other_write`, then let it finish and return its result.
     #[expect(
         clippy::expect_used,
         reason = "test support: a hook nobody observes must fail the test that set it"
@@ -2894,6 +3005,7 @@ enum PublishedSpec {
     Spec(Box<crate::worker::WorkerSpec>),
 }
 
+/// A worker as another node published it: what the registry reads of a remote record.
 #[derive(Debug, Clone)]
 pub struct RemoteWorkerState {
     pub worker_id: String,
@@ -2905,6 +3017,8 @@ pub struct RemoteWorkerState {
 }
 
 impl<G: Generation> WorkerRegistry<G> {
+    /// Import or update a worker another node published; ZMQ workers and workers this node owns are
+    /// left alone.
     pub fn on_remote_worker_state(&self, state: &RemoteWorkerState) {
         // ZMQ is a same-host transport: its `ipc://` endpoint names a socket on the publisher's
         // machine; this guard also covers peers running older builds.
@@ -3175,6 +3289,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 }
 
+/// The unique ids of the worker's model cards, or its primary model alone when it has none.
 pub fn worker_model_ids(worker: &Arc<dyn Worker>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut model_ids: Vec<String> = worker

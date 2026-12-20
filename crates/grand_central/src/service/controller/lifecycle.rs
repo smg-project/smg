@@ -96,6 +96,7 @@ pub(crate) fn ticket_given_up(store: &MemoryStore, gateway: GatewayId, ticket: u
     store.with_snapshot(|world| world.front().given_up_by(gateway, ticket));
 }
 
+/// Whether `lease` is a gateway's own id ([`LeaseId::OWN`]).
 /// A frame under such an id is handed to no file: each would take a slot of a file's ring, where a
 /// full ring holds its hand.
 pub(super) const fn own(lease: LeaseId) -> bool {

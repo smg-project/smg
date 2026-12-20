@@ -1,5 +1,6 @@
-//! An omitted KV transfer ID preserves that rank's last ID if it fits the registration bounds,
-//! before facts are compared. An explicit label wins.
+//! Within a row's life, an omitted KV transfer ID preserves that rank's last ID if it fits the
+//! registration bounds, before facts are compared. An explicit label wins; `REPLACE` starts a new
+//! life.
 
 use super::*;
 

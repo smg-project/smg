@@ -4,10 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::tenant::is_canonical_serving_tenant_key;
 
+/// One tenant's per-minute limits and model rules; a request meets the tenant-wide limits and at
+/// most one model rule, in the default policy too.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantPolicySpec {
-    /// [`RateLimitYaml::default_policy`] requires `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_key: Option<String>,
     pub tokens_per_minute: u32,
@@ -162,6 +163,8 @@ fn validate_policy(label: &str, spec: &TenantPolicySpec) -> Result<(), RateLimit
 }
 
 impl RateLimitYaml {
+    /// Checks the document at load time: tenant keys present, canonical and unique, no key on the
+    /// default policy, and every policy's limits valid.
     pub fn validate(&self) -> Result<(), RateLimitConfigError> {
         if self.default_policy.tenant_key.is_some() {
             return Err(RateLimitConfigError::DefaultPolicyHasTenantKey);

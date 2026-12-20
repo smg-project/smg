@@ -18,10 +18,6 @@ use crate::{
     server::http_client,
 };
 
-/// An inventory with no model in it answers the gateway's JSON error
-/// envelope with a typed code, as every other refusal does, in the
-/// caller's shape: the OpenAI envelope, or the Messages envelope with its
-/// `request_id` for a Messages client.
 #[tokio::test]
 async fn an_empty_inventory_answers_the_error_envelope_in_the_callers_shape() {
     let registry = WorkerRegistry::new();
@@ -60,12 +56,6 @@ async fn an_empty_inventory_answers_the_error_envelope_in_the_callers_shape() {
     assert_eq!(body["request_id"], "req_2", "{body}");
 }
 
-/// A tenant-scoped credential must never reach the upstream fan-out:
-/// that would forward the gateway's own secret to an external provider
-/// as if it were the caller's BYOK token. Verified against a real mock
-/// upstream that counts hits, since a stubbed HTTP client can't
-/// distinguish "short-circuited" from "fell through and failed" by
-/// response alone: both end up returning registry models on failure.
 #[tokio::test]
 #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
 async fn a_gateway_credential_never_fans_out_upstream() {
@@ -96,8 +86,6 @@ async fn a_gateway_credential_never_fans_out_upstream() {
             .build(),
     );
     registry.register(external_worker);
-    // A non-external worker so the short-circuit path has something to
-    // return besides 503.
     let internal_worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://internal.invalid:8000")
             .worker_type(WorkerType::Regular)
@@ -136,9 +124,6 @@ async fn a_gateway_credential_never_fans_out_upstream() {
         "a tenant-scoped key must never trigger upstream BYOK fan-out"
     );
 
-    // Control: a genuinely unrecognized token still fans out, which
-    // confirms the short-circuit is keyed on the gateway's own
-    // credentials rather than disabled entirely.
     let req = Request::builder()
         .header(header::AUTHORIZATION, "Bearer not-a-gateway-key")
         .body(())
@@ -159,9 +144,6 @@ async fn a_gateway_credential_never_fans_out_upstream() {
     );
 }
 
-/// A stub provider at a loopback address: it records the credential
-/// headers of every request it gets and answers a one-model catalogue
-/// named after `label`.
 #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
 async fn recording_provider(label: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -196,7 +178,6 @@ async fn recording_provider(label: &'static str) -> (String, Arc<Mutex<Vec<Strin
     (format!("http://{addr}"), seen)
 }
 
-/// An external worker built from the spec a registration would carry.
 fn external_worker(spec: Value) -> Arc<dyn Worker> {
     let spec: WorkerSpec = serde_json::from_value(spec).unwrap();
     Arc::new(
@@ -206,19 +187,11 @@ fn external_worker(spec: Value) -> Arc<dyn Worker> {
     )
 }
 
-/// A caller's own credential reaches the providers of the API family the
-/// caller speaks and no other: an OpenAI-style bearer goes to the
-/// OpenAI-compatible upstreams, a Messages-style key to the Anthropic
-/// ones, so a key for one provider is never presented to another family's
-/// provider by the listing, and each caller is listed its own family's
-/// catalogue.
 #[tokio::test]
 async fn a_callers_credential_reaches_the_providers_of_its_api_family_alone() {
     let (unnamed_url, seen_by_unnamed) = recording_provider("open").await;
     let (anthropic_url, seen_by_anthropic) = recording_provider("claude").await;
     let registry = WorkerRegistry::new();
-    // An address naming no provider: the OpenAI-compatible router's
-    // fallback, as an OpenAI-compatible endpoint registers.
     registry.register(external_worker(serde_json::json!({
         "url": unnamed_url,
         "runtime_type": "external",
@@ -292,12 +265,6 @@ async fn a_callers_credential_reaches_the_providers_of_its_api_family_alone() {
     );
 }
 
-/// The list is in id order, not the registry's: the registry's map
-/// iterates in no fixed order, so a cursor would name another position
-/// on another replica or after a worker came or went. Two registries
-/// holding one inventory in different insertion orders serve the same
-/// pages, the first page is the first id, and the OpenAI-shaped list
-/// reads the same order.
 #[tokio::test]
 async fn the_list_is_in_id_order_whatever_the_registrys() {
     let inventory = || {
@@ -356,9 +323,6 @@ async fn the_list_is_in_id_order_whatever_the_registrys() {
     );
 }
 
-/// A stub Anthropic upstream at a loopback address: it records the query
-/// of every request and answers one page in the Messages shape, an
-/// entry the upstream marks `deprecated` with `has_more` for the rest.
 #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
 async fn paging_provider() -> (String, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -391,13 +355,6 @@ async fn paging_provider() -> (String, Arc<Mutex<Vec<String>>>) {
     (format!("http://{addr}"), seen)
 }
 
-/// A Messages client's own credential is answered with the page its
-/// upstream serves for the client's query, as the upstream served it:
-/// the upstream is asked for the query's parameters (and nothing the
-/// contract does not name), and its entry's `lifecycle`, token limits
-/// and dates and its page markers reach the client unchanged, where the
-/// gateway's own inventory would call every model `active` and page the
-/// upstream's first page as if it were the whole.
 #[tokio::test]
 async fn a_messages_clients_upstream_page_is_relayed_as_served() {
     let (upstream, seen) = paging_provider().await;
@@ -449,11 +406,6 @@ async fn a_messages_clients_upstream_page_is_relayed_as_served() {
     );
 }
 
-/// What an upstream's body is taken for: a Messages-shaped page is the
-/// page (an empty one only when the query narrows the list), a
-/// Messages-shaped body whose entries the contract cannot read is an
-/// upstream failure (never the whole inventory paged a second time),
-/// and for an OpenAI client any body is its ids.
 #[test]
 fn an_upstream_body_is_a_page_the_ids_or_a_failure() {
     let query = |q: &str| messages::ListModelsQuery::parse(Some(q)).expect("a query");
@@ -497,9 +449,6 @@ fn an_upstream_body_is_a_page_the_ids_or_a_failure() {
     .is_none());
 }
 
-/// An OpenAI-shaped inventory the gateway pages is sorted by id first, so
-/// a cursor names the same position whichever upstream answered; listed
-/// whole for an OpenAI client, it keeps the upstream's order.
 #[test]
 fn an_inventory_the_gateway_pages_is_sorted_by_id() {
     let query = |q: &str| messages::ListModelsQuery::parse(Some(q)).expect("a query");
@@ -530,7 +479,6 @@ fn registry_with(cards: Vec<ModelCard>) -> WorkerRegistry {
     registry
 }
 
-/// Register a self-hosted worker at `url` serving `cards`.
 fn register_worker(registry: &WorkerRegistry, url: &str, cards: Vec<ModelCard>) {
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
@@ -542,15 +490,10 @@ fn register_worker(registry: &WorkerRegistry, url: &str, cards: Vec<ModelCard>) 
     registry.register(worker);
 }
 
-/// A request id for the tests that do not read it back.
 fn rid() -> String {
     "req_test".to_owned()
 }
 
-/// The same inventory answers both API families, each in its own shape:
-/// the OpenAI list by default, the Anthropic list (page markers, `type`,
-/// `display_name`, `created_at`) when the request carries the header
-/// every Anthropic client sends.
 #[tokio::test]
 async fn the_list_takes_the_shape_of_the_callers_api_family() {
     let mut card = ModelCard::new("m1");
@@ -611,13 +554,6 @@ async fn the_list_takes_the_shape_of_the_callers_api_family() {
     );
 }
 
-/// The Messages-shaped list serves the page its query asks for over the
-/// listed names (the models, then their aliases): `limit` entries from
-/// the start, after the `after_id` entry or just before the `before_id`
-/// one, `has_more` for the rest; a value the contract does not take is a
-/// 400 in the Messages envelope naming the parameter. The entry carries
-/// `lifecycle` and the card's context length as both token limits. The
-/// OpenAI-shaped list has no paging and reads no query.
 #[tokio::test]
 async fn the_messages_shaped_list_pages_by_limit_and_cursor() {
     async fn page(
@@ -703,8 +639,6 @@ async fn the_messages_shaped_list_pages_by_limit_and_cursor() {
     );
 }
 
-/// A single model is found by its id or by an alias and answered in the
-/// caller's shape; an unknown id is the 404 every other route gives.
 #[tokio::test]
 async fn a_single_model_is_retrieved_by_id_or_alias() {
     let mut card = ModelCard::new("m1");
@@ -729,10 +663,6 @@ async fn a_single_model_is_retrieved_by_id_or_alias() {
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 }
 
-/// An unknown id is refused in the envelope of the API the caller speaks:
-/// the OpenAI-shaped one by default, the Messages envelope (top-level
-/// `type`, `error.type` `not_found_error`, `request_id`) under the header
-/// every Anthropic client sends, as `/v1/messages` refuses the same model.
 #[tokio::test]
 async fn an_unknown_model_is_refused_in_the_callers_envelope() {
     let registry = registry_with(vec![ModelCard::new("m1")]);
@@ -767,10 +697,6 @@ async fn an_unknown_model_is_refused_in_the_callers_envelope() {
     assert!(body["error"].get("param").is_none(), "{body}");
 }
 
-/// Every alias of a self-hosted model is listed as an entry of its own,
-/// after the models' own ids, with its model's `owned_by`, `created` and
-/// display name, in either shape of the list: a name a client may send
-/// is a name it can discover. A model without aliases lists as before.
 #[tokio::test]
 async fn every_alias_is_listed_as_an_entry_of_its_own() {
     let mut aliased = ModelCard::new("m1");
@@ -817,10 +743,6 @@ async fn every_alias_is_listed_as_an_entry_of_its_own() {
     assert_eq!(anthropic["last_id"], "alias-1b", "{anthropic}");
 }
 
-/// An alias two workers' cards declare is listed once, under the card
-/// the registry resolves it to (the first registered keeps it), whatever
-/// order the workers come back in: the entry describes the model routing
-/// sends the name to.
 #[tokio::test]
 async fn a_contested_alias_is_listed_under_the_card_the_registry_resolves_it_to() {
     let registry = WorkerRegistry::new();
@@ -852,8 +774,6 @@ async fn a_contested_alias_is_listed_under_the_card_the_registry_resolves_it_to(
     assert_eq!(shared[0]["display_name"], "First", "{body}");
 }
 
-/// A name is listed once: a model's own id is never re-listed as another
-/// card's alias, and an alias two cards declare makes one entry.
 #[tokio::test]
 async fn a_name_is_listed_once_and_a_models_own_id_wins() {
     let mut first = ModelCard::new("org/first");
@@ -873,7 +793,6 @@ async fn a_name_is_listed_once_and_a_models_own_id_wins() {
     );
 }
 
-/// The ids of a list body, in order.
 fn listed_ids(body: &Value) -> Vec<&str> {
     body["data"]
         .as_array()
@@ -883,8 +802,6 @@ fn listed_ids(body: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// A canonical id that is also another card's alias names its own card:
-/// the lookup goes by the resolved canonical id, never by a raw alias.
 #[tokio::test]
 async fn a_canonical_id_that_is_another_cards_alias_answers_its_own_card() {
     let mut aliased = ModelCard::new("org/first");
@@ -897,10 +814,6 @@ async fn a_canonical_id_that_is_another_cards_alias_answers_its_own_card() {
     assert_eq!(body["id"], "org/second");
 }
 
-/// The in-place walk skips external workers and reads past the first
-/// self-hosted one: an external worker's card is not in the self-hosted
-/// inventory (404), each self-hosted worker's card is (200), whichever of
-/// the two the walk visits first.
 #[tokio::test]
 async fn the_card_walk_skips_external_workers_and_reads_every_self_hosted_one() {
     let registry = WorkerRegistry::new();
@@ -926,9 +839,8 @@ async fn the_card_walk_skips_external_workers_and_reads_every_self_hosted_one() 
 
     let response = retrieve_model_with(&registry, &HeaderMap::new(), "m1", rid()).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    // `get_all` order is the DashMap's, not registration order: looking
-    // up both cards means one of them always sits on the second
-    // self-hosted worker the walk visits.
+    // `get_all` order is the DashMap's, not registration order, so one of the two cards always sits
+    // on the second self-hosted worker the walk visits.
     for id in ["m0", "m2"] {
         let response = retrieve_model_with(&registry, &HeaderMap::new(), id, rid()).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1411,9 +1323,6 @@ async fn the_published_models_answer_as_a_walk_of_the_workers_does() {
     assert_answers_as_a_walk(&registry, &NAMES, "an alias's name registered as a model").await;
 }
 
-/// The bearer scheme is matched without regard to case on the header's
-/// first seven bytes; a header too short for a scheme and a space is no
-/// bearer token and the lookup falls through to `x-api-key`.
 #[test]
 fn the_bearer_scheme_is_case_insensitive_and_a_short_header_falls_through() {
     let mut headers = HeaderMap::new();
@@ -1434,9 +1343,6 @@ fn the_bearer_scheme_is_case_insensitive_and_a_short_header_falls_through() {
     assert_eq!(bearer_token(&headers).as_deref(), Some("key-1"));
 }
 
-/// An upstream at an address with a query whose model list is no JSON:
-/// the line about it does not repeat the query. The HTTP client's text of
-/// a failed body read ends with the request URL too.
 #[tokio::test]
 async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
     use crate::observability::logging::test_support::every_line;
@@ -1470,8 +1376,6 @@ async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
     assert!(!logs.contain("s3cret"));
 }
 
-/// The opt-in lists immutable registration cards, never lazy caller catalogues,
-/// and makes no provider request under either shared or tenant gateway keys.
 #[tokio::test]
 async fn external_inventory_opt_in_uses_registration_cards_without_provider_requests() {
     let (url, seen) = recording_provider("live-provider").await;
@@ -1567,18 +1471,6 @@ async fn external_inventory_opt_in_uses_registration_cards_without_provider_requ
     );
 }
 
-/// Under the opt-in an external card that names no provider is listed under
-/// its worker's: a provider the worker's spec carries, else the one its
-/// address reads as, the spec's first where both stand. An address is read
-/// for a worker of one card as for a worker of two. A card's own provider
-/// comes before either. A worker with neither leaves its card under
-/// `self_hosted`, as a self-hosted card reads. The Messages shape lists the
-/// same ids and names no provider: each entry is held whole, one of them with
-/// the name and the context length its card registered. The workers whose
-/// spec carries a provider are built from a spec: a worker registered as an
-/// external endpoint carries none today. Every request carries a gateway key:
-/// three workers stand at a provider's real address, and the list dials an
-/// upstream for a caller's own key alone.
 #[tokio::test]
 async fn external_inventory_opt_in_lists_a_card_under_its_workers_provider() {
     let registry = WorkerRegistry::new();
@@ -1697,8 +1589,6 @@ async fn external_inventory_opt_in_lists_a_card_under_its_workers_provider() {
     }
 }
 
-/// Opting in cannot turn a BYOK credential, or an unauthenticated request,
-/// into access to the operator catalogue, nor trigger a provider request.
 #[tokio::test]
 async fn external_inventory_opt_in_requires_a_gateway_key_and_valid_boolean() {
     let (url, seen) = recording_provider("provider").await;
@@ -1764,8 +1654,6 @@ async fn external_inventory_opt_in_requires_a_gateway_key_and_valid_boolean() {
     assert!(seen.lock().unwrap().is_empty());
 }
 
-/// Only the opt-in distinguishes a registered wildcard's empty catalogue
-/// from a gateway with no workers; the default empty-inventory 503 stays.
 #[tokio::test]
 async fn external_inventory_opt_in_keeps_empty_catalogue_and_empty_registry_distinct() {
     let registry = WorkerRegistry::new();
@@ -1806,10 +1694,6 @@ async fn external_inventory_opt_in_keeps_empty_catalogue_and_empty_registry_dist
     }
 }
 
-/// A batched cross-model alias handoff from an external worker to a self-hosted
-/// worker stays routable mid-batch without exposing the alias in `/v1/models` or
-/// `/v1/models/{id}` until the batch publishes. Until then both endpoints answer the
-/// fleet published before the batch, which holds no self-hosted model.
 #[test]
 fn batched_cross_model_handoff_waits_for_publication_in_model_endpoints() {
     let rt = tokio::runtime::Builder::new_current_thread()

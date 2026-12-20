@@ -288,6 +288,7 @@ fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
     let mut at = Instant::now();
     let mut kept = KeptRows::default();
     for (turn, (rest, reported, keyed, stands)) in turns.into_iter().enumerate() {
+        // A whole millisecond, so each turn's report age moves.
         at += Duration::from_millis(1);
         let live = Live {
             rest,

@@ -157,7 +157,8 @@ pub(super) enum Entry {
     SettlingBeside,
 }
 
-/// Such a request is its host's to place: the ask and the limits' step ahead of it skip it.
+/// A request declined here is its host's to place: the ask and the limits' step ahead of it skip
+/// it.
 #[inline(always)]
 fn declined_ahead(
     own: Loaded<'_, '_>,
@@ -848,6 +849,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
                     return;
                 }
                 Ok(_) => {
+                    // Charged above, so this ask must ask no limit again.
                     let asked = (&copy, Entry::Settling);
                     asked_sizing(own, lists, request, asked, loads, late, now, &mut sized)
                 }

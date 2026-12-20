@@ -25,6 +25,8 @@ pub fn profile_id() -> String {
 }
 
 impl SglangProfileStart {
+    /// The scheduler's start for a `StartProfile` request: its options as given, stamped with
+    /// [`profile_id`] now.
     pub fn from_request(request: common_proto::StartProfileRequest) -> Self {
         Self {
             output_dir: request.output_dir,

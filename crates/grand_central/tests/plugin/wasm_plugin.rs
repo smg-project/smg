@@ -719,8 +719,6 @@ fn steered_runtime(steer: &Arc<AtomicU8>, nap: std::time::Duration) -> Arc<Runti
     steered_runtime_counting(steer, nap).0
 }
 
-/// A zero setting returns zero immediately. Otherwise the clock sleeps and returns the setting
-/// minus one.
 fn steered_runtime_counting(
     steer: &Arc<AtomicU8>,
     nap: std::time::Duration,

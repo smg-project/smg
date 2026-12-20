@@ -22,6 +22,7 @@ use crate::{
     },
 };
 
+/// The msgspec tag for [`TokenizedGenerateReqInput`] (element 0 on the wire).
 pub const TOKENIZED_GENERATE_REQ_INPUT_TAG: &str = "TokenizedGenerateReqInput";
 
 /// A single-byte frame ahead of the msgpack payload so the receiver dispatches without decoding; a
@@ -38,6 +39,7 @@ pub enum TokenSpeedRequestType {
 }
 
 impl TokenSpeedRequestType {
+    /// Decode the single-byte request-type frame.
     pub fn from_frame(frame: &[u8]) -> Option<Self> {
         let [value] = frame else {
             return None;
@@ -51,6 +53,7 @@ impl TokenSpeedRequestType {
         }
     }
 
+    /// Encode as the single-byte frame used on the engine input socket.
     pub fn to_frame(self) -> Bytes {
         Bytes::from_static(match self {
             Self::Add => b"\x00",
@@ -61,6 +64,7 @@ impl TokenSpeedRequestType {
     }
 }
 
+/// The msgspec tag for [`TokenSpeedEncodeRequest`] (element 0 on the wire).
 pub const ENCODE_REQUEST_TAG: &str = "EncodeRequest";
 
 /// The engine's `EncodeRequest`: tag, the base's two unset fields (`rid`, `http_worker_ipc`), then

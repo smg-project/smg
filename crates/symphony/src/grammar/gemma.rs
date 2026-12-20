@@ -1,6 +1,6 @@
 //! Gemma's calls, written from the table's markers as Gemma 4's `format_argument` macro writes
-//! them; every bound falls back to a string or a bare literal, since the tag format has no rule
-//! that names itself.
+//! them; every bound falls back to a string or a bare literal (an object's members to any pairs
+//! of a key and one), since the tag format has no rule that names itself.
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
@@ -136,7 +136,7 @@ impl Ends<'_> {
         let target = definitions.target_of(schema);
         if let Some(types) = keyword(schema, target, "type").and_then(Value::as_array) {
             // A type no `enum` member has admits nothing, since `enum` constrains every value, and
-            // has no branch; OpenAI's strict mode writes a nullable enum this way.
+            // has no branch; OpenAI's strict mode writes a nullable enum as a `type` list.
             let options = keyword(schema, target, "enum").and_then(Value::as_array);
             let mut names: Vec<&str> = Vec::new();
             for one in types.iter().filter_map(Value::as_str) {

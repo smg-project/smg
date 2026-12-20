@@ -21,7 +21,9 @@ pub mod proto {
     tonic::include_proto!("smg.sglang.managed.v1");
 }
 
+/// Wire protocol version for managed SGLang EPD control envelopes.
 pub const VERSION: u32 = prepared_input::VERSION;
+/// Layout contract identifier that managed encode, prefill and decode workers exchange.
 pub const LAYOUT: &str = prepared_input::LAYOUT;
 
 /// Limits apply before allocation/submission and never enable new modalities.
@@ -42,10 +44,12 @@ impl Default for Limits {
     }
 }
 
+/// Whether `tp_size` and `topology_contract` name a supported single-host tensor-parallel topology.
 pub fn is_valid_topology(tp_size: u32, topology_contract: &str) -> bool {
     prepared_input::is_valid_topology(tp_size, topology_contract)
 }
 
+/// Stamp the shared wire version, layout contract, and readiness onto capabilities.
 pub fn normalized_capabilities(mut cap: proto::Capabilities, ready: bool) -> proto::Capabilities {
     cap.version = VERSION;
     cap.layout_contract = LAYOUT.into();
@@ -53,6 +57,8 @@ pub fn normalized_capabilities(mut cap: proto::Capabilities, ready: bool) -> pro
     cap
 }
 
+/// Refuses worker-advertised managed capabilities that are incomplete or name an unsupported
+/// embedding dtype or backend.
 pub fn validate_capabilities(cap: &proto::Capabilities) -> Result<(), Status> {
     if cap.model_revision.is_empty()
         || cap.processor_contract.is_empty()
@@ -79,6 +85,7 @@ pub fn validate_capabilities(cap: &proto::Capabilities) -> Result<(), Status> {
     Ok(())
 }
 
+/// Check contract compatibility between an encoder and a prefill/decode worker.
 pub fn capabilities_compatible(
     encoder: &proto::Capabilities,
     worker: &proto::Capabilities,
@@ -116,6 +123,7 @@ pub fn prepared_pairing_key(cap: &proto::Capabilities) -> String {
     .unwrap_or_default()
 }
 
+/// Detail hint an image or video item of a prepared request named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PreparedDetail {
@@ -151,6 +159,7 @@ fn build_item_options(details: &[Option<PreparedDetail>]) -> Vec<ImageOption> {
     }
 }
 
+/// One media item of a prepared request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PreparedMedia {
@@ -178,9 +187,11 @@ pub struct PreparedAttempt<'a> {
     pub encoder_receive_endpoints: Vec<String>,
 }
 
+/// One encode request of a prepared request and the selected encoder it goes to.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PreparedPart {
+    /// Index into [`PreparedAttempt::encoder_receive_endpoints`], not among encoders with a part.
     pub encoder: usize,
     pub request: EncodeRequest,
 }
@@ -367,6 +378,8 @@ impl PreparedAttempt<'_> {
     }
 }
 
+/// Refuses an input binding that misses a request id, the bootstrap address, the model or processor
+/// contract, or names a foreign layout.
 pub fn validate_binding(binding: &proto::InputBinding) -> Result<(), Status> {
     let bootstrap = binding
         .bootstrap
@@ -389,6 +402,8 @@ pub fn validate_binding(binding: &proto::InputBinding) -> Result<(), Status> {
     Ok(())
 }
 
+/// Refuses a request the prepared path cannot carry: no sampling parameters, more than one
+/// sequence, raw or extra media, input embeddings, a media identity, a LoRA or hidden states.
 pub fn validate_prepared_request(request: &GenerateRequest) -> Result<(), Status> {
     if request.mm_inputs.is_some()
         || !request.extra_mm_inputs.is_empty()
@@ -451,6 +466,7 @@ pub fn validate_encode_plan(control: &proto::PrefillStart) -> Result<(), Status>
     Ok(())
 }
 
+/// Refuses a decode manifest that is over `limits`, malformed, or bound to other than `expected`.
 pub fn validate_manifest(
     manifest: &proto::PreparedDecodeInput,
     expected: &proto::InputBinding,

@@ -865,6 +865,7 @@ impl Shared<'_> {
 /// beyond process lifetime, since the spec requires positive values.
 fn index_spec((kind, ttl_s, max_size, sweep_s): IndexNumbers) -> IndexSpec {
     let (max_size, sweep_s) = match (sweep_s, kind) {
+        // A hash index keeps its size: its records trim on write, not by sweep.
         (0, IndexKind::Hash) => (max_size, u32::MAX),
         (0, _) => (u64::MAX, u32::MAX),
         _ => (max_size, sweep_s),

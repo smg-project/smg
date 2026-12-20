@@ -43,12 +43,16 @@ fn error_code_label(response: &Response) -> &str {
         .map_or("", |code| code.0.as_str())
 }
 
+/// The `status_code` label (nginx's 499) of a request whose client closed the connection before
+/// the response completed.
 pub const CLIENT_CLOSED_REQUEST_STATUS: u16 = 499;
 pub const CLIENT_CLOSED_REQUEST_CODE: &str = "client_closed_request";
 
+/// The `error_code` label of a response whose body failed after its head was sent, unless the head
+/// already carried a gateway error code.
 pub const BODY_FAILED_CODE: &str = STREAM_ERROR_TYPE;
 
-/// An HTTP/1.1 server stops asking for frames after that many bytes.
+/// An HTTP/1.1 server stops asking for frames once the declared length is out.
 fn declared_body_length(response: &Response) -> Option<u64> {
     response
         .headers()
@@ -143,7 +147,7 @@ where
         Metrics::set_http_connections_active(tracker.len());
         let outcome = ResponseOutcome::pending(path);
         // Called here, not from the future, so no per-request clone of the stack inside is kept and
-        // nothing boxes the route's future.
+        // nothing boxes the route's future. Inner layers read the stamp in `call` and in polls.
         DutyFuture::new(
             started.scope(started.sync_scope(|| self.inner.call(req))),
             EdgeDuty {
@@ -157,8 +161,11 @@ where
     }
 }
 
+/// The metrics layer's future: the route's future `F`, with an [`EdgeDuty`] that records the
+/// request's metrics.
 pub type HttpMetricsFuture<F> = DutyFuture<F, EdgeDuty>;
 
+/// What the metrics layer holds for a request until the route answers.
 pub struct EdgeDuty {
     method: &'static str,
     start: Instant,
@@ -287,8 +294,8 @@ impl ResponseOutcome {
 
 impl Drop for ResponseOutcome {
     fn drop(&mut self) {
-        // Still pending at drop: the request's future went away before the handler answered (a
-        // client that closed the connection; rarely a panic or forced shutdown: the module doc).
+        // Still pending at drop: the request's future went away before the handler answered. It
+        // counts as 499: a client that closed the connection, rarely a panic or a forced shutdown.
         self.client_closed();
     }
 }

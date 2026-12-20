@@ -78,6 +78,7 @@ impl DialTarget {
 
 pub(crate) const ROUND_PERIOD: Duration = Duration::from_secs(1);
 
+/// The per-node event loop driver, one per mesh node.
 pub struct GossipController {
     state: ClusterState,
     self_name: String,
@@ -130,6 +131,8 @@ impl GossipController {
         }
     }
 
+    /// The slot holding each round's drained stream batch; server-side handlers read it to send
+    /// the entries the controller's senders send.
     pub fn current_stream_batch(&self) -> Arc<RwLock<Arc<RoundBatch>>> {
         self.current_stream_batch.clone()
     }
@@ -335,7 +338,7 @@ impl GossipController {
     }
 
     /// A successful dial resets the backoff unless a join peer leaves this node alone; it may be
-    /// this node itself or a departing member.
+    /// this node itself or a departing member, so the attempt counts or it is dialled every round.
     async fn dial_with_backoff<F, Fut>(
         retry_managers: &mut HashMap<PeerKey, RetryManager>,
         peer: &PeerKey,
@@ -374,9 +377,9 @@ impl GossipController {
         }
     }
 
-    /// Returns `None` for other statuses, this node, a stale socket or a stale reply under the
-    /// answering name; only an `Alive` reply to a probe that saw the latest departure restores a
-    /// member.
+    /// Returns `None` for statuses other than `Alive` and `Leaving`, this node, a stale socket or a
+    /// stale reply under the answering name; only an `Alive` reply to a probe that saw the latest
+    /// departure restores a member.
     fn record_in_table_with(
         state: &ClusterState,
         self_name: &str,
@@ -728,8 +731,8 @@ impl GossipController {
                     return;
                 }
 
-                // It also sends a heartbeat every `STREAM_HEARTBEAT_INTERVAL`, which the acceptor
-                // answers, so neither end's idle timeout closes an idle stream.
+                // The periodic sender also sends a heartbeat every `STREAM_HEARTBEAT_INTERVAL`,
+                // which the acceptor answers, so neither end's idle timeout closes an idle stream.
                 let incremental_sender_handle = {
                     let tx_incremental = tx.clone();
                     let self_name_incremental = self_name.clone();
@@ -898,7 +901,7 @@ impl GossipController {
     }
 }
 
-// TODO: Support weighted random selection. e.g. nodes in INIT state should be more likely to be selected.
+// TODO: Support weighted random selection, e.g. nodes in INIT state picked more often.
 fn get_random_values_refs<K, V>(map: &BTreeMap<K, V>, k: usize) -> Vec<&V> {
     let values: Vec<&V> = map.values().collect();
 

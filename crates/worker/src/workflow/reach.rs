@@ -29,6 +29,8 @@ fn url_scheme(url: &str) -> Option<String> {
         .then(|| word.to_ascii_lowercase())
 }
 
+/// `url` with an HTTP(S) scheme: kept when it has one, else `http://` in place of a gRPC scheme or
+/// none.
 pub fn http_base_url(url: &str) -> String {
     let url = if url.contains(['?', '#']) {
         url
@@ -42,6 +44,7 @@ pub fn http_base_url(url: &str) -> String {
     }
 }
 
+/// The URL of the worker's HTTP `/health` route, or an error when `url` has a non-HTTP scheme.
 pub fn http_health_url(url: &str) -> Result<String, String> {
     match url_scheme(url).as_deref() {
         Some("http") | Some("https") => Ok(http_route_url(url, "/health")),
@@ -57,6 +60,8 @@ pub fn http_health_url(url: &str) -> Result<String, String> {
     }
 }
 
+/// The gRPC address to dial for `url`: `url` itself under a gRPC scheme, under `grpc://` when it
+/// has none, else an error.
 pub fn grpc_reachable_url(url: &str) -> Result<String, String> {
     match url_scheme(url).as_deref() {
         Some("grpc") | Some("grpcs") => Ok(url.trim_end_matches('/').to_string()),
@@ -88,6 +93,7 @@ fn answers_grpc(headers: &HeaderMap) -> bool {
     grpc_content || headers.contains_key(GRPC_STATUS)
 }
 
+/// Ok when a GET of the worker's HTTP `/health` route answers 2xx from a server that is not gRPC.
 pub async fn try_http_reachable(
     url: &str,
     timeout_secs: u64,
@@ -96,6 +102,7 @@ pub async fn try_http_reachable(
     http_reachable_with(url, timeout_secs, client, None).await
 }
 
+/// [`try_http_reachable`] with the worker's API key, where its registration states one.
 pub async fn http_reachable_with(
     url: &str,
     timeout_secs: u64,
@@ -210,6 +217,8 @@ pub(super) async fn grpc_probe<T>(
     Ok(result)
 }
 
+/// Connects to the gRPC engine at `url` for a probe, refused when `dial` may not send its key to
+/// `url` or its live TLS policy no longer holds.
 pub async fn connect_grpc_for_probe(
     connector: &dyn EngineConnector,
     url: &str,
@@ -327,6 +336,7 @@ pub async fn try_grpc_reachable(
     try_grpc_reachable_with(connector, url, timeout_secs, &EngineDial::default()).await
 }
 
+/// [`try_grpc_reachable`] dialed through `dial`, which puts its key, if any, on each health call.
 pub async fn try_grpc_reachable_with(
     connector: &dyn EngineConnector,
     url: &str,

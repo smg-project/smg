@@ -324,8 +324,8 @@ fn a_decode_side_left_out_under_a_picker_that_waits_for_the_rule_stops_a_debug_b
 )]
 fn a_side_left_out_under_a_picker_that_waits_for_the_rule_is_the_rules_with_no_debug_stop() {
     // No hosted job builds with debug assertions off, so past the first `Engine::new` this body
-    // runs only by hand, under `--config
-    // profile.dev.package.smg-grand-central.debug-assertions=false`.
+    // runs only by hand, under
+    // `--config profile.dev.package.smg-grand-central.debug-assertions=false`.
     for assignment in [Assignment::Delegate, Assignment::MinLoad] {
         for (sides, _) in ONE_SIDE {
             let rule = SessionRule {

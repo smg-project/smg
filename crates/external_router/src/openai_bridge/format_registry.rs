@@ -6,7 +6,7 @@ use tracing::debug;
 
 use super::ResponseFormat;
 
-/// Returns `Passthrough` for unknown tools; a session hit with a registry miss means
+/// Returns `Passthrough` for unknown tools; a session hit with a registry miss may mean
 /// `populate_from_server_config` never ran for that server.
 pub fn lookup_tool_format(
     session: &smg_mcp::McpToolSession<'_>,
@@ -50,6 +50,7 @@ impl FormatRegistry {
         self.lookup(&QualifiedToolName::new(server_key, tool_name))
     }
 
+    /// True iff the registry has an explicit entry for `qualified`.
     pub fn contains(&self, qualified: &QualifiedToolName) -> bool {
         self.formats.contains_key(qualified)
     }

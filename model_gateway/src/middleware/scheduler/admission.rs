@@ -9,7 +9,7 @@ use std::sync::{
 use axum::{
     body::Body,
     extract::State,
-    http::Request,
+    http::{Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -97,6 +97,7 @@ pub async fn priority_admission_middleware(
 
     if let Some(bucket) = &state.rate_limiter {
         if bucket.try_take(1.0).is_err() {
+            // Counted as a rate-limit refusal only, not as a scheduler rejection.
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
             return SchedulerError::QueueFull.into_response();
         }
@@ -149,10 +150,12 @@ pub async fn priority_admission_middleware(
 /// The edge normally marks TTFT on the first data frame and holds the slot until body end or
 /// drop. Release here for a local preemption 503 so the edge won't truncate it like a preempted
 /// 200, even if the Messages layer rebuilds the body and keeps the extensions. A relayed header
-/// alone must leave the permit on the body. Before the first frame, only local preemption can
-/// make the handle ineligible.
+/// on any other status keeps the permit on the body, so a preempted 200 is still cut. Before the
+/// first frame, only local preemption can make the handle ineligible.
 fn carry_permit(response: &mut Response, permit: SchedulerPermit) {
-    if response.headers().contains_key(HEADER_X_SMG_PREEMPTED) && !permit.handle().is_preemptible()
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE
+        && response.headers().contains_key(HEADER_X_SMG_PREEMPTED)
+        && !permit.is_preemptible()
     {
         drop(permit);
         return;

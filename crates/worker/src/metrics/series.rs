@@ -36,6 +36,7 @@ const WORKER_LABEL: &str = "worker";
 
 static INSTALLED: OnceLock<Arc<WorkerSeries>> = OnceLock::new();
 
+/// Installs the store the global recorder routes to; a call after the first is ignored.
 pub fn install(series: Arc<WorkerSeries>) {
     let _ = INSTALLED.set(series);
 }
@@ -44,6 +45,8 @@ pub(crate) fn installed() -> Option<&'static Arc<WorkerSeries>> {
     INSTALLED.get()
 }
 
+/// The installed store, a default one (the exporter's quantiles, no buckets) installed first when
+/// the process has none: what a test of the registry's handoff to the store reads.
 #[cfg(any(test, feature = "test-util"))]
 pub fn installed_or_default() -> &'static Arc<WorkerSeries> {
     INSTALLED.get_or_init(|| Arc::new(WorkerSeries::with_exporter_quantiles()))
@@ -63,14 +66,17 @@ impl WorkerSeries {
     }
 }
 
+/// Append the installed store's series to a scrape.
 pub fn render_into(out: &mut String) {
     if let Some(series) = INSTALLED.get() {
         series.render_into(out);
     }
 }
 
-/// The call takes only while no such series has registered with the exporter. `false` leaves every
-/// such family with the exporter: no store is installed, or a series of one registered first.
+/// Moves the bucketed histogram families with no `worker` label to the store, rendered by
+/// [`render_into`] alone, so only a host that appends it to the exporter's text calls this. It
+/// takes only while no series of such a family has registered with the exporter; `false` leaves
+/// them all there.
 #[must_use]
 pub fn keep_histograms() -> bool {
     INSTALLED
@@ -78,6 +84,7 @@ pub fn keep_histograms() -> bool {
         .is_some_and(|series| series.keep_histograms())
 }
 
+/// Fold the installed store's histogram samples, as the exporter's upkeep does.
 pub fn run_upkeep() {
     if let Some(series) = INSTALLED.get() {
         series.run_upkeep();
@@ -93,6 +100,7 @@ struct Address {
     writers: Vec<Weak<dyn Worker>>,
 }
 
+/// The per-worker series of the process, keyed by the worker URL.
 pub struct WorkerSeries {
     /// Handle creation holds the read side, retirement the write side, so no series is created for
     /// an address between its retirement and the drop of its series.
@@ -113,6 +121,7 @@ const WITH_EXPORTER: u8 = 1;
 const IN_CELLS: u8 = 2;
 
 impl WorkerSeries {
+    /// A store whose histograms take the exporter's bucket configuration.
     pub fn new(distribution_builder: DistributionBuilder) -> Self {
         let distribution_builder = Arc::new(distribution_builder);
         Self {
@@ -150,6 +159,8 @@ impl WorkerSeries {
         address.writers.push(worker);
     }
 
+    /// Drops the series at `url`, whose registration was removed, and its later writes until the
+    /// address registers again or no handle holds `worker` or an instance replaced before it.
     pub fn retire(&self, url: &str, worker: Weak<dyn Worker>) {
         let mut addresses = self.addresses.write();
         let address = addresses.entry(url.to_owned()).or_default();
@@ -197,8 +208,6 @@ impl WorkerSeries {
         self.registry.get_or_create_histogram(key, Samples::handle)
     }
 
-    /// Returns whether the store keeps them: it does not if a series of one already registered with
-    /// the exporter.
     fn keep_histograms(&self) -> bool {
         let settled = self.unkeyed_histograms.compare_exchange(
             UNSETTLED,
@@ -242,6 +251,7 @@ impl WorkerSeries {
         bucketed.then(|| self.registry.get_or_create_histogram(key, Samples::handle))
     }
 
+    /// The number of retired addresses, for the tests.
     #[cfg(any(test, feature = "test-util"))]
     pub fn retired_len(&self) -> usize {
         self.addresses
@@ -251,6 +261,7 @@ impl WorkerSeries {
             .count()
     }
 
+    /// Whether `worker_url` is retired, for the tests.
     #[cfg(any(test, feature = "test-util"))]
     pub fn is_retired(&self, worker_url: &str) -> bool {
         self.addresses
@@ -285,6 +296,8 @@ impl WorkerSeries {
         });
     }
 
+    /// Append the stored series to `out` in the exposition format: one family per metric name, the
+    /// samples in label order.
     pub fn render_into(&self, out: &mut String) {
         let descriptions = self.descriptions.read();
 
@@ -427,6 +440,8 @@ impl WorkerSeries {
     }
 }
 
+/// The gateway's recorder: series labelled `worker` go to the store, as do the bucketed histograms
+/// without that label after [`keep_histograms`]; the rest go to the Prometheus exporter.
 pub struct WorkerSeriesRecorder<R> {
     inner: R,
     series: Arc<WorkerSeries>,
@@ -547,7 +562,6 @@ impl HistogramFn for TimedSamples {
     }
 }
 
-/// A power of two.
 const STRIPES: usize = 8;
 
 const LINE_WORDS: usize = 8;

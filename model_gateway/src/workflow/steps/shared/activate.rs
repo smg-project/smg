@@ -1,5 +1,3 @@
-//! Unified worker activation step.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,17 +13,14 @@ use wfaas::{
 
 use crate::workflow::data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode};
 
-/// Final step in any worker registration workflow: flip Pending → Ready.
+/// Marks a registration's workers Ready, except a ZMQ worker, which stays Pending until its
+/// backend handshake completes.
 pub struct ActivateWorkersStep;
 
-/// The step's id in the registration DAGs.
 pub(crate) const ACTIVATE_WORKERS_STEP: &str = "activate_workers";
 
-/// The activation transition for a worker, or `None` to leave it as-is.
-///
-/// ZMQ workers stay Pending until their backend handshake completes (event-driven, with
-/// the health poll as fallback): Ready now would route to a socket the engine has not dialed.
-/// Every other transport activates optimistically; the health loop reconciles.
+/// ZMQ workers stay Pending until their backend handshake completes: Ready now would route to a
+/// socket the engine has not dialed.
 fn activation_status(worker: &Arc<dyn Worker>) -> Option<WorkerStatus> {
     if *worker.connection_mode() == ConnectionMode::Zmq {
         return None;
@@ -33,9 +28,8 @@ fn activation_status(worker: &Arc<dyn Worker>) -> Option<WorkerStatus> {
     (worker.status() != WorkerStatus::Ready).then_some(WorkerStatus::Ready)
 }
 
-/// Whether `held`, the worker under the URL, is `registered` or a successor of it.
 /// A replacement adopts the replaced worker's runtime state, so the two share one; a worker
-/// registered under the URL after a removal has a state of its own.
+/// registered after a removal has its own.
 fn registered_or_successor(held: &Arc<dyn Worker>, registered: &Arc<dyn Worker>) -> bool {
     Arc::ptr_eq(held, registered)
         || matches!(
@@ -54,8 +48,6 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
             .get_actual_workers()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
 
-        // Goes through the registry so a `StatusChanged` event is published: the capacity
-        // tracker recomputes backend capacity on it, as does every other subscriber.
         let registry = &app_context.worker_registry;
         let mut activated = 0;
         for worker in workers {
@@ -89,7 +81,6 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
                         })
                     }
                     Some((false, Some(_))) => activated += 1,
-                    // Nothing to write, or superseded since: the status is its successor's.
                     Some((false, None)) => {}
                     None => debug!(
                         worker_id = %worker_id.as_str(),
@@ -100,11 +91,6 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
                 continue;
             }
             if let Some(status) = activation_status(worker) {
-                // Activates the worker now under the URL only if it is this workflow's or a
-                // successor sharing its runtime state, and is not Draining (a removal's mark
-                // written behind this registration), both tested under the worker's lock.
-                // Another registration's worker, or none (removed), is left as it is. The
-                // revision is only a precondition and may be raised in place: read once more.
                 let activate = || {
                     let id = registry.get_id_by_url(worker.url())?;
                     let held = registry.get(&id)?;

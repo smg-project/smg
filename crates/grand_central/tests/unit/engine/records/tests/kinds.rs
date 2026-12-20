@@ -52,6 +52,7 @@ fn judged(
     demands: Demands,
     among: Option<&[u32]>,
 ) -> (Option<UnmetDemand>, Vec<u32>) {
+    // A list its caller wrote before: the walk clears it.
     let mut kept = vec![u32::MAX; 3];
     let unmet = pool.meeting(demands, among, &mut kept);
     (unmet, kept)
