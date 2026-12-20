@@ -112,7 +112,7 @@ impl InProcess {
     #[cold]
     #[inline(never)]
     fn decode_stands_again(&self, key: BookingKey) {
-        let document = self.in_force();
+        let document = self.document.load_full();
         hold::decode_stands_again(self.under(&document), key);
     }
 
