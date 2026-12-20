@@ -11,7 +11,7 @@ use super::{
     host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     model_list::ModelsResponse,
     reach::{grpc_health_answer_guarded, http_base_url},
-    registration::DETECT_RUNTIME_STEP,
+    registration::{DETECT_RUNTIME_STEP, DETECT_RUNTIME_TIMEOUT_SECS},
     runtimes::{listed, runtime_of_owner, HttpRuntime, GRPC_DETECTION_ORDER, HTTP_RUNTIMES},
 };
 use crate::{
@@ -132,7 +132,7 @@ async fn probe_path(
     timeout_secs: u64,
     client: &Client,
     api_key: Option<&str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let probe_url = http_route_url(&http_base_url(url), path);
 
     let mut req = client
@@ -150,11 +150,12 @@ async fn probe_path(
         )
     })?;
 
-    if !response.status().is_success() {
-        return Err(format!("{path} returned {}", response.status()));
+    let status = response.status();
+    if matches!(status.as_u16(), 408 | 429 | 500 | 502..=599) {
+        return Err(format!("{path} returned {status}"));
     }
 
-    Ok(())
+    Ok(status.is_success())
 }
 
 async fn detect_http_runtime(
@@ -200,10 +201,14 @@ async fn detect_http_runtime(
     let answered: Vec<&HttpRuntime> = HTTP_RUNTIMES
         .iter()
         .zip(&probes)
-        .filter(|(_, probe)| probe.is_ok())
+        .filter(|(_, probe)| matches!(probe, Ok(true)))
         .map(|(row, _)| row)
         .collect();
-    if let Some(row) = answered.first() {
+    let inconclusive = probes
+        .iter()
+        .take_while(|p| !matches!(p, Ok(true)))
+        .any(Result::is_err);
+    if let Some(row) = answered.first().filter(|_| !inconclusive) {
         if let Some(later) = answered.get(1) {
             debug!(
                 "Both {} and {} succeeded for {}; {} is {}-specific, detecting as {}",
@@ -223,6 +228,12 @@ async fn detect_http_runtime(
         return Ok(row.runtime);
     }
 
+    let models_probe = match models_probe {
+        ModelsProbe::UnrecognizedOwnedBy(o) if inconclusive => {
+            ModelsProbe::Failed(format!("unrecognized owned_by ({o:?})"))
+        }
+        other => other,
+    };
     match models_probe {
         // A gateway in front of an engine reports its own owner and serves no row's path; register
         // it as generic instead of rejecting a healthy worker.
@@ -246,7 +257,11 @@ async fn detect_http_runtime(
             let paths: String = HTTP_RUNTIMES
                 .iter()
                 .zip(probes)
-                .map(|(row, probe)| format!("; {}: {}", row.path, probe.err().unwrap_or_default()))
+                .map(|(row, probe)| match probe {
+                    Ok(true) => format!("; {}: answered", row.path),
+                    Ok(false) => format!("; {}: not exposed", row.path),
+                    Err(e) => format!("; {}: {e}", row.path),
+                })
                 .collect();
             Err(format!(
                 "Could not detect HTTP backend for {}: /v1/models: {models_failure}{paths}",
@@ -277,10 +292,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             })?;
         let host = require_host(context.data.host.as_ref())?;
 
-        let timeout = config
-            .health
-            .timeout_secs
-            .unwrap_or_else(|| host.registration_settings().health_check_timeout_secs);
+        let timeout = DETECT_RUNTIME_TIMEOUT_SECS;
 
         let config_runtime = config.runtime_type;
         if config_runtime.is_specified() {

@@ -464,3 +464,114 @@ async fn http_detection_aborts_before_fallback_probes_when_policy_guard_goes_sta
         "superseded error in DetectRuntimeStep must be non-retryable"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn detect_runtime_step_identifies_slow_sglang_within_step_budget() {
+    let router = models_route(json!({
+        "object": "list",
+        "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
+    }))
+    .route(
+        "/server_info",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Json(json!({}))
+        }),
+    );
+    let (url, server) = serve_router(router).await;
+    let mut ctx = local_context(
+        no_engine_host(),
+        WorkerSpec::new(url),
+        Some(ConnectionMode::Http),
+    );
+    ctx.data.http_client_handle = Some(worker_client());
+
+    let result = DetectRuntimeStep.execute(&mut ctx).await.unwrap();
+    server.abort();
+
+    assert_eq!(result, StepResult::Success);
+    assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("sglang"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_detection_does_not_fall_back_to_generic_on_inconclusive_probe() {
+    let models = || {
+        models_route(json!({
+            "object": "list",
+            "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
+        }))
+    };
+
+    let (url, server) = serve_router(models().route(
+        "/server_info",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Json(json!({}))
+        }),
+    ))
+    .await;
+    let err = detect_http_runtime(&url, 1, &worker_client(), None, None)
+        .await
+        .expect_err("timed-out /server_info must retry instead of falling back to Generic");
+    server.abort();
+    assert!(err.contains("/server_info"), "{err}");
+
+    let (url, server) = serve_router(models().route(
+        "/server_info",
+        get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+    ))
+    .await;
+    let err = detect_http_runtime(&url, 5, &worker_client(), None, None)
+        .await
+        .expect_err("503 /server_info must retry instead of falling back to Generic");
+    server.abort();
+    assert!(err.contains("503"), "{err}");
+
+    let (url, server) = serve_router(
+        models()
+            .route(
+                "/version",
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route("/server_info", get(|| async { Json(json!({})) })),
+    )
+    .await;
+    let err = detect_http_runtime(&url, 5, &worker_client(), None, None)
+        .await
+        .expect_err("inconclusive earlier row must block later row");
+    server.abort();
+    assert!(err.contains("/version"), "{err}");
+
+    let (url, server) = serve_router(
+        models()
+            .route(
+                "/version",
+                get(|| async { Json(json!({"version": "0.9"})) }),
+            )
+            .route(
+                "/server_info",
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            ),
+    )
+    .await;
+    let runtime = detect_http_runtime(&url, 5, &worker_client(), None, None)
+        .await
+        .expect("earlier answered row wins over later inconclusive row");
+    server.abort();
+    assert_eq!(runtime, RuntimeType::Vllm);
+
+    let (url, server) = serve_router(
+        models()
+            .route("/version", get(|| async { StatusCode::NOT_IMPLEMENTED }))
+            .route(
+                "/server_info",
+                get(|| async { StatusCode::NOT_IMPLEMENTED }),
+            ),
+    )
+    .await;
+    let runtime = detect_http_runtime(&url, 5, &worker_client(), None, None)
+        .await
+        .expect("501 means absent route");
+    server.abort();
+    assert_eq!(runtime, RuntimeType::Generic);
+}
