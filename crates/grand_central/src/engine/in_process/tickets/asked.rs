@@ -213,7 +213,10 @@ impl InProcess {
             Entry::Occupied(mut on_file) => {
                 let held = on_file.get_mut();
                 held.follows_own |= follows_own;
-                if held.waiter.read().is_some() || held.waiter.deadline < held.until {
+                if queue.max_wait_micros == 0 {
+                    held.until = held.until.min(Instant::now());
+                }
+                if held.waiter.read().is_some() || held.waiter.deadline != held.until {
                     held.waiter = waiter_until(held.until, seed, terms);
                     held.link.file_waiter(id, &held.waiter);
                 }

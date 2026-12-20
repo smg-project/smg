@@ -788,8 +788,8 @@ This section is a host's own process.
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
   The pool then counts no worker.
-  One ticket's turn comes with no worker counted, each time the engine finds no list there.
-  Its request has the next list asked, and the others wait.
+  One waiting ticket wakes to supply the replacement list while keeping its place and deadline.
+  If the replacement list still has no room, the ticket stays held on the same number; if room opened, it books a turn normally.
 
 - **The encoders' pool is the exception**, where a load limit reads it.
   With no list, or a list with no worker, the load limit closes nothing, and no ticket takes its turn by it.
@@ -801,7 +801,7 @@ This section is a host's own process.
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's load limits.
   Those count no worker until a request asks a list of the model.
-  One ticket's turn at a time comes so: its request has the list asked, and the others wait.
+  One waiting ticket at a time wakes to supply the list while keeping its place and deadline; if the list has no room, it stays held.
 
 - **Shutdown.**
   A host closes the step as the first act of its shutdown.

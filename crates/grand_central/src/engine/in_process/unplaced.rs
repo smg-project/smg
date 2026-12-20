@@ -17,7 +17,9 @@ pub enum GivenUp {
     NoTargetHeld,
 }
 
-/// How a ticket's wait ended ([`InProcess::turn`](super::InProcess::turn)).
+/// How a ticket's wait ended ([`InProcess::turn`](super::InProcess::turn)). At `Now`, place the
+/// request again with the ticket; a list-ask wake on an unlisted pool may return `Unplaced::Held`
+/// on the same ticket if the replacement list still has no room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Turn {

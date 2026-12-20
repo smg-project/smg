@@ -521,7 +521,7 @@ fn an_unstaffed_pools_turns_take_every_ticket_out_of_the_order_by_size() {
 }
 
 #[test]
-fn an_unlisted_pools_one_turn_takes_its_ticket_out_of_the_order_by_size() {
+fn an_unlisted_pools_list_ask_keeps_tickets_in_the_order_by_size() {
     let spec = smallest_first();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let first = filed(&tickets, &spec, &large(-100, 1), now);
@@ -530,13 +530,21 @@ fn an_unlisted_pools_one_turn_takes_its_ticket_out_of_the_order_by_size() {
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now), "by arrival");
-    assert_eq!(stands(&tickets, small), None, "one turn a pass");
-    assert!(!none_by_size(&tickets), "the small one waits by size");
+    assert_eq!(stands(&tickets, small), None, "one ask a pass");
+    assert!(!none_by_size(&tickets), "both remain in the order by size");
 
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, small), Some(Wait::Now));
-    assert!(none_by_size(&tickets), "both left the order by size");
+    assert!(!none_by_size(&tickets), "neither left until a real turn");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert!(
+        tickets.turned_for(small, MODEL, 1),
+        "smallest ticket takes the real turn first"
+    );
+    assert!(!tickets.turned_for(first, MODEL, 1));
 }
 
 #[test]
