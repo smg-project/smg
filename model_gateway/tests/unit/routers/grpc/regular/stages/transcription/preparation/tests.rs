@@ -84,7 +84,6 @@ fn transcription_chat_defaults_to_greedy_whole_file_decoding() {
     assert!(!chat.continue_final_message);
     assert!(!chat.stream);
     assert_eq!(chat.n, Some(1));
-    // No prompt and no language: just the audio user turn.
     assert_eq!(chat.messages.len(), 1);
 }
 
@@ -109,8 +108,6 @@ fn maps_family_validation_errors_to_gateway_codes() {
     );
 }
 
-/// A language the family does not transcribe is the client's to fix: the stage writes one
-/// WARN and marks the answer, and no ERROR.
 #[test]
 fn an_unsupported_language_is_one_warn_and_marked() {
     let mut body = transcription_request();
@@ -130,8 +127,6 @@ fn an_unsupported_language_is_one_warn_and_marked() {
     );
 }
 
-/// A family with an instruction sends it ahead of the audio in the user turn, with its
-/// template flags; a family without one sends the audio alone and no flags.
 #[test]
 fn the_audio_goes_ahead_of_the_instruction_with_the_template_flags() {
     let mut body = TranscriptionRequest {
@@ -194,9 +189,6 @@ fn the_audio_goes_ahead_of_the_instruction_in_the_string_of_the_family() {
     let mut tokens = PlaceholderTokens::default();
     tokens.insert(Modality::Audio, "<|audio|>".to_string());
 
-    // The family's template takes one string a message, in the order its
-    // processor spec keeps (as authored), and moves a leading anchor behind
-    // the text with one space; an anchor behind the text keeps the newline.
     let messages = process_content_format_with_order(
         &chat.messages,
         ChatTemplateContentFormat::String,

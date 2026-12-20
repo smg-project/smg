@@ -1,5 +1,3 @@
-//! An `answers` entry: what the answers to one send must be.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -7,15 +5,19 @@ use std::{
 
 use super::{broken, tally};
 use crate::{
-    cell::{Answers, Bound, EndOrder, HeaderRule, Statuses},
+    cell::{Answers, Bound, EndOrder, HeaderRule, Role, Statuses, Worker},
+    receipts::Receipts,
     script::{Answer, Seen},
 };
 
-/// One send's answers against what the cell expects of them.
-pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mut Vec<String>) {
+pub(super) fn answers(
+    want: &Answers,
+    got: &[Answer],
+    workers: &[Worker],
+    seen: &Seen,
+    findings: &mut Vec<String>,
+) {
     let of = want.of.as_str();
-    // The rules below read the answers that came: a request that got none
-    // is a finding of its own.
     match &want.status {
         Statuses::Every(status) => findings.extend(broken(
             of,
@@ -89,10 +91,29 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             by_worker()
         ));
     }
-    if let Some(answer) = want.in_turn.then(|| out_of_turn(got)).flatten() {
-        findings.push(format!(
-            "`{of}`: the workers did not serve in turn from answer {answer}"
-        ));
+    let named: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
+    match want.in_turn.flatten() {
+        Some(true) => {
+            if let Some(answer) = out_of_turn(&named) {
+                findings.push(format!(
+                    "`{of}`: the workers did not serve in turn from answer {answer}"
+                ));
+            }
+            findings.extend(prefill_out_of_turn(of, got, workers, &seen.receipts));
+        }
+        Some(false) => {
+            if let Some(missing) = got.iter().position(|answer| answer.worker.is_none()) {
+                findings.push(format!(
+                    "`{of}`: answer {} names no worker, so the turn order cannot be read",
+                    missing + 1
+                ));
+            } else if out_of_turn(&named).is_none() {
+                findings.push(format!(
+                    "`{of}`: the workers served in turn, where the cell expects the turns broken"
+                ));
+            }
+        }
+        None => {}
     }
     if let Some(bound) = &want.took_ms {
         findings.extend(broken(
@@ -102,6 +123,65 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             |answer| answer.came() && !bound.holds(answer.took_ms),
         ));
     }
+    if let Some(bound) = &want.attempts {
+        let receipts = &seen.receipts;
+        let mut ambiguous = got.iter().enumerate().filter_map(|(index, answer)| {
+            answer
+                .came()
+                .then(|| {
+                    receipts
+                        .ambiguity(&answer.id)
+                        .map(|why| (index, answer, why))
+                })
+                .flatten()
+        });
+        if let Some((index, first, why)) = ambiguous.next() {
+            findings.push(format!(
+                "`{of}`: {} of {} answers have an ambiguous request id, so `attempts` cannot tell \
+                 their receipts apart; the first is answer {} (id `{}`: {why})",
+                ambiguous.count() + 1,
+                got.len(),
+                index + 1,
+                first.id
+            ));
+        } else if let Some((index, answer, receipt)) = got
+            .iter()
+            .enumerate()
+            .filter(|(_, answer)| answer.came())
+            .find_map(|(index, answer)| {
+                let receipt = receipts.unowned_for(&answer.id).next()?;
+                Some((index, answer, receipt))
+            })
+        {
+            findings.push(format!(
+                "`{of}`: answer {} (id `{}`) has no receipts while a receipt of `{}` matches no \
+                 request (x-request-id {:?}, id {:?}), so `attempts` cannot tell its receipts \
+                 apart",
+                index + 1,
+                answer.id,
+                receipt.worker,
+                receipt.x_request_id,
+                receipt.request_id
+            ));
+        } else {
+            let mut breaking = got.iter().enumerate().filter(|(_, answer)| {
+                answer.came() && !bound.holds(receipts.attempts(&answer.id) as u64)
+            });
+            if let Some((index, first)) = breaking.next() {
+                let workers = receipts.workers_of(&first.id);
+                findings.push(format!(
+                    "`{of}`: {} of {} answers did not reach a worker {bound} time(s); the first \
+                     is answer {} (id `{}`, received {} time(s) by {:?})",
+                    breaking.count() + 1,
+                    got.len(),
+                    index + 1,
+                    first.id,
+                    workers.len(),
+                    workers
+                ));
+            }
+        }
+    }
     if let Some(order) = &want.ended_before {
         end_order(of, got, seen, order.as_ref(), true, findings);
     }
@@ -110,8 +190,6 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
     }
 }
 
-/// Checks `ended_before` (`before == true`) or `ended_after` (`before == false`)
-/// against the target send's recorded end instants.
 fn end_order(
     of: &str,
     got: &[Answer],
@@ -163,7 +241,6 @@ fn end_order(
     }
 }
 
-/// Recorded end instants of the send or status subset `target` names.
 /// `None` inside the list means an open request stood open until the script ended.
 fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, String> {
     match target {
@@ -204,13 +281,56 @@ fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, St
     }
 }
 
-/// The first answer, counted from 1, that breaks the turns, in request
-/// order. With n the number of distinct workers the answers name: the first
-/// n answers each name a different worker; every later answer names the
-/// worker of the answer n before it; an answer that names no worker breaks
-/// the turns at its own place.
-fn out_of_turn(got: &[Answer]) -> Option<usize> {
-    let workers: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
+/// The finding where a pair's prefill workers did not serve in turn, or where
+/// an ambiguous request ID leaves their turns unread. A request with no
+/// prefill receipt, or more than one, breaks the turns there.
+fn prefill_out_of_turn(
+    of: &str,
+    got: &[Answer],
+    workers: &[Worker],
+    receipts: &Receipts,
+) -> Option<String> {
+    let prefill: BTreeSet<&str> = workers
+        .iter()
+        .filter(|worker| worker.role() == Role::Prefill)
+        .map(|worker| worker.name.as_str())
+        .collect();
+    if prefill.is_empty() {
+        return None;
+    }
+    for (index, answer) in got.iter().enumerate() {
+        if let Some(why) = receipts.ambiguity(&answer.id) {
+            return Some(format!(
+                "`{of}`: answer {} has an ambiguous request id, so `in_turn` cannot tell its \
+                 prefill receipts apart (id `{}`: {why})",
+                index + 1,
+                answer.id
+            ));
+        }
+    }
+    let received = |answer: &Answer| {
+        let mut by = receipts.workers_of(&answer.id);
+        by.retain(|worker| prefill.contains(worker));
+        by
+    };
+    let served: Vec<Option<&str>> = got
+        .iter()
+        .map(|answer| match received(answer)[..] {
+            [one] => Some(one),
+            _ => None,
+        })
+        .collect();
+    let at = out_of_turn(&served)?;
+    let first = &got[at - 1];
+    Some(format!(
+        "`{of}`: the prefill workers did not serve in turn from answer {at} (request `{}`, \
+         prefill receipts of {:?})",
+        first.id,
+        received(first)
+    ))
+}
+
+fn out_of_turn(workers: &[Option<&str>]) -> Option<usize> {
     let round = tally(workers.iter().flatten()).len();
     let mut served = BTreeSet::new();
     for (at, worker) in workers.iter().enumerate() {
@@ -226,7 +346,6 @@ fn out_of_turn(got: &[Answer]) -> Option<usize> {
     None
 }
 
-/// A send's answers against a count for each status.
 fn statuses(of: &str, counts: &BTreeMap<u16, Bound>, got: &[Answer], findings: &mut Vec<String>) {
     let carried = tally(got.iter().map(|answer| answer.status));
     for (status, bound) in counts {
@@ -252,13 +371,11 @@ fn statuses(of: &str, counts: &BTreeMap<u16, Bound>, got: &[Answer], findings: &
     }
 }
 
-/// Whole seconds elapsed from `mark` to `ended_at`, rounded up.
 fn whole_seconds_since(ended_at: Duration, mark: Duration) -> u64 {
     let elapsed = ended_at.saturating_sub(mark);
     elapsed.as_secs() + u64::from(elapsed.subsec_nanos() > 0)
 }
 
-/// Whether a header of an answer meets its rule.
 fn header_holds(
     rule: &HeaderRule,
     value: Option<&String>,
@@ -286,7 +403,6 @@ fn header_holds(
     }
 }
 
-/// A header's rule in words, for a finding.
 fn in_words(rule: &HeaderRule) -> String {
     let loose = match rule {
         HeaderRule::Is(value) => return format!("it is `{value}`"),

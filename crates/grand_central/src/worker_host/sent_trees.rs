@@ -1,27 +1,7 @@
-//! The host lends the engine one sent-prefix tree per model through
-//! [`CacheIndexes::token_tree`](crate::engine::CacheIndexes::token_tree). For requests
-//! that name an entry, the tree matches whole hashes of token blocks or text windows.
-//! The host holds no prompt token IDs. The first page separates cache partitions by
-//! seed, with all bits inverted for text to keep the two kinds apart.
-//!
-//! Only the deepest matching node supplies tenants. A stale or ineligible worker can
-//! therefore hide another worker's shorter match. The holder calls [`SentTrees::left`]
-//! when an object ends, including when a standby restore ends the old object first.
-//!
-//! On a leader write or follower event, `Held::tell_a_list_left` in `objects` checks a
-//! key's next life replacing the object at the same address. It queues removal if the
-//! worker leaves a registered list, changes role or changes any fact besides models
-//! that the comparison covers. Such changes can affect eligibility. Adding a first
-//! model loses no list because the wildcard covers all workers. The comparison skips
-//! incarnation and nonempty KV transfer engine IDs, which a health loop sets as a field.
-//! Empty IDs remain labels and count.
-//!
-//! As in a gateway, adding models alone in such a replacement preserves prefixes.
-//! A restarted engine can then look warm until each prefix is sent again, costing
-//! one cold run per prefix.
-//!
-//! Trees may exceed their limits between size sweeps. A spec change leaves the tree
-//! intact and takes effect at the next pass.
+//! Only the deepest matching node supplies tenants, so a stale or ineligible worker can hide
+//! another worker's shorter match.
+//! A same-address replacement queues its address too where it leaves a list or moves a fact other
+//! than its models (`Held::tell_a_list_left`).
 
 use std::{
     collections::HashMap,
@@ -45,8 +25,6 @@ struct Kept {
 
 #[derive(Default)]
 struct Standing {
-    /// The tree and spec lookup share a model ID. Use the first worker's matching card ID
-    /// for the requested name, falling back to that worker's registered ID.
     models: HashMap<Box<str>, Kept>,
     left: Vec<TenantId>,
 }
@@ -61,8 +39,6 @@ impl SentTrees {
     /// IDs per page. Matching must stop at a whole hash (two halves).
     pub(crate) const PAGE: usize = 2;
 
-    /// The engine asks when reading a list's table, outside individual requests.
-    /// The same tree survives for the host's lifetime. Losing leadership never clears it.
     pub(crate) fn token_tree(&self, model: &str) -> Arc<TokenTree> {
         let mut standing = self.standing.lock();
         if let Some(kept) = standing.models.get(model) {
@@ -83,12 +59,7 @@ impl SentTrees {
         self.standing.lock().left.push(TenantId::from(address));
     }
 
-    /// One caller ticks outside decisions and the holder's turn. Return `None` if nothing
-    /// is due or a pass is outstanding. Departures during a pass wait for another tick.
-    /// Check size every `sweep_s` seconds unless `u32::MAX` disables sizing, as in a gateway.
-    /// Each model's `max_size` counts tokens across workers. Allow at least one page and
-    /// charge one spec block per page regardless of request size. The engine's own record
-    /// under a tree index uses the registered block size when available.
+    /// `None` if nothing is due or a pass is outstanding; `u32::MAX` for `sweep_s` disables sizing.
     pub(crate) fn due(&self, spec: &AppliedSpec, now: Instant) -> Option<Pass> {
         if self.passing.load(Ordering::Acquire) {
             return None;
@@ -123,7 +94,7 @@ impl SentTrees {
     }
 }
 
-/// One pass's work, for a thread that may block: it walks whole trees.
+/// Run on a thread that may block: it walks whole trees.
 pub(crate) struct Pass {
     left: Vec<TenantId>,
     trees: Vec<Arc<TokenTree>>,
@@ -132,7 +103,6 @@ pub(crate) struct Pass {
 }
 
 impl Pass {
-    /// Remove departed workers before sizing, concurrently with decisions as in a gateway.
     pub(crate) fn run(self) {
         for tree in &self.trees {
             for worker in &self.left {

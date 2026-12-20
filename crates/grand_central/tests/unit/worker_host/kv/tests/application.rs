@@ -1,7 +1,3 @@
-//! A batch's application: what its stores, removals and clears write, what the row's stream
-//! showed of its groups, a batch the cursor skips, and the lane's map behind a loan whose call
-//! unwinds. Also the port's other calls (resync reason, cursor reading, reconnection, removal).
-
 use super::*;
 
 fn assert_store_is_skipped(event: KvBlocksStored) {
@@ -10,8 +6,6 @@ fn assert_store_is_skipped(event: KvBlocksStored) {
     assert_eq!(f.blocks(), 0);
 }
 
-/// A main store naming a namespace, an adapter and a tenant's salt is indexed with its chain
-/// over two batches; the hashes under the namespace's seed are the apply rules' own.
 #[test]
 fn a_main_store_of_a_namespace_is_indexed_with_its_chain() {
     let f = Fixture::new();
@@ -134,13 +128,10 @@ fn a_window_group_with_tokens_is_the_main_signal_until_a_main_group_shows() {
     let f = Fixture::new();
     f.applied(1, &batch([Data::Stored(window_store(&[1, 2], 1, true))]));
     assert_eq!(f.blocks(), 2);
-    // Its kind-less removals follow it to the index.
     f.applied(2, &batch([Data::Removed(group_removal(&[2], 1))]));
     assert_eq!(f.blocks(), 1);
-    // A main group shows: the signal's blocks go, the main group's stand.
     f.applied(3, &batch([Data::Stored(main_store(7, 0))]));
     assert_eq!(f.blocks(), 1);
-    // The window group is a group of another kind from here.
     f.applied(
         4,
         &batch([
@@ -151,9 +142,6 @@ fn a_window_group_with_tokens_is_the_main_signal_until_a_main_group_shows() {
     assert_eq!(f.blocks(), 1);
 }
 
-/// A kind-less removal naming a group is the group's where the group was shown, even ahead of
-/// its first store in the batch or for a group no view could place: the main block of the same
-/// hash stays indexed. A main store without tokens indexes nothing.
 #[test]
 fn a_kind_less_group_event_never_reaches_the_main_index() {
     let f = Fixture::new();
@@ -186,8 +174,6 @@ fn a_kind_less_group_event_never_reaches_the_main_index() {
     assert_eq!(f.blocks(), 2);
 }
 
-/// A worker whose attention is all sliding window has no main group: its window stores carry
-/// tokens and are the prefix index's, and a kind-less removal of the group leaves the index.
 #[test]
 fn a_window_only_workers_stores_and_removals_are_the_prefix_indexs() {
     let f = Fixture::new();
@@ -207,8 +193,6 @@ fn a_window_only_workers_stores_and_removals_are_the_prefix_indexs() {
     assert_eq!(f.blocks(), 1);
 }
 
-/// A store the index skips (a residency agent's, a remote tier's) shows no group: a foreign main
-/// store ahead of a window-only worker's store leaves that store in the prefix index.
 #[test]
 fn a_foreign_store_in_a_batch_shows_no_group() {
     let f = Fixture::new();
@@ -230,9 +214,6 @@ fn a_foreign_store_in_a_batch_shows_no_group() {
     );
     assert_eq!(f.blocks(), 1, "the window store is the prefix index's");
 
-    // The group pass's own case: a worker whose main group has shown gets a foreign window store,
-    // which would show that group. Skipped, the group stays unshown and its kind-less removal is
-    // the main group's.
     let f = Fixture::new();
     let remote_window = KvBlocksStored {
         locality: Some(KvCacheLocality::Remote as i32),
@@ -247,8 +228,6 @@ fn a_foreign_store_in_a_batch_shows_no_group() {
     assert_eq!(f.blocks(), 0);
 }
 
-/// A relay snapshot replays the stores after a clear in one batch: it reads as the stream did,
-/// and a removal after it still leaves the index.
 #[test]
 fn a_window_only_workers_snapshot_replay_reads_as_its_stream() {
     let f = Fixture::new();
@@ -276,9 +255,6 @@ fn a_window_only_workers_snapshot_replay_reads_as_its_stream() {
     assert_eq!(f.blocks(), 0);
 }
 
-/// A worker whose first batches carried only window stores (its main signal) then shows a main
-/// group: the signal's blocks go, the main stores rebuild the index, and window removals are
-/// never the main group's blocks' from then on.
 #[test]
 fn a_main_group_shown_later_moves_the_window_group_to_the_view() {
     let f = Fixture::new();
@@ -288,8 +264,6 @@ fn a_main_group_shown_later_moves_the_window_group_to_the_view() {
     f.applied(2, &batch([Data::Stored(main_store(1, 1))]));
     assert_eq!(f.blocks(), 1);
 
-    // Window stores and removals leave the index alone; main blocks stand until
-    // the main group removes them.
     f.applied(3, &batch([Data::Stored(window_store(&[1], 0, false))]));
     f.applied(4, &batch([Data::Stored(main_store(4, 1))]));
     f.applied(
@@ -308,8 +282,6 @@ fn a_main_group_shown_later_moves_the_window_group_to_the_view() {
     assert_eq!(f.blocks(), 1, "the main group let it go");
 }
 
-/// A hybrid worker whose window stores carry tokens: the main group's
-/// store in the same batch keeps them out of the prefix index.
 #[test]
 fn a_hybrid_workers_tokenful_window_store_stays_in_the_view() {
     let f = Fixture::new();
@@ -321,13 +293,10 @@ fn a_hybrid_workers_tokenful_window_store_stays_in_the_view() {
         ]),
     );
     assert_eq!(f.blocks(), 1);
-    // The window group's kind-less removal is the group's.
     f.applied(2, &batch([Data::Removed(group_removal(&[1], 1))]));
     assert_eq!(f.blocks(), 1);
 }
 
-/// A store that names a kind other than main attention and no group is
-/// not applied, and a plain store after it is indexed.
 #[test]
 fn a_nameless_group_store_is_counted_and_a_plain_worker_has_no_view() {
     let f = Fixture::new();
@@ -351,8 +320,6 @@ fn a_batchs_stores_of_other_groups_are_decoded_last() {
             Data::Stored(window_store(&[1], 1, false)),
         ]),
     );
-    // Group 1 is another kind, so its kind-less store waits for the batch's other events; the
-    // main store behind it takes the group back, so the store is the main group's when decoded.
     let kindless = KvBlocksStored {
         group_idx: Some(1),
         ..stored(2)
@@ -369,21 +336,16 @@ fn a_late_batch_that_shows_a_main_group_is_no_restarted_publisher() {
     let f = Fixture::new();
     f.applied(4, &batch([Data::Stored(window_store(&[1], 0, true))]));
     f.applied(5, &batch([Data::Stored(window_store(&[2], 0, true))]));
-    // A main store at a sequence the row holds would restart the worker.
-    // Its clear is not the engine's own: the cursor skips the batch.
     let late = batch([Data::Stored(main_store(7, 1))]);
     assert_eq!(
         f.sink.admit(f.row, RANK, facts(4), &late),
         BatchOutcome::Skipped
     );
     assert_eq!(f.blocks(), 2);
-    // The window group is the worker's main signal still.
     f.applied(6, &batch([Data::Stored(window_store(&[3], 0, true))]));
     assert_eq!(f.blocks(), 3);
 }
 
-/// A clear owned by a name the header does not count, at a sequence the
-/// row holds: the batch is late, and the cursor skips it as any other.
 #[test]
 fn a_late_batch_with_an_owned_clear_is_skipped_as_any_late_batch() {
     let f = Fixture::new();
@@ -406,8 +368,6 @@ fn a_late_batch_with_an_owned_clear_is_skipped_as_any_late_batch() {
     assert_eq!(f.blocks(), 2);
 }
 
-/// The first batch of a new connection under the cursor is a restarted publisher by the
-/// cursor's own rule; its owned clear still wipes what stood ahead of it in the batch.
 #[test]
 fn an_owned_clear_in_a_late_batch_the_store_takes_wipes_what_stood_ahead_of_it() {
     let f = Fixture::new();
@@ -426,8 +386,6 @@ fn an_owned_clear_in_a_late_batch_the_store_takes_wipes_what_stood_ahead_of_it()
     assert_eq!(f.blocks(), 0);
 }
 
-/// Engines number batches from 0 and the row's cursor reads 0 behind batch 0, so a repeated
-/// batch 0 is late like any other: its owned clear empties nothing.
 #[test]
 fn a_repeated_first_batch_with_an_owned_clear_is_skipped() {
     let f = Fixture::new();
@@ -447,8 +405,6 @@ fn a_repeated_first_batch_with_an_owned_clear_is_skipped() {
     assert_eq!(f.blocks(), 0);
 }
 
-/// A main store in a repeated batch 0 would restart the worker by the adapter's own clear;
-/// behind batch 0 it is late as well, and the cursor skips it.
 #[test]
 fn a_repeated_first_batch_that_shows_a_main_group_is_no_restarted_publisher() {
     let f = Fixture::new();
@@ -459,13 +415,10 @@ fn a_repeated_first_batch_that_shows_a_main_group_is_no_restarted_publisher() {
         BatchOutcome::Skipped
     );
     assert_eq!(f.blocks(), 1);
-    // The window group is the worker's main signal still.
     f.applied(1, &batch([Data::Stored(window_store(&[2], 0, true))]));
     assert_eq!(f.blocks(), 2);
 }
 
-/// A cursor reads 0 behind a resync too, which emptied the rank. A batch 0 there is the
-/// stream's first: the cursor takes it, and what it holds behind its last clear stands.
 #[test]
 fn a_first_batch_behind_a_resync_stands_from_its_last_clear() {
     let f = Fixture::new();
@@ -485,8 +438,6 @@ fn a_first_batch_behind_a_resync_stands_from_its_last_clear() {
     assert_eq!(f.blocks(), 0);
 }
 
-/// A main group shown in a batch 0 behind a resync: the adapter's own
-/// clear is read as late there, and the resync emptied the rank already.
 #[test]
 fn a_first_batch_behind_a_resync_that_shows_a_main_group_stands() {
     let f = Fixture::new();
@@ -494,8 +445,6 @@ fn a_first_batch_behind_a_resync_that_shows_a_main_group_stands() {
     f.sink.resync(f.row, None, ResyncReason::DataLoss);
     f.applied(0, &batch([Data::Stored(main_store(7, 1))]));
     assert_eq!(f.blocks(), 1);
-    // The window group is a group of another kind now: its store is not
-    // the index's.
     f.applied(1, &batch([Data::Stored(window_store(&[2], 0, true))]));
     assert_eq!(f.blocks(), 1);
     f.applied(2, &batch([Data::Removed(group_removal(&[7], 1))]));
@@ -506,7 +455,6 @@ fn a_first_batch_behind_a_resync_that_shows_a_main_group_stands() {
 fn a_batch_the_store_does_not_take_shows_nothing() {
     let f = Fixture::new();
     f.applied(1, &batch([Data::Stored(main_store(1, 0))]));
-    // A batch at a sequence the cursor holds: its store shows no group.
     let late = batch([Data::Stored(window_store(&[1], 0, false))]);
     assert_eq!(
         f.sink.admit(f.row, RANK, facts(1), &late),
@@ -527,8 +475,6 @@ fn a_worker_that_left_takes_what_its_stream_showed_with_it() {
         ]),
     );
     f.sink.removed(f.row);
-    // The worker's next feed opens on the same row. Nothing is shown of
-    // group 1 now: its kind-less store is the main group's.
     open_feed(&f.sink, f.row);
     let event = KvBlocksStored {
         group_idx: Some(1),
@@ -560,7 +506,6 @@ fn a_removal_takes_the_blocks_out() {
     event.blocks.push(block(2, &[3, 4]));
     f.applied(1, &batch([Data::Stored(event)]));
     assert_eq!(f.blocks(), 2);
-    // Copies count per tier: a removal on a tier with no copy takes none out.
     let from_host = KvBlocksRemoved {
         tier: Some(KvCacheTier::Host as i32),
         cache_level: Some(2),
@@ -572,8 +517,6 @@ fn a_removal_takes_the_blocks_out() {
     assert_eq!(f.blocks(), 0);
 }
 
-/// A block stored on the device and on the host is one block of the
-/// index with two copies. It leaves with its last copy.
 #[test]
 fn a_block_leaves_the_index_with_its_last_copy() {
     let f = Fixture::new();
@@ -607,9 +550,6 @@ fn two_copies_on_a_tier_need_two_removals() {
     assert_eq!(f.blocks(), 0);
 }
 
-/// The tables empty a rank in their own turn (here, a resync); the row's next batch reads
-/// another lane value and forgets the copies it counted: a block stored once behind the resync
-/// leaves at its one removal.
 #[test]
 fn a_rank_the_store_emptied_forgets_the_copies_it_counted() {
     let f = Fixture::new();
@@ -625,8 +565,6 @@ fn a_rank_the_store_emptied_forgets_the_copies_it_counted() {
     assert_eq!(f.blocks(), 0, "one copy stood behind the resync");
 }
 
-/// A store narrower than the row's block of record is left out: an engine's prefix entry at
-/// its hash granularity, which no request chunked at the block matches.
 #[test]
 fn a_store_narrower_than_the_block_of_record_is_left_out() {
     let f = Fixture::new();
@@ -634,15 +572,12 @@ fn a_store_narrower_than_the_block_of_record_is_left_out() {
     assert_eq!(f.blocks(), 1);
     f.applied(2, &wide(77, 4));
     assert_eq!(f.blocks(), 1);
-    // A wider store raises the record, and what was indexed stays.
     f.applied(3, &wide(2, 64));
     assert_eq!(f.blocks(), 2);
     f.applied(4, &wide(3, 32));
     assert_eq!(f.blocks(), 2);
 }
 
-/// The tables empty a rank in their own turn and the row's next batch forgets its block of
-/// record: an engine that returns with a narrower block has its stores indexed.
 #[test]
 fn a_rank_the_store_emptied_forgets_its_block_of_record() {
     let f = Fixture::new();
@@ -652,8 +587,6 @@ fn a_rank_the_store_emptied_forgets_its_block_of_record() {
     assert_eq!(f.blocks(), 1, "the narrower block is the row's block now");
 }
 
-/// The row's view in the tables' index, read by a lent batch with no
-/// event at `sequence`.
 fn view(f: &Fixture, sequence: u64) -> Arc<WorkerGroups> {
     let mut view = None;
     let outcome = f
@@ -665,8 +598,6 @@ fn view(f: &Fixture, sequence: u64) -> Arc<WorkerGroups> {
     view.expect("the body ran")
 }
 
-/// A main store and a window group's store of the same block, as a
-/// hybrid engine writes them.
 fn hybrid() -> KvEventBatch {
     batch([
         Data::Stored(main_store(1, 0)),
@@ -674,8 +605,6 @@ fn hybrid() -> KvEventBatch {
     ])
 }
 
-/// A store of a cache group other than main attention feeds the row's
-/// view in the tables' index, where a decision can read it.
 #[test]
 fn a_group_store_feeds_the_rows_view_in_the_stores_index() {
     let f = Fixture::new();
@@ -686,14 +615,11 @@ fn a_group_store_feeds_the_rows_view_in_the_stores_index() {
     assert_eq!(view.named_blocks(), 1, "the main block is named in it");
 }
 
-/// A row's lane made again under the row's id, with another view in the index: the row's next
-/// batch reads another lane value and takes that view, not the earlier lane's.
 #[test]
 fn a_lane_made_again_gives_the_rows_state_the_indexs_new_view() {
     let f = Fixture::new();
     f.applied(1, &hybrid());
     let old = view(&f, 2);
-    // The row stops asking for its events, and asks again.
     let facts = f.store.row(f.row).expect("the row").facts;
     let quiet = WorkerFacts {
         signals: Signals::default(),
@@ -710,8 +636,6 @@ fn a_lane_made_again_gives_the_rows_state_the_indexs_new_view() {
     assert_eq!(new.named_blocks(), 1);
 }
 
-/// A loan's call unwinds behind the rules' store: the lane's map is back in the lane with both
-/// blocks, the one the row held and the one the rules wrote before the unwinding.
 #[test]
 fn a_loan_whose_call_unwinds_puts_the_map_back_in_the_lane() {
     let f = Fixture::new();
@@ -822,8 +746,6 @@ fn the_order_of_a_batch_of_three_event_kinds_is_kept() {
         Data::Cleared(KvCacheCleared::default()),
         Data::Stored(stored(2)),
     ]);
-    // The store behind the clear stands: the three were applied in the
-    // batch's order.
     f.applied(2, &ordered);
     assert_eq!(f.blocks(), 1);
 }
@@ -894,8 +816,7 @@ fn each_reason_reaches_the_store_under_its_own_name() {
         f.sink.resync(f.row, Some(0), reason);
         assert_eq!(f.blocks(), 1);
         f.sink.resync(f.row, Some(RANK), reason);
-        // An abandoned snapshot keeps the block it showed until the
-        // next reason empties the rank. Every other reason empties it.
+        // An abandoned snapshot keeps the block it showed; every other reason empties the rank.
         let kept = usize::from(reason == ResyncReason::SnapshotAbandoned);
         assert_eq!(f.blocks(), kept, "{reason:?}");
     }

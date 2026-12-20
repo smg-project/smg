@@ -10,7 +10,6 @@ use crate::{
     tracking::lease::Membership,
 };
 
-/// The stages' rules, under a plugin that declared no counter.
 fn read(d: proto::PluginDecision, asked: u32, count: u32) -> Result<Answer, Invalid> {
     super::read(d, asked, count, 0)
 }
@@ -285,9 +284,6 @@ fn a_pick_without_a_filter_answer_is_judged_against_the_candidate_count() {
     assert_eq!(a.pick, Some(2));
 }
 
-/// A frame carries the request's block hashes for a row that declares
-/// them in either form, the first of a list past the contract's range,
-/// and none for a row that declares neither, whatever else it declares.
 #[test]
 fn a_frame_carries_the_block_hashes_its_row_declares() {
     use crate::{
@@ -324,7 +320,6 @@ fn a_frame_carries_the_block_hashes_its_row_declares() {
         text_hashes: true,
         ..Needs::default()
     };
-    // Every other need, and neither form of the hashes.
     let neither = Needs {
         text: true,
         token_hashes: false,
@@ -358,10 +353,6 @@ fn a_frame_carries_the_block_hashes_its_row_declares() {
     );
 }
 
-/// A frame carries the request's size for a row that declares it, and
-/// zero for a row that does not, whatever else it declares. A plugin
-/// that reads the size undeclared reads zero at once: of a request its
-/// host read whole as of one its host sent on unread.
 #[test]
 fn a_frame_carries_the_requests_size_its_row_declares() {
     use crate::{
@@ -403,12 +394,6 @@ fn a_frame_carries_the_requests_size_its_row_declares() {
     assert_eq!(sent(Needs::default()), 0);
 }
 
-/// A frame's lease states the size its request's frame stated: the
-/// count of the request's token ids, and for a request of text alone
-/// its text's bytes over four, whatever its characters. A text of 400
-/// two-byte characters reads 200 in the request's frame and in the
-/// lease's: a plugin that books by the one and frees by the other
-/// keeps its books.
 #[test]
 fn a_frames_lease_states_the_size_its_requests_frame_stated() {
     use crate::{
@@ -448,10 +433,6 @@ fn a_frames_lease_states_the_size_its_requests_frame_stated() {
     );
 }
 
-/// A plugin's event of a completed lease carries no cached count, whatever
-/// its outcome states: a plugin's record does not carry that count yet.
-/// The event is the session's frame of the same outcome with the count
-/// left unset, so a plugin reads the bytes it read before the count.
 #[test]
 fn a_completed_event_carries_no_cached_count() {
     use crate::tracking::lease::{wire, Lease, LeaseId, Outcome, TransportClass};
@@ -474,8 +455,6 @@ fn a_completed_event_carries_no_cached_count() {
     assert_eq!(event.encode_to_vec(), before);
 }
 
-/// The frame carries each candidate's requests in flight as the
-/// request's facts read them: the row's own count.
 #[test]
 fn the_frame_gives_a_row_the_count_its_request_reads() {
     use crate::{
@@ -505,8 +484,6 @@ fn the_frame_gives_a_row_the_count_its_request_reads() {
     assert_eq!(read, [4, 0, 9]);
 }
 
-/// A plugin's frame carries no client key, whatever the plugin is shown
-/// of the tenant and the session.
 #[test]
 fn the_frame_carries_no_client_key() {
     use crate::{
@@ -535,9 +512,6 @@ fn the_frame_carries_no_client_key() {
     assert_eq!(frame.request.expect("the frame's request").client_key, 0);
 }
 
-/// A plugin's frame says nothing of who handed its request's session
-/// key, though the plugin is shown the key: the word is a host's to its
-/// controller.
 #[test]
 fn the_frame_states_no_source_of_its_session_key() {
     use crate::{
@@ -568,9 +542,6 @@ fn the_frame_states_no_source_of_its_session_key() {
     assert!(!request.session_key_from_rid);
 }
 
-/// A plugin's frame states no place of its request on a ring, though the
-/// plugin is shown the key the place is hashed from: the list is a host's
-/// to its controller, and a plugin is lent no ring.
 #[test]
 fn the_frame_states_no_place_on_a_ring() {
     use crate::{
@@ -602,8 +573,6 @@ fn the_frame_states_no_place_on_a_ring() {
     assert!(request.ring_positions.is_empty());
 }
 
-/// The frame carries each candidate's count of the request's session
-/// key, the row's own: a sessions rule's cap reads it there.
 #[test]
 fn the_frame_gives_a_row_the_keys_count_its_request_reads() {
     use crate::{
@@ -632,9 +601,6 @@ fn the_frame_gives_a_row_the_keys_count_its_request_reads() {
     assert_eq!(read.collect::<Vec<u32>>(), [5, 0, 3]);
 }
 
-/// The view's trace is the contract's pair. A counted trace leaves with
-/// its count and no word of a draw; a drawn one leaves with the count
-/// unset, which is no zero, and `drew_first` set.
 #[test]
 fn the_views_trace_says_its_count_or_that_the_decision_drew() {
     use crate::engine::decision::{Survivors, Trace};
@@ -656,8 +622,6 @@ fn the_views_trace_says_its_count_or_that_the_decision_drew() {
     assert_eq!((wire.survivors, wire.drew_first), (None, true));
 }
 
-/// The trace a plugin is shown carries the veto the all-vetoed rule
-/// lifted, and none for a pick no rule made.
 #[test]
 fn the_views_trace_carries_the_lifted_veto() {
     use crate::engine::decision::{LiftedVeto, Trace};
@@ -688,8 +652,6 @@ fn the_plugin_decision_carries_the_no_profile_mark() {
     );
 }
 
-/// A plugin is shown the amount that a limit's shed names, each under the
-/// contract's own number, and the field's zero for a shed that names none.
 #[test]
 fn the_plugin_decision_carries_the_amount_with_no_room() {
     use crate::{
@@ -724,13 +686,6 @@ fn the_plugin_decision_carries_the_amount_with_no_room() {
     }
 }
 
-/// A measurement for the Numbers table, not a check: run in release
-/// with `--ignored measure --nocapture`. What one frame costs before
-/// the stream takes it, with a load row on every candidate: the message
-/// built from the view (the deciding thread's share), its encoding (the
-/// I/O thread's) and its size on the wire. The row declares the
-/// request's hashes, and the last two frames carry a prompt's: the
-/// view's default of 256 and the contract's most.
 #[test]
 #[ignore = "a measurement for the Numbers table; run in release with --nocapture"]
 #[expect(
@@ -766,7 +721,7 @@ fn measure_the_frame_built_and_encoded() {
         (64, 0),
         (128, 0),
         (512, 0),
-        (64, 256),
+        (64, 4_096),
         (64, prompt.len()),
     ];
     for (n, hashes) in frames {
@@ -831,9 +786,6 @@ fn measure_the_frame_built_and_encoded() {
     }
 }
 
-/// The contract carries the models a worker left as a kind of protocol
-/// 2: the mapper hands a plugin the word with its models, and the
-/// write's own word as a kind every version carries.
 #[test]
 fn a_plugin_is_told_the_models_a_worker_left_as_a_kind_of_protocol_2() {
     let (id, models) = (WorkerId(7), ["m".to_string()]);
@@ -852,8 +804,6 @@ fn a_plugin_is_told_the_models_a_worker_left_as_a_kind_of_protocol_2() {
     assert_eq!(since(&membership(&Membership::Relabelled(id))), 1);
 }
 
-/// The version that first carries a word reads the same before the word
-/// is made and after, for every kind the feed tells.
 #[test]
 fn a_words_first_version_is_read_alike_before_and_after_it_is_made() {
     let (id, models) = (WorkerId(7), ["m".to_string()]);

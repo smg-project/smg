@@ -1,28 +1,24 @@
-//! Policy spec YAML read into JSON values under the gateway's structural rules.
-
 use std::fmt;
 
 use anyhow::Result;
 use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-/// What reading a spec may build, at the gateway's figure: 80 bytes a byte of 128 KiB.
-const SPEC_BUILT_BYTES: usize = 80 * 128 * 1024;
+use crate::files::DOCUMENT_BYTES;
 
-/// Reads a policy spec's YAML bytes into JSON values for both
-/// `cell::spec_change::same_spec` and `coverage`.
-///
-/// Soundness rule for `same_spec`: this reader must never accept a file that
-/// the gateway's YAML reader (`crates/grand_central/src/document/operator/reader.rs`,
-/// `read_yaml`) refuses and produce a value equal to a valid spec; otherwise
-/// load-time no-op checks would reject a legitimate `refused: true` fixture.
-/// Keys keep their written text (so `1` and `0x10` stay distinct), and duplicate
-/// keys, non-JSON numbers, local YAML tags (on keys or values) and alias
-/// expansion past [`SPEC_BUILT_BYTES`] are all refused.
+/// The gateway's figure: `BUILT_A_BYTE` (80) of `read_yaml` in Grand Central's operator reader.
+const SPEC_BUILT_BYTES: usize = 80 * DOCUMENT_BYTES;
+
+/// Must never accept a file that the gateway's YAML reader refuses and produce a value equal to a
+/// valid spec; otherwise load-time no-op checks would reject a legitimate `refused: true` fixture.
 pub(crate) fn read_spec(bytes: &[u8]) -> Result<Value> {
     let yaml = serde_yaml::Deserializer::from_slice(bytes);
+    Ok(deserialize_value(yaml)?)
+}
+
+pub(crate) fn deserialize_value<'de, D: Deserializer<'de>>(from: D) -> Result<Value, D::Error> {
     let mut left = SPEC_BUILT_BYTES;
-    Ok(SpecValue(&mut left).deserialize(yaml)?)
+    SpecValue(&mut left).deserialize(from)
 }
 
 fn hold<E: de::Error>(left: &mut usize, bytes: usize) -> Result<(), E> {
@@ -121,8 +117,7 @@ impl<'de> Visitor<'de> for SpecValue<'_> {
     }
 }
 
-/// Reads a map key as text while refusing local YAML tags (`deserialize_str`
-/// alone would silently discard a tag).
+/// Refuses local YAML tags, which `deserialize_str` alone would silently discard.
 struct SpecKey<'a>(&'a mut usize);
 
 impl<'de> DeserializeSeed<'de> for SpecKey<'_> {

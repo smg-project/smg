@@ -1,5 +1,3 @@
-//! The registry and job queue a discovery pass reads.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
@@ -23,28 +21,18 @@ use crate::{
     worker_host::{Members, Objects, DISCOVERY},
 };
 
-/// A worker returning to service may be a new process with different cards and labels.
-/// For rows discovered here, a label refresh marks the endpoint for [`Host::workers`]
-/// to omit on the first pass that finds it free. If the source still lists it, the
-/// pass requests registration to reread cards and labels and update the row in place
-/// using the source's current spec. Otherwise that pass leaves it alone and the next
-/// can remove it.
-///
-/// A new leader does not inherit this replica's marks. The next return asks again.
+/// A worker returning to service may be a new process with different cards and labels; a label
+/// refresh marks its endpoint so a pass re-registers it.
 #[derive(Default)]
 pub(crate) struct Owed(Mutex<Marks>);
 
 #[derive(Default)]
 struct Marks {
-    /// Keyed by endpoint, with the address as submitted for registration.
     owed: HashMap<EndpointKey, String>,
-    /// Endpoints omitted once and awaiting the start of registration.
     asked: HashSet<EndpointKey>,
 }
 
 impl Owed {
-    /// A pass matches all ranks of an engine by endpoint. URLs the shared parser
-    /// rejects cannot match and get no mark.
     pub(super) fn owe(&self, url: &str) -> bool {
         let Ok((endpoint, _)) = Endpoint::parse_with_rank(url) else {
             return false;
@@ -54,9 +42,8 @@ impl Owed {
         true
     }
 
-    /// `held` gets the address in registration form. A pass skips registration while
-    /// a job holds that address, including the refresh job until it ends. Keep it
-    /// owed until free, then mark it asked for [`Self::answer`].
+    /// A pass skips registration while a job holds that address, including the refresh job until it
+    /// ends; keep it owed until free.
     pub(super) fn take_free(&self, held: impl Fn(&str) -> bool) -> HashSet<EndpointKey> {
         let mut marks = self.0.lock();
         let free: HashSet<EndpointKey> = marks
@@ -70,8 +57,6 @@ impl Owed {
         free
     }
 
-    /// The first registration to start for an omitted endpoint consumes its mark
-    /// so the queue can confirm the read after a return.
     pub(super) fn answer(&self, url: &str) -> bool {
         let endpoint = Endpoint::parse_with_rank(url);
         endpoint.is_ok_and(|(endpoint, _)| self.0.lock().asked.remove(&endpoint.key()))
@@ -110,9 +95,7 @@ impl Host {
 }
 
 impl DiscoveryHost for Host {
-    /// The workers whose rows this provider made, whatever labels other rows
-    /// carry. Omit free addresses marked by [`Owed`]. Without a queue the pass
-    /// cannot request registration, so it spends no marks.
+    /// Without a queue the pass cannot request registration, so it spends no marks.
     fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
         let mut workers = self.objects.registry().get_all_with_ids();
         workers.retain(|(id, _)| {
@@ -137,7 +120,6 @@ impl DiscoveryHost for Host {
         self.objects.registry().origin_of(worker_id)
     }
 
-    /// The registration queue supplies the budget of connection attempts.
     fn stamp(&self, spec: &mut WorkerSpec) {
         spec.api_key = self.credential.as_ref().map(|key| key.value().to_owned());
     }

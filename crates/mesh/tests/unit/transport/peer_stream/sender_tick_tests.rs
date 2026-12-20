@@ -29,11 +29,8 @@ fn batch_keys(batches: &[StreamBatch]) -> Vec<String> {
 
 #[test]
 fn skips_when_peer_unknown_and_keeps_watermark_unchanged() {
-    // Original race: with learned_peer = None the previous code
-    // would consume the batch with peer_id = "", drop targeted
-    // entries, and advance last_stream_batch — so the next tick
-    // (after peer identity arrived) would see an unchanged Arc and
-    // never re-send the lost targeted entries.
+    // With learned_peer = None the old code consumed the batch with peer_id = "" and advanced
+    // last_stream_batch, so targeted entries were lost and never re-sent.
     let rb = round_batch_with(
         vec![("td:foo", b"d")],
         vec![("peer_X", "tree:req:abc", b"r")],
@@ -44,10 +41,6 @@ fn skips_when_peer_unknown_and_keeps_watermark_unchanged() {
 
 #[test]
 fn skips_when_peer_is_empty_string() {
-    // Defensive: an empty learned_peer string must not be treated
-    // as a valid identity, even though the underlying string-equality
-    // would otherwise let a targeted entry with target == "" leak
-    // through.
     let rb = round_batch_with(vec![], vec![("", "tree:req:weird", b"r")]);
     let decision = plan_sender_tick(None, &rb, Some(""));
     assert!(matches!(decision, SenderTick::SkipPeerUnknown));
@@ -55,9 +48,6 @@ fn skips_when_peer_is_empty_string() {
 
 #[test]
 fn emits_drain_and_targeted_once_peer_is_known() {
-    // First tick (peer unknown) returns SkipPeerUnknown. After the
-    // inbound handler learns the peer, a second tick on the same
-    // Arc must emit both drain and the matching targeted entry.
     let rb = round_batch_with(
         vec![("td:foo", b"d")],
         vec![("peer_X", "tree:req:abc", b"r")],
@@ -65,8 +55,6 @@ fn emits_drain_and_targeted_once_peer_is_known() {
     let pre = plan_sender_tick(None, &rb, None);
     assert!(matches!(pre, SenderTick::SkipPeerUnknown));
 
-    // last_stream_batch was left unchanged by the skip, so we still
-    // pass None here — modeling the watermark not having advanced.
     let post = plan_sender_tick(None, &rb, Some("peer_X"));
     let SenderTick::Emit(batches) = post else {
         panic!("expected Emit after peer learned, got {post:?}");
@@ -81,9 +69,6 @@ fn emits_drain_and_targeted_once_peer_is_known() {
 
 #[test]
 fn does_not_resend_same_arc_after_consume() {
-    // After a successful Emit, the loop advances last_stream_batch
-    // to the same Arc. The next tick must report SkipBatchUnchanged
-    // and emit nothing.
     let rb = round_batch_with(vec![("td:foo", b"d")], vec![]);
     let decision = plan_sender_tick(Some(&rb), &rb, Some("peer_X"));
     assert!(matches!(decision, SenderTick::SkipBatchUnchanged));
@@ -91,9 +76,6 @@ fn does_not_resend_same_arc_after_consume() {
 
 #[test]
 fn emits_only_targeted_entries_for_learned_peer() {
-    // Targeted-entry filtering still works correctly: a batch with
-    // entries for multiple peers must only emit entries addressed to
-    // this stream's learned peer (plus drain entries which broadcast).
     let rb = round_batch_with(
         vec![("td:bcast", b"b")],
         vec![
@@ -115,10 +97,6 @@ fn emits_only_targeted_entries_for_learned_peer() {
 
 #[test]
 fn drain_only_batch_still_emits_when_peer_learned() {
-    // Regression guard: a batch with only drain entries and no
-    // targeted entries should still emit after peer is learned —
-    // we do not want a future "skip when no targeted for this peer"
-    // optimization to reintroduce the original race for drain entries.
     let rb = round_batch_with(vec![("td:foo", b"d"), ("td:bar", b"d")], vec![]);
     let SenderTick::Emit(batches) = plan_sender_tick(None, &rb, Some("peer_X")) else {
         panic!("expected Emit for drain-only batch");

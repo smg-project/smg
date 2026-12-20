@@ -43,7 +43,7 @@ Then use the service:
 
 - A registration's `spec.health_policy` sets its probes, and one left unset takes the controller's defaults: see [Probes](worker-rows.md#probes).
 
-- Under the default policy a registered worker is ready about a minute after it registers: its first probe runs at once and its second 60 s later.
+- A registered worker whose checks are on is probed at once and is ready as soon as that first check passes, whatever its `success_threshold`.
   One whose checks are off (`disabled`) is ready at its registration.
 
 - Use `Session` and `Decide` on the gateway listener to ask for a worker.
@@ -575,7 +575,6 @@ A gateway you host can call the standalone service.
 Use the generated client or the crate's `service::client::Client` or `service::client::blocking::Client`.
 The crate's clients need the `follower` feature.
 It builds the protocol and the clients, and no part of the controller.
-The `client` feature turns on `follower` and `controller` together.
 
 **The stock gateway.**
 
@@ -900,7 +899,7 @@ The `client` feature turns on `follower` and `controller` together.
 - It dials and asks `Leader`, opens a session and sends one decision at a time.
 
 - It reads the session's frames at each report: a pushed spec leaves the stream's window then.
-  Its `Hello` says no `reads_counts`, so a controller sends it no count frame.
+  Its `Hello` says no `reads_counts`, so a controller sends it no count frame and no `HashingPush`.
   A client that reports nothing reads none.
   A gateway that stays holds a `Link`, which reads every frame.
 
@@ -971,8 +970,13 @@ The call takes no principal.
 
 - Start with `Hello` naming the caller and a protocol range containing 2 or 3.
 
-- `Welcome` returns identity, limits and the spec generation in force, 0 where the controller runs none.
-  It leaves needs and hashing unset.
+- `Welcome` returns identity, limits, the spec generation in force (0 where the controller runs none) and each model's block size of record in `hashing`.
+  It leaves `needs` unset.
+
+- A size of record that moves behind the `Welcome` is told again in a `HashingPush` (`ControllerFrame.hashing`), the list whole, within a tenth of the grace period.
+  It goes to a session whose `Hello` sets `reads_counts`, and a reader that knows no such frame reads past it.
+
+- A gateway of this build reads neither list: it hashes a prompt by the spec's `view.block_size`, or by 16 tokens.
 
 - A new session replaces the earlier one for that gateway.
   Hello can restore vetoes.
@@ -1207,8 +1211,9 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
 
-- A standby's breakers start closed when it takes the lead.
+- A standby that has not led before takes the lead with its breakers closed.
   A worker the old leader held back is tried again, and ten failed ends in a row hold it back again.
+  A standby that led before keeps its own breakers.
 
 - A leader doubts a worker by the worker crate's liveness check, on the worker's own object, and every decision reads it.
   A replica runs that check while it leads, so a new leader doubts a worker again once its own check sees it.
@@ -1222,8 +1227,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - The service refuses `with_needs`.
 
-- A replica whose first take of the lead finds no row in its store leads an unproven worker list.
-  A controller that starts again is one, and so is a standby that followed no row.
+- A replica whose first take finds no row leads an unproven worker list.
+  An unsynced standby does too, even over rows it already holds.
   Its registrations are still to come, and a row may wait for its probes.
 
 - That leader holds a watch that resumes from a position of another run, one its log never held.
@@ -1251,8 +1256,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A watch that asks for a snapshot is never held: it gets the list as it stands, proven or not.
 
-- A replica whose first take of the lead is over a row leads a proven list and holds no watch.
-  A standby that holds its leader's rows is one, and it tells a row that still waits for its probes as pending.
+- A synced standby that takes the lead over a row leads a proven list and holds no watch.
+  It tells a row that still waits for its probes as pending.
 
 - A leader that gives its lead up and takes it again keeps what its first take found.
   A gateway's term floor above the leader's term makes a leader do so.

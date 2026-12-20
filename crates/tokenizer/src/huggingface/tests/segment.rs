@@ -444,7 +444,7 @@ fn count(ids: &[u32], id: u32) -> usize {
 
 fn segment_ids(tok: &HuggingFaceTokenizer, messages: &[Value]) -> Vec<u32> {
     let marked = tok
-        .render_marked(messages, chat_params())
+        .render_marked(Cow::Borrowed(messages), chat_params())
         .map(|(marked, _)| marked)
         .expect("the marked rendering");
     tok.core
@@ -693,7 +693,7 @@ fn a_control_token_the_vocabulary_lacks_is_text_as_the_flat_encode_made_it() {
     // region between the controls the vocabulary has (the reminder
     // follows the user turn's assistant header and think token).
     let marked = tok
-        .render_marked(&messages, chat_params())
+        .render_marked(Cow::Borrowed(&messages), chat_params())
         .map(|(marked, _)| marked)
         .expect("the marked rendering");
     let segments = marks::segments(&marked).expect("paired marks");
@@ -913,7 +913,8 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         // fixture test checks the refusal and the case's recorded ids).
         if case.reasoning_effort.as_ref().is_some_and(Value::is_number) {
             assert!(
-                tok.render_marked(&case.messages, params).is_err(),
+                tok.render_marked(Cow::Borrowed(&case.messages), params)
+                    .is_err(),
                 "case {}",
                 case.name
             );
@@ -928,7 +929,7 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         let messages =
             developer_messages_as_system(&case.messages).unwrap_or_else(|| case.messages.clone());
         let marked = tok
-            .render_marked(&messages, params)
+            .render_marked(Cow::Owned(messages), params)
             .map(|(marked, _)| marked)
             .unwrap_or_else(|e| panic!("case {}: {e}", case.name));
         let segments = marks::segments(&marked).expect("paired marks");
@@ -1017,6 +1018,7 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
     let marked = format!("x{}", marks::START);
     let v41 = v41_like(&ADDED);
     let v4 = v4_like(&ADDED);
+    let v32 = v32_like(&ADDED);
     let rows: [(&str, &HuggingFaceTokenizer, Vec<Value>); 9] = [
         (
             "a user message inside a run, an unknown id, two runs",
@@ -1122,14 +1124,18 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
             ],
         ),
     ];
-    for (row, tok, messages) in rows {
+    let check = |row: &str,
+                 tok: &HuggingFaceTokenizer,
+                 thinking: bool,
+                 messages: &[Value],
+                 expected_prompt: Option<&[usize]>| {
         let params = ChatTemplateParams {
             add_generation_prompt: true,
-            thinking: Some(false),
+            thinking: Some(thinking),
             ..Default::default()
         };
         let prompt = tok
-            .apply_chat_template_with_encoding(&messages, params, None)
+            .apply_chat_template_with_encoding(messages, params, None)
             .expect("the renderer renders the conversation")
             .text;
         let in_prompt: Vec<usize> = prompt
@@ -1137,6 +1143,9 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
             .skip(1)
             .filter_map(|behind| behind.split(';').next()?.parse().ok())
             .collect();
+        if let Some(expected) = expected_prompt {
+            assert_eq!(in_prompt, expected, "{row}");
+        }
         let turns: Vec<ToolTurn<'_>> = messages.iter().map(tool_turn).collect();
         let order = tok.rendered_tool_result_order(&turns);
         let request_order: Vec<usize> = (0..messages.len()).collect();
@@ -1149,5 +1158,336 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         assert_eq!(named, in_prompt, "{row}");
         let moved = in_prompt.windows(2).any(|pair| pair[0] > pair[1]);
         assert_eq!(order.is_some(), moved, "{row}");
+    };
+    for (row, tok, messages) in rows {
+        check(row, tok, false, &messages, None);
     }
+
+    let v32_expected_rows: [(&str, bool, Vec<Value>, &[usize]); 10] = [
+        (
+            "text results under V3.2",
+            false,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("c", note(2)),
+                result("a", note(3)),
+                result("b", note(4)),
+            ],
+            &[3, 4, 2],
+        ),
+        (
+            "repeated ids under V3.2",
+            false,
+            vec![
+                ask.clone(),
+                calls(&["a", "a", "b", "b", "c"]),
+                result("c", note(2)),
+                result("b", note(3)),
+                result("b", note(4)),
+                result("a", note(5)),
+                result("a", note(6)),
+            ],
+            &[5, 6, 3, 4, 2],
+        ),
+        (
+            "ids compared without marks under V3.2",
+            false,
+            vec![
+                ask.clone(),
+                calls(&["x", &marked]),
+                result(&marked, note(2)),
+                result("x", note(3)),
+            ],
+            &[2, 3],
+        ),
+        (
+            "two runs with an already ordered run under V3.2",
+            false,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("a", note(2)),
+                result("b", note(3)),
+                calls(&["c", "d"]),
+                result("d", note(5)),
+                result("c", note(6)),
+            ],
+            &[2, 3, 6, 5],
+        ),
+        (
+            "thinking drop of developer before results under V3.2",
+            true,
+            vec![
+                ask.clone(),
+                calls(&["a", "a", "b", "b"]),
+                json!({"role": "developer", "content": "go on"}),
+                result("b", note(3)),
+                result("b", note(4)),
+                result("a", note(5)),
+                result("a", note(6)),
+                ask.clone(),
+            ],
+            &[5, 6, 3, 4],
+        ),
+        (
+            "thinking drop of developer splitting results under V3.2",
+            true,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", note(2)),
+                json!({"role": "developer", "content": "go on"}),
+                result("a", note(4)),
+                ask.clone(),
+            ],
+            &[4, 2],
+        ),
+        (
+            "thinking drop of developer before results ending with developer under V3.2",
+            true,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                json!({"role": "developer", "content": "early"}),
+                result("b", note(3)),
+                result("a", note(4)),
+                json!({"role": "developer", "content": "last"}),
+            ],
+            &[4, 3],
+        ),
+        (
+            "thinking drop of earlier reasoning keeps reordered results under V3.2",
+            true,
+            vec![
+                ask.clone(),
+                json!({
+                    "role": "assistant",
+                    "reasoning_content": "plan",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "a", "type": "function", "function": {"name": "shot", "arguments": "{}"}},
+                        {"id": "b", "type": "function", "function": {"name": "shot", "arguments": "{}"}}
+                    ]
+                }),
+                result("b", note(2)),
+                result("a", note(3)),
+                json!({"role": "assistant", "reasoning_content": "done", "content": "ok"}),
+                ask.clone(),
+            ],
+            &[3, 2],
+        ),
+        (
+            "incomplete run with trailing gap only under V3.2",
+            false,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("b", note(2)),
+                result("a", note(3)),
+            ],
+            &[3, 2],
+        ),
+        (
+            "thinking drop pairs partial run against earliest repeated call slots under V3.2",
+            true,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c", "d", "a", "b", "c"]),
+                result("d", note(2)),
+                json!({"role": "developer", "content": "go on"}),
+                result("b", note(4)),
+                result("c", note(5)),
+                result("a", note(6)),
+                ask.clone(),
+            ],
+            &[6, 4, 5, 2],
+        ),
+    ];
+    for (row, thinking, messages, expected) in v32_expected_rows {
+        check(row, &v32, thinking, &messages, Some(expected));
+    }
+
+    let v32_invalid_rows: [(&str, Vec<Value>); 8] = [
+        (
+            "incomplete run with unfillable gap under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c", "d", "d"]),
+                result("d", note(2)),
+                result("b", note(3)),
+                result("c", note(4)),
+                result("d", note(5)),
+            ],
+        ),
+        (
+            "incomplete run missing interior slot with swapped prefix under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c", "d"]),
+                result("b", note(2)),
+                result("a", note(3)),
+                result("d", note(4)),
+            ],
+        ),
+        (
+            "repeated call id still rejects unfillable gap under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["x", "y", "b", "b"]),
+                result("b", note(2)),
+                result("z", note(3)),
+            ],
+        ),
+        (
+            "contradictory repeated result id under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("c", note(2)),
+                result("c", note(3)),
+                result("c", note(4)),
+            ],
+        ),
+        (
+            "mixed empty result id in repeated call run under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "a"]),
+                result("", note(2)),
+                result("a", note(3)),
+            ],
+        ),
+        (
+            "unknown result id in labeled run under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("a", note(2)),
+                result("unknown", note(3)),
+                result("c", note(4)),
+            ],
+        ),
+        (
+            "reordered first run followed by excess second run under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", note(2)),
+                result("a", note(3)),
+                calls(&["c"]),
+                result("c", note(5)),
+                result("c", note(6)),
+            ],
+        ),
+        (
+            "reordered first run followed by invalid second run under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", note(2)),
+                result("a", note(3)),
+                calls(&["c", "d"]),
+                result("d", note(5)),
+            ],
+        ),
+    ];
+    for (row, messages) in v32_invalid_rows {
+        let params = ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            v32.apply_chat_template_with_encoding(&messages, params, None)
+                .is_err(),
+            "{row}"
+        );
+        let turns: Vec<ToolTurn<'_>> = messages.iter().map(tool_turn).collect();
+        assert_eq!(v32.rendered_tool_result_order(&turns), None, "{row}");
+    }
+
+    let tool_def = [json!({
+        "type": "function",
+        "function": { "name": "shot", "description": "take a shot", "parameters": {} }
+    })];
+    let gap_after_dropped_dev = [
+        ask.clone(),
+        calls(&["a", "b"]),
+        json!({"role": "developer", "content": "go on"}),
+        result("b", note(3)),
+        ask.clone(),
+    ];
+    let err = v32
+        .apply_chat_template_with_encoding(
+            &gap_after_dropped_dev,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid messages at 3:"), "{err}");
+
+    let gap_at_nonzero_offset_after_dropped_dev = [
+        ask.clone(),
+        calls(&["a", "b", "c", "d"]),
+        result("a", note(2)),
+        json!({"role": "developer", "content": "go on"}),
+        result("d", note(4)),
+        ask.clone(),
+    ];
+    let err = v32
+        .apply_chat_template_with_encoding(
+            &gap_at_nonzero_offset_after_dropped_dev,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid messages at 4:"), "{err}");
+
+    let gap_with_injected_system = [ask.clone(), calls(&["a", "b"]), result("b", note(2))];
+    let err = v32
+        .apply_chat_template_with_encoding(
+            &gap_with_injected_system,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(false),
+                tools: Some(&tool_def),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid messages at 2:"), "{err}");
+
+    let gap_with_existing_system = [
+        json!({"role": "system", "content": "sys"}),
+        ask,
+        calls(&["a", "b"]),
+        result("b", note(3)),
+    ];
+    let err = v32
+        .apply_chat_template_with_encoding(
+            &gap_with_existing_system,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(false),
+                tools: Some(&tool_def),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid messages at 3:"), "{err}");
 }

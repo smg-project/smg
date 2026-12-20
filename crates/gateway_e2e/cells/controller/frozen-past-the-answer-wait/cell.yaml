@@ -1,0 +1,48 @@
+shows: While its controller is frozen a gateway waits its answer wait for each request, then places it itself and counts it under late, and once the controller is woken the controller decides every request.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The longest answer wait: a busy machine does not miss it while the
+  # controller runs.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: before, count: 4 }
+  - pause: lead
+  # Two waits of 50 ms. A freeze of a second or more can outlast the
+  # controller's lease: it then wakes with no lead, and its gateways dial again.
+  - send: { as: frozen, count: 2 }
+  - resume: lead
+  - send: { as: woken, count: 4 }
+
+expect:
+  - answers:
+      of: before
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - answers:
+      of: frozen
+      status: 200
+      worker: { a: 1, b: 1 }
+      in_turn: true
+      took_ms: { min: 50 }
+  - answers:
+      of: woken
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - received: { a: 5, b: 5 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 8
+  - metric:
+      name: smg_policy_placed_without_controller_total
+      labels: { reason: late }
+      is: 2

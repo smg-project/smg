@@ -20,7 +20,6 @@ fn open_unreachable_worker(script: Script) -> Arc<dyn Worker> {
     worker
 }
 
-/// Bare stream headers without a delivered batch or record do not clear liveness.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() {
     let failed_first = open_unreachable_worker(first_message_fails());
@@ -44,6 +43,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
     let sub = WorkerSubscription::<Said> {
         worker: &empty_loads,
         worker_url: empty_loads.url(),
+        roster: EngineRoster::single_cell(&empty_loads),
         role: Role::Loads,
         model_id: "m",
         load_sink: None,
@@ -83,6 +83,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
     let sub = WorkerSubscription::<Said> {
         worker: &live_loads,
         worker_url: live_loads.url(),
+        roster: EngineRoster::single_cell(&live_loads),
         role: Role::Loads,
         model_id: "m",
         load_sink: None,

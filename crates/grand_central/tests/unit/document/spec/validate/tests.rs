@@ -4,12 +4,8 @@ use crate::{
     engine::{sticky_sessions::SessionSides, view::Phase},
 };
 
-/// An `epd` request's prefill and decode are recorded as a pair. The sessions rule skips encode.
 #[test]
 fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
-    // For stage notifications, hosts with the decision read each side's `untold` flag from
-    // the pick. Hosts working from stored leases use the flag recorded for that side.
-    // A cap on the pair, including the schema default, needs the worker's in-flight count per key.
     let built = |plan: &str, profiles: &str, sessions: &str| {
         spec_with_rule(
             &format!(r#""plan":"{plan}","profile":{profiles}"#),
@@ -96,10 +92,8 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     assert_eq!(of_encode(&ruled), of_encode(&bare));
 }
 
-/// The gateway's `select_sticky` pins by role. Only delegated assignments use the policy's picker.
 #[test]
 fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
-    // `sticky_for` defers to `manual` and `consistent_hashing` because they handle routing keys.
     let bound = |binding: &str, sides: &str| {
         doc(&format!(
             r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"sessions":{{"sticky":{{"sticky_header":"x-session-id"{sides}}}}},"bindings":[{{{binding},"sessions":"sticky"}}]}}"#
@@ -117,7 +111,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         binding.sessions.as_ref().expect("the rule").sides
     };
     assert_eq!(covered(""), SessionSides::Any);
-    // In `pd-pair` and `epd`, omitting `sides` must cover both sides, like the Rust default.
     assert_eq!(SessionSides::default(), SessionSides::Any);
     for (sides, rule) in [
         (r#"["prefill"]"#, SessionSides::Prefill),
@@ -134,7 +127,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     assert_eq!(written("").get("sides"), None);
     let decode = written(&named(r#"["decode"]"#));
     assert_eq!(decode["sides"], serde_json::json!(["decode"]));
-    // A `null` is the field left out, under the single plan too.
     let single = bound(r#""profile":"q""#, &named("null")).validate();
     assert!(single.is_ok(), "{:?}", single.err());
 
@@ -225,8 +217,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     );
     assert_eq!(second.validate().err().as_ref(), Some(&by_name));
     assert_eq!(by_name.field_path(), "sessions.sticky.sides");
-    // A binding's sole sessions rule must cover every side whose picker relies on it.
-    // This also applies to canary profiles when the host supports pair canaries.
     for (binding, sides, side) in [
         (&by_prefill, r#"["decode"]"#, "prefill"),
         (&by_decode, r#"["prefill"]"#, "decode"),
@@ -282,7 +272,6 @@ impl AsRef<str> for Read<'_> {
 #[test]
 fn the_overlap_pass_reads_each_index_key_once() {
     for entries in [1_000, 8_000] {
-        // Different literal lengths prevent overlaps, forcing a pairwise check to read every pair.
         let keys: Vec<String> = (0..entries)
             .map(|n| {
                 if n % 2 == 0 {
@@ -299,7 +288,6 @@ fn the_overlap_pass_reads_each_index_key_once() {
     }
 }
 
-/// In map order, report the first key with a later match and its earliest such match.
 fn pairwise<'a>(keys: &[&'a str]) -> Option<(&'a str, &'a str)> {
     let ambiguous = |a: &str, b: &str| matches!((side(a), side(b)), (Some((sa, la)), Some((sb, lb))) if sa != sb && la == lb);
     keys.iter().enumerate().find_map(|(place, first)| {
@@ -363,7 +351,6 @@ struct Silent;
 
 impl Callers for Silent {}
 
-/// This host supports tenant matching and pair canaries without a caller resolver.
 fn stating() -> StageRegistry {
     StageRegistry::builtin()
         .stating_tenants()
@@ -378,14 +365,12 @@ fn refused(path: &str, value: &str, reason: &'static str) -> SpecError {
     }
 }
 
-/// Pass `matcher` as JSON object fields without braces and `tenants` as a JSON array of IDs.
 fn pair_canary(matcher: &str, tenants: &str) -> String {
     format!(
         r#"{{"match":{{{matcher}}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"canary":{{"profile":{{"decode":"q"}},"tenants":{tenants}}}}}"#
     )
 }
 
-/// Priority ranges bypass caller resolution because the `in-process` engine sets priority.
 #[test]
 fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names_one() {
     let resolving = stating().resolving_callers(Resolved);
@@ -454,7 +439,6 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
         }
         assert_eq!(answered(taken), None, "{taken}");
     }
-    // `min` above `max` is a spec error even without `in-process`.
     assert_eq!(
         answered(r#"{"match":{"priority":{"min":5,"max":1}},"profile":"p"}"#),
         Some(refused(
@@ -514,7 +498,6 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
     assert_eq!(answered(by_tenant, 7), judged);
 }
 
-/// Without a resolver, a host that supplies tenant IDs accepts any otherwise valid ID here.
 #[test]
 fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     let named = [
@@ -552,7 +535,6 @@ fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
         assert_eq!(over(&stock, &named[2]), None);
     }
 
-    // The default `Callers::tenant` rejects no tenant. A later resolver replaces the first.
     let silent = stating().resolving_callers(Silent);
     assert_eq!(over(&silent, &named[0]), None);
     let replaced = silent.resolving_callers(Resolved);
@@ -562,14 +544,12 @@ fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     );
 }
 
-/// A document whose `tenants` is the JSON object `section`.
 fn bounding(section: &str) -> PolicySpec {
     doc(&format!(
         r#"{{"apiVersion":"smg.policy/v1","tenants":{section},"profiles":{{"p":{{"pick":"best"}}}}}}"#
     ))
 }
 
-/// Tenant priorities and caps need `in-process` and, except for `*`, a host-supplied tenant ID.
 #[test]
 fn a_tenants_priority_under_its_id_is_taken_by_a_host_that_states_tenants() {
     let section = bounding(r#"{"acme":{"max_priority":-1},"*":{"max_priority":0}}"#);
@@ -593,7 +573,6 @@ fn a_tenants_priority_under_its_id_is_taken_by_a_host_that_states_tenants() {
         assert_eq!(starred.asks_of_callers(), (false, true));
         let unread = bounding("{}").validate_in(&both, &[]).expect("none");
         assert_eq!(unread.asks_of_callers(), (false, false));
-        // A bare listing needs no request tenant, even beside a wildcard cap.
         let listed = bounding(r#"{"acme":{}}"#);
         let listed = listed.validate_in(&stock(), &[]).expect("a listing");
         assert_eq!(listed.asks_of_callers(), (false, false));
@@ -641,7 +620,6 @@ fn the_bound_on_a_documents_tenants_is_the_limiters_own() {
     assert_eq!(super::super::MAX_TENANTS, TENANTS);
 }
 
-/// The entry for `id` states its priority at its cap.
 fn assert_priority_cap(mut spec: PolicySpec, id: &str) {
     let host = stating();
     let at_cap = spec.validate_in(&host, &[]).err();
@@ -681,12 +659,16 @@ fn a_tenant_without_either_cap_takes_its_priority_up_to_the_table_default() {
     assert_priority_cap(spec, "*");
 }
 
-/// The wildcard priority must fit its own cap. The engine applies lower tenant caps at runtime.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_priority_read_from_the_wildcard_is_not_held_to_the_entrys_own_cap() {
     let spec = bounding(r#"{"acme":{"max_priority":10},"*":{"priority":50,"max_priority":100}}"#);
     assert_eq!(spec.validate_in(&stating(), &[]).err(), None);
+}
+
+#[test]
+fn the_unwritten_priority_table_passes_the_checks_a_validation_skips_for_it() {
+    assert_eq!(check_priority(&PrioritySpec::default()), Ok(()));
 }
 
 struct AcmeAlone;
@@ -697,7 +679,6 @@ impl Callers for AcmeAlone {
     }
 }
 
-/// Ask the resolver as for `match.tenant`, skipping `*` in `tenants` because it names no tenant.
 #[test]
 fn a_tenant_no_request_of_the_host_is_of_is_refused_at_the_section() {
     let resolving = stating().resolving_callers(AcmeAlone);

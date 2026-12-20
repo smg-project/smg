@@ -1,9 +1,3 @@
-//! The matched `epd` binding's canary uses the frame's facts before the pair decision.
-//! Its choice covers both the pair and the items. If the canary omits an encode profile,
-//! the binding's own profile places the items. Under the controller's catalog, a later
-//! decode follows the initial canary choice.
-//! Profile indices follow name order. Header indices follow the view.
-
 use std::{
     sync::{Arc, OnceLock},
     time::Instant,
@@ -27,7 +21,6 @@ use crate::{
     store::MemoryStore,
 };
 
-/// The filter is registered before the fixture knows the worker ID.
 #[derive(Debug)]
 struct Refuses(&'static str, Arc<OnceLock<WorkerId>>);
 
@@ -43,7 +36,6 @@ impl Filter for Refuses {
     }
 }
 
-/// Opposite exclusions identify the encode profile independently of the prefill trace.
 #[test]
 fn an_encode_frames_items_are_its_canarys_where_its_pair_is_at_a_controller() {
     const NEXT_PREFILLS: u16 = 4;
@@ -112,7 +104,6 @@ fn an_encode_frames_items_are_its_canarys_where_its_pair_is_at_a_controller() {
     }
 }
 
-/// The short prompt always takes its prefill-only canary, regardless of the header.
 #[test]
 fn an_encode_frame_beside_a_match_is_asked_the_canary_of_the_binding_its_facts_find() {
     const LONG_PREFILLS: u16 = 3;
