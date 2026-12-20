@@ -1046,7 +1046,6 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
         })
         .collect();
 
-    // Warm RenderedLength hint once.
     let _ = tok_parts
         .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
         .expect("warm parts");
@@ -1065,14 +1064,25 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
             )
             .expect("owned parts")
     });
+    let ctrl_input = turns20.clone();
+    let (c_out, c_calls) = allocations_during(|| {
+        tok_parts
+            .apply_chat_template_with_encoding_and_controls(
+                ctrl_input,
+                ChatTemplateParams::default(),
+                None,
+                &[],
+            )
+            .expect("and_controls unmarked parts")
+    });
     assert_eq!(o_out.text, b_out.text);
+    assert_eq!(c_out.text, b_out.text);
     assert_eq!(
-        (b_calls, o_calls),
-        (472, 351),
-        "allocation calls of borrowed and owned Tiktoken parts render of 20 messages"
+        (b_calls, o_calls, c_calls),
+        (472, 351, 351),
+        "allocation calls of borrowed, owned, and unmarked _and_controls Tiktoken parts render"
     );
 
-    // String-format 20-turn render: inline 2-field slots + Vec reuse.
     let _ = tok_str
         .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
         .expect("warm str");
@@ -1094,7 +1104,6 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
         "allocation calls of borrowed and owned Tiktoken string render of 20 messages"
     );
 
-    // Role-only template on a 2-field message with an unread nested field adds 0 allocs.
     let dir_role = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir_role.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
         .expect("write vocab");
@@ -1159,7 +1168,6 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
         vec![serde_json::Value::Object(map)]
     };
 
-    // HuggingFace owned entry keeps wide messages lazy (17 fields == 3 fields allocs).
     let (_hf_dir, hf_tok) = tokenizer_of_template(tpl_str);
     let _ = hf_tok
         .apply_chat_template_with_encoding_owned(
@@ -1186,7 +1194,6 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
         "HuggingFace owned entry must keep 17-field messages lazy ({hf_17} vs {hf_3})"
     );
 
-    // Unrewritten Tiktoken owned entry stays lazy at 16 and switches to hashed at 17.
     let dir_str = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir_str.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
     std::fs::write(
@@ -1238,8 +1245,6 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
         "Tiktoken owned entry must convert 17-field message to hashed map ({tik_17} vs {tik_16})"
     );
 
-    // Rewritten parts-format Tiktoken (string content wrapped in place) keeps 17 fields lazy,
-    // while already-wrapped parts content takes the hashed map above 16 fields.
     let dir_parts = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir_parts.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
         .expect("write vocab");
@@ -1544,6 +1549,131 @@ fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
         (69, 69),
         "allocation calls of mark-stripped 17-field owned and borrowed renders"
     );
+
+    let spans = [llm_tokenizer::traits::ControlSpan {
+        message: 0,
+        range: 2..10,
+    }];
+    let _ = tok
+        .apply_chat_template_with_encoding_and_controls(
+            make_msg(16, "hi[INST:x]there"),
+            ChatTemplateParams::default(),
+            None,
+            &spans,
+        )
+        .expect("warm spanned");
+    let spanned_16_msg = make_msg(16, "hi[INST:x]there");
+    let (spanned_16_out, spanned_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            spanned_16_msg,
+            ChatTemplateParams::default(),
+            None,
+            &spans,
+        )
+        .expect("spanned 16")
+    });
+    let spanned_17_msg = make_msg(17, "hi[INST:x]there");
+    let (spanned_17_out, spanned_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            spanned_17_msg,
+            ChatTemplateParams::default(),
+            None,
+            &spans,
+        )
+        .expect("spanned 17")
+    });
+    assert_eq!(spanned_17_out.text, spanned_16_out.text);
+    assert_eq!(
+        spanned_17, spanned_16,
+        "spanned 17-field marked Tiktoken message must stay lazy ({spanned_17} vs {spanned_16})"
+    );
+
+    let ctrl_clean_16_msg = make_msg(16, "hithere");
+    let (ctrl_clean_16_out, ctrl_clean_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            ctrl_clean_16_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("ctrl clean 16")
+    });
+    let ctrl_clean_17_msg = make_msg(17, "hithere");
+    let (ctrl_clean_17_out, ctrl_clean_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            ctrl_clean_17_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("ctrl clean 17")
+    });
+    assert_eq!(ctrl_clean_17_out.text, ctrl_clean_16_out.text);
+    assert_eq!(
+        ctrl_clean_17, ctrl_clean_16,
+        "clean 17-field marked Tiktoken _and_controls message must stay lazy ({ctrl_clean_17} vs {ctrl_clean_16})"
+    );
+
+    let tpl_tools = "{% if tools %}{{ tools|tojson }}{% endif %}{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}";
+    let dir_tools = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_tools.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
+        .expect("write vocab");
+    std::fs::write(
+        dir_tools.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl_tools }).to_string(),
+    )
+    .expect("write config");
+    let tok_tools = TiktokenTokenizer::from_dir(dir_tools.path()).expect("load tools tiktoken");
+    let raw_tools = vec![serde_json::json!({
+        "type": "function",
+        "function": { "name": "lookup", "parameters": { "type": "object", "properties": { "q": { "type": "string" } } } }
+    })];
+    let reused = llm_tokenizer::chat_template::PreparedTools::new(raw_tools.clone());
+    let _ = tok_tools
+        .apply_chat_template_with_encoding_owned(
+            make_msg(17, "warm"),
+            ChatTemplateParams {
+                tools: Some(reused.tools()),
+                prepared_tools: Some(&reused),
+                ..ChatTemplateParams::default()
+            },
+            None,
+        )
+        .expect("warm reused tools");
+    let fresh = llm_tokenizer::chat_template::PreparedTools::new(raw_tools);
+    let m_fresh = make_msg(17, "hi");
+    let (out_fresh, calls_fresh) = allocations_during(|| {
+        tok_tools
+            .apply_chat_template_with_encoding_owned(
+                m_fresh,
+                ChatTemplateParams {
+                    tools: Some(fresh.tools()),
+                    prepared_tools: Some(&fresh),
+                    ..ChatTemplateParams::default()
+                },
+                None,
+            )
+            .expect("fresh prepared tools")
+    });
+    let m_reused = make_msg(17, "hi");
+    let (out_reused, calls_reused) = allocations_during(|| {
+        tok_tools
+            .apply_chat_template_with_encoding_owned(
+                m_reused,
+                ChatTemplateParams {
+                    tools: Some(reused.tools()),
+                    prepared_tools: Some(&reused),
+                    ..ChatTemplateParams::default()
+                },
+                None,
+            )
+            .expect("reused prepared tools")
+    });
+    assert_eq!(out_reused.text, out_fresh.text);
+    assert!(
+        calls_reused < calls_fresh,
+        "reused PreparedTools must allocate fewer calls than fresh ({calls_reused} vs {calls_fresh})"
+    );
 }
 
 /// A tekken-loaded Kimi K2.5 tokenizer marks its template yet keeps wide messages on the hashed
@@ -1636,6 +1766,34 @@ fn marked_tekken_kimi_k25_wide_message_stays_hashed_after_mark_stripping() {
         (calls_load, calls_set),
         (99, 99),
         "allocation calls of mark-stripped 17-field Kimi K2.5 owned renders"
+    );
+
+    let dirty_16 = make_dirty(16);
+    let (bor_16_out, bor_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding(&dirty_16, ChatTemplateParams::default(), None)
+            .expect("kimi borrowed dirty 16")
+    });
+    assert_eq!(bor_16_out.text, "<s>user:hithere</s>");
+    let (flat_16_out, flat_16) = allocations_during(|| {
+        tok.apply_chat_template(&dirty_16, ChatTemplateParams::default())
+            .expect("kimi flat dirty 16")
+    });
+    assert_eq!(flat_16_out, "<s>user:hithere</s>");
+    let ctrl_16_msg = make_dirty(16);
+    let (ctrl_16_out, ctrl_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            ctrl_16_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("kimi ctrl dirty 16")
+    });
+    assert_eq!(ctrl_16_out.text, "<s>user:hithere</s>");
+    assert_eq!(
+        (bor_16, flat_16, ctrl_16),
+        (65, 66, 65),
+        "mark-stripped 16-field Kimi K2.5 borrowed, flat, and _and_controls renders must stay lazy"
     );
 }
 

@@ -6615,7 +6615,15 @@ fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
-    let mut table: Vec<(bool, JsonValue)> = vec![(false, JsonValue::Object(boxed))];
+    let boxed_three: serde_json::Map<String, JsonValue> = entries[..=OWNED_MESSAGE_INLINE_MAX]
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let mut table: Vec<(bool, JsonValue)> = vec![
+        (true, serde_json::json!({})),
+        (false, JsonValue::Object(boxed_three)),
+        (false, JsonValue::Object(boxed)),
+    ];
     for pair in entries.chunks(OWNED_MESSAGE_INLINE_MAX) {
         let map: serde_json::Map<String, JsonValue> = pair
             .iter()

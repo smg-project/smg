@@ -491,8 +491,6 @@ fn errors_keep_exact_variant_and_message_across_entries() {
     assert_eq!(ub.is::<TemplateFailure>(), uo.is::<TemplateFailure>());
 }
 
-/// Inline two-field owned messages preserve key order, unread fields, and debug parity
-/// across 0-, 1-, 2-, and 3-field messages against the borrowed path.
 #[test]
 fn owned_message_inline_preserves_order_unread_fields_and_parity() {
     use serde_json::json;
@@ -515,30 +513,13 @@ fn owned_message_inline_preserves_order_unread_fields_and_parity() {
         .unwrap();
     let owned = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
     assert_eq!(owned, borrowed);
-
-    let role_only = ChatTemplateState::new(Some(
-        "{% for m in messages %}{{ m.role }}:{% endfor %}".to_owned(),
-    ))
-    .unwrap();
-    let with_unread = vec![
-        json!({ "role": "user", "never_read": { "nested": [1, 2, 3] } }),
-        json!({ "role": "assistant", "content": "x", "never_read": "big" }),
-    ];
-    assert_eq!(
-        apply_owned(&role_only, &with_unread, ChatTemplateParams::default()).unwrap(),
-        role_only
-            .apply(&with_unread, ChatTemplateParams::default())
-            .unwrap()
-    );
 }
 
-/// Two-field inline owned messages convert fields lazily on read: zero conversions when a
-/// template reads no field and one conversion when it reads one of two fields.
 #[test]
 fn owned_message_inline_converts_fields_lazily() {
     use serde_json::json;
 
-    let count_converted = |tpl: &str, expected_out: &str| -> usize {
+    let count_converted_inline = |tpl: &str, expected_out: &str| -> usize {
         let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
         let env = state.env.as_ref().unwrap();
         let msg = OwnedMessage::value(
@@ -567,17 +548,61 @@ fn owned_message_inline_converts_fields_lazily() {
     };
 
     assert_eq!(
-        count_converted("{% for m in messages %}x{% endfor %}", "x"),
+        count_converted_inline("{% for m in messages %}x{% endfor %}", "x"),
         0
     );
     assert_eq!(
-        count_converted("{% for m in messages %}{{ m.role }}{% endfor %}", "user"),
+        count_converted_inline("{% for m in messages %}{{ m.role }}{% endfor %}", "user"),
         1
+    );
+
+    let role_only = ChatTemplateState::new(Some(
+        "{% for m in messages %}{{ m.role }}:{% endfor %}".to_owned(),
+    ))
+    .unwrap();
+    let boxed_msg = OwnedMessage::value(
+        json!({ "role": "assistant", "content": "x", "never_read": { "nested": [1, 2, 3] } }),
+        WideOwnedMessage::Lazy,
+    );
+    let boxed = boxed_msg
+        .downcast_object_ref::<OwnedMessage>()
+        .expect("three-field message uses boxed OwnedMessage");
+    let (out, _) = render_values(
+        role_only.env.as_ref().unwrap(),
+        vec![boxed_msg.clone()],
+        ChatTemplateParams::default(),
+        &role_only.output_len,
+    )
+    .unwrap();
+    assert_eq!(out, "assistant:");
+    assert_eq!(
+        boxed
+            .values
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count(),
+        1,
+        "only the read role field of a 3-field OwnedMessage converts"
+    );
+    assert!(
+        boxed.values[2].get().is_none(),
+        "unread third field must remain unconverted"
+    );
+    let too_many: serde_json::Map<String, serde_json::Value> = (0..3)
+        .map(|i| (format!("k{i}"), serde_json::json!(i)))
+        .collect();
+    assert!(
+        std::panic::catch_unwind(|| {
+            OwnedMessage::new(
+                too_many,
+                [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
+            )
+        })
+        .is_err(),
+        "OwnedMessage::new must reject slot storage shorter than fields"
     );
 }
 
-/// Wide owned messages (`> OWNED_MAP_LINEAR_MAX`) fall back to a hashed map under
-/// [`WideOwnedMessage::Hashed`] and stay lazy under [`WideOwnedMessage::Lazy`].
 #[test]
 fn owned_message_wide_fields_fall_back_to_hashed_map() {
     let make_wide = |n: usize| -> serde_json::Value {
@@ -634,8 +659,6 @@ fn owned_message_wide_fields_fall_back_to_hashed_map() {
     assert!(owned_hashed.starts_with("f0=0;f1=1;") && owned_hashed.ends_with("f63=63;"));
 }
 
-/// Prepared tools (under and over map/cache caps, reused and fresh) render identically with
-/// owned (`Lazy`/`Hashed`) and borrowed messages across inline, linear, and wide field counts.
 #[test]
 fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
     let make_msg = |n_fields: usize| -> serde_json::Value {
@@ -805,7 +828,6 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                 )
                 .unwrap()
                 .0;
-            // First borrowed render fills `reused`; every later `reused` call hits its cache.
             let bor_reused = state
                 .apply_messages(
                     Cow::Borrowed(&messages),
@@ -814,7 +836,11 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                 )
                 .unwrap()
                 .0;
-            assert_eq!(reused.kept_tojson_texts(), expected_kept);
+            assert_eq!(
+                reused.kept_tojson_texts(),
+                expected_kept,
+                "over={over_cap} width={width} bor_reused"
+            );
             let fresh_bor = PreparedTools::new(raw_tools.clone());
             assert_eq!(fresh_bor.kept_tojson_texts(), vec![0]);
             let bor_fresh = state
@@ -825,7 +851,11 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                 )
                 .unwrap()
                 .0;
-            assert_eq!(fresh_bor.kept_tojson_texts(), expected_kept);
+            assert_eq!(
+                fresh_bor.kept_tojson_texts(),
+                expected_kept,
+                "over={over_cap} width={width} bor_fresh"
+            );
             assert_eq!(bor_raw, plain, "over={over_cap} width={width} bor_raw");
             assert_eq!(
                 bor_reused, plain,
@@ -856,13 +886,23 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                     )
                     .unwrap()
                     .0;
-                assert_eq!(fresh_own.kept_tojson_texts(), expected_kept);
-                assert_eq!(own_raw, plain, "over={over_cap} width={width} own_raw");
+                assert_eq!(
+                    fresh_own.kept_tojson_texts(),
+                    expected_kept,
+                    "over={over_cap} width={width} wide={wide:?} own_fresh"
+                );
+                assert_eq!(
+                    own_raw, plain,
+                    "over={over_cap} width={width} wide={wide:?} own_raw"
+                );
                 assert_eq!(
                     own_reused, plain,
-                    "over={over_cap} width={width} own_reused"
+                    "over={over_cap} width={width} wide={wide:?} own_reused"
                 );
-                assert_eq!(own_fresh, plain, "over={over_cap} width={width} own_fresh");
+                assert_eq!(
+                    own_fresh, plain,
+                    "over={over_cap} width={width} wide={wide:?} own_fresh"
+                );
             }
         }
 
