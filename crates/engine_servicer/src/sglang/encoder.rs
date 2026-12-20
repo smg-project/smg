@@ -1562,8 +1562,8 @@ impl ep::sglang_encoder_server::SglangEncoder for EncoderService {
 }
 
 impl crate::load_stream::RankedLoads for EncoderService {
-    fn rank_count(&self) -> usize {
-        1
+    fn rank_ids(&self, ranks: &mut Vec<i32>) {
+        ranks.push(0);
     }
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
@@ -1575,6 +1575,7 @@ impl crate::load_stream::RankedLoads for EncoderService {
             running_requests: load.num_running_reqs as u32,
             waiting_requests: load.num_waiting_reqs as u32,
             max_running_requests: load.max_running_requests as u32,
+            dp_rank_mask: smg_grpc_client::engine_load::dp_rank_mask(1),
             ..Default::default()
         })
     }
