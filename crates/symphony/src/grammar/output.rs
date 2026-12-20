@@ -1,13 +1,9 @@
 //! The output grammar for a whole assistant turn of a table whose calls are addressed to a tool,
-//! from the first
-//! token the model writes: its thought, then either an answer or its calls.
+//! from the model's first token: its thought, then either an answer or its calls.
 //!
-//! A call is addressed to a tool where the table gives it as data ([`CallSyntax::Shaped`]) in one
-//! shape: after the region's terminal, the tool's name, read up to whitespace or `<`, and a
-//! literal that closes the header; then the parameters, each a literal that opens the key, the
-//! key, the key's close and a newline, the value as raw text (`.*?`), then a newline and the
-//! value's close, or, where the next key closes a value too, a newline before the next key's
-//! opening. In a neutral spelling, a turn is
+//! A call is addressed to a tool where the table gives it as data ([`CallSyntax::Shaped`]): after
+//! the region's terminal, the tool's name (read up to whitespace or `<`), a literal that closes
+//! the header, then the parameters. In a neutral spelling, a turn is
 //!
 //! ```text
 //! <|via|>notes<|body|>THOUGHT<|stop|><|head|>assistant
@@ -21,8 +17,8 @@
 //! ([`Format::output_spelling`]), none from a model:
 //! - **the thought** is the markers into the reasoning state from the turn's own state, then text
 //!   that is not empty and does not start with a character any of its closes starts with, ended
-//!   by any close of the reasoning state (every row out of it but a stop's), longest first; a stop
-//!   token never ends a turn inside its thought, so the text holds none of the table's stops;
+//!   by any close of the reasoning state (every row out of it but a stop's), longest first; a
+//!   stop token never ends a turn inside its thought, so the text holds none of the table's stops;
 //! - **the answer** is the markers into the content state from where the thought's closes leave
 //!   the turn, then the request's answer format (JSON of its schema, its strings free) or free
 //!   text, which holds none of the content state's closes but the stop a call ends on, then,
@@ -45,21 +41,10 @@
 //! there, and the lists are built by halving, so a call of n parameters holds each value O(log n)
 //! times.
 //!
-//! Under a choice that leaves the model the answer (`auto`), a call may also name any tool other
-//! than the request's declared ones, with any arguments: the table reads it back and the client
-//! can tell the model the tool does not exist.
+//! Under `auto`, a call may also name a tool the request did not declare, with any arguments:
+//! the table reads it back and the client can tell the model the tool does not exist.
 //!
-//! Where the prompt leaves the model ([`Format::output_position`]) decides where the grammar starts:
-//! at the turn's start, inside a thought the prompt opened, after a thought the prompt closed (a
-//! continued message: the turn holds one thought), inside an answer the prompt opened (the rest of
-//! a free answer), or inside a call the prompt opened (the rest of that call is free text, and
-//! each call after it is held). Anywhere else (past text no field holds) no grammar starts.
-//!
-//! A tool that asks for its calls to follow its schema (`strict`) may hold parts of it the grammar
-//! takes more loosely ([`OutputSpelling::unenforced`]), and a tool or parameter may have a name the
-//! calls cannot carry ([`OutputSpelling::check_names`]).
-//!
-//! A gateway asks for the grammar with one call, [`Format::turn_grammar`], which applies those
+//! A gateway asks for the grammar with one call, [`Format::turn_grammar`], which applies the
 //! checks and refuses what the grammar cannot hold.
 
 mod build;
@@ -88,9 +73,8 @@ const BETWEEN_PARAMETERS: &str = "\n";
 /// The keys a schema that declares none takes, as xgrammar's XML styles write them.
 const FREE_KEY: &str = "[a-zA-Z_][a-zA-Z0-9_]*";
 
-/// The characters a call's name never holds, past which the header's close follows it: the name
-/// is read up to whitespace or `<`. The whitespace is the set xgrammar's regex reads for `\s`,
-/// spelled in the escapes of its EBNF, whose character classes take no `\s`.
+/// The characters a call's name never holds: `<` and the whitespace of xgrammar's regex `\s`,
+/// spelled in its EBNF escapes, whose character classes take no `\s`.
 const NAME_STOPS: &str = r"\f\n\r\t\v\u0020\u00a0<";
 
 /// The texts of a turn the table's rows declare; see the module documentation.
@@ -139,7 +123,7 @@ pub enum OutputPosition {
     Start,
     /// Inside a thought the prompt opened.
     InThought,
-    /// Past a thought the prompt closed, in a message it continues.
+    /// Past a thought the prompt closed, in a message it continues: the turn holds one thought.
     AfterThought,
     /// Inside an answer the prompt opened.
     InAnswer,
@@ -163,7 +147,6 @@ pub enum OutputChoice {
 /// The request's own constraint on the answer.
 #[derive(Clone, Copy, Debug)]
 pub enum OutputAnswer<'a> {
-    /// JSON of the schema.
     Json(&'a Value),
     Regex(&'a str),
     /// An EBNF grammar; only xgrammar's own syntax (`::=`) composes into a turn.
@@ -202,28 +185,26 @@ pub struct Turn<'a> {
     pub prompt: &'a str,
     /// The prompt continues the final assistant message.
     pub continued: bool,
-    /// Every tool the request declares.
     pub declared: &'a [Tool],
     /// The tools the choice lets the model call (none under `none`).
     pub callable: &'a [Tool],
     pub choice: OutputChoice,
     /// More than one call may be made (ignored for [`OutputChoice::One`]).
     pub parallel: bool,
-    /// The request's own constraint on the answer.
     pub answer: Option<OutputAnswer<'a>>,
 }
 
 impl Format {
-    /// The grammar of a whole turn for `turn`, from the model's first token, where this table's
-    /// calls spell one ([`Format::output_spelling`]): the thought, then the answer (the request's
-    /// format, or free text) or calls to the tools the choice lets the model call. A forced call
-    /// writes no answer, so it leaves the answer's format out.
+    /// The grammar of a whole turn for `turn`, from the model's first token: the thought, then
+    /// the answer (the request's format, or free text) or calls to the tools the choice lets the
+    /// model call. A forced call writes no answer, so it leaves the answer's format out.
     ///
-    /// `Ok(None)` where no grammar of the table's starts: its calls spell no turn; the prompt
-    /// leaves the model past text no field holds, or inside an answer while a call is forced or
-    /// the answer has a format; the tools are over [`OutputSpelling::check_parameter_counts`]'s
-    /// limits, or the grammar over [`OutputSpelling::MAX_TAG_BYTES`] (worked out before it is
-    /// built). Where one starts, the error refuses what it cannot hold:
+    /// `Ok(None)` where no grammar of the table's starts: its calls spell no turn
+    /// ([`Format::output_spelling`]); the prompt leaves the model past text no field holds, or
+    /// inside an answer while a call is forced or the answer has a format; the tools are over
+    /// [`OutputSpelling::check_parameter_counts`]'s limits, or the grammar over
+    /// [`OutputSpelling::MAX_TAG_BYTES`] (worked out before it is built). Where one starts, the
+    /// error refuses what it cannot hold:
     /// - a declared tool or parameter whose name a call cannot carry, whatever the choice
     ///   ([`OutputSpelling::check_names`]);
     /// - under `auto`, a strict tool or `parallel: false` with the request's own regex or ebnf,
@@ -290,7 +271,7 @@ impl Format {
     }
 }
 
-/// How an addressed call is spelled, read off its shape (see the module documentation).
+/// How an addressed call is spelled, read off its shape.
 struct Addressed<'s> {
     header_close: &'s str,
     key_open: &'s str,
@@ -597,11 +578,11 @@ impl Format {
 }
 
 impl OutputSpelling {
-    /// The most bytes of JSON text an output grammar may take: a gateway leaves a turn whose grammar
-    /// is longer unconstrained, or refuses it where the request asked for a constraint. A call
-    /// holds each parameter's value once, or at most 1 + ⌈log₂ n⌉ times among n parameters none
-    /// of which is required, but each JSON value carries the definitions it refers to, as a
-    /// structural tag cannot refer to a schema written elsewhere.
+    /// The most bytes of JSON text an output grammar may take: a gateway leaves a turn with a
+    /// longer grammar unconstrained, or refuses it where the request asked for a constraint. A
+    /// call holds a parameter's value once, or at most 1 + ⌈log₂ n⌉ times among n parameters none
+    /// of which is required. Each JSON value carries the definitions it refers to, as a structural
+    /// tag cannot refer to a schema written elsewhere.
     pub const MAX_TAG_BYTES: usize = 4 << 20;
 
     /// The most parameters (keys of its schema's `properties`) a tool may declare for a turn's
@@ -701,9 +682,9 @@ impl OutputSpelling {
         Ok(())
     }
 
-    /// Refuses tools a call cannot name so that the table reads the name back, or whose parameter
-    /// a call cannot name: the name and parameter checks of [`Self::check_tools`], for any tool a
-    /// request declares, whatever its choice.
+    /// Refuses a tool whose name the table cannot read back, or a parameter a call cannot name:
+    /// the name and parameter checks of [`Self::check_tools`], for any declared tool, whatever
+    /// the choice.
     pub fn check_names(&self, tools: &[Tool]) -> Result<(), String> {
         for tool in tools {
             let name = &tool.function.name;
@@ -801,8 +782,7 @@ impl OutputSpelling {
     }
 
     /// The length of the text [`Grammar::payload_text`] writes for [`OutputSpelling::grammar`], or
-    /// `None` where that is `None`, worked out without building the grammar: a turn over a size
-    /// bound is refused in about the time it takes to read its tools.
+    /// `None` where that is `None`, worked out without building the grammar.
     pub fn payload_len(&self, request: &Output<'_>) -> Option<usize> {
         self.measure(&Length::new(), request)
     }
@@ -937,7 +917,6 @@ impl OutputSpelling {
         Some(one_of(b, calls))
     }
 
-    /// An answer: its markers, then `format` or free text, then its end.
     fn answer<B: Build>(&self, b: &B, format: Option<OutputAnswer<'_>>) -> Option<B::Node> {
         let open = b.leaf(Grammar::ConstString(self.answer.as_ref()?.open.clone()));
         let rest = self.answer_rest(b, format)?;
@@ -970,7 +949,6 @@ impl OutputSpelling {
         Some(rest)
     }
 
-    /// The arguments under `schema`, the tool's parameters schema.
     #[cfg(test)]
     fn arguments(&self, schema: &Value) -> Grammar {
         self.arguments_in(&Tree::default(), schema)
@@ -1065,7 +1043,6 @@ impl OutputSpelling {
         }
     }
 
-    /// One parameter whose value is `value`, as `syntax` writes it.
     fn parameter<B: Build>(&self, b: &B, key: Key<'_>, value: B::Node, syntax: Syntax) -> B::Node {
         let key_close = format!("{}{BETWEEN_PARAMETERS}", self.key_close);
         let close = format!("{BETWEEN_PARAMETERS}{}", self.value_close);
@@ -1348,14 +1325,14 @@ fn one_of<B: Build>(b: &B, mut elements: Vec<B::Node>) -> B::Node {
 }
 
 /// An EBNF grammar of the names a call's header can spell other than `names`, each followed by
-/// `close`, the header's close: none whitespace or `<`, and none exactly one of `names`. Its rules
-/// walk a trie of the names, one rule a node: a character that leaves every name and then any
+/// `close`, the header's close: none holds whitespace or `<`, and none is exactly one of `names`.
+/// One rule per node of a trie of the names: a character that leaves every name and then any
 /// name's rest (`t`, one rule for every node, the close at its end), a character that follows a
 /// name further, or, where no name ends, the close. The close inside the name's own rules lets
 /// the engine tell a token that ends the name and opens the close without looking past the
-/// grammar, which keeps the mask of each token in the name a few microseconds. The trie is one
-/// vector whose nodes stand in the order of their rules, so writing the rules and dropping the
-/// trie take the same stack for a name of any length.
+/// grammar, which keeps each token's mask in the name to a few microseconds. The trie is one
+/// vector in the order of its rules, so writing the rules and dropping it take the same stack for
+/// a name of any length.
 fn other_names(names: &[&str], close: &str) -> String {
     /// A node of the trie: the characters that follow it, in order, each with the index of its
     /// node, and whether a name ends here.
@@ -1380,9 +1357,9 @@ fn other_names(names: &[&str], close: &str) -> String {
     }
 
     // Taken in order, each name parts from the one before it at a character greater than the
-    // last child of the node where they part, so the nodes it adds go at the end of the trie and
-    // at the end of that node's children: the trie stands in the order the rules number it (a
-    // node, then the nodes under it, child by child) and a name follows only last children.
+    // last child of the node where they part, so its new nodes go at the end of the trie and of
+    // that node's children: the trie is in rule order (a node, then the nodes under it, child by
+    // child) and a name follows only last children.
     let mut sorted = names.to_vec();
     sorted.sort_unstable();
     let mut trie = vec![Node::default()];

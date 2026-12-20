@@ -50,7 +50,8 @@ async fn caching_engine() -> String {
     format!("grpc://127.0.0.1:{port}")
 }
 
-/// Mark the row ready as registration would. This test disables probes.
+/// `signals.events` makes the controller index this row and open the engine's cache-event
+/// stream. Mark the row ready as registration would, with probes off.
 fn tell_heard(store: &MemoryStore, holder: &Objects<worker_host::Members>, url: &str) -> WorkerId {
     let stated = WorkerFacts {
         key: url.to_owned(),

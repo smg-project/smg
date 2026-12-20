@@ -15,7 +15,7 @@ use crate::engine::{
     Demands, PairLists, WorkerLists,
 };
 
-/// The caller's class is the sole test. The gateway's `PdPairIndex::build` excludes
+/// The caller's class is the sole test. The gateway's `PdPairIndex::paired` excludes
 /// prefills with no decode partner.
 fn pairs(lists: &PairLists<'_>, place: u32) -> bool {
     let classes = lists.classes.prefills();

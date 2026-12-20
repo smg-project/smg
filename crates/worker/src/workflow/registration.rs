@@ -28,16 +28,16 @@ pub const DISCOVER_DP_STEP: &str = "discover_dp_info";
 
 /// The host's steps that this crate's registration steps wait on, one field a gate. A gate
 /// names a step the host adds to the workflow; the engine refuses a definition whose gate
-/// names a step nobody added. The `creation` gate must itself wait on the DP read, directly or
-/// through the host's own steps: creation reads the DP shape, and a step beside the DP read
-/// races it for the run's data.
+/// names a step nobody added.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RegistrationGates {
     /// The host's step that ends before the connection detection starts, for a host that
     /// settles something about the worker first. With none, the detection opens the workflow.
     pub detection: Option<&'static str>,
     /// The host's step that ends before creation starts. With none, creation waits on the DP
-    /// read.
+    /// read. The step must itself wait on the DP read, directly or through the host's own
+    /// steps: creation reads the DP shape, and a step beside the DP read races it for the
+    /// run's data.
     pub creation: Option<&'static str>,
 }
 

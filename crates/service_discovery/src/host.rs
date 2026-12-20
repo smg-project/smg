@@ -14,7 +14,7 @@ use smg_worker::{
 /// finds to register and to remove. A host implements it once, for the
 /// state its tasks share.
 pub trait DiscoveryHost: Send + Sync + 'static {
-    /// Every registered worker, with its id.
+    /// The registered workers the host lists, with their ids. A host may leave out rows.
     fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)>;
 
     /// Where the registration of `worker_id` came from. `None` when no such

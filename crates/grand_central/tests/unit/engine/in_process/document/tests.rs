@@ -52,9 +52,8 @@ mod said_two_specs_on;
 mod start_warning;
 
 impl InProcess {
-    /// The engine with the document in force, for a case that asks a
-    /// function of a decision by itself. The document it shows is never
-    /// freed.
+    /// The engine with the document in force, for a case that asks a function of a decision by
+    /// itself. The document it shows is never freed.
     pub(crate) fn loaded(&self) -> Loaded<'_, 'static> {
         self.under(Box::leak(Box::new(self.document.load_full())))
     }
@@ -136,8 +135,7 @@ impl InProcess {
             .decide_encode_without_lease(maker, items, placed, None, now, sides)
     }
 
-    /// [`Loaded::count_shadow`] under the document in force, for a case of
-    /// an engine by itself.
+    /// [`Loaded::count_shadow`] under the document in force, for a case of an engine by itself.
     pub(crate) fn count_shadow(&self, said: Option<Shadowed>) {
         let document = self.in_force();
         self.under(&document).count_shadow(said);
@@ -156,8 +154,7 @@ impl InProcess {
             .decide_without_lease_beside(maker, None, now, sides)
     }
 
-    /// [`Loaded::count_sides`] under the document in force, for a case of
-    /// an engine by itself.
+    /// [`Loaded::count_sides`] under the document in force, for a case of an engine by itself.
     pub(crate) fn count_sides(&self, said: [Option<Shadowed>; 2], again: bool) {
         let document = self.in_force();
         self.under(&document).count_sides(said, again);
@@ -439,6 +436,8 @@ fn a_later_document_that_writes_the_uncached_credit_counts_a_send_by_what_its_wo
     applied.expect("a number above the standing one");
     let stood = tokens_sent_to(&engine, &holder);
     assert_eq!(send(2).id, holder.id, "the prompt goes back to its worker");
+    // The holder holds the whole prompt: nothing is left to prefill, so the send counts at the
+    // floor, the mean `least-load` prefill.
     assert_eq!(
         tokens_sent_to(&engine, &holder) - stood,
         u64::from(DEFAULT_MEAN_PREFILL_TOKENS),
@@ -687,8 +686,6 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     assert!(engine.needs_ring(&[Phase::Prefill, Phase::Single]));
     assert!(!engine.needs_ring(&[]), "no phase");
 
-    // The word turns back where a document with no ring picker is put in
-    // force, and a refused apply leaves it.
     let applied = engine.apply(checked(plain(), 3));
     applied.expect("a number above the standing one");
     assert!(!engine.needs_ring(&single), "no ring picker again");
@@ -1023,8 +1020,8 @@ fn a_stage_built_since_a_leases_generation_and_kept_later_did_not_stand_at_it() 
         "no stage booked it"
     );
     // A fourth document builds `second` anew: a lease of its generation reaches the picker it
-    // built, which stood by no earlier generation (the engine whole hears it, not what the
-    // engine kept alone).
+    // built, which stood by no earlier generation (the engine whole hears the lease, not what
+    // the engine kept alone).
     let applied = engine.apply(hearing_over(&stages, 4, second_profile));
     applied.expect("a number above the standing one");
     let held = engine.spec();
@@ -1076,8 +1073,6 @@ fn a_lease_of_the_last_generation_reaches_the_profile_its_document_built() {
 fn a_document_holds_each_profile_once_whatever_generations_made_them() {
     const DOCUMENTS: u64 = 12;
     let (stages, built) = hearing_stages();
-    // `random` and a profile `more-<n>` for each generation from the
-    // second to `count`, each bound to a model no case asks for.
     let grown = |count: u64| {
         move |document: &mut PolicySpec| {
             for at in 2..=count {
@@ -1101,8 +1096,6 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
         let applied = engine.apply(hearing_over(&stages, number, grown(number)));
         applied.expect("a number above the standing one");
     }
-    // The dispatches each picker the table built has heard so far, by the
-    // place the table built it at.
     let dispatches = || -> Vec<usize> {
         let heard = |picker: &Heard| {
             let words = picker.lock();
@@ -1113,9 +1106,8 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
     let held = engine.spec();
     let document = &held.0;
     let side = Side::Single;
-    // The pickers the lease before reached, by their places, and the count
-    // of pickers the documents before this lease's built: a document
-    // builds one for each profile it holds.
+    // The pickers the lease before reached, by their places, and the count of pickers the
+    // documents before this lease's built: a document builds one for each profile it holds.
     let mut reached_before: Vec<usize> = Vec::new();
     let mut built_before = 0;
     let above = [DOCUMENTS, DOCUMENTS + 5, u64::MAX];
@@ -1195,7 +1187,6 @@ impl Scorer for Sends {
 #[test]
 fn an_older_leases_word_is_told_to_the_stages_that_stood_and_name_it() {
     let (mut stages, built) = hearing_stages();
-    // The scorers' lists, in the order the table built the scorers.
     let scored = Arc::new(Mutex::new(Vec::new()));
     let lists = Arc::clone(&scored);
     let added = stages.scorer("sends", move || {
@@ -1337,8 +1328,7 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
     let passes = picks.flat_map(|pick| answers.iter().map(move |&later| (pick, later)));
     for (pick, later) in passes {
         let (mut stages, picked) = hearing_stages();
-        // The scorers' lists, in the order the table built the scorers:
-        // a document's first and its second, by turns.
+        // The scorers' lists in build order: a document's first and its second, by turns.
         let scored = Arc::new(Mutex::new(Vec::new()));
         let says = Arc::new(Mutex::new(Says::First));
         let (lists, switch) = (Arc::clone(&scored), Arc::clone(&says));
@@ -1359,8 +1349,7 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
         let scoring = |document: &mut PolicySpec| {
             let profile = document.profiles.get_mut("random");
             let profile = profile.expect("the preset's profile");
-            // The pass's picker in the place of the helper's `hears`:
-            // neither keeps a report.
+            // The pass's picker in place of the helper's `hears`; neither keeps a report.
             profile.pick = pick.into();
             profile.score.extend(["switched".into(), "switched".into()]);
         };
@@ -1407,10 +1396,9 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
                 "{pick}, {later:?}: the scorer at {at}"
             );
         }
-        // The pass's picker is each document's own. Under `hears` each
-        // document's validation built one, and the one of the profile in
-        // force heard the issue and the dispatch: it stands in every
-        // word's list. Under `random` no validation built a `hears`.
+        // The pass's picker is each document's own. Under `hears` each document's validation
+        // built one, and the one of the profile in force heard the issue and the dispatch: it
+        // stands in every word's list. Under `random` no validation built a `hears`.
         if pick == "hears" {
             let in_force = usize::from(!kept);
             assert_eq!(picked.lock().len(), 2, "{later:?}: a picker a document");

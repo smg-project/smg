@@ -35,19 +35,18 @@ pub(in crate::engine::in_process) type SidesSaid = [Option<Shadowed>; 2];
 
 /// Entries that count no side shadows lend no room and ask none. When neither live side
 /// reads a ring, a shadow that needs one can ask for its own place via
-/// [`RequestMaker::shadow_ring`](crate::engine::RequestMaker::shadow_ring).
-/// Ask inside the catch so a lender panic counts as a shadow fault. Ask before filtering
-/// if a filter declares the need or the run uses a session rule or assignment. Otherwise
-/// ask only after filtering and only if rows survive.
+/// [`RequestMaker::shadow_ring`](crate::engine::RequestMaker::shadow_ring). The ask is inside
+/// the catch, so a lender panic counts as a shadow fault. Ask before filtering if a filter
+/// declares the need or the run uses a session rule or assignment, else only after filtering
+/// and only if rows survive.
 pub(in crate::engine::in_process) type Room<'s, 'l> = (&'s mut SidesSaid, Lends<'l>);
 
 /// Call immediately after [`decide_records`] or [`decide_decode_records`], before any other
-/// scratch write. Borrow the live decision's inputs so the pass need not retain them for
-/// shadows it may never ask. Pass each side's original places and mask in prefill, decode
-/// order. When both sides used the request's constraints, pass `None` for `stated` so
+/// scratch write. Pass each side's original places and mask in prefill, decode order. When
+/// both sides used the request's constraints, pass `None` for `stated` so
 /// [`Beside::unstated`] clears places and masks.
 ///
-/// With `held`, the prefill already ran. Leave its slot empty in `said` since only the
+/// With `held`, the prefill already ran: leave its slot in `said` empty, since only the
 /// decode slot receives the result of [`later_shadow`].
 #[inline(never)]
 #[expect(
@@ -165,10 +164,10 @@ pub(in crate::engine::in_process) fn sides_under(
 }
 
 /// The ordinary run returns `None` for shadows that show rows to a plugin. The request
-/// waits for the plugin, so read the clock once per such side to give the scoped run the
-/// budget left after the live decision and any preceding prefill shadow. Skip the whole
-/// shadow if the rows carry a stalled mask or the plugin frames plus [`SHADOW_FLOOR`]
-/// exceed that budget.
+/// waits for the plugin, so read the clock once per such side and give the scoped run the
+/// budget left after the live decision and any earlier prefill shadow. Skip the whole shadow
+/// if the rows carry a stalled mask or the plugin frames plus [`SHADOW_FLOOR`] exceed that
+/// budget.
 #[cold]
 #[inline(never)]
 fn shown<'f>(
@@ -271,8 +270,7 @@ fn later_shadow(
 }
 
 /// Use `again = false` for a first decision ([`decided`]) and `true` for a later decode
-/// so [`with_shadow::count`] counts them separately. Borrow `said` to avoid copying it
-/// just to check for empty slots when only another binding names a shadow.
+/// so [`with_shadow::count`] counts them separately.
 #[inline]
 pub(in crate::engine::in_process) fn count_sides(
     own: Loaded<'_, '_>,

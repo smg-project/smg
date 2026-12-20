@@ -20,6 +20,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             metrics: "http://127.0.0.1:2/metrics".to_string(),
         }],
         controller: None,
+        controller_place: None,
         workers: workers
             .iter()
             .map(|(name, url)| Worker {
@@ -93,6 +94,27 @@ pub(crate) fn with_controller(bed: &mut Bed, name: &str, address: &str, metrics:
     });
 }
 
+/// Starts the controller `lead` of `bed` in `dir`: a stand-in that lives on,
+/// with its readiness route at `readiness`, a server of the test's own.
+pub(crate) async fn with_standing_controller(bed: &mut Bed, dir: &Path, readiness: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let program = dir.join("standing-controller");
+    fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    bed.dir = dir.to_path_buf();
+    bed.paths.controller = Some(program);
+    let place = ControllerPlace {
+        name: "lead".to_string(),
+        gateway_port: 1,
+        control_port: 2,
+        replication_port: 3,
+        admin_port: readiness.rsplit(':').next().unwrap().parse().unwrap(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    bed.start_controller(&place, deadline).await.unwrap();
+}
+
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the
 /// worker `listener`.
 pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str) {
@@ -161,6 +183,42 @@ fn json_answer(body: &Value) -> String {
 /// than follows it, a request gets an answer that is cut.
 pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
+}
+
+/// The error of a wait that ended at its deadline, behind its first answer. An error that holds
+/// `unanswered` is of a wait cut ahead of any answer, as a loaded machine cuts it: `run` then
+/// waits again with twice the time, up to the time a call to a program's own route may take.
+pub(crate) async fn timed_out_behind_an_answer(
+    unanswered: &str,
+    mut run: impl AsyncFnMut(Instant) -> Result<()>,
+) -> String {
+    let mut within = Duration::from_millis(200);
+    loop {
+        let cut = run(Instant::now() + within).await.unwrap_err();
+        let cut = format!("{cut:#}");
+        if !cut.contains(unanswered) || within >= http::CONTROL_TIMEOUT {
+            return cut;
+        }
+        within = (within * 2).min(http::CONTROL_TIMEOUT);
+    }
+}
+
+#[tokio::test]
+async fn a_wait_cut_ahead_of_an_answer_runs_again_up_to_the_control_timeout() {
+    let (mut before, mut longest, mut last) = (Instant::now(), Duration::ZERO, Duration::ZERO);
+    let cut = timed_out_behind_an_answer("no answer", async |deadline| {
+        let at = Instant::now();
+        // The helper set `deadline` between `before` and `at`: the two bounds of the wait's time.
+        longest = longest.max(deadline.saturating_duration_since(at));
+        last = deadline.saturating_duration_since(before);
+        before = at;
+        bail!("no answer")
+    })
+    .await;
+    assert_eq!(cut, "no answer");
+    let cap = http::CONTROL_TIMEOUT;
+    assert!(longest <= cap, "a wait of {longest:?} or more");
+    assert!(last >= cap, "the last wait is {last:?} or less");
 }
 
 #[tokio::test]

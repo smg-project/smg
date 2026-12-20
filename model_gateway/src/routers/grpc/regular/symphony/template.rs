@@ -72,7 +72,8 @@ impl Templates {
 
     /// Whether `format`'s markers lose text when `model`'s `tokenizer` decodes them with special
     /// tokens dropped, as `decide` works it out. Cached per model, because deciding encodes and
-    /// decodes every marker; decided again when the tokenizer or the table's markers change.
+    /// decodes every marker. The cached answer depends on the tokenizer and the markers alone,
+    /// so `decide` may read nothing else; it is decided again when either changes.
     pub(crate) fn markers_hidden(
         &self,
         model: &str,

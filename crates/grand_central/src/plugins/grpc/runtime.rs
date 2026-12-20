@@ -106,9 +106,8 @@ pub(crate) fn answer_bytes(max_candidates: u32, counters: usize) -> usize {
 /// by what reached the host, and the I/O thread is the host's part of that
 /// road: a frame whose answer was owed while the thread did not run is the
 /// host's, counted as a stall and left out of the plugin's latency sample.
-/// The thread stamps the witness once a tick while any frame is in flight
-/// and at every answer. With none in flight nothing ticks: the first frame
-/// to take flight stamps it from its own thread and wakes the ticker.
+/// The thread stamps the witness once a tick while any frame is in flight and at every answer;
+/// the first frame to take flight starts the ticks (`took_flight`).
 #[derive(Debug)]
 pub(crate) struct Witness {
     /// The zero of the instants below.
@@ -185,13 +184,11 @@ impl Witness {
         start < end && start < until && from < end
     }
 
-    /// Whether the witness can vouch for a flight of `flight_micros` that
-    /// no stall crossed. Longer than the promise, the stamp that stands at
-    /// its end is the I/O thread's own and was made inside the flight: the
-    /// thread was seen running while the answer was owed. A flight no
-    /// longer than the promise ends before the thread can be seen late, and
-    /// the stamp at its end may be the sender's own: nothing says whether
-    /// the thread ran.
+    /// Whether the witness can vouch for a flight of `flight_micros` that no stall crossed.
+    /// Longer than the promise, the stamp that stands at its end is the I/O thread's own and was
+    /// made inside the flight: the thread was seen running while the answer was owed. A flight no
+    /// longer than the promise ends before the thread can be seen late, and the stamp at its end
+    /// may be the sender's own: nothing says whether the thread ran.
     pub(crate) const fn vouches_for(flight_micros: u64) -> bool {
         flight_micros > PROMISE_MICROS
     }
@@ -292,11 +289,10 @@ impl Spoken {
         }
     }
 
-    /// A `Decide` stream's ack named `version`: it fixes the plugin's where
-    /// no stream stands and joins it where it names the fixed one, and the
-    /// stream stands until its [`Standing`] goes. An ack that names another
-    /// version comes back with the fixed one: two streams were offered the
-    /// range, and this one settled second.
+    /// A `Decide` stream's ack named `version`: it fixes the plugin's where no stream stands and
+    /// joins it where it names the fixed one; the stream stands until its [`Standing`] drops. An
+    /// ack that names another version returns the fixed one (two streams were offered the range,
+    /// and this one settled second).
     fn settle(&self, version: u32) -> Result<Standing<'_>, u32> {
         let mut other = None;
         self.stand.send_if_modified(|stand| {
@@ -322,13 +318,11 @@ impl Spoken {
         }
     }
 
-    /// Whether a stream stands on a version older than `since`. An event
-    /// that version first carries is then written to no stream of the
-    /// plugin, so it is not raised: in the queue it would take a place a
-    /// heard event needs, and a refusal of it would number a loss the
-    /// stream never had. With no stream standing the next settle may fix
-    /// any version: the event is raised, and the events task keeps it for
-    /// the call that carries it ([`forward`]).
+    /// Whether a stream stands on a version older than `since`. An event that version first
+    /// carries is then written to no stream of the plugin, so it is not raised: in the queue it
+    /// would take a place a heard event needs, and a refusal of it would number a loss the stream
+    /// never had. With no stream standing the next settle may fix any version: the event is
+    /// raised, and the events task keeps it for the call that carries it ([`forward`]).
     pub(crate) fn stands_under(&self, since: u32) -> bool {
         let stand = self.stand();
         stand.standing != 0 && stand.fixed < since
@@ -571,9 +565,7 @@ impl Lane {
         runtime.stamps(&self.witness)
     }
 
-    /// Whether the I/O thread stalled while an answer was owed on this
-    /// lane from `from` to `until`: the word of the witness its frames
-    /// are counted on ([`Witness::stalled_between`]).
+    /// [`Witness::stalled_between`] on the witness this lane's frames are counted on.
     pub(crate) fn stalled_between(&self, from: Instant, until: Instant) -> bool {
         self.witness.stalled_between(from, until)
     }
@@ -906,8 +898,7 @@ impl Runtime {
         Lane::new(peer, events, Arc::clone(&self.witness))
     }
 
-    /// Whether `witness` is this runtime's own, the one its I/O thread
-    /// stamps.
+    /// Whether `witness` is this runtime's own.
     fn stamps(&self, witness: &Arc<Witness>) -> bool {
         Arc::ptr_eq(&self.witness, witness)
     }
@@ -1234,11 +1225,10 @@ where
     let Some(mut queue) = lane.queue.lock().take() else {
         return;
     };
-    // The events sent, one count for this load of the plugin. An event's number is that count
-    // plus the highest count of refusals an event has carried: both only grow, so a number never
-    // goes down, on one stream or across two, and a gap is what the plugin lost.
+    // The events sent, one count for this load of the plugin, and the highest count of refusals
+    // an event has carried (see `number`): both only grow, so a number never goes down, on one
+    // stream or across two.
     let mut sent = 0_u64;
-    // The refusals the events carried, the highest so far.
     let mut lost = 0_u64;
     // The queue, counts and lines said live outside the turn, which panics only in the host's
     // own code (the plugin's telling of a failure): events wait in the queue, numbers go on, a
@@ -1579,9 +1569,8 @@ where
                 return Turn::Dropped;
             }
             Found::Yields => {
-                // Ended as for a dropped plugin: the request stream closes
-                // and the plugin's one Ack is awaited no longer than a
-                // connect.
+                // As for a dropped plugin: close the request stream; its one Ack is awaited
+                // a connect frame at most.
                 let stood = opened.elapsed() >= STAND;
                 drop(tx);
                 let _ = tokio::time::timeout(frame, &mut call).await;
