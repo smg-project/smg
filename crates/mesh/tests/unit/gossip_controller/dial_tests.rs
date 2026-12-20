@@ -9,12 +9,16 @@ use std::{
 };
 
 use parking_lot::RwLock;
-use tokio::net::TcpSocket;
+use tokio::{
+    net::TcpSocket,
+    sync::{oneshot, Mutex},
+};
 
 use super::{
     join_peer_name, ClusterState, DialOutcome, DialTarget, Dialer, GossipController, JoinState,
     NodeState, NodeStatus, PeerKey, Probe, RetryManager, INIT_PEER_NAME,
 };
+use crate::service::gossip::{gossip_server::Gossip, GossipMessage};
 
 fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &str) -> bool {
     let address = address.to_string();
@@ -86,12 +90,12 @@ fn round_peer(
 fn connect(
     calls: &Arc<AtomicUsize>,
     answer: bool,
-) -> impl FnOnce() -> std::future::Ready<anyhow::Result<()>> {
+) -> impl FnOnce() -> std::future::Ready<anyhow::Result<bool>> {
     let calls = Arc::clone(calls);
     move || {
         calls.fetch_add(1, Ordering::Relaxed);
         std::future::ready(if answer {
-            Ok(())
+            Ok(true)
         } else {
             Err(anyhow::anyhow!("refused"))
         })
@@ -112,7 +116,10 @@ async fn a_dial_connects_fails_or_backs_off_and_the_retry_state_follows() {
         member_present,
     )
     .await;
-    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert!(
+        matches!(outcome, DialOutcome::Connected { live: true }),
+        "{outcome:?}"
+    );
     assert_eq!(retry_managers[&peer].attempt_count(), 0);
 
     let outcome = GossipController::dial_with_backoff(
@@ -164,7 +171,10 @@ async fn a_dial_connects_fails_or_backs_off_and_the_retry_state_follows() {
         member_present,
     )
     .await;
-    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert!(
+        matches!(outcome, DialOutcome::Connected { live: true }),
+        "{outcome:?}"
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert_eq!(retry_managers[&peer].attempt_count(), 0);
     assert!(retry_managers[&peer].should_retry());
@@ -201,7 +211,10 @@ async fn the_join_peer_answering_alone_records_an_attempt() {
         || true,
     )
     .await;
-    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert!(
+        matches!(outcome, DialOutcome::Connected { live: true }),
+        "{outcome:?}"
+    );
     assert_eq!(retry_managers[&join_peer].attempt_count(), 0);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
@@ -256,7 +269,7 @@ async fn every_join_peer_is_dialed_under_its_own_retry_state() {
         )
         .await;
         assert!(
-            matches!(outcome, DialOutcome::Connected),
+            matches!(outcome, DialOutcome::Connected { live: true }),
             "{name} {outcome:?}"
         );
         assert_eq!(retries[&join.key].attempt_count(), 1);
@@ -450,7 +463,7 @@ async fn a_successful_first_join_still_dials_a_second_unheld_join_peer() {
 
     let first = round_peer(&b, 0, &mut join, &no_retries).expect("first join peer");
     b.connect_to_peer(&first).await.expect("A answers B");
-    b.seek(&mut join, &first, &DialOutcome::Connected);
+    b.seek(&mut join, &first, &DialOutcome::Connected { live: true });
     assert_eq!(
         join.unprobed,
         HashSet::from([1]),
@@ -464,7 +477,7 @@ async fn a_successful_first_join_still_dials_a_second_unheld_join_peer() {
         "B's first two dials"
     );
     b.connect_to_peer(&second).await.expect("D answers B");
-    b.seek(&mut join, &second, &DialOutcome::Connected);
+    b.seek(&mut join, &second, &DialOutcome::Connected { live: true });
     assert!(join.unprobed.is_empty(), "{:?}", join.unprobed);
     assert_eq!(held(&b_table), ["A", "B", "D"]);
     assert_eq!(held(&d_table), ["A", "B", "D"]);
@@ -592,7 +605,7 @@ fn a_member_that_answers_at_a_join_entry_and_advertises_elsewhere_is_not_dialed_
     let probe = first.probe(&table.read(), "self");
     GossipController::record_in_table(&table, "self", &probe, &moved).expect("C's answer");
     assert_eq!(table.read()["C"].address, moved.address);
-    b.seek(&mut join, &first, &DialOutcome::Connected);
+    b.seek(&mut join, &first, &DialOutcome::Connected { live: true });
     let next = round_peer(&b, 1, &mut join, &no_retries).expect("a peer");
     assert_eq!([first.node.name, next.node.name], ["C", "C"], "B's dials");
 }
@@ -641,7 +654,7 @@ fn a_join_entry_a_restart_probe_reached_is_not_dialed_in_a_members_place() {
     let first = b
         .peer_to_dial(&restart, 1, &mut join, &no_retries)
         .expect("the restart");
-    b.seek(&mut join, &first, &DialOutcome::Connected);
+    b.seek(&mut join, &first, &DialOutcome::Connected { live: true });
     table.write().insert("N".to_string(), at("N", 7));
     let next = round_peer(&b, 2, &mut join, &no_retries).expect("a peer");
     assert_eq!(
@@ -669,7 +682,11 @@ fn a_join_peer_typed_with_a_flow_label_is_the_socket_its_text_names() {
     let no_retries = HashMap::new();
     let join = round_peer(&b, 0, &mut join_state_b, &no_retries).expect("the join peer");
     assert_eq!(join.node.address, "[::1%3]:9");
-    b.seek(&mut join_state_b, &join, &DialOutcome::Connected);
+    b.seek(
+        &mut join_state_b,
+        &join,
+        &DialOutcome::Connected { live: true },
+    );
     let next = round_peer(&b, 1, &mut join_state_b, &no_retries).expect("a peer");
 
     let held = NodeState {
@@ -1009,7 +1026,10 @@ async fn repeated_failures_lengthen_the_wait_per_peer() {
         || true,
     )
     .await;
-    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert!(
+        matches!(outcome, DialOutcome::Connected { live: true }),
+        "{outcome:?}"
+    );
     assert_eq!(retry_managers[&peer_b].attempt_count(), 0);
     assert_eq!(retry_managers[&peer_a].attempt_count(), 2);
 }
@@ -2660,7 +2680,10 @@ async fn a_join_peer_that_refuses_its_first_dial_is_redialed_while_a_live_member
             || b.has_another_member(),
         )
         .await;
-        assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+        assert!(
+            matches!(outcome, DialOutcome::Connected { live: true }),
+            "{outcome:?}"
+        );
         b.seek(&mut join, &peer, &outcome);
         b_dials.push(peer.key);
     }
@@ -2802,7 +2825,10 @@ async fn a_join_peer_answering_leaving_stays_unjoined_while_a_live_member_exists
         || b.has_another_member(),
     )
     .await;
-    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert!(
+        matches!(outcome, DialOutcome::Connected { live: true }),
+        "{outcome:?}"
+    );
     b.seek(&mut join, &retry, &outcome);
     assert!(join.unjoined.is_empty());
     assert_eq!(b_table.read()["A"].status, NodeStatus::Alive as i32);
@@ -2835,7 +2861,10 @@ async fn a_self_join_peer_is_not_retried_while_a_live_member_exists() {
         || b_self.has_another_member(),
     )
     .await;
-    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert!(
+        matches!(outcome, DialOutcome::Connected { live: true }),
+        "{outcome:?}"
+    );
     b_self.seek(&mut join, &first, &outcome);
     assert!(join.unjoined.is_empty());
     for round in 1..=4u64 {
@@ -2844,6 +2873,235 @@ async fn a_self_join_peer_is_not_retried_while_a_live_member_exists() {
                 .expect("C")
                 .key,
             PeerKey::Member("C".into())
+        );
+    }
+}
+
+struct StubGossip {
+    reply: super::NodeUpdate,
+    arrived: Mutex<Option<oneshot::Sender<()>>>,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[tonic::async_trait]
+impl Gossip for StubGossip {
+    type SyncStreamStream = std::pin::Pin<
+        Box<
+            dyn futures::Stream<Item = Result<super::StreamMessage, tonic::Status>>
+                + Send
+                + 'static,
+        >,
+    >;
+
+    async fn ping_server(
+        &self,
+        _request: tonic::Request<GossipMessage>,
+    ) -> Result<tonic::Response<super::NodeUpdate>, tonic::Status> {
+        if let Some(tx) = self.arrived.lock().await.take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.lock().await.take() {
+            let _ = rx.await;
+        }
+        Ok(tonic::Response::new(self.reply.clone()))
+    }
+
+    async fn sync_stream(
+        &self,
+        _request: tonic::Request<tonic::Streaming<super::StreamMessage>>,
+    ) -> Result<tonic::Response<Self::SyncStreamStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+}
+
+async fn serve_stub_gossip(stub: StubGossip) -> SocketAddr {
+    use crate::{service::gossip::gossip_server::GossipServer, tests::test_utils::bind_node};
+
+    let (listener, addr) = bind_node().await;
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stub server runs in the background until the test runtime ends"
+    )]
+    tokio::spawn(async move {
+        let service = GossipServer::new(stub)
+            .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+        let _ = tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_leaving_restart_probe_does_not_retire_an_unjoined_join_peer() {
+    use super::NodeUpdate;
+    use crate::MemberTable;
+
+    for relayed in [false, true] {
+        let a_socket = non_listening_socket();
+        let a_addr = a_socket.local_addr().expect("A's address");
+        let (a_table, a_holder) = if relayed {
+            (None, Some(a_socket))
+        } else {
+            let listener = a_socket.listen(128).expect("A listens");
+            let (_, table, _) = serve_on_listener("A", listener, Vec::new()).await;
+            table.write().get_mut("A").expect("A").status = NodeStatus::Leaving as i32;
+            (Some(table), None)
+        };
+
+        let (b, b_table, b_addr) = serving_member("B", vec![a_addr]).await;
+        let c_addr = if relayed {
+            serve_stub_gossip(StubGossip {
+                reply: NodeUpdate {
+                    name: "A".into(),
+                    address: a_addr.to_string(),
+                    status: NodeStatus::Leaving as i32,
+                },
+                arrived: Mutex::new(None),
+                release: Mutex::new(None),
+            })
+            .await
+        } else {
+            let (c, _, c_addr) = serving_member("C", vec![b_addr]).await;
+            let c_join =
+                round_peer(&c, 0, &mut JoinState::new(1), &HashMap::new()).expect("C join");
+            c.connect_to_peer(&c_join).await.expect("B answers C");
+            c_addr
+        };
+        if relayed {
+            b_table.write().insert(
+                "C".into(),
+                NodeState {
+                    address: c_addr.to_string(),
+                    ..node("C")
+                },
+            );
+        }
+
+        let leave = NodeState {
+            status: NodeStatus::Leaving as i32,
+            version: 2,
+            ..at("A", 1)
+        };
+        b_table.write().insert("A".into(), leave);
+        let members = MemberTable::new(Arc::clone(&b_table), "B");
+        members.pod_ready("A", a_addr.to_string());
+
+        let mut retries = HashMap::new();
+        let mut join = JoinState::new(1);
+        let targets = b.round_targets(&mut join);
+        assert_eq!(join.unjoined, HashSet::from([0]), "relayed={relayed}");
+        let restart = DialTarget::member(targets["A"].clone());
+        let outcome = GossipController::dial_with_backoff(
+            &mut retries,
+            &restart.key,
+            || b.connect_to_peer(&restart),
+            || b.has_another_member(),
+        )
+        .await;
+        assert!(
+            matches!(outcome, DialOutcome::Connected { live: false }),
+            "expected non-live Connected for Leaving restart reply (relayed={relayed}), got {outcome:?}"
+        );
+        b.seek(&mut join, &restart, &outcome);
+        assert_eq!(
+            join.unjoined,
+            HashSet::from([0]),
+            "a Leaving restart reply must not retire the join socket (relayed={relayed})"
+        );
+
+        members.pod_deleted("A");
+        assert!(!b.probe_targets().contains_key("A"));
+
+        let _a_live = if let Some(table) = a_table {
+            table.write().get_mut("A").expect("A").status = NodeStatus::Alive as i32;
+            table
+        } else {
+            let listener = a_holder
+                .expect("A socket")
+                .listen(128)
+                .expect("A listens after restart");
+            let (_, table, _) = serve_on_listener("A", listener, Vec::new()).await;
+            table
+        };
+
+        let retry = round_peer(&b, 2, &mut join, &retries).expect("B retries A");
+        assert_eq!(retry.key, PeerKey::Join(0), "relayed={relayed}");
+        let outcome = GossipController::dial_with_backoff(
+            &mut retries,
+            &retry.key,
+            || b.connect_to_peer(&retry),
+            || b.has_another_member(),
+        )
+        .await;
+        assert!(
+            matches!(outcome, DialOutcome::Connected { live: true }),
+            "expected live Connected once A restarted (relayed={relayed}), got {outcome:?}"
+        );
+        b.seek(&mut join, &retry, &outcome);
+        assert!(join.unjoined.is_empty(), "relayed={relayed}");
+        assert_eq!(b_table.read()["A"].status, NodeStatus::Alive as i32);
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_join_reply_for_a_name_live_elsewhere_does_not_retire_the_join_peer() {
+    use super::NodeUpdate;
+
+    for status in [NodeStatus::Leaving, NodeStatus::Alive] {
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let seed_addr = serve_stub_gossip(StubGossip {
+            reply: NodeUpdate {
+                name: "A".into(),
+                address: "127.0.0.1:1".into(),
+                status: status as i32,
+            },
+            arrived: Mutex::new(Some(arrived_tx)),
+            release: Mutex::new(Some(release_rx)),
+        })
+        .await;
+        let (b, b_table, b_addr) = serving_member("B", vec![seed_addr]).await;
+        let (c, _, _) = serving_member("C", vec![b_addr]).await;
+        let c_join = round_peer(&c, 0, &mut JoinState::new(1), &HashMap::new()).expect("C join");
+        c.connect_to_peer(&c_join).await.expect("B answers C");
+
+        let mut retries = HashMap::new();
+        let mut join = JoinState::new(1);
+        let peer = round_peer(&b, 0, &mut join, &retries).expect("join peer");
+        let dial = GossipController::dial_with_backoff(
+            &mut retries,
+            &peer.key,
+            || b.connect_to_peer(&peer),
+            || b.has_another_member(),
+        );
+        tokio::pin!(dial);
+
+        tokio::select! {
+            _ = arrived_rx => {}
+            outcome = &mut dial => panic!("dial finished before barrier: {outcome:?}"),
+        }
+        b_table.write().insert("A".into(), at("A", 7));
+        let _ = release_tx.send(());
+
+        let outcome = dial.await;
+        match &outcome {
+            DialOutcome::Failed { error, .. } => {
+                assert!(
+                    error.to_string().contains("answered as A, not live"),
+                    "error must name the answering peer: {error}"
+                );
+            }
+            other => panic!("rejected {status:?} reply must fail and back off, got {other:?}"),
+        }
+        b.seek(&mut join, &peer, &outcome);
+        assert_eq!(
+            join.unjoined,
+            HashSet::from([0]),
+            "rejected {status:?} reply must keep the join socket unjoined"
         );
     }
 }
