@@ -1117,6 +1117,9 @@ impl Objects<Members> {
             let name: Box<str> = name.as_deref().unwrap_or(model).into();
             let rings = self.rings.lock();
             let kept = rings.iter().find(|(kept, _)| *kept == name);
+            #[cfg(feature = "controller")]
+            let kept =
+                kept.or_else(|| (model == UNKNOWN_MODEL_ID).then(|| rings.first()).flatten());
             let kept = kept.map(|(_, ring)| Arc::clone(ring));
             laid = Some(name);
             kept
@@ -1129,6 +1132,23 @@ impl Objects<Members> {
             rings.truncate(RINGS_KEPT);
         }
         ring
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn warm_rings(&self) {
+        for model in self.registry.get_models() {
+            if let Some(members) = self
+                .registry
+                .model_generation(&model)
+                .filter(|m| !m.members().is_empty())
+            {
+                let _ = self.ring(&members, &model);
+            }
+        }
+        let global = self.registry.global_generation();
+        if !global.members().is_empty() {
+            let _ = self.ring(&global, UNKNOWN_MODEL_ID);
+        }
     }
 
     #[cfg(feature = "controller")]

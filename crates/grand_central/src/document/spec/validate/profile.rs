@@ -1,5 +1,7 @@
 use std::{cmp::Ordering, sync::Arc};
 
+use parking_lot::RwLock;
+
 use super::{
     above_zero,
     admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET, WINDOW_ELSEWHERE},
@@ -17,7 +19,7 @@ use crate::{
     policies::{
         bucket::Bucket,
         cache_aware::{Gates, KvPressure, PrefixAffinity, WarmupSlice},
-        consistent_hashing::ConsistentHash,
+        consistent_hashing::{ConsistentHash, Ring},
         least_load::LeastLoad,
     },
     stages::{
@@ -331,7 +333,9 @@ fn credited_at(p: &ProfileSpec) -> Option<usize> {
     })
 }
 
-fn scorer_of(
+type BuiltScorer = (Box<dyn Scorer>, Option<Arc<RwLock<Ring>>>);
+
+fn scorer_with_ring(
     stage: &ScoreStage,
     gates: Gates,
     backend_queue: bool,
@@ -339,9 +343,10 @@ fn scorer_of(
     from: StageInputs<'_>,
     sent: impl FnOnce() -> Arc<DispatchCredit>,
     at: &At,
-) -> Result<Box<dyn Scorer>, SpecError> {
+) -> Result<BuiltScorer, SpecError> {
     let max_age = from.reports.max_age_ms();
-    Ok(match stage {
+    let mut shared_ring = None;
+    let scorer = match stage {
         ScoreStage::LeastLoad(p) => with_load_report_age_limit(
             LeastLoad::of_profile(
                 p.kv_pressure_weight.unwrap_or(DEFAULT_KV_PRESSURE_WEIGHT),
@@ -383,6 +388,7 @@ fn scorer_of(
         ScoreStage::Bucket(p) => built_scorer(Bucket::new(p)),
         ScoreStage::ConsistentHash(p) => {
             let ring = ConsistentHash::new(p.bounded_load.as_ref());
+            shared_ring = Some(ring.shared_ring());
             built_scorer(match p.prefix_tokens {
                 Some(tokens) => ring.keyed_by_prefix(tokens, gates, boundaries),
                 None => ring,
@@ -392,7 +398,8 @@ fn scorer_of(
             with_load_report_age_limit(ResidentWork::new(p.request_tokens), max_age)
         }
         ScoreStage::LeastCost(p) => least_cost_of(p, from.signals, sent, max_age, at)?,
-    })
+    };
+    Ok((scorer, shared_ring))
 }
 
 fn picker_of(
@@ -933,7 +940,12 @@ pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
     u32::try_from(longest).unwrap_or(u32::MAX)
 }
 
-type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
+type BuiltProfile = (
+    Profile,
+    bool,
+    Option<Arc<DispatchCredit>>,
+    Vec<Arc<RwLock<Ring>>>,
+);
 
 /// The build reads only block size, boundaries and block-hash bound, no header;
 /// `AppliedSpec::keep_from` relies on that.
@@ -982,6 +994,7 @@ pub(super) fn check_profile(
     }
     let backend_queue = has_backend_queue(&p.score);
     let mut scorers = Vec::with_capacity(p.score.len());
+    let mut own_rings = Vec::new();
     let mut by_key = false;
     let mut kv_gate = None;
     for (i, entry) in p.score.iter().enumerate() {
@@ -1028,7 +1041,7 @@ pub(super) fn check_profile(
             check_prefix_depth(&stage, gates, view, &stage_at)?;
         }
         let count = || profile_sent(&mut sent, settings);
-        let scorer = scorer_of(
+        let (scorer, ring) = scorer_with_ring(
             &stage,
             gates,
             backend_queue,
@@ -1037,6 +1050,9 @@ pub(super) fn check_profile(
             count,
             &stage_at,
         )?;
+        if let Some(ring) = ring {
+            own_rings.push(ring);
+        }
         let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
         depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));
         scorers.push(WeightedScorer {
@@ -1094,6 +1110,7 @@ pub(super) fn check_profile(
         },
         by_key,
         sent.asked,
+        own_rings,
     ))
 }
 

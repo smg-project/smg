@@ -8,8 +8,10 @@ use std::{
     fmt::Debug,
     ops::{Deref, Range},
     sync::{atomic::AtomicU64, Arc},
+    time::Instant,
 };
 
+use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 
 #[cfg(feature = "in-process")]
@@ -41,7 +43,9 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
+        consistent_hashing::{LentRing, Ring},
+        prefix_hash::HeadRule,
+        random::Random,
         round_robin::RoundRobin,
     },
     stages::{
@@ -5618,6 +5622,7 @@ pub struct Engine {
     hears: EventSet,
     stages_hear: EventSet,
     plans: Vec<StagePlan>,
+    rings: Box<[(usize, Arc<RwLock<Ring>>)]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7101,6 +7106,7 @@ impl Engine {
             front_rows: RowWords::said(needs.active_sessions, true),
             hears,
             stages_hear,
+            rings: Box::default(),
         }
     }
 
@@ -7267,11 +7273,94 @@ impl Engine {
             return;
         }
         self.heard_since = self.carried_hearing(standing, &kept);
+        if !self.rings.is_empty() {
+            let take = |(at, stood): (usize, &Option<usize>)| {
+                let (src, want) = stood.map_or((&*self.rings, at), |s| (&*standing.rings, s));
+                src.iter()
+                    .filter(move |&&(i, _)| i == want)
+                    .map(move |(_, r)| (at, Arc::clone(r)))
+            };
+            self.rings = kept.iter().enumerate().flat_map(take).collect();
+        }
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
             self.born[at] = standing.born[stood];
         }
+    }
+
+    pub(crate) fn has_rings(&self) -> bool {
+        !self.rings.is_empty()
+    }
+
+    fn new_rings(&self) -> impl Iterator<Item = &RwLock<Ring>> {
+        self.rings.iter().filter_map(|&(at, ref ring)| {
+            #[cfg(feature = "in-process")]
+            let new = self.born[at] == self.generation;
+            #[cfg(not(feature = "in-process"))]
+            let new = {
+                let _ = at;
+                true
+            };
+            new.then_some(ring.as_ref())
+        })
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn warm_rings_outside(
+        &self,
+        standing: &Engine,
+        same: impl Fn(&str) -> bool,
+        mut members: impl FnMut() -> Vec<(WorkerId, u32)>,
+        now: Instant,
+    ) {
+        let same_table = self.stage_table.is_some() && self.stage_table == standing.stage_table;
+        let mut seeded = None;
+        for &(at, ref ring) in &self.rings {
+            let name = self.profiles[at].name.as_str();
+            if same_table && same(name) && standing.profiles.iter().any(|p| p.name == name) {
+                continue;
+            }
+            let rows = seeded.get_or_insert_with(&mut members);
+            if !rows.is_empty() {
+                ring.write().learn(rows.iter().copied(), now);
+            }
+        }
+    }
+
+    pub(crate) fn warm_new_rings(&self, members: &[(WorkerId, u32)], now: Instant) {
+        if !members.is_empty() {
+            self.new_rings()
+                .for_each(|ring| _ = ring.write().learn(members.iter().copied(), now));
+        }
+    }
+
+    pub(crate) fn sync_new_rings(
+        &self,
+        len: usize,
+        all_present: impl Fn(&Ring) -> bool,
+        members: impl Fn() -> Vec<(WorkerId, u32)>,
+        now: Instant,
+    ) {
+        let mut built = None;
+        for ring in self.new_rings() {
+            let mut ring = ring.write();
+            if ring.len() == len && all_present(&ring) {
+                continue;
+            }
+            let (rows, ids) = built.get_or_insert_with(|| {
+                let rows = members();
+                let ids: Vec<WorkerId> = rows.iter().map(|&(id, _)| id).collect();
+                (rows, ids)
+            });
+            ring.retain_only(ids, now);
+            ring.learn(rows.iter().copied(), now);
+        }
+    }
+
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn own_rings(&self) -> &[(usize, Arc<RwLock<Ring>>)] {
+        &self.rings
     }
 
     #[cfg(feature = "in-process")]

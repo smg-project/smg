@@ -26,7 +26,8 @@ use crate::{
     document::{
         operator::{
             above, audit, over_bound, spec_file::Door, Checked, DocumentManager, DryRun,
-            EnforceOutcome, EnforceRefused, Entered, FollowerTurn, Held, Line, SerialTurn,
+            EnforceOutcome, EnforceRefused, Entered, FollowerTurn, Held, Line, Preparing,
+            SerialTurn,
         },
         spec::{AppliedSpec, Digest, OverloadSwitch, PolicySpec, SpecError},
     },
@@ -171,10 +172,14 @@ fn one_switch(
 
 fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entered {
     Box::new(move |store: &MemoryStore| {
-        let switch = store.with_snapshot(|world| world.spec().overload_switch());
+        let (switch, needs_ring) = store
+            .with_snapshot(|world| (world.spec().overload_switch(), world.spec().needs().ring));
         let leads = || lead_under(fence.as_deref()).is_some();
-        holder.state_overload_switch(store, switch != OverloadSwitch::Off, &leads);
+        let laid = holder.state_overload_switch(store, switch != OverloadSwitch::Off, &leads);
         holder.publish_again();
+        if laid > 0 && needs_ring {
+            holder.warm_rings();
+        }
     })
 }
 
@@ -197,6 +202,12 @@ impl Generations {
         lag: Arc<Lag>,
     ) -> Self {
         let door = DocumentManager::validating(store, catalog, Vec::new(), one_switch);
+        let warm_holder = Arc::clone(&holder);
+        let warm: Preparing = Box::new(move |spec: &AppliedSpec| {
+            if spec.needs().ring {
+                warm_holder.warm_rings();
+            }
+        });
         let states = states_on(holder, fence.clone());
         let entered = watch::Sender::new(0);
         let told = entered.clone();
@@ -209,7 +220,7 @@ impl Generations {
         });
         Self {
             entered,
-            ..Self::over(door.telling(hook), fence, lag)
+            ..Self::over(door.preparing(warm).telling(hook), fence, lag)
         }
     }
 

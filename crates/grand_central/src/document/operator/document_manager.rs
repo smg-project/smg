@@ -113,6 +113,9 @@ pub(crate) type Validate =
 #[cfg(feature = "controller")]
 pub(crate) type Entered = Box<dyn Fn(&MemoryStore) + Send + Sync>;
 
+#[cfg(feature = "controller")]
+pub(crate) type Preparing = Box<dyn Fn(&AppliedSpec) + Send + Sync>;
+
 /// Under `Claim` and `Next` a missing or zero `generation` requests the next number; other lines
 /// ignore it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -381,6 +384,8 @@ pub struct DocumentManager {
     denied_headers: Vec<String>,
     validate: Validate,
     #[cfg(feature = "controller")]
+    preparing: Option<Preparing>,
+    #[cfg(feature = "controller")]
     entered: Option<Entered>,
     /// Serializes writers from the standing read through validation, file writes and entry.
     /// Document readers never take this lock.
@@ -427,6 +432,8 @@ impl DocumentManager {
             denied_headers,
             validate,
             #[cfg(feature = "controller")]
+            preparing: None,
+            #[cfg(feature = "controller")]
             entered: None,
             applying: Mutex::new(None),
             binding: Mutex::new(()),
@@ -439,6 +446,13 @@ impl DocumentManager {
             applied: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn preparing(mut self, preparing: Preparing) -> Self {
+        self.preparing = Some(preparing);
+        self
     }
 
     #[cfg(feature = "controller")]
@@ -529,6 +543,10 @@ impl DocumentManager {
         publish: impl FnOnce(&MemoryStore, AppliedSpec) -> Result<bool, StaleGeneration>,
         on_standing: impl FnOnce(u64, Digest),
     ) -> Result<bool, StaleGeneration> {
+        #[cfg(feature = "controller")]
+        if let Some(preparing) = &self.preparing {
+            preparing(&next);
+        }
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let bytes = kept.document.len();
         {

@@ -13,8 +13,6 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 
-#[cfg(feature = "worker-host")]
-use crate::engine::view::fingerprint;
 #[cfg(feature = "controller")]
 use crate::engine::{
     explain::shadow::{ShadowCount, ShadowsRead},
@@ -25,7 +23,7 @@ use crate::{
     document::spec::AppliedSpec,
     engine::{
         decision_engine::DecodeRefused,
-        view::{Session, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS},
+        view::{fingerprint, Session, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS},
     },
     store::{
         applied::EngineFaults,
@@ -642,6 +640,18 @@ impl MemoryStore {
         self.world.load().front().affinity().set_indexes(indexes);
     }
 
+    fn keys_of(workers: &Workers) -> Vec<(WorkerId, u32)> {
+        workers
+            .by_key
+            .iter()
+            .map(|(key, &id)| (id, fingerprint(key.as_bytes()) as u32))
+            .collect()
+    }
+
+    fn ring_keys(&self) -> Vec<(WorkerId, u32)> {
+        Self::keys_of(&self.workers.lock())
+    }
+
     fn apply_at(
         &self,
         at: Option<Position>,
@@ -649,6 +659,12 @@ impl MemoryStore {
         admit: impl FnOnce() -> bool,
     ) -> Result<bool, StaleGeneration> {
         let generation = spec.generation();
+        // Pre-seed new consistent-hash rings outside store locks so the first
+        // keyed decision after reload does not build them on the deciding thread.
+        let warm = self.world.load();
+        if generation > warm.spec().generation() {
+            spec.warm_new_rings_over(warm.spec(), || self.ring_keys(), Instant::now());
+        }
         let before = {
             // Taken before the lock, so dropped after it: the journal
             // wakes its readers with the membership lock released.
@@ -670,6 +686,12 @@ impl MemoryStore {
             }
             let writer = &mut loads.writer;
             let (world, before) = writer.apply(spec)?;
+            world.spec().engine().sync_new_rings(
+                workers.by_key.len(),
+                |ring| workers.by_key.values().all(|&id| ring.contains(id)),
+                || Self::keys_of(&workers),
+                Instant::now(),
+            );
             #[cfg(test)]
             seam::turned();
             writer.replaced(self.world.swap(world));

@@ -8,6 +8,18 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
+fn scorer_of(
+    stage: &ScoreStage,
+    gates: Gates,
+    backend_queue: bool,
+    boundaries: &[u32],
+    from: StageInputs<'_>,
+    sent: impl FnOnce() -> Arc<DispatchCredit>,
+    at: &At,
+) -> Result<Box<dyn Scorer>, SpecError> {
+    Ok(scorer_with_ring(stage, gates, backend_queue, boundaries, from, sent, at)?.0)
+}
+
 #[test]
 fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
     let spec = spec_with_score(

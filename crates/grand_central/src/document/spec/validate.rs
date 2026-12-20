@@ -1680,7 +1680,7 @@ impl PolicySpec {
         let reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
         for (name, profile) in &self.profiles {
-            let (built, by_key, asked) = check_profile(
+            let (built, by_key, asked, own_rings) = check_profile(
                 name,
                 profile,
                 &self.view,
@@ -1717,6 +1717,9 @@ impl PolicySpec {
             }
             if within != 0 {
                 accounted.push((build.len(), within));
+            }
+            for ring in own_rings {
+                build.push_ring(ring);
             }
             build.push(built, asked);
         }

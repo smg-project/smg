@@ -280,6 +280,13 @@ impl Members {
         self.by_role.get().is_some()
     }
 
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn has_ring(&self) -> bool {
+        self.by_role
+            .get()
+            .is_some_and(|by_role| by_role.cut.ring.get().is_some())
+    }
+
     /// Check the count in every build. A short zip would silently omit workers.
     fn cut(&self, stated: &[Option<Stated>]) -> Arc<Cut> {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
