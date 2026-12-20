@@ -60,7 +60,7 @@ impl PolicySpec {
 
 /// Below [`DRAW_FROM`], fall back on the first refusal. Even with the same seed, drawing
 /// from all rows can then disagree with the full pass's draw from survivors.
-const SMALL_POOL_BOUND: u32 = 1;
+pub(crate) const SMALL_POOL_BOUND: u32 = 1;
 
 const _: () = assert!(SMALL_POOL_BOUND <= DRAW_BOUND);
 

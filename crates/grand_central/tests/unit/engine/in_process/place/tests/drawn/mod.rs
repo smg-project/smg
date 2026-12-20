@@ -533,16 +533,17 @@ impl Scorer for Seeded {
     fn score(
         &self,
         facts: &RequestFacts<'_>,
-        _: &[Candidate],
+        candidates: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
         let mut draw = Draw::for_stage(facts.seed, self.name());
         let pick = draw.below(3);
-        for (at, slot) in out.iter_mut().take(kept.len()).enumerate() {
+        for (&row, slot) in kept.iter().zip(out.iter_mut()) {
+            let even = candidates[row as usize].position.is_multiple_of(2);
             *slot = match pick {
-                0 => f32::from(u8::from(at == 0)),
-                1 => f32::from(u8::from(at == 1)),
+                0 => f32::from(u8::from(even)),
+                1 => f32::from(u8::from(!even)),
                 _ => 0.5,
             };
         }
@@ -579,28 +580,52 @@ fn seeded_engine(two_scorers: bool) -> &'static InProcess {
 
 #[test]
 fn a_seed_reading_scorer_matches_the_ordinary_draw_across_pool_sizes() {
+    use crate::engine::{
+        decision::LiftedVeto,
+        records::{pick_drawn, Live},
+    };
+
     for two_scorers in [false, true] {
         let engine = seeded_engine(two_scorers);
         if two_scorers {
             assert_eq!(first_under(engine), SingleFirst::Drawn);
         }
-        for size in [8usize, 16, 64] {
+        for size in [2usize, 8, 16, 64] {
             let list = pool(size);
             let members = PublishedList::new(Arc::clone(&list));
             let loaded = engine.loaded();
+            let spec = &loaded.document.spec;
             let own = loaded.members_of(members.lent());
-            let (profile, _) = own
-                .alone(&loaded.document.spec, MODEL)
-                .expect("the list's word");
+            let (profile, _) = own.alone(spec, MODEL).expect("the list's word");
+            let records = own.records(spec, &loaded.clock);
             let request = stated(&members, Prompt::NONE);
             let call = Call::default();
             let made = Made::asked(loaded, &request, &call);
             let plain = made.plain().expect("a plain request");
             for seed in 0..128u64 {
                 let now = Instant::now();
+                let mut direct = made.bare(plain, seed).facts;
+                let live = Live::of_front(spec.engine(), &loaded.clock, now, None, None)
+                    .turning(&own.rotation.0);
+                direct.now_micros = live.now_micros();
+                let fast = pick_drawn(
+                    spec.engine(),
+                    records,
+                    profile,
+                    own.workers(),
+                    &live,
+                    &mut direct,
+                )
+                .expect("fast draw succeeds");
+                assert_eq!(direct.seed, seed, "entry seed restored by pick_drawn");
                 let mut facts = made.bare(plain, seed).facts;
                 let drawn = loaded.place_drawn(own, profile, &mut facts, now);
                 assert_eq!(facts.seed, seed, "entry seed restored");
+                assert_eq!(
+                    drawn,
+                    Ok((fast, LiftedVeto::None)),
+                    "two_scorers={two_scorers} size={size} seed={seed}"
+                );
                 let mut whole = None;
                 loaded.decide_bare_at(&made, plain, own, seed, now, &mut whole);
                 let (bare, _) = whole.expect("the decision");

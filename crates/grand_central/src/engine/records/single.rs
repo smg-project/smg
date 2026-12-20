@@ -20,13 +20,7 @@ pub(crate) fn pick_drawn(
     facts: &mut RequestFacts<'_>,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
-        let Buffers {
-            rows,
-            scratch,
-            targets,
-            ..
-        } = buffers;
-        let unsaid = pool.facts(live, false);
+        let Buffers { rows, scratch, .. } = buffers;
         if rows.len() < pool.len() {
             rows.resize(pool.len(), Candidate::default());
         }
@@ -35,12 +29,10 @@ pub(crate) fn pick_drawn(
         let target = engine.pick_drawn(
             profile,
             facts,
-            &unsaid,
             &pool.fixed,
             rows,
             |fixed, row| singly.write(fixed, row),
             scratch,
-            targets,
         );
         pool.paid(&singly);
         target
