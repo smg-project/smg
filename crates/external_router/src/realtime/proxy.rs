@@ -233,11 +233,24 @@ async fn forward_upstream_to_client(
 
 /// `error` and transcription-failure events go through [`error::sanitize_error_body`] because
 /// `error.message` may name the operator's provider organization and project.
-fn relayed_text<'a>(session_id: &str, text: &'a str) -> Cow<'a, str> {
+pub(super) fn scrub_upstream_text(text: &str) -> (Option<Cow<'_, str>>, Cow<'_, str>) {
     let Ok(ev) = serde_json::from_str::<EventTypeOnly>(text) else {
+        return (None, Cow::Borrowed(text));
+    };
+    let relayed = match ev.event_type.as_ref() {
+        "error" | "conversation.item.input_audio_transcription.failed" => {
+            Cow::Owned(error::sanitize_error_body(text))
+        }
+        _ => Cow::Borrowed(text),
+    };
+    (Some(ev.event_type), relayed)
+}
+
+fn relayed_text<'a>(session_id: &str, text: &'a str) -> Cow<'a, str> {
+    let (Some(event_type), relayed) = scrub_upstream_text(text) else {
         return Cow::Borrowed(text);
     };
-    let et: &str = &ev.event_type;
+    let et: &str = &event_type;
     match et {
         "response.output_audio.delta"
         | "response.output_text.delta"
@@ -245,15 +258,8 @@ fn relayed_text<'a>(session_id: &str, text: &'a str) -> Cow<'a, str> {
         | "response.function_call_arguments.delta" => {
             trace!(session_id, event_type = et, "Upstream→Client");
         }
-        "error" => {
-            info!(session_id, event_type = et, "Upstream→Client");
-            return Cow::Owned(error::sanitize_error_body(text));
-        }
-        "conversation.item.input_audio_transcription.failed" => {
-            debug!(session_id, event_type = et, "Upstream→Client");
-            return Cow::Owned(error::sanitize_error_body(text));
-        }
-        "session.created"
+        "error"
+        | "session.created"
         | "session.updated"
         | "response.created"
         | "response.done"
@@ -264,7 +270,7 @@ fn relayed_text<'a>(session_id: &str, text: &'a str) -> Cow<'a, str> {
             debug!(session_id, event_type = et, "Upstream→Client");
         }
     }
-    Cow::Borrowed(text)
+    relayed
 }
 
 /// The config names the `ring` provider explicitly, so it does not depend on
