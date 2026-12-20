@@ -188,7 +188,8 @@ def check_servicer_impl(parser: argparse.ArgumentParser, parsed: Any) -> str | N
     and before it builds the engine: a value the switch cannot use, or a
     launcher the switch cannot bind (``launcher_switch.require_launcher_hook``),
     is one ERROR line and exit code 2 now, not a Python servicer that refuses
-    once the model has loaded. ``None`` for a parse that serves no gRPC
+    once the model has loaded. So is a Python selection under the servicer's
+    TLS variables. ``None`` for a parse that serves no gRPC
     (another command's, ``vllm serve`` without ``--grpc``), which selects
     nothing."""
     if not serves_grpc(parser) or getattr(parsed, "grpc", None) is False:
@@ -197,6 +198,7 @@ def check_servicer_impl(parser: argparse.ArgumentParser, parsed: Any) -> str | N
         ServicerConfigError,
         check_metrics_port_needs_rust,
         configuration_exit,
+        refuse_servicer_tls,
     )
     from smg_grpc_servicer.vllm.launcher_switch import require_launcher_hook
     from smg_grpc_servicer.vllm.rust import configure_logging, resolve_servicer_impl
@@ -205,6 +207,12 @@ def check_servicer_impl(parser: argparse.ArgumentParser, parsed: Any) -> str | N
         impl = resolve_servicer_impl(parsed)
         if impl == "rust":
             require_launcher_hook()
+        else:
+            # The Python servicer's listener is plain. The switch refuses
+            # this launch too, but a launcher it did not bind (a loader
+            # without exec_module) never runs it, and the servicer's own
+            # refusal comes once the model has loaded.
+            refuse_servicer_tls("vLLM's Python servicer")
         # A metrics port under the Python servicer is a port nobody serves:
         # refused here, with the other configuration errors.
         check_metrics_port_needs_rust(impl, parsed, METRICS_PORT_ENV)

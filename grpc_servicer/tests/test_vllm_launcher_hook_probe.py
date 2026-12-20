@@ -314,6 +314,33 @@ def test_the_plugins_parse_step_refuses_before_the_engine(vllm_package, monkeypa
     assert "must be one of" in caplog.text
 
 
+def test_the_plugins_parse_step_refuses_the_python_servicer_under_the_tls_variables(
+    vllm_package, monkeypatch, caplog
+):
+    """A launcher the switch did not bind (one whose loader has no
+    ``exec_module``, say) runs its own coroutine: the switch's refusal never
+    runs, and the servicer's own comes once the model has loaded. The parse
+    refuses first, for each variable of the servicer's TLS."""
+    _loaded_launcher(monkeypatch, run_grpc_server=_run_grpc_server)
+    monkeypatch.setenv(rust.SERVICER_IMPL_ENV, "rust")
+    parser = argparse.ArgumentParser(prog="vllm serve")
+    parser.add_argument("--grpc", action="store_true")
+    chosen = argparse.Namespace(grpc=True, servicer_impl="python")
+    caplog.set_level(logging.ERROR)
+    for name in rust_lifecycle.TLS_ENVS:
+        caplog.clear()
+        with monkeypatch.context() as patch:
+            patch.setenv(name, "/tls/value")
+            with pytest.raises(SystemExit) as raised:
+                plugin.check_servicer_impl(parser, chosen)
+        assert raised.value.code == rust_lifecycle.CONFIG_ERROR_EXIT_CODE
+        assert (
+            f"{name} is set, and vLLM's Python servicer serves no TLS: it would come up in "
+            "plain text. Use --servicer-impl rust, which serves TLS, or unset the variable"
+        ) in caplog.text
+    assert plugin.check_servicer_impl(parser, chosen) == "python"
+
+
 def test_the_plugins_parse_step_passes_a_bound_launcher(vllm_package, monkeypatch):
     module = _loaded_launcher(monkeypatch)
     launcher_switch.install_launcher_switch()
