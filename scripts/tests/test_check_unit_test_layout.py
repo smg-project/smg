@@ -1119,7 +1119,8 @@ def test_a_never_true_cfg_is_flagged_locally_even_when_another_load_reaches_the_
     )
     beside_not_test["tests/unit/view/shared.rs"] = ""
     assert faults(tmp_path / "beside-not-test", beside_not_test) == [
-        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/shared.rs"
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/shared.rs",
+        f"tests/unit/view/tests.rs:3: {DISABLED_LOAD} tests/unit/view/shared.rs",
     ]
 
 
@@ -1235,6 +1236,501 @@ def test_a_never_true_cfg_on_non_test_code_or_missing_file_is_not_a_fault(tmp_pa
         "tests/hidden/cases.rs": "",
     }
     assert faults(tmp_path / "dead-lib", dead_lib) == [f"tests/hidden/cases.rs: {UNBUILT}"]
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "r#test",
+        "r#all(r#test)",
+        "r#any(r#test)",
+        'r#all(feature = "a", r#test)',
+        "r#all(r#any(r#test))",
+    ],
+)
+def test_raw_identifier_test_gates_are_recognized(tmp_path, gate):
+    body = dict(VIEW)
+    body["src/lib.rs"] = f"mod view;\n#[cfg({gate})]\nmod tests {{\n}}\n"
+    assert faults(tmp_path / "body", body) == [
+        "src/lib.rs:2: a test module's body under src: it stands in a file under tests/unit"
+    ]
+    valid = dict(VIEW)
+    valid["src/view.rs"] = f'#[cfg({gate})]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
+    assert faults(tmp_path / "pointer", valid) == []
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "r#true",
+        "r#false",
+        "r#not(r#test)",
+        'r#any(r#test, feature = "test-util")',
+    ],
+)
+def test_raw_identifier_non_test_gates_stay_product_code(tmp_path, gate):
+    files = dict(VIEW)
+    files["src/lib.rs"] = (
+        f"mod view;\n#[cfg({gate})]\nmod support {{\n    pub fn helper() {{}}\n}}\n"
+    )
+    assert faults(tmp_path, files) == []
+
+
+@pytest.mark.parametrize(
+    ("gate", "disabled"),
+    [
+        pytest.param("#[cfg(r#any())]", True, id="raw-any-empty"),
+        pytest.param("#[cfg(r#not(true))]", True, id="raw-not-true"),
+        pytest.param("#[cfg(r#not(r#all()))]", True, id="raw-not-raw-all"),
+        pytest.param("#[cfg(r#all(r#test, r#not(r#test)))]", True, id="raw-test-contradiction"),
+        pytest.param("#[cfg(r#all(r#unix, r#not(unix)))]", True, id="raw-unix-contradiction"),
+        pytest.param("#[cfg(all(r#true, not(r#true)))]", True, id="raw-true-contradiction"),
+        pytest.param("#[cfg(all(r#false, not(r#false)))]", True, id="raw-false-contradiction"),
+        pytest.param("#[cfg(r#false)]", False, id="raw-false-is-atom"),
+        pytest.param("#[cfg(not(r#true))]", False, id="not-raw-true-is-atom"),
+        pytest.param("#[cfg(r#not(r#true))]", False, id="raw-not-raw-true-is-atom"),
+        pytest.param("#[cfg(r#true)]", False, id="raw-true-is-atom"),
+        pytest.param(
+            "#[cfg(all(r#false, not(false)))]", False, id="raw-false-distinct-from-literal"
+        ),
+    ],
+)
+def test_raw_identifier_cfg_predicates_preserve_boolean_literal_semantics(tmp_path, gate, disabled):
+    files = {
+        "tests/suite/main.rs": f"{gate}\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    want = [f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"] if disabled else []
+    assert faults(tmp_path, files) == want
+
+
+def test_raw_identifier_not_test_inside_nested_cfg_attr_drops_unreachable_path(tmp_path):
+    with_include = {
+        "tests/suite/main.rs": (
+            "#![cfg(r#test)]\n"
+            '#[cfg_attr(r#test, cfg(r#any()), cfg_attr(r#not(r#test), path = "cases.rs"))]\n'
+            'mod other;\ninclude!("cases.rs");\n'
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "with-include", with_include) == []
+    without_include = {
+        "tests/suite/main.rs": (
+            "#![cfg(r#test)]\n"
+            '#[cfg_attr(r#test, cfg(r#any()), cfg_attr(r#not(r#test), path = "cases.rs"))]\n'
+            "mod other;\n"
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "without-include", without_include) == [
+        f"tests/suite/cases.rs: {UNBUILT}"
+    ]
+
+
+def test_cfg_not_test_inside_test_only_unit_files_is_flagged(tmp_path):
+    mod_load = dict(VIEW)
+    mod_load["tests/unit/view/tests.rs"] = "#[cfg(not(test))]\nmod shared;\n"
+    mod_load["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "mod-load", mod_load) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/shared.rs"
+    ]
+
+    raw_load = dict(VIEW)
+    raw_load["tests/unit/view/tests.rs"] = "#[cfg(r#not(r#test))]\nmod shared;\n"
+    raw_load["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "raw-load", raw_load) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/shared.rs"
+    ]
+
+    transitive = dict(VIEW)
+    transitive["tests/unit/view/tests.rs"] = "mod sub;\n"
+    transitive["tests/unit/view/sub.rs"] = "#[cfg(not(test))]\nmod leaf;\n"
+    transitive["tests/unit/view/sub/leaf.rs"] = ""
+    assert faults(tmp_path / "transitive", transitive) == [
+        f"tests/unit/view/sub.rs:1: {DISABLED_LOAD} tests/unit/view/sub/leaf.rs"
+    ]
+
+    file_head = dict(VIEW)
+    file_head["tests/unit/view/tests.rs"] = "#![cfg(not(test))]\n#[test]\nfn dead() {}\n"
+    assert faults(tmp_path / "file-head", file_head) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_FILE}"
+    ]
+
+    child_head = dict(VIEW)
+    child_head["tests/unit/view/tests.rs"] = "mod sub;\n"
+    child_head["tests/unit/view/sub.rs"] = "#![cfg(not(test))]\n#[test]\nfn dead() {}\n"
+    assert faults(tmp_path / "child-head", child_head) == [
+        f"tests/unit/view/sub.rs:1: {DISABLED_FILE}"
+    ]
+
+    cfg_attr_not_test = dict(VIEW)
+    cfg_attr_not_test["tests/unit/view/tests.rs"] = (
+        '#[cfg_attr(not(test), path = "shared.rs")]\nmod real;\n'
+    )
+    cfg_attr_not_test["tests/unit/view/real.rs"] = ""
+    cfg_attr_not_test["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "cfg-attr-not-test", cfg_attr_not_test) == [
+        f"tests/unit/view/shared.rs: {UNNAMED}"
+    ]
+
+    cfg_attr_test = dict(VIEW)
+    cfg_attr_test["tests/unit/view/tests.rs"] = '#[cfg_attr(test, path = "real.rs")]\nmod cases;\n'
+    cfg_attr_test["tests/unit/view/real.rs"] = ""
+    cfg_attr_test["tests/unit/view/cases.rs"] = ""
+    assert faults(tmp_path / "cfg-attr-test", cfg_attr_test) == [
+        f"tests/unit/view/cases.rs: {UNNAMED}"
+    ]
+
+    still_live = dict(VIEW)
+    still_live["tests/unit/view/tests.rs"] = "#[cfg(any(not(test), unix))]\nmod shared;\n"
+    still_live["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "still-live", still_live) == []
+
+
+def test_cfg_not_test_in_unit_file_also_loaded_by_non_test_target_is_not_flagged(tmp_path):
+    via_example = dict(VIEW)
+    via_example["examples/demo.rs"] = '#[path = "../tests/unit/view/tests.rs"]\nmod demo_view;\n'
+    via_example["tests/unit/view/tests.rs"] = "#[cfg(not(test))]\nmod shared;\n"
+    via_example["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "example", via_example) == []
+
+    via_bench_head = dict(VIEW)
+    via_bench_head["benches/speed.rs"] = (
+        '#[path = "../tests/unit/view/tests.rs"]\nmod bench_view;\n'
+    )
+    via_bench_head["tests/unit/view/tests.rs"] = "mod shared;\n"
+    via_bench_head["tests/unit/view/shared.rs"] = "#![cfg(not(test))]\npub fn helper() {}\n"
+    assert faults(tmp_path / "bench-head", via_bench_head) == []
+
+    via_feature_gate = dict(VIEW)
+    via_feature_gate["src/view.rs"] = (
+        '#[cfg(any(test, feature = "bench"))]\n#[path = "../tests/unit/view/tests.rs"]\nmod shared;\n'
+        + pointer("../tests/unit/view/tests.rs")
+    )
+    via_feature_gate["tests/unit/view/tests.rs"] = "#[cfg(not(test))]\nmod helper;\n"
+    via_feature_gate["tests/unit/view/helper.rs"] = ""
+    assert faults(tmp_path / "feature-gate", via_feature_gate) == []
+
+    gated_example = dict(VIEW)
+    gated_example["examples/demo.rs"] = (
+        '#[cfg(test)]\n#[path = "../tests/unit/view/tests.rs"]\nmod demo_view;\n'
+    )
+    gated_example["tests/unit/view/tests.rs"] = "#[cfg(not(test))]\nmod shared;\n"
+    gated_example["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "gated-example", gated_example) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/shared.rs"
+    ]
+
+    test_only_child = dict(VIEW)
+    test_only_child["examples/demo.rs"] = (
+        '#[path = "../tests/unit/view/tests.rs"]\nmod demo_view;\n'
+    )
+    test_only_child["tests/unit/view/tests.rs"] = "#[cfg(test)]\nmod only_test;\n"
+    test_only_child["tests/unit/view/only_test.rs"] = "#[cfg(not(test))]\nmod dead;\n"
+    test_only_child["tests/unit/view/only_test/dead.rs"] = ""
+    assert faults(tmp_path / "test-only-child", test_only_child) == [
+        f"tests/unit/view/only_test.rs:1: {DISABLED_LOAD} tests/unit/view/only_test/dead.rs"
+    ]
+
+    via_integration_test = dict(VIEW)
+    via_integration_test["tests/it.rs"] = '#[path = "unit/view/tests.rs"]\nmod view_tests;\n'
+    via_integration_test["tests/unit/view/tests.rs"] = "#[cfg(not(test))]\nmod shared;\n"
+    via_integration_test["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "integration-test", via_integration_test) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/shared.rs"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        pytest.param(
+            {
+                "tests/suite/main.rs": "#[cfg(all(unix, not(unix)))]\nmod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"],
+            id="single-all-contradiction",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": "#[cfg(unix)]\n#[cfg(not(unix))]\nmod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/cases.rs"],
+            id="stacked-contradiction",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": "#![cfg(unix)]\n#[cfg(not(unix))]\nmod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/cases.rs"],
+            id="file-inner-and-item-contradiction",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": "#![cfg(unix)]\n#![cfg(not(unix))]\nmod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:2: {DISABLED_FILE}"],
+            id="file-inner-contradiction-reported-once",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": "#[cfg(unix)]\nmod outer {\n    #[cfg(not(unix))]\n"
+                "    mod inner;\n}\n",
+                "tests/suite/outer/inner.rs": "",
+            },
+            [f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/outer/inner.rs"],
+            id="inline-module-and-child-contradiction",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": '#[cfg(all(unix, not(unix)))]\ninclude!("cases.rs");\n',
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"],
+            id="contradictory-include",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": '#[cfg(all(feature = "a", not(feature = "a")))]\n'
+                "mod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"],
+            id="same-string-literal-value-contradiction",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": '#[cfg(all(r#feature = r#"a"#, not(feature = "a")))]\n'
+                "mod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"],
+            id="raw-ident-and-raw-string-value-contradiction",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": '#[cfg(all(feature = "a", not(feature = "b")))]\n'
+                "mod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [],
+            id="distinct-string-literal-values-stay-live",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": '#[cfg(all(feature = "a", not(feature)))]\nmod cases;\n',
+                "tests/suite/cases.rs": "",
+            },
+            [],
+            id="key-value-and-bare-key-stay-distinct",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": "#[cfg(any(unix, windows))]\n#[cfg(not(unix))]\n"
+                "#[cfg(not(windows))]\nmod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/cases.rs"],
+            id="resolution-contradiction",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": "#[cfg_attr(unix, cfg(any()))]\n"
+                "#[cfg_attr(not(unix), cfg(any()))]\nmod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/cases.rs"],
+            id="complementary-cfg-attr-disables",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": "#[cfg(unix)]\n#[cfg_attr(unix, cfg(any()))]\nmod cases;\n",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/cases.rs"],
+            id="cfg-and-cfg-attr-disable",
+        ),
+        pytest.param(
+            {
+                **VIEW,
+                "src/view.rs": (
+                    '#[cfg(all(test, unix, not(unix)))]\n#[path = "../tests/unit/view/tests.rs"]\n'
+                    "mod tests;\n"
+                ),
+            },
+            [f"src/view.rs:1: {DISABLED_LOAD} tests/unit/view/tests.rs"],
+            id="unit-pointer-non-constant-contradiction",
+        ),
+        pytest.param(
+            {
+                **VIEW,
+                "src/lib.rs": "mod view;\n#[cfg(all(unix, not(unix)))]\nmod dead_product;\n",
+                "src/dead_product.rs": "pub fn unused() {}\n",
+            },
+            [],
+            id="non-constant-contradiction-on-product-code-is-not-a-test-gate",
+        ),
+    ],
+)
+def test_contradictory_non_constant_cfg_gates_are_flagged(tmp_path, files, expected):
+    assert faults(tmp_path, files) == expected
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    '#[cfg_attr(unix, path = "unix.rs")]\n'
+                    '#[cfg_attr(not(unix), path = "other.rs")]\nmod cases;\n'
+                ),
+                "tests/suite/unix.rs": "",
+                "tests/suite/other.rs": "",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/cases.rs: {UNBUILT}"],
+            id="complementary-unix-not-unix",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    '#[cfg_attr(r#feature = r"a", path = "a.rs")]\n'
+                    '#[cfg_attr(not(feature = "a"), path = "other.rs")]\nmod cases;\n'
+                ),
+                "tests/suite/a.rs": "",
+                "tests/suite/other.rs": "",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/cases.rs: {UNBUILT}"],
+            id="complementary-raw-ident-and-raw-string",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    '#[cfg_attr(feature = "a", path = "a.rs")]\n'
+                    '#[cfg_attr(not(feature = "b"), path = "b.rs")]\nmod cases;\n'
+                ),
+                "tests/suite/a.rs": "",
+                "tests/suite/b.rs": "",
+                "tests/suite/cases.rs": "",
+            },
+            [],
+            id="distinct-string-values-leave-default-reachable",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    "#[cfg(any(unix, windows))]\n"
+                    '#[cfg_attr(unix, path = "u.rs")]\n'
+                    '#[cfg_attr(windows, path = "w.rs")]\nmod cases;\n'
+                ),
+                "tests/suite/u.rs": "",
+                "tests/suite/w.rs": "",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/cases.rs: {UNBUILT}"],
+            id="gated-complementary-paths",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    '#[cfg_attr(unix, path = "sys_u")]\n'
+                    '#[cfg_attr(not(unix), path = "sys_o")]\nmod platform {\n    mod deep;\n}\n'
+                ),
+                "tests/suite/sys_u/deep.rs": "",
+                "tests/suite/sys_o/deep.rs": "",
+                "tests/suite/platform/deep.rs": "",
+            },
+            [f"tests/suite/platform/deep.rs: {UNBUILT}"],
+            id="inline-module-complementary-paths",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    '#[cfg_attr(unix, path = "off.rs")]\n#[cfg_attr(unix, cfg(any()))]\nmod real;\n'
+                ),
+                "tests/suite/off.rs": "",
+                "tests/suite/real.rs": "",
+            },
+            [f"tests/suite/off.rs: {UNBUILT}"],
+            id="split-sibling-cfg-attr-disables-path",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    "#![cfg(not(test))]\n#[cfg(test)]\n"
+                    '#[cfg_attr(unix, path = "u.rs")]\n'
+                    '#[cfg_attr(not(unix), path = "v.rs")]\n'
+                    'mod cases;\ninclude!("cases.rs");\n'
+                ),
+                "tests/suite/u.rs": "",
+                "tests/suite/v.rs": "",
+                "tests/suite/cases.rs": "",
+            },
+            [
+                f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/u.rs",
+                f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/v.rs",
+            ],
+            id="dead-mod-complementary-paths-do-not-blame-default",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    "#![cfg(unix)]\n"
+                    '#[cfg_attr(unix, path = "missing.rs", cfg(any()))]\n'
+                    'mod cases;\ninclude!("cases.rs");\n'
+                ),
+                "tests/suite/cases.rs": "",
+            },
+            [],
+            id="dead-mod-under-enclosing-non-constant-cfg-uses-enclosing-path",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    "#![cfg(unix)]\n"
+                    '#[cfg_attr(unix, path = "real.rs")]\n'
+                    "#[cfg(not(unix))]\n"
+                    'mod cases;\ninclude!("cases.rs");\n'
+                ),
+                "tests/suite/real.rs": "",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/real.rs"],
+            id="contradictory-non-constant-mod-blames-active-cfg-attr-path-only",
+        ),
+        pytest.param(
+            {
+                "tests/suite/main.rs": (
+                    "#[cfg(any(" + ", ".join(f"f{i}" for i in range(25)) + "))]\n"
+                    '#[path = "picked.rs"]\nmod cases;\n'
+                ),
+                "tests/suite/picked.rs": "",
+                "tests/suite/cases.rs": "",
+            },
+            [f"tests/suite/cases.rs: {UNBUILT}"],
+            id="unconditional-path-behind-many-cfg-atoms",
+        ),
+    ],
+)
+def test_complementary_cfg_attr_paths_skip_unreachable_default_file(tmp_path, files, expected):
+    assert faults(tmp_path, files) == expected
+
+
+def test_solver_is_bounded_on_large_non_trivial_formula(tmp_path):
+    clauses = "\n".join(
+        f"#[cfg(any(a{i}, not(a{(i + 1) % 24}), a{(i + 2) % 24}))]" for i in range(24)
+    )
+    files = {
+        "tests/suite/main.rs": f"{clauses}\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path, files) == []
 
 
 # A manifest under `tests`, and whether it makes its folder a package of its own.
