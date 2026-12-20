@@ -6084,7 +6084,7 @@ mod tests {
         mut receivers: Vec<(u32, u32, mpsc::UnboundedReceiver<GenEvent>)>,
         max_passes: usize,
         context: &str,
-    ) -> usize {
+    ) {
         let mut counts = vec![0u32; receivers.len()];
         let mut done = vec![false; receivers.len()];
         let mut pass = 0;
@@ -6147,7 +6147,6 @@ mod tests {
             st.pool.cached(),
             "{context}: leaked anonymous blocks"
         );
-        pass
     }
 
     #[test]
@@ -6280,6 +6279,7 @@ mod tests {
             };
             let max_total_tokens = kv_capacity_tokens as u32;
             let shared_prefix: Vec<u32> = (1..=(2 * block_size)).collect();
+            let mut cfg_preemptions = 0u64;
             for seed in 0..30u64 {
                 let mut rng =
                     Rng((cfg_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (seed + 1));
@@ -6307,7 +6307,9 @@ mod tests {
                 }
                 let ctx = format!("cfg={cfg_idx} seed={seed}");
                 run_and_verify(&mut st, &p, arrivals, receivers, 600, &ctx);
+                cfg_preemptions += st.preemptions;
             }
+            assert!(cfg_preemptions > 0, "cfg={cfg_idx}: no seed preempted");
         }
     }
 }
