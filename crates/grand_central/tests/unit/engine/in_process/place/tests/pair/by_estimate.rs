@@ -4,13 +4,13 @@ use kv_index::ChainIndex;
 
 use super::{
     super::{
-        request_match::{Hands, StoresAtItsSecondRead},
+        request_match::{Hands, Resized, StoresAtItsSecondRead},
         target::TARGET,
     },
     *,
 };
 use crate::{
-    document::spec::{Bounds, Override, ProfileNames},
+    document::spec::{Admission, Bounds, Override, ProfileNames},
     engine::in_process::document::SingleFirst,
 };
 
@@ -41,11 +41,15 @@ fn cold_prompts_document(generation: u64, estimates: bool) -> PolicySpec {
 }
 
 fn over_an_index(spec: AppliedSpec) -> (&'static InProcess, Arc<ChainIndex>) {
-    let engine = InProcess::new(spec);
     let index = Arc::new(ChainIndex::new());
     let host = Hands(Arc::clone(&index));
-    engine.affinity.set_indexes(Arc::new(host));
-    (hosted(engine), index)
+    (hosted_by(spec, Arc::new(host)), index)
+}
+
+fn hosted_by(spec: AppliedSpec, host: Arc<dyn CacheIndexes>) -> &'static InProcess {
+    let engine = InProcess::new(spec);
+    engine.affinity.set_indexes(host);
+    hosted(engine)
 }
 
 fn asked<'a>(
@@ -324,5 +328,87 @@ fn a_pair_placed_under_no_estimate_is_estimated_whole_at_its_decode_call() {
     loaded.increment_load();
     assert_eq!(placement.decode_again(&request), Ok(()));
     assert_eq!(lists.places(&placement), (0, 0));
+    loaded.decrement_load();
+}
+
+#[test]
+fn a_pairs_decode_decided_again_keeps_its_estimate_when_the_models_block_size_moves() {
+    let index = Arc::new(ChainIndex::new());
+    let host = Resized::of(&index, 16);
+    let spec = gold_for_cold_prompts(1, true);
+    let engine = hosted_by(spec, Arc::clone(&host) as Arc<dyn CacheIndexes>);
+    let lists = named::carrying([&[true], &[true, false]]);
+    let classes = lists.every();
+    let (prefill, loaded) = (lists.prefills[0].as_ref(), &lists.decodes[0]);
+    let tokens: Vec<u32> = (0..1_600).collect();
+    prompt_entry::stores(engine, &index, prefill, &tokens[..880]);
+    let request = asked(&lists, &classes, &tokens, true);
+    let mut placement = engine.place(&request).expect("a placement");
+    placement.sent(Side::Prefill);
+    host.learns(64);
+    loaded.increment_load();
+    assert_eq!(placement.decode_again(&request), Ok(()));
+    assert_eq!(lists.places(&placement), (0, 0), "the gold decode");
+    loaded.decrement_load();
+}
+
+#[tokio::test]
+async fn a_queued_pairs_decode_decided_again_keeps_exact_held_tokens_across_a_block_size_move() {
+    let mut document = cold_prompts_document(1, true);
+    let admission: Admission = serde_json::from_str(
+        r#"{"load_limits":{"prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+            "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
+              "queues":[{"priority":-1,"size":1,"timeout_ms":1000}]}}"#,
+    )
+    .expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[1].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .holding_labels()
+        .holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates");
+    let index = Arc::new(ChainIndex::new());
+    let host = Resized::of(&index, 16);
+    let engine = hosted_by(spec, Arc::clone(&host) as Arc<dyn CacheIndexes>);
+    let lists = named::carrying([&[true], &[true, false]]);
+    let classes = lists.every();
+    let (prefill, loaded) = (lists.prefills[0].as_ref(), &lists.decodes[0]);
+    let place = |tokens: &[u32], id: &'static str, ticket: Option<Ticket>| {
+        let mut request = asked(&lists, &classes, tokens, true);
+        request.request_id = Some(id);
+        request.priority = -100;
+        request.ticket = ticket;
+        engine.place(&request).map(Placement::kept)
+    };
+    let filler: Vec<u32> = (10_000..10_256).collect();
+    let held_slot = place(&filler, "filler", None).expect("room");
+    // 528 of 1,024 tokens held at block size 16 leaves 496 uncached (< 512), matching binding 1.
+    // Flooring 528 to 64-token blocks on resume would drop held tokens to 512 (512 uncached).
+    let tokens: Vec<u32> = (0..1_024).collect();
+    prompt_entry::stores(engine, &index, prefill, &tokens[..528]);
+    let first = place(&tokens, "first", None).map(|placed| placed.profile);
+    let Err(Unplaced::Held(ticket)) = first else {
+        panic!("the prefill limit is full: {first:?}");
+    };
+    host.learns(64);
+    drop(held_slot);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let mut placement = place(&tokens, "turn", Some(ticket)).expect("its turn came");
+    assert_eq!(
+        engine.explained(b"turn").expect("kept").binding,
+        Some(1),
+        "turn keeps the open binding"
+    );
+    placement.sent(Side::Prefill);
+    loaded.increment_load();
+    let request = asked(&lists, &classes, &tokens, true);
+    assert_eq!(placement.decode_again(&request), Ok(()));
+    assert_eq!(
+        lists.places(&placement),
+        (0, 1),
+        "decode_again stays on the open binding"
+    );
     loaded.decrement_load();
 }

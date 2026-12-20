@@ -1096,6 +1096,56 @@ fn a_forgotten_block_size_is_gone_and_a_new_one_stands() {
 }
 
 #[test]
+fn the_count_of_block_size_changes_moves_only_where_a_size_is_set_or_dropped() {
+    let tables = KvTables::default();
+    let moves = || tables.block_sizes_epoch();
+    tables.set_block_size("m", 32);
+    assert_eq!(moves(), 1, "a size set");
+    tables.set_block_size("m", 16);
+    assert_eq!(moves(), 1, "the setter only raises");
+    tables.forget_block_size("other");
+    assert_eq!(moves(), 1, "a model with no size of record drops none");
+    tables.forget_block_size("m");
+    assert_eq!(moves(), 2, "a size dropped");
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn block_sizes_and_its_epoch_are_read_under_one_lock() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    let tables = KvTables::default();
+    let start = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..5_000 {
+                tables.set_block_size("m", 64);
+                tables.forget_block_size("m");
+            }
+            done.store(true, Ordering::Release);
+        });
+        start.wait();
+        for read in 0..50_000 {
+            let (epoch, sizes) = tables.block_sizes();
+            let expected = if epoch % 2 == 1 {
+                vec![("m".to_owned(), 64)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(sizes, expected, "epoch {epoch} disagreed with sizes");
+            if done.load(Ordering::Acquire) && read >= 100 {
+                break;
+            }
+        }
+    });
+}
+
+#[test]
 fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
     let store = Kept::new();
     let row = publishing(&store, "w", 0);

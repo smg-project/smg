@@ -12,15 +12,11 @@ use crate::{
     vision::{processors::KimiK25Processor, PreProcessorConfig, VisionPreProcessor},
 };
 
-/// The pad token the expansion repeats once per image feature, which Kimi K3
-/// (`super::kimi_k3`) shares; `media_placeholder_token_id` in the config names
-/// its id.
 pub(super) const MEDIA_PAD_TOKEN: &str = "<|media_pad|>";
 
 pub(super) struct KimiK25VisionSpec;
 
 impl KimiK25VisionSpec {
-    /// The repeated pad token (`<|media_pad|>`) — `media_placeholder_token_id` in config.
     fn pad_token_id(metadata: &ModelMetadata) -> RegistryResult<TokenId> {
         metadata.config_token_id("media_placeholder_token_id")
     }
@@ -32,9 +28,6 @@ impl ModelProcessorSpec for KimiK25VisionSpec {
     }
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
-        // K2.5 only — K3 shares the `<|media_pad|>` fill token and the
-        // patchification layout, but neither the prompt shape nor the pixel
-        // pipeline. See `registry::kimi_k3` and `vision::processors::kimi_k3`.
         let id = metadata.model_id.to_ascii_lowercase();
         id.contains("kimi") && id.contains("k2")
             || metadata
@@ -50,12 +43,8 @@ impl ModelProcessorSpec for KimiK25VisionSpec {
         Self::pad_token_id(metadata)
     }
 
-    /// The family has no per-request image count of its own, as Kimi K3
-    /// (`super::kimi_k3`): its reference serving stack sets none, the context
-    /// length bounds it. Images stay declared without a bound of the spec's,
-    /// so a request is held to the deployment's limit where set
-    /// (`--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`), never above
-    /// the limit the engine advertises, and to no count with neither.
+    /// The reference serving stack sets no per-request image count; images stay declared without a
+    /// bound so the deployment's or engine's limit applies.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -93,9 +82,6 @@ impl ModelProcessorSpec for KimiK25VisionSpec {
     }
 
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        // Kimi-K2.5 uses NaViT-style patchification:
-        // encoder_input is [total_patches, patch_features], split by patches_per_image.
-        // grid_thws is [num_images, 3] with (temporal, height, width) grid dimensions.
         grid_thws_patch_fields()
     }
 
@@ -132,8 +118,6 @@ mod tests {
 
     #[test]
     fn kimi_k3_does_not_use_the_k25_spec() {
-        // K3's prompt carries per-image dimensions that this spec cannot emit,
-        // so it must route to `kimi_k3` by model_id and by model_type alike.
         let tokenizer = TestTokenizer::new(&[("<|media_pad|>", 163605)]);
         let config = json!({
             "model_type": "kimi_k3",
@@ -174,7 +158,6 @@ mod tests {
             )
             .unwrap();
 
-        // 256 pad tokens (no start/end wrapper — SGLang handles that in the chat template)
         assert_eq!(replacements[0].tokens.len(), 256);
         assert!(replacements[0].tokens.iter().all(|&t| t == 163605));
     }
@@ -244,9 +227,6 @@ mod tests {
         assert!(spec.is_none(), "Should not match Kimi-K1");
     }
 
-    /// The family bounds its images by context, not by count: an eleventh
-    /// image passes the media check of the spec (the ten it declared refused
-    /// it as "the model spec"), while a deployment's own cap still binds.
     #[test]
     fn kimi_k25_declares_images_without_a_count_of_its_own() {
         use std::collections::HashMap;

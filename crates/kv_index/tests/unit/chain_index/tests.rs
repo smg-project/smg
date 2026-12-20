@@ -1141,14 +1141,7 @@ fn a_store_under_a_twin_whose_first_name_was_removed_does_not_panic() {
         .apply_stored(w, &blocks, None, &mut map)
         .expect("chain");
     // Twins of positions 4..8: the same content under the same parent, other engine hashes.
-    let twins: Vec<StoredBlock> = blocks[4..]
-        .iter()
-        .enumerate()
-        .map(|(i, b)| StoredBlock {
-            seq_hash: SequenceHash(b.seq_hash.0 ^ (0x5151 << (i + 8))),
-            content_hash: b.content_hash,
-        })
-        .collect();
+    let twins = twins_of(&blocks[4..]);
     index
         .apply_stored(w, &twins, Some(blocks[3].seq_hash), &mut map)
         .expect("twins");
@@ -1182,6 +1175,109 @@ fn a_store_under_a_twin_whose_first_name_was_removed_does_not_panic() {
     // Everything the worker holds is still reachable and consistent.
     assert_eq!(index.debug_blocks().len(), 5);
 }
+
+fn twins_of(blocks: &[StoredBlock]) -> Vec<StoredBlock> {
+    blocks
+        .iter()
+        .map(|block| StoredBlock {
+            seq_hash: SequenceHash(block.seq_hash.0 ^ 0x5151_0000),
+            content_hash: block.content_hash,
+        })
+        .collect()
+}
+
+fn positions_held(index: &ChainIndex, worker: u32) -> Vec<usize> {
+    index
+        .debug_blocks()
+        .iter()
+        .filter(|block| block.0 == worker)
+        .map(|block| block.1)
+        .collect()
+}
+
+#[test]
+fn a_position_named_by_both_its_engine_hashes_is_released_once() {
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("id");
+    let w = index.intern_worker("w").expect("id");
+    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(31, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(v, &blocks, None, &mut mv).expect("v");
+    index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    let twins = twins_of(&blocks[4..]);
+    index
+        .apply_stored(w, &twins, Some(blocks[3].seq_hash), &mut mw)
+        .expect("twins");
+    assert_eq!(index.stats().engine_conflicts, 4);
+    assert_eq!(index.worker_block_count(w), 8);
+    // Position 5 by both of its names in one removal.
+    index.apply_removed(w, &[blocks[5].seq_hash, twins[1].seq_hash], &mut mw);
+    assert_eq!(index.worker_block_count(w), 7);
+    assert_eq!(positions_held(&index, w), [0, 1, 2, 3, 4, 6, 7]);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    assert_eq!(index.entry_count(), 8);
+    assert_eq!(scores(&index, &chain), vec![(v, 8), (w, 5)]);
+}
+
+/// Stale twin names past `held` release nothing, alone or beside a held block.
+#[test]
+fn a_twins_name_for_a_released_position_releases_nothing_more() {
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("id");
+    let w = index.intern_worker("w").expect("id");
+    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(32, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(v, &blocks, None, &mut mv).expect("v");
+    index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    let twins = twins_of(&blocks[4..]);
+    index
+        .apply_stored(w, &twins, Some(blocks[3].seq_hash), &mut mw)
+        .expect("twins");
+    index.apply_removed(w, &[blocks[4].seq_hash, blocks[5].seq_hash], &mut mw);
+    assert_eq!(index.worker_block_count(w), 6);
+    assert_eq!(positions_held(&index, w), [0, 1, 2, 3, 6, 7]);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    assert_eq!(mw.len(), 10, "six blocks' names and four twins'");
+    // Position 5 by its twin's name alone.
+    index.apply_removed(w, &[twins[1].seq_hash], &mut mw);
+    assert_eq!(index.worker_block_count(w), 6);
+    assert_eq!(positions_held(&index, w), [0, 1, 2, 3, 6, 7]);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    assert_eq!(index.entry_count(), 8);
+    // Position 4 by its twin's name, beside position 1 by the block's own.
+    index.apply_removed(w, &[twins[0].seq_hash, blocks[1].seq_hash], &mut mw);
+    assert_eq!(index.worker_block_count(w), 5);
+    assert_eq!(positions_held(&index, w), [0, 2, 3, 6, 7]);
+    assert_eq!(index.stats().splits_by_hole, 2);
+    assert_eq!(index.entry_count(), 8);
+    assert_eq!(scores(&index, &chain), vec![(v, 8), (w, 1)]);
+}
+
+/// Coalescing all offsets clears the coverage bit instead of allocating a partial-holder table.
+#[test]
+fn removing_every_block_of_a_shared_run_allocates_no_partial_table() {
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("id");
+    let w = index.intern_worker("w").expect("id");
+    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(33, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(v, &blocks, None, &mut mv).expect("v");
+    index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    let before = index.stats();
+    assert_eq!(before.arena_free_bytes, 0);
+    let hashes: Vec<SequenceHash> = blocks.iter().map(|block| block.seq_hash).collect();
+    index.apply_removed(w, &hashes, &mut mw);
+    let after = index.stats();
+    assert_eq!(after.arena_bytes, before.arena_bytes);
+    assert_eq!(after.arena_free_bytes, 0);
+    assert_eq!(after.splits_by_hole, 0);
+    assert_eq!(index.worker_block_count(w), 0);
+    assert_eq!(scores(&index, &chain), vec![(v, 4)]);
+}
+
 /// `is_empty` follows the blocks: false from the first store, true again once every block
 /// is removed, cleared or taken with its worker.
 #[test]
@@ -1612,6 +1708,143 @@ fn a_two_array_pair_whose_content_array_ends_the_arena_is_released() {
         2,
         "both are back on the list of single arrays"
     );
+}
+
+#[test]
+fn alloc_pair_respects_the_exact_cap_words_boundary() {
+    let mut arena = WordArena::new();
+    arena.cap_words = 2 * 16 + 2;
+    let sentinel = arena
+        .alloc_array([0xDEAD_BEEF_u64; 8].into_iter(), 8)
+        .expect("sentinel");
+    let (block, engine) = arena
+        .alloc_pair(
+            (0..16usize).map(|i| i as u64 + 1),
+            (0..16usize).map(|i| i as u64 + 101),
+            16,
+        )
+        .expect("exact-fit pair");
+    assert_eq!(arena.array_capacity(block), 16);
+    assert_eq!(engine, block + 16, "exact fit uses one header");
+    assert_eq!(arena.word(block - 1).load(Ordering::Relaxed), 1);
+    assert_eq!(
+        arena.word(sentinel + 7).load(Ordering::Relaxed),
+        0xDEAD_BEEF_u64,
+        "preceding allocation untouched"
+    );
+    arena.pair_release(block, engine);
+    assert_eq!(arena.free_words(), 2 * 16 + 2);
+
+    let mut tight = WordArena::new();
+    tight.cap_words = 2 * 16 + 1;
+    let (fb_block, fb_engine) = tight
+        .alloc_pair(
+            (0..16usize).map(|i| i as u64 + 1),
+            (0..16usize).map(|i| i as u64 + 101),
+            16,
+        )
+        .expect("one-word-short fallback");
+    assert_eq!(tight.array_capacity(fb_block), 16);
+    assert_eq!(tight.array_capacity(fb_engine), 16);
+    assert_eq!(
+        fb_engine,
+        fb_block + 16 + 2,
+        "one word past cap falls back to two arrays"
+    );
+}
+
+#[test]
+fn alloc_pair_recycles_within_array_fit_span_and_not_beyond() {
+    let arena = WordArena::new();
+    let span_cap = class_capacity(ARRAY_FIT_SPAN);
+    let (freed_block, freed_engine) = arena
+        .alloc_pair(
+            (0..span_cap).map(|i| i as u64 + 1),
+            (0..span_cap).map(|i| i as u64 + 101),
+            span_cap,
+        )
+        .expect("span pair");
+    arena.pair_release(freed_block, freed_engine);
+    assert_eq!(arena.free_words(), 2 * span_cap + 2);
+    let (recycled_block, recycled_engine) = arena
+        .alloc_pair(
+            (0..4usize).map(|i| i as u64 + 201),
+            (0..4usize).map(|i| i as u64 + 301),
+            8,
+        )
+        .expect("recycled from wanted + ARRAY_FIT_SPAN");
+    assert_eq!(
+        (recycled_block, recycled_engine),
+        (freed_block, freed_engine)
+    );
+    assert_eq!(arena.array_capacity(recycled_block), span_cap);
+    assert_eq!(arena.free_words(), 0);
+
+    let too_big_cap = class_capacity(2 + ARRAY_FIT_SPAN + 1);
+    let (big_block, big_engine) = arena
+        .alloc_pair(
+            (0..too_big_cap).map(|i| i as u64 + 1),
+            (0..too_big_cap).map(|i| i as u64 + 101),
+            too_big_cap,
+        )
+        .expect("oversized pair");
+    arena.pair_release(big_block, big_engine);
+    let wanted_cap = class_capacity(2);
+    let (fresh_block, fresh_engine) = arena
+        .alloc_pair(
+            (0..wanted_cap).map(|i| i as u64 + 1),
+            (0..wanted_cap).map(|i| i as u64 + 101),
+            wanted_cap,
+        )
+        .expect("fresh pair");
+    assert_ne!(
+        fresh_block, big_block,
+        "pair past ARRAY_FIT_SPAN not reused"
+    );
+    assert_eq!(arena.array_capacity(fresh_block), wanted_cap);
+    assert_eq!(fresh_engine, fresh_block + wanted_cap as u32);
+    assert_eq!(arena.free_words(), 2 * too_big_cap + 2);
+}
+
+#[test]
+fn pair_release_returns_two_array_fallback_blocks_at_their_headers() {
+    let mut arena = WordArena::new();
+    arena.cap_words = 64;
+    let sentinel = arena
+        .alloc_array([0xA5A5_u64; 8].into_iter(), 8)
+        .expect("sentinel");
+    let (block, engine) = arena
+        .alloc_pair(
+            (0..40usize).map(|i| i as u64 + 1),
+            (0..40usize).map(|i| i as u64 + 101),
+            48,
+        )
+        .expect("fallback pair");
+    assert!(
+        block > 4,
+        "block index distinguishes block - 2 from block / 2"
+    );
+    assert_eq!(engine, block + 48 + 2);
+    arena.pair_release(block, engine);
+    assert_eq!(arena.free_arrays[array_class(48)].len(), 2);
+    let (reused_block, reused_engine) = arena
+        .alloc_pair(
+            (0..40usize).map(|i| i as u64 + 501),
+            (0..40usize).map(|i| i as u64 + 601),
+            48,
+        )
+        .expect("reused fallback pair");
+    assert_eq!(
+        reused_block, block,
+        "content array popped at its own header"
+    );
+    assert_eq!(
+        reused_engine, engine,
+        "engine array popped at its own header"
+    );
+    assert_eq!(arena.array_capacity(reused_block), 48);
+    assert_eq!(arena.array_capacity(reused_engine), 48);
+    assert_eq!(arena.word(sentinel + 7).load(Ordering::Relaxed), 0xA5A5_u64);
 }
 
 /// The race the release harness caught: a split of the parent between a store walk's plan

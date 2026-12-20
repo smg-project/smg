@@ -91,7 +91,7 @@ enum Owed {
         decided: Instant,
         /// `0` where no call stated one.
         #[cfg(feature = "in-process")]
-        held_blocks: u16,
+        held_tokens: u32,
     },
     Dispatch {
         lease: LeaseId,
@@ -211,7 +211,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     lease,
                     decided: now,
                     #[cfg(feature = "in-process")]
-                    held_blocks: 0,
+                    held_tokens: 0,
                 }
             } else {
                 Owed::Dispatch {
@@ -462,17 +462,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
-        if let Owed::Later { held_blocks, .. } = &mut self.decode {
-            *held_blocks = blocks;
+    pub(crate) fn keep_held_tokens(&mut self, tokens: u32) {
+        if let Owed::Later { held_tokens, .. } = &mut self.decode {
+            *held_tokens = tokens;
         }
     }
 
     #[cfg(feature = "in-process")]
     #[must_use]
-    pub(crate) fn held_blocks(&self) -> u16 {
+    pub(crate) fn held_tokens(&self) -> u32 {
         match self.decode {
-            Owed::Later { held_blocks, .. } => held_blocks,
+            Owed::Later { held_tokens, .. } => held_tokens,
             _ => 0,
         }
     }

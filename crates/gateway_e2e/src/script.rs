@@ -20,6 +20,7 @@ use crate::{
     trace::Trace,
 };
 
+mod health;
 mod membership;
 mod open;
 pub(crate) mod send;
@@ -173,6 +174,8 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
     let open_ended: OpenEnded = Arc::new(Mutex::new(BTreeMap::new()));
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
+    // One wire per run: load refuses workers of two wires (`unsupported_over_grpc`).
+    seen.receipts.grpc = cell.workers.iter().any(crate::cell::Worker::speaks_grpc);
     reserve_explicit_ids(cell, bed, &mut seen.receipts);
     let step_result = run_steps(
         cell,
@@ -302,6 +305,7 @@ async fn run_steps<'a>(
                 seen.marks.insert(name.clone(), started.elapsed());
             }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
+            Step::Health(health) => health::run(health, bed, client).await.with_context(at)?,
             Step::Spec(spec) => {
                 if let Some(edit) = spec_change::run(spec, index, started, bed, client, open)
                     .await
