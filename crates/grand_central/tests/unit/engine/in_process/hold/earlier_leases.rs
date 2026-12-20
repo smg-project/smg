@@ -20,7 +20,6 @@ fn singles(generation: u64) -> PolicySpec {
     holding(stock("round_robin"), generation, load_limits, 8)
 }
 
-/// Both pools enforce a limit of sends, and a pair's decode is decided behind its prefill.
 fn pairs(generation: u64) -> PolicySpec {
     let load_limits = json!({
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
@@ -32,7 +31,6 @@ fn pairs(generation: u64) -> PolicySpec {
     document
 }
 
-/// [`pairs`] under a sessions rule that keeps a pinned side from its profile.
 fn kept_pairs(generation: u64) -> PolicySpec {
     let mut document = pairs(generation);
     document.view.headers = vec!["x-talk".to_owned()];
@@ -41,8 +39,6 @@ fn kept_pairs(generation: u64) -> PolicySpec {
     document
 }
 
-/// What `document`'s own load limits count, a sum for each limit, and how many of its requests
-/// stand booked ahead of a send.
 fn own(document: &SpecHandle) -> (Vec<f64>, usize) {
     let admitted = document.engine().admitted().expect("an admission is on");
     let loads = on_workers(admitted).0;
@@ -148,8 +144,6 @@ fn a_pairs_release_behind_a_reload_ends_both_parts_in_its_own_document() {
     assert_eq!(records(admitted), 0, "no record outlives its pair");
 }
 
-/// The call's issue ends the decodes' part, as a count of the engine in force took the decode
-/// there. A call that takes no decode gives the side up by name and books the part again.
 #[test]
 fn a_decode_call_behind_a_reload_moves_its_pairs_part_in_its_own_document() {
     let engine = hosted(&pairs(1));
@@ -184,8 +178,6 @@ fn a_decode_call_behind_a_reload_moves_its_pairs_part_in_its_own_document() {
     assert_eq!(records(admitted), 0, "no record outlives its pair");
 }
 
-/// No count takes a kept decode at its call's issue: its part books on past its prefill's end,
-/// to its own send.
 #[test]
 fn a_kept_decode_called_behind_a_reload_books_on_to_its_send_in_its_own_document() {
     let engine = hosted(&kept_pairs(1));
@@ -195,7 +187,6 @@ fn a_kept_decode_called_behind_a_reload_books_on_to_its_send_in_its_own_document
         headers: &talks,
         ..sides.request(true)
     };
-    // The first pair goes through the profiles and pins its session's two sides.
     let mut first = engine.place(&request).expect("room on both pools");
     first.sent(Side::Prefill);
     assert_eq!(first.decode_again(&request), Ok(()));
@@ -218,7 +209,6 @@ fn a_kept_decode_called_behind_a_reload_books_on_to_its_send_in_its_own_document
     drop((first, kept));
 }
 
-/// How many documents the engine keeps the admissions of.
 fn kept_documents(engine: &InProcess) -> usize {
     engine.admitted_under.load().as_deref().map_or(0, Vec::len)
 }
@@ -233,7 +223,6 @@ fn the_engine_keeps_the_admissions_of_no_document_that_is_gone() {
         engine
             .apply(validated(&singles(generation)))
             .expect("applies");
-        // This thread reads the document in force, and lets the one before go.
         drop(place().expect("room under two"));
     }
     assert_eq!(
@@ -289,7 +278,6 @@ fn a_word_of_a_lease_whose_document_is_gone_ends_nothing() {
     drop(second);
 }
 
-/// How often `words` asked the engine for another document's admissions, on this thread.
 fn lookups_during(words: impl FnOnce()) -> u32 {
     let before = lookups();
     words();
@@ -336,7 +324,6 @@ fn a_word_behind_a_reload_looks_its_document_up_only_to_end_a_part() {
     );
 }
 
-/// The index holds the document in force too, and no word or decode call of its own lease reads it.
 #[test]
 fn a_lease_of_the_document_in_force_looks_no_document_up() {
     let single_engine = hosted(&singles(1));
@@ -410,7 +397,6 @@ fn a_decode_call_behind_a_reload_finishes_while_an_apply_updates_the_index() {
         answers
             .send((called, looked))
             .expect("the case reads the answer");
-        // Keep the pair alive until the case has read generation 1's counts.
         said.recv().ok();
     });
     placed.recv().expect("a pair of generation 1");

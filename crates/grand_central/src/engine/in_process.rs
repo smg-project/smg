@@ -241,7 +241,7 @@ pub struct InProcess {
     hosts: AtomicU32,
     first: FirstPass,
     /// What [`Self::keep_admitted`] keeps, each value published whole: a word reads it with no
-    /// lock. Unset until a document keeps a booking.
+    /// lock. Unset until a document keeps a booking, and again behind an apply that finds none.
     admitted_under: ArcSwapOption<Vec<KeptAdmitted>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
@@ -881,13 +881,13 @@ impl InProcess {
         if admitted.is_none() && kept.is_none() {
             return;
         }
+        #[cfg(test)]
+        tests::run_keeping_admitted();
         let live = kept.as_deref().into_iter().flatten();
         let live = live.filter(|(_, of)| of.strong_count() != 0).cloned();
         let added = admitted.map(|on| (document.spec.generation(), Arc::downgrade(on)));
         let next: Vec<_> = live.chain(added).collect();
         drop(kept);
-        #[cfg(test)]
-        tests::run_keeping_admitted();
         self.admitted_under
             .store((!next.is_empty()).then(|| Arc::new(next)));
     }
