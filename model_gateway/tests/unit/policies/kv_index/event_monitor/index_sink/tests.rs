@@ -1732,7 +1732,7 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
     }
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
     let engine = "grpc://cap-engine:9000";
-    let urls: Vec<_> = (0..4).map(|r| format!("{engine}@{r}")).collect();
+    let urls: Vec<_> = (0..5).map(|r| format!("{engine}@{r}")).collect();
 
     let pending = sink.prepare_engine(engine);
     assert_eq!(
@@ -1743,28 +1743,31 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
         sink.enroll_member_checked(engine, &urls[2], Some(2)),
         MemberEnroll::Attached
     );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[3], Some(3)),
+        MemberEnroll::Attached
+    );
     let row = sink
         .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(pending))
         .expect("carrier takes slot 1023, rank 1 takes slot 1024");
     assert!(index.worker_id(&urls[0]).is_some());
     assert!(index.worker_id(&urls[1]).is_some());
     assert!(index.worker_id(&urls[2]).is_none());
+    assert!(index.worker_id(&urls[3]).is_none());
+
+    assert_eq!(sink.remove_member_count(engine, &urls[2]), 0);
     assert_eq!(
         sink.take_refused_members(engine),
-        vec![urls[2].clone()],
-        "queued member hitting WorkerIdExhausted is reported"
+        vec![urls[3].clone()],
+        "removing a refused member before draining clears only that URL"
     );
     assert!(sink.take_refused_members(engine).is_empty());
 
-    // Removing an unattached/refused member releases 0 IDs and clears any pending refusal.
-    assert_eq!(sink.remove_member_count(engine, &urls[2]), 0);
-
     assert_eq!(
-        sink.enroll_member_checked(engine, &urls[3], Some(3)),
+        sink.enroll_member_checked(engine, &urls[4], Some(4)),
         MemberEnroll::Full,
         "live join on full index returns Full"
     );
-    // Admit a batch for rank 2 before freeing capacity so rank 2 needs resync when retried.
     assert_eq!(
         admit(&sink, row.id, &stored(1, 2_000, Some(2))),
         BatchOutcome::Applied
@@ -1777,11 +1780,127 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
     );
     index.remove_worker(fillers[1].1, Default::default());
     assert_eq!(
-        sink.enroll_member_checked(engine, &urls[3], Some(3)),
+        sink.enroll_member_checked(engine, &urls[4], Some(4)),
         MemberEnroll::Attached,
         "retry succeeds with Attached when no batches passed"
     );
     assert_eq!(row.removed_count(row.id), 4);
+}
+
+#[test]
+fn enroll_member_checked_unavailable_and_refused_member_cleanups() {
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    assert_eq!(
+        sink.enroll_member_checked("grpc://missing:9000", "grpc://missing:9000@1", Some(1)),
+        MemberEnroll::Unavailable
+    );
+
+    let engine = "grpc://unavail-engine:9000";
+    let urls: Vec<_> = (0..4).map(|r| format!("{engine}@{r}")).collect();
+    let pending = sink.prepare_engine(engine);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], None),
+        MemberEnroll::Unavailable
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(usize::MAX)),
+        MemberEnroll::Unavailable
+    );
+
+    let index = Arc::new(KvIndex::chain());
+    let mut fillers = Vec::new();
+    for i in 0..1022 {
+        let id = index
+            .intern_worker(&format!("grpc://u-filler-{i}:9000"))
+            .expect("within cap");
+        fillers.push(id);
+    }
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(1)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[3], Some(3)),
+        MemberEnroll::Attached
+    );
+    let row = sink
+        .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(pending))
+        .expect("carrier and rank 1 fill index");
+
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Full
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], None),
+        MemberEnroll::Unavailable
+    );
+    assert_eq!(
+        sink.row(row.id)
+            .expect("open row")
+            .refused_members
+            .lock()
+            .as_slice(),
+        [urls[2].as_str(), urls[3].as_str()],
+        "Full and Unavailable must not clear pending refusals"
+    );
+
+    index.remove_worker(fillers[0], Default::default());
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.take_refused_members(engine),
+        vec![urls[3].clone()],
+        "successful re-enroll clears only the attached URL"
+    );
+    assert_eq!(row.removed_count(row.id), 3);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(1)),
+        MemberEnroll::Unavailable
+    );
+
+    let index_b = Arc::new(KvIndex::chain());
+    for i in 0..1023 {
+        index_b
+            .intern_worker(&format!("grpc://b-filler-{i}:9000"))
+            .expect("within cap");
+    }
+    let engine_b = "grpc://clear-engine:9000";
+    let b0 = format!("{engine_b}@0");
+    let b1 = format!("{engine_b}@1");
+    let pending_b = sink.prepare_engine(engine_b);
+    assert_eq!(
+        sink.enroll_member_checked(engine_b, &b1, Some(1)),
+        MemberEnroll::Attached
+    );
+    let row_b = sink
+        .open(Arc::clone(&index_b), "m", &b0, Some(0), Some(pending_b))
+        .expect("carrier takes final slot");
+    let raw_row_b = sink.row(row_b.id).expect("open row");
+
+    let saved_targets = raw_row_b.state.lock().targets.take();
+    assert_eq!(
+        sink.enroll_member_checked(engine_b, &b1, Some(1)),
+        MemberEnroll::Unavailable
+    );
+    assert_eq!(
+        raw_row_b.refused_members.lock().as_slice(),
+        [b1.as_str()],
+        "missing target map must not clear pending refusal"
+    );
+    raw_row_b.state.lock().targets = saved_targets;
+
+    assert_eq!(row_b.removed_count(row_b.id), 1);
+    assert!(
+        raw_row_b.refused_members.lock().is_empty(),
+        "removed_count clears undrained refusals"
+    );
 }
 
 #[test]

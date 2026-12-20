@@ -48,12 +48,14 @@ pub enum KvEventOpen<S: KvEventSink> {
 /// Outcome of [`KvEventHost::enroll_member_checked`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberEnroll {
-    /// Attached cleanly (or queued on a pending open) with no restart needed.
+    /// Attached cleanly, or queued on a pending open (dropped if carrier open fails; re-enroll on reopen).
     Attached,
     /// Attached, but earlier batches for this rank already passed: restart to resync.
     Resync,
     /// Refused because the model's index is at worker capacity: retry when a place frees.
     Full,
+    /// Not attached (no open shared engine row, or missing/invalid DP rank): do not retry on freed places.
+    Unavailable,
 }
 
 /// What the collector asks of the side its events subscriptions feed.
@@ -102,7 +104,8 @@ pub trait KvEventHost: Send + Sync + 'static {
         false
     }
 
-    /// Like [`Self::enroll_member`], also reporting capacity exhaustion ([`MemberEnroll::Full`]).
+    /// Like [`Self::enroll_member`], also reporting [`MemberEnroll::Full`] and
+    /// [`MemberEnroll::Unavailable`]. Default calls `enroll_member`; override this if delegating back.
     fn enroll_member_checked(
         &self,
         engine: &str,
@@ -116,7 +119,8 @@ pub trait KvEventHost: Send + Sync + 'static {
         }
     }
 
-    /// Drains member URLs whose attachment failed for capacity during open on `engine`.
+    /// Drains member URLs refused for capacity when `engine`'s carrier opened; a failed carrier
+    /// open drops queued members so the caller must re-enroll them after reopen.
     fn take_refused_members(&self, _engine: &str) -> Vec<String> {
         Vec::new()
     }
@@ -124,7 +128,8 @@ pub trait KvEventHost: Send + Sync + 'static {
     /// Runs on the blocking pool under the sink removal concurrency bound.
     fn remove_member(&self, _engine: &str, _worker_url: &str) {}
 
-    /// Like [`Self::remove_member`], returning how many index worker IDs were freed.
+    /// Like [`Self::remove_member`], returning freed index worker IDs. Default calls `remove_member`
+    /// and returns `0`; hosts freeing IDs must override this, and must not delegate back without doing so.
     fn remove_member_count(&self, engine: &str, worker_url: &str) -> usize {
         self.remove_member(engine, worker_url);
         0

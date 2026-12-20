@@ -297,7 +297,7 @@ impl Rounds {
                 worker_url = %Endpoint::redacted_str(worker_url),
                 "Index cleanup semaphore closed"
             );
-            return 0;
+            return 1;
         };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -313,7 +313,8 @@ impl Rounds {
                     %error,
                     "Index worker cleanup task failed"
                 );
-                0
+                // Unknown after a panic: wake one waiter as before, not none.
+                1
             }
         }
     }
@@ -1085,6 +1086,7 @@ mod tests {
         calls: Mutex<Vec<String>>,
         applied: u64,
         admit_panics: bool,
+        removed_panics: bool,
         in_admit: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
@@ -1137,6 +1139,7 @@ mod tests {
 
         fn removed(&self, id: u8) {
             self.note(format!("removed {id}"));
+            assert!(!self.removed_panics, "the sink panics inside removed");
         }
 
         fn block_size(&self, _: &str) -> Option<u32> {
@@ -1880,6 +1883,15 @@ mod tests {
         let sink = Arc::new(Said::default());
         Rounds::remove_from_sink(Arc::clone(&sink), 7, "grpc://w1:9000").await;
         assert_eq!(sink.calls(), ["removed 7"]);
+    }
+
+    #[tokio::test]
+    async fn remove_from_sink_returns_one_when_cleanup_panics() {
+        let sink = Arc::new(Said {
+            removed_panics: true,
+            ..Said::default()
+        });
+        assert_eq!(Rounds::remove_from_sink(sink, 7, "grpc://w1:9000").await, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

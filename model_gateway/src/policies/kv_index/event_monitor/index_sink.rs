@@ -32,7 +32,7 @@ use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
 pub(crate) struct RowId(u64);
 
 enum EngineRow {
-    Pending(u64, Vec<(String, Option<usize>)>),
+    Pending(u64, Vec<(String, i32)>),
     Open(RowId),
 }
 
@@ -232,7 +232,7 @@ impl IndexSink {
         engine_key: &str,
         pending_id: u64,
         promote_to: Option<RowId>,
-    ) -> Option<Vec<(String, Option<usize>)>> {
+    ) -> Option<Vec<(String, i32)>> {
         let mut engine_rows = self.engine_rows.lock();
         if !matches!(
             engine_rows.get(engine_key),
@@ -335,14 +335,10 @@ impl IndexSink {
         row: &Row,
         state: &mut WorkerStreamState,
         worker_url: &str,
-        rank: Option<usize>,
+        dp_rank: i32,
     ) -> (MemberEnroll, Option<RankTarget>) {
-        let Some(dp_rank) = rank.and_then(|r| i32::try_from(r).ok()) else {
-            warn!(worker_url = %Endpoint::redacted_str(worker_url), ?rank, "Ignoring KV-event member: missing DP rank");
-            return (MemberEnroll::Attached, None);
-        };
         let Some(targets) = &mut state.targets else {
-            return (MemberEnroll::Attached, None);
+            return (MemberEnroll::Unavailable, None);
         };
         if targets
             .get(&dp_rank)
@@ -379,10 +375,14 @@ impl IndexSink {
         worker_url: &str,
         rank: Option<usize>,
     ) -> MemberEnroll {
+        let Some(dp_rank) = rank.and_then(|r| i32::try_from(r).ok()) else {
+            warn!(worker_url = %Endpoint::redacted_str(worker_url), ?rank, "Ignoring KV-event member: missing DP rank");
+            return MemberEnroll::Unavailable;
+        };
         let open_id = match self.engine_rows.lock().get_mut(engine_key) {
             Some(EngineRow::Pending(_, members)) => {
                 if !members.iter().any(|(url, _)| url == worker_url) {
-                    members.push((worker_url.to_string(), rank));
+                    members.push((worker_url.to_string(), dp_rank));
                 }
                 return MemberEnroll::Attached;
             }
@@ -391,11 +391,11 @@ impl IndexSink {
         };
         let Some(row) = open_id.and_then(|id| self.row(id)) else {
             warn!(engine = %Endpoint::redacted_str(engine_key), worker_url = %Endpoint::redacted_str(worker_url), "Cannot attach KV-event member: engine row unavailable");
-            return MemberEnroll::Full;
+            return MemberEnroll::Unavailable;
         };
         let (outcome, replaced) =
-            Self::attach_target(&row, &mut row.state.lock(), worker_url, rank);
-        if outcome != MemberEnroll::Full {
+            Self::attach_target(&row, &mut row.state.lock(), worker_url, dp_rank);
+        if matches!(outcome, MemberEnroll::Attached | MemberEnroll::Resync) {
             row.refused_members.lock().retain(|u| u != worker_url);
         }
         if let Some(old) = replaced {
@@ -415,6 +415,8 @@ impl IndexSink {
         self.enroll_member_checked(engine_key, worker_url, rank) == MemberEnroll::Resync
     }
 
+    /// Drains queued members refused for capacity when `engine_key`'s carrier opened; a failed
+    /// carrier open drops the pending entry, so callers re-enroll members after reopen.
     pub(super) fn take_refused_members(&self, engine_key: &str) -> Vec<String> {
         let open_id = match self.engine_rows.lock().get(engine_key) {
             Some(EngineRow::Open(id)) => *id,
