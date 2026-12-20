@@ -84,9 +84,6 @@ fn make_store(engine: &Engine) -> Store<BenchWasiState> {
 
     let deadline_epochs = 1000u64 / 100; // 1s timeout, 100ms epoch interval
     store.set_epoch_deadline(deadline_epochs);
-    store.epoch_deadline_callback(|_store| {
-        Err(wasmtime::Error::msg("execution time limit exceeded"))
-    });
 
     store
 }
