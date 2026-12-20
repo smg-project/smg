@@ -1577,6 +1577,7 @@ async fn an_encoding_only_fallback_publishes_before_the_step_timeout_behind_sile
             expected_api_key: None,
             never_answers: Some(asked.clone()),
             pause: None,
+            error_status: None,
         })
         .await;
         servers.push(server);
@@ -1659,6 +1660,7 @@ async fn a_tls_policy_recovery_mid_fetch_still_deduplicates_engine_rpcs() {
         expected_api_key: None,
         never_answers: None,
         pause: Some((Arc::clone(&entered), Arc::clone(&release))),
+        error_status: None,
     })
     .await;
     let lead = BasicWorkerBuilder::new(format!("grpc://{lead_addr}"))
@@ -1908,6 +1910,118 @@ async fn a_tls_policy_revocation_during_connect_does_not_suppress_later_supplier
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn a_policy_revocation_during_streaming_still_caches_a_completed_bundle() {
+    use std::collections::HashMap;
+
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid = template(&dir, "valid");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (addr, server) = serve(CountingTokenizerEngine {
+        calls: Arc::clone(&calls),
+        bundle: Some(encoding_only_bundle()),
+        pause: Some((Arc::clone(&entered), Arc::clone(&release))),
+        ..Default::default()
+    })
+    .await;
+    let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool_revoked = InferencePoolKey::new("ml", "revoked").unwrap();
+    let pool_ok = InferencePoolKey::new("ml", "ok").unwrap();
+    tls_registry.replace_snapshot(
+        HashMap::new(),
+        HashSet::from([pool_revoked.clone(), pool_ok.clone()]),
+    );
+
+    let streaming_first = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(0, 2)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&tls_registry),
+            pool_revoked,
+        ))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let current_second = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m").with_chat_template(&valid))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&tls_registry),
+            pool_ok.clone(),
+        ))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Pending)
+        .build();
+
+    let workers = WorkerRegistry::new();
+    workers.register(Arc::new(streaming_first)).unwrap();
+    workers.register(Arc::new(current_second)).unwrap();
+    let app_context = app_context(workers);
+
+    let load = registered(&app_context, worker_job(Some(&valid)));
+    tokio::pin!(load);
+    tokio::select! {
+        () = entered.notified() => {}
+        entry = &mut load => panic!("load finished before GetTokenizer paused: {}", entry.id),
+    }
+
+    tls_registry.replace_snapshot(HashMap::new(), HashSet::from([pool_ok]));
+    release.notify_one();
+
+    let entry = load.await;
+    server.abort();
+
+    assert_eq!(rendered(&entry), "valid");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_remote_error_mimicking_stale_tls_policy_text_still_deduplicates_rpcs() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = serve(CountingTokenizerEngine {
+        calls: Arc::clone(&calls),
+        error_status: Some(Status::unavailable(STALE_POOL_TLS_POLICY)),
+        ..Default::default()
+    })
+    .await;
+    let (fallback, fallback_calls) = supplier(Some(bundle_rendering("fallback")), None).await;
+    fallback.set_status(WorkerStatus::Pending);
+
+    let workers = WorkerRegistry::new();
+    for rank in 0..2 {
+        let w = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .dp_config(rank, 2)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(w)).unwrap();
+    }
+    workers.register(fallback).unwrap();
+
+    let entry = registered(&app_context(workers), worker_job(None)).await;
+    server.abort();
+
+    assert_eq!(rendered(&entry), "fallback");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+}
+
 fn tekken_json_breaking_jinja_marking() -> String {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -2025,6 +2139,7 @@ async fn under_remote_code_a_transient_template_read_error_does_not_fall_over_to
         expected_api_key: None,
         never_answers: None,
         pause: Some((Arc::clone(&entered), Arc::clone(&release))),
+        error_status: None,
     })
     .await;
     let own: Arc<dyn Worker> = Arc::new(
@@ -2090,6 +2205,7 @@ async fn a_local_upsert_during_a_bundle_fetch_keeps_the_imported_suppliers_own_o
         expected_api_key: None,
         never_answers: None,
         pause: Some((Arc::clone(&entered), Arc::clone(&release))),
+        error_status: None,
     })
     .await;
     let url = format!("grpc://{addr}");
@@ -2281,6 +2397,7 @@ async fn under_remote_code_a_jobs_template_removed_during_fetch_still_ends_its_l
         expected_api_key: None,
         never_answers: None,
         pause: Some((Arc::clone(&entered), Arc::clone(&release))),
+        error_status: None,
     })
     .await;
     let own: Arc<dyn Worker> = Arc::new(
@@ -2318,6 +2435,7 @@ async fn under_remote_code_a_jobs_template_removed_during_fetch_still_ends_its_l
 
 type TokenizerStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
 
+#[derive(Default)]
 struct CountingTokenizerEngine {
     calls: Arc<AtomicUsize>,
     bundle: Option<Arc<StreamBundle>>,
@@ -2325,6 +2443,7 @@ struct CountingTokenizerEngine {
     /// Set for an engine that takes `GetTokenizer`, says so here and never answers.
     never_answers: Option<mpsc::UnboundedSender<()>>,
     pause: Option<(Arc<Notify>, Arc<Notify>)>,
+    error_status: Option<Status>,
 }
 
 #[tonic::async_trait]
@@ -2419,6 +2538,9 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
             entered.notify_one();
             release.notified().await;
         }
+        if let Some(status) = &self.error_status {
+            return Err(status.clone());
+        }
         if let Some(expected) = &self.expected_api_key {
             let expected_header = format!("Bearer {expected}");
             let authorized = request
@@ -2456,6 +2578,7 @@ async fn spawn_tokenizer_engine(
         expected_api_key,
         never_answers: None,
         pause: None,
+        error_status: None,
     })
     .await
 }
@@ -2468,13 +2591,11 @@ async fn serve(
     serve_on_loopback(router).await
 }
 
-/// Three workers take `GetTokenizer` and never answer, ahead of one that serves its bundle.
-/// Each is given up when it has sent nothing for the client's bound, so the fourth is asked
-/// three bounds into the step. Kept for its whole call, each would leave the fourth to be
-/// asked past the step's timeout.
-///
-/// The clock jumps one bound at a time, and only while a worker that never answers is the
-/// one asked: no answer waits on a clock that jumps.
+/// Three workers take `GetTokenizer` and never answer, ahead of one that serves its bundle. Each
+/// is given up after the client's silence bound, so the fourth is asked three bounds into the
+/// step; kept for its whole call, each would push the fourth past the step's timeout. The clock
+/// jumps one bound at a time, and only while a worker that never answers is the one asked: no
+/// answer waits on a clock that jumps.
 #[tokio::test]
 async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
     use WorkerStatus::{Pending, Ready};
@@ -2496,6 +2617,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
             expected_api_key: None,
             never_answers: (status == Ready).then(|| asked.clone()),
             pause: None,
+            error_status: None,
         })
         .await;
         servers.push(server);

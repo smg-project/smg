@@ -16,10 +16,13 @@ use llm_tokenizer::{
     traits::Tokenizer,
 };
 use serde::{Deserialize, Serialize};
-use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
+use smg_grpc_client::{channel, tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
-    identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
+    identity::{
+        basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
+        error::WorkerError,
+    },
     worker::{EngineDial, WorkerStatus},
 };
 use tracing::{debug, error, info, warn};
@@ -324,8 +327,8 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 }
 
 /// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
-/// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
-/// an untrusted registration source.
+/// With remote code enabled, a `ChatTemplateLoadError` or `ChatTemplateMarkingError` skips the
+/// fallback even for an untrusted registration source.
 #[expect(clippy::too_many_arguments, reason = "internal step loader")]
 async fn load_tokenizer(
     app_context: &AppContext,
@@ -722,17 +725,13 @@ impl BundleCache {
                     worker.redacted_url(),
                     runtime
                 );
-                let fetched = with_deadline(deadline, fetch_bundle(worker))
-                    .await?
-                    .map(Arc::new);
-                let cacheable = tls
-                    && is_tls_policy_current(worker)
-                    && fetched
-                        .as_ref()
-                        .err()
-                        .is_none_or(|e| !e.contains(STALE_POOL_TLS_POLICY));
-                self.record(key.clone(), cacheable, fetched.as_ref().ok().cloned(), keep);
-                Some((key, fetched.map_err(Some)))
+                let fetched = with_deadline(deadline, fetch_bundle(worker)).await?;
+                let (cacheable, result) = match fetched {
+                    Ok(bundle) => (true, Ok(Arc::new(bundle))),
+                    Err((failure, policy_refusal)) => (!policy_refusal, Err(failure)),
+                };
+                self.record(key.clone(), cacheable, result.as_ref().ok().cloned(), keep);
+                Some((key, result.map_err(Some)))
             }
         }
     }
@@ -923,7 +922,17 @@ async fn fetch_tokenizer_from_worker(
     ))
 }
 
-async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
+async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, (String, bool)> {
+    let mut policy_refusal = false;
+    fetch_bundle_inner(worker, &mut policy_refusal)
+        .await
+        .map_err(|e| (e, policy_refusal))
+}
+
+async fn fetch_bundle_inner(
+    worker: &dyn Worker,
+    policy_refusal: &mut bool,
+) -> Result<StreamBundle, String> {
     let runtime = worker.metadata().spec.runtime_type;
 
     let backend_client = match get_backend_client(worker).await {
@@ -935,6 +944,10 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
             ));
         }
         Err(e) => {
+            *policy_refusal = matches!(
+                &e,
+                WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+            );
             return Err(format!(
                 "failed to create gRPC client for worker {} (runtime: {runtime}): {e}",
                 worker.redacted_url(),
@@ -943,9 +956,9 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     };
 
     let bundle = backend_client.get_tokenizer().await.map_err(|e| {
-        let is_unimplemented = e
-            .downcast_ref::<tonic::Status>()
-            .is_some_and(|s| s.code() == tonic::Code::Unimplemented);
+        let status = e.downcast_ref::<tonic::Status>();
+        *policy_refusal = status.and_then(channel::policy_refusal).is_some();
+        let is_unimplemented = status.is_some_and(|s| s.code() == tonic::Code::Unimplemented);
         if is_unimplemented {
             debug!(
                 "Worker {} (runtime: {}) does not support GetTokenizer",
