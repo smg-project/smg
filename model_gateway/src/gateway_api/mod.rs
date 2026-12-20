@@ -1,6 +1,5 @@
-//! Building blocks for native Kubernetes Gateway API support.
-//!
-//! Compiled only when the opt-in `gateway-api` Cargo feature is enabled.
+//! Building blocks for native Kubernetes Gateway API support, compiled only with the opt-in
+//! `gateway-api` Cargo feature.
 
 pub mod config;
 pub mod dispatcher;

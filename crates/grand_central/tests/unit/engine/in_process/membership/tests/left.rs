@@ -1,6 +1,3 @@
-//! Model losses belong to an id. A worker can lose a model while another under that id
-//! still names it. If the id itself leaves, its leave covers all models.
-
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -85,7 +82,6 @@ fn a_worker_the_follow_keeps_no_models_of_keeps_no_model_for_its_id() {
     assert_eq!(told(&heard), [("left a model", WorkerId(7))]);
 }
 
-/// Group losses by id. Include the losing worker in the check only if still held under that id.
 #[test]
 fn an_id_left_the_models_no_worker_held_under_it_names() {
     let registry = registry(1);
@@ -141,7 +137,6 @@ fn an_id_left_the_models_no_worker_held_under_it_names() {
     assert!(follow.lost.is_empty(), "the answer empties the list");
 }
 
-/// Both registration and replacement can reach the follow before the prior removal.
 #[test]
 fn the_removal_of_one_of_an_ids_two_workers_tells_the_models_it_alone_named() {
     let registry = registry(0);
@@ -160,7 +155,6 @@ fn the_removal_of_one_of_an_ids_two_workers_tells_the_models_it_alone_named() {
     assert_eq!(told(&heard), [("left a model", id(0))]);
 }
 
-/// The second change triggers the loss, after the join if the id changes second.
 #[test]
 fn a_worker_given_another_id_takes_the_models_it_alone_named_from_the_id_it_leaves() {
     for way in ["the model first", "the id first", "a whole read"] {
@@ -205,7 +199,6 @@ fn a_worker_given_another_id_takes_the_models_it_alone_named_from_the_id_it_leav
     }
 }
 
-/// With state inherited under the same id, a whole read reports losses before standing ids.
 #[test]
 fn a_whole_read_tells_the_models_a_replacement_it_finds_took() {
     let registry = registry(2);
@@ -238,7 +231,6 @@ fn a_whole_read_tells_two_models_a_replacement_took_in_one_word() {
     assert_eq!(words.len(), 3, "one word, then the two ids that stand");
 }
 
-/// Fresh state under the same registry id starts a new life, even if the event was lost.
 #[test]
 fn a_whole_read_tells_a_next_life_of_another_model_a_leave_and_a_join_alone() {
     /// Only whole reads expose changes to `standing`.
@@ -268,7 +260,6 @@ fn a_whole_read_tells_a_next_life_of_another_model_a_leave_and_a_join_alone() {
     assert_eq!(told(&heard), [("left", id(0)), ("joined", id(0))]);
 }
 
-/// For the old object, an event uses its cards when handled. A whole read uses the saved cards.
 #[test]
 fn a_whole_read_judges_a_replacement_by_the_models_named_where_the_worker_was_taken() {
     let cards = |both: bool| {
@@ -323,7 +314,6 @@ fn a_whole_read_tells_a_model_left_once_no_worker_held_under_its_id_names_it() {
     assert_eq!(told(&heard), [("left a model", WorkerId(7))]);
 }
 
-/// Visit order must not affect losses when workers exchange models or both lose one.
 #[test]
 fn a_whole_read_judges_an_ids_workers_as_the_read_leaves_them() {
     let (left, gone) = (("left a model", WorkerId(7)), ("left", WorkerId(7)));
@@ -374,7 +364,6 @@ fn a_whole_read_judges_an_ids_workers_as_the_read_leaves_them() {
     }
 }
 
-/// A host panic can interrupt a read after a record changes but before stages hear the loss.
 #[test]
 fn a_loss_the_follow_kept_is_told_behind_the_next_word_or_read() {
     for read in [false, true] {
@@ -400,7 +389,6 @@ fn a_loss_the_follow_kept_is_told_behind_the_next_word_or_read() {
     }
 }
 
-/// Recheck pending losses against the records at notification time.
 #[test]
 fn a_loss_the_follow_kept_is_told_no_more_once_its_worker_names_the_model_again() {
     let registry = registry(2);
@@ -425,7 +413,6 @@ fn a_loss_the_follow_kept_is_told_no_more_once_its_worker_names_the_model_again(
     assert_eq!(words, [("left models", id(0), 0b010)]);
 }
 
-/// Prefixes are keyed by id and may have gone to the worker that stopped serving the model.
 #[test]
 fn the_records_forget_an_id_where_one_of_its_two_workers_left_a_model() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");

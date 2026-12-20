@@ -1,7 +1,3 @@
-//! `ConfigValidator::validate` checks policy-independent numeric bounds before binding for
-//! CLI, file and language binding inputs. Policy-specific bounds belong in `validate_policy`.
-//! Each row names the configuration field and explains it in the error.
-
 use std::{fmt, ops::RangeInclusive};
 
 use serde::{de, Deserialize, Deserializer};
@@ -27,9 +23,7 @@ pub(super) fn read_answer_wait_ms<'de, D: Deserializer<'de>>(input: D) -> Result
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bound {
-    /// A finite share from 0.0 to 1.0, both included.
     UnitFraction,
-    /// A count or duration of at least one when set.
     AtLeastOneWhenSet,
     /// Minimum count when set. A budget smaller than one unit would round to zero.
     AtLeastWhenSet(u64),
@@ -39,7 +33,6 @@ pub(crate) enum Bound {
 pub(crate) enum Knob {
     /// Widening `f32` to `f64` would change how values like `1.1` print in errors.
     Float(f32),
-    /// Unset keeps the documented default.
     OptionalCount(Option<u64>),
 }
 
@@ -120,7 +113,6 @@ pub(crate) fn rows(config: &RouterConfig) -> [Row; 4] {
     ]
 }
 
-/// Every row holds, or the first that does not as the configuration error.
 pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
     rows(config)
         .into_iter()

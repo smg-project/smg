@@ -1,4 +1,3 @@
-//! A generation keeps the facts from its first successful list build, with one cell per role.
 #![cfg(feature = "in-process")]
 
 use std::{
@@ -111,7 +110,6 @@ impl LendsLists for Asks<'_> {
     }
 }
 
-/// For single workers, the row's vision bit must reach the engine's records in registry order.
 #[test]
 fn each_role_is_lent_in_the_registrys_order_with_its_rows_facts() {
     let replica = Replica::new();
@@ -153,7 +151,6 @@ fn a_decision_over_a_lent_list_names_its_targets_by_their_rows_ids() {
     let first = replica.write(SINGLE_0, Role::Single, false);
     let second = replica.write(SINGLE_1, Role::Single, false);
     assert!(first != WorkerId(0) && second != WorkerId(0));
-    // A worker must be ready for this decision.
     for url in [SINGLE_0, SINGLE_1] {
         let row = replica.objects.read_row_under(url).expect("a row");
         replica
@@ -239,7 +236,6 @@ fn a_replacement_publishes_a_generation_with_the_rows_new_facts() {
     assert_eq!(replica.objects.unstated(), 0);
 }
 
-/// With the same members, another writer's generation needs no intervening holder write.
 #[test]
 fn a_generation_another_writer_published_is_lent_with_the_rows_facts() {
     let replica = Replica::new();
@@ -254,7 +250,6 @@ fn a_generation_another_writer_published_is_lent_with_the_rows_facts() {
     assert_eq!(replica.objects.unstated(), 0);
 }
 
-/// Omitting workers without rows ensures every worker in the lent list has a row id.
 #[test]
 fn a_member_with_no_row_is_left_out_and_counted() {
     let replica = Replica::new();
@@ -285,7 +280,6 @@ fn a_generation_first_asked_once_its_worker_left_is_lent_without_it() {
     assert_eq!(replica.objects.unstated(), 1);
 }
 
-/// A first read after replacement must never pair the old object with its successor's facts.
 #[test]
 fn a_generation_first_asked_once_its_worker_was_replaced_is_lent_without_it() {
     let replica = Replica::new();
@@ -321,7 +315,6 @@ fn asks_that_meet_at_a_generations_first_ask_cut_its_lists_once() {
     assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
 }
 
-/// The builder needs one answer per member. A mismatch must leave the generation free to retry.
 #[test]
 fn facts_of_another_count_than_the_members_are_refused() {
     let replica = Replica::new();
@@ -334,7 +327,6 @@ fn facts_of_another_count_than_the_members_are_refused() {
     assert_eq!(replica.lent(&generation, Role::Single), [(SINGLE_0, true)]);
 }
 
-/// The registry drops a model's generation when its last worker leaves.
 #[test]
 fn a_generation_of_no_member_lends_empty_lists() {
     let replica = Replica::new();
@@ -348,7 +340,6 @@ fn a_generation_of_no_member_lends_empty_lists() {
     assert_eq!(replica.objects.unstated(), 0);
 }
 
-/// A controller fills only unset runtimes with the number it publishes for the runtime and wire.
 #[cfg(feature = "controller")]
 #[test]
 fn a_controllers_holder_lends_its_own_number_for_a_row_that_states_no_runtime() {
@@ -406,13 +397,10 @@ fn a_controllers_holder_lends_its_own_number_for_a_row_that_states_no_runtime() 
         [over_grpc, unnamed, 7],
         "a controller's holder"
     );
-    // Without wire numbering, even a follower lends the row's runtime and ignores the wire number.
     assert_eq!(lent_by(holder(), 0), [0, 0, 7], "in a host's own process");
     assert_eq!(lent_by(holder(), over_grpc), [0, 0, 7], "a following host");
 }
 
-/// On first use the ring spans all roles, excluding workers without rows. The holder reuses
-/// the model's last ring if it still has it.
 #[test]
 fn a_generations_ring_holds_every_roles_workers_under_their_rows_ids() {
     use crate::policies::consistent_hashing::LentRing;
@@ -430,7 +418,6 @@ fn a_generations_ring_holds_every_roles_workers_under_their_rows_ids() {
     let again = replica.objects.ring(&generation, MODEL);
     assert!(ptr::eq(ring, again), "laid once a generation");
 
-    // Walks by id and address must visit the same workers in the same order.
     let walked = |ring: &MembersRing| {
         let (mut ids, mut urls) = (Vec::new(), Vec::new());
         ring.walk_ids(0, &mut |id| {

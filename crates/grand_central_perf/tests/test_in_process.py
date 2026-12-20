@@ -133,6 +133,14 @@ class Workloads(unittest.TestCase):
                 added = len(set(keys)) - len(set(keys[: short + CALLER_WARM]))
                 self.assertEqual(added, long - short)
 
+    def test_planted_strings_are_allocated_after_validation_and_not_while_parsing(self):
+        source = BENCH.with_suffix(".rs").read_text()
+        parse = source.split("fn run() -> Run {", 1)[1].split("\n}\n", 1)[0]
+        main = source.split("fn main() {", 1)[1]
+        first_dispatch = min(main.index(f"{kind}::runs(&run)") for kind in ("pair", "encode"))
+        self.assertNotIn("plant()", parse)
+        self.assertIn("plant();", main[main.index("threads::fits(&run)") : first_dispatch])
+
 
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
 class InProcess(unittest.TestCase):
@@ -393,6 +401,21 @@ class InProcess(unittest.TestCase):
                 self.refuses(
                     "--tenants", "1", "--entry", "place", "--limit", "tenant", "--cell", name
                 )
+
+    def test_planted_strings_leave_a_counted_run_as_it_is_and_a_clock_run_refuses_them(self):
+        for name in ("power_of_two", *CUSTOM_LOOPS):
+            with self.subTest(cell=name):
+                run = self.bench("--planted", "13", "--cell", name)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("planted=13", run.stdout.split())
+                self.assertIn("decisions=2", run.stdout.split())
+        self.refuses("--planted", "13", "--cell", "power_of_two", "--seconds", "1")
+        cleared = self.bench(
+            "--planted", "13", "--planted", "0", "--cell", "power_of_two", "--seconds", "1"
+        )
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+        self.assertIn("seconds=1", cleared.stdout.split())
+        self.assertFalse(any(word.startswith("planted=") for word in cleared.stdout.split()))
 
     def test_pair_decode_later_rejects_unexercised_switches(self):
         for switch, value, extra in [

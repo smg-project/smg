@@ -1,5 +1,3 @@
-//! The cache-aware match ratio histogram a controller exports.
-
 use super::*;
 use crate::{
     service::controller::{
@@ -117,7 +115,6 @@ async fn a_cache_aware_pair_observes_prefill_once_and_ignores_decode_calls() {
     let (targets_first, leases_first) = pair_of(&first);
     assert_ratios(&bed.counts, &[0.0]);
 
-    // A later decode call on the pair's lease adds no observation.
     let lease = leases_first[0].0;
     assert!(bed.store.dispatched(
         GATEWAY,
@@ -129,7 +126,6 @@ async fn a_cache_aware_pair_observes_prefill_once_and_ignores_decode_calls() {
     assert!(matches!(outcome(&decode_call_answer), Outcome::Pick(_)));
     assert_ratios(&bed.counts, &[0.0]);
 
-    // Repeating the same prompt hits the prefill holder and records one more observation (1.0).
     let second = bed.ask(hashed_pair(3, 101, false)).await;
     let (targets_second, _) = pair_of(&second);
     assert_eq!(targets_second[0].0, targets_first[0].0);

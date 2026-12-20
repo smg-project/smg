@@ -10,8 +10,6 @@ fn load(dp_rank: i32, running: i32, waiting: i32, usage: f64) -> SchedulerLoadSn
     }
 }
 
-/// Used tokens are the usage ratio over the capacity, rounded; the sums
-/// saturate; the proto range bounds the figure.
 #[test]
 fn a_ranks_figures_follow_the_snapshot_and_the_capacity() {
     let figures = RankFigures::of(&load(2, 3, 4, 0.25), 1_000);
@@ -39,15 +37,12 @@ fn a_ranks_figures_follow_the_snapshot_and_the_capacity() {
     assert_eq!(RankFigures::of(&load(0, 0, 0, 0.5), 0).used_tokens, 0);
 }
 
-/// A zero-filled report numbers its ranks from zero.
 #[test]
 fn rank_ids_count_from_zero() {
     assert_eq!(rank_ids(3).collect::<Vec<_>>(), vec![0, 1, 2]);
     assert_eq!(rank_ids(0).count(), 0);
 }
 
-/// The ranks a report zero-fills are the connected ones without an
-/// entry, whichever reported first; none past the count.
 #[test]
 fn the_unreported_ranks_are_the_connected_ones_without_an_entry() {
     assert_eq!(unreported_ranks(3, &[]).collect::<Vec<_>>(), vec![0, 1, 2]);
@@ -55,12 +50,8 @@ fn the_unreported_ranks_are_the_connected_ones_without_an_entry() {
     assert_eq!(unreported_ranks(1, &[0, 7]).count(), 0);
 }
 
-/// The entries are the asked ranks of the snapshot plus a zero-filled one
-/// per silent connected rank, sorted by rank; the aggregate counts the
-/// zero-filled ranks as idle.
 #[test]
 fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_all() {
-    // Rank 2 reported before rank 0; rank 1 connected but silent.
     let snapshot = vec![load(2, 3, 1, 0.5), load(0, 1, 0, 0.25)];
     let (entries, aggregate) = rank_entries(
         snapshot.clone(),
@@ -90,22 +81,18 @@ fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_al
         "{}",
         aggregate.avg_usage
     );
-    // Asking for one rank keeps that rank's entry alone, reported or zero-filled.
     let (one, _) = rank_entries(snapshot.clone(), 1000, 3, Some(2), |_, f| f.dp_rank, |r| -r);
     assert_eq!(one, vec![2]);
     let (silent, _) = rank_entries(snapshot, 1000, 3, Some(1), |_, f| f.dp_rank, |r| -r);
     assert_eq!(silent, vec![-1]);
 }
 
-/// The mean of a per-rank figure over the entries built; zero with none.
 #[test]
 fn the_mean_of_a_figure_over_the_entries_is_zero_with_none() {
     assert_eq!(mean(std::iter::empty()), 0.0);
     assert_eq!(mean([1.0, 2.0, 6.0].into_iter()), 3.0);
 }
 
-/// The aggregate sums the ranks (saturating) and averages their usage;
-/// with no rank every figure is zero.
 #[test]
 fn the_aggregate_sums_the_ranks_and_averages_their_usage() {
     let aggregate = Aggregate::of([
@@ -146,10 +133,6 @@ fn the_aggregate_sums_the_ranks_and_averages_their_usage() {
     assert_eq!(empty.avg_usage, 0.0);
 }
 
-/// One rank read alone is that rank's entry of the full answer: a
-/// reported rank from its snapshot, a connected rank without a report
-/// zero-filled, a rank past the connected ones absent, `None` naming
-/// rank 0.
 #[test]
 fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
     let snapshot = vec![load(0, 1, 2, 0.5), load(2, 3, 4, 0.25)];
@@ -206,7 +189,6 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
         "placeholder rank 0 beside a non-zero lone engine must not be verified"
     );
 
-    // Atomic single-lookup status distinguishes reported ranks from placeholders.
     let snapshot = [load(1, 2, 0, 0.4)];
     let lookup = |index: u32| {
         snapshot
