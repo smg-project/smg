@@ -392,8 +392,7 @@ impl Layout {
         self.pixels(raw, source_w, source_h, filter)
     }
 
-    /// `(x, y)` per patch in reading order into `positions`, `-1` for the
-    /// padding after them.
+    #[cfg(test)]
     fn write_positions(&self, positions: &mut [i64]) {
         let real = self.num_patches() * 2;
         for (index, position) in positions[..real]
@@ -407,6 +406,47 @@ impl Layout {
         }
         positions[real..].fill(-1);
     }
+
+    /// Appends `(x, y)` for active patches and `-1` padding for `max_patches`.
+    #[inline(never)]
+    fn extend_positions(&self, positions: &mut Vec<i64>, max_patches: usize) {
+        let mut row = [0_i64; 128];
+        for y in 0..self.grid_h {
+            let yi = y as i64;
+            let mut x = 0;
+            while x < self.grid_w {
+                let chunk = (self.grid_w - x).min(64);
+                for (i, pair) in row[..chunk * 2]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    pair[0] = (x + i) as i64;
+                    pair[1] = yi;
+                }
+                positions.extend_from_slice(&row[..chunk * 2]);
+                x += chunk;
+            }
+        }
+        const PAD: [i64; 64] = [-1; 64];
+        let mut rem = (max_patches - self.num_patches()) * 2;
+        while rem >= PAD.len() {
+            positions.extend_from_slice(&PAD);
+            rem -= PAD.len();
+        }
+        if rem > 0 {
+            positions.extend_from_slice(&PAD[..rem]);
+        }
+    }
+}
+
+/// Reserves `len` `i64` slots without `alloc_zeroed` so jemalloc reuses dirty pages.
+#[inline(never)]
+fn reserve_positions(len: usize) -> Result<Vec<i64>, TransformError> {
+    let mut positions = Vec::new();
+    positions.try_reserve_exact(len).map_err(refused)?;
+    Ok(positions)
 }
 
 /// Byte size of one default 16x16 RGB patch gathered on the stack before vector conversion.
@@ -609,7 +649,7 @@ fn encode_wire<F: RgbSource, W: StripWriter>(
     pixels: &Pixels,
     writer: &W,
     band: &mut [u8],
-    positions: &mut [i64],
+    positions: &mut Vec<i64>,
 ) -> Result<usize, TransformError> {
     let (source_w, source_h) = frame.dimensions();
     let (source_w, source_h) = (source_w as usize, source_h as usize);
@@ -633,7 +673,7 @@ fn encode_wire<F: RgbSource, W: StripWriter>(
         }
     }
     band[written..].fill(0);
-    layout.write_positions(positions);
+    layout.extend_positions(positions, params.max_patches());
     Ok(layout.num_patches() / (params.pool * params.pool))
 }
 
@@ -710,16 +750,11 @@ fn stack<F: RgbSource>(
     // Release resize kernels and writer tables before allocating `positions` to keep peak live
     // bytes below the per-frame resize peak.
     drop(encoder);
-    let mut positions = Vec::new();
-    positions.try_reserve_exact(pos_len).map_err(refused)?;
-    positions.resize(pos_len, 0);
+    let mut positions = reserve_positions(pos_len)?;
     let pool_area = params.pool * params.pool;
     let mut tokens = Vec::with_capacity(count);
-    for (layout, pos) in layouts
-        .iter()
-        .zip(positions.chunks_exact_mut(pos_per_frame))
-    {
-        layout.write_positions(pos);
+    for layout in &layouts {
+        layout.extend_positions(&mut positions, max_patches);
         tokens.push(layout.num_patches() / pool_area);
     }
     let tensor = Array3::from_shape_vec((count, max_patches, patch_pixels), values)
@@ -855,23 +890,29 @@ impl Gemma4Processor {
         let wire_len = band_bytes
             .checked_mul(images.len())
             .ok_or_else(|| TransformError::ReserveRefused("Gemma 4 wire size overflow".into()))?;
+        let pos_len = max_patches
+            .checked_mul(2)
+            .and_then(|per| per.checked_mul(images.len()))
+            .ok_or_else(|| TransformError::ReserveRefused("Gemma 4 wire size overflow".into()))?;
         // A pooled buffer: its bytes are a previous request's until the bands
         // below, padding included, are written.
         let mut wire = buffer_pool::try_take(wire_len).map_err(refused)?;
-        let mut positions = vec![0_i64; images.len() * max_patches * 2];
+        let mut positions = match reserve_positions(pos_len) {
+            Ok(positions) => positions,
+            Err(error) => {
+                buffer_pool::recycle(wire);
+                return Err(error);
+            }
+        };
         let mut tokens = Vec::with_capacity(images.len());
-        for ((image, band), positions) in images
-            .iter()
-            .zip(wire.chunks_exact_mut(band_bytes))
-            .zip(positions.chunks_exact_mut(max_patches * 2))
-        {
+        for (image, band) in images.iter().zip(wire.chunks_exact_mut(band_bytes)) {
             tokens.push(encode_wire(
                 *image,
                 params,
                 &self.pixels,
                 writer,
                 band,
-                positions,
+                &mut positions,
             )?);
         }
         let encoder_input = EncoderInput::wire(
@@ -1175,6 +1216,65 @@ mod tests {
     }
 
     #[test]
+    fn reserve_and_extend_positions_match_zeroed_reference_across_shapes() {
+        let reference = |grid_w: usize, grid_h: usize, max_patches: usize| -> Vec<i64> {
+            let mut want = vec![0_i64; max_patches * 2];
+            let real = grid_w * grid_h;
+            for i in 0..real {
+                want[2 * i] = (i % grid_w) as i64;
+                want[2 * i + 1] = (i / grid_w) as i64;
+            }
+            for slot in &mut want[real * 2..] {
+                *slot = -1;
+            }
+            want
+        };
+        let check = |grid_w: usize, grid_h: usize, max_patches: usize| {
+            let layout = Layout {
+                width: grid_w * 16,
+                height: grid_h * 16,
+                grid_w,
+                grid_h,
+            };
+            let len = max_patches * 2;
+            let want = reference(grid_w, grid_h, max_patches);
+            let mut got = reserve_positions(len).expect("valid position budget");
+            layout.extend_positions(&mut got, max_patches);
+            assert_eq!(got.capacity(), len, "exact reservation for {len}");
+            assert_eq!(got.len(), len);
+            assert_eq!(got, want, "grid={grid_w}x{grid_h} max={max_patches}");
+        };
+        // Full-budget (0 padding), 1-patch padding, odd/even grids, and default budgets.
+        for (gw, gh, max_p) in [
+            (1, 1, 1),
+            (1, 1, 2),
+            (3, 5, 15),
+            (3, 5, 16),
+            (16, 16, 256),
+            (32, 32, 2520),
+            (48, 48, 2520),
+            (56, 45, 2520),
+            (70, 1, 70),
+            (14, 10, 140),
+            (28, 10, 280),
+            (28, 20, 560),
+            (35, 32, 1120),
+        ] {
+            check(gw, gh, max_p);
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..100_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let gw = (state as usize % 8) + 1;
+            let gh = ((state >> 8) as usize % 8) + 1;
+            let pad = (state >> 16) as usize % 17;
+            check(gw, gh, gw * gh + pad);
+        }
+    }
+
+    #[test]
     fn batches_stack_images_of_different_sizes() {
         let images = [solid(64, 64, [1, 2, 3]), solid(1920, 1080, [4, 5, 6])];
         let out = Gemma4Processor::from_config_for(&image_config(), Modality::Image)
@@ -1342,6 +1442,62 @@ mod tests {
     }
 
     #[test]
+    fn wire_and_two_pass_positions_match_across_image_sizes_and_batch_counts() {
+        let full_cfg: PreProcessorConfig = serde_json::from_value(serde_json::json!({
+            "patch_size": 16,
+            "pooling_kernel_size": 1,
+            "max_soft_tokens": 70,
+            "do_resize": false,
+        }))
+        .unwrap();
+        let full_proc = Gemma4Processor::from_config_for(&full_cfg, Modality::Image).unwrap();
+        let full_img = gradient(160, 112, 11);
+        let partial_proc =
+            Gemma4Processor::from_config_for(&image_config(), Modality::Image).unwrap();
+        let imgs = [
+            gradient(96, 48, 2),
+            gradient(640, 480, 4),
+            gradient(1920, 1080, 6),
+        ];
+        let cases: Vec<(&Gemma4Processor, Vec<&DynamicImage>, bool)> = vec![
+            (&full_proc, vec![&full_img], false),
+            (&partial_proc, vec![&imgs[0]], true),
+            (&partial_proc, vec![&imgs[0], &imgs[1], &imgs[2]], true),
+        ];
+        for (proc, refs, has_padding) in cases {
+            let base = proc.preprocess(&refs).expect("two-pass base must succeed");
+            let ModelSpecificValue::IntTensor {
+                data: want_data,
+                shape: want_shape,
+            } = &base.model_specific["pixel_position_ids"]
+            else {
+                panic!("pixel_position_ids must be IntTensor");
+            };
+            assert_eq!(want_data.contains(&-1), has_padding);
+            assert!(want_data.iter().any(|&v| v > 0));
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                let wire = proc
+                    .preprocess_wire(&refs, dtype)
+                    .expect("wire road available")
+                    .expect("wire must succeed");
+                let ModelSpecificValue::IntTensor {
+                    data: got_data,
+                    shape: got_shape,
+                } = &wire.model_specific["pixel_position_ids"]
+                else {
+                    panic!("wire pixel_position_ids must be IntTensor");
+                };
+                assert_eq!(got_shape, want_shape, "{dtype}");
+                assert_eq!(got_data, want_data, "{dtype}");
+            }
+        }
+    }
+
+    #[test]
     fn the_wire_is_refused_where_the_two_pass_path_is_the_form() {
         let processor = Gemma4Processor::from_config_for(&image_config(), Modality::Image).unwrap();
         let image = gradient(64, 64, 1);
@@ -1424,6 +1580,20 @@ mod tests {
             Err(TransformError::ShapeError(message))
                 if message == "Gemma 4 patch output size overflow"
         ));
+    }
+
+    #[test]
+    fn reserve_positions_refuses_impossible_reservation() {
+        for bad_len in [usize::MAX / size_of::<i64>() + 1, isize::MAX as usize] {
+            let err = reserve_positions(bad_len).expect_err("impossible reservation must fail");
+            assert!(
+                matches!(&err, TransformError::ReserveRefused(msg)
+                    if msg
+                        .strip_prefix("cannot reserve Gemma 4 patch output: ")
+                        .is_some_and(|cause| !cause.is_empty())),
+                "len={bad_len}: {err:?}"
+            );
+        }
     }
 
     /// Reused scratch storage filled with NaN is overwritten completely, padding included.
