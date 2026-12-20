@@ -18,7 +18,7 @@ use smg_worker::{
         basic::{try_http_client, RuntimeType, Worker},
         endpoint::Endpoint,
     },
-    registry::RoutingPool,
+    registry::{Generation, RoutingPool},
 };
 use tokio::sync::OnceCell;
 
@@ -195,17 +195,25 @@ impl<'a> WorkerSelector<'a> {
         );
 
         let auth = extract_auth_header(req.router.as_ref().and(req.headers), None);
-        // Only a worker that passes the request's other filters can leave its miss
-        // unconfirmed. The others are asked too: their lists serve later requests.
-        let in_scope = || -> (Vec<_>, Vec<_>) {
-            let mut workers = self.external_model_workers(req.router.as_ref());
-            workers.sort_unstable_by_key(|worker| Arc::as_ptr(worker).cast::<()>());
-            workers.into_iter().partition(|worker| {
-                Self::matches_worker_filters(worker, req)
-                    && (!req.require_realtime_capable || worker.is_realtime_capable())
-            })
+        // Only eligible workers leave a miss unconfirmed; card refreshes keep the same members Arc.
+        let fleet = self.registry.global_generation();
+        let router = req.router.as_ref();
+        let in_scope = |w: &Arc<dyn Worker>| router.is_none_or(|r| r.takes(w.default_provider()));
+        let eligible = |w: &Arc<dyn Worker>| {
+            Self::matches_worker_filters(w, req)
+                && (!req.require_realtime_capable || w.is_realtime_capable())
         };
-        let (could_serve, others) = in_scope();
+        let (mut could_serve, mut others, mut saw_unhealthy) = (Vec::new(), Vec::new(), false);
+        for w in fleet.pool(RoutingPool::External).iter() {
+            if in_scope(w) {
+                match (eligible(w), w.is_healthy()) {
+                    (true, true) => could_serve.push(Arc::clone(w)),
+                    (false, true) => others.push(Arc::clone(w)),
+                    (true, false) => saw_unhealthy = true,
+                    (false, false) => {}
+                }
+            }
+        }
         let (complete, _) = tokio::join!(
             self.refresh_external_models(&could_serve, auth.as_ref()),
             self.refresh_external_models(&others, auth.as_ref()),
@@ -220,7 +228,20 @@ impl<'a> WorkerSelector<'a> {
                         req.model_id
                     ),
                 )
-            } else if complete && same_workers(&could_serve, &in_scope().0) {
+            } else if complete && {
+                let after = self.registry.global_generation();
+                (!saw_unhealthy && Arc::ptr_eq(fleet.members(), after.members())) || {
+                    let mut now: Vec<_> = after
+                        .pool(RoutingPool::External)
+                        .iter()
+                        .filter(|w| in_scope(w) && eligible(w) && w.is_healthy())
+                        .cloned()
+                        .collect();
+                    could_serve.sort_unstable_by_key(|w| Arc::as_ptr(w).cast::<()>());
+                    now.sort_unstable_by_key(|w| Arc::as_ptr(w).cast::<()>());
+                    same_workers(&could_serve, &now)
+                }
+            } {
                 error::model_not_found(req.model_id)
             } else {
                 model_inventory_unavailable()
@@ -1887,6 +1908,256 @@ mod tests {
         use axum::{http::StatusCode, routing::get};
 
         let refusal = realtime_miss_behind(get(|| async { StatusCode::UNAUTHORIZED }), true).await;
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_miss_after_a_card_refresh_keeps_one_member_list_and_skips_the_second_walk()
+    {
+        use std::{
+            any::Any,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use async_trait::async_trait;
+        use axum::{routing::get, Json};
+        use smg_worker::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{BasicWorker, ConnectionMode, WorkerMetadata},
+                error::WorkerResult,
+            },
+            worker::WorkerStatus,
+        };
+
+        #[derive(Debug)]
+        struct CountingRealtimeWorker(BasicWorker, Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Worker for CountingRealtimeWorker {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.0.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.0.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.0.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.0.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.0.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.0.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.0.load()
+            }
+            fn increment_load(&self) {
+                self.0.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.0.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.0.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.0.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.0.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.0.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.0.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.0.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.0.metadata()
+            }
+            fn is_realtime_capable(&self) -> bool {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.is_realtime_capable()
+            }
+            fn is_available(&self) -> bool {
+                self.0.is_available()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.0.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.0.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.0.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.0.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.0.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.0.http_client_handle_if_initialized()
+            }
+            fn supports_model(&self, model_id: &str) -> bool {
+                self.0.supports_model(model_id)
+            }
+            fn models(&self) -> Vec<ModelCard> {
+                self.0.models()
+            }
+            fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+                self.0.any_model(pred)
+            }
+            fn set_models(&self, models: Vec<ModelCard>) {
+                self.0.set_models(models);
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.0.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.0.engine_connection().await
+            }
+        }
+
+        let app = axum::Router::new().route(
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"data": [{"id": "listed-model"}]})) }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+        let checks = Arc::new(AtomicUsize::new(0));
+        let worker = BasicWorkerBuilder::new(format!("http://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("declared-model"))
+            .label("realtime", "true")
+            .health_config(no_health_check())
+            .build();
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::new(CountingRealtimeWorker(
+                worker,
+                Arc::clone(&checks),
+            )))
+            .expect("register worker");
+
+        let before = registry.global_generation();
+        let refusal = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "missing-model",
+                worker_type: Some(WorkerType::Regular),
+                connection_mode: Some(ConnectionMode::Http),
+                require_realtime_capable: true,
+                ..Default::default()
+            })
+            .await
+            .expect_err("no worker lists the model");
+        let after = registry.global_generation();
+        server.abort();
+
+        assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(Arc::ptr_eq(before.members(), after.members()));
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_miss_behind_an_unrelated_worker_joining_during_refresh_answers_model_not_found() {
+        use axum::{routing::get, Json};
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let listing = {
+            let registry = Arc::clone(&registry);
+            move || {
+                let joined = BasicWorkerBuilder::new("http://127.0.0.1:19991")
+                    .worker_type(WorkerType::Regular)
+                    .model(ModelCard::new("local-model"))
+                    .health_config(no_health_check())
+                    .build();
+                registry.register(Arc::new(joined));
+                std::future::ready(Json(serde_json::json!({"data": [{"id": "listed-model"}]})))
+            }
+        };
+        let app = axum::Router::new().route("/v1/models", get(listing));
+        let (addr, server) = spawn_stub_server(app).await;
+        registry
+            .register(provider_worker(
+                &format!("http://{addr}"),
+                "openai",
+                "declared-model",
+            ))
+            .expect("register external worker");
+
+        let before = registry.global_generation();
+        let refusal = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "missing-model",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("no worker lists the model");
+        let after = registry.global_generation();
+        server.abort();
+
+        assert!(!Arc::ptr_eq(before.members(), after.members()));
+        assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
+    }
+
+    #[tokio::test]
+    async fn a_miss_behind_an_eligible_worker_becoming_healthy_during_refresh_answers_inventory_unavailable(
+    ) {
+        use axum::{routing::get, Json};
+        use smg_worker::worker::WorkerStatus;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let second = provider_worker("http://127.0.0.1:19992", "openai", "other-model");
+        let second_id = registry.register(second).expect("register second worker");
+        registry.transition_status(&second_id, WorkerStatus::NotReady);
+
+        let listing = {
+            let registry = Arc::clone(&registry);
+            let second_id = second_id.clone();
+            move || {
+                registry.transition_status(&second_id, WorkerStatus::Ready);
+                std::future::ready(Json(serde_json::json!({"data": [{"id": "listed-model"}]})))
+            }
+        };
+        let app = axum::Router::new().route("/v1/models", get(listing));
+        let (addr, server) = spawn_stub_server(app).await;
+        registry
+            .register(provider_worker(
+                &format!("http://{addr}"),
+                "openai",
+                "declared-model",
+            ))
+            .expect("register first worker");
+
+        let before = registry.global_generation();
+        let refusal = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "missing-model",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("no worker lists the model");
+        let after = registry.global_generation();
+        server.abort();
+
+        assert!(Arc::ptr_eq(before.members(), after.members()));
         assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
     }
 
