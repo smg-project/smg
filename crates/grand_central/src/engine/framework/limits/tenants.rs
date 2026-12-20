@@ -235,12 +235,12 @@ impl<const N: usize> Tenants<N> {
 
     /// Return places under the shard's lock so a concurrent install cannot replace `held` before
     /// the debit.
-    pub(super) fn sweep(&self, budget: &Budget, now: u64) {
+    pub(super) fn sweep<'a>(&self, budget: impl Fn(u64) -> &'a Budget, now: u64) {
         for shard in &self.shards {
             let mut shard = shard.0.lock();
             let counters = &mut shard.counters;
             let held = counters.len();
-            counters.retain(|_, counter| !counter.filled(budget, now));
+            counters.retain(|tenant, counter| !counter.filled(budget(*tenant), now));
             let dropped = held - counters.len();
             if dropped != 0 && counters.len().saturating_mul(4) <= counters.capacity() {
                 counters.shrink_to_fit();

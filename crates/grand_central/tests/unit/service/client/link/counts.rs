@@ -2,6 +2,7 @@
 //! Below the floor the count is ignored. Zero preserves the last count, even in a new term.
 
 use super::*;
+use crate::service::proto::{HashingPush, ModelHashing};
 
 type Ends = (
     mpsc::UnboundedSender<Result<ControllerFrame, Status>>,
@@ -51,6 +52,23 @@ async fn the_link_keeps_the_count_of_gateways_that_a_frame_stated_last() {
     assert_eq!(kept(&link), 4);
     peer.counting(WELCOME_TERM + 2, 2, None);
     assert_eq!(next(&mut counts).await, 2);
+}
+
+/// This build's link holds no reader of the block sizes that a controller tells.
+#[tokio::test]
+async fn a_frame_that_tells_block_sizes_is_read_by_its_term_and_its_count_alone() {
+    let peer = Peer::patient(1);
+    let mut counts = peer.link.gateways();
+    let models = vec![ModelHashing {
+        model: "model-a".to_owned(),
+        block_size: 256,
+        ..Default::default()
+    }];
+    let push = controller_frame::Frame::Hashing(HashingPush { models });
+    peer.counting(WELCOME_TERM + 1, 3, Some(push));
+    assert_eq!(next(&mut counts).await, 3);
+    assert_eq!(peer.link.term_floor(), WELCOME_TERM + 1);
+    assert!(peer.link.ended().is_none(), "the session stands");
 }
 
 /// Hold both senders to keep the session streams open.

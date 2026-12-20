@@ -36,6 +36,7 @@ mod amount;
 mod drawn;
 mod enforced;
 mod kinds;
+mod named;
 mod narrowed;
 mod refusal_block;
 mod tenants;
