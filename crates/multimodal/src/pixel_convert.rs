@@ -5187,7 +5187,13 @@ pub(crate) mod tests {
             ("q3_new", &q3_new as &dyn VisionPreProcessor),
             ("q3_def", &q3_def),
         ] {
-            let want = f16_oracle(&proc.preprocess(&[&img]).unwrap().encoder_input);
+            let two_pass = proc.preprocess(&[&img]).unwrap().encoder_input;
+            let want = f16_oracle(&two_pass);
+            assert_eq!(
+                two_pass.write_as(EncoderDtype::Float16),
+                want,
+                "{name} two-pass write_as"
+            );
             let got = proc
                 .preprocess_wire(&[&img], EncoderDtype::Float16)
                 .unwrap()
@@ -5237,7 +5243,13 @@ pub(crate) mod tests {
             assert_eq!(got_bf16, want_bf16, "{name} bf16 bytes");
             assert_eq!(f16_formula_probe::count() - b_bf16, 0, "{name} bf16 hits");
 
-            let want_f16 = f16_oracle(&proc.preprocess(&[&img]).unwrap().encoder_input);
+            let two_pass_f16 = proc.preprocess(&[&img]).unwrap().encoder_input;
+            let want_f16 = f16_oracle(&two_pass_f16);
+            assert_eq!(
+                two_pass_f16.write_as(EncoderDtype::Float16),
+                want_f16,
+                "{name} two-pass f16 write_as"
+            );
             for rep in 0..2 {
                 let b0 = f16_formula_probe::count();
                 let got = proc

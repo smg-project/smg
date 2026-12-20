@@ -3040,19 +3040,10 @@ mod wire_tests {
                     EncoderDtype::Float16,
                     EncoderDtype::Float32,
                 ] {
-                    let f16_before = f16_formula_probe::count();
-                    let wire = on_caller(|| {
-                        processor
-                            .preprocess_wire(&images, dtype)
-                            .expect("the Qwen base writes wires")
-                            .unwrap()
-                    });
-                    if dtype == EncoderDtype::Float16 && f16c_kernel_runs() {
-                        assert!(
-                            f16_formula_probe::count() > f16_before,
-                            "Float16 one-pass wire must run F16Formula"
-                        );
-                    }
+                    let wire = processor
+                        .preprocess_wire(&images, dtype)
+                        .expect("the Qwen base writes wires")
+                        .unwrap();
                     assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
                     assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
                     assert_eq!(wire.item_sizes, two_pass.item_sizes);
@@ -3062,7 +3053,13 @@ mod wire_tests {
                         "model-specific keys"
                     );
                     let want = if dtype == EncoderDtype::Float16 {
-                        f16_oracle(&two_pass.encoder_input)
+                        let oracle = f16_oracle(&two_pass.encoder_input);
+                        assert!(
+                            two_pass.encoder_input.write_as(dtype) == oracle,
+                            "{dtype} two-pass write_as differs for a batch of {}",
+                            images.len()
+                        );
+                        oracle
                     } else {
                         two_pass.encoder_input.write_as(dtype)
                     };
@@ -3073,6 +3070,19 @@ mod wire_tests {
                     );
                     assert!(
                         matches!(wire.encoder_input, EncoderInput::Wire { dtype: d, .. } if d == dtype)
+                    );
+                }
+                if f16c_kernel_runs() {
+                    let f16_before = f16_formula_probe::count();
+                    let _ = on_caller(|| {
+                        processor
+                            .preprocess_wire(&images, EncoderDtype::Float16)
+                            .expect("the Qwen base writes wires")
+                            .unwrap()
+                    });
+                    assert!(
+                        f16_formula_probe::count() > f16_before,
+                        "Float16 one-pass wire must run F16Formula"
                     );
                 }
                 assert!(processor
@@ -3547,7 +3557,12 @@ mod layout_tests {
                 EncoderDtype::Float32,
             ] {
                 let want = if dtype == EncoderDtype::Float16 {
-                    f16_oracle(&expected_floats.encoder_input)
+                    let oracle = f16_oracle(&expected_floats.encoder_input);
+                    assert!(
+                        expected_floats.encoder_input.write_as(dtype) == oracle,
+                        "{dtype} two-pass write_as differs"
+                    );
+                    oracle
                 } else {
                     expected_floats.encoder_input.write_as(dtype)
                 };

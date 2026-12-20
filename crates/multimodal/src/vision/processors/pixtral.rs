@@ -1268,7 +1268,13 @@ mod tests {
                         "{label} ({dtype}): model_specific"
                     );
                     let expected = if dtype == EncoderDtype::Float16 {
-                        f16_oracle(&two_pass.encoder_input)
+                        let oracle = f16_oracle(&two_pass.encoder_input);
+                        assert_eq!(
+                            two_pass.encoder_input.write_as(dtype),
+                            oracle,
+                            "{label} ({dtype}): two-pass write_as"
+                        );
+                        oracle
                     } else {
                         two_pass.encoder_input.write_as(dtype)
                     };
@@ -1488,7 +1494,13 @@ mod tests {
                 let img = lcg_rgb_image(w, h, w ^ h);
                 let two_pass_input = unit_proc.preprocess(&[&img]).unwrap().encoder_input;
                 let expected = if dtype == EncoderDtype::Float16 {
-                    f16_oracle(&two_pass_input)
+                    let oracle = f16_oracle(&two_pass_input);
+                    assert_eq!(
+                        two_pass_input.write_as(dtype),
+                        oracle,
+                        "{dtype} {w}x{h} two-pass write_as"
+                    );
+                    oracle
                 } else {
                     two_pass_input.write_as(dtype)
                 };
@@ -1608,7 +1620,13 @@ mod tests {
                 let img = lcg_rgb_image(pixels as u32, 1, pixels as u32 ^ 0x55);
                 let two_pass_input = unit_proc.preprocess(&[&img]).unwrap().encoder_input;
                 let expected = if dtype == EncoderDtype::Float16 {
-                    f16_oracle(&two_pass_input)
+                    let oracle = f16_oracle(&two_pass_input);
+                    assert_eq!(
+                        two_pass_input.write_as(dtype),
+                        oracle,
+                        "{pixels}x1 ({dtype}) two-pass write_as"
+                    );
+                    oracle
                 } else {
                     two_pass_input.write_as(dtype)
                 };
