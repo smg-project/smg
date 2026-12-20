@@ -288,7 +288,7 @@ async fn subscribe_with_deadline(
 pub(super) struct Rounds;
 
 impl Rounds {
-    async fn remove_from_sink<S>(sink: Arc<S>, id: S::Id, worker_url: &str)
+    async fn remove_from_sink<S>(sink: Arc<S>, id: S::Id, worker_url: &str) -> usize
     where
         S: KvEventSink + 'static,
     {
@@ -297,20 +297,24 @@ impl Rounds {
                 worker_url = %Endpoint::redacted_str(worker_url),
                 "Index cleanup semaphore closed"
             );
-            return;
+            return 0;
         };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            sink.removed(id);
+            sink.removed_count(id)
         })
         .await;
 
-        if let Err(error) = result {
-            error!(
-                worker_url = %Endpoint::redacted_str(worker_url),
-                %error,
-                "Index worker cleanup task failed"
-            );
+        match result {
+            Ok(released) => released,
+            Err(error) => {
+                error!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    %error,
+                    "Index worker cleanup task failed"
+                );
+                0
+            }
         }
     }
 
@@ -336,7 +340,7 @@ impl Rounds {
         shutdown_rx: &mut oneshot::Receiver<()>,
         load_sink: Option<Weak<dyn PushedLoadSink>>,
         backoff: &mut Backoff,
-        freed: impl FnOnce(),
+        freed: impl FnOnce(usize),
     ) -> bool
     where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
@@ -371,8 +375,8 @@ impl Rounds {
         .await;
         let events = feed.is_some();
         if let Some((sink, id)) = feed {
-            Self::remove_from_sink(sink, id, &worker_url).await;
-            freed();
+            let released = Self::remove_from_sink(sink, id, &worker_url).await;
+            freed(released);
         }
         let end = match ended {
             Ok(end) => end,
@@ -1069,7 +1073,7 @@ mod tests {
                 &mut leaving,
                 None,
                 &mut backoff,
-                || {},
+                |_| {},
             )
             .await;
         });
@@ -1748,7 +1752,7 @@ mod tests {
                 &mut leaving,
                 None,
                 &mut backoff,
-                || {},
+                |_| {},
             )
             .await;
         });

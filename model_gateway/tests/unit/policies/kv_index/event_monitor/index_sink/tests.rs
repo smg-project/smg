@@ -1719,3 +1719,118 @@ fn superseded_shared_open_falls_back_to_standalone_row() {
         }
     });
 }
+
+#[test]
+fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() {
+    let index = Arc::new(KvIndex::chain());
+    // Fill 1022 of 1024 worker IDs, leaving space for only carrier rank 0 + rank 1.
+    let mut fillers = Vec::new();
+    for i in 0..1022 {
+        let url = format!("grpc://filler-{i}:9000");
+        let id = index.intern_worker(&url).expect("within cap");
+        fillers.push((url, id));
+    }
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let engine = "grpc://cap-engine:9000";
+    let urls: Vec<_> = (0..4).map(|r| format!("{engine}@{r}")).collect();
+
+    let pending = sink.prepare_engine(engine);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(1)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Attached
+    );
+    let row = sink
+        .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(pending))
+        .expect("carrier takes slot 1023, rank 1 takes slot 1024");
+    assert!(index.worker_id(&urls[0]).is_some());
+    assert!(index.worker_id(&urls[1]).is_some());
+    assert!(index.worker_id(&urls[2]).is_none());
+    assert_eq!(
+        sink.take_refused_members(engine),
+        vec![urls[2].clone()],
+        "queued member hitting WorkerIdExhausted is reported"
+    );
+    assert!(sink.take_refused_members(engine).is_empty());
+
+    // Removing an unattached/refused member releases 0 IDs and clears any pending refusal.
+    assert_eq!(sink.remove_member_count(engine, &urls[2]), 0);
+
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[3], Some(3)),
+        MemberEnroll::Full,
+        "live join on full index returns Full"
+    );
+    // Admit a batch for rank 2 before freeing capacity so rank 2 needs resync when retried.
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 2_000, Some(2))),
+        BatchOutcome::Applied
+    );
+    index.remove_worker(fillers[0].1, Default::default());
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Resync,
+        "retry succeeds with Resync after batches passed"
+    );
+    index.remove_worker(fillers[1].1, Default::default());
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[3], Some(3)),
+        MemberEnroll::Attached,
+        "retry succeeds with Attached when no batches passed"
+    );
+    assert_eq!(row.removed_count(row.id), 4);
+}
+
+#[test]
+fn remove_member_count_and_removed_count_report_exact_freed_ids() {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    // Pending-only removal releases 0 IDs and drops the queued entry.
+    let pending_engine = "grpc://pending-count:9000";
+    let pending = sink.prepare_engine(pending_engine);
+    let p_url = format!("{pending_engine}@1");
+    assert_eq!(
+        sink.enroll_member_checked(pending_engine, &p_url, Some(1)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(sink.remove_member_count(pending_engine, &p_url), 0);
+    drop(pending);
+
+    // Shared row with 3 targets: remove_member_count returns 1 once, 0 on repeat, removed_count returns 2.
+    let engine = "grpc://shared-count:9000";
+    let urls: Vec<_> = (0..3).map(|r| format!("{engine}@{r}")).collect();
+    let res = sink.prepare_engine(engine);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(1)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Attached
+    );
+    let row = sink
+        .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(res))
+        .expect("shared row opens");
+    assert_eq!(sink.remove_member_count(engine, &urls[1]), 1);
+    assert_eq!(sink.remove_member_count(engine, &urls[1]), 0);
+    assert_eq!(sink.remove_member_count(engine, "grpc://nobody:9000@9"), 0);
+    assert_eq!(row.removed_count(row.id), 2);
+    assert_eq!(row.removed_count(row.id), 0);
+
+    // Standalone row returns 1 on removed_count, 0 on repeat.
+    let solo = sink
+        .open(
+            Arc::clone(&index),
+            "m",
+            "grpc://solo-count:9000",
+            None,
+            None,
+        )
+        .expect("standalone row opens");
+    assert_eq!(solo.removed_count(solo.id), 1);
+    assert_eq!(solo.removed_count(solo.id), 0);
+}
