@@ -151,6 +151,8 @@ RELEASE_VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$")
 CUT_VERSION = re.compile(r"^\d+\.\d+\.\d+(-rc\.\d+)?$")  # what a cut writes: a final or a candidate
 # what main reads between cuts: the next development version (1.15.0-dev once release/1.14 is cut)
 DEV_VERSION = re.compile(r"^(\d+\.\d+\.\d+)-dev$")
+# what a component manifest may carry: a final, a candidate, or main's development version
+MANIFEST_VERSION = re.compile(r"^\d+\.\d+\.\d+(?:-rc\.\d+|-dev)?$")
 FINAL_TAG = re.compile(r"^v\d+\.\d+\.\d+$")
 TOML_VERSION = re.compile(r'^version\s*=\s*"([^"]*)"', re.M)
 TOML_WORKSPACE_VERSION = re.compile(
@@ -595,6 +597,11 @@ def check(
         return verdict  # a table entry this tree never had
     kind = manifest_kind(component)
     verdict.version = read_version(kind, repo.read(component.version_file), component.version_file)
+    if not MANIFEST_VERSION.match(verdict.version):
+        raise Fatal(
+            f"{component.version_file}: invalid version '{verdict.version}'"
+            " (expected X.Y.Z, X.Y.Z-rc.N or X.Y.Z-dev)"
+        )
     for path in with_legacy(component.version_file):
         text = repo.show(tag, path)
         if text is not None:
@@ -672,15 +679,25 @@ def wire_conflicts(repo: Repo, tag: str, component: Component, verdict: Verdict)
     }
 
 
+def wire_caret_overlaps(published: str, version: str) -> bool:
+    """Whether ``^published`` accepts ``version`` or (when both are stable ``X.Y.Z``)
+    ``^version`` accepts ``published``."""
+    return caret_accepts(published, version) or (
+        bool(SEMVER.match(published))
+        and bool(SEMVER.match(version))
+        and caret_accepts(version, published)
+    )
+
+
 def published_inside(verdict: Verdict, *, own: bool = True) -> str | None:
-    """The newest published version whose caret accepts the version written by hand while the
+    """The newest published version whose caret overlaps the version written by hand while the
     wire files differ from that version's own: the given tag's, or the version of a tag another
-    release line made. A dependent's published copy on that line resolves to the new version.
+    release line made. A dependent resolves to incompatible wire files either way.
     With ``own`` false the given tag's version is no candidate."""
     for version in verdict.wire_conflicts:
         if not own and version == verdict.tag_version:
             continue
-        if caret_accepts(version, verdict.version):
+        if wire_caret_overlaps(version, verdict.version):
             return version
     return None
 
@@ -763,15 +780,21 @@ class Plan:
 
     def proposal(self, verdict: Verdict) -> tuple[str, list[str]]:
         """The version to write, and the versions stepped past because a release tag carries them
-        or their caret holds other wire files."""
+        or their caret overlaps other wire files."""
         if self.override and verdict.component.name == GATEWAY:
             return self.override, []
         new, stepped = bumped(verdict.version, verdict.level or "patch"), []
         while True:
-            if conflict := next((v for v in verdict.wire_conflicts if caret_accepts(v, new)), None):
-                stepped.append(
-                    f"^{conflict} is {verdict.wire_conflicts[conflict]}'s with other wire files"
+            if conflict := next(
+                (v for v in verdict.wire_conflicts if wire_caret_overlaps(v, new)), None
+            ):
+                tag = verdict.wire_conflicts[conflict]
+                note = (
+                    f"^{conflict} is {tag}'s with other wire files"
+                    if caret_accepts(conflict, new)
+                    else f"^{new} accepts v{conflict} ({tag}'s) with other wire files"
                 )
+                stepped.append(note)
                 new = bumped(new, breaking_level(new))
             elif new in verdict.tagged:
                 stepped.append(f"v{new} is {verdict.tagged[new]}'s")
@@ -794,9 +817,14 @@ def report(verdict: Verdict, out: Out) -> None:
             f" {verdict.dependency} [{out.level(verdict.level)}]"
         )
     elif verdict.inside:
+        why = (
+            f"v{verdict.version} is inside ^{verdict.inside}"
+            if caret_accepts(verdict.inside, verdict.version)
+            else f"^{verdict.version} accepts v{verdict.inside}"
+        )
         out.line(
-            f"  {warn} {name} {where} — {n}, its wire files among them, but v{verdict.version}"
-            f" is inside ^{verdict.inside} [{out.level(verdict.level)}]"
+            f"  {warn} {name} {where} — {n}, its wire files among them, but {why}"
+            f" [{out.level(verdict.level)}]"
         )
     elif verdict.unbumped:
         carried = f", {verdict.carried_by}'s" if verdict.carried_by else ""

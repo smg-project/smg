@@ -1871,3 +1871,135 @@ def test_a_wire_bump_skips_published_carets_with_other_wire_files(mod, tmp_path)
     code, out = check()
     assert code == 0, out
     assert "All versions consistent." in out
+
+
+def test_a_wire_bump_skips_published_versions_accepted_by_the_proposals_caret(mod, tmp_path):
+    """When conflicting releases exist at 0.2.0 and 0.3.1 (no 0.3.0), proposing 0.3.0 would let
+    new dependents pinned at ^0.3.0 resolve to v0.3.1's incompatible wire files. Both --check
+    and --fix must check caret overlap in both directions and step past 0.3.x to 0.4.0."""
+    root = tmp_path / "wire_reverse"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    proto_a = "message A { int32 a = 1; }\n"
+    proto_b = "message A { int32 a = 1; int32 b = 2; }\n"
+    proto_c = "message A { int32 a = 1; int32 c = 3; }\n"
+    proto_d = "message A { int32 a = 1; int32 d = 4; }\n"
+
+    def write(version, proto, subject):
+        put(root, "Cargo.toml", root_manifest({"wire": version}))
+        put(root, "crates/wire/Cargo.toml", manifest("wire", version))
+        put(root, "crates/wire/proto/common.proto", proto)
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", subject)
+
+    put(root, "crates/wire/src/lib.rs", "pub struct Thing;\n")
+    put(root, "model_gateway/Cargo.toml", manifest("smg", "1.0.0"))
+    put(root, "model_gateway/src/main.rs", "fn main() {}\n")
+    write("0.1.0", proto_a, "chore: initial")
+    git(root, "tag", "v1.0.0")
+
+    git(root, "checkout", "-q", "-b", "line")
+    write("0.2.0", proto_b, "feat(wire)!: line 0.2.0")
+    git(root, "tag", "v1.1.0")
+    write("0.3.1", proto_d, "feat(wire)!: line 0.3.1")
+    git(root, "tag", "v1.2.0")
+
+    git(root, "checkout", "-q", "main")
+    put(root, "crates/wire/proto/common.proto", proto_c)
+    git(root, "add", "crates/wire/proto/common.proto")
+    git(root, "commit", "-q", "-m", "feat(wire)!: main wire change")
+
+    crates = (
+        mod.crate("smg", "model_gateway"),
+        mod.crate("wire", "crates/wire", "wire", wire=("crates/wire/proto/",)),
+    )
+
+    def check(mode="check"):
+        stream = io.StringIO()
+        code = mod.run(
+            root, "v1.0.0", mode, None, mod.Out(stream), crates=crates, packages=(), mirrors=()
+        )
+        return code, stream.getvalue()
+
+    code, out = check("plan")
+    assert code == 0, out
+    assert (
+        "  minor wire v0.1.0 → v0.4.0 (crates/wire/Cargo.toml;"
+        " ^0.2.0 is v1.1.0's with other wire files,"
+        " ^0.3.0 accepts v0.3.1 (v1.2.0's) with other wire files)" in out
+    ), out
+
+    code, out = check("fix")
+    assert code == 0, out
+    assert mod.read_version("cargo", (root / "crates/wire/Cargo.toml").read_text(), "") == "0.4.0"
+    assert mod.workspace_dep_version((root / "Cargo.toml").read_text(), "wire") == "0.4.0"
+    code, out = check()
+    assert code == 0, out
+    assert "All versions consistent." in out
+
+    # A manual 0.3.0 whose caret ^0.3.0 accepts v1.2.0's 0.3.1 must also fail --check.
+    put(root, "crates/wire/Cargo.toml", manifest("wire", "0.3.0"))
+    put(root, "Cargo.toml", root_manifest({"wire": "0.3.0"}))
+    code, out = check()
+    assert code == 1, out
+    assert "but ^0.3.0 accepts v0.3.1 [minor]" in out
+    code, out = check("fix")
+    assert code == 0, out
+    assert mod.read_version("cargo", (root / "crates/wire/Cargo.toml").read_text(), "") == "0.4.0"
+    code, out = check()
+    assert code == 0, out
+    assert "All versions consistent." in out
+
+    assert mod.wire_caret_overlaps("0.3.1", "0.3.0")
+    assert mod.wire_caret_overlaps("1.2.0", "1.0.0")
+    assert not mod.wire_caret_overlaps("0.3.1", "0.4.0")
+    assert not mod.wire_caret_overlaps("0.0.4", "0.0.3")
+    assert not mod.wire_caret_overlaps("0.3.1-rc.1", "0.3.0")
+    assert not mod.wire_caret_overlaps("0.3.1", "0.3.0-dev")
+
+
+def test_a_malformed_manifest_version_is_refused_before_any_write(mod, repo):
+    """A malformed version in any component manifest (such as 1.18.x on the gateway) must raise
+    Fatal before --fix propagates it to mirrors or --check reports success."""
+    mirrors = (
+        "bindings/Cargo.toml",
+        "bindings/pyproject.toml",
+        "bindings/smg/version.py",
+        "chart/Chart.yaml",
+        "wf.yml",
+    )
+    before = {path: (repo / path).read_text() for path in mirrors}
+    put(repo, "model_gateway/Cargo.toml", manifest("smg", "1.18.x"))
+    for mode in ("check", "fix", "plan"):
+        with pytest.raises(
+            mod.Fatal, match=r"model_gateway/Cargo\.toml: invalid version '1\.18\.x'"
+        ):
+            run(mod, repo, mode=mode, tag="v1.0.0")
+    assert {path: (repo / path).read_text() for path in mirrors} == before
+
+    # Restore valid gateway version, then verify non-wire crate and package manifests also fail.
+    put(repo, "model_gateway/Cargo.toml", manifest("smg", "1.18.0-dev"))
+    put(repo, "crates/beta/Cargo.toml", manifest("beta", "1.2"))
+    with pytest.raises(mod.Fatal, match=r"crates/beta/Cargo\.toml: invalid version '1\.2'"):
+        run(mod, repo, mode="check", tag="v1.0.0")
+
+    put(repo, "crates/beta/Cargo.toml", manifest("beta", "1.0.0"))
+    put(repo, "pkg/pyproject.toml", '[project]\nname = "pkg"\nversion = "0.1.x"\n')
+    with pytest.raises(mod.Fatal, match=r"pkg/pyproject\.toml: invalid version '0\.1\.x'"):
+        run(mod, repo, mode="check", tag="v1.0.0")
+
+    # Gateway-only malformed version with zero changed files since the tag is also refused.
+    put(repo, "pkg/pyproject.toml", '[project]\nname = "pkg"\nversion = "0.1.0"\n')
+    put(repo, "model_gateway/Cargo.toml", manifest("smg", "1.0.0"))
+    assert run(mod, repo, mode="fix", tag="v1.0.0")[0] == 0
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "chore(release): v2.0.0")
+    git(repo, "tag", "v2.0.0")
+    before_clean = {path: (repo / path).read_text() for path in mirrors}
+    put(repo, "model_gateway/Cargo.toml", manifest("smg", "2.1.x"))
+    for mode in ("check", "fix"):
+        with pytest.raises(
+            mod.Fatal, match=r"model_gateway/Cargo\.toml: invalid version '2\.1\.x'"
+        ):
+            run(mod, repo, mode=mode, tag="v2.0.0")
+    assert {path: (repo / path).read_text() for path in mirrors} == before_clean
