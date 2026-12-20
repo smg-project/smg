@@ -384,14 +384,16 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Keep the running window `load` states, for [`Self::max_running_requests`].
     fn record_running_window(&self, load: &WorkerLoadResponse) {
-        if let Some(source) = self.reported_window() {
-            source.record(load);
+        if self.metadata().running_window.is_none() {
+            if let Some(source) = self.reported_window() {
+                source.record(load);
+            }
         }
     }
 
     /// Live running-window source for workers without a fixed label; [`Self::running_window_moves`]
-    /// and `RoutingSnapshot` both subscribe through it. While it is `Some`,
-    /// [`Self::max_running_requests`] must answer its [`WindowSource::get`].
+    /// and `RoutingSnapshot` both subscribe through it. While it is `Some` and no fixed label is
+    /// set, [`Self::max_running_requests`] must answer its [`WindowSource::get`].
     fn reported_window(&self) -> Option<WindowSource<'_>> {
         None
     }
@@ -400,6 +402,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// event says. Override [`Self::reported_window`] instead: `RoutingSnapshot` cannot track a
     /// window it learns of only here, so it leaves that decode's buckets unbounded.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+        if self.metadata().running_window.is_some() {
+            return None;
+        }
         self.reported_window().map(WindowSource::moves)
     }
 

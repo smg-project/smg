@@ -93,17 +93,12 @@ fn build_grpc_decode_windows(
     let facts: Vec<(Wire, &PdPairing, DecodeWindow<'_>)> = decodes
         .iter()
         .map(|d| {
+            let label = d.metadata().running_window;
             let window = match d.reported_window() {
-                Some(source) => DecodeWindow::Reported(source),
+                Some(source) if label.is_none() => DecodeWindow::Reported(source),
                 None if d.running_window_moves().is_some() => DecodeWindow::Untracked,
-                None => {
-                    let live = d.max_running_requests();
-                    if live == d.metadata().running_window {
-                        DecodeWindow::Fixed(live)
-                    } else {
-                        DecodeWindow::Untracked
-                    }
-                }
+                _ if d.max_running_requests() == label => DecodeWindow::Fixed(label),
+                _ => DecodeWindow::Untracked,
             };
             (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), window)
         })
@@ -1411,7 +1406,7 @@ mod tests {
             Some(DecodeWindowBound::Bounded(4))
         );
 
-        let labelled = ReportedOnlyWorker {
+        let labelled = Arc::new(ReportedOnlyWorker {
             inner: BasicWorkerBuilder::new("grpc://d2:8000")
                 .model(ModelCard::new("m"))
                 .worker_type(WorkerType::Decode)
@@ -1420,9 +1415,40 @@ mod tests {
                 .label("max_running_requests", "16")
                 .build(),
             window: ReportedWindow::default(),
-        };
+        });
         labelled.record_running_window(&load);
         assert_eq!(labelled.max_running_requests(), Some(16));
+        assert!(labelled.window.get().is_none());
+        assert!(labelled.running_window_moves().is_none());
+
+        labelled.window.set(4);
+        let narrow: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://d3:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .label("max_running_requests", "4")
+                .build(),
+        );
+        let prefill2: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://p2:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let labelled_snap =
+            RoutingSnapshot::of(Arc::from([prefill2, narrow, labelled as Arc<dyn Worker>]));
+        assert_eq!(
+            labelled_snap.grpc_decode_window_on(
+                PdPairingMode::Lenient,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+            ),
+            Some(DecodeWindowBound::Bounded(16))
+        );
     }
 
     #[derive(Debug)]
