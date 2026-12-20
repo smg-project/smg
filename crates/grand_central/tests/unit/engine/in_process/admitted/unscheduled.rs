@@ -453,9 +453,9 @@ fn unscheduled_auto_share_after_prefill_decode_again_places_before_first_host_co
     let engine = hosted_with(&doc, &catalog);
     let published = [
         PublishedList::new(side("prefill", WorkerType::Prefill, 2)),
-        PublishedList::new(side("decode", WorkerType::Decode, 2)),
+        PublishedList::new(side("decode", WorkerType::Decode, 1)),
     ];
-    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let classes = PartnerClasses::number(1, [&[0_u32][..], &[0][..]]);
     let req = PlaceRequest {
         decode_again: true,
         ..request(0, 0, WorkerLists::Pair(paired(&published, &classes)))
@@ -476,10 +476,31 @@ fn unscheduled_auto_share_after_prefill_decode_again_places_before_first_host_co
     );
 
     first.sent(Side::Prefill);
+
+    let filler_req = request(0, 1, WorkerLists::Pair(paired(&published, &classes)));
+    let mut filler = engine
+        .place(&filler_req)
+        .expect("attempt-1 pair places on idle prefill and shared decode");
+    filler.sent(Side::Prefill);
+    filler.sent(Side::Decode);
+
+    let saturated = first.decode_again(&req);
+    assert!(
+        matches!(
+            saturated,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "decode_again while shared decoder is saturated must shed: {saturated:?}"
+    );
+
+    drop(filler);
     assert_eq!(
         first.decode_again(&req),
         Ok(()),
-        "pair decode decided again before host count must place"
+        "pair decode decided again before host count must place once decoder frees"
     );
     first.sent(Side::Decode);
     drop(first);
