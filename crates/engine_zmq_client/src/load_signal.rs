@@ -1,13 +1,4 @@
-//! A count of the writes that may have moved an engine's load figures, which a reader waits on
-//! instead of re-reading the figures on a timer.
-//!
-//! The figures are written on the request path and read rarely, so a write is one atomic add on
-//! one word, and only the first write after a reader parked pays for the wake. The word holds
-//! the count above its low bit; the low bit says a reader is parked.
-//!
-//! A reader takes the count, reads the figures, and waits for the count to move past what it
-//! took. Writes before the read are in the figures; writes after it wake it (or are seen before
-//! it parks); a burst of writes while it reads or sleeps is one wake.
+//! The word holds the count above its low bit; the low bit says a reader is parked.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -16,14 +7,10 @@ use std::sync::{
 
 use tokio::sync::Notify;
 
-/// The low bit of the word: a reader is parked on [`LoadSignal::changed`].
 const PARKED: u64 = 1;
-/// One write in the word, above [`PARKED`].
 const ONE_WRITE: u64 = 2;
 
 /// Writes that may have moved an engine's load figures, counted, with a wait for the next one.
-/// Clones share one count, including the one handed to the engine client
-/// ([`crate::Client::signal_loads`]).
 #[derive(Clone, Debug, Default)]
 pub struct LoadSignal(Arc<Count>);
 
@@ -34,8 +21,7 @@ struct Count {
 }
 
 impl LoadSignal {
-    /// Counts a write, made before this call, that may have moved the figures: one atomic add,
-    /// plus a wake of the readers parked since the last write that woke any.
+    /// Counts a write, made before this call, that may have moved the figures.
     #[inline]
     pub fn bump(&self) {
         let before = self.0.word.fetch_add(ONE_WRITE, Ordering::AcqRel);
@@ -44,7 +30,6 @@ impl LoadSignal {
         }
     }
 
-    /// Of the writes that found readers parked, the one that clears the bit wakes them.
     #[cold]
     fn wake(&self) {
         if self.0.word.fetch_and(!PARKED, Ordering::AcqRel) & PARKED != 0 {
@@ -52,15 +37,13 @@ impl LoadSignal {
         }
     }
 
-    /// The count of writes so far; take it before reading the figures and pass it to
-    /// [`changed`](Self::changed) after.
+    /// Take it before reading the figures and pass it to [`changed`](Self::changed) after.
     pub fn version(&self) -> u64 {
         self.0.word.load(Ordering::Acquire) / ONE_WRITE
     }
 
-    /// Waits for a write after `seen` (a [`version`](Self::version)); returns at once, without
-    /// parking, if one came already. Cancel-safe: a reader that stops waiting leaves the bit
-    /// set, and the next write clears it for nothing.
+    /// Returns at once if a write came after `seen`; cancel-safe, as an abandoned wait leaves the
+    /// bit set and the next write clears it for nothing.
     pub async fn changed(&self, seen: u64) {
         loop {
             if self.version() != seen {
@@ -140,7 +123,6 @@ mod tests {
                 .is_err(),
             "nothing wrote"
         );
-        // The abandoned wait left the bit set; a new reader still sees the next write.
         signal.bump();
         tokio::time::timeout(Duration::from_millis(1), signal.changed(seen))
             .await

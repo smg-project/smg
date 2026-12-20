@@ -1,13 +1,9 @@
-//! The embedding request and completion wrappers: one variant per wire that
-//! serves embeddings, with the accessors the embedding stages and the clients
-//! read. Moved out of `proto_wrapper.rs`.
-
 use smg_grpc_client::{sglang_proto as sglang, vllm_proto as vllm};
 use smg_worker::identity::basic::RuntimeType;
 
 use super::request::counted_len;
 
-/// Unified EmbedRequest that works with all backends
+/// An embed request for an SGLang or vLLM engine.
 #[derive(Clone)]
 pub enum ProtoEmbedRequest {
     Sglang(Box<sglang::EmbedRequest>),
@@ -23,8 +19,7 @@ impl ProtoEmbedRequest {
         }
     }
 
-    /// Serialized wire size, by prost's read of every field: the reference
-    /// of [`Self::counted_wire_len`], which the release metric reads.
+    /// The request's serialized size in bytes, as prost computes it by reading every field.
     pub fn wire_len(&self) -> usize {
         use prost::Message;
         match self {
@@ -64,7 +59,6 @@ impl ProtoEmbedRequest {
         }
     }
 
-    /// Get request ID
     pub fn request_id(&self) -> &str {
         match self {
             Self::Sglang(req) => &req.request_id,
@@ -72,7 +66,6 @@ impl ProtoEmbedRequest {
         }
     }
 
-    /// Set request ID.
     pub fn set_request_id(&mut self, request_id: String) {
         match self {
             Self::Sglang(req) => req.request_id = request_id,
@@ -81,14 +74,13 @@ impl ProtoEmbedRequest {
     }
 }
 
-/// Unified embed completion — both backends now use flat EmbedResponse
+/// An embed response from an SGLang or vLLM engine.
 #[derive(Clone)]
 pub enum ProtoEmbedComplete {
     Sglang(sglang::EmbedResponse),
     Vllm(vllm::EmbedResponse),
 }
 
-/// The two-wire dispatch of the embed wrapper's readers, written once.
 macro_rules! embed_field {
     ($on:expr, $r:ident => $read:expr) => {
         match $on {

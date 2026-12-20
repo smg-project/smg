@@ -1,17 +1,8 @@
-//! With a tree index and the rows supplied here, the replica matches frame hashes in its tree
-//! instead of reading the engine's sent-prefix record. In the repeated-prefix loops and seven-block
-//! matches, leases book the matching worker, so load alone would send the next request elsewhere.
-//!
-//! The holder queues departing addresses during its turn. The presence sweep requests the pass
-//! that removes them. Only the deepest matching node supplies tenants, so a stale or ineligible
-//! worker can hide a shorter match. See `worker_host::sent_trees` for same-address replacements.
-
 use smg_worker::model_card::ModelCard;
 
 use super::*;
 use crate::worker_host::{EventIndexes, SentTrees};
 
-/// Lend the store the same trees the holder notifies of departures, as in the controller.
 fn lent(bed: &Bed) -> Arc<SentTrees> {
     let objects = &bed.reads.objects;
     let tables = objects.kv_tables().expect("the holder keeps tables");
@@ -21,14 +12,12 @@ fn lent(bed: &Bed) -> Arc<SentTrees> {
     trees
 }
 
-/// The bed leads with one decider.
 fn lent_bed(spec: AppliedSpec, steps: Vec<Step>) -> (Bed, Arc<SentTrees>) {
     let bed = bed(Some(spec), true, (1, 8), steps);
     let trees = lent(&bed);
     (bed, trees)
 }
 
-/// `cache_aware` defaults to a tree index.
 fn tree_bed() -> (Bed, Arc<SentTrees>) {
     lent_bed(preset("cache_aware", 1), Vec::new())
 }
@@ -44,10 +33,8 @@ fn hashed_as(
 }
 
 /// IDs per worker for this frame. The first page encodes the partition seed and hash kind.
-/// Each of the eight token blocks or valid text windows takes one page regardless of size.
 const ENTRY: usize = SentTrees::PAGE + 8 * SentTrees::PAGE;
 
-/// None of these workers publishes cache events.
 #[tokio::test]
 async fn a_served_request_under_a_tree_index_lands_where_its_prefix_was_sent() {
     let (mut bed, trees) = tree_bed();
@@ -75,7 +62,6 @@ async fn a_served_request_of_another_partition_follows_no_entry_of_the_first() {
     assert_eq!(trees.token_tree(MODEL).total_token_size(), 2 * ENTRY);
 }
 
-/// The token frame reuses the text frame's hashes and partition to isolate the hash kind.
 #[tokio::test]
 async fn a_served_request_of_text_lands_where_its_prefix_was_sent() {
     let (mut bed, trees) = tree_bed();
@@ -96,7 +82,6 @@ async fn a_served_request_of_text_lands_where_its_prefix_was_sent() {
     assert_eq!(trees.token_tree(MODEL).total_token_size(), 2 * ENTRY);
 }
 
-/// Text hashes bypass the cache-event index even when it holds a block for the model.
 #[tokio::test]
 async fn a_served_request_of_text_lands_where_its_prefix_was_sent_beside_an_index() {
     let (mut bed, trees) = tree_bed();
@@ -133,7 +118,6 @@ async fn a_served_request_of_text_lands_where_its_prefix_was_sent_beside_an_inde
     assert_eq!(trees.token_tree(MODEL).total_token_size(), ENTRY);
 }
 
-/// A text window must span a whole number of tokens to name a tree entry.
 #[tokio::test]
 async fn a_served_request_of_text_in_windows_of_no_whole_tokens_goes_by_load() {
     let (mut bed, trees) = tree_bed();
@@ -149,7 +133,6 @@ async fn a_served_request_of_text_in_windows_of_no_whole_tokens_goes_by_load() {
     assert_eq!(trees.token_tree(MODEL).total_token_size(), 0);
 }
 
-/// Under this hash index the engine keeps the sent-prefix record itself.
 #[tokio::test]
 async fn under_a_hash_index_the_replica_is_asked_for_no_tree() {
     let (mut bed, trees) = lent_bed(keyed_cache_aware(1), Vec::new());
@@ -178,7 +161,6 @@ async fn a_worker_that_left_is_named_by_the_tree_no_more() {
     assert!(bed.workers.contains(&next));
 }
 
-/// As in the gateway, a leader adding only a model at the same address preserves sent prefixes.
 #[tokio::test]
 async fn a_next_life_at_its_address_keeps_what_the_address_was_sent() {
     let (mut bed, trees) = tree_bed();
@@ -210,7 +192,6 @@ async fn a_next_life_that_left_the_model_hides_no_other_workers_match() {
     leaves_the_model(&mut bed, &trees, deeper, shorter).await;
 }
 
-/// Return the seven-block and eight-block holders of the same prompt, in that order.
 async fn seven_and_eight(bed: &mut Bed) -> (WorkerId, WorkerId) {
     let seven = hashed_as(1, 100, |facts| {
         facts.block_hashes.truncate(7);
@@ -228,8 +209,6 @@ async fn leaves_the_model(bed: &mut Bed, trees: &SentTrees, deeper: WorkerId, sh
     told_as_left(bed, trees, deeper, shorter, another).await;
 }
 
-/// Given workers as in `seven_and_eight`, `moved` must cause the holder to queue the address
-/// of `deeper` for removal. The next pass exposes the match on `shorter`.
 async fn told_as_left(
     bed: &mut Bed,
     trees: &SentTrees,
@@ -250,7 +229,6 @@ async fn told_as_left(
     assert_eq!(picked(&bed.ask(hashed(3, 102)).await), shorter);
 }
 
-/// Registry lists follow the registered models even when a card refresh changes the models served.
 #[tokio::test]
 async fn a_next_life_behind_a_card_refresh_is_held_to_the_models_its_row_stated() {
     let (mut bed, trees) = tree_bed();
@@ -283,7 +261,6 @@ async fn a_next_life_that_dropped_an_engine_id_of_no_value_hides_no_other_worker
     told_as_left(&mut bed, &trees, deeper, shorter, dropped).await;
 }
 
-/// Without a card, the registry lists the worker under its `model_id` label if present.
 #[tokio::test]
 async fn a_next_life_of_a_worker_with_no_card_hides_no_other_workers_match() {
     let (mut bed, trees) = tree_bed();
@@ -312,7 +289,6 @@ async fn a_next_life_of_a_worker_with_no_card_hides_no_other_workers_match() {
     leaves_the_model(&mut bed, &trees, bare, shorter).await;
 }
 
-/// Without cards or a model label, only the wildcard covers this worker. It spans all workers.
 #[tokio::test]
 async fn a_next_life_that_states_its_first_model_left_no_list() {
     let (mut bed, trees) = tree_bed();
@@ -344,7 +320,6 @@ async fn a_next_life_that_states_its_first_model_left_no_list() {
     assert_eq!(picked(&bed.ask(hashed(2, 101)).await), named);
 }
 
-/// A change beyond models can affect eligibility. Adding gRPC to HTTP changes the object's wire.
 #[tokio::test]
 async fn a_next_life_that_moved_a_fact_of_its_row_hides_no_other_workers_match() {
     let both = WireModes::HTTP.union(WireModes::GRPC);
@@ -421,11 +396,9 @@ async fn a_frame_names_every_block_whatever_block_size_it_states() {
     }
 }
 
-/// Like a hash record, the tree predicts sends at decision time. Here `Busy` ends the lease.
 #[tokio::test]
 async fn a_decision_that_leaves_as_busy_has_written_its_entry_in_the_tree() {
     let fresh = |steps: Vec<Step>| lent_bed(preset("cache_aware", 1), steps).0;
-    // Find a seed that would pick elsewhere without the first decision's entry.
     let late = picked(&fresh(Vec::new()).ask(hashed(1, 100)).await);
     let mut elsewhere = None;
     for seed in 101..=132 {

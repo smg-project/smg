@@ -1,20 +1,5 @@
-//! Llama Nemotron: the calls as one JSON list between `<TOOLCALL>` and `</TOOLCALL>`,
-//! `<TOOLCALL>[{"name": "get_weather", "arguments": {"city": "Paris"}}]</TOOLCALL>`, content
-//! before the list; the thought between `<think>` and `</think>`, which the model writes itself.
-//! The templates of Llama-3.3-Nemotron-Super-49B-v1.5, Llama-3.1-Nemotron-Nano-8B-v1 and the DLER
-//! merge of the Nano write this. The Super template has the thought: `/no_think` in the system
-//! prompt makes it close one in the prompt (`<think>\n\n</think>\n\n`), the request's
-//! `enable_thinking` changes nothing, and an assistant message's content is rendered from its
-//! `</think>` on. The Nano and DLER templates have no thought. The Super 49B v1 and Ultra 253B v1
-//! templates render no call and no thought at all (an assistant message is kept from its
-//! `</think>` on): the model writes `<think>` itself, and the vendor's tool parser for both reads
-//! this list, so they read with this table. The Ultra's CPT checkpoint keeps Llama 3.1's own
-//! template, a bare `{"name": …, "parameters": …}` object, and Nemotron 3 writes Qwen3-Coder's
-//! tags: other syntaxes, other tables. Recorded as `llama-3-3-nemotron-super-49b-v1-5`,
-//! `llama-3.1-nemotron-nano-8b-v1`, `dler-llama-nemotron-8b-merge-research` and, content alone,
-//! `llama-3-1-nemotron-ultra-253b-v1`.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Llama Nemotron: the calls as one JSON list between `<TOOLCALL>` and `</TOOLCALL>`, content
+//! before the list; the thought between `<think>` and `</think>`, which the model opens itself.
 
 use crate::format::{CallSyntax, Emits, Format};
 
@@ -48,7 +33,6 @@ mod tests {
         Declared,
     };
 
-    /// The generation prompt's tail: the assistant header, and nothing more.
     const PROMPT: &str = "<|start_header_id|>assistant<|end_header_id|>\n\n";
 
     fn run(prompt: &str, output: &str) -> Vec<Event<'static>> {
@@ -74,7 +58,6 @@ mod tests {
 
     #[test]
     fn the_list_between_the_markers_gives_each_object_as_a_call() {
-        // llama-3-3-nemotron-super-49b-v1-5/parse/call-single-thinking-off, calls-parallel-three
         let events = run(
             PROMPT,
             "<TOOLCALL>[{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}]\
@@ -121,9 +104,7 @@ mod tests {
         assert!(dropped(&events).contains(&", "));
     }
 
-    /// A marker the table ignores is dropped inside a call's object where markers frame the list;
-    /// with no markers around the list the reader keeps it as the call's text. No registry table
-    /// that frames its list ignores a marker, so the case builds its own.
+    /// No registry table that frames its list ignores a marker, so the case builds its own.
     #[test]
     fn a_marker_the_table_ignores_is_dropped_inside_a_call_of_the_list_between_markers() {
         let format = llama_nemotron().ignores("pad", "<pad>");
@@ -149,7 +130,6 @@ mod tests {
 
     #[test]
     fn content_before_the_list_and_the_thought_before_both() {
-        // call-with-content; the Super template's thought, which the model writes itself
         let events = run(
             PROMPT,
             "Let me check.<TOOLCALL>[{\"name\": \"get_weather\", \"arguments\": \
@@ -176,7 +156,6 @@ mod tests {
 
     #[test]
     fn empty_arguments_and_nested_ones_arrive_as_the_model_wrote_them() {
-        // call-empty-arguments, call-nested-arguments
         let events = run(
             PROMPT,
             "<TOOLCALL>[{\"name\": \"get_stock_price\", \"arguments\": {}}]</TOOLCALL>",
@@ -198,8 +177,6 @@ mod tests {
         );
     }
 
-    /// A string value that reads as JSON stays the string the model wrote; a quote, the close of
-    /// the list or a second call written inside a string ends neither the call nor the list.
     #[test]
     fn string_values_that_read_as_json_stay_the_strings_the_model_wrote() {
         let arguments = "{\"count\": \"42\", \"exact\": \"true\", \"cursor\": \"null\", \
@@ -225,9 +202,6 @@ mod tests {
 
     #[test]
     fn content_without_calls_keeps_the_fence_and_a_thought_ends_at_its_first_close() {
-        // content-thinking-off, content-with-marker-in-code-fence: `<tool_call>` is not this
-        // table's, so the fence stays content; `</think>` is, so the reasoning probe differs here
-        // as under every table that reads it (the fixture test lists it).
         let events = run(PROMPT, "Hello!");
         assert_eq!(content(&events), "Hello!");
         assert_eq!(finish(&events), (FinishReason::Stop, 0));
@@ -250,7 +224,6 @@ mod tests {
 
     #[test]
     fn text_in_place_of_the_list_is_malformed_and_the_block_still_closes() {
-        // Between the markers prose has no place: the template writes the list and nothing else.
         let events = run(PROMPT, "<TOOLCALL>not a list</TOOLCALL>Done.");
         assert_eq!(malformed_texts(&events), ["not a list"]);
         assert_eq!(content(&events), "Done.");
@@ -267,8 +240,6 @@ mod tests {
         assert_eq!(dropped(&events), ["<TOOLCALL>", "[", "]", "</TOOLCALL>"]);
     }
 
-    /// Arguments that are not JSON stay the call's own, as written, with one empty `Malformed
-    /// { InvalidArguments }` event; one bracket too many keeps the call and reports the residue.
     #[test]
     fn arguments_that_are_not_json_stay_the_calls_own_and_are_said_to_be_no_json() {
         let block = "<TOOLCALL>[{\"name\": \"plot_sine_wave\", \"arguments\": {\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}}]</TOOLCALL>";
@@ -333,7 +304,6 @@ mod tests {
             );
             assert_eq!(bytes(events), block, "{how}: every byte in one event");
         }
-        // One bracket too many after a whole call: the call stands, the residue is reported.
         let events = run(
             PROMPT,
             "<TOOLCALL>[{\"name\": \"get_strategy\", \"arguments\": {\"game\": \"chess\"}]}]</TOOLCALL>",
@@ -358,8 +328,6 @@ mod tests {
 
     #[test]
     fn the_prompt_after_a_tool_result_or_with_the_thought_closed_leaves_the_output_in_content() {
-        // After a tool result the Super template writes a tool turn and the assistant header: the
-        // replay starts at that header and finds nothing. The Nano template writes a user turn.
         let prompt = concat!(
             "<|start_header_id|>user<|end_header_id|>\n\nWeather in Paris?<|eot_id|>",
             "<|start_header_id|>assistant<|end_header_id|>\n\n",

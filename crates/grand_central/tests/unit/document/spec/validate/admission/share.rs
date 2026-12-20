@@ -1,11 +1,7 @@
-//! An admission's `share`: a number or the word `auto`, and what each host reads of it.
-
 use serde_json::json;
 
 use super::*;
 
-/// A `share` is a number above 0 and at most 1, or `auto` (also when left out; the field reads 0).
-/// A number outside that range is refused under every host, named by a binding or not.
 #[test]
 fn a_share_is_a_number_or_auto_which_a_share_left_out_is_too() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -44,7 +40,6 @@ fn a_share_is_a_number_or_auto_which_a_share_left_out_is_too() {
             }
         }
     }
-    // No word but `auto`, no 0 in any form, nothing that is neither a number nor a word.
     let takes = "expected a number above 0, at most 1, or the word `auto`";
     for other in [
         json!("half"),
@@ -65,8 +60,6 @@ fn a_share_is_a_number_or_auto_which_a_share_left_out_is_too() {
     }
 }
 
-/// No host refuses `auto`. A host that states a host count makes an admission that is on await it;
-/// one that states none or reads no share builds it at the whole. A number asks nothing of a host.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
@@ -75,8 +68,6 @@ fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
     let left_out = holding(json!({ "rate_limits": limits }));
     let held = holding(admission(json!({ "share": "auto" })));
     let numbered = holding(admission(json!({ "share": 0.5 })));
-    // Whether the engine awaits a count under `document`, and whether it
-    // holds that its host stands alone.
     let kept = |document: &PolicySpec, host: StageRegistry| {
         let built = document.validate_in(&host, &[]);
         let built = built.expect("no host refuses the share");
@@ -102,14 +93,11 @@ fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
     assert!(off.validate().is_ok());
 }
 
-/// A limit in `enforce` whose amount times `share` is under 1 is refused for a number alone: under
-/// `auto`, written or left out, no count is known at the check, so such a limit is taken.
 #[test]
 fn a_limit_in_enforce_under_auto_is_not_held_to_one_request_a_host() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
     let sharing = |share: Value| holding(json!({ "share": share, "rate_limits": limits }));
     let stating = StageRegistry::builtin().stating_hosts();
-    // Where the count brings the part under one, such a limit passes one request per full counter.
     assert!(taken_where_built(&sharing(json!("auto")), &stating));
     let left_out = holding(json!({ "rate_limits": limits }));
     assert!(taken_where_built(&left_out, &stating));
@@ -121,8 +109,6 @@ fn a_limit_in_enforce_under_auto_is_not_held_to_one_request_a_host() {
     assert_eq!(refused.expect_err("under one request a host"), told);
 }
 
-/// A `share` is written back as a number, or omitted under `auto`, the default (the word and a left
-/// out key are one admission). A program that writes 1 states the whole; one that writes 0, `auto`.
 #[test]
 fn a_share_is_written_back_as_it_stands() {
     let read = |share: Option<Value>| {

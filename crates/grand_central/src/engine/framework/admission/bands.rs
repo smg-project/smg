@@ -1,6 +1,3 @@
-//! Queue bands and the marks they reserve. Both admission and booking
-//! use the same levels, from the whole capacity down to the smallest share.
-
 use crate::document::spec::{QueueOrder, QueuePreemptible};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -21,7 +18,6 @@ impl BandTerms {
         self.bands.0 <= band && band <= self.bands.1
     }
 
-    /// FIFO and first-fit let the head take a turn in arrival order where it fits.
     pub(crate) const fn every_turn(order: QueueOrder) -> bool {
         !matches!(order, QueueOrder::Fifo | QueueOrder::FirstFit)
     }
@@ -53,17 +49,14 @@ impl Default for BandEntries {
 }
 
 impl BandEntries {
-    /// Validation bounds the number of queues.
     pub(crate) const MOST: usize = 8;
 
-    /// One level per count of reservations above a band, including none.
     pub(crate) const LEVELS: usize = Self::MOST + 1;
 
     const CHOOSES: u8 = 1;
 
     const EVERY_TURN: u8 = 2;
 
-    /// The high bit identifies orders that keep a second index by size or tenant.
     const OWN_FILING: u8 = 0x80;
 
     const BY_TENANT: u8 = 0x40;
@@ -166,7 +159,6 @@ impl BandEntries {
         over.last().copied().unwrap_or(band)
     }
 
-    /// The queue that takes `band` and each queue above it, counted.
     pub(crate) fn queues_from(&self, band: i32) -> usize {
         let tops = self.tops.iter().take(usize::from(self.queues));
         tops.filter(|&&top| top >= band).count()
@@ -304,7 +296,6 @@ impl BandEntries {
         (self.rights & (1 << index) != 0).then_some(entry.bands.0)
     }
 
-    /// Preemption classes use the lowest bands first.
     pub(crate) fn ranges(&self) -> ([(i32, i32, QueuePreemptible); Self::MOST], usize) {
         let listed = usize::from(self.listed);
         let mut reach = self.reaches.into_iter();
@@ -363,7 +354,6 @@ impl Hold {
         self.share == Self::FOLLOWS
     }
 
-    /// Count-only at the whole share needs no record of the pick.
     pub(crate) fn keeps(&self) -> bool {
         self.enforce || self.share < 1.0
     }

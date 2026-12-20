@@ -1,0 +1,35 @@
+shows: A key whose pinned worker leaves the gateway's list is placed again on one of the workers that remain and stays there, and nothing more reaches the worker that left.
+
+not_under:
+  - file: not-under-no-sessions-rule.yaml
+    why: With no sessions rule the profile takes the workers in turn.
+
+workers:
+  - name: a
+  - name: b
+    joins: later
+  - name: c
+    joins: later
+
+script:
+  # `a` stands alone: the key's first request pins it there.
+  - send: { as: first, headers: { x-session-id: talk-1 } }
+  - join: b
+  - join: c
+  # The pin holds beside the two workers that joined.
+  - send: { as: pinned, count: 2, headers: { x-session-id: talk-1 } }
+  - leave: a
+  # One request after the other: the profile alone would take `b` and `c`
+  # in turn.
+  - send: { as: after, count: 4, headers: { x-session-id: talk-1 } }
+  # No key: round-robin takes `b` and `c` once each. Both are routable, so
+  # the one worker of `after` is the key's new pin.
+  - send: { as: unkeyed, count: 2 }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: pinned, status: 200, worker: { a: 2 } }
+  - answers: { of: after, status: 200, one_worker: true, worker: { a: 0 } }
+  - answers: { of: unkeyed, status: 200, worker: { b: 1, c: 1 } }
+  # `a` still runs: it counts the three it took before it left, and no more.
+  - received: { a: 3 }

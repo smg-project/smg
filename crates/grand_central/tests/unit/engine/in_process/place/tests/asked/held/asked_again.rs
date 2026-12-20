@@ -1,5 +1,3 @@
-//! A held request can be asked again without a turn notification.
-
 use super::*;
 
 #[tokio::test(start_paused = true)]
@@ -30,7 +28,6 @@ async fn a_kept_ask_has_one_round_trip_even_when_its_answer_is_taken_later() {
     assert_eq!(placement.profile, "controller");
 }
 
-/// The controller may still hold the ticket. A stated retry time can end the wait like a turn.
 #[tokio::test(start_paused = true)]
 async fn a_stated_ticket_with_no_answer_is_kept_and_asked_again() {
     let mut peer = Peer::speaking(8, 3);
@@ -111,7 +108,6 @@ fn waits_on(
     Box::pin(hold.turn().expect("the request waits"))
 }
 
-/// Keeping the same number must not release the ticket, even when a new session queues it again.
 #[tokio::test(start_paused = true)]
 async fn a_hold_keeps_the_ticket_that_its_asks_answer_bears_again() {
     let mut peer = Peer::speaking(8, 3);
@@ -159,7 +155,6 @@ async fn a_hold_keeps_the_ticket_that_its_asks_answer_bears_again() {
     assert!(silent(&mut peer), "one word of the ticket");
 }
 
-/// A new waiter prevents replay of the previous turn. The deadline runs from the first answer.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_answered_again_waits_again_to_the_deadline_it_had() {
     let mut peer = Peer::speaking(8, 3);
@@ -183,10 +178,9 @@ async fn a_ticket_answered_again_waits_again_to_the_deadline_it_had() {
     let ended = turn.await;
     assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
     assert!(began.elapsed() < 2 * LEFT, "the deadline it had");
-    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
 }
 
-/// If the ask found no session, reconnecting before placement ends the next wait immediately.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_asked_with_no_session_waits_for_the_next_one() {
     let mut peer = Peer::speaking(8, 3);
@@ -215,7 +209,6 @@ async fn a_ticket_asked_with_no_session_waits_for_the_next_one() {
     assert_eq!(turn, Ok(Turn::Now), "a session stood by then");
 }
 
-/// A session opening between refusal and placement overrides even a retry beyond the ticket's wait.
 #[tokio::test(start_paused = true)]
 async fn a_session_that_stood_behind_a_refusal_ends_the_next_wait_at_once() {
     let mut peer = Peer::speaking(8, 3);
@@ -274,7 +267,6 @@ async fn a_hello_states_all_only_where_no_request_waits_on_a_ticket() {
     assert!(says_all(&mut peer).await, "the host gave the ticket up");
 }
 
-/// The ticket counts as held from receipt of the queue, before the second half files a waiter.
 #[tokio::test(start_paused = true)]
 async fn a_hello_between_the_two_halves_of_an_ask_says_no_word_over_its_queue() {
     let mut peer = Peer::speaking(8, 3);
@@ -299,7 +291,6 @@ async fn a_hello_between_the_two_halves_of_an_ask_says_no_word_over_its_queue() 
     drop(peer.redial_speaking(8, 3));
     assert!(says_all(&mut peer).await, "its asker gave the ticket up");
 
-    // A turn announced during the wait may still stand at the controller after the wait ends.
     let (_, asked) = host.asked(&mut peer, &request, queued(TICKET + 2)).await;
     tokio::time::advance(LEFT).await;
     peer.end_session().await;

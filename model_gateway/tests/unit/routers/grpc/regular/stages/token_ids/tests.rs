@@ -5,7 +5,6 @@ use llm_tokenizer::{
 
 use super::*;
 
-/// A tokenizer that reports no vocabulary; every other answer is the mock's.
 struct NoVocabulary(MockTokenizer);
 
 impl Encoder for NoVocabulary {
@@ -50,7 +49,6 @@ impl Tokenizer for NoVocabulary {
     }
 }
 
-/// The mock's base vocabulary is its token count; its added tokens sit far above it.
 fn tokenizer() -> MockTokenizer {
     MockTokenizer::new().with_tokens(&[("<|added|>", 50_000)])
 }
@@ -145,7 +143,6 @@ fn a_tokenizer_without_a_vocabulary_skips_the_bound() {
     );
 }
 
-/// A prompt the tokenizer knows throughout decodes as given, its added token with it.
 #[test]
 fn the_decodable_ids_of_a_known_prompt_are_the_prompt() {
     let tokenizer = tokenizer();
@@ -155,7 +152,6 @@ fn the_decodable_ids_of_a_known_prompt_are_the_prompt() {
     );
 }
 
-/// An id known only to the engine's table leaves the text, the rest keeps its order.
 #[test]
 fn an_id_known_only_to_the_table_leaves_the_decodable_ids() {
     let tokenizer = tokenizer();
@@ -166,7 +162,6 @@ fn an_id_known_only_to_the_table_leaves_the_decodable_ids() {
     );
 }
 
-/// The tiktoken decoder refuses an id it lacks; the decodable ids read the text around it.
 #[test]
 fn a_tiktoken_decoder_reads_the_decodable_ids_of_a_padded_table_prompt() {
     let tokenizer = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).expect("built-in");
@@ -189,7 +184,6 @@ fn a_tiktoken_decoder_reads_the_decodable_ids_of_a_padded_table_prompt() {
     );
 }
 
-/// The refusal names the field it was given, so a list of a batch reads as its own.
 #[test]
 fn the_refusal_names_the_field_it_was_given() {
     let tokenizer = tokenizer();
@@ -202,18 +196,14 @@ fn the_refusal_names_the_field_it_was_given() {
     );
 }
 
-/// A `logit_bias` key at or beyond the vocabulary is refused before any
-/// engine wire; the last token id, an empty map and no map pass.
 #[test]
 fn logit_bias_keys_are_judged_as_a_pretokenized_prompts_ids_are() {
     let tokenizer = tokenizer();
     let base = tokenizer.vocab_size() as u32;
     let bias = |id: u32| Some(HashMap::from([(id.to_string(), -100.0f32)]));
     let no_table = || -> Option<usize> { panic!("the table is read only after an unknown id") };
-    // A key inside the base vocabulary, or an added token above it, passes without a table read.
     assert!(validate_logit_bias_token_ids(bias(base - 1).as_ref(), &tokenizer, no_table).is_ok());
     assert!(validate_logit_bias_token_ids(bias(50_000).as_ref(), &tokenizer, no_table).is_ok());
-    // A key the tokenizer does not know is refused when no worker reports a table...
     let unknown = base + 7;
     let error =
         validate_logit_bias_token_ids(bias(unknown).as_ref(), &tokenizer, || None).unwrap_err();
@@ -222,14 +212,12 @@ fn logit_bias_keys_are_judged_as_a_pretokenized_prompts_ids_are() {
         "{error}"
     );
     assert!(error.contains(&format!("holds {base} tokens")), "{error}");
-    // ...passes inside the table the workers report, and is refused past it naming the table.
     assert!(
         validate_logit_bias_token_ids(bias(unknown).as_ref(), &tokenizer, || Some(2_000)).is_ok()
     );
     let error = validate_logit_bias_token_ids(bias(2_000).as_ref(), &tokenizer, || Some(2_000))
         .unwrap_err();
     assert!(error.contains("embedding table holds 2000 rows"), "{error}");
-    // Nothing to judge without a map.
     assert!(validate_logit_bias_token_ids(Some(&HashMap::new()), &tokenizer, no_table).is_ok());
     assert!(validate_logit_bias_token_ids(None, &tokenizer, no_table).is_ok());
 }

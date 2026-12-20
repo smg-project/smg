@@ -1,7 +1,3 @@
-//! Dropping the client's response body drops the relay's receiver. The relay must promptly
-//! drop the upstream reqwest stream to close the worker connection and abort generation.
-//! During a long prefill or a stall, the next chunk may never arrive.
-
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
@@ -44,10 +40,8 @@ impl Drop for DropSignal {
     }
 }
 
-/// Bound both response startup and the first chunk so a stalled relay cannot hang the tests.
 const RELAY_STEP: Duration = Duration::from_secs(10);
 
-/// The receiver signals when the server drops the stalled SSE body on disconnect.
 #[expect(
     clippy::disallowed_methods,
     clippy::unwrap_used,
@@ -87,7 +81,6 @@ async fn spawn_stalling_upstream(send_first_chunk: bool) -> (String, oneshot::Re
     (format!("http://{addr}"), dropped_rx)
 }
 
-/// The router reads the prefill response before relaying the decode stream.
 #[expect(
     clippy::disallowed_methods,
     clippy::unwrap_used,
@@ -114,8 +107,6 @@ fn port_of(url: &str) -> u16 {
     url.rsplit(':').next().unwrap().parse().unwrap()
 }
 
-/// A single-router HTTP gateway builds `PDRouter` only in prefill/decode mode. Grand Central
-/// plans a pair in that mode and no pair in regular mode.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
@@ -198,7 +189,6 @@ async fn chat_relay_closes_upstream_when_client_disconnects_during_prefill() {
         .expect("drop signal sender vanished without firing");
 }
 
-/// The relay must detect disconnects even while waiting in `stream.next()`.
 #[tokio::test]
 async fn chat_relay_closes_upstream_when_client_disconnects_mid_stream() {
     let (upstream_url, mut dropped_rx) = spawn_stalling_upstream(true).await;
@@ -239,7 +229,6 @@ async fn chat_relay_closes_upstream_when_client_disconnects_mid_stream() {
         .expect("drop signal sender vanished without firing");
 }
 
-/// Transcription also tracks stream outcomes, which must not delay upstream closure.
 #[tokio::test]
 async fn transcription_relay_closes_upstream_when_client_disconnects() {
     let (upstream_url, mut dropped_rx) = spawn_stalling_upstream(true).await;
@@ -285,7 +274,6 @@ async fn transcription_relay_closes_upstream_when_client_disconnects() {
         .expect("drop signal sender vanished without firing");
 }
 
-/// Prefill has answered, but decode has yet to send its first chunk.
 #[tokio::test]
 async fn pd_decode_relay_closes_upstream_when_client_disconnects_during_prefill() {
     let prefill_url = spawn_prompt_upstream().await;

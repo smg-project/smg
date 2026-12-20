@@ -423,10 +423,6 @@ impl<'v_a> ValidateArgs<'v_a> for SamplingParams {
     }
 }
 
-// ============================================================================
-// Shared Validation Functions
-// ============================================================================
-
 /// Validates top_p: 0.0 < top_p <= 1.0 (can't use range validator for open
 /// interval). The error names the bound crossed as the public API does
 /// (`decimal_above_max_value`, `decimal_below_min_value`).
@@ -467,13 +463,8 @@ fn validate_stop_lengths(stop: &StringOrArray) -> Result<(), validator::Validati
         .try_for_each(|s| validate_stop_sequence_len("stop", s))
 }
 
-// ============================================================================
-// SamplingParams-Specific Validation
-// ============================================================================
-
 /// Validation function for SamplingParams - cross-field validation only
 fn validate_sampling_params(params: &SamplingParams) -> Result<(), validator::ValidationError> {
-    // 1. Cross-field validation: min_new_tokens <= max_new_tokens
     if let (Some(min), Some(max)) = (params.min_new_tokens, params.max_new_tokens) {
         if min > max {
             return Err(invalid_at(
@@ -484,8 +475,7 @@ fn validate_sampling_params(params: &SamplingParams) -> Result<(), validator::Va
         }
     }
 
-    // 2. Validate mutually exclusive structured output constraints; the
-    //    refusal names the second one set.
+    // The refusal names the second constraint set.
     let second = match (
         params.regex.is_some(),
         params.ebnf.is_some(),

@@ -1,9 +1,3 @@
-//! What a route answers a request that Grand Central refuses for the
-//! spec's sake: a request no binding takes is answered 501
-//! `no_policy_plan_for_model`, and one that names a profile its binding
-//! cannot take 400 `unknown_policy_profile`. Neither reaches a worker or
-//! carries a `Retry-After`.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::{
@@ -34,7 +28,6 @@ use crate::{
     tenant::TenantKey,
 };
 
-/// A spec of one profile under the one binding `binding` states.
 fn bound_by(binding: serde_json::Value) -> AppliedSpec {
     let document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -48,8 +41,6 @@ fn bound_by(binding: serde_json::Value) -> AppliedSpec {
     spec.expect("the gateway's check takes the spec")
 }
 
-/// Reads `answer` as a refusal of the spec: its status, its code, no hint
-/// and no retry by the gateway.
 fn refused_for_good(answer: &Response, status: StatusCode, code: &str) {
     assert_eq!(answer.status(), status);
     assert_eq!(error::extract_error_code_from_response(answer), code);
@@ -57,8 +48,6 @@ fn refused_for_good(answer: &Response, status: StatusCode, code: &str) {
     assert!(!is_retryable_response(answer), "no retry");
 }
 
-/// A single request of a model the spec binds no plan for is answered 501,
-/// and the answer names the cause, not the pool.
 #[test]
 fn a_single_request_no_binding_takes_is_answered_501_with_no_hint() {
     let registry = http_registry(&["http://h:1"]);
@@ -88,8 +77,6 @@ fn a_single_request_no_binding_takes_is_answered_501_with_no_hint() {
     }
 }
 
-/// A loopback worker that answers every request 200 and counts the
-/// requests it saw.
 #[expect(
     clippy::disallowed_methods,
     reason = "the stub serves for the rest of the test process"
@@ -109,8 +96,6 @@ async fn counting_worker() -> (String, Arc<AtomicUsize>) {
     (format!("http://{address}"), hits)
 }
 
-/// What the HTTP route answers one chat of [`MODEL`] that names
-/// `profile`, under `binding`, and the requests its one worker saw.
 async fn routed(binding: serde_json::Value, profile: Option<&str>) -> (Response, usize) {
     let (url, hits) = counting_worker().await;
     let config = RouterConfig {
@@ -139,8 +124,6 @@ async fn routed(binding: serde_json::Value, profile: Option<&str>) -> (Response,
     (answer, hits.load(Ordering::SeqCst))
 }
 
-/// A chat of a model the spec binds no plan for is answered 501 at the
-/// route, and no worker sees it.
 #[tokio::test]
 async fn a_routed_request_no_binding_takes_reaches_no_worker() {
     let binding = serde_json::json!({"match": {"model": "other"}, "profile": "p"});
@@ -149,8 +132,6 @@ async fn a_routed_request_no_binding_takes_reaches_no_worker() {
     assert_eq!(hits, 0, "no worker saw the request");
 }
 
-/// A chat that names a profile its binding cannot take is answered 400 at
-/// the route, and no worker sees it.
 #[tokio::test]
 async fn a_routed_request_naming_an_unknown_profile_reaches_no_worker() {
     let binding = serde_json::json!({"profile": "p", "override": "allowed"});
