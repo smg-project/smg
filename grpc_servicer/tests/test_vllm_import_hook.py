@@ -52,7 +52,8 @@ def _install_parent_packages(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "vllm.distributed.kv_events", kv_mod)
 
     for target in (*launcher_switch.LAUNCHER_MODULES, _ENGINE_CORE_TARGET):
-        monkeypatch.delitem(sys.modules, target, raising=False)
+        monkeypatch.setitem(sys.modules, target, types.ModuleType(target))
+        del sys.modules[target]
 
 
 def _populate_target(kind: str, module: types.ModuleType) -> None:
@@ -171,9 +172,9 @@ def test_meta_path_mutation_during_find_spec_does_not_skip_downstream_finder(
     sys.meta_path[:] = [installed_finder, mutator, real_finder]
 
     module = importlib.import_module(target)
+    _assert_hook_applied(kind, module)
     assert mutator.calls == 1
     assert loader.executed == [module]
-    _assert_hook_applied(kind, module)
 
 
 @pytest.mark.parametrize("kind", ["launcher_switch", "plugin"])
@@ -200,9 +201,11 @@ def test_loader_without_exec_module_is_left_unwrapped(
 
 
 @pytest.mark.parametrize("kind", ["launcher_switch", "plugin"])
-def test_reentrant_find_spec_does_not_recurse(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+def test_reentrant_find_spec_returns_the_unwrapped_spec(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
     """A downstream finder that re-enters importlib.util.find_spec for the same
-    target module must not trigger infinite recursion."""
+    target gets the unwrapped spec; only the outer lookup wraps the loader."""
     _install_parent_packages(monkeypatch)
     sys.meta_path.clear()
     target = _install_hook(kind)
@@ -296,12 +299,15 @@ def test_install_uninstall_reinstall_and_identity_removal(
     _install_parent_packages(monkeypatch)
     sys.meta_path.clear()
 
-    class _StrictEqFinder:
+    class _StrictEqFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
+            return None
+
         def __eq__(self, other: object) -> bool:
             raise AssertionError("uninstall must compare by identity, not ==")
 
     sibling = _StrictEqFinder()
-    sys.meta_path.append(sibling)  # type: ignore[arg-type]
+    sys.meta_path.append(sibling)
 
     seen: list[types.ModuleType] = []
 
@@ -323,18 +329,66 @@ def test_install_uninstall_reinstall_and_identity_removal(
     assert seen == []
 
     # Reinstalling restores post-exec invocation.
-    monkeypatch.delitem(sys.modules, _LAUNCHER_TARGET)
+    sys.modules.pop(_LAUNCHER_TARGET, None)
     reinstalled = import_hook.install_post_exec_finder(_LAUNCHER_TARGET, hook)
     assert reinstalled is not finder
     mod = importlib.import_module(_LAUNCHER_TARGET)
     assert seen == [mod]
 
 
+def test_uninstalled_finder_does_not_fire_on_cached_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """find_spec must wrap a shallow copy of a cached spec so uninstalling the
+    finder before import does not leave the removed callback attached."""
+    _install_parent_packages(monkeypatch)
+    sys.meta_path.clear()
+
+    seen: list[types.ModuleType] = []
+
+    def hook(mod: types.ModuleType) -> None:
+        seen.append(mod)
+
+    finder = import_hook.install_post_exec_finder(_LAUNCHER_TARGET, hook)
+    raw_loader = _ExecLoader("launcher_switch")
+    cached_spec = importlib.machinery.ModuleSpec(_LAUNCHER_TARGET, raw_loader)
+
+    class _CachingFinder(importlib.abc.MetaPathFinder):
+        def find_spec(
+            self, fullname: str, path: Any = None, target: Any = None
+        ) -> importlib.machinery.ModuleSpec | None:
+            return cached_spec if fullname == _LAUNCHER_TARGET else None
+
+    sys.meta_path.append(_CachingFinder())
+
+    spec = importlib.util.find_spec(_LAUNCHER_TARGET)
+    assert spec is not None and isinstance(spec.loader, import_hook.PostExecLoader)
+
+    assert import_hook.uninstall_post_exec_finder(finder) is True
+    importlib.import_module(_LAUNCHER_TARGET)
+    assert seen == []
+    assert spec is not cached_spec
+    assert cached_spec.loader is raw_loader
+
+
+@pytest.mark.parametrize("name", launcher_switch.LAUNCHER_MODULES)
+def test_launcher_finder_binds_every_known_launcher_name(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """The launcher switch finder binds every known launcher module name, including 0.28/0.29."""
+    _install_parent_packages(monkeypatch)
+    sys.meta_path.clear()
+    launcher_switch.install_launcher_switch()
+    sys.meta_path.append(_StaticSpecFinder(name, _ExecLoader("launcher_switch")))
+    module = importlib.import_module(name)
+    _assert_hook_applied("launcher_switch", module)
+
+
 def test_overlapping_finders_compose_without_recursion_or_double_wrap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Two distinct PostExecFinders targeting the same module compose without
-    recursing, and a cached spec whose loader already wraps a hook is not wrapped twice."""
+    recursing, and a spec whose loader already wraps a hook is not wrapped twice."""
     _install_parent_packages(monkeypatch)
     sys.meta_path.clear()
 
@@ -348,20 +402,25 @@ def test_overlapping_finders_compose_without_recursion_or_double_wrap(
 
     import_hook.install_post_exec_finder(_LAUNCHER_TARGET, first)
     import_hook.install_post_exec_finder(_LAUNCHER_TARGET, second)
-    cached_spec = importlib.machinery.ModuleSpec(_LAUNCHER_TARGET, _ExecLoader("launcher_switch"))
+    raw_loader = _ExecLoader("launcher_switch")
+    prewrapped_spec = importlib.machinery.ModuleSpec(
+        _LAUNCHER_TARGET, import_hook.PostExecLoader(raw_loader, first)
+    )
 
-    class _CachingFinder(importlib.abc.MetaPathFinder):
+    class _PrewrappedFinder(importlib.abc.MetaPathFinder):
         def find_spec(
             self, fullname: str, path: Any = None, target: Any = None
         ) -> importlib.machinery.ModuleSpec | None:
-            return cached_spec if fullname == _LAUNCHER_TARGET else None
+            return prewrapped_spec if fullname == _LAUNCHER_TARGET else None
 
-    sys.meta_path.append(_CachingFinder())
+    sys.meta_path.append(_PrewrappedFinder())
 
-    # Repeated find_spec against the same cached spec must not double-wrap.
-    spec1 = importlib.util.find_spec(_LAUNCHER_TARGET)
-    spec2 = importlib.util.find_spec(_LAUNCHER_TARGET)
-    assert spec1 is cached_spec and spec2 is cached_spec
+    spec = importlib.util.find_spec(_LAUNCHER_TARGET)
+    assert spec is not None and isinstance(spec.loader, import_hook.PostExecLoader)
+    assert spec.loader.post_exec is second
+    assert isinstance(spec.loader.inner, import_hook.PostExecLoader)
+    assert spec.loader.inner.post_exec is first
+    assert spec.loader.inner.inner is raw_loader
 
     importlib.import_module(_LAUNCHER_TARGET)
     assert order == ["first", "second"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.abc
 import importlib.machinery
 import sys
@@ -75,6 +76,7 @@ class PostExecFinder(importlib.abc.MetaPathFinder):
         if fullname not in self.targets:
             return None
         active = self._active()
+        # Two finders on one target would otherwise call each other without end.
         if fullname in active:
             return None
         active.add(fullname)
@@ -93,6 +95,7 @@ class PostExecFinder(importlib.abc.MetaPathFinder):
                         and callable(getattr(loader, "exec_module", None))
                         and not _already_wrapped(loader, self.post_exec)
                     ):
+                        spec = copy.copy(spec)
                         spec.loader = PostExecLoader(loader, self.post_exec)
                     return spec
             return None
@@ -120,12 +123,7 @@ def install_post_exec_finder(
 
 def uninstall_post_exec_finder(finder: PostExecFinder) -> bool:
     """Remove ``finder`` from ``sys.meta_path`` by identity; returns whether it was present."""
-    removed = False
-    while True:
-        for index, entry in enumerate(sys.meta_path):
-            if entry is finder:
-                del sys.meta_path[index]
-                removed = True
-                break
-        else:
-            return removed
+    kept = [entry for entry in sys.meta_path if entry is not finder]
+    removed = len(kept) != len(sys.meta_path)
+    sys.meta_path[:] = kept
+    return removed
