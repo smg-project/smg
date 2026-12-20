@@ -1,9 +1,7 @@
-//! A queued stop or a closed channel takes priority over an immediate retake after a leave.
 //! Queue the words before startup to keep the test independent of thread scheduling.
 
 use super::*;
 
-/// Dropping the in-process election lets the loop exit through the closed stop channel.
 #[test]
 fn an_election_dropped_without_a_stop_gives_the_lease_up_and_ends() {
     let mut lease = MemoryLease::new();
@@ -105,7 +103,6 @@ fn a_panicking_step_closes_its_fence_and_releases_before_the_thread_ends() {
     );
 }
 
-/// The door holds a weak reference. After shutdown it still checks terms but cannot send them.
 #[test]
 fn an_election_dropped_while_a_door_is_held_gives_the_lease_up_and_ends() {
     let mut lease = MemoryLease::new();
@@ -142,15 +139,11 @@ fn an_election_dropped_while_a_door_is_held_gives_the_lease_up_and_ends() {
 }
 
 struct Stop {
-    /// Release start times relative to the instant before sending the stop. A host pause
-    /// can only increase these offsets.
     releases: Vec<Duration>,
-    /// How long after the stop the thread had ended.
     took: Duration,
     free: bool,
 }
 
-/// The log already followed term 5, so the first take at term 1 must leave in the same step.
 #[test]
 fn a_stop_queued_behind_the_logs_leave_ends_the_loop_with_no_further_take() {
     let name = "a@127.0.0.1:1";
@@ -175,7 +168,6 @@ fn a_stop_queued_behind_the_logs_leave_ends_the_loop_with_no_further_take() {
     assert_eq!(lines_with(&text, ": leading"), 0, "{text}");
 }
 
-/// Term 7 follows the stop and must never reach the standing.
 #[test]
 fn a_stop_queued_behind_a_words_leave_ends_the_loop_with_no_further_take() {
     let name = "a@127.0.0.1:1";
@@ -222,7 +214,6 @@ fn a_stop_queued_behind_a_said_terms_leave_ends_the_loop_with_no_further_take() 
     assert_eq!(lines_with(&text, ": leading"), 1, "{text}");
 }
 
-/// The hand-over leaves no lease for the term 7 word to release, but the term still counts.
 #[test]
 fn a_stop_queued_behind_a_hand_over_and_a_said_term_ends_the_loop_with_no_further_take() {
     let name = "a@127.0.0.1:1";
@@ -270,11 +261,9 @@ fn a_channel_closed_behind_a_hand_over_ends_the_loop_with_no_further_take() {
     assert_eq!(lines_with(&text, ": leading"), 1, "{text}");
 }
 
-/// Log a move under the term held. Stopping empty-handed or releasing successfully logs no move.
 #[test]
 fn a_stop_that_finds_the_lease_moved_says_so_and_releases_nothing() {
     const MOVED: &str = "the lease moved; the fence is closed";
-    // Stop before the next renewal can discover the move.
     let settings = ElectionSettings {
         duration: Duration::from_secs(60),
         renew_period: Duration::from_secs(20),
@@ -325,7 +314,6 @@ fn a_stop_that_finds_the_lease_moved_says_so_and_releases_nothing() {
     assert!(text.contains("the lease is released"), "{text}");
 }
 
-/// A term 9 release wins the race with the stop's write. Only the reread sees that term.
 #[test]
 fn a_release_read_again_at_a_stop_is_counted_by_the_last_standing() {
     let store = Losable::default();
@@ -403,12 +391,10 @@ fn a_release_that_fails_is_tried_again_a_renew_period_after_it_began() {
 }
 
 fn failed_releases_tried_again() {
-    // After three failed releases the loop leaves the lease to expire.
     let period = Duration::from_secs(2);
     let stop = stopped_over(u32::MAX, period, period);
     assert_eq!(stop.releases.len(), 3);
     assert!(!stop.free);
-    // Even on a stalled host, release attempts must start at least one renew period apart.
     assert!(
         stop.releases[1] >= period && stop.releases[2] >= period * 2,
         "the releases began {:?} after the stop",
@@ -480,8 +466,6 @@ fn two_candidates_hand_over_at_a_stop() {
     wait_for("the second's first look", fences, || {
         second_stood.borrow().looked
     });
-    // A pause longer than the lease can let the second candidate take it before we read
-    // its first observation.
     let (holder, term) = {
         let look = second_stood.borrow();
         (look.holder.clone(), look.term)
@@ -510,7 +494,6 @@ fn two_candidates_hand_over_at_a_stop() {
         "a stopped replica names nobody"
     );
 
-    // The stopped replica must never retake the lease.
     second_running.stop();
     ended(second_running);
     assert_eq!(second_fence.leader_term(Instant::now()), None);

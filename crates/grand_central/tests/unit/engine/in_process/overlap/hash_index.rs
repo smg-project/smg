@@ -1,10 +1,5 @@
-//! Under a hash index the sent-prefix record keys each reachable token boundary in whole
-//! blocks. When reading that record, single requests and pair columns match at the deepest
-//! shared depth covered by the hashes.
-
 use super::*;
 
-/// While the table sees a stored block, these single token requests skip record reads and writes.
 #[test]
 fn a_model_under_a_hash_index_is_named_the_worker_a_prefix_was_sent_to() {
     use crate::document::spec::{IndexKind, IndexSpec};
@@ -65,7 +60,6 @@ fn a_hash_index_keys_the_record_at_the_boundaries_alone() {
     assert_eq!(bed.holders(&prompt(1_000, 2), NOW), [(3, 0, 2)]);
 }
 
-/// A prompt can reach the rounded depth while still short of the boundary's token count.
 #[test]
 fn a_boundary_inside_a_block_keys_the_whole_blocks_under_it() {
     use crate::document::spec::{IndexKind, IndexSpec};
@@ -115,7 +109,6 @@ fn a_boundary_past_the_hashes_a_request_carries_keys_nothing() {
     assert_eq!(held(Some(4_097)), [(3, 0, 4_097)]);
 }
 
-/// A tree would stop at the gap after the first block in this hash record.
 #[test]
 fn a_reload_to_another_index_kind_takes_a_new_record() {
     use crate::document::spec::{IndexKind, IndexSpec};
@@ -187,7 +180,6 @@ fn a_sides_column_under_a_hash_index_holds_a_pick_at_its_boundary() {
     assert_eq!(held(&column_of), [(0, 0); 4]);
 }
 
-/// Classic balances text by load under a hash index. Text hashes create no record keys here.
 #[test]
 fn a_request_of_text_under_a_hash_index_reads_and_writes_nothing() {
     use crate::document::spec::{IndexKind, IndexSpec};

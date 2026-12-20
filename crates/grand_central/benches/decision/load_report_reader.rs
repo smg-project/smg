@@ -1,9 +1,3 @@
-//! The cost of reading each row's load report from a registered scorer,
-//! over a whole pool. A registered stage lives in another crate, as this
-//! bench does, so these cells count the read across that boundary. The
-//! `from_row` cells read `row.load` as it stands. The `reader` cells read
-//! through the build's reading ([`LoadReportReader`]).
-
 #![expect(
     clippy::expect_used,
     reason = "the benchmark requires a valid policy to measure a decision"
@@ -23,14 +17,12 @@ use smg_grand_central::{
 };
 
 const NOW: u64 = 7_400_000;
-/// Every row holds a report, so each read finds one.
 const SAMPLED_AT: u64 = NOW - 100_000;
 
 fn score_of(report: Option<&LoadRow>) -> f32 {
     1.0 / (1.0 + report.map_or(0, |report| report.running) as f32)
 }
 
-/// Scores a row by its report's running requests, as the row holds it.
 #[derive(Debug)]
 struct FromRow;
 
@@ -55,7 +47,6 @@ impl Scorer for FromRow {
     }
 }
 
-/// The same score, the report read through the build's reading.
 #[derive(Debug)]
 struct ThroughReader(LoadReportReader);
 
@@ -81,7 +72,6 @@ impl Scorer for ThroughReader {
     }
 }
 
-/// A profile of the registered scorer `name` alone.
 fn engine(name: &str) -> Engine {
     let mut catalog = StageRegistry::builtin();
     catalog

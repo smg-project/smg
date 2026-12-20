@@ -1637,6 +1637,7 @@ A number keeps its meaning.
 - **A host that states no count is one host alone.**
   Its catalog does not say `stating_hosts`: `auto` reads the whole there, and the host says so in one line at a document's start.
   Several such hosts each take the whole, so their operator writes a number.
+  Two gateway cases measure that for a rate limit: [`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto) and [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half).
 
 - **A controller takes `auto` as it takes a number**: it judges at the whole, as ever, and says no such line.
 

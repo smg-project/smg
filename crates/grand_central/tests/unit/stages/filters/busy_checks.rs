@@ -1,6 +1,3 @@
-//! What each busy check answers of a worker's load report: one row a
-//! filter as a profile writes it and a state of the report.
-
 use super::*;
 use crate::{
     document::{spec::PolicySpec, API_VERSION},
@@ -13,9 +10,7 @@ const RULE: &str = "{ has-room: { used: { load.queued: 1 }, capacity_per_worker:
 
 #[derive(Clone, Copy, Debug)]
 enum Report {
-    /// Sampled now, under every threshold of the rows: 2 queued, KV at 0.3.
     FreshUnder,
-    /// Sampled now, over every threshold of the rows: 9 queued, KV at 0.9.
     FreshOver,
     Missing,
 }
@@ -27,8 +22,6 @@ enum Answer {
 }
 
 impl Report {
-    /// A ready worker whose host bits stand open, as the engine's records
-    /// state a worker with no admission window and no overload veto.
     fn worker(self) -> Candidate {
         let under = LoadRow {
             running: 1,
@@ -62,7 +55,6 @@ impl Report {
     }
 }
 
-/// The engine of one profile whose only filter is `written`.
 fn profile_filtering(written: &str) -> Engine {
     let text = format!(
         "apiVersion: {API_VERSION}\nprofiles:\n  default:\n    filter: [{written}]\n    pick: random\n"

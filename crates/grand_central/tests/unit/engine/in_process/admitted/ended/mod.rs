@@ -1,8 +1,3 @@
-//! With default timing, a limit on queued requests and local sends adds only sends still
-//! in flight since the report. Profile stages reading the same count see even ended sends
-//! until reported. A report delay shifts the cutoff. With a time limit, completion alone
-//! cannot remove a send before expiry.
-
 use std::{
     sync::Arc,
     thread,
@@ -45,12 +40,10 @@ mod counts;
 mod kept;
 mod pushes;
 
-/// `capacity` applies per worker, even without a report.
 fn sends_alone(capacity: u32) -> Value {
     json!({ "single": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
-/// `batch` starts with one queued request per worker against a limit of two per worker.
 fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
     let load_limits = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let document = admitting(stock("round_robin"), 1, load_limits);
@@ -63,13 +56,11 @@ fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
     (engine, list, members)
 }
 
-/// The first ask registers the list's workers with the load limits even if dropped unsent.
 pub(super) fn asked(engine: &'static InProcess, members: &PublishedList) {
     let asked = request(0, 0, WorkerLists::Single(members.lent()));
     drop(engine.place(&asked).expect("a placement"));
 }
 
-/// Report `waiting` queued requests per worker via the same snapshot update as the engine task.
 pub(super) fn reported(engine: &InProcess, list: &[Arc<dyn Worker>], waiting: i32) {
     reported_each(engine, list, |_| waiting);
 }
@@ -93,7 +84,6 @@ pub(super) fn reported_each(
     thread::sleep(Duration::from_millis(2));
 }
 
-/// Dropping the placement signals the request's end.
 pub(super) fn sent<'a>(
     engine: &'static InProcess,
     members: &'a PublishedList,
@@ -105,7 +95,6 @@ pub(super) fn sent<'a>(
     placement
 }
 
-/// The engine task sweeps load limits once a second.
 pub(super) fn swept(engine: &InProcess) {
     engine.admitted_swept(Instant::now());
 }
@@ -136,7 +125,6 @@ fn a_load_limit_reads_its_report_alone_once_the_sends_behind_it_have_ended() {
     drop(passed);
 }
 
-/// The first binding's `batch` queue holds all negative priorities, with room for one ticket.
 fn holding(mut document: PolicySpec, load_limits: Value) -> &'static InProcess {
     let written = json!({
         "load_limits": load_limits,
@@ -157,7 +145,6 @@ fn holding(mut document: PolicySpec, load_limits: Value) -> &'static InProcess {
     )))
 }
 
-/// A sweep can give the ticket its turn without a new report.
 #[tokio::test]
 async fn a_ticket_gets_its_turn_once_the_sends_ahead_of_it_have_ended() {
     let engine = holding(stock("round_robin"), sends_alone(1));
@@ -185,7 +172,6 @@ async fn a_ticket_gets_its_turn_once_the_sends_ahead_of_it_have_ended() {
     drop(place(Some(ticket)).expect("its turn came"));
 }
 
-/// Each sweep must subtract ended sends again because the side still counts them.
 #[test]
 fn the_ended_sends_stay_out_of_a_load_limit_at_every_pass_of_the_upkeep() {
     let (engine, _list, members) = run();
@@ -198,7 +184,6 @@ fn the_ended_sends_stay_out_of_a_load_limit_at_every_pass_of_the_upkeep() {
     }
 }
 
-/// Until the host signals the end, sweeps still count the send between reports.
 #[test]
 fn a_send_in_flight_counts_until_its_end_is_told() {
     let (engine, _list, members) = run();
@@ -225,7 +210,6 @@ fn tokens_left() -> Value {
     json!({ "single": [{ "limit": 4096, "metrics": [{ "name": "sent.uncached_tokens" }] }] })
 }
 
-/// As in [`sent`], drop signals the end. Priority zero bypasses holding here.
 fn sent_of<'a>(
     engine: &'static InProcess,
     members: &'a PublishedList,
@@ -245,8 +229,6 @@ fn sent_of<'a>(
     placement
 }
 
-/// `sent.uncached_tokens` counts tokens left to prefill subject to the side's floor. With no
-/// cached blocks here, the send and its end account for the full prompt.
 #[test]
 fn a_load_limit_of_the_tokens_left_to_prefill_reads_its_sends_in_flight() {
     let engine = hosted(&admitting(stock("round_robin"), 1, tokens_left()));
@@ -270,7 +252,6 @@ fn a_load_limit_of_the_tokens_left_to_prefill_reads_its_sends_in_flight() {
     );
 }
 
-/// A report resets the ended count for sends it covers. Their ends cannot cancel later sends.
 #[test]
 fn an_end_takes_no_send_that_a_report_states() {
     let (engine, list, members) = run();
@@ -302,7 +283,6 @@ fn an_end_takes_no_send_that_a_report_states() {
     drop(next);
 }
 
-/// Here `has-room` allows at most one prior send, so two ended sends override round-robin.
 #[test]
 fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
     let mut document = stock("round_robin");
@@ -334,7 +314,6 @@ fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
     drop(later);
 }
 
-/// Ending a side twice removes one send. Release ends an unsent decode issued with its prefill.
 #[test]
 fn a_pairs_side_leaves_its_own_load_limit_at_its_own_end() {
     let load_limits = json!({
@@ -387,8 +366,6 @@ fn a_pairs_side_leaves_its_own_load_limit_at_its_own_end() {
     drop(pairs);
 }
 
-/// A load limit needs single-request completions in `enforce` and at full `share` in
-/// `count-only`. A spec without a load limit needs no extra completion events for sends.
 #[test]
 fn a_document_with_a_load_limit_takes_a_single_requests_end_in_either_mode() {
     let takes = |engine: &InProcess| {
@@ -424,8 +401,6 @@ fn a_document_with_a_load_limit_takes_a_single_requests_end_in_either_mode() {
     }
 }
 
-/// A send inside the delay survives the report until its end here. A timed count ignores
-/// ends because sends can expire between reports without resetting the ended count.
 #[test]
 fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit() {
     let load_limits = || json!({ "single": [{ "limit": 100, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
@@ -468,7 +443,6 @@ fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit()
     );
 }
 
-/// All ranks of one worker share a single load-limit membership.
 #[test]
 fn a_send_to_any_rank_of_a_worker_ends_on_that_workers_member() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -492,7 +466,6 @@ fn a_send_to_any_rank_of_a_worker_ends_on_that_workers_member() {
     );
 }
 
-/// The new spec inherits the count, so its limits must handle ends for inherited sends.
 #[test]
 fn a_send_counted_under_one_document_ends_once_under_the_next() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -536,7 +509,6 @@ fn the_counts_of_a_logging_admission_follow_the_sends_in_flight() {
     drop((passed, flying, held));
 }
 
-/// When a push hands rows on unchanged, their ended counts survive even without a report.
 #[test]
 fn an_end_told_ahead_of_a_push_stays_out_behind_it() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -561,7 +533,6 @@ fn an_end_told_ahead_of_a_push_stays_out_behind_it() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// An end can use the inherited row before the new spec sees its first list.
 #[test]
 fn an_end_told_between_a_push_and_the_next_first_ask_stays_out() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -581,8 +552,7 @@ fn an_end_told_between_a_push_and_the_next_first_ask_stays_out() {
     );
 }
 
-/// At settlement a rank keeps at most 57,344 sends. Discarding the oldest outside the folds
-/// must also remove them from the ended count, even without reports.
+/// At settlement a rank keeps at most 57,344 sends.
 #[test]
 fn a_row_past_its_far_bound_reads_its_sends_in_flight() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -603,7 +573,6 @@ fn a_row_past_its_far_bound_reads_its_sends_in_flight() {
     assert_eq!(load_limits_of(engine), [(0.0, 100.0, 1)]);
 }
 
-/// With no prior row or membership change, the cutoff is zero even if dispatch order reverses.
 #[test]
 fn two_sends_decided_in_one_order_and_sent_in_the_other_both_end() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -626,8 +595,6 @@ fn two_sends_decided_in_one_order_and_sent_in_the_other_both_end() {
     assert_eq!(load_limits_of(engine), [(0.0, 100.0, 1)], "both ended");
 }
 
-/// Removal drops the row and records how far it counted. Even without a report, the next
-/// row excludes ends for sends to the previous registration.
 #[test]
 fn an_end_of_a_send_to_a_worker_that_left_takes_nothing_where_it_stands_again() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -660,7 +627,6 @@ fn counting(number: u64, ttl_ms: Option<u32>, delay_ms: Option<u32>) -> PolicySp
     admitting(under(ttl_ms, delay_ms), number, sends_alone(100))
 }
 
-/// The preset has no admission.
 fn under(ttl_ms: Option<u32>, delay_ms: Option<u32>) -> PolicySpec {
     let mut document = stock("least_load");
     let profile = document.profiles.get_mut("least_load");
@@ -669,13 +635,11 @@ fn under(ttl_ms: Option<u32>, delay_ms: Option<u32>) -> PolicySpec {
     document
 }
 
-/// The caller controls dispatch timing across a spec or membership change.
 fn decided<'a>(engine: &'static InProcess, members: &'a PublishedList) -> Placement<'a> {
     let request = request(0, 0, WorkerLists::Single(members.lent()));
     engine.place(&request).expect("a placement")
 }
 
-/// With no lease here, the plain placement reports dispatch and, under the same spec, the end.
 #[test]
 fn a_send_owed_beside_an_admission_leaves_its_load_limit_at_its_requests_end() {
     let load_limited = admitting(stock("round_robin"), 1, sends_alone(100));
@@ -711,7 +675,6 @@ fn a_send_owed_beside_an_admission_leaves_its_load_limit_at_its_requests_end() {
     );
 }
 
-/// [`beside_a_plain_model`] exempts `plain` from the other models' admission.
 fn plain(members: &PublishedList) -> PlaceRequest<'_> {
     PlaceRequest {
         priority: -100,
@@ -807,7 +770,6 @@ fn the_end_of_a_send_owed_that_a_report_stated_takes_nothing() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// A plain placement reports its end only while the spec that counted its send is in force.
 #[test]
 fn a_send_said_under_the_document_before_counts_to_its_workers_next_report() {
     let engine = hosted(&beside(1));

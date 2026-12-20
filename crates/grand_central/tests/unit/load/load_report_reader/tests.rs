@@ -13,20 +13,14 @@ use crate::{
     stages::{Lifecycle, StageRegistry},
 };
 
-/// The instant of the cases' decisions on the host's clock.
 const NOW: u64 = 7_400_000;
 
-/// What the registered scorer was handed and what it read.
 #[derive(Debug, Default)]
 struct Probe {
-    /// The reading each built scorer took from its build context.
     handed: Mutex<Vec<LoadReportReader>>,
-    /// Each row's report as the scorer read it at its last decision.
     seen: Mutex<Vec<(WorkerId, Option<LoadRow>)>>,
 }
 
-/// A registered scorer that reads each row's report through its build's
-/// reading and scores every row alike.
 #[derive(Debug)]
 struct Reported {
     reports: LoadReportReader,
@@ -59,7 +53,6 @@ impl Scorer for Reported {
     }
 }
 
-/// A registered filter that keeps the rows that hold a report.
 #[derive(Debug)]
 struct HasReport(LoadReportReader);
 
@@ -73,8 +66,6 @@ impl Filter for HasReport {
     }
 }
 
-/// An engine of one profile with `stages`, over a catalog that holds the
-/// registered scorer and the registered filter.
 fn engine(mut stages: Value) -> (Engine, Arc<Probe>) {
     let probe = Arc::new(Probe::default());
     let kept = Arc::clone(&probe);
@@ -105,8 +96,6 @@ fn engine(mut stages: Value) -> (Engine, Arc<Probe>) {
     (engine, probe)
 }
 
-/// A row whose report was sampled `age_micros` before [`NOW`]. Each row's
-/// report states its own count of running requests.
 fn aged(position: u32, age_micros: u64) -> Candidate {
     Candidate {
         position,
@@ -120,8 +109,6 @@ fn aged(position: u32, age_micros: u64) -> Candidate {
     }
 }
 
-/// A report sampled at the clock's origin, one sampled at the decision
-/// and a row that holds none.
 fn old_new_and_none() -> [Candidate; 3] {
     let unreported = Candidate {
         load: None,
@@ -137,8 +124,6 @@ fn clock() -> RequestFacts<'static> {
     }
 }
 
-/// One decision at [`NOW`] over `rows`: the scores of the rows the
-/// filters kept, by worker.
 fn decide(engine: &Engine, rows: &[Candidate; 3]) -> Vec<(WorkerId, f32)> {
     let pool = PoolFacts {
         pool_size: 3,
@@ -155,7 +140,6 @@ fn decide(engine: &Engine, rows: &[Candidate; 3]) -> Vec<(WorkerId, f32)> {
     pick.trace.top[..usize::from(pick.trace.top_len)].to_vec()
 }
 
-/// What the registered scorer read of each of `rows` at the last decision.
 fn read(probe: &Probe, rows: &[Candidate; 3]) -> [Option<LoadRow>; 3] {
     let seen = probe.seen.lock();
     rows.each_ref().map(|row| {
@@ -171,7 +155,6 @@ fn a_registered_scorer_reads_a_report_at_any_age_and_none_of_a_row_that_holds_no
     decide(&engine, &rows);
     assert_eq!(read(&probe, &rows), [rows[0].load, rows[1].load, None]);
 
-    // One row asked alone reads as the pass reads it.
     let reports = probe.handed.lock()[0];
     assert_eq!(reports.read(&clock(), &rows[0]), rows[0].load.as_ref());
     assert_eq!(reports.read(&clock(), &rows[2]), None);

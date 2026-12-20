@@ -30,12 +30,10 @@ pub mod protocol;
 pub mod startup;
 pub mod transport;
 
-/// Engine-side ZMQ driver for a mock vLLM EngineCore. Built for this crate's tests and, behind
-/// the `mock-engine` feature, for consumers such as `mock-worker`.
+/// Engine-side ZMQ driver for a mock vLLM EngineCore.
 #[cfg(any(test, feature = "mock-engine"))]
 pub mod mock_engine;
 
-// Crate-root shortcuts; everything else stays reachable through its own module path.
 pub use connector::{
     AtSend, Client, EngineCoreClient, EngineCoreStream, RequestStream, SglangClient, SglangStream,
     TokenSpeedClient, TokenSpeedStream, TrtllmClient, TrtllmStream, ENGINE_PREFILL_TOKENS_PER_SEC,

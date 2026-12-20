@@ -1,25 +1,13 @@
-//! The MRoPE position tables of the families whose rule the engine's own input processor
-//! has, computed as the engine computes them on the path this wire bypasses.
-//!
-//! An MRoPE model (a text rope config with an `mrope_section`) reads three position axes
-//! per token: text advances all three linearly; an image or video frame lays its merged
-//! patch grid out over (time, height, width). The engine's frontend derives the table from
-//! the un-padded prompt, the items' `image_grid_thw` / `video_grid_thw` rows and their
-//! placeholder spans (`runtime/multimodal/mrope.py`): the Qwen3.5 lineage by
-//! `_compute_qwen35_mrope_positions_from_offsets`, Qwen3-Omni by
-//! `_compute_qwen3_omni_mrope_positions`, and no other architecture (`_MROPE_ARCHITECTURES`
-//! writes no table for the rest). Nothing between the wire and the executor repeats that
-//! step, and an empty table makes the executor fall back to one-dimensional positions
-//! silently, so this module repeats it rule for rule.
+//! MRoPE position tables computed as the engine's frontend computes them, since nothing between the
+//! wire and the executor does and an empty table silently falls back to 1-D positions.
 
 use engine_zmq_client::{
     codec::tensor::WireTensor, protocol::tokenspeed::multimodal::TokenSpeedWireModality,
 };
 use smg_grpc_client::tokenspeed_proto;
 
-/// The checkpoint facts the Qwen3.5 rule needs besides the request: the vision tower's
-/// spatial merge (patches per position along each axis) and the two placeholder token ids
-/// the engine checks each span against.
+/// The checkpoint facts the Qwen3.5 rule reads: the vision tower's spatial merge size and the image
+/// and video placeholder token ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MropeLayout {
     pub spatial_merge_size: u32,
@@ -27,22 +15,18 @@ pub struct MropeLayout {
     pub video_token_id: u32,
 }
 
-/// The checkpoint facts the Qwen3-Omni rule needs besides the request, kept under
-/// `thinker_config`: the spatial merge and the model's clock. The launcher ships the
-/// engine's defaults (13 and 2.0) for a thinker that leaves the clock unsaid; the rule
-/// defaults nothing, so a source that carries no clock gets no rule.
+/// A source that carries no clock gets no rule; the rule defaults nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OmniLayout {
     pub spatial_merge_size: u32,
     /// `position_id_per_seconds`: positions one second of media spans on the time axis.
     pub position_id_per_seconds: f64,
-    /// `seconds_per_chunk`: seconds one temporal grid spans when the item has no
-    /// `video_second_per_grid`.
+    /// Seconds one temporal grid spans when the item has no `video_second_per_grid`.
     pub seconds_per_chunk: f64,
 }
 
-/// The checkpoint facts a launcher or the engine's handshake ships, each `None` when the
-/// checkpoint has none; [`RuleFamily::rule`] says which a rule needs.
+/// The checkpoint facts a launcher or the engine's handshake ships, each `None` when the checkpoint
+/// has none; [`RuleFamily::rule`] says which a rule needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PositionFacts {
     pub spatial_merge_size: Option<u32>,
@@ -52,16 +36,14 @@ pub struct PositionFacts {
     pub seconds_per_chunk: Option<f64>,
 }
 
-/// The families whose table the engine's frontend computes: the architecture decides first
-/// (Qwen3-Omni has its own rule), then the model type for the Qwen3.5 architectures.
+/// The model families whose M-RoPE position table the adapter computes: Qwen3-Omni by architecture,
+/// Qwen3.5 by architecture and model type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleFamily {
     Qwen35,
     Qwen3Omni,
 }
 
-/// The architectures the engine dispatches to the Qwen3.5 offsets rule
-/// (`_MROPE_ARCHITECTURES` minus Qwen3-Omni), with the model types that rule accepts.
 const QWEN35_ARCHITECTURES: [&str; 3] = [
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
@@ -71,7 +53,7 @@ const QWEN35_MODEL_TYPES: [&str; 3] = ["qwen3_5", "qwen3_5_moe", "qwen4_exp"];
 const QWEN3_OMNI_ARCHITECTURES: [&str; 1] = ["Qwen3OmniMoeForConditionalGeneration"];
 
 impl RuleFamily {
-    /// The family the engine computes this checkpoint's table with; `None` if it writes none.
+    /// The family of a checkpoint's architectures and model type; `None` when no family matches.
     pub fn of(architectures: &[String], model_type: &str) -> Option<Self> {
         let named = |names: &[&str]| {
             architectures
@@ -87,9 +69,8 @@ impl RuleFamily {
         None
     }
 
-    /// The family's rule with the facts it reads, `None` when one is missing: Qwen3.5 needs
-    /// the merge size and both placeholder ids, Omni the merge size and both clock facts
-    /// (a source without the clock, such as the engine's handshake today, gets no rule).
+    /// The family's rule built from `facts`; `None` when a fact it needs ([`Self::needs`]) is
+    /// missing.
     pub fn rule(self, facts: PositionFacts) -> Option<PositionRule> {
         match self {
             Self::Qwen35 => match (
@@ -137,8 +118,8 @@ impl RuleFamily {
     }
 }
 
-/// Whether the engine uses the Qwen3.5 offsets rule: one of its architectures with one of
-/// its model types.
+/// Whether the engine uses the Qwen3.5 offsets rule: one of its architectures with one of its model
+/// types.
 pub fn qwen35_lineage(architectures: &[String], model_type: &str) -> bool {
     RuleFamily::of(architectures, model_type) == Some(RuleFamily::Qwen35)
 }
@@ -151,7 +132,6 @@ pub enum PositionRule {
 }
 
 impl PositionRule {
-    /// The table the engine's frontend would write, or the precondition it would fail on.
     pub(crate) fn positions(
         self,
         input_ids: &[u32],
@@ -163,15 +143,12 @@ impl PositionRule {
         }
     }
 
-    /// Whether the rule reads a video item's `video_second_per_grid` and
-    /// `use_audio_in_video`: the Omni rule does.
     pub(crate) fn reads_video_timing(self) -> bool {
         matches!(self, Self::Qwen3Omni(_))
     }
 }
 
-/// Which grid an item carries: Qwen3.5 takes the first key present, image before video
-/// (the engine's fast path); Omni takes the modality's own key (`_omni_media_segments`).
+/// Qwen3.5 takes the first key present, image before video; Omni takes the modality's own key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridKind {
     Image,
@@ -184,7 +161,6 @@ impl GridKind {
         ("video_grid_thw", GridKind::Video),
     ];
 
-    /// The grid a modality owns (`{modality}_grid_thw`); audio has none.
     pub(crate) fn of_modality(modality: TokenSpeedWireModality) -> Option<Self> {
         match modality {
             TokenSpeedWireModality::Image => Some(Self::Image),
@@ -201,7 +177,6 @@ impl GridKind {
     }
 }
 
-/// Refusal for a running position no `i64` holds, so a table never wraps.
 const POSITIONS_OVERFLOW: &str =
     "the position table overflows: a multimodal item's time axis climbs past what a position holds";
 
@@ -209,10 +184,6 @@ const POSITIONS_OVERFLOW: &str =
 /// the checked additions decide the rest.
 const TIME_POSITION_LIMIT: f32 = (1u64 << 62) as f32;
 
-/// One item's inputs to the rules: modality; grid rows `(t, h, w)` as the tensor carries
-/// them (`None` without a grid, which adds nothing to the Qwen3.5 rule); inclusive
-/// placeholder spans in prompt order; for the Omni rule, a video's `video_second_per_grid`
-/// (`None` when absent) and whether it asked for interleaved audio.
 #[derive(Debug)]
 pub(crate) struct GridItem<'a> {
     pub modality: TokenSpeedWireModality,
@@ -222,8 +193,6 @@ pub(crate) struct GridItem<'a> {
     pub audio_in_video: bool,
 }
 
-/// The three fields the engine's input processor writes: table `(3, L)` int64, delta
-/// `(1, 1)` int64, and the delta as an integer.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MropeTable {
     pub positions: WireTensor,
@@ -231,8 +200,7 @@ pub(crate) struct MropeTable {
     pub scalar: i64,
 }
 
-/// Read a grid tensor's `(t, h, w)` rows: shape `[n, 3]` or `[3]`, a 32- or 64-bit integer
-/// dtype, signed or not (the engine reads any integer dtype with `tolist()`).
+/// The engine reads any integer dtype with `tolist()`, signed or not.
 pub(crate) fn grid_rows(
     key: &str,
     tensor: &tokenspeed_proto::TensorData,
@@ -293,9 +261,6 @@ fn integers(key: &str, tensor: &tokenspeed_proto::TensorData) -> Result<Vec<i64>
     }
 }
 
-/// A video item's `video_second_per_grid` values as the engine reads them: the tensor
-/// flattened as float32 (a float64 or integer value rounds to the nearest float32, as
-/// `torch.as_tensor(dtype=float32)` does).
 pub(crate) fn seconds_per_grid(
     key: &str,
     tensor: &tokenspeed_proto::TensorData,
@@ -319,8 +284,7 @@ pub(crate) fn seconds_per_grid(
     }
 }
 
-/// Whether a flag tensor holds any true value, as `torch.as_tensor(..).any()` reads it:
-/// bool or integer tensors by their bytes (a non-zero element has a non-zero byte), float
+/// Bool or integer tensors are read by their bytes (a non-zero element has a non-zero byte), float
 /// tensors by value.
 pub(crate) fn flag_set(key: &str, tensor: &tokenspeed_proto::TensorData) -> Result<bool, String> {
     let bytes = inline_bytes(key, tensor)?;
@@ -339,8 +303,6 @@ pub(crate) fn flag_set(key: &str, tensor: &tokenspeed_proto::TensorData) -> Resu
     }
 }
 
-/// The tensor's bytes as `WIDTH`-byte elements; a length that is not a whole
-/// number of elements is a malformed tensor.
 fn elements<'a, const WIDTH: usize>(
     bytes: &'a [u8],
     key: &str,
@@ -364,12 +326,8 @@ struct Segment {
     w: i64,
 }
 
-/// The Qwen3.5 rule over the un-padded prompt: the engine's
-/// `_compute_qwen35_mrope_positions_from_offsets` then `_build_qwen35_mrope_positions`.
-/// Each precondition under which the engine would abandon this rule (and rescan the prompt)
-/// is an error naming it: the gateway's media pipeline builds spans that meet them, so this
-/// path refuses anything else rather than guess. A request whose items carry no grid gets
-/// what the engine's rescan gives: linear positions on all three axes and a zero delta.
+/// Each precondition under which the engine would abandon this rule and rescan the prompt is an
+/// error; this path refuses rather than guess.
 pub(crate) fn qwen35_positions(
     layout: MropeLayout,
     input_ids: &[u32],
@@ -393,12 +351,10 @@ pub(crate) fn qwen35_positions(
                 "multimodal item {index} carries a grid but no placeholder spans"
             ));
         }
-        // A video's (T, H, W) row stands for T frames, one span each.
         let (rows, placeholder): (Vec<[i64; 3]>, u32) = match kind {
             GridKind::Image => (rows.clone(), layout.image_token_id),
             GridKind::Video => {
-                // Count first: a malformed row must not allocate a frame list the size of its
-                // `t`; the frames must equal the spans before any list exists.
+                // Count first: a malformed row must not allocate a frame list the size of its `t`.
                 let frames = rows.iter().enumerate().try_fold(0usize, |sum, (row, &[t, ..])| {
                     let t = usize::try_from(t).map_err(|_| {
                         format!(
@@ -488,8 +444,6 @@ fn span_in(index: usize, start: u64, end: u64, seq_len: usize) -> Result<(usize,
     Ok((start as usize, end as usize))
 }
 
-/// A text run: the same linear positions on all three axes. A running position that cannot
-/// take the run (a time axis the Omni rule let climb that far) is a refusal, never a wrap.
 fn fill_text(
     axes: &mut [&mut [i64]; 3],
     from: usize,
@@ -526,8 +480,6 @@ fn table_of(
     })
 }
 
-/// `_build_qwen35_mrope_positions`: a grid is laid out row-major over (t, h, w) from the
-/// running position, which then advances by the grid's largest side.
 fn build_table(seq_len: usize, segments: &[Segment]) -> Result<MropeTable, String> {
     table_of(seq_len, |axes| {
         let mut next_pos: i64 = 0;
@@ -573,14 +525,8 @@ enum OmniMedia {
     },
 }
 
-/// The Qwen3-Omni rule over the prompt: the engine's `_compute_qwen3_omni_mrope_positions`
-/// with its `_omni_media_segments`. The items' spans are authoritative (sorted by start,
-/// never checked against the ids). An audio span advances all three axes linearly. Each
-/// image or video grid row is laid out over one span, row-major over (t, h/m, w/m), with
-/// the time axis stepping by the clock: `position_id_per_seconds` for an image, that times
-/// the seconds per grid for a video, truncated as torch truncates a float32 (the arithmetic
-/// is float32, as the engine's). The running position resumes one past the span's largest.
-/// Every precondition the engine raises on is an error naming it.
+/// The Omni time axis is float32 arithmetic, as the engine's, truncated as torch truncates a
+/// float32; the items' spans are authoritative, never checked against the ids.
 pub(crate) fn qwen3_omni_positions(
     layout: OmniLayout,
     seq_len: usize,
@@ -639,8 +585,6 @@ pub(crate) fn qwen3_omni_positions(
                 item.offsets.len()
             ));
         }
-        // A video's seconds per grid: the item's one value for every row, or one per row,
-        // else the checkpoint's; an image ticks the bare clock.
         let seconds: Vec<Option<f64>> = if modality == TokenSpeedWireModality::Video {
             if let Some(bad) = item
                 .seconds_per_grid
@@ -720,10 +664,8 @@ pub(crate) fn qwen3_omni_positions(
                             segment.start, segment.end
                         ));
                     }
-                    // One time position per temporal step, as the engine's float32
-                    // `arange * clock` truncated; the span check above bounds `t` by the
-                    // prompt. A product past what a position holds is refused (the engine's
-                    // cast would wrap).
+                    // A time product past what a position holds is refused, since the engine's cast
+                    // would wrap.
                     let steps = (0..t)
                         .map(|step| {
                             let product = step as f32 * clock;
@@ -738,8 +680,6 @@ pub(crate) fn qwen3_omni_positions(
                         })
                         .collect::<Result<Vec<i64>, String>>()?;
                     let (lh, lw) = (lh as usize, lw as usize);
-                    // The span writes at most `next_pos + top`, so one checked advance bounds
-                    // all three axes before a cell is written.
                     let top = steps
                         .iter()
                         .copied()
@@ -771,7 +711,6 @@ pub(crate) fn qwen3_omni_positions(
 pub(crate) mod tests {
     use super::*;
 
-    /// The engine's own test checkpoint (`test/runtime/test_multimodal_mrope.py`).
     pub(crate) const LAYOUT: MropeLayout = MropeLayout {
         spatial_merge_size: 2,
         image_token_id: 151655,
@@ -780,7 +719,6 @@ pub(crate) mod tests {
     const VISION_START: u32 = 151652;
     const VISION_END: u32 = 151653;
 
-    /// The engine's own Omni test facts (`test/runtime/models/test_qwen3_omni.py`).
     pub(crate) const OMNI: OmniLayout = OmniLayout {
         spatial_merge_size: 2,
         position_id_per_seconds: 13.0,
@@ -808,7 +746,6 @@ pub(crate) mod tests {
         i64::from_le_bytes(bytes.as_chunks::<8>().0[0])
     }
 
-    /// An item's grid (if any) and its spans, owned.
     type Spec = (Option<(GridKind, Vec<[i64; 3]>)>, Vec<(u64, u64)>);
 
     fn image(rows: &[[i64; 3]], offsets: &[(u64, u64)]) -> Spec {
@@ -847,8 +784,6 @@ pub(crate) mod tests {
         vec![id; n]
     }
 
-    /// The engine's image case: a (1, 4, 6) grid over six tokens after a text token and the
-    /// vision start.
     #[test]
     fn an_image_grid_lays_out_over_time_height_and_width() {
         let mut ids = vec![10, VISION_START];
@@ -867,8 +802,6 @@ pub(crate) mod tests {
         assert_eq!(table.scalar, -3);
     }
 
-    /// The engine's timestamped-video case, its table verbatim: a (2, 4, 4) video is two
-    /// frames of (1, 4, 4), each its own span.
     #[test]
     fn a_video_row_is_one_frame_per_temporal_step() {
         let mut ids = vec![VISION_START, 42];
@@ -888,7 +821,6 @@ pub(crate) mod tests {
         assert_eq!(delta_of(&table), -4);
     }
 
-    /// The engine's mixed case: an image then a two-frame video.
     #[test]
     fn mixed_items_advance_by_each_grids_largest_side() {
         let mut ids = vec![10, VISION_START];
@@ -907,16 +839,13 @@ pub(crate) mod tests {
         )
         .unwrap();
         let rows = rows_of(&table);
-        // Text before the image: 0, 1; the image at 2 (2x2); text resumes at 4.
         assert_eq!(&rows[0][..8], &[0, 1, 2, 2, 2, 2, 4, 5]);
         assert_eq!(&rows[2][..8], &[0, 1, 2, 3, 2, 3, 4, 5]);
-        // The first frame at 6, text at 8, the second frame at 10, text at 12.
         assert_eq!(&rows[0][8..], &[6, 6, 6, 6, 8, 9, 10, 10, 10, 10, 12]);
         assert_eq!(&rows[1][8..], &[6, 6, 7, 7, 8, 9, 10, 10, 11, 11, 12]);
         assert_eq!(delta_of(&table), 13 - 19);
     }
 
-    /// Items in reverse prompt order are sorted, as the engine sorts them.
     #[test]
     fn items_out_of_prompt_order_are_sorted() {
         let mut ids = repeated(LAYOUT.image_token_id, 4);
@@ -942,7 +871,6 @@ pub(crate) mod tests {
         assert_eq!(rows_of(&sorted)[0], vec![0, 0, 0, 0, 2, 3, 3, 3, 3]);
     }
 
-    /// No grid on any item: linear positions and a zero delta, as the engine's rescan gives.
     #[test]
     fn a_prompt_without_grids_gets_linear_positions_and_a_zero_delta() {
         let table = table(&[5, 6, 7], &[(None, vec![(1, 1)])]).unwrap();
@@ -951,7 +879,6 @@ pub(crate) mod tests {
         assert_eq!(table.scalar, 0);
     }
 
-    /// Each precondition under which the engine abandons the rule is a refusal naming it.
     #[test]
     fn the_rules_preconditions_are_refused_by_name() {
         let mut ids = vec![10];
@@ -971,17 +898,13 @@ pub(crate) mod tests {
         ])
         .contains("overlap"));
         assert!(table(&[], &[]).unwrap_err().contains("non-empty prompt"));
-        // A video frame count of zero leaves no rows for its span.
         assert!(err(&[video(&[[0, 4, 4]], &[(1, 4)])]).contains("0 grid row(s) for 1"));
-        // More frames than spans is refused before any frame list exists.
         assert!(err(&[video(&[[1 << 40, 4, 4]], &[(1, 4)])]).contains("grid row(s) for 1"));
-        // A negative frame count is named with its row, not read as an overflow.
         assert!(
             err(&[video(&[[-1, 4, 4]], &[(1, 4)])]).contains("row 0 has a negative frame count -1")
         );
         assert!(err(&[video(&[[1, 4, 4], [-2, 4, 4]], &[(1, 4), (6, 9)])])
             .contains("video grid row 1 has a negative frame count -2"));
-        // A grid whose token count overflows is refused, not wrapped.
         assert!(
             err(&[image(&[[1, 22, 2 * 0x2E8B_A2E8_BA2E_8BA3]], &[(1, 4)])]).contains("overflows")
         );
@@ -1037,8 +960,6 @@ pub(crate) mod tests {
         .contains("holds 2 values"));
     }
 
-    /// Seconds per grid read as float32 whatever the width, a flag by any true value; any
-    /// other dtype is refused.
     #[test]
     fn video_timing_tensors_read_as_the_engine_reads_them() {
         let tensor = |dtype: &str, shape: Vec<u32>, bytes: Vec<u8>| tokenspeed_proto::TensorData {
@@ -1052,7 +973,6 @@ pub(crate) mod tests {
             seconds_per_grid(key, &tensor("float32", vec![2], f32_bytes)).unwrap(),
             vec![0.5, 0.1]
         );
-        // A float64 rounds to the nearest float32, an integer converts.
         assert_eq!(
             seconds_per_grid(
                 key,
@@ -1099,8 +1019,6 @@ pub(crate) mod tests {
             &arch("Qwen4ExpForConditionalGeneration"),
             "qwen4_exp"
         ));
-        // Omni is picked by architecture whatever the model type says; a Qwen3-VL checkpoint
-        // is outside the engine's set; an architecture without its model type is not the rule.
         assert_eq!(
             RuleFamily::of(
                 &arch("Qwen3OmniMoeForConditionalGeneration"),
@@ -1123,8 +1041,6 @@ pub(crate) mod tests {
         assert!(!qwen35_lineage(&[], "qwen3_5"));
     }
 
-    /// Qwen3.5 needs all three layout facts; Omni needs the merge size, with the engine's
-    /// defaults for a clock the checkpoint leaves unsaid.
     #[test]
     fn each_family_reads_the_facts_its_rule_needs() {
         let qwen35 = PositionFacts {
@@ -1144,8 +1060,6 @@ pub(crate) mod tests {
             }),
             None
         );
-        // A source without the clock (the engine's handshake today) gets no rule, not the
-        // engine's defaults guessed in.
         let merge_only = PositionFacts {
             spatial_merge_size: Some(2),
             ..PositionFacts::default()
@@ -1254,8 +1168,6 @@ pub(crate) mod tests {
         (from..from + n as i64).collect()
     }
 
-    /// The engine's mixed case (`test_mixed_modalities_follow_authored_offsets`): audio, an
-    /// image and a one-second-per-grid video over 25 tokens, items out of order.
     #[test]
     fn omni_mixed_modalities_follow_the_authored_offsets() {
         let table = omni_table(
@@ -1283,8 +1195,6 @@ pub(crate) mod tests {
         assert_eq!(table.scalar, 4);
     }
 
-    /// The engine's fractional case (`test_multiple_videos_support_fractional_seconds_per_grid`):
-    /// videos at 0.5 and 1.5 seconds per grid; the time axis truncates as torch does.
     #[test]
     fn omni_videos_tick_their_own_seconds_per_grid() {
         let table = omni_table(
@@ -1299,17 +1209,11 @@ pub(crate) mod tests {
         assert_eq!(&rows[0][2..10], &[2, 2, 2, 2, 8, 8, 8, 8]);
         assert_eq!(&rows[0][12..20], &[11, 11, 11, 11, 30, 30, 30, 30]);
         assert_eq!(delta_of(&table), 11);
-        // A video without seconds ticks the checkpoint's seconds per chunk (2 s: 26 positions
-        // a step); an image ticks the bare clock, which a one-step image never shows.
         let table = omni_table(10, &[omni_video(&[[2, 4, 4]], &[(1, 8)], None)]).unwrap();
         assert_eq!(&rows_of(&table)[0][1..9], &[1, 1, 1, 1, 27, 27, 27, 27]);
         assert_eq!(delta_of(&table), 28 + 1 - 10);
-        // One value for one row is the broadcast arm again.
         let table = omni_table(10, &[omni_video(&[[2, 4, 4]], &[(1, 8)], Some(&[0.5]))]).unwrap();
         assert_eq!(&rows_of(&table)[0][1..9], &[1, 1, 1, 1, 7, 7, 7, 7]);
-        // One value per grid row: each row ticks its own clock (the engine's table for rows
-        // at 0.5 and 1.5 s: the second starts at 8, and its second step is 1.5 * 13 = 19.5 on,
-        // truncated).
         let table = omni_table(
             18,
             &[omni_video(
@@ -1335,8 +1239,6 @@ pub(crate) mod tests {
         assert_eq!(delta_of(&table), 11);
     }
 
-    /// Every precondition the engine's Omni rule raises on is a refusal naming it
-    /// (`test_rejects_audio_in_video_interleaving`, `test_rejects_placeholder_grid_mismatch`, ...).
     #[test]
     fn the_omni_rules_preconditions_are_refused_by_name() {
         let err = |seq_len: usize, specs: &[OmniSpec]| omni_table(seq_len, specs).unwrap_err();
@@ -1365,10 +1267,6 @@ pub(crate) mod tests {
         )
         .contains("2 video_second_per_grid value(s) for 1"));
         assert!(err(0, &[]).contains("non-empty prompt"));
-        // Refused where the engine's cast would wrap into a garbage table: a non-finite or
-        // negative seconds value, a step whose product leaves the range a position holds
-        // (the engine serves `[2, 2, 2]` at 1e18 s per grid with i64::MIN + 1 in its table),
-        // and a running position no `i64` takes.
         assert!(err(
             4,
             &[omni_video(&[[2, 2, 2]], &[(1, 2)], Some(&[f32::INFINITY]))]
@@ -1382,8 +1280,6 @@ pub(crate) mod tests {
             err(4, &[omni_video(&[[2, 2, 2]], &[(1, 2)], Some(&[1e18]))])
                 .contains("past what a position holds")
         );
-        // Three such videos: each advances the running position by 3.9e18,
-        // and the third's step no longer fits beside it.
         assert!(err(
             10,
             &[
@@ -1393,17 +1289,11 @@ pub(crate) mod tests {
             ]
         )
         .contains("overflows"));
-        // An item without spans contributes nothing, as the engine skips it;
-        // a prompt of audio alone is linear with a zero delta.
         let table = omni_table(4, &[omni_audio(&[(1, 2)]), omni_image(&[[1, 4, 4]], &[])]).unwrap();
         assert_eq!(rows_of(&table), vec![linear(0, 4); 3]);
         assert_eq!(table.scalar, 0);
     }
 
-    /// Per-request cost of each rule on one core, printed as a table (`--ignored
-    /// --nocapture`, release build, core pinned). `SMG_MROPE_SPEED_ITERATIONS` sets the
-    /// repetitions (2000 by default); `SMG_MROPE_SPEED_SHAPE` keeps one shape by index and
-    /// `SMG_MROPE_SPEED_RULE` one rule by name.
     #[test]
     #[ignore = "a timing table, run alone on a pinned core"]
     #[expect(clippy::print_stdout)]
@@ -1505,7 +1395,6 @@ pub(crate) mod tests {
                                 vec![(start as u64, (start + audio_len - 1) as u64)],
                             )
                         } else if modality == TokenSpeedWireModality::Video && !omni {
-                            // The Qwen3.5 rule reads a video as one span per temporal step.
                             let per_step = ((h / 2) * (w / 2)) as usize;
                             let mut spans = Vec::new();
                             for _ in 0..t {
@@ -1566,11 +1455,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The parity corpus: JSON cases with the engine's own tables
-    /// (`SMG_TOKENSPEED_MROPE_CORPUS=<file>`, from the engine's `compute_mrope_positions` on
-    /// CPU; `config.rule` names the family, Qwen3.5 when absent). Every table must match
-    /// bit for bit; a refused case must be one the engine refused too, or (Qwen3.5) one it
-    /// answered by rescanning the prompt.
     #[test]
     #[ignore = "set SMG_TOKENSPEED_MROPE_CORPUS to the engine-oracle corpus file"]
     #[expect(clippy::print_stderr)]
@@ -1584,7 +1468,6 @@ pub(crate) mod tests {
         let rule = match config["rule"].as_str().unwrap_or("qwen3_5") {
             "qwen3_omni" => PositionRule::Qwen3Omni(OmniLayout {
                 spatial_merge_size: merge,
-                // The engine's `getattr` defaults, which the launcher ships.
                 position_id_per_seconds: config["position_id_per_seconds"].as_f64().unwrap_or(13.0),
                 seconds_per_chunk: config["seconds_per_chunk"].as_f64().unwrap_or(2.0),
             }),

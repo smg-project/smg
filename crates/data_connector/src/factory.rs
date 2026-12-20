@@ -38,7 +38,6 @@ pub struct StorageFactoryConfig<'a> {
     pub oracle: Option<&'a OracleConfig>,
     pub postgres: Option<&'a PostgresConfig>,
     pub redis: Option<&'a RedisConfig>,
-    /// Bounds of the memory backend; `None` = [`MemoryConfig::default`].
     pub memory: Option<&'a MemoryConfig>,
     /// Wraps all three handles. Hook time falls outside remote store timeouts.
     pub hook: Option<Arc<dyn StorageHook>>,
@@ -57,8 +56,7 @@ fn contact_error(backend: &str, store: &str, bound: Duration, err: StoreContactE
     }
 }
 
-/// Mask the password in URL userinfo and `password` query parameters for logs, errors
-/// and configuration views. Postgres accepts either form.
+/// Postgres accepts the password in URL userinfo or a `password` query parameter; both are masked.
 pub fn redacted_url(url: &str) -> String {
     match Url::parse(url) {
         Ok(mut parsed) => {
@@ -88,10 +86,8 @@ pub fn redacted_url(url: &str) -> String {
     }
 }
 
-/// Create all configured storage handles.
-///
-/// # Errors
-/// Returns error string if required configuration is missing or initialization fails
+/// Create the storage handles of the configured history backend, or an error message when the
+/// configuration is invalid or the backend cannot be set up.
 pub async fn create_storage(config: StorageFactoryConfig<'_>) -> Result<StorageBundle, String> {
     let bundle = match config.backend {
         HistoryBackend::Memory => {
@@ -134,7 +130,6 @@ pub async fn create_storage(config: StorageFactoryConfig<'_>) -> Result<StorageB
                 oracle_cfg.pool_min, oracle_cfg.pool_max, oracle_cfg.op_timeout_secs
             );
 
-            // A timeout ends the wait. The thread runs until the driver returns.
             let storages = bounded(
                 create_oracle_storage(oracle_cfg).await?,
                 CallBound::new("oracle", oracle_cfg.op_timeout()),
@@ -147,7 +142,6 @@ pub async fn create_storage(config: StorageFactoryConfig<'_>) -> Result<StorageB
             let postgres_cfg = config
                 .postgres
                 .ok_or("Postgres configuration is required when history_backend=postgres")?;
-            // Reject a zero `op_timeout_secs` by name before it can fail every call.
             postgres_cfg
                 .validate_bounds()
                 .map_err(|e| format!("Invalid Postgres configuration: {e}"))?;

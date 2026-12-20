@@ -1,27 +1,5 @@
 //! LFM2.5: reasoning between `<think>` and `</think>`, the turn's calls between
-//! `<|tool_call_start|>` and `<|tool_call_end|>` as a Python list (`[get_weather(city='Paris')]`),
-//! everything else content. The model writes its own `<think>`, and a turn opens with
-//! `<|im_start|>assistant`, so the prompt's replay starts there. Recorded as `lfm2.5-1.2b-instruct`
-//! (LiquidAI/LFM2.5-1.2B-Instruct).
-//!
-//! [`lfm2_5_quoted`] is the same table for a template that writes a string argument between double
-//! quotes as it is, with no escape (`[open(path="C:\tmp\")]`), and every other value as Python
-//! writes it: the text between double quotes reads as written and is always a string (`"None"` is
-//! that word, not null), and a value written bare reads as Python's. Recorded as `lfm2.5-vl-450m`
-//! (LiquidAI/LFM2.5-VL-450M).
-//!
-//! [`lfm2_5_single_quoted`] is that table with the quotes the other way round, for a template that
-//! writes a string argument between single quotes as it is (`[open(path='C:\tmp\')]`). Recorded as
-//! `lfm2.5-230m` (LiquidAI/LFM2.5-230M).
-//!
-//! A JSON answer's whitespace is bounded. Held to a schema's JSON after a long thought, with the
-//! grammar starting at the first token, the model drifted into runs of tabs and newlines inside the
-//! object until the budget ended, where its own server, which lets no thought precede the answer,
-//! stopped every time. A run of at most thirty-two characters ends a drift of thousands and leaves
-//! pretty-printing its room: a newline and four-space indentation to a depth of seven, two-space to
-//! fifteen; past that the model writes the next token early, the JSON still valid. The bound goes
-//! with the table to every model that reads with it (the d1 family's checkpoints too, on which the
-//! drift was not measured).
+//! `<|tool_call_start|>` and `<|tool_call_end|>` as a Python list, everything else content.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
@@ -59,6 +37,8 @@ fn table(name: &str, dialect: Dialect) -> Format {
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::Pythonic(dialect))
         .opens_turn("<|im_start|>assistant")
+        // Unbounded, the model drifts into whitespace inside a schema's JSON until the budget
+        // ends; 32 still leaves room to pretty-print.
         .bounds_answer_whitespace(32)
 }
 
@@ -74,8 +54,6 @@ mod tests {
         Declared,
     };
 
-    /// A conversation that reached the model's turn behind a tool's answer: the earlier turn's
-    /// call, the answer, which quotes the thought's opener, and the user's next question.
     const AFTER_A_TOOL_RESULT: &str = "<|im_start|>user\nFind the tag that opens a thought.\
         <|im_end|>\n<|im_start|>assistant\n<|tool_call_start|>[search(query='thought tag')]\
         <|tool_call_end|><|im_end|>\n<|im_start|>tool\n{\"snippet\": \"a thought opens with \
@@ -103,8 +81,6 @@ mod tests {
 
     #[test]
     fn the_prompt_is_replayed_from_the_turn_opener_the_table_names() {
-        // A marker quoted in the user's turn moves nothing: the replay starts at the last
-        // `<|im_start|>assistant`.
         let prompt = "<|im_start|>user\nWhy did you print <think> there?<|im_end|>\n\
                       <|im_start|>assistant\n";
         let events = run(
@@ -120,9 +96,6 @@ mod tests {
 
     #[test]
     fn a_call_after_a_tool_result_is_the_turns_own_call() {
-        // The earlier turn's call and the tool's answer stand before the turn's opener and move
-        // nothing, the opener the answer quotes neither: the turn's call is its one call, and no
-        // text of it is content.
         let output = "<|tool_call_start|>[search(query='thought close tag')]<|tool_call_end|>";
         assert_eq!(
             the_same_at_every_cut(|pieces| run(AFTER_A_TOOL_RESULT, pieces), output),
@@ -140,8 +113,6 @@ mod tests {
 
     #[test]
     fn two_calls_after_content_are_two_calls_numbered_in_their_order() {
-        // The text before the list is content; the list's two calls are numbered in the order
-        // written, each with its own arguments.
         let prompt = "<|im_start|>user\nWeather in Lima, time in Quito?<|im_end|>\n\
                       <|im_start|>assistant\n";
         let output = "Looking both up.<|tool_call_start|>[get_weather(city='Lima'), \
@@ -164,8 +135,6 @@ mod tests {
 
     #[test]
     fn with_thinking_off_the_turn_is_content_from_its_first_byte() {
-        // Thinking switched off: the template writes nothing after the opener and the model no
-        // thought, so the turn starts in content and stays there.
         let prompt = "<|im_start|>user\nSay good morning.<|im_end|>\n<|im_start|>assistant\n";
         assert_eq!(
             the_same_at_every_cut(|pieces| run(prompt, pieces), "Good morning!"),
@@ -180,8 +149,6 @@ mod tests {
 
     #[test]
     fn a_thought_is_reasoning_ahead_of_its_turns_content_and_calls() {
-        // The thought is reasoning, and its close hands the turn to content, from which the calls
-        // open, also behind an earlier turn whose thought the template kept (`kept`).
         let kept = "<|im_start|>user\nWeather in Kyiv?<|im_end|>\n<|im_start|>assistant\n\
                     <think>One lookup.</think>Sunny in Kyiv.<|im_end|>\n<|im_start|>user\n\
                     And in Lviv and Odesa?<|im_end|>\n<|im_start|>assistant\n";
@@ -257,7 +224,6 @@ mod tests {
 
     #[test]
     fn the_single_quoted_table_reads_a_string_between_single_quotes_as_written() {
-        // No escape between the quotes, as under the double-quoted table.
         let output = concat!(
             r"<|tool_call_start|>[open(path='C:\tmp\', title='the 'draft' copy')]",
             "<|tool_call_end|>",
@@ -275,8 +241,6 @@ mod tests {
 
     #[test]
     fn the_single_quoted_table_reads_a_value_between_single_quotes_as_a_string() {
-        // As under the quoted table: the quotes are a string's whatever the tool declares or the
-        // text spells, and a value written bare, a double-quoted string included, is Python's.
         let declared = Declared::of(&[tool(
             "f",
             json!({"type": "object", "properties": {
@@ -304,8 +268,6 @@ mod tests {
 
     #[test]
     fn the_quoted_table_reads_a_value_between_double_quotes_as_a_string() {
-        // The template quotes a string alone, so its quotes are a string's whatever the tool
-        // declares or the text spells, and a value written bare is Python's.
         let declared = Declared::of(&[tool(
             "f",
             json!({"type": "object", "properties": {

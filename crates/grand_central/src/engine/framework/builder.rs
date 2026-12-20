@@ -10,9 +10,7 @@ use crate::{
 
 pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
-    /// One count per pair of send settings, in order of first use.
     sent_credits: Vec<Arc<DispatchCredit>>,
-    /// In spec order alongside `profiles`. Index into `sent_credits` if a stage asked for a count.
     sent_of: Vec<Option<usize>>,
     #[cfg(feature = "in-process")]
     stage_table: u64,
@@ -38,8 +36,6 @@ impl EngineBuilder {
         counts.find(|count| count.settings == settings).cloned()
     }
 
-    /// Admission load limits reuse a count with matching settings ([`Self::sent_under`])
-    /// or start one if no earlier reader requested it.
     #[cfg(feature = "in-process")]
     pub(crate) fn count_sent(&mut self, settings: SentSettings) -> Arc<DispatchCredit> {
         let count = self.sent_under(settings);
@@ -54,7 +50,6 @@ impl EngineBuilder {
         self.profiles.len()
     }
 
-    /// Pass the count the stages requested, reusing the same `Arc` for matching settings.
     pub(crate) fn push(&mut self, profile: Profile, asked: Option<Arc<DispatchCredit>>) {
         let read = asked.map(|asked| {
             let listed = |count: &Arc<DispatchCredit>| Arc::ptr_eq(count, &asked);
@@ -76,12 +71,8 @@ impl Engine {
         EngineBuilder::new(stage_table)
     }
 
-    /// A spec build vouches for its stage table's pickers and scorers. A hand-built
-    /// engine cannot infer picker kind or which scorers to skip from names alone
-    /// ([`Self::made_by_a_catalog`], [`Self::leave_unasked`]).
-    ///
-    /// In process, the stock table (zero) has no reader of per-row report ages, so rows
-    /// need no age stamp. Host stages and plugins give their tables nonzero numbers.
+    /// In process, the stock table (zero) has no reader of per-row report ages, so rows need no age
+    /// stamp; host stages and plugins use nonzero numbers.
     pub(crate) fn built(
         build: EngineBuilder,
         bindings: Vec<Binding>,

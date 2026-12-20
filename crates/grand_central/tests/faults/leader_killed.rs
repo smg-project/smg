@@ -1,7 +1,3 @@
-//! The leader killed under a load above the fleet's room (#11396): the
-//! takeover's times, the requests failed and decided alone, and each
-//! worker's peak of requests under the spec's limit.
-
 use std::{
     collections::HashMap,
     future::Future,
@@ -54,8 +50,6 @@ enum Takeover {
     Retry,
 }
 
-/// Every take must meet its own bounds. A copying standby can lose sync under
-/// load, so only a synced take completes that kill phase.
 fn check_takeover(
     lease: ElectionSettings,
     replication: Replication,
@@ -94,15 +88,13 @@ fn check_takeover(
 /// A link's redial: a wait cut to 1 s, plus up to 1 s (`LinkKeeper::start`).
 const REDIALS_WITHIN: Duration = Duration::from_secs(2);
 
-/// A new leader with no copied list answers `Busy` until its rows stood
-/// still 5 s, at a look once a second (`SETTLE` and `LOOK`,
-/// `watch_workers.rs`); a gateway's watch then reads the list within a
+/// A new leader with no copied list answers `Busy` until its rows stood still 5 s, at a look once a
+/// second (`SETTLE` and `LOOK`, `watch_workers.rs`); a gateway's watch then reads the list within a
 /// redial.
 const PROVEN_WITHIN: Duration = Duration::from_secs(5 + 1);
 
 const FAILED_ALLOWED: usize = 0;
 
-/// Each gateway's allowance and the new leader's minimum share after recovery.
 const ALONE_AFTER_ALLOWED: u64 = 10;
 const LEADER_PERCENT_AFTER: u64 = 95;
 
@@ -112,20 +104,15 @@ fn meets_recovery_limits(controller: u64, local: u64) -> bool {
         && controller * 100 >= (controller + local) * LEADER_PERCENT_AFTER
 }
 
-/// The queue and the picker share the admission's limit on each worker.
 const LIMIT: usize = 4;
 const WORKERS: usize = 4;
-/// The fleet answers `LIMIT * WORKERS / HOLD`, 40 a second: the load sends
-/// half that, then one and a half times it across the kill.
 const HOLD: Duration = Duration::from_millis(400);
 const STEADY_RATE: u32 = 20;
 const OVER_RATE: u32 = 60;
 
 const STEADY: usize = 2 * STEADY_RATE as usize;
-/// One second of answers at capacity, counted twice before the kill and once after.
 const ANSWERS_PER_BATCH: usize = 40;
 
-/// A queue that holds every request of the gap and of its backlog.
 const HELD: usize = 2000;
 
 /// A loopback poll can beat a dispatched request to its worker.
@@ -314,10 +301,8 @@ async fn an_unsynced_follower_takes_over_a_leader_killed_just_before_a_renewal()
     killed_under_load(Replication::Refused, KillAt::BeforeRenewal).await;
 }
 
-/// A standby that copies nothing leads with no worker: the fleet registers again.
 async fn killed_under_load(replication: Replication, at: KillAt) {
     let run = |attempt| async move {
-        // Kept unless the case passes: a failure's logs stay to be read.
         let mut dir = tempfile::tempdir().expect("a temp dir");
         dir.disable_cleanup(true);
         writeln!(
@@ -552,7 +537,6 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         .expect("the case ends inside its outer bound");
 }
 
-// One gateway can supply both batches alone. The leader must be serving both and holding work.
 fn check_overload(
     before: [Decisions; 2],
     current: [Decisions; 2],
@@ -573,7 +557,6 @@ fn check_overload(
     Ok(())
 }
 
-/// Check gaps across SIGKILL so bursts cannot hide stalls. Extra picks make receipts ambiguous.
 fn check_traffic(
     gateways: [SocketAddr; 2],
     killed: Instant,
@@ -926,8 +909,6 @@ fn the_lease_must_be_acquired_in_bounds_even_when_leading_is_logged_later() {
 fn a_standby_leads_no_sooner_than_the_lease_left_at_the_kill() {
     let lease = ElectionSettings::default();
     let ms = Duration::from_millis;
-    // The renewal's age at the kill, a takeover's time after it, and
-    // whether that time is in bounds.
     let rows = [
         (ms(1), ms(2_800), false),
         (ms(1), ms(2_999), true),

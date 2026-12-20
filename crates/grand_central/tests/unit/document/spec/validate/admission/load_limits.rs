@@ -1,15 +1,9 @@
-//! A load limit: each field at its edge, the words that left the layout, the order of its roles,
-//! the signal age limit it needs, and its place beside a scheduler.
-
 use serde_json::json;
 
 use super::*;
 
-/// A load limit's fields, each at an edge. A load limit reads the workers
-/// of a role.
 #[test]
 fn each_field_of_a_load_limit_is_held_at_its_edge() {
-    // The metric `sent.requests` at `first`, and each of `more` behind it.
     let counted = |first: f64, more: Value| {
         let mut metrics = vec![json!({ "name": "sent.requests", "multiplier": first })];
         for (name, multiplier) in more.as_object().expect("metrics") {
@@ -66,7 +60,6 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
         (json!({ "limit": 1.1e12 }), "limit", "1100000000000"),
         (json!({ "limit": 9e-13 }), "limit", "0.0000000000009"),
         (json!({ "limit": "queued" }), "limit", "queued"),
-        // The running window is the one field of a report that is a limit.
         (json!({ "limit": "load.queued" }), "limit", "load.queued"),
         (
             json!({ "limit": "signal.undeclared" }),
@@ -89,7 +82,6 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
             "reopen_at_percent",
             "150",
         ),
-        // A percent is a whole number: one with a fraction is refused.
         (
             json!({ "headroom_percent": 7.2 }),
             "headroom_percent",
@@ -173,14 +165,11 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
     none_listed["load_limits"]["decode"] = json!([]);
     let told = bad("admissions.held.load_limits.decode", "[]");
     assert_eq!(refused_field(&listing(none_listed)), told);
-    // The limit left out is read as the key with nothing under it: the
-    // document parses, and the validator tells the word.
     let mut lacking = least();
     let limit = lacking["load_limits"]["single"][0].as_object_mut();
     limit.expect("an object of fields").remove("limit");
     let told = bad("admissions.held.load_limits.single[0].limit", "unset");
     assert_eq!(refused_field(&listing(lacking)), told);
-    // No load limit counts the engine's own sends.
     let uncounted = listing(load_limit(
         json!({ "metrics": [{ "name": "load.queued" }] }),
     ));
@@ -188,8 +177,6 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
     assert_eq!(refused_field(&uncounted), told);
 }
 
-/// The list form is refused by words that name the map by role; each old
-/// word by its path, with the word written now.
 #[test]
 fn a_load_limit_in_the_old_words_is_told_what_to_write() {
     let listed = admission(json!({ "load_limits": [least()["load_limits"]["single"][0]] }));
@@ -220,7 +207,6 @@ fn a_load_limit_in_the_old_words_is_told_what_to_write() {
     assert!(serde_json::from_value::<Admission>(nameless).is_err());
 }
 
-/// The engine keeps its rules in this order, and a load limit's use states its place in it.
 #[test]
 fn the_load_limits_are_listed_by_role_in_one_order() {
     let of = |limit: f64| json!({ "limit": limit, "metrics": [{ "name": "sent.requests" }] });
@@ -300,9 +286,6 @@ fn a_load_limit_needs_an_age_limit_only_where_it_reads_a_signal() {
     assert!(no_age.validate().is_ok());
 }
 
-/// An empty list of limits holds no limit: it reads as the key left out,
-/// and so does the key with nothing under it, down to the document's bytes
-/// and its digest.
 #[test]
 fn an_empty_list_of_limits_reads_as_left_out() {
     let plain = listing(least());
@@ -317,11 +300,6 @@ fn an_empty_list_of_limits_reads_as_left_out() {
     }
 }
 
-/// An admission states load limits, rate limits or both. With no load limit
-/// the hold's rules fall away: it states no scheduler, and no load limit
-/// names a `sent.` metric. An admission that no binding names may state
-/// neither, and one that a binding names with neither is refused by its
-/// name.
 #[test]
 fn an_admission_states_load_limits_rate_limits_or_both() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -339,7 +317,6 @@ fn an_admission_states_load_limits_rate_limits_or_both() {
         "on, with no load limit and no rate limit",
     );
     assert_eq!(refused_field(&bare), told);
-    // The share is held to its range with no load limit too.
     let none = listing(json!({ "share": 1.5, "rate_limits": [{ "requests_per_minute": 1 }] }));
     assert_eq!(refused_field(&none), bad("admissions.held.share", "1.5"));
 }
@@ -364,12 +341,9 @@ fn a_limit_on_sends_and_a_scheduler_come_together() {
         let words = refused.to_string();
         assert!(words.contains("the admission states none"), "{words}");
     }
-    // An admission with no limit either is held to the same word.
     let empty = listing(json!({ "scheduler": least()["scheduler"] }));
     assert_eq!(refusal(&empty).field_path(), path);
-    // The key with nothing under it reads as the key left out.
     assert!(alone(Value::Null).validate().is_ok());
-    // A load limit with no scheduler.
     let mut bare = least();
     let fields = bare.as_object_mut().expect("an object of fields");
     fields.remove("scheduler");
@@ -380,12 +354,6 @@ fn a_limit_on_sends_and_a_scheduler_come_together() {
     assert!(words.contains(states), "{words}");
 }
 
-/// A word that left the layout is refused first, by its old path, with the
-/// value as the document writes it, in a sentence that names the word's
-/// new place: at its old default too, and ahead of every word of the new
-/// layout. Among several the first of the layout's old order is told. A
-/// print of such a document keeps the word, so a copy that is printed and
-/// read again is refused as the document is.
 #[test]
 fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
     let left = [
@@ -428,8 +396,6 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
     ];
     for (written, word, value, place) in left {
         let path = format!("admissions.held.{word}");
-        // Beside the new layout's words, and in an admission that writes
-        // the old word alone: the old word is told, never an unset one.
         for document in [
             listing(admission(written.clone())),
             listing(written.clone()),
@@ -437,32 +403,18 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
             assert_eq!(refused_field(&document), bad(&path, value), "{written}");
             let words = refusal(&document).to_string();
             assert!(words.contains(place), "{words}");
-            // A print of the document keeps the word, as its text: a copy
-            // that is printed and read again is refused as the document is.
             let printed = serde_json::to_string(&document).expect("JSON");
             let copy: PolicySpec = serde_json::from_str(&printed).expect("a well-formed copy");
             assert_eq!(refused_field(&copy), bad(&path, value), "{printed}");
         }
     }
-    // The first of several, in the order the old layout listed them.
     let several = admission(json!({ "bands": [], "queue_size": 8 }));
     let told = bad("admissions.held.queue_size", "8");
     assert_eq!(refused_field(&listing(several)), told);
-    // An old word inside a queue is a word no queue has: the reader
-    // refuses it as any unknown one.
     let inside = queued(json!({ "queue_size": 8 }));
     assert!(serde_json::from_value::<Admission>(inside).is_err());
 }
 
-/// An admission of the old layout with a load limit wrote its cap, its
-/// longest wait and its retry range: none had a default. It wrote no range
-/// of bands where it held the bands under 0, the old default. So every such
-/// admission meets the cap's refusal, and that sentence names the priority
-/// that holds the old bands. It names it every time, beside the new
-/// layout's words too: an old range is refused ahead of the cap, so no
-/// document that meets the cap's refusal still writes one. A queue that
-/// writes the named priority holds the bands under 0, as before. A queue
-/// that leaves its priority out holds band 0 and every band above it too.
 #[test]
 fn the_old_caps_refusal_names_the_priority_that_holds_the_old_bands() {
     let old = json!({
@@ -480,7 +432,6 @@ fn the_old_caps_refusal_names_the_priority_that_holds_the_old_bands() {
     for document in [listing(old), listing(beside)] {
         assert_eq!(refusal(&document).to_string(), told);
     }
-    // The priority between the sentence's ticks, as a queue writes it.
     let named = "priority: -1";
     assert!(told.contains(&format!("`{named}`")), "{told}");
     let queue = |priority: &str| -> AdmissionQueue {

@@ -1,12 +1,6 @@
-//! When the gateway gives up a late pick or one with no usable target, the controller
-//! has already admitted the request. The host places locally without holding it, counting
-//! an admission answer or charging it again at placement or completion.
-
 use super::*;
 use crate::{document::spec::TenantSpec, engine::framework::admission::booked::tests::charged};
 
-/// The host in this fixture gets no load report. Its enforced limit would count no
-/// workers and hold a request judged locally on a ticket.
 fn reading() -> InProcess {
     let mut document = admitting("enforce");
     let limit = json!({ "single": [{ "limit": 64, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
@@ -15,7 +9,6 @@ fn reading() -> InProcess {
     holds(document)
 }
 
-/// Count admission answers across all priorities and results, plus the load limits reported.
 fn counted_and_made(host: &Host) -> (u64, usize) {
     let (mut answers, mut made) = (0, 0);
     host.engine.admission_counts(|count| answers += count.count);
@@ -129,8 +122,6 @@ fn limited(limits: serde_json::Value) -> InProcess {
     holds(document)
 }
 
-/// With `cache_aware` and a limit on part of the input, the host estimates the charge
-/// during a local decision when the request states its size.
 fn limited_reading(limits: serde_json::Value) -> InProcess {
     let mut document = admitting("enforce");
     let reading = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -144,7 +135,6 @@ fn limited_reading(limits: serde_json::Value) -> InProcess {
     holds(document)
 }
 
-/// Tokens spent by the first limit and requests with a charge still on file.
 fn spent_and_kept(host: &Host) -> (f64, usize) {
     let document = host.engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -161,7 +151,6 @@ fn long_answer() -> Outcome {
     }
 }
 
-/// The second limit covers each token kind so the page includes completion tokens too.
 #[tokio::test(start_paused = true)]
 async fn a_pick_given_up_is_trued_up_by_no_limit_of_tokens_of_the_hosts() {
     let mut peer = Peer::speaking(8, 3);
@@ -228,7 +217,6 @@ async fn a_pick_given_up_is_trued_up_by_no_limit_under_a_profile_that_reads_hold
         }
     ]);
     let host = Host::of(limited_reading(limits), 2, &peer);
-    // The retry's first attempt failed on the first worker.
     let tried = [worker_id(host.workers[0].as_ref())];
     for (attempt, tried) in [(0, &tried[..0]), (1, &tried[..])] {
         let request = PlaceRequest {
@@ -257,7 +245,6 @@ async fn a_pick_given_up_is_trued_up_by_no_limit_under_a_profile_that_reads_hold
     }
 }
 
-/// The controller charged the first decision. Its pick is the tried worker whose send failed.
 #[tokio::test(start_paused = true)]
 async fn a_retry_behind_a_pick_given_up_is_trued_up_by_no_limit_of_tokens_of_the_hosts() {
     let mut peer = Peer::speaking(8, 3);
@@ -279,8 +266,6 @@ async fn a_retry_behind_a_pick_given_up_is_trued_up_by_no_limit_of_tokens_of_the
     drop(given_up);
 }
 
-/// Above `TOP` the first binding bypasses admission. Only a priority cut selects the
-/// admission binding for these requests.
 fn cutting() -> InProcess {
     let mut document = admitting("enforce");
     let other = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -316,7 +301,6 @@ fn cuts_counted(host: &Host) -> u64 {
     count.expect("the count's row").parse().expect("a count")
 }
 
-/// The controller counts cuts under its own spec. The host still applies its tenant cap.
 #[tokio::test(start_paused = true)]
 async fn a_pick_given_up_is_placed_in_its_cut_band_and_its_host_counts_no_cut() {
     let mut peer = Peer::speaking(8, 3);

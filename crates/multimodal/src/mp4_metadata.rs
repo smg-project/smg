@@ -1,30 +1,5 @@
-//! The video stream metadata the probe tool reports for an MP4 / MOV file, read from the
-//! container's own tables so the media connector can size a clip (frame count, frame rate,
-//! duration) without a probe process.
-//!
-//! The file shape is checked, not assumed: the first video track (the probe's `v:0`; later
-//! video tracks are ignored, as the probe ignores them), a single constant frame duration, an
-//! edit list that is the whole track at rate 1.0 exactly or none, a stated size and a positive
-//! duration. Any other file returns `None` and keeps the probe process, so the values returned
-//! are the probe's for every file accepted (the agreement test runs the tool when it is
-//! installed).
-//!
-//! Caveat: the size is the sample entry's, what the muxer wrote; the probe replaces it with the
-//! decoder's own size after it has looked at the stream. The two agree on the files common
-//! muxers write, and the connector checks the decoded frames' own size against this one and
-//! re-reads a disagreeing file from the probe before any raw framing.
-//!
-//! - `width` / `height`: the first visual sample entry's;
-//! - `duration_ts` / `time_base`: the media header's duration and time scale
-//!   (the stream duration the tool prints is their product, with six decimals);
-//! - `nb_frames`: the sample count;
-//! - `avg_frame_rate`: the time scale times the sample count over the track
-//!   duration, in lowest terms (the demuxer's own derivation);
-//! - the movie header's duration and time scale for the container's duration.
-//!
-//! The edit list may start at the track's first sample or at the codec's reorder delay (where
-//! ffmpeg's muxer starts it by default for a video with B-frames); the demuxer reports the
-//! same numbers either way (see `edit_list_is_whole_track`).
+//! Reads the video stream metadata the probe tool reports for an MP4 / MOV from the container's
+//! tables; any shape not checked to match the probe returns `None` and keeps the probe process.
 
 use std::{
     fs::File,
@@ -32,11 +7,8 @@ use std::{
     path::Path,
 };
 
-/// The largest `moov` box read into memory; a sane container's is kilobytes
-/// per minute of video.
 const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
 
-/// What the container says about its first video track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ContainerVideoInfo {
     pub(crate) width: u32,
@@ -44,10 +16,8 @@ pub(crate) struct ContainerVideoInfo {
     /// The track's media duration, in `timescale` units per second.
     pub(crate) duration_ts: u64,
     pub(crate) timescale: u32,
-    /// The average frame rate as a reduced fraction.
     pub(crate) frame_rate: (u64, u64),
     pub(crate) frame_count: u64,
-    /// The movie's duration and time scale (the container's duration).
     pub(crate) movie_duration_ts: u64,
     pub(crate) movie_timescale: u32,
 }
@@ -67,17 +37,14 @@ impl ContainerVideoInfo {
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
     }
 
-    /// The stream duration in seconds, as the tool reports it.
     pub(crate) fn stream_duration_seconds(&self) -> Option<f64> {
         Self::seconds(self.duration_ts, self.timescale)
     }
 
-    /// The container duration in seconds, as the tool reports it.
     pub(crate) fn movie_duration_seconds(&self) -> Option<f64> {
         Self::seconds(self.movie_duration_ts, self.movie_timescale)
     }
 
-    /// The frame rate as the tool's `num/den` string reads back.
     pub(crate) fn frames_per_second(&self) -> Option<f64> {
         let (num, den) = self.frame_rate;
         let ratio = num as f64 / den as f64;
@@ -85,8 +52,6 @@ impl ContainerVideoInfo {
     }
 }
 
-/// Reads the file's container tables; `Ok(None)` when the file is not an
-/// MP4 / MOV of the shape described above.
 pub(crate) fn read(path: &Path) -> io::Result<Option<ContainerVideoInfo>> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -136,7 +101,6 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<ContainerVideoInfo>> {
     Ok(None)
 }
 
-/// The boxes of `data`: `(kind, payload)` in order; `None` on a malformed size.
 fn boxes(data: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
     let mut out = Vec::new();
     let mut offset = 0usize;
@@ -195,7 +159,6 @@ fn be_u16(data: &[u8], at: usize) -> Option<u16> {
         .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
-/// `(timescale, duration)` of a movie or media header (versions 0 and 1).
 fn header_timescale_duration(payload: &[u8]) -> Option<(u32, u64)> {
     match payload.first()? {
         0 => Some((be_u32(payload, 12)?, u64::from(be_u32(payload, 16)?))),
@@ -204,8 +167,7 @@ fn header_timescale_duration(payload: &[u8]) -> Option<(u32, u64)> {
     }
 }
 
-/// Whether the demuxer reads `time_scale` as written: it holds a time scale
-/// in a signed 32-bit integer and puts 1 in place of one that is not
+/// The demuxer holds a time scale in a signed 32-bit integer and puts 1 in place of one that is not
 /// positive (zero, or past `i32::MAX`).
 fn time_scale_kept(time_scale: u32) -> bool {
     i32::try_from(time_scale).is_ok_and(|time_scale| time_scale > 0)
@@ -214,8 +176,7 @@ fn time_scale_kept(time_scale: u32) -> bool {
 fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
     let top = boxes(moov)?;
     let (movie_timescale, movie_duration_ts) = header_timescale_duration(child(&top, *b"mvhd")?)?;
-    // A time scale the demuxer replaces makes its numbers not the header's; and against a zero
-    // movie time scale a zero-length edit would pass for the track.
+    // Against a zero movie time scale a zero-length edit would pass for the track.
     if !time_scale_kept(movie_timescale) {
         return None;
     }
@@ -229,7 +190,6 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
         if hdlr.get(8..12)? != b"vide" {
             continue;
         }
-        // The first video track decides.
         let (timescale, duration_ts) = header_timescale_duration(child(&mdia, *b"mdhd")?)?;
         if !time_scale_kept(timescale) || duration_ts == 0 {
             return None;
@@ -244,9 +204,8 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
         if count == 0 || delta == 0 || count.checked_mul(delta)? != duration_ts {
             return None;
         }
-        // After the sample table: a codec delay is counted in its frames. At
-        // most one edit list in at most one `edts`: of several, the demuxer
-        // reads the last that has entries.
+        // At most one edit list in at most one `edts`: of several, the demuxer reads the last that
+        // has entries.
         if let Some(edts) = sole_child(&trak, *b"edts")? {
             if !edit_list_is_whole_track(
                 sole_child(&boxes(edts)?, *b"elst")??,
@@ -266,7 +225,6 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
         if sample_count != count {
             return None;
         }
-        // The demuxer's average frame rate: time scale x frames / duration, reduced.
         let num = u64::from(timescale).checked_mul(count)?;
         let g = gcd(num, duration_ts);
         return Some(ContainerVideoInfo {
@@ -283,14 +241,10 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
     None
 }
 
-/// The deepest codec reorder delay accepted as an edit-list start, in frames: the decoded
-/// picture buffer bounds it (16 in H.264, 15 in HEVC).
+/// The decoded picture buffer bounds the reorder delay (16 in H.264, 15 in HEVC).
 const MAX_REORDER_FRAMES: u64 = 16;
 
-/// Whether an edit list starting `media_time` media ticks into the track starts where a muxer
-/// starts one: the first sample, or a codec reorder delay of whole frames (`delta` ticks each)
-/// up to [`MAX_REORDER_FRAMES`]. A negative start is neither: `-1` is an empty edit, which
-/// presents nothing for its duration, and the format defines no other.
+/// A negative start is no reorder delay: `-1` is an empty edit, which presents nothing.
 fn is_codec_reorder_delay(media_time: i64, delta: u64) -> bool {
     let Ok(media_time) = u64::try_from(media_time) else {
         return false;
@@ -298,20 +252,8 @@ fn is_codec_reorder_delay(media_time: i64, delta: u64) -> bool {
     delta != 0 && media_time % delta == 0 && media_time / delta <= MAX_REORDER_FRAMES
 }
 
-/// True for an edit list of one entry, at normal speed, whose duration is the track's and which
-/// starts at the first sample or at a codec reorder delay: the shapes under which the demuxer's
-/// stream duration is the media header's and its frame count the sample count.
-///
-/// # Invariants
-///
-/// The start is in none of the demuxer's numbers: it takes the stream duration from the media
-/// header, the sample table and the edit's duration, and the frame count and average rate from
-/// the sample table. A whole-track edit therefore reports the same wherever it starts, and an
-/// edit shorter than the track is refused by the duration clause. The start is held to what a
-/// muxer writes all the same (whole frames up to [`MAX_REORDER_FRAMES`]) so that a shape nobody
-/// has compared with the probe keeps the probe. It is not checked against the track's
-/// composition offsets: a start past the codec's own delay drops frames from the decoded output
-/// and the probe still counts them. `delta` is the track's one frame duration, already checked.
+/// The start is in none of the demuxer's numbers; it is held to what a muxer writes so a shape
+/// never compared with the probe keeps the probe.
 fn edit_list_is_whole_track(
     elst: &[u8],
     duration_ts: u64,
@@ -347,8 +289,7 @@ fn edit_list_is_whole_track(
         },
         _ => return false,
     };
-    // A start a muxer writes (media time scale), rate 1.0 exactly, and the edit's duration
-    // (movie time scale) equal to the track's (media time scale).
+    // The edit's duration is in the movie time scale, the track's in the media time scale.
     is_codec_reorder_delay(media_time, delta)
         && rate == 1
         && fraction == 0
@@ -356,13 +297,10 @@ fn edit_list_is_whole_track(
             == u128::from(duration_ts) * u128::from(movie_timescale)
 }
 
-/// `(width, height)` of the first visual sample entry of an `stsd` box.
 fn sample_entry_size(stsd: &[u8]) -> Option<(u32, u32)> {
     if be_u32(stsd, 4)? == 0 {
         return None;
     }
-    // After the full-box header and the entry count: the first sample entry,
-    // a box whose visual payload carries the size at offsets 24 and 26.
     let entry = &stsd[8..];
     let size = be_u32(entry, 0)? as usize;
     if size < 8 + 28 || size > entry.len() {
@@ -400,8 +338,6 @@ mod tests {
         out
     }
 
-    /// A movie of `frames` frames of `delta` ticks at `timescale`, one video
-    /// track, `width` x `height`, an optional edit list.
     fn movie(
         timescale: u32,
         delta: u32,
@@ -417,8 +353,6 @@ mod tests {
         movie_with_edts(timescale, delta, frames, width, height, &edts, stts_entries)
     }
 
-    /// `movie`, with `edts` (whole boxes, as many as it holds) where the
-    /// track keeps its edit list.
     fn movie_with_edts(
         timescale: u32,
         delta: u32,
@@ -488,8 +422,6 @@ mod tests {
         elst
     }
 
-    /// `whole_track_edit`, starting `media_time` media ticks into the track
-    /// instead of at its first sample (`-1`: an empty edit).
     fn edit_starting_at(movie_duration_ms: u32, media_time: i32) -> Vec<u8> {
         let mut elst = whole_track_edit(movie_duration_ms);
         elst[12..16].copy_from_slice(&media_time.to_be_bytes());
@@ -503,8 +435,6 @@ mod tests {
         file
     }
 
-    /// A 64-bit box size chosen so that `offset + size` wraps to zero: the
-    /// walk rejects the file instead of starting over at the top forever.
     #[test]
     fn a_box_size_that_wraps_the_offset_is_rejected_not_walked() {
         let mut bytes = boxed(*b"ftyp", &[0u8; 8]);
@@ -524,8 +454,6 @@ mod tests {
         assert!(boxes(&payload).is_none());
     }
 
-    /// An edit at rate 1.5 (`0x0001_8000`) is not the whole track at normal
-    /// speed, even though its integer part reads 1.
     #[test]
     fn an_edit_at_a_fractional_rate_keeps_the_probe() {
         let mut elst = whole_track_edit(1000);
@@ -543,8 +471,6 @@ mod tests {
         assert!(read(file.path()).expect("readable").is_none());
     }
 
-    /// A 24 fps track of 24 frames with the whole-track edit list: the
-    /// probe's numbers (1.000000 s, 24/1, 24 frames, 320x240).
     #[test]
     fn a_constant_rate_track_is_read_like_the_probe() {
         let file = written(&movie(
@@ -566,8 +492,6 @@ mod tests {
         assert_eq!(info.frames_per_second(), Some(24.0));
     }
 
-    /// NTSC rates reduce the way the demuxer reduces them and print the way
-    /// the tool prints them.
     #[test]
     fn fractional_rates_reduce_and_round_like_the_tool() {
         let file = written(&movie(30000, 1001, 300, 1280, 720, None, vec![(300, 1001)]));
@@ -577,8 +501,6 @@ mod tests {
         assert_eq!(info.frames_per_second(), Some(30000.0 / 1001.0));
     }
 
-    /// An edit starting at a codec reorder delay (whole frames, 16 at most) reads like one
-    /// starting at the first sample; `ctts` is not read (the media agreement test runs B-frames).
     #[test]
     fn a_codec_delay_edit_is_read_like_the_probe() {
         let undelayed = written(&movie(
@@ -610,8 +532,6 @@ mod tests {
         }
     }
 
-    /// Starts a muxer does not write for a codec delay keep the probe: past 16 frames, part of
-    /// a frame in, or negative (`-1` is an empty edit; the format defines no other).
     #[test]
     fn an_edit_that_is_no_codec_delay_keeps_the_probe() {
         for media_time in [512 * 17, 700, -1, -512] {
@@ -632,19 +552,11 @@ mod tests {
         }
     }
 
-    /// An edit at a codec delay that is not the one whole track at normal speed keeps the probe.
-    /// A shortened edit changes the demuxer's report; rate and entry count are shape policy.
     #[test]
     fn an_edit_that_is_not_the_whole_track_keeps_the_probe() {
-        // 0.9 s of the 1 s track: a trim the tables do not show.
         let shortened = edit_starting_at(900, 1024);
-        // Rate 2.0 (`0x0002_0000`), whose fraction is zero.
         let mut doubled = edit_starting_at(1000, 1024);
         doubled[16..18].copy_from_slice(&2u16.to_be_bytes());
-        // Two entries: 83 ms of nothing (an empty edit) and then the track,
-        // as `-avoid_negative_ts make_zero` writes it, which its first start
-        // declines as well; and the whole track followed by half of it
-        // again, which only the entry count declines.
         let two_entries = |entries: [(u32, i32); 2]| {
             let mut elst = full(0, &2u32.to_be_bytes());
             for (duration, start) in entries {
@@ -674,17 +586,12 @@ mod tests {
         }
     }
 
-    /// A media header running past the sample table (18432 ticks against 8 frames of 2048, as
-    /// ffmpeg's muxer writes for some B-frame clips) keeps the probe: the demuxer reports the
-    /// shorter of the two, which this module does not compute.
     #[test]
     fn a_media_header_past_the_samples_keeps_the_probe() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/videos/testsrc_128x96_8fps_1s.mp4");
         assert_eq!(read(&fixture).expect("readable"), None);
         let mut bytes = std::fs::read(&fixture).expect("fixture bytes");
-        // The edit's duration, in the movie's milliseconds: after the `elst`
-        // box type, its version, flags and entry count.
         let elst = bytes
             .windows(4)
             .position(|kind| kind == b"elst")
@@ -695,9 +602,6 @@ mod tests {
         assert_eq!(read(written(&bytes).path()).expect("readable"), None);
     }
 
-    /// Two edit lists in one track, in one `edts` or two, keep the probe: the demuxer reads the
-    /// last that has entries, so the first is no account of the track (here the first is the whole
-    /// track and the last half of it).
     #[test]
     fn a_track_with_two_edit_lists_keeps_the_probe() {
         let whole = boxed(*b"elst", &edit_starting_at(1000, 512));
@@ -726,8 +630,6 @@ mod tests {
         }
     }
 
-    /// A time scale the demuxer does not read as written keeps the probe: it puts 1 in place of
-    /// one that is zero or past `i32::MAX`, which this module would read as written.
     #[test]
     fn a_time_scale_the_demuxer_replaces_keeps_the_probe() {
         let cases = [
@@ -737,8 +639,6 @@ mod tests {
         ];
         for (header, time_scale, edit) in cases {
             let mut bytes = movie(12288, 512, 24, 320, 240, edit, vec![(24, 512)]);
-            // The time scale follows the header's box header, its version and
-            // flags, and two 32-bit times.
             let at = bytes
                 .windows(4)
                 .position(|kind| kind == header)
@@ -754,7 +654,6 @@ mod tests {
         }
     }
 
-    /// Shapes the module does not vouch for keep the probe process.
     #[test]
     fn other_shapes_are_declined() {
         let vfr = movie(12288, 512, 25, 320, 240, None, vec![(24, 512), (1, 1024)]);

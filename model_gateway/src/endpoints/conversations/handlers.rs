@@ -1,5 +1,3 @@
-//! Conversation CRUD handlers for the /v1/conversations API - shared across routers
-
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
@@ -32,16 +30,12 @@ use crate::routers::{
 };
 
 const MAX_ITEMS_PER_REQUEST: usize = 20;
-/// Rows of a list page when the request names no `limit`; also the fewest a further store
-/// read of one list asks for.
+/// Rows of a page with no `limit`, and the fewest a further store read of one list asks for.
 const DEFAULT_LIST_LIMIT: usize = 100;
-/// The most rows a list page holds (the public API's top `limit`); a larger `limit` reads
-/// this many, and `has_more` and `last_id` page on as from any full page.
 const MAX_LIST_LIMIT: usize = 100;
 /// The longest client-supplied item id, in bytes: the SQL stores' id columns are 64 wide.
 /// Checked before any store is asked, so every backend refuses alike.
 pub const MAX_ITEM_ID_LENGTH: usize = 64;
-/// The `status` values a message item may carry; other item types keep the status sent.
 const MESSAGE_STATUSES: [&str; 3] = ["in_progress", "completed", "incomplete"];
 
 const SUPPORTED_ITEM_TYPES: &[&str] = &[
@@ -74,8 +68,7 @@ const IMPLEMENTED_ITEM_TYPES: &[&str] = &[
     "item_reference",
 ];
 
-// Errors use the gateway's envelope (`{"error": {"message", "type", "param", "code"}}`):
-// an SDK decodes `error` as an object.
+// An SDK decodes `error` as an object, so errors use the gateway's envelope.
 
 fn bad_request(message: impl Into<String>) -> Response {
     route_error::bad_request("invalid_request", message)
@@ -95,7 +88,6 @@ fn bad_request_structured(error_obj: Value) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": error_obj}))).into_response()
 }
 
-/// Refusal of an item the conversation already has, as an `item_reference` or under its own id.
 fn item_already_in_conversation() -> Response {
     bad_request_structured(json!({
         "message": "Item already in conversation",
@@ -105,7 +97,6 @@ fn item_already_in_conversation() -> Response {
     }))
 }
 
-/// Refusal of an item id over `MAX_ITEM_ID_LENGTH`.
 fn item_id_above_max_length(id: &str) -> Response {
     bad_request_structured(json!({
         "message": format!(
@@ -118,8 +109,6 @@ fn item_id_above_max_length(id: &str) -> Response {
     }))
 }
 
-/// A refusal with `code` and `message` as a protocols-crate validator gives them; `param` is
-/// `None` for the body as a whole.
 fn refused(param: Option<&str>, code: &str, message: &str) -> Response {
     bad_request_structured(json!({
         "message": message,
@@ -129,12 +118,10 @@ fn refused(param: Option<&str>, code: &str, message: &str) -> Response {
     }))
 }
 
-/// Refusal of `metadata` outside the public API's bounds, worded as `validate_metadata_pairs`.
 fn metadata_refused(code: &str, message: Option<&str>) -> Response {
     refused(Some("metadata"), code, message.unwrap_or_default())
 }
 
-/// Refuses a body that is not a JSON object as the typed extractors do (`invalid_type`).
 fn object_body(body: &Value) -> Result<(), Response> {
     if body.is_object() {
         return Ok(());
@@ -149,8 +136,7 @@ fn object_body(body: &Value) -> Result<(), Response> {
     ))
 }
 
-/// The conversation under `conv_id` if `tenant` may see it. Another tenant's conversation
-/// answers as an unknown id, so an id reveals nothing about it.
+/// Another tenant's conversation answers as an unknown id, so an id reveals nothing about it.
 async fn ensure_conversation_exists(
     storage: &Arc<dyn ConversationStorage>,
     conv_id: &ConversationId,
@@ -163,9 +149,6 @@ async fn ensure_conversation_exists(
     }
 }
 
-/// The `metadata` of a create body: `None` when absent, else the object if it holds the
-/// public API's bounds (`validate_metadata_pairs`: 16 pairs, 64-character keys, 512-character
-/// string values, strings only). A crossed bound or a non-object is refused.
 fn validate_metadata(value: &Value) -> Result<Option<serde_json::Map<String, Value>>, Response> {
     match value.get("metadata") {
         Some(Value::Object(map)) => {
@@ -178,10 +161,8 @@ fn validate_metadata(value: &Value) -> Result<Option<serde_json::Map<String, Val
     }
 }
 
-/// `current` with the update body's `metadata` patch applied (a null value removes its key).
-/// Key and value rules apply to the patch's own pairs, so a pair stored before those rules
-/// does not block an unrelated patch; the 16-pair bound applies to the merged result.
-/// A patch that crosses either changes nothing.
+/// Key and value rules apply to the patch's own pairs, so a pair stored before those rules does not
+/// block a patch; the 16-pair bound applies to the merged result.
 fn apply_metadata_patches(
     current: Option<serde_json::Map<String, Value>>,
     body: &Value,
@@ -192,7 +173,6 @@ fn apply_metadata_patches(
         None => return Ok(current),
     };
 
-    // A null removes its key, so it is not checked as a value.
     let patched: Vec<(&String, &Value)> = patch_map
         .iter()
         .filter(|(_, value)| !value.is_null())
@@ -217,7 +197,6 @@ fn apply_metadata_patches(
     })
 }
 
-/// The refusal of a `metadata` field that is not an object.
 fn metadata_not_an_object(value: &Value) -> Response {
     metadata_refused(
         "invalid_type",
@@ -228,12 +207,8 @@ fn metadata_not_an_object(value: &Value) -> Response {
     )
 }
 
-/// `POST /v1/conversations`, scoped to the caller's `tenant`. Any `items` go through the
-/// add-items path (`prepare_items`, `store_items`: same bounds, refusals and `warnings`).
-/// The whole batch is checked before the conversation exists, so a refusal creates nothing.
-/// A store fault during the writes, a reference the writes evicted from a bounded store, or
-/// an id another caller's write took since the prepare deletes the new conversation; the
-/// records the batch wrote stay in the item store, unlinked.
+/// The whole batch is checked before the conversation exists; a write-time failure deletes the new
+/// conversation, and records the batch wrote stay in the item store, unlinked.
 pub async fn create_conversation(
     storage: &Arc<dyn ConversationStorage>,
     item_storage: &Arc<dyn ConversationItemStorage>,
@@ -278,7 +253,6 @@ pub async fn create_conversation(
                 }
             }
             Err(response) => {
-                // Only write-time failures reach here; the prepare step found every other refusal.
                 if let Err(e) = storage.delete_conversation(&conversation.id).await {
                     warn!(
                         conversation_id = %conversation.id.0,
@@ -429,7 +403,6 @@ pub async fn list_conversation_items(
             let has_more = items.len() == limit && !ended;
             let first_id = items.first().map(|item| item.id.0.clone());
             let last_id = items.last().map(|item| item.id.0.clone());
-            // The same object the single-item GET answers.
             let item_values: Vec<Value> = items.into_iter().map(item_to_json).collect();
 
             (
@@ -497,9 +470,6 @@ pub async fn create_conversation_items(
     (StatusCode::OK, Json(response)).into_response()
 }
 
-/// The `items` array of a request body, checked against the per-request and id-length
-/// bounds before any store is asked. An absent or null field is refused when `required`
-/// (add-items) and an empty batch otherwise (create).
 fn items_of(body: &Value, required: bool) -> Result<&[Value], Response> {
     let items_array: &[Value] = match body.get("items") {
         Some(Value::Array(items)) => items,
@@ -524,30 +494,22 @@ fn items_of(body: &Value, required: bool) -> Result<&[Value], Response> {
     Ok(items_array)
 }
 
-/// A parsed item and the warning of an accepted-but-unimplemented type, if any.
 type OwnContent = (NewConversationItem, Option<String>);
 
-/// One batch item after the stores were asked and before any write: an existing item taken
-/// as it is, a new item to write, or a repeat of an earlier item of the same batch.
 enum PreparedItem {
-    /// An `item_reference`: the stored item it names.
     Existing(ConversationItem),
-    /// An item under its client-supplied id: the stored item, and the request's own content
-    /// to write if the batch's writes evict it (`None` for a bare id the parser rejects).
     Adopted(ConversationItem, Option<Box<OwnContent>>),
     New(NewConversationItem, Option<String>),
     SameAs(usize),
 }
 
-/// An adopted item awaiting the re-check after the batch's writes.
 struct Adoption {
     id: ConversationItemId,
     own: Option<Box<OwnContent>>,
 }
 
-/// Checks the whole batch against the stores, in order, before any write: every refusal
-/// known before the writes is found here, so a batch refused here stores nothing on either
-/// route. `conversation_id` is `None` on the create route, where nothing can be linked yet.
+/// Every refusal known before the writes is found here, so a batch refused here stores nothing on
+/// either route; `conversation_id` is `None` on the create route.
 async fn prepare_items(
     item_storage: &Arc<dyn ConversationItemStorage>,
     conversation_id: Option<&ConversationId>,
@@ -596,7 +558,6 @@ async fn prepare_item_reference(
     let item_id = ConversationItemId::from(ref_id);
     refuse_an_item_the_conversation_has(item_storage, conversation_id, &item_id).await?;
 
-    // Another tenant's item answers as missing.
     match item_storage.get_item(&item_id).await {
         Ok(Some(item)) if item.is_visible_to(tenant) => Ok(PreparedItem::Existing(item)),
         Ok(_) => Err(not_found(format!("Referenced item '{ref_id}' not found"))),
@@ -604,8 +565,6 @@ async fn prepare_item_reference(
     }
 }
 
-/// An item under its own id: a visible stored item is taken as it is, another tenant's is
-/// refused, and an id the store does not hold is parsed as a new item under that id.
 async fn prepare_item_with_id(
     item_storage: &Arc<dyn ConversationItemStorage>,
     conversation_id: Option<&ConversationId>,
@@ -613,7 +572,6 @@ async fn prepare_item_with_id(
     id_str: &str,
     tenant: Option<&str>,
 ) -> Result<PreparedItem, Response> {
-    // Before any store is asked, so the 400 is the same on every backend.
     if id_str.len() > MAX_ITEM_ID_LENGTH {
         return Err(item_id_above_max_length(id_str));
     }
@@ -622,7 +580,6 @@ async fn prepare_item_with_id(
 
     match item_storage.get_item(&item_id).await {
         Ok(Some(existing)) if existing.is_visible_to(tenant) => {
-            // Kept to write under this id if the batch's writes evict the stored item.
             let own = parse_item_from_value(item_val, tenant)
                 .ok()
                 .map(|(mut item, warning)| {
@@ -641,9 +598,8 @@ async fn prepare_item_with_id(
     }
 }
 
-/// Refuses an item a write answered that the caller may not see: a store keeps the item
-/// already under an id, so a caller that lost a race on a prepared-as-absent id is answered
-/// the other caller's item.
+/// A store keeps the item already under an id, so a caller that lost a race on a prepared-as-absent
+/// id is answered the other caller's item.
 fn refuse_an_item_the_caller_may_not_see(
     item: &ConversationItem,
     tenant: Option<&str>,
@@ -658,7 +614,6 @@ fn refuse_an_item_the_caller_may_not_see(
     }
 }
 
-/// Refuses an item the conversation already has; with no conversation yet, nothing is linked.
 async fn refuse_an_item_the_conversation_has(
     item_storage: &Arc<dyn ConversationItemStorage>,
     conversation_id: Option<&ConversationId>,
@@ -677,19 +632,8 @@ async fn refuse_an_item_the_conversation_has(
     Ok(())
 }
 
-/// Writes the prepared items and links them into `conversation_id` in order; returns each
-/// item as the public API lists it and the warnings of accepted-but-unimplemented types.
-/// `prepare_items` found every refusal known before the writes; what fails the batch here
-/// is a store fault, an id taken since the prepare by an item `tenant` may not see, or an item
-/// the batch's own writes evicted (a bounded store drops its oldest records on a write). After a
-/// batch that wrote a new item, every reference and adoption is read again before the link:
-/// - a gone reference fails the batch with nothing linked (new records stay, unlinked: the
-///   store's delete only unlinks, and a retry under the same id adopts them);
-/// - a gone adopted id takes the request's own content (a bare id with none answers as
-///   missing), and every entry naming that id (adoption, reference, repeat) lists the
-///   item as then stored;
-/// - an item another caller wrote under the id since the prepare, which `tenant` may not
-///   see, is refused (an adoption) or reported missing (a reference), as in the prepare step.
+/// A bounded store drops its oldest records on a write, so after a batch that wrote a new item,
+/// every reference and adoption is read again before the link.
 async fn store_items(
     item_storage: &Arc<dyn ConversationItemStorage>,
     conversation_id: &ConversationId,
@@ -748,10 +692,8 @@ async fn store_items(
         }
     }
 
-    // A bounded store may have dropped a resolved reference or adoption to make room for
-    // this batch's new items. Adoptions go first: a gone one with its own content is
-    // re-written, and that write must precede the reference reads (a reference may name its
-    // id, or be what that write evicts).
+    // Adoptions go first: a gone one with its own content is re-written, and that write must
+    // precede the reference reads (a reference may name its id, or be what that write evicts).
     if wrote {
         for Adoption { id: item_id, own } in adopted {
             match item_storage.get_item(&item_id).await {
@@ -799,7 +741,6 @@ async fn store_items(
     Ok((created_items, warnings))
 }
 
-/// The `include` values a conversation item GET accepts.
 const ITEM_INCLUDE_VALUES: [&str; 8] = [
     "code_interpreter_call.outputs",
     "computer_call_output.output.image_url",
@@ -811,9 +752,8 @@ const ITEM_INCLUDE_VALUES: [&str; 8] = [
     "web_search_call.results",
 ];
 
-/// Parses `include` of `GET /v1/conversations/{id}/items/{item}` from the raw query
-/// (`include[]=x`, `include=x`, `include[0]=x`). An empty or unknown value is rejected with
-/// `invalid_value` on `include[<index>]`.
+/// Parses `include` of `GET /v1/conversations/{id}/items/{item}` from the raw query (`include[]=x`,
+/// `include=x`, `include[0]=x`).
 pub fn parse_item_include_query(query: Option<&str>) -> Result<Option<Vec<String>>, Response> {
     let Some(query) = query else {
         return Ok(None);
@@ -915,9 +855,6 @@ pub async fn delete_conversation_item(
     }
 }
 
-/// A request item as the stores take it, with the warning of an accepted-but-unimplemented
-/// type; a refusal is the response to answer with. A message item's `role`, `status` and
-/// content parts are checked (`validate_message_fields`) before any store is asked.
 fn parse_item_from_value(
     item_val: &Value,
     tenant: Option<&str>,
@@ -1000,13 +937,6 @@ fn parse_item_from_value(
     ))
 }
 
-/// A message item's `role`, `status` and `content` under the public API's
-/// sets, refused in its words before any store is asked: the role through the
-/// rule the Responses request validates with, the status in the message set,
-/// the content a string or an array of the content parts the Responses
-/// request takes (each part read with the typed part, so an unknown type, a
-/// missing field and a wrong shape are refused as the typed extractors refuse
-/// them). An item of another type keeps its fields as sent.
 fn validate_message_fields(item_val: &Value) -> Result<(), Response> {
     if let Some(role) = item_val.get("role").and_then(Value::as_str) {
         validate_input_message_role(role).map_err(|error| {
@@ -1055,17 +985,8 @@ fn validate_message_fields(item_val: &Value) -> Result<(), Response> {
     }
 }
 
-/// Refusal of a content part the typed part does not read, on the field the serde reason
-/// names without guessing:
-/// - a part that is not an object: `invalid_type`;
-/// - no `type`: `missing_required_parameter` on `type`; a non-string `type`: `invalid_type`
-///   on it; a `type` outside the part set: `invalid_value` on it (a type the set knows is
-///   never blamed for a nested variant of the same name);
-/// - a missing field of a part holding nothing nested: `missing_required_parameter` on it.
-///
-/// serde names a missing field or unknown variant without its path, so an error that may
-/// come from a nested value (an annotation's field, a `detail` outside its set) names the
-/// part itself, under the code of its kind.
+/// serde names a missing field or unknown variant without its path, so an error that may come from
+/// a nested value names the part itself.
 fn part_refused(index: usize, part: &Value, reason: &str) -> Response {
     let part_param = format!("items[].content[{index}]");
     let missing_field = reason
@@ -1112,7 +1033,6 @@ fn part_type_is_known(type_name: &str) -> bool {
     }
 }
 
-/// Whether serde's reason is the unknown-variant refusal of `name` itself, not of a nested value.
 fn unknown_variant_is(reason: &str, name: &str) -> bool {
     reason
         .strip_prefix("unknown variant `")
@@ -1120,11 +1040,8 @@ fn unknown_variant_is(reason: &str, name: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('`'))
 }
 
-/// A message item's content as stored and listed: a plain string becomes one typed part, so
-/// `"content": "text"` has the shape of typed parts or a response's. An assistant message gets
-/// `output_text` (empty `annotations`), the text part the public API accepts on that role
-/// when history loaders replay the conversation upstream; any other role gets `input_text`.
-/// Typed parts stay as sent; absent content is `[]`.
+/// An assistant message gets `output_text`, the text part the public API accepts on that role when
+/// history loaders replay the conversation upstream.
 fn message_content_parts(role: Option<&str>, content: Option<&Value>) -> Value {
     match content {
         Some(Value::String(text)) if role == Some("assistant") => {

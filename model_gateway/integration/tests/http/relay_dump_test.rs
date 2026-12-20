@@ -1,18 +1,6 @@
-//! The bytes the HTTP routers relay from a streaming worker, byte for byte:
-//! the regular router (with and without the provider re-chunking) and the
-//! disaggregated prefill/decode router (its decode side's stream), over the
-//! same scripted upstream bodies, compared with the dumps recorded under
-//! `tests/fixtures/relay_dumps`. `RELAY_DUMP_RECORD=1` rewrites the dumps.
-//!
-//! The workers' ports are names the harness keys its stream scripts by, and
-//! the tests of this binary run in one process: a port another file names
-//! would have that file's worker clear these scripts mid-run (the mock then
-//! serves its default answer), so these ports are this file's alone.
-//!
-//! The script splits frames mid-line and mid-frame, carries an empty chunk
-//! and a CRLF frame, and sends a frame after the `[DONE]` sentinel in a chunk
-//! of its own: the regular relay forwards everything, the decode relay ends
-//! at the sentinel, and both are recorded as they are.
+//! The workers' ports are names the harness keys its stream scripts by, and tests in this binary
+//! share one process, so a port another file names would have its scripts cleared mid-run; these
+//! ports are this file's alone.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -38,9 +26,6 @@ use tower::ServiceExt;
 
 use crate::common;
 
-/// An alias under the provider whose profile turns the regular router's
-/// re-chunking on; registered for the served model, the profile applies to
-/// requests for the served model's own name.
 const RECHUNKING_ALIAS: &str = "MiniMax-M2";
 
 fn script() -> StreamScript {
@@ -108,7 +93,6 @@ async fn pd_app(prefill_port: u16, decode_port: u16) -> AppTestContext {
     .await
 }
 
-/// The status, content type and body the client gets for `body` on `path`.
 async fn dump(ctx: &AppTestContext, path: &str, body: Value) -> Vec<u8> {
     let app = ctx.create_app();
     let request = Request::builder()
@@ -137,7 +121,6 @@ fn fixture(name: &str) -> PathBuf {
         .join(format!("{name}.sse"))
 }
 
-/// Compare `got` with the recorded dump, or record it when asked.
 fn check(name: &str, got: &[u8]) {
     let path = fixture(name);
     if std::env::var_os("RELAY_DUMP_RECORD").is_some() {
@@ -164,9 +147,6 @@ async fn the_regular_router_relays_the_scripted_streams_byte_for_byte() {
         "regular_chat",
         &dump(&ctx, "/v1/chat/completions", chat("mock-model")).await,
     );
-    // The same stream once the served model carries the re-chunking
-    // provider's profile (the registration is process-wide; the plain case
-    // above ran first, and the decode relay never re-chunks).
     ProviderProfile::register_model_aliases([(RECHUNKING_ALIAS, "mock-model")]);
     check(
         "regular_chat_rechunked",

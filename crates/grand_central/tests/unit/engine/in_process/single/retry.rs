@@ -1,11 +1,8 @@
-//! While an untried candidate remains, retries skip the entire engine of a listed tried rank,
-//! even for alternates. As in the classic gateway, the filter yields if all candidates were tried.
-//! If the registry removes the tried rank first, its siblings stay candidates here. The classic
-//! gateway still excludes them by base address while another candidate is available.
+//! While an untried candidate remains, retries skip the entire engine of a listed tried rank, even
+//! for alternates. The filter yields if all candidates were tried.
 
 use super::*;
 
-/// When all workers are overloaded, the binding determines whether to lift the veto or shed.
 #[test]
 fn a_retry_and_a_pool_no_turn_admits_are_put_to_the_whole_pass() {
     let engine = preset("round_robin");
@@ -32,8 +29,7 @@ fn a_retry_and_a_pool_no_turn_admits_are_put_to_the_whole_pass() {
     }
 }
 
-/// A tried worker marks a retry even at attempt zero. Classic round robin rotates the unnamed
-/// subset of untried workers separately from the named list.
+/// A tried worker marks a retry even at attempt zero.
 #[test]
 fn a_retry_turns_the_untried_workers_rotation_and_no_turn_of_the_list() {
     let sizes = [4, DRAW_FROM, 64];
@@ -49,7 +45,6 @@ fn a_retry_turns_the_untried_workers_rotation_and_no_turn_of_the_list() {
             Asks::of(request(), Some(&members)),
             Asks::of(retry, Some(&members)),
         );
-        // Complete both rotations so equal shares are exact.
         let requests = workers * (workers - 1);
         let (mut firsts, mut retries) = (Vec::new(), vec![0_usize; workers]);
         for _ in 0..requests {
@@ -69,8 +64,6 @@ fn a_retry_turns_the_untried_workers_rotation_and_no_turn_of_the_list() {
     }
 }
 
-/// If the tried worker left, a nonzero attempt alone makes the request non-plain.
-/// The retry rotates over all remaining workers separately, as in the placement call.
 #[test]
 fn a_retry_stated_by_its_number_alone_takes_no_turn_of_the_list() {
     for workers in [4, DRAW_FROM, 64] {
@@ -125,7 +118,6 @@ fn a_retry_leaves_every_rank_of_the_engine_it_tried() {
                 retry.facts.seed = seed;
                 retry.facts.attempt = 1;
                 retry.facts.tried = &tried;
-                // A ring and a sessions rule place a request by its key.
                 retry.facts.session_key = Identity::hashed(seed + 1);
                 let asks = Asks::of(retry, Some(&members));
                 let outcome = decided(&engine, &asks);
@@ -164,7 +156,6 @@ fn a_retry_over_one_engine_is_handed_its_ranks_again() {
     assert_eq!(firsts, BTreeSet::from([0, 1, 2, 3]), "the engine whole");
 }
 
-/// With another engine available, pin lookup skips the tried engine as in classic sticky routing.
 #[test]
 fn a_keyed_retry_leaves_the_engine_its_key_is_pinned_on() {
     let engine = preset("manual");
@@ -181,7 +172,6 @@ fn a_keyed_retry_leaves_the_engine_its_key_is_pinned_on() {
     for key in 1..=16 {
         let pin = sent(key, &[]);
         assert_eq!(sent(key, &[]), pin, "key {key}: its pin");
-        // Another rank of the pin's engine was tried.
         let other = (pin & !3) | ((pin + 1) & 3);
         let tried = [worker_id(list[other].as_ref())];
         let went = sent(key, &tried);
@@ -192,7 +182,6 @@ fn a_keyed_retry_leaves_the_engine_its_key_is_pinned_on() {
     }
 }
 
-/// The thread reuses the expanded list's allocation on a repeat retry.
 #[test]
 fn only_a_retry_over_ranks_takes_the_threads_list_and_it_grows_once() {
     let engine = preset("power_of_two");
@@ -224,8 +213,6 @@ fn only_a_retry_over_ranks_takes_the_threads_list_and_it_grows_once() {
     assert_eq!(kept(), grown, "the list is kept as it grew");
 }
 
-/// Without ranks, `tried_engines` supplies no expanded list. Call `retried` directly here
-/// because the normal entry bypasses it for this list.
 #[test]
 fn a_retry_decided_over_workers_that_stand_alone_reads_the_requests_own_list() {
     let engine = preset("round_robin");
@@ -241,7 +228,6 @@ fn a_retry_decided_over_workers_that_stand_alone_reads_the_requests_own_list() {
         retry.facts.seed = seed;
         retry.facts.attempt = 1;
         retry.facts.tried = &tried;
-        // One instant: the records' and the decision's.
         let now = Instant::now();
         let live = records::Live::at(spec.engine(), &own.clock, now, None, None)
             .turning(&members.rotation.0);
@@ -266,7 +252,6 @@ fn a_retry_decided_over_workers_that_stand_alone_reads_the_requests_own_list() {
     }
 }
 
-/// The retry copies the decision time back to the request in microseconds on the engine's clock.
 #[test]
 fn a_retry_over_ranks_is_leased_at_its_decisions_instant() {
     let engine = preset("manual");
@@ -314,7 +299,6 @@ fn a_tried_worker_its_list_no_longer_holds_names_itself_alone() {
     );
 }
 
-/// The tree lookup must receive the copied facts with expanded ranks and the original maker.
 #[test]
 fn a_retry_over_ranks_is_decided_inside_the_lent_tree() {
     let (engine, _tree) = lent("cache_aware", Also::Nothing);
@@ -340,7 +324,6 @@ fn a_retry_over_ranks_is_decided_inside_the_lent_tree() {
     assert_ne!(engine_of[again], engine_of[first]);
 }
 
-/// At rest, a rotation-only spec can use fixed rows without reading worker objects.
 /// Marking one worker overloaded here forces the next retry through the full pass.
 #[test]
 fn a_retry_over_a_list_at_rest_writes_no_record() {
@@ -369,7 +352,6 @@ fn a_retry_over_a_list_at_rest_writes_no_record() {
     }
 }
 
-/// Limiting the shortcut to rotation-only specs spares other profiles the retry turn check.
 #[test]
 fn a_retry_under_a_document_of_two_kinds_is_decided_as_it_was() {
     use crate::engine::records::RECORDS_WRITTEN;

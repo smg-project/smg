@@ -1,5 +1,3 @@
-//! How partner classes, hard demands and route rules constrain a pair.
-
 use crate::engine::{
     decision::PairSide,
     framework::ShedOver,
@@ -15,25 +13,20 @@ use crate::engine::{
     Demands, PairLists, WorkerLists,
 };
 
-/// The caller's class is the sole test. The gateway's `PdPairIndex::paired` excludes
-/// prefills with no decode partner.
+/// The caller's class is the sole test.
 fn pairs(lists: &PairLists<'_>, place: u32) -> bool {
     let classes = lists.classes.prefills();
     classes.get(place as usize).is_some_and(|&class| class != 0)
 }
 
-/// If true, no rule can produce a pair. The gateway's `unpairable` checks the whole
-/// lists before filtering. An empty prefill list names the prefill side. Otherwise an
-/// empty decode list or no compatible pair names the decode side, as in `Shed::side`.
-/// An empty decode list gives every prefill class zero when classes were numbered
-/// for these lists. Check it explicitly in case the host used another list.
+/// An empty decode list gives every prefill class zero when classes were numbered for these lists;
+/// it is checked explicitly in case the host used another list.
 pub(super) fn nothing_pairs(lists: &PairLists<'_>) -> bool {
     let mut prefills = (0..).take(lists.prefill.workers.len());
     lists.decode.workers.is_empty() || !prefills.any(|place| pairs(lists, place))
 }
 
-/// `taken` must follow list order. See [`stands`] for the effect of taking no
-/// pairable prefill on a saturation shed.
+/// `taken` must follow list order.
 pub(super) fn ruled<'a>(
     lists: &'a PairLists<'_>,
     taken: &'a [u32],
@@ -44,14 +37,8 @@ pub(super) fn ruled<'a>(
         .filter(move |&place| pairs(lists, place))
 }
 
-/// For a two-list request, the workers meeting each role's demands form the whole
-/// pool for judging a shed. There is no encode item, so media demands apply too.
-/// If any workers match the wire, the gateway's `admitted_pool` uses those workers,
-/// narrowed by its filter when that leaves any.
-///
-/// With three lists, even without items, a hard demand makes the pair's pools partial
-/// (`PairPools::part`). The gateway's encode filter can leave a different set, so the
-/// pair cannot judge that shed from the demand alone.
+/// With three lists a hard demand makes the pair's pools partial, and the gateway's encode filter
+/// can leave a different set, so the pair cannot judge a shed from the demand alone.
 pub(super) fn demands_alone(request: &PlaceRequest<'_>) -> Demands {
     if demanding_alone(request) {
         request.demands
@@ -65,10 +52,8 @@ pub(super) fn demanding_alone(request: &PlaceRequest<'_>) -> bool {
     !request.demands.is_none() && matches!(request.lists, WorkerLists::Pair(_))
 }
 
-/// If both lists meet their roles' demands, [`meeting`] cannot narrow any stated places.
-/// Only use records already built for the current spec in each cell's first entry.
-/// This check needs no catch and cannot reject a wrongly lent list. A missing entry or
-/// missing records give `false` even for a role with no demands.
+/// Only records already built for the current spec are used; a missing entry or missing records
+/// give `false` even for a role with no demands.
 #[inline(never)]
 pub(super) fn both_meet(
     engine: Loaded<'_, '_>,
@@ -96,21 +81,10 @@ pub(super) fn both_meet_here(
     meets(lists.prefill, Role::Prefill) && meets(lists.decode, Role::Decode)
 }
 
-/// With both results cached the call need not ask the rule about either list.
 pub(super) fn holds_both(cell: &RuleCell) -> bool {
     cell.prefills.get().is_some() && cell.decodes.get().is_some()
 }
 
-/// Apply a pair's rule and count named workers only among the stated places meeting
-/// the decision's role-specific demands. With no demands, keep the stated places
-/// without reading records. Otherwise read both lists under the engine's catch, even
-/// if one role has no demands. Skip filtering that side and any list whose summary
-/// confirms all workers meet the demands. `kept` holds narrowed places by side.
-///
-/// # Errors
-///
-/// Building a list's records can expose a wrongly lent list. Return the same refusal
-/// as a decision.
 pub(in crate::engine::in_process::place) fn meeting<'m>(
     engine: Loaded<'static, '_>,
     demands: Demands,
@@ -151,9 +125,8 @@ pub(in crate::engine::in_process::place) fn meeting<'m>(
     Ok(stated)
 }
 
-/// A cached rule must depend only on worker construction. Intersecting its sorted
-/// whole-list result with `among` must agree with [`taken_ahead`] on that subset,
-/// including `None` when the rule refuses no worker there.
+/// A cached rule must depend only on worker construction: its sorted whole-list result cut by
+/// `among` must agree with [`taken_ahead`] on that subset.
 pub(super) fn cut_by(
     request: &PlaceRequest<'_>,
     list: LentList<'_>,
@@ -176,18 +149,6 @@ pub(super) fn cut_by(
     cut
 }
 
-/// With no decode taken by the rule, return the side that keeps the first saturation
-/// shed, or `None` if it lapses. With no pairable prefill taken, the gateway judges
-/// the whole prefill list. A decode shed lapses. `FirstShed::prefills` handles a
-/// prefill shed before this test.
-///
-/// Read each prefill in [`ruled`] once in list order until one can take the request.
-/// It must be ready ([`ready_by`] with no host hold), under its thresholds and free of
-/// worker and host stalls. The gateway then judges the whole decode list, so the shed
-/// stands only if `word` named the decodes.
-///
-/// If none can take it, either shed stands for prefill when at least one selected
-/// prefill is ready and all ready ones are overloaded. Include stalled but ready ones.
 #[cold]
 #[inline(never)]
 pub(super) fn stands(lists: &PairLists<'_>, taken: &[u32], word: ShedOver) -> Option<PairSide> {

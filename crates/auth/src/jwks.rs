@@ -1,6 +1,3 @@
-//! JSON Web Key Set (JWKS) discovery and caching. Lookups try to refresh missing or
-//! expired sets and may request a refresh for an unknown `kid` to pick up rotated keys.
-
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -19,15 +16,11 @@ use url::Url;
 
 use crate::error::{JwksError, JwtValidatorError};
 
-/// Limit response bodies to 1 MiB to prevent resource exhaustion.
 const MAX_JWKS_RESPONSE_SIZE: u64 = 1024 * 1024;
 
 /// Rate-limit rotation checks because the caller controls the unauthenticated `kid`.
-/// Otherwise each invented ID could cost the issuer a request.
 const UNKNOWN_KID_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Consecutive fetch failures double the retry delay up to [`RETRY_WAIT_CAP`].
-/// A successful fetch resets it.
 const FIRST_RETRY_WAIT: Duration = Duration::from_secs(1);
 const RETRY_WAIT_CAP: Duration = Duration::from_secs(60);
 
@@ -60,12 +53,9 @@ fn is_shared_address(ip: Ipv4Addr) -> bool {
 
 fn is_documentation_v4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
-    // 192.0.2.0/24 (TEST-NET-1)
     (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-    // 198.51.100.0/24 (TEST-NET-2)
-    || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-    // 203.0.113.0/24 (TEST-NET-3)
-    || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
 }
 
 fn is_cloud_metadata(ip: Ipv4Addr) -> bool {
@@ -82,9 +72,7 @@ fn is_link_local_v6(ip: &Ipv6Addr) -> bool {
     (segments[0] & 0xffc0) == 0xfe80
 }
 
-/// Require HTTPS, checking IP literals and common internal names for SSRF.
-/// For testing, allow HTTP only on `localhost`, `127.0.0.1` and `::1`, skipping host checks.
-/// Use HTTPS in production.
+/// For testing, HTTP is allowed only on `localhost`, `127.0.0.1` and `::1`, skipping host checks.
 pub(crate) fn validate_url(url_str: &str) -> Result<Url, JwksError> {
     let url = Url::parse(url_str)
         .map_err(|e| JwksError::InvalidUrl(format!("Failed to parse URL: {e}")))?;
@@ -152,8 +140,7 @@ struct OidcDiscovery {
     issuer: String,
 }
 
-/// Keep the first key for each `kid`. Lookups share the entry without copying the set,
-/// the JWK or its parsed form.
+/// Keep the first key for each `kid`.
 struct CachedJwks {
     keys: HashMap<String, Arc<SigningKey>>,
     fetched_at: Instant,
@@ -186,8 +173,6 @@ impl CachedJwks {
     }
 }
 
-/// Parse each usable cached key once per fetch. Keep the original JWK so validation
-/// can report why an unusable key failed.
 #[derive(Debug)]
 pub(crate) struct SigningKey {
     pub(crate) jwk: Jwk,
@@ -213,7 +198,6 @@ impl SigningKey {
     }
 }
 
-/// The algorithm a JWK's tokens must carry.
 pub(crate) fn key_algorithm(jwk: &Jwk) -> Result<Algorithm, JwtValidatorError> {
     if let Some(alg) = &jwk.common.key_algorithm {
         return Ok(match alg {
@@ -279,7 +263,6 @@ pub(crate) fn decoding_key(jwk: &Jwk) -> Result<DecodingKey, JwtValidatorError> 
 
 pub(crate) struct JwksProvider {
     client: reqwest::Client,
-    /// JWKS endpoint URL (validated)
     jwks_uri: String,
     cache: RwLock<Option<CachedJwks>>,
     ttl: Duration,
@@ -291,7 +274,6 @@ pub(crate) struct JwksProvider {
     renewal: tokio::sync::Mutex<Option<FailedFetch>>,
 }
 
-/// While the delay lasts, lookups needing a fresh set return this error without retrying.
 struct FailedFetch {
     at: tokio::time::Instant,
     wait: Duration,
@@ -340,9 +322,6 @@ fn default_request_headers() -> reqwest::header::HeaderMap {
     headers
 }
 
-/// Reject oversized declared lengths before reading. Even without a length, reject the
-/// first chunk that would push the buffered body over [`MAX_JWKS_RESPONSE_SIZE`].
-/// Use the caller's `fetch_error` variant for transport failures.
 async fn bounded_body(
     mut response: reqwest::Response,
     fetch_error: fn(String) -> JwksError,
@@ -371,7 +350,8 @@ async fn bounded_body(
 }
 
 impl JwksProvider {
-    /// Checks the explicit JWKS URI with [`validate_url`].
+    /// Build a provider that fetches keys from `jwks_uri` and caches them for `ttl`; fails when
+    /// [`validate_url`] rejects the URI.
     pub fn new(jwks_uri: impl Into<String>, ttl: Duration) -> Result<Self, JwksError> {
         let jwks_uri = jwks_uri.into();
 
@@ -389,9 +369,8 @@ impl JwksProvider {
         })
     }
 
-    /// Check both the discovery URL and the discovered JWKS URI with [`validate_url`].
-    /// Trim trailing slashes only to build the URL. OpenID Connect Discovery 1.0 requires
-    /// the exact [`crate::config::JwtConfig::issuer`] match to avoid another issuer's keys.
+    /// Trim trailing slashes only to build the URL; OpenID Connect Discovery 1.0 requires the exact
+    /// issuer match.
     pub async fn from_issuer(issuer: &str, ttl: Duration) -> Result<Self, JwksError> {
         let discovery_url = format!(
             "{}/.well-known/openid-configuration",
@@ -514,8 +493,8 @@ impl JwksProvider {
             .cloned()
     }
 
-    /// Share the cached [`SigningKey`]. Once the set is fresh, an unknown `kid` within
-    /// the refresh interval returns `KeyNotFound` without another fetch.
+    /// The signing key for `kid`, refetching the key set when it is stale and, at a limited rate,
+    /// when `kid` is not in it.
     pub async fn get_key(&self, kid: &str) -> Result<Arc<SigningKey>, JwksError> {
         self.ensure_fresh().await?;
         if let Some(key) = self.cached_key(kid) {
@@ -536,7 +515,6 @@ impl JwksProvider {
     }
 
     /// Reserve the refresh under the lock so concurrent misses share the interval.
-    /// Any fetch attempt within [`UNKNOWN_KID_REFRESH_INTERVAL`] blocks this refresh.
     fn unknown_kid_refresh_due(&self) -> bool {
         let mut last_attempt = self.last_fetch_attempt.lock();
         if last_attempt.is_some_and(|at| at.elapsed() < UNKNOWN_KID_REFRESH_INTERVAL) {
@@ -547,7 +525,6 @@ impl JwksProvider {
     }
 }
 
-/// Loopback discovery endpoint shared by provider and validator tests.
 #[cfg(test)]
 #[path = "../tests/unit/jwks/test_support.rs"]
 pub(crate) mod test_support;
