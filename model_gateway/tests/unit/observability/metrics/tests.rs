@@ -1710,6 +1710,73 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
     }
 }
 
+/// Two addresses keep separate handles for the same series.
+#[test]
+fn a_static_label_at_two_addresses_counts_into_one_series() {
+    let copy = |label: &str| -> &'static str { String::from(label).leak() };
+    // An overlong model's handle is not kept, but its labels leave an empty bucket: count
+    // handles, not buckets.
+    let overlong: &str = &"m".repeat(257);
+    let streams = [("chat", "m"), (copy("chat"), "m"), ("generate", overlong)];
+    let labels = [
+        ("round_robin", "allowed", "pure_forward"),
+        (copy("round_robin"), copy("allowed"), copy("pure_forward")),
+    ];
+    let (mut kept, mut rounds) = ([0; 4], 0);
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        // A spec another test applies mid-round may drop the selection handles: count again.
+        loop {
+            let specs = handles::SPECS_APPLIED.load(Ordering::Relaxed);
+            rounds += 1;
+            for (endpoint, model_id) in streams {
+                Metrics::record_streaming_metrics(StreamingMetricsParams {
+                    router_type: "grpc",
+                    backend_type: "regular",
+                    model_id,
+                    endpoint,
+                    ttft: None,
+                    dispatch_wait: None,
+                    dispatch_wait_after_body: None,
+                    generation_duration: Duration::from_millis(1),
+                    input_tokens: None,
+                    cached_tokens: None,
+                    output_tokens: 1,
+                    selection: None,
+                });
+            }
+            for (policy, result, reason) in labels {
+                Metrics::record_worker_selection("regular", "http", "m", policy);
+                Metrics::record_http_rate_limit(result);
+                Metrics::record_request_body_path("streamed", reason);
+            }
+            kept = [
+                handles::STREAMS.with_borrow(|maps| maps.values().map(HashMap::len).sum()),
+                selection_handles(),
+                handles::HTTP_RATE_LIMITS.with_borrow(HashMap::len),
+                handles::REQUEST_BODY_PATHS.with_borrow(HashMap::len),
+            ];
+            if handles::SPECS_APPLIED.load(Ordering::Relaxed) == specs {
+                break;
+            }
+        }
+        handles::reset();
+    });
+    assert_eq!(kept, [2, 2, 2, 2], "a kept handle for each address");
+    let count = 2 * rounds;
+    for series in [
+        format!("smg_router_generation_duration_seconds_count{{router_type=\"grpc\",backend_type=\"regular\",model=\"m\",endpoint=\"chat\"}} {count}"),
+        format!("smg_worker_selection_total{{worker_type=\"regular\",connection_mode=\"http\",model=\"m\",policy=\"round_robin\"}} {count}"),
+        format!("smg_http_rate_limit_total{{result=\"allowed\"}} {count}"),
+        format!("smg_router_request_body_path_total{{path=\"streamed\",reason=\"pure_forward\"}} {count}"),
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == series),
+            "{series} missing; rendered:\n{rendered}"
+        );
+    }
+}
+
 #[test]
 fn the_selection_series_render_the_same_through_kept_handles() {
     let deepest = PickClass {
