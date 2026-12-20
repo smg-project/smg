@@ -6976,7 +6976,7 @@ async fn ending_an_unobservable_turn_wakes_only_its_own_order() {
 /// the file must be observed under the lock so `file.wake` does not grant a turn past capacity.
 #[tokio::test]
 async fn wake_one_refreshes_unobservable_room_under_ticket_lock() {
-    use crate::engine::in_process::tickets::tests::at_the_file;
+    use crate::engine::in_process::tickets::tests::at_the_wake_one;
 
     let spec = random_spec(
         1,
@@ -7019,17 +7019,15 @@ async fn wake_one_refreshes_unobservable_room_under_ticket_lock() {
         Arc::new(parking_lot::Mutex::new(None));
     let g_race_hook = Arc::clone(&g_race);
     let custom_hook = Arc::clone(&custom);
-    at_the_file(move || {
-        at_the_file(move || {
-            let g = Placed::from(Arc::clone(&custom_hook)).guard(None);
-            *g_race_hook.lock() = Some(g);
-        });
+    at_the_wake_one(move || {
+        let g = Placed::from(Arc::clone(&custom_hook)).guard(None);
+        *g_race_hook.lock() = Some(g);
     });
 
     let placed_t1 = place(Some(t1)).expect("t1 places at 1/2");
     assert!(
         g_race.lock().is_some(),
-        "classic guard must be acquired before wake_one locks the file"
+        "classic guard must be acquired at Tickets::wake_one entry before locking file"
     );
     assert!(
         turn_t2.as_mut().poll(&mut noop_cx).is_pending(),
@@ -7041,4 +7039,74 @@ async fn wake_one_refreshes_unobservable_room_under_ticket_lock() {
     assert_eq!(turn_t2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
     drop(placed_t1);
     drop(place(Some(t2)).expect("t2 places once load drops"));
+}
+
+/// If another wake drains the order's last waiter between `has_waiters()` and acquiring the ticket
+/// lock, `wake_one` must skip refreshing the unobservable room even while the turned ticket is
+/// still in `file.tickets`.
+#[tokio::test]
+async fn wake_one_skips_unobservable_refresh_when_last_waiter_leaves_before_lock() {
+    use crate::engine::in_process::tickets::tests::at_the_wake_one;
+
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        8,
+    );
+    let engine = counting_hosted(&spec);
+    let raw = pool(1);
+    let custom = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom)]);
+    let members = PublishedList::new(list);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs unobservable worker"));
+    let g1 = Placed::from(Arc::clone(&custom)).guard(None);
+    let g2 = Placed::from(Arc::clone(&custom)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("ticket 1 must hold at 2/2");
+    };
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("ticket 2 must hold at 2/2");
+    };
+    let mut turn_t1 = pin!(engine.turn(t1));
+    let mut turn_t2 = pin!(engine.turn(t2));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    drop(g1);
+    drop(g2);
+    engine.sweep(Instant::now());
+    assert_eq!(turn_t1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    assert!(turn_t2.as_mut().poll(&mut noop_cx).is_pending());
+
+    let rechecks = Arc::new(AtomicU32::new(0));
+    let rechecks_hook = Arc::clone(&rechecks);
+    at_the_wake_one(move || {
+        // Grant t2 on another path before wake_one locks file: order is empty, t2 stays in file.
+        engine.sweep(Instant::now());
+        at_the_unobservable_recheck(move |_| {
+            rechecks_hook.fetch_add(1, Ordering::SeqCst);
+        });
+    });
+
+    let placed_t1 = place(Some(t1)).expect("t1 places at 1/2");
+    assert_eq!(
+        turn_t2.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "sweep must have drained t2 from the order before wake_one locked file"
+    );
+    assert_eq!(
+        rechecks.load(Ordering::SeqCst),
+        0,
+        "wake_one must not refresh an unobservable room after its order emptied"
+    );
+
+    drop(placed_t1);
+    drop(place(Some(t2)).expect("t2 places"));
 }

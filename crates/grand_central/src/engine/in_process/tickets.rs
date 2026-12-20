@@ -2874,16 +2874,28 @@ impl Tickets {
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
     pub(crate) fn wake_one(&self, on: (&Arc<LoadLimits>, &str), rooms: &impl Rooms, at: Instant) {
         #[cfg(test)]
-        tests::run_at_the_file();
+        {
+            tests::run_at_the_file();
+            tests::run_at_the_wake_one();
+        }
         let (room, model) = on;
         let under = rooms.number();
         let deferred = {
             let mut file = self.file.lock();
-            if file.tickets.is_empty() || under != file.under {
+            if file.tickets.is_empty() || under != file.under || !room.has_waiters() {
+                return;
+            }
+            let admission = room.name();
+            let has_waiting = file
+                .held
+                .get(admission)
+                .and_then(|held| held.orders.get(model))
+                .is_some_and(|order| !order.is_empty());
+            if !has_waiting {
                 return;
             }
             rooms.refresh_unobservable_limits(room);
-            let (admission, ages) = (room.name(), room.entries().ages());
+            let ages = room.entries().ages();
             file.wake(admission, model, &**room, ages, under, at);
             file.deferred_for(admission, model, &**room, under, at)
                 .map(|id| DeferredSeek(id, under, Arc::clone(room)))
