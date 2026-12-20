@@ -2649,10 +2649,61 @@ async fn a_refresh_whose_tool_listing_never_ends_gives_way_to_the_next() {
     assert!(refreshed.is_ok(), "the refresh behind never ran");
 }
 
-#[derive(Clone, Default)]
-struct Warnings(Arc<parking_lot::Mutex<Vec<String>>>);
+struct CapturedEvent {
+    level: tracing::Level,
+    target: &'static str,
+    message: String,
+}
 
-impl tracing::Subscriber for Warnings {
+#[derive(Clone, Default)]
+struct LogCapture(Arc<parking_lot::Mutex<Vec<CapturedEvent>>>);
+
+struct LogCaptureGuard {
+    _default: tracing::subscriber::DefaultGuard,
+    // A second live dispatcher prevents tracing's single-dispatcher callsite cache from disabling
+    // events when parallel unsubscribed tests reach the same callsite first.
+    _second: tracing::Dispatch,
+}
+
+impl LogCapture {
+    fn install(&self) -> LogCaptureGuard {
+        use tracing::subscriber::NoSubscriber;
+
+        let second = tracing::Dispatch::new(NoSubscriber::default());
+        let default = tracing::subscriber::set_default(self.clone());
+        LogCaptureGuard {
+            _default: default,
+            _second: second,
+        }
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .map(|event| event.message.clone())
+            .collect()
+    }
+
+    fn smg_mcp_events(&self) -> Vec<(tracing::Level, String)> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|event| {
+                matches!(event.level, tracing::Level::INFO | tracing::Level::WARN)
+                    && event.target.starts_with("smg_mcp")
+            })
+            .map(|event| (event.level, event.message.clone()))
+            .collect()
+    }
+
+    fn clear(&self) {
+        self.0.lock().clear();
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
     }
@@ -2676,11 +2727,13 @@ impl tracing::Subscriber for Warnings {
             }
         }
 
-        if *event.metadata().level() == tracing::Level::WARN {
-            let mut message = String::new();
-            event.record(&mut Message(&mut message));
-            self.0.lock().push(message);
-        }
+        let mut message = String::new();
+        event.record(&mut Message(&mut message));
+        self.0.lock().push(CapturedEvent {
+            level: *event.metadata().level(),
+            target: event.metadata().target(),
+            message,
+        });
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
@@ -2690,8 +2743,8 @@ impl tracing::Subscriber for Warnings {
 
 #[tokio::test]
 async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
-    let warnings = Warnings::default();
-    let _default = tracing::subscriber::set_default(warnings.clone());
+    let logs = LogCapture::default();
+    let _guard = logs.install();
 
     let listed = listed_within(
         Duration::from_millis(1),
@@ -2703,7 +2756,7 @@ async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
 
     assert!(listed.is_none());
     assert_eq!(
-        *warnings.0.lock(),
+        logs.warnings(),
         ["Listing prompts from 'slow' did not end in time"]
     );
 }
@@ -2715,6 +2768,7 @@ enum ListToolsOutcome {
     Stall,
     StallOnce,
     DropConnection,
+    HttpStatus(u16),
 }
 
 struct DynamicListServer {
@@ -2860,6 +2914,13 @@ impl DynamicListServer {
                     )
                 }
                 ListToolsOutcome::DropConnection => return,
+                ListToolsOutcome::HttpStatus(status) => {
+                    let answer = format!(
+                        "HTTP/1.1 {status} Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(answer.as_bytes());
+                    return;
+                }
             },
             _ => (
                 "",
@@ -3146,52 +3207,10 @@ async fn connect_dynamic_server_times_out_when_tool_listing_stalls() {
     assert_eq!(listed[0].category, ToolCategory::Dynamic);
 }
 
-#[derive(Clone, Default)]
-struct ListingLogs(Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
-
-impl tracing::Subscriber for ListingLogs {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Message<'a>(&'a mut String);
-
-        impl tracing::field::Visit for Message<'_> {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                if field.name() == "message" {
-                    *self.0 = format!("{value:?}");
-                }
-            }
-        }
-
-        let level = *event.metadata().level();
-        if matches!(level, tracing::Level::INFO | tracing::Level::WARN)
-            && event.metadata().target().starts_with("smg_mcp")
-        {
-            let mut message = String::new();
-            event.record(&mut Message(&mut message));
-            self.0.lock().push((level, message));
-        }
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 #[tokio::test]
 async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes() {
-    let logs = ListingLogs::default();
-    let _default = tracing::subscriber::set_default(logs.clone());
+    let logs = LogCapture::default();
+    let _guard = logs.install();
 
     let cases = [
         (ListToolsOutcome::Stall, tracing::Level::WARN),
@@ -3201,6 +3220,7 @@ async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes
             tracing::Level::WARN,
         ),
         (ListToolsOutcome::DropConnection, tracing::Level::WARN),
+        (ListToolsOutcome::HttpStatus(503), tracing::Level::WARN),
     ];
 
     for (outcome, expected_level) in cases {
@@ -3216,7 +3236,7 @@ async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes
                 ListToolsOutcome::Stall => Duration::from_millis(100),
                 _ => Duration::from_secs(5),
             };
-            logs.0.lock().clear();
+            logs.clear();
 
             let connected = timeout(
                 Duration::from_secs(5),
@@ -3227,7 +3247,7 @@ async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes
             .expect("connect_dynamic_server returns ConnectedServer");
             assert_eq!(connected.server_key, secret_url);
 
-            let logged = logs.0.lock().clone();
+            let logged = logs.smg_mcp_events();
             assert_eq!(logged.len(), 1, "unexpected logs: {logged:?}");
             assert_eq!(logged[0].0, expected_level);
             match outcome {
@@ -3276,6 +3296,27 @@ async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes
                         logged[0].1
                     );
                 }
+                ListToolsOutcome::HttpStatus(status) => {
+                    let list_err = connected.list_error.as_deref().unwrap_or_default();
+                    let status_text = status.to_string();
+                    assert!(
+                        list_err.contains(&status_text),
+                        "list_error dropped HTTP status {status}: {list_err}"
+                    );
+                    assert!(
+                        !list_err.contains("s3cr3t")
+                            && !list_err.contains("tok123")
+                            && !list_err.contains("api_key"),
+                        "list_error leaked URL secrets: {list_err}"
+                    );
+                    assert!(
+                        logged[0].1.starts_with(&format!(
+                            "Failed to list tools from '{expected_label}': "
+                        )) && logged[0].1.contains(&status_text),
+                        "unexpected warning: {}",
+                        logged[0].1
+                    );
+                }
                 ListToolsOutcome::StallOnce => panic!("unexpected outcome"),
             }
             assert!(
@@ -3287,6 +3328,44 @@ async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes
             );
         }
     }
+}
+
+#[tokio::test]
+async fn listing_error_message_redacts_reqwest_status_url() {
+    use std::any::TypeId;
+
+    use rmcp::transport::DynamicTransportError;
+
+    let server = DynamicListServer::start(ListToolsOutcome::HttpStatus(503));
+    let secret_url = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
+    let err = build_http_client(None, None, &HashMap::new())
+        .expect("HTTP client builds")
+        .post(&secret_url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        }))
+        .send()
+        .await
+        .expect("503 response arrives")
+        .error_for_status()
+        .expect_err("503 is an HTTP status error");
+    let raw = err.to_string();
+    assert!(
+        raw.contains("api_key=tok123"),
+        "expected reqwest Display to include query string: {raw}"
+    );
+    let service_err = ServiceError::TransportSend(DynamicTransportError::from_parts(
+        "streamable",
+        TypeId::of::<()>(),
+        Box::new(StreamableHttpError::Client(err)),
+    ));
+    let redacted = listing_error_message(&service_err);
+    assert_eq!(
+        redacted,
+        "Transport send error: HTTP status 503 Service Unavailable"
+    );
 }
 
 #[tokio::test]
@@ -3396,8 +3475,8 @@ async fn tools_within_times_out_at_bound_and_tags_category() {
     let (silent_server, silent_client) = tokio::join!(Silent.serve(server_io), ().serve(client_io));
     let (_silent_server, silent_client) = (silent_server.unwrap(), silent_client.unwrap());
 
-    let warnings = Warnings::default();
-    let _default = tracing::subscriber::set_default(warnings.clone());
+    let logs = LogCapture::default();
+    let _guard = logs.install();
     let bound = Duration::from_millis(20);
     let err = timeout(
         Duration::from_secs(5),
@@ -3414,7 +3493,7 @@ async fn tools_within_times_out_at_bound_and_tags_category() {
     .expect_err("stalled tools/list must time out");
     assert_eq!(err, "the tool listing did not end in time");
     assert_eq!(
-        *warnings.0.lock(),
+        logs.warnings(),
         ["Listing tools from 'slow-dyn' did not end in time"]
     );
 
