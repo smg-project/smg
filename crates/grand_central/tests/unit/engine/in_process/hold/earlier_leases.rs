@@ -554,6 +554,11 @@ fn a_load_panic_during_release_still_removes_the_record_and_prunes_the_table() {
 
     at_the_in_flight_read(|| panic!("load read panics during release"));
     drop(first);
+    assert_eq!(
+        engine.held_faults()[1],
+        1,
+        "the release's load read panicked under word_caught"
+    );
     assert_eq!(on(), 0, "booking tally cleared before rejudge panicked");
 
     engine.apply(spec(3)).expect("applies");
@@ -654,5 +659,59 @@ fn a_pending_decode_retry_record_keeps_its_dropped_documents_table_alive() {
     drop(pair);
     assert_eq!(decode_on(), 0);
     engine.apply(validated(&pairs(4))).expect("gen 4 applies");
+    assert_eq!(kept_documents(engine), 2);
+}
+
+#[test]
+fn a_release_whose_load_read_drops_the_last_spec_handle_does_not_deadlock() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = |generation: u64| {
+        let ll = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let document = holding(stock("round_robin"), generation, ll, 8);
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
+    };
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1))));
+    let members = PublishedList::new(pool(1));
+    let place = || {
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+            .map(crate::tracking::Placement::kept)
+    };
+    let first = place().expect("room");
+    let old = engine.spec();
+    let (gone, on) = {
+        let admitted = old.engine().admitted().expect("admission");
+        (Arc::downgrade(admitted), worker_on_reader(admitted, 0))
+    };
+    assert_eq!(on(), 1);
+    engine.apply(spec(2)).expect("applies");
+    drop(place().expect("gen 2 drops thread-local ref to gen 1"));
+    assert_eq!(
+        gone.strong_count(),
+        1,
+        "old is the last ref to gen 1 Admitted"
+    );
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let releasing = thread::spawn(move || {
+        at_the_in_flight_read(move || drop(old));
+        drop(first);
+        done_tx.send(()).expect("test waits for release");
+    });
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(5)),
+        Ok(()),
+        "releasing must not deadlock when Worker::load drops the last SpecHandle"
+    );
+    releasing.join().expect("release thread");
+    assert_eq!(
+        gone.strong_count(),
+        0,
+        "old SpecHandle dropped inside Worker::load"
+    );
+    assert_eq!(on(), 0);
+    engine.apply(spec(3)).expect("applies");
     assert_eq!(kept_documents(engine), 2);
 }

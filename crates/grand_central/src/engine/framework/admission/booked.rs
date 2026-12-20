@@ -506,17 +506,6 @@ impl Booking {
         }
     }
 
-    fn stands(&mut self, pools: u8) {
-        self.pools |= pools;
-        for (pool, member) in self.on.iter().enumerate() {
-            if pools & (1 << pool) != 0 {
-                if let Some(member) = member {
-                    member.picked(self.part, self.left_in(pool));
-                }
-            }
-        }
-    }
-
     fn ends(&mut self, pools: u8) {
         let ending = self.pools & pools;
         self.pools &= !pools;
@@ -539,6 +528,31 @@ impl Booking {
                     );
                 }
             }
+        }
+    }
+
+    fn take_ending(&mut self, pools: u8) -> Ending {
+        let ending = self.pools & pools;
+        self.pools &= !pools;
+        let release_first_in_flight = if ending & FIRST_POOL != 0 {
+            match self.in_flight.take() {
+                None => true,
+                Some(super::UnsentInFlight::Taken) => false,
+                Some(super::UnsentInFlight::Ahead(state)) => state.finish_booking(true),
+            }
+        } else {
+            false
+        };
+        let on = std::array::from_fn(|pool| {
+            (ending & (1 << pool) != 0)
+                .then(|| self.on[pool].as_ref().map(Arc::clone))
+                .flatten()
+        });
+        Ending {
+            on,
+            part: self.part,
+            left: self.left,
+            release_first_in_flight,
         }
     }
 
@@ -608,6 +622,24 @@ impl Booking {
             beside(member);
         }
         true
+    }
+}
+
+struct Ending {
+    on: [Option<Arc<Since>>; 2],
+    part: Part,
+    left: i64,
+    release_first_in_flight: bool,
+}
+
+impl Ending {
+    fn unpick(self) {
+        for (pool, member) in self.on.into_iter().enumerate() {
+            if let Some(member) = member {
+                let left = if pool == 0 { self.left } else { 0 };
+                member.unpicked(self.part, left, pool == 0 && self.release_first_in_flight);
+            }
+        }
     }
 }
 
@@ -901,7 +933,9 @@ impl Admitted {
         booking.asked = false;
         let beside = |member: &Arc<Since>| self.sent_beside(went, sent.0, sent.1, member);
         if booking.pools & !pool == 0 {
-            record.remove().sent(pool, went, sent, beside)
+            let mut booking = record.remove();
+            drop(kept);
+            booking.sent(pool, went, sent, beside)
         } else {
             booking.sent(pool, went, sent, beside)
         }
@@ -975,10 +1009,14 @@ impl Bookings {
         let booking = record.get_mut();
         let asked = booking.asked && released;
         if booking.pools & !pools == 0 && !asked {
-            record.remove().ends(pools);
+            let mut booking = record.remove();
+            drop(kept);
+            booking.ends(pools);
         } else {
             booking.asked = asked;
-            booking.ends(pools);
+            let ending = booking.take_ending(pools);
+            drop(kept);
+            ending.unpick();
         }
     }
 
@@ -1019,12 +1057,14 @@ impl Bookings {
         let Some(booking) = records.booked.get_mut(&key) else {
             return;
         };
+        booking.asked = true;
         if kept {
             booking.to_send = true;
         } else {
-            booking.ends(DECODES);
+            let ending = booking.take_ending(DECODES);
+            drop(records);
+            ending.unpick();
         }
-        booking.asked = true;
     }
 
     /// Behind a decode call that took no decode: the pair stands as it
@@ -1045,7 +1085,12 @@ impl Bookings {
         booking.asked = false;
         booking.to_send = false;
         if booking.pools & DECODES == 0 {
-            booking.stands(DECODES);
+            booking.pools |= DECODES;
+            let (member, part) = (booking.on[1].clone(), booking.part);
+            drop(kept);
+            if let Some(member) = member {
+                member.picked(part, 0);
+            }
         }
     }
 
@@ -1084,9 +1129,13 @@ impl Bookings {
             return;
         }
         if booking.pools & !DECODES == 0 {
-            record.remove().ends(DECODES);
-        } else {
+            let mut booking = record.remove();
+            drop(kept);
             booking.ends(DECODES);
+        } else {
+            let ending = booking.take_ending(DECODES);
+            drop(kept);
+            ending.unpick();
         }
     }
 }
