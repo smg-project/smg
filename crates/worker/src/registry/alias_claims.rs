@@ -1,5 +1,3 @@
-//! Per-worker registration-time alias claims and resolved alias entries.
-
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -7,8 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::WorkerId;
 use crate::identity::basic::{RuntimeType, Worker};
 
-/// One active model alias passed to `Generation::of_fleet` when a fleet
-/// generation publishes.
+/// One active model alias passed to `Generation::of_fleet` when a fleet generation publishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedModelAlias {
     pub alias: String,

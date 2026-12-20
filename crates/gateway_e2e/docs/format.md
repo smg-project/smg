@@ -12,12 +12,12 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers` | The mock workers, each a process of its own that speaks HTTP or gRPC. |
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. Nor is one named `since`, `until`, `each` or `fleet`, the words a map of counts by worker holds beside the names. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
-| `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Unwritten, `http`. Every worker in a cell speaks one wire. Over `grpc`, a send `to` a worker and an open send with a `body` are not supported yet. |
+| `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Unwritten, `http`. Every worker in a cell speaks one wire. Over `grpc`, a send `to` a worker is not supported yet, and an open send with a `body` is supported only for a single-request body on `/v1/chat/completions` or `/v1/completions` (no batched prompts, no non-object body, and no `n` other than 1 on disaggregated workers). |
 | `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. A cell with `prefill` and `decode` workers starts each mock worker with `--worker-type` (and a bootstrap port on `prefill`) and starts the gateway with `--pd-disaggregation`, `--prefill` and `--decode`; mixing `single` with pair sides, `encode`, and disaggregated roles under `controller` are refused. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
 | `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Unwritten, `at-start`. |
-| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. See [the controller bed](deployment.md). |
+| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. No worker bears a replica's name: a step that names a process reaches the replica of that name. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
 | `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. No gateway or controller replica is named `each`. |
@@ -39,7 +39,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, `restart`, `replace`, `kill` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `health`, `mark`, `join`, `leave`, `restart`, `replace`, `kill`, `pause`, `resume` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -96,7 +96,7 @@ A cell reads the refusals it expects with a send that is not open.
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
 **`until`** pauses the script until a condition holds, and fails the cell when it does not hold in time.
-The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of a program's metrics page.
+The condition is one of `report_read`, a load report the gateway has read, `metric`, a series of a program's metrics page, and `ready`, a gateway that answers ready.
 
 | Word | What it is | Unwritten |
 |---|---|---|
@@ -109,6 +109,7 @@ The condition is one of `report_read`, a load report the gateway has read, and `
 | `answered` | `{ of, count }`: how many requests of a load have their answer. Not supported yet. | |
 | `ended` | `{ of, count }`: how many requests of an open send have ended by themselves. Not supported yet. | |
 | `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
+| `ready` | A gateway's name, or `each`: the gateway's `/readiness` answers 200. Under `each`, every gateway answers 200 in one round of reads. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
 A `report_read` of one worker names `running`, `waiting` or both, and is refused under `controller` or with more than one gateway.
@@ -120,6 +121,14 @@ The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its
 The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
 A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is not supported yet.
 
+**`health`** makes a worker's health check answer as stated from the step on, over HTTP or gRPC: `health: { worker: b, serving: false }`.
+With `serving: false` the mock worker answers its health check as not serving, and still serves every request it is sent; `serving: true` turns the check back.
+The step ends once the worker's admin API has answered `POST /admin/serving/{port}`, `{port}` the worker's own port, and waits for no gateway.
+An `until` of `smg_worker_state` (`{ state: excluded, reason: not_ready }` or `{ state: available, reason: none }` at 1) waits until the gateway's routing state has observed the transition, and with `of: each` until every gateway has: each probes on its own clock.
+By its defaults a gateway probes a worker once a minute and reads it unhealthy at the third failed probe, well past an `until`'s ten seconds, so such a cell sets `--health-check-interval-secs` in `gateway.args`.
+A worker that a `restart` or a `replace` starts again answers as serving, and a killed worker takes no `health` step until one of them starts it.
+`health` under `controller` is not supported yet.
+
 **`join`** starts a worker declared `joins: later` and registers it (via `POST /workers` on every gateway, or via the controller's discovery manifest under `controller`), waiting until every gateway lists it as healthy (and ready over gRPC): `join: b`.
 At least one worker must start at the start, every `joins: later` worker must be joined once, and no earlier step may reference it.
 
@@ -129,15 +138,28 @@ A worker leaves once, and no later `until.report_read` may name it.
 
 **`restart`** ends a running worker process (or starts a killed one again) on the same ports, preserving its earlier received count and receipts: `restart: a`.
 If the worker is listed, the step waits until every gateway lists it as healthy (and ready over gRPC).
-Restarting a gateway or controller replica is not supported yet.
+On the controller replica, `restart: lead` ends its process where one still runs, frozen or not, and starts a new one on the same ports.
+The step waits until the new process answers ready, and no longer.
+The new process keeps nothing of the one before, and answers `Busy` until its worker list is proven: [the controller bed](deployment.md#a-controller-that-fails) says what a script waits for.
+Restarting a gateway is not supported yet.
 
 **`replace`** removes a listed worker, ends its process if running, starts a fresh process on the same ports, and registers it again, waiting until every gateway lists it as healthy under a new worker ID: `replace: a`.
 Its earlier received count and receipts are preserved.
 Replacing a gateway or controller replica is not supported yet.
 
 **`kill`** ends a running worker process abruptly without removing it from the gateways, preserving its earlier received count and receipts: `kill: b`.
-A killed worker cannot take direct sends (`send.to`) or `state_load` until a later `restart` or `replace` starts it again.
-Killing a gateway, a controller replica, or `{ process, at }` at a lease point is not supported yet.
+A killed worker cannot take direct sends (`send.to`), `state_load` or `health` until a later `restart` or `replace` starts it again.
+On the controller replica, `kill: lead` ends its process abruptly, frozen or not: its gateways keep the worker list they had.
+Killing a gateway, or `{ process, at }` at a lease point, is not supported yet.
+
+**`pause`** freezes the controller replica's process, which keeps its state and its connections and answers nothing: `pause: lead`.
+The step ends once the process stands stopped.
+**`resume`** wakes it, and waits until it answers ready again: `resume: lead`.
+Freezing a worker or a gateway is not supported yet.
+
+A script ends with its controller running, since the rules read the controller's page then: a `restart` follows the last `kill`, and a `resume` or a `restart` the last `pause`.
+While the controller is killed or frozen, no `until` reads its page.
+Nor does a `join`, a `leave`, a `replace` or a worker's `restart` run then: no gateway learns of a worker's change until the controller runs.
 
 **`spec`** replaces the gateway's watched `spec.yaml` with another file of the cell's folder, and waits for the gateway to take or refuse it: `spec: { file: spec-2.yaml }`.
 `file` is a plain file name in the cell's folder (not `cell.yaml`), read when the cell loads, up to 128 KiB.
@@ -156,8 +178,6 @@ A header's `less_seconds_since` reads elapsed time from a mark that stands befor
 
 | Step | What it is |
 |---|---|
-| `pause`, `resume` | A process, by name, stopped and let go on. |
-| `health` | `{ worker, serving }`: the worker's health route answers as stated. |
 | `reports` | `{ worker, muted }`: whether the worker sends load reports. |
 | `load` | `{ as, rate }` and a send's `via`, `path`, `headers`, `prompt_tokens` and `body`: requests at `rate` a second, in the background. |
 | `load_rate` | `{ of, rate }`: a load's new rate. |
@@ -182,7 +202,7 @@ Nor are `under`, the cases that read the entry, and `why`, written beside the ke
 | `one_worker` | `true`: one worker served every answer. |
 | `in_turn` | `true`: the workers served the answers in the order sent, each once a round, the round repeated. `false`: every answer names a worker and the answers break that order. Refused for a send `at_once` or as `null`; `false` is also refused where no answer order can break the turns (fewer than three requests, a send `to` a worker, `one_worker: true`, or one worker). |
 | `took_ms` | How long each answer took, in milliseconds. |
-| `attempts` | How many mock-worker receipts each request left, matched by its `x-request-id` (or `body.rid` on gRPC workers): 0 for a refusal, 1 for a single send, 2 for a retry or a pair. Refused when checked request IDs (or gRPC `body.rid` values) repeat, overlap derived gRPC wire suffixes, cannot be verified unique above 4,096 requests, or carry an empty gRPC `body.rid`. Fails where a request's ID turns out ambiguous in the run: an echoed ID that another request shares, or a receipt that matches more than one request. |
+| `attempts` | How many mock-worker receipts each request left, matched by its `x-request-id` (or `body.rid` on gRPC workers): 0 for a refusal, 1 for a single send, 2 for a retry or a pair. A receipt counts for a request only when no other request could have caused it; another send's empty gRPC `body.rid` still owns the bare empty wire ID and the suffixed wire IDs SMG derives from it. Refused when checked request IDs (or gRPC `body.rid` values) repeat, overlap derived gRPC wire suffixes, cannot be verified unique above 4,096 requests, or carry an empty gRPC `body.rid`. Fails in the run where a request shares a receipt with another request (or shares an echoed ID), or where an answer has no receipt of its own while a receipt of the run matches no request (such as an HTTP receipt with an unreadable `x-request-id` and no `body.rid`). |
 | `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. Such an entry fails where no answer carries the status, and it does not count as the send's entry. |
 | `stream` | `{ events, done, error }`: what the client read of each streamed answer. Not supported yet. |
 | `ended_before`, `ended_after` | A send, or `{ of, status }`: every answer ended before the first, or after the last, answer of that send. For an open send, a request still open at the script's end counts as ending after every answer recorded during the script. |
@@ -193,8 +213,15 @@ A header's map may also hold `less_seconds_since`, a mark before the send that l
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.
 The worker of an answer is the one the gateway names in the answer's `x-smg-routed-worker-id` header.
-For a pair that is the decode worker: `worker`, `one_worker` and `in_turn` read the decode side alone, and `received` and `attempts` read both sides.
-An answer that names none, as a refusal the gateway gives itself, counts for no worker.
+For a pair that is the decode worker: `one_worker` and `in_turn: false` read the decode side alone, and `received` and `attempts` read both sides.
+`worker` counts each side of a pair by the worker's name: a decode worker for the answers that name it, and a prefill worker for the answers whose request it received, by the receipts `attempts` counts.
+A request counts once for a prefill worker, however often that worker received it.
+`in_turn: true` holds of each side of a pair: the decode workers by that header, and the prefill workers by each request's receipts, the ones `attempts` counts, in the order sent.
+A request with no prefill receipt, or more than one, even two from the same worker, breaks the prefill workers' turns at its own place.
+Those receipts are matched by request ID: `in_turn: true` on a pair is refused for the request IDs that `attempts` refuses.
+It and a prefill worker's count fail in the run where a request shares a receipt with another request (or shares an echoed ID), or where an answer has no receipt of its own while a prefill worker's receipt matches no request.
+An answer that names a prefill worker comes from a route that takes one worker and no pair, as `/v1/messages/count_tokens` does: `worker` and `in_turn` read it by that header alone, and read no receipt of it.
+An answer that names none, as a refusal the gateway gives itself, counts for no worker but a prefill worker that received its request.
 A request that got no answer at all fails the cell.
 
 **`received`** holds each worker's own count of the requests the gateway sent it: `received: { idle: 20, busy: 0 }`.
@@ -209,10 +236,10 @@ Nor are `each`, the count of each worker alone, and `fleet`, the workers' count 
 |---|---|
 | `name` | The series' name. |
 | `labels` | Labels a sample must carry. The samples that carry them all are added up. |
-| `is`, `min`, `max` | The value itself, the least value, the greatest value. One at least. |
+| `is`, `min`, `max` | The value itself, the least value, the greatest value. One of these or `rose` at least. |
 | `of` | The gateway or controller replica whose page is read, or `each` gateway alone. Refused as `null`. Unwritten, the first gateway. |
-| `since`, `until` | Marks: the value is read at `until`, and a rise from `since`. Not supported yet. |
-| `rose` | A count, or a map of `min` and `max`: how much the value rose between the marks. Not supported yet. |
+| `since`, `until` | Marks (refused as `null`, and in `until` steps): the value is read at `until` (unwritten, the script's end), and `rose` from `since` (must stand before `until`). No mark reads a controller replica that is killed or frozen. |
+| `rose` | A value, or a map of `min` and `max` (refused as `null` or empty): how much the value rose from `since` to `until` (or the script's end). Requires `since`, and `since` requires `rose`; on a controller replica, cannot span a controller `restart`. A series absent at `since` counts as 0; one absent at both reads rose by 0 when another sample of its metric name appears on either page. |
 
 A label's value is the text written: `band: 0` and `le: 0.50` name the values `0` and `0.50`.
 A label's value may also be `{ not: x }`, any value but `x`; that is not supported yet.

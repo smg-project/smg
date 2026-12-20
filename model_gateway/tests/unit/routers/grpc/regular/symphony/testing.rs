@@ -1,6 +1,3 @@
-//! The seam's test support: the requests, names, templates and tables the tests of its modules
-//! build, and the wrappers that read with no templates.
-
 pub(super) use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -29,7 +26,6 @@ pub(super) fn request(extra: Value) -> ChatCompletionRequest {
     serde_json::from_value(request).expect("chat request")
 }
 
-/// The `lookup` tool the tests' requests declare and their outputs call.
 pub(crate) fn tools() -> Vec<Tool> {
     serde_json::from_value(json!([{
         "type": "function", "function": {
@@ -39,7 +35,6 @@ pub(crate) fn tools() -> Vec<Tool> {
     .expect("tools")
 }
 
-/// The request the tests' readers report under.
 pub(super) fn who() -> Who<'static> {
     Who {
         request_id: "test-request",
@@ -50,7 +45,6 @@ pub(super) fn who() -> Who<'static> {
 
 pub(super) const PROMPT: &str = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n";
 
-/// One source's names.
 pub(super) fn pair(tool: Option<&str>, reasoning: Option<&str>) -> Names {
     Names {
         table: None,
@@ -59,17 +53,14 @@ pub(super) fn pair(tool: Option<&str>, reasoning: Option<&str>) -> Names {
     }
 }
 
-/// The names a model's workers label it with, and no flags.
 pub(super) fn names(tool: Option<&str>, reasoning: Option<&str>) -> ModelNames<'static> {
     ModelNames::labeled(pair(tool, reasoning))
 }
 
-/// No tokenizer registered: the response template's table is never there.
 pub(super) fn templates() -> Templates {
     Templates::new(Arc::new(TokenizerRegistry::new()))
 }
 
-/// [`super::assign`] with no templates: the names never say `hf`, so nothing is refused.
 pub(super) fn assign(
     names: &ModelNames<'_>,
     request: &ChatCompletionRequest,
@@ -79,8 +70,6 @@ pub(super) fn assign(
     super::assign(names, Asks::Chat(request), constraint, prompt, &templates()).expect("no hf")
 }
 
-/// [`super::constraint`](fn@super::constraint) with no templates, as [`assign`]; a JSON answer's
-/// tag as a worker that does not say where it starts the grammar takes it.
 pub(super) fn constraint(
     names: &ModelNames<'_>,
     request: &ChatCompletionRequest,
@@ -103,8 +92,6 @@ pub(super) fn constraint(
     .expect("no hf")
 }
 
-/// The conversation of a retry: the user asked for `list_skills`, the assistant called it,
-/// the tool was unavailable, the user asks again.
 pub(super) fn retry_messages() -> Value {
     json!([
         {"role": "user", "content": "Call the `list_skills` tool once to see what we can do, \
@@ -119,8 +106,6 @@ pub(super) fn retry_messages() -> Value {
     ])
 }
 
-/// A tokenizer whose decoder drops `<eos>` and `<bos>` as special tokens and keeps every
-/// other token, the markers of two tables among them.
 pub(super) fn marker_tokenizer() -> llm_tokenizer::MockTokenizer {
     llm_tokenizer::MockTokenizer::new().with_tokens(&[
         ("<eos>", 1),
@@ -140,7 +125,6 @@ pub(super) fn table_with_markers(open: &str, close: &str) -> Format {
         .transition("reasoning", "close", "content")
 }
 
-/// The marker tokenizer, counting the encodes asked of it.
 pub(super) struct Counting {
     inner: llm_tokenizer::MockTokenizer,
     encodes: AtomicUsize,
@@ -219,9 +203,6 @@ pub(super) fn message_request(extra: Value) -> CreateMessageRequest {
     serde_json::from_value(request).expect("messages request")
 }
 
-/// The rendered scrape after `record` ran under a recorder, and series, of its own: what it
-/// counted, with its lines from buckets no other test drains
-/// ([`own_series`](super::telemetry::own_series)).
 pub(super) fn rendered(record: impl FnOnce()) -> String {
     let _own = telemetry::own_series();
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -230,7 +211,6 @@ pub(super) fn rendered(record: impl FnOnce()) -> String {
     handle.render()
 }
 
-/// The sample line of `scrape` under `name` that carries every one of `labels`, if one does.
 pub(super) fn line_with<'a>(scrape: &'a str, name: &str, labels: &[&str]) -> Option<&'a str> {
     scrape
         .lines()
@@ -246,7 +226,6 @@ pub(super) fn tag_of(constraint: Result<Option<ToolConstraint>, SymphonyError>) 
     }
 }
 
-/// A Qwen3 output: a thought, content, and one call of the declared `lookup` tool.
 pub(super) const QWEN3_OUTPUT: &str = "<think>plan</think>\n\nHello <tool_call>\n\
                             {\"name\": \"lookup\", \"arguments\": {\"q\": 1}}\n</tool_call>";
 
@@ -268,7 +247,6 @@ pub(super) fn read_with(format: Format) -> Vec<Event<'static>> {
     read_tail(&mut reader, QWEN3_OUTPUT)
 }
 
-/// The events of `output` read whole as the decoder's last text, then ended by a stop, owned.
 pub(super) fn read_tail(reader: &mut Reader, output: &str) -> Vec<Event<'static>> {
     let mut delta = Delta::default();
     let mut events = Events::new();
@@ -291,8 +269,6 @@ pub(super) fn content_of(events: &[Event]) -> String {
         .collect()
 }
 
-/// A table whose calls spell a whole turn: a call's header names the tool, its parameters
-/// are tags around raw text, and a row out of a call goes on to the next or stops.
 pub(super) fn turn_table() -> Format {
     let source = json!({
       "start_anchor_pattern": "<\\|head\\|>assistant",
@@ -326,9 +302,6 @@ pub(super) fn weather() -> Value {
         "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}])
 }
 
-/// The format of the whole turn's grammar a chat request takes over [`turn_table`], the prompt
-/// ending at the turn's opener, then at `continued` when the request continues an assistant
-/// message; the error is the refusal.
 pub(super) fn turn(mut extra: Value, continued: Option<&str>) -> Result<Option<Value>, String> {
     if continued.is_some() {
         extra["continue_final_message"] = json!(true);
@@ -353,14 +326,10 @@ pub(super) fn whole(extra: Value, continued: Option<&str>) -> Value {
     turn(extra, continued).expect("held").expect("a grammar")
 }
 
-/// The part of a turn's format after its thought: the answer, the calls, or either.
 pub(super) fn after_thought(format: &Value) -> &Value {
     &format["elements"][1]
 }
 
-/// A character tokenizer (a token is a character's code point) whose decoder refuses where a
-/// test says: the step that decodes the id no character carries ([`Self::REFUSED`]) fails, and
-/// under [`Self::the_end`] the decoder's end fails, where the text it held would go out.
 #[derive(Default)]
 pub(crate) struct Refusing {
     at_the_end: bool,
@@ -371,7 +340,6 @@ impl Refusing {
     /// An id no character carries (a surrogate): the step that decodes it fails.
     pub(crate) const REFUSED: u32 = 0xD800;
 
-    /// A tokenizer whose decoder's end fails.
     pub(crate) fn the_end() -> Self {
         Self {
             at_the_end: true,
@@ -450,8 +418,6 @@ impl Tokenizer for Refusing {
     }
 }
 
-/// The request span as the access-log layer makes it (`middleware::logging::RequestSpan`), with
-/// every field the reader may leave on it declared; the span of no subscriber where none is set.
 pub(super) fn request_span() -> tracing::Span {
     use tower_http::trace::MakeSpan as _;
 
@@ -460,10 +426,6 @@ pub(super) fn request_span() -> tracing::Span {
     make.make_span(&http::Request::new(()))
 }
 
-/// The JSON log lines `work` writes under a subscriber of the gateway's own line format
-/// (`observability::log_format::{JsonLine, SpanFields}`), each parsed: what a reader of the
-/// access log sees, the span's recorded fields included. The sampled lines come from series of
-/// `work`'s own, as under [`rendered`].
 pub(super) fn json_lines(work: impl FnOnce()) -> Vec<Value> {
     use crate::observability::{
         log_format::{JsonLine, SpanFields},

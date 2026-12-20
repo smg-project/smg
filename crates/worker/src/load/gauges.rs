@@ -1,5 +1,3 @@
-//! Engine load gauges mirrored from the scored load snapshot.
-
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -8,7 +6,7 @@ use crate::{
     identity::basic::Worker,
     metrics::{
         intern_model_label, series,
-        writers::{engine_pd_mask, intern_string, rank_pd_mask, registered_engine_role, Metrics},
+        writers::{engine_pd_mask, pd_role_label, rank_pd_mask, registered_engine_role, Metrics},
     },
     registry::{worker_model_ids, Generation, WorkerRegistry},
     worker::WorkerLoadResponse,
@@ -22,13 +20,12 @@ struct WrittenGauges {
     generation: u64,
     /// `dp_rank -> (seen_generation, capacity_generation)`.
     ranks: FxHashMap<i32, (u64, u64)>,
-    /// `(dp_rank, interned disagg_mode) -> (prev_mask, curr_mask)`.
+    /// `(dp_rank, pd_role_label(disagg_mode)) -> (prev_mask, curr_mask)`.
     pd: FxHashMap<(i32, Arc<str>), (u8, u8)>,
 }
 
-/// Mirrors `smg_engine_*` gauges to the scored entries of `LoadSnapshot`.
-/// Serialized with snapshot mutations outside the watch writer lock so gauge
-/// state follows scoring without stalling snapshot readers.
+/// Serialized with snapshot mutations outside the watch writer lock so gauge state follows scoring
+/// without stalling snapshot readers.
 #[derive(Default)]
 pub(super) struct EngineGauges {
     written: FxHashMap<Arc<str>, WrittenGauges>,
@@ -140,7 +137,7 @@ impl EngineGauges {
             if mask != 0 {
                 entry
                     .pd
-                    .entry((dp_rank, intern_string(pd_role)))
+                    .entry((dp_rank, pd_role_label(pd_role)))
                     .or_insert((0, 0))
                     .1 |= mask;
             }

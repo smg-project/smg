@@ -251,7 +251,6 @@ fn main() {
                                 ..Default::default()
                             },
                         );
-                        // Check full IDs on both miss and hit paths before timing.
                         for n in [0, 1, 17, 65537] {
                             let mut text = input.text.clone();
                             input.update(&mut text, n);
@@ -294,7 +293,6 @@ fn main() {
                     }
                 }
             }
-            // The embedding/batch API, separate from concurrent requests.
             let input = Input::new(&reference, "", tokens, "flat");
             let inputs = vec![input.text.as_str(); 8];
             let expected = encode(&reference, &input.text);

@@ -1,6 +1,3 @@
-//! The engine publishes a block's token IDs and its own [`SequenceHash`]. The router chains
-//! [`ContentHash`] values into prefix hashes with [`chain_prefix_hash`] (`XXH3(prev || current)`).
-
 use std::fmt;
 
 use rustc_hash::FxHashMap;
@@ -32,7 +29,7 @@ impl From<u64> for SequenceHash {
 /// Internal ID for a worker URL, from [`crate::ChainIndex::worker_id`].
 pub type WorkerId = u32;
 
-/// A block from a store event, carrying both hash representations.
+/// A block from a store event, with its prefix hash and its content hash.
 #[derive(Debug, Clone, Copy)]
 pub struct StoredBlock {
     pub seq_hash: SequenceHash,
@@ -46,7 +43,6 @@ pub enum ApplyError {
     WorkerNotTracked,
     /// The specified `parent_seq_hash` was not found in this worker's reverse lookup.
     ParentBlockNotFound,
-    /// At a [run, arena or slab limit](crate::chain_index), the index counts the refusal.
     /// Both index and lane map keep only the `placed` leading blocks, including matches.
     ArenaCapReached { placed: usize },
 }
@@ -67,8 +63,7 @@ impl fmt::Display for ApplyError {
 
 impl std::error::Error for ApplyError {}
 
-/// No slot for a new worker in [`crate::ChainIndex::intern_worker`]. Removed workers' IDs
-/// are reusable, so `max_workers` (1,024 per model in the gateway) limits concurrent workers.
+/// No slot for a new worker in [`crate::ChainIndex::intern_worker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerIdExhausted;
 
@@ -80,21 +75,18 @@ impl fmt::Display for WorkerIdExhausted {
 
 impl std::error::Error for WorkerIdExhausted {}
 
-/// Matching prefix length in blocks by [`WorkerId`]. Routing needs no total block count
-/// per lookup. Use [`crate::ChainIndex::worker_block_count`] for that count.
+/// Matching prefix length in blocks by [`WorkerId`].
 #[derive(Debug, Default)]
 pub struct OverlapScores {
     pub scores: FxHashMap<u32, u32>,
 }
 
-/// One-shot XXH3 must match the streaming digest. The streaming hasher's per-instance
-/// secret setup costs more than hashing a 16-token block.
+/// One-shot XXH3 must match the streaming digest.
 pub fn compute_content_hash(token_ids: &[u32]) -> ContentHash {
     ContentHash(hash_token_ids(token_ids, XXH3_SEED))
 }
 
-/// Hash each ID as four little-endian bytes. Where the native layout matches, hash in place.
-/// At some caller stack depths, reading a stack copy back immediately stalls on the write.
+/// Each ID is hashed as four little-endian bytes.
 #[inline]
 pub(crate) fn hash_token_ids(token_ids: &[u32], seed: u64) -> u64 {
     if cfg!(target_endian = "little") {
@@ -104,8 +96,6 @@ pub(crate) fn hash_token_ids(token_ids: &[u32], seed: u64) -> u64 {
     }
 }
 
-/// Use the smallest fitting stack buffer up to 256 tokens. Zeroing the largest buffer
-/// costs as much as hashing a 16-token block.
 fn hash_copied_token_ids(token_ids: &[u32], seed: u64) -> u64 {
     const STACK_BYTES: usize = 1024;
     let len = token_ids.len() * 4;
@@ -120,7 +110,6 @@ fn hash_copied_token_ids(token_ids: &[u32], seed: u64) -> u64 {
     xxh3_64_with_seed(&bytes, seed)
 }
 
-/// `N` must hold all four bytes per token.
 #[inline]
 fn hash_on_stack<const N: usize>(token_ids: &[u32], seed: u64) -> u64 {
     let mut bytes = [0u8; N];
@@ -132,6 +121,9 @@ fn hash_on_stack<const N: usize>(token_ids: &[u32], seed: u64) -> u64 {
     xxh3_64_with_seed(&bytes[..len], seed)
 }
 
+/// The prefix hash of a block: `XXH3(prev || current)` over the two hashes' little-endian bytes,
+/// seeded with [`XXH3_SEED`].
+///
 /// To match the index, publishers must use the first content hash unchanged and chain from
 /// position 1. Chaining from zero instead silently loses all prefix matches.
 /// ```
@@ -151,8 +143,7 @@ pub fn chain_prefix_hash(prev: SequenceHash, current: ContentHash) -> SequenceHa
     SequenceHash(xxh3_64_with_seed(&bytes, XXH3_SEED))
 }
 
-/// For [`crate::ChainIndex::find_matches`], use the backend's block size in tokens.
-/// A partial tail is omitted because backends cache only full blocks. Zero size returns no hashes.
+/// A partial tail is omitted because backends cache only full blocks; zero size returns no hashes.
 pub fn compute_request_content_hashes(tokens: &[u32], block_size: usize) -> Vec<ContentHash> {
     if block_size == 0 {
         tracing::warn!("compute_request_content_hashes called with block_size=0, returning empty");

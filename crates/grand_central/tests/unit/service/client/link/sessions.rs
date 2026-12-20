@@ -1,9 +1,5 @@
-//! The link keeps waiting reports in order across failed opens and resets after welcome.
-//! With no count, an ended session's reader may wait a grace period for the next welcome.
-
 use super::*;
 
-/// Dropping a dial after it reaches a leader but before welcome must unblock `closed`.
 #[tokio::test]
 async fn a_session_that_fails_to_open_takes_no_report_from_the_line() {
     let mut peer = Peer::patient(1);
@@ -29,7 +25,6 @@ async fn a_session_that_fails_to_open_takes_no_report_from_the_line() {
     assert_eq!(link.frames_dropped(), 0);
 }
 
-/// A reset after welcome can leave the report queue without a reader at startup.
 #[tokio::test]
 async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() {
     let mut peer = Peer::patient(1);
@@ -67,7 +62,6 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
     assert_eq!(link.frames_dropped(), 0);
 }
 
-/// Seating the new session retires the old one, as the controller does at the next hello.
 #[tokio::test]
 async fn a_session_that_stands_is_let_go_by_the_next_one() {
     let mut peer = Peer::patient(1);
@@ -86,7 +80,6 @@ async fn a_session_that_stands_is_let_go_by_the_next_one() {
         Err(DecisionUnavailable::Ended)
     ));
     assert!(link.stands() && link.ended().is_none());
-    // The old streams end without sending their queued request and report.
     assert_eq!(within(first.reports.next()).await, None);
     assert_eq!(within(first.requests.next()).await, None);
     Peer::readers_end(first.readers).await;
@@ -103,7 +96,6 @@ async fn a_session_that_stands_is_let_go_by_the_next_one() {
     assert!(!link.stands());
 }
 
-/// An unanswered ID can carry `again`. Old readers and askers cannot affect the next session.
 #[tokio::test]
 async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
     let mut peer = Peer::patient(1);
@@ -148,7 +140,6 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
     assert_eq!(own.leases[0].id, 8);
 }
 
-/// Waiting for the first welcome before the next hello keeps both peers on the same session.
 #[tokio::test(start_paused = true)]
 async fn two_dials_at_once_take_their_turns() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -167,6 +158,5 @@ async fn two_dials_at_once_take_their_turns() {
     assert!(matches!(first, Err(Error::NoAnswer { .. })), "{first:?}");
     assert!(matches!(second, Err(Error::NoAnswer { .. })), "{second:?}");
     assert_eq!(started.elapsed(), 2 * ANSWER_WAIT);
-    // A dial that reached no leader let no session go.
     assert!(link.stands());
 }

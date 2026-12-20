@@ -1,6 +1,3 @@
-//! The checks of a binding's canary and of its shadow: the canary's profiles by side, its one
-//! form and what the build lacks for it, and the shadow's profiles by position.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{check_header_match, check_unique, header_place, At};
@@ -11,16 +8,8 @@ use crate::{
     engine::framework::{CanaryBy, HeaderAsked, Tenant},
 };
 
-/// The profile a canary names for each side of its binding's plan, with the path that names it:
-/// the one side of the `single` plan first, else prefill, decode and, under `epd`, encode. A
-/// side left out of a plan of several sides is `None`: the binding's own profile decides it.
 type CanarySides<'a> = [Option<(&'a str, String)>; 3];
 
-/// The canary's profiles by side, read by the rule of its binding's own
-/// ([`resolve_plan`](super::resolve_plan)): one name under the `single` plan, a map by side
-/// under a plan of several sides. A form the plan does not take, and a map that names no side,
-/// are refused with the error the binding's own profile gets, behind the canary's path
-/// ([`SpecError::CanaryProfiles`]).
 pub(super) fn canary_sides<'a>(
     canary: &'a CanarySpec,
     plan: PlanName,
@@ -100,8 +89,7 @@ pub(super) fn check_canary(
     Ok(())
 }
 
-/// The engine's form of `canary`, which [`check_canary`] has passed: it writes one form, and a
-/// header of the view's list.
+/// The engine's form of `canary`, which [`check_canary`] has passed.
 pub(super) fn canary_by(canary: &CanarySpec, view: &ViewSpec) -> Option<CanaryBy> {
     if let Some(percent) = canary.percent {
         return Some(CanaryBy::Share(percent));
@@ -114,26 +102,8 @@ pub(super) fn canary_by(canary: &CanarySpec, view: &ViewSpec) -> Option<CanaryBy
     Some(CanaryBy::Header(HeaderAsked::of(place, &header.values)))
 }
 
-/// What this build lacks for the canary of binding `b`, with the path that asks for it. `None`
-/// for a binding of one profile in any host, and for a plan of several sides in a host that
-/// hands a decode decided again its pair's first decision.
-/// - A canary by tenants is taken under a host that states each request's tenant
-///   ([`StageRegistry::stating_tenants`](super::StageRegistry::stating_tenants)), as a
-///   binding's `match.tenant` is.
-/// - The engine takes a canary where its profiles decide over what the binding's own are handed
-///   ([`Engine::decides_a_share`](super::Engine::decides_a_share),
-///   [`Engine::decides_a_pairs_share`](super::Engine::decides_a_pairs_share)).
-/// - A pair's canary is asked once, at the pair's first decision, and decides both decisions,
-///   so a decode decided again follows the first. A host says it hands that decode the first
-///   decision by the flag
-/// ([`StageRegistry::following_first_decisions`](super::StageRegistry::following_first_decisions));
-///   under any other, the stock table's among them, a pair's canary is not in the build.
-/// - An `epd` canary is its pair's, under the same capability flag, and decides the pair of an
-///   encode request at both decisions. The profile it names for the encode side decides each
-///   item's encoder of a request it takes; the encode pass asks at its start by the facts of the
-///   pair's first decision, so such a request is asked twice, by one test. If none is named,
-///   each encoder runs the binding's own encode profile. A canary by tenants takes the encode
-///   requests of its tenants under a host that states each request's tenant.
+/// A pair's canary is asked once, at the pair's first decision, and decides both of the pair's
+/// decisions, so a decode decided again must follow the first.
 pub(super) fn canary_lacks(
     b: &BindingSpec,
     canary: &CanarySpec,
@@ -147,7 +117,6 @@ pub(super) fn canary_lacks(
     let lacks = match b.plan.unwrap_or_default() {
         PlanName::Single => return None,
         PlanName::PdPair | PlanName::Epd if follows_first_decisions => {
-            // Such a host takes the canary of a plan of several sides.
             return None;
         }
         PlanName::PdPair => "a canary under the pd-pair plan",
@@ -156,8 +125,6 @@ pub(super) fn canary_lacks(
     Some((at.0.clone(), lacks))
 }
 
-/// The position of the shadow profile `name`, written at `at`: a single's, or that of a side of
-/// a pair. Either may hold a plugin stage: the engine opens a shadow's scope for its run.
 fn resolve_shadow_profile(
     name: &str,
     at: At,
@@ -182,9 +149,6 @@ fn resolve_shadow_profile(
     Ok(position)
 }
 
-/// The binding's shadow profiles by position: a single's, or a pair's prefill side then decode
-/// side. A pair names its shadows by side, and a side the map leaves out is not shadowed. The
-/// encode side takes none.
 pub(super) fn check_shadow(
     shadow: &ShadowSpec,
     plan: PlanName,
@@ -201,9 +165,8 @@ pub(super) fn check_shadow(
         ShadowSpec::Profile(name) => {
             Err(at.bad("shadow", name, "a map of shadow profiles by side"))
         }
-        // A binding of one profile names its shadow by a profile's name, and a map that names
-        // no side names no shadow: either would load as a spec that shadows nothing, where its
-        // writer meant one.
+        // A map under the single plan, and an empty map, would each load as a spec that
+        // shadows nothing, where its writer meant one.
         ShadowSpec::Sides(_) if plan == PlanName::Single => {
             Err(at.bad("shadow", "a map", "one shadow profile's name"))
         }

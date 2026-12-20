@@ -1,21 +1,8 @@
-//! WASM Module Data Structures and Types
-//!
-//! This module defines the core data structures for managing WebAssembly components:
-//! - Module metadata (UUID, name, file path, hash, timestamps, metrics)
-//! - Module types and attachment points (Middleware hooks: OnRequest, OnResponse, OnError)
-//! - API request/response types for module management
-//! - Execution metrics and statistics
-//!
-//! The module provides custom serialization for:
-//! - SHA256 hashes (hex string representation)
-//! - Timestamps (ISO 8601 format for JSON output)
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
 
-/// Serialize [u8; 32] as hex string
 fn serialize_sha256_hash<S>(hash: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -24,7 +11,6 @@ where
     serializer.serialize_str(&hex_string)
 }
 
-/// Deserialize hex string to [u8; 32]
 fn deserialize_sha256_hash<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -32,7 +18,6 @@ where
     use serde::Deserialize;
     let hex_string = String::deserialize(deserializer)?;
 
-    // Parse hex string to bytes
     if hex_string.len() != 64 {
         return Err(serde::de::Error::custom(format!(
             "Invalid SHA256 hash length: expected 64 hex characters, got {}",
@@ -54,7 +39,6 @@ where
     Ok(hash)
 }
 
-/// Serialize u64 timestamp (nanoseconds since epoch) as ISO 8601 string
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde serialize_with requires &T signature"
@@ -65,19 +49,16 @@ where
 {
     use chrono::{DateTime, Utc};
 
-    // Convert nanoseconds to seconds and remaining nanoseconds
     let secs = (*timestamp / 1_000_000_000) as i64;
     let nanos = (*timestamp % 1_000_000_000) as u32;
 
     let s = match DateTime::<Utc>::from_timestamp(secs, nanos) {
         Some(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-        // Fallback: format manually if timestamp is out of range
         None => format!("{timestamp}"),
     };
     serializer.serialize_str(&s)
 }
 
-/// Deserialize ISO 8601 string to u64 timestamp (nanoseconds since epoch)
 fn deserialize_timestamp<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -87,10 +68,8 @@ where
 
     let timestamp_str = String::deserialize(deserializer)?;
 
-    // Try to parse as ISO 8601 datetime (RFC 3339)
     match DateTime::parse_from_rfc3339(&timestamp_str) {
         Ok(dt) => {
-            // Convert to UTC and then to nanoseconds since epoch
             let dt_utc = dt.with_timezone(&Utc);
             let secs = dt_utc.timestamp();
             let nanos = dt_utc.timestamp_subsec_nanos();
@@ -150,7 +129,6 @@ pub struct WasmModuleMeta {
     pub last_accessed_at: u64,
     pub access_count: u64,
     pub attach_points: Vec<WasmModuleAttachPoint>,
-    // Wrapped in Arc to avoid cloning full bytes on every execution request.
     #[serde(skip)]
     pub wasm_bytes: Arc<Vec<u8>>,
 }

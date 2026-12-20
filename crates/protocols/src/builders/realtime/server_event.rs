@@ -1,35 +1,3 @@
-//! Constructors and streaming context builders for `ServerEvent`.
-//!
-//! # One-shot events
-//!
-//! Simple events are associated functions on `ServerEvent`:
-//!
-//! ```ignore
-//! ServerEvent::session_created("evt_1", config)
-//! ServerEvent::error_event("evt_2", error)
-//! ```
-//!
-//! # Streaming events (hierarchical context builders)
-//!
-//! Response-streaming events share `response_id`, `item_id`, `output_index` and `content_index`.
-//! A context builder holds them and is reused across events; only `event_id` varies per call:
-//!
-//! ```ignore
-//! // One-shot chaining:
-//! ResponseEventBuilder::new("resp_1")
-//!     .for_item("item_1", 0)
-//!     .for_content(0)
-//!     .output_text_delta("evt_1", "Hello")
-//!
-//! // Streaming hot path — reuse the context, no rebuild:
-//! let ctx = ResponseEventBuilder::new("resp_1")
-//!     .for_item("item_1", 0)
-//!     .for_content(0);
-//! for chunk in chunks {
-//!     send(ctx.output_text_delta(next_event_id(), chunk));
-//! }
-//! ```
-
 use crate::{
     realtime_conversation::RealtimeConversationItem,
     realtime_events::{RealtimeError, ServerEvent, SessionConfig},
@@ -51,8 +19,6 @@ impl ServerEvent {
     }
 }
 
-/// Context for response-scoped events: holds `response_id`; terminal methods take `event_id`.
-/// `.for_item()` descends to item-scoped events.
 #[derive(Clone, Debug)]
 pub struct ResponseEventBuilder {
     response_id: String,
@@ -82,8 +48,6 @@ impl ResponseEventBuilder {
     }
 }
 
-/// Context for item-scoped events: holds `response_id`, `item_id` and `output_index`.
-/// `.for_content()` descends to content-scoped events.
 #[derive(Clone, Debug)]
 pub struct ItemEventBuilder {
     response_id: String,
@@ -127,8 +91,6 @@ impl ItemEventBuilder {
     }
 }
 
-/// Context for content-scoped events: holds `response_id`, `item_id`, `output_index` and
-/// `content_index`.
 #[derive(Clone, Debug)]
 pub struct ContentEventBuilder {
     response_id: String,
