@@ -29,7 +29,7 @@ use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
 pub(crate) struct RowId(u64);
 
 enum EngineRow {
-    Pending(Vec<(String, Option<usize>)>),
+    Pending(u64, Vec<(String, Option<usize>)>),
     Open(RowId),
 }
 
@@ -46,7 +46,29 @@ pub(crate) struct IndexSink {
     rows: DashMap<RowId, Arc<Row>, FxBuildHasher>,
     engine_rows: Mutex<HashMap<String, EngineRow>>,
     next_row: AtomicU64,
+    next_pending: AtomicU64,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
+}
+
+/// Unopened shared-engine reservation; drop clears `EngineRow::Pending` only for a matching id.
+pub(super) struct PendingEngine {
+    sink: Arc<IndexSink>,
+    engine_key: Option<String>,
+    id: u64,
+}
+
+impl PendingEngine {
+    fn take(mut self) -> Option<(String, u64)> {
+        self.engine_key.take().map(|key| (key, self.id))
+    }
+}
+
+impl Drop for PendingEngine {
+    fn drop(&mut self) {
+        if let Some(engine_key) = self.engine_key.take() {
+            self.sink.take_pending(&engine_key, self.id, None);
+        }
+    }
 }
 
 /// Dropped without [`KvEventSink::removed`] (task panicked or aborted), it takes the row's state
@@ -156,14 +178,22 @@ impl IndexSink {
             rows: DashMap::with_hasher(FxBuildHasher),
             engine_rows: Mutex::new(HashMap::new()),
             next_row: AtomicU64::new(0),
+            next_pending: AtomicU64::new(0),
             block_sizes,
         }
     }
 
-    pub(super) fn prepare_engine(&self, engine_key: &str) {
+    #[must_use]
+    pub(super) fn prepare_engine(self: &Arc<Self>, engine_key: &str) -> PendingEngine {
+        let id = self.next_pending.fetch_add(1, Ordering::Relaxed);
         self.engine_rows
             .lock()
-            .insert(engine_key.to_string(), EngineRow::Pending(Vec::new()));
+            .insert(engine_key.to_string(), EngineRow::Pending(id, Vec::new()));
+        PendingEngine {
+            sink: Arc::clone(self),
+            engine_key: Some(engine_key.to_string()),
+            id,
+        }
     }
 
     fn clear_engine_row(&self, engine_key: Option<&str>, id: RowId) {
@@ -174,37 +204,44 @@ impl IndexSink {
         }
     }
 
-    pub(super) fn take_pending(&self, engine_key: &str) -> Vec<(String, Option<usize>)> {
-        let mut engine_rows = self.engine_rows.lock();
-        if matches!(engine_rows.get(engine_key), Some(EngineRow::Pending(_))) {
-            if let Some(EngineRow::Pending(members)) = engine_rows.remove(engine_key) {
-                return members;
-            }
+    fn take_pending(&self, key: &str, pid: u64, to: Option<RowId>) -> Vec<(String, Option<usize>)> {
+        let mut rows = self.engine_rows.lock();
+        if !matches!(rows.get(key), Some(EngineRow::Pending(id, _)) if *id == pid) {
+            return Vec::new();
         }
-        Vec::new()
+        let prev = match to {
+            Some(r) => rows.insert(key.to_string(), EngineRow::Open(r)),
+            None => rows.remove(key),
+        };
+        match prev {
+            Some(EngineRow::Pending(_, members)) => members,
+            _ => Vec::new(),
+        }
     }
 
     pub(super) fn open(
         self: &Arc<Self>,
         index: Arc<KvIndex>,
         model_id: &str,
-        engine_key: &str,
         worker_url: &str,
         rank: Option<usize>,
-        shared: bool,
+        pending: Option<PendingEngine>,
     ) -> Result<OpenRow, WorkerIdExhausted> {
+        debug_assert!(pending.as_ref().is_none_or(|p| Arc::ptr_eq(&p.sink, self)));
         let worker_id = match index.intern_worker(worker_url) {
             Ok(id) => id,
             Err(error) => {
-                for (url, _) in self.take_pending(engine_key) {
-                    warn!(worker_url = %Endpoint::redacted_str(&url), engine = %Endpoint::redacted_str(engine_key), %error, "Dropping queued KV-event member: carrier intern failed");
-                    Metrics::record_kv_event_subscription_failure(&url, "intern_failed");
+                if let Some((engine, id)) = pending.and_then(PendingEngine::take) {
+                    for (url, _) in self.take_pending(&engine, id, None) {
+                        warn!(worker_url = %Endpoint::redacted_str(&url), engine = %Endpoint::redacted_str(&engine), %error, "Dropping queued KV-event member: carrier intern failed");
+                        Metrics::record_kv_event_subscription_failure(&url, "intern_failed");
+                    }
                 }
                 return Err(error);
             }
         };
         let mut state = WorkerStreamState::of_rank(rank);
-        if let Some(dp_rank) = state.rank.filter(|_| shared) {
+        if let Some(dp_rank) = state.rank.filter(|_| pending.is_some()) {
             state.targets = Some(HashMap::from([(
                 dp_rank,
                 RankTarget {
@@ -214,26 +251,26 @@ impl IndexSink {
                 },
             )]));
         }
-        let is_shared = state.targets.is_some();
+        let (engine_key, pending_id) = pending
+            .filter(|_| state.targets.is_some())
+            .and_then(PendingEngine::take)
+            .unzip();
         let id = RowId(self.next_row.fetch_add(1, Ordering::Relaxed));
         let row = Arc::new(Row {
             index,
             worker_id,
             worker_url: worker_url.to_string(),
-            engine_key: is_shared.then(|| engine_key.to_string()),
+            engine_key,
             model_id: model_id.to_string(),
             state: Mutex::new(state),
         });
         let mut replaced = Vec::new();
-        if is_shared {
+        if let (Some(engine_key), Some(pending_id)) = (row.engine_key.as_deref(), pending_id) {
             // Hold row.state across publishing Open(id) so a concurrent remove_member waits.
             let mut state = row.state.lock();
             self.rows.insert(id, Arc::clone(&row));
-            if let Some(EngineRow::Pending(members)) = self
-                .engine_rows
-                .lock()
-                .insert(engine_key.to_string(), EngineRow::Open(id))
-            {
+            let members = self.take_pending(engine_key, pending_id, Some(id));
+            if !members.is_empty() {
                 for (url, member_rank) in members {
                     if let (_, Some(old)) = Self::attach_target(&row, &mut state, &url, member_rank)
                     {
@@ -243,7 +280,6 @@ impl IndexSink {
             }
         } else {
             self.rows.insert(id, Arc::clone(&row));
-            self.take_pending(engine_key);
         }
         for old in replaced {
             Self::purge_worker(&row.index, old.worker_id, &old.worker_url, old.index);
@@ -299,7 +335,7 @@ impl IndexSink {
         rank: Option<usize>,
     ) -> bool {
         let open_id = match self.engine_rows.lock().get_mut(engine_key) {
-            Some(EngineRow::Pending(members)) => {
+            Some(EngineRow::Pending(_, members)) => {
                 if !members.iter().any(|(url, _)| url == worker_url) {
                     members.push((worker_url.to_string(), rank));
                 }
@@ -321,7 +357,7 @@ impl IndexSink {
 
     pub(super) fn remove_member(&self, engine_key: &str, worker_url: &str) {
         let open_id = match self.engine_rows.lock().get_mut(engine_key) {
-            Some(EngineRow::Pending(members)) => {
+            Some(EngineRow::Pending(_, members)) => {
                 members.retain(|(url, _)| url != worker_url);
                 return;
             }
