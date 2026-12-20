@@ -587,7 +587,7 @@ pub(crate) struct LoadLimits {
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
-    /// One plus all listed workers per pool, including uncounted ones. Zero before first use.
+    /// Pool state: 0 before first use, 1 listed empty, 2 staffed; [`UNLISTED`] bit when dropped.
     members: [AtomicU32; POOLS],
     floor: u32,
     hold: Hold,
@@ -983,8 +983,7 @@ impl LoadLimits {
             }
             return;
         };
-        let stand = u32::try_from(stand).unwrap_or(u32::MAX);
-        members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
+        members.store(1 + u32::from(stand != 0), Relaxed);
     }
 }
 
@@ -1843,7 +1842,7 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-    ) -> bool {
+    ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
@@ -1898,9 +1897,7 @@ impl Held {
                 unobservable,
                 _observer: observer,
             });
-            return true;
         }
-        false
     }
 
     fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
@@ -2243,7 +2240,7 @@ impl Admitted {
             return;
         }
         let mut next = ListedSet::clone(&listed);
-        next.extend(new.into_iter().map(|id| (id, ())));
+        new.into_iter().for_each(|id| next.insert(id, ()));
         self.relist(next);
     }
 
@@ -2542,10 +2539,8 @@ impl Admitted {
         }
         let idx = kept.known.len();
         kept.known_by_number.insert(load_limits.number(), idx);
-        if kept.known_by_model.len() <= admission {
-            kept.known_by_model
-                .resize_with(admission + 1, FxHashMap::default);
-        }
+        let len = kept.known_by_model.len().max(admission + 1);
+        kept.known_by_model.resize_with(len, FxHashMap::default);
         kept.known_by_model[admission].insert(model.into(), idx);
         kept.known.push(Known {
             admission,
@@ -2596,33 +2591,25 @@ impl Admitted {
         let mut restate_keys: Vec<Key> = keys.iter().map(|&(_, k)| k).collect();
         let (mut senders_dirty, mut removed_ranks) = (Vec::new(), Vec::new());
         for ((_, key), worker) in members {
-            let mut changed = false;
-            let entry = match held.entry(key) {
+            let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
                     let held = entry.into_mut();
                     if !held.holds(worker) {
-                        let old_ranks = held.ranks;
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
-                        deferred
-                            .0
-                            .push(rebind_held(held, worker, key, wake, by_url, expiries));
-                        removed_ranks.push((key, held.ranks, old_ranks));
-                        changed = true;
+                        let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        deferred.0.push(old);
                     }
                     held
                 }
                 Entry::Vacant(entry) => {
                     let incoming = Held::of(worker);
                     index_url(by_url, &incoming.filed, key);
-                    changed = true;
                     entry.insert(incoming)
                 }
             };
-            if entry.join(load_limits, pool, key, wake) || changed {
-                senders_dirty.push(key);
-            }
+            held.join(load_limits, pool, key, wake);
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -2631,105 +2618,144 @@ impl Admitted {
         if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
             standing.push((listed, keys));
         }
-        let (given, published) = if self.hears_no_report.load(Relaxed) {
+        let quiet = self.hears_no_report.load(Relaxed);
+        let (given, published) = if quiet {
             (None, None)
         } else {
             (loads, latest.as_deref())
         };
         let lists = &mut known[known_idx].lists[pool];
         if lists.iter().any(|(l, _)| l.strong_count() == 0) {
-            let mut dead_keys = FxHashSet::default();
+            let (mut dead_keys, mut surviving) = (FxHashSet::default(), FxHashMap::default());
             lists.retain(|(l, ks)| {
-                let alive = l.strong_count() != 0;
-                if !alive {
+                let Some(list) = l.upgrade() else {
                     dead_keys.extend(ks.iter().map(|(_, k)| *k));
-                }
-                alive
-            });
-            let surviving: FxHashSet<Key> = lists
-                .iter()
-                .flat_map(|(_, ks)| ks.iter().map(|(_, k)| *k))
-                .collect();
-            let stand = (!lists.is_empty()).then_some(surviving.len());
-            known[known_idx].load_limits.staff(pool, stand, false);
-            for key in dead_keys.into_iter().filter(|k| !surviving.contains(k)) {
-                let Some(entry) = held.get_mut(&key) else {
-                    continue;
+                    return false;
                 };
-                for m in
-                    entry.leaving(|m| !(m.pool == pool && Arc::ptr_eq(&m.load_limits, load_limits)))
+                for (key, w) in ks
+                    .iter()
+                    .filter_map(|&(p, k)| Some((k, list.get(p as usize)?)))
                 {
-                    m.since.gone();
-                }
-                if entry.in_a_pool() {
-                    senders_dirty.push(key);
-                } else if let Some(r) = held.remove(&key) {
-                    unindex_url(by_url, &r.filed, key);
-                    if r.valid_through != u64::MAX {
-                        expiries.remove(&(r.valid_through, key));
+                    if !surviving.contains_key(&key) || held.get(&key).is_some_and(|h| h.holds(w)) {
+                        surviving.insert(key, Arc::clone(w));
                     }
-                    removed_ranks.push((key, 0, r.ranks));
-                    deferred.0.push(r.worker);
+                }
+                true
+            });
+            let stand = (!lists.is_empty()).then_some(surviving.len());
+            load_limits.staff(pool, stand, false);
+            for key in dead_keys {
+                if let Some(entry) = held.get_mut(&key) {
+                    if let Some(w) = surviving.get(&key) {
+                        if !entry.holds(w) {
+                            let old = rebind_held(entry, w, key, wake, by_url, expiries);
+                            deferred.0.push(old);
+                            restate_keys.push(key);
+                        }
+                        continue;
+                    }
+                    let stay =
+                        |m: &Member| !(m.pool == pool && Arc::ptr_eq(&m.load_limits, load_limits));
+                    entry.leaving(stay).into_iter().for_each(|m| m.since.gone());
+                    if entry.in_a_pool() {
+                        senders_dirty.push(key);
+                    } else if let Some(r) = held.remove(&key) {
+                        unindex_url(by_url, &r.filed, key);
+                        update_expiry(expiries, key, r.valid_through, u64::MAX);
+                        removed_ranks.push((key, 0, r.ranks));
+                        deferred.0.push(r.worker);
+                    }
                 }
             }
         } else {
-            let stand = lists.last().filter(|(_, k)| !k.is_empty()).map_or_else(
-                || usize::from(lists.iter().any(|(_, k)| !k.is_empty())),
-                |(_, k)| k.len(),
-            );
-            known[known_idx].load_limits.staff(pool, Some(stand), false);
+            let stand = usize::from(lists.iter().any(|(_, k)| !k.is_empty()));
+            load_limits.staff(pool, Some(stand), false);
         }
-        for other in (0..POOLS).filter(|&p| p != pool) {
-            let limits = &known[known_idx].load_limits;
-            if known[known_idx].lists[other].is_empty()
-                && limits.members[other].load(Relaxed) == UNLISTED
+        for (other, lists) in known[known_idx].lists.iter().enumerate() {
+            if other != pool
+                && lists.is_empty()
+                && load_limits.members[other].load(Relaxed) == UNLISTED
             {
-                limits.staff(other, None, false);
+                load_limits.staff(other, None, false);
+            }
+        }
+        restate_keys.sort_unstable_by_key(|&(id, r)| (id.0, r));
+        restate_keys.dedup();
+        let current_senders = self.senders.load();
+        for (&key, entry) in restate_keys.iter().filter_map(|k| Some((k, held.get(k)?))) {
+            let (prev, of) = (current_senders.get(&key), &entry.of);
+            let same = |ps: &Arc<[Arc<Since>]>| {
+                ps.len() == of.len() && ps.iter().zip(of).all(|(a, b)| Arc::ptr_eq(a, &b.since))
+            };
+            if !prev.is_some_and(same) {
+                if let Some(s) = prev
+                    .and_then(|ps| ps.first())
+                    .filter(|s| s.worker.1 == key.1 && s.worker.2 > entry.ranks)
+                {
+                    removed_ranks.push((key, entry.ranks, s.worker.2));
+                }
+                senders_dirty.push(key);
             }
         }
         if !senders_dirty.is_empty() || !removed_ranks.is_empty() {
-            let mut next = Senders::clone(&self.senders.load());
+            let mut next = Senders::clone(&current_senders);
             for ((id, first), from, to) in removed_ranks {
                 for rank in first.saturating_add(from)..first.saturating_add(to) {
-                    next.remove(&(id, rank));
+                    let cur = next.get(&(id, rank)).and_then(|ps| ps.first());
+                    if cur.map(|s| s.worker.1) != Some(first) {
+                        continue;
+                    }
+                    let cover = [(id, rank), (id, 0)].into_iter().find_map(|k| {
+                        held.get(&k)
+                            .filter(|h| k != (id, first) && rank - k.1 < h.ranks)?
+                            .senders(k)
+                            .next()
+                    });
+                    match cover {
+                        Some((_, pools)) => next.insert((id, rank), pools),
+                        None => next.remove(&(id, rank)),
+                    }
                 }
             }
-            senders_dirty.sort_unstable_by_key(|&(id, r)| (id.0, r));
-            senders_dirty.dedup();
-            for key in senders_dirty {
-                if let Some(entry) = held.get(&key) {
-                    next.extend(entry.senders(key));
+            for (key, entry) in senders_dirty
+                .into_iter()
+                .filter_map(|k| Some((k, held.get(&k)?)))
+            {
+                for (rank_key, pools) in entry.senders(key) {
+                    if rank_key == key || !held.contains_key(&rank_key) {
+                        next.insert(rank_key, pools);
+                    }
                 }
             }
             // Publish before reading credit so a concurrent send sees the joining member.
             self.senders.store(Arc::new(next));
         }
-        restate_keys.sort_unstable_by_key(|&(id, r)| (id.0, r));
-        restate_keys.dedup();
-        let (mut reopened, mut touched) = (false, vec![known_idx]);
-        for key in restate_keys {
-            let Some(entry) = held.get_mut(&key) else {
-                continue;
-            };
-            let old = entry.valid_through;
-            let _ = entry.read(given, published, clock, &self.columns);
-            let (until, woke) =
-                entry.refresh_until(key, now_micros, self.max_age_micros, &self.columns, true);
-            update_expiry(expiries, key, old, until);
-            reopened |= woke;
-            for m in &entry.of {
-                if let Some(&i) = known_by_number.get(&m.load_limits.number()) {
-                    if !touched.contains(&i) {
+        let (mut reopened, mut touched, mut min_until) = (false, vec![known_idx], u64::MAX);
+        for &key in &restate_keys {
+            if let Some(entry) = held.get_mut(&key) {
+                let old = entry.valid_through;
+                let _ = entry.read(given, published, clock, &self.columns);
+                let (until, woke) = entry.refresh_until(key, now_micros, &self.columns, true);
+                update_expiry(expiries, key, old, until);
+                min_until = min_until.min(until);
+                reopened |= woke;
+                for m in &entry.of {
+                    let i = known_by_number.get(&m.load_limits.number()).copied();
+                    if let Some(i) = i.filter(|i| !touched.contains(i)) {
                         touched.push(i);
                     }
                 }
             }
         }
-        touched
-            .into_iter()
-            .for_each(|i| self.latched(&mut known[i..=i]));
-        self.valid_through
-            .store(next_live_expiry(held, expiries), Release);
+        for i in touched {
+            self.latched(&mut known[i..=i]);
+        }
+        let through = if restate_keys.len() == held.len() {
+            min_until
+        } else {
+            self.valid_through.load(Relaxed).min(min_until)
+        };
+        self.valid_through.store(through, Release);
         reopened | self.takes_owed()
     }
 
@@ -2973,7 +2999,7 @@ impl Admitted {
             }
             let mut senders = Senders::default();
             for (key, held) in workers.iter() {
-                senders.extend(held.senders(*key));
+                held.senders(*key).for_each(|(k, v)| senders.insert(k, v));
             }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining

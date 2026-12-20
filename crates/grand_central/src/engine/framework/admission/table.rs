@@ -62,21 +62,15 @@ impl<K: Copy + Eq + Hash, V: Clone> PersistentMap<K, V> {
         let root = self
             .0
             .get_or_insert_with(|| Arc::new(array::from_fn(|_| Slot::Empty)));
-        insert_in(Arc::make_mut(root), hash_key(&key), 0, key, value);
+        insert_in(Arc::make_mut(root), (hash_key(&key), 0), (key, value));
     }
 
     pub(super) fn remove(&mut self, key: &K) {
         let h = hash_key(key);
         let Some(root) = self.0.as_mut() else { return };
-        if node_get(root, h, key).is_some() && remove_in(Arc::make_mut(root), h, 0, key) {
+        if node_get(root, h, key).is_some() && remove_in(Arc::make_mut(root), (h, 0), key) {
             self.0 = None;
         }
-    }
-}
-
-impl<K: Copy + Eq + Hash, V: Clone> Extend<(K, V)> for PersistentMap<K, V> {
-    fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
-        iter.into_iter().for_each(|(k, v)| self.insert(k, v));
     }
 }
 
@@ -105,10 +99,8 @@ fn visit<K, V>(node: &Node<K, V>, f: &mut impl FnMut(&K, &V)) {
 
 fn insert_in<K: Copy + Eq + Hash, V: Clone>(
     node: &mut Node<K, V>,
-    hash: u64,
-    shift: u32,
-    key: K,
-    value: V,
+    (hash, shift): (u64, u32),
+    (key, value): (K, V),
 ) {
     let slot = &mut node[((hash >> shift) as usize) & MASK];
     match slot {
@@ -128,19 +120,18 @@ fn insert_in<K: Copy + Eq + Hash, V: Clone>(
             }
             let mut child = array::from_fn(|_| Slot::Empty);
             for (k, v) in es.iter().cloned() {
-                insert_in(&mut child, hash_key(&k), shift + BITS, k, v);
+                insert_in(&mut child, (hash_key(&k), shift + BITS), (k, v));
             }
-            insert_in(&mut child, hash, shift + BITS, key, value);
+            insert_in(&mut child, (hash, shift + BITS), (key, value));
             *slot = Slot::Branch(Arc::new(child));
         }
-        Slot::Branch(child) => insert_in(Arc::make_mut(child), hash, shift + BITS, key, value),
+        Slot::Branch(child) => insert_in(Arc::make_mut(child), (hash, shift + BITS), (key, value)),
     }
 }
 
 fn remove_in<K: Copy + Eq, V: Clone>(
     node: &mut Node<K, V>,
-    hash: u64,
-    shift: u32,
+    (hash, shift): (u64, u32),
     key: &K,
 ) -> bool {
     let slot = &mut node[((hash >> shift) as usize) & MASK];
@@ -158,7 +149,7 @@ fn remove_in<K: Copy + Eq, V: Clone>(
             }
         }
         Slot::Branch(child) => {
-            if remove_in(Arc::make_mut(child), hash, shift + BITS, key) {
+            if remove_in(Arc::make_mut(child), (hash, shift + BITS), key) {
                 *slot = Slot::Empty;
             }
         }
