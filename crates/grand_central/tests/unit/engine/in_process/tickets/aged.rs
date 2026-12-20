@@ -657,3 +657,40 @@ fn a_closed_starved_turn_has_no_reserved_headroom_on_a_later_document() {
     assert!(!aged);
     assert!(ended(after.pool()).is_empty());
 }
+
+#[test]
+fn a_starved_turn_given_up_after_close_unbooks_without_recounting() {
+    let spec = ageing(&[entry((-100, -100), 500)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let at_age = now + AGE;
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), at_age);
+    let room_num = spec.pool().number();
+    assert_eq!(spec.pool().booked.get(), 1);
+    assert_eq!(tickets.reserved_room(low, GatewayId::LOCAL), Some(room_num));
+
+    let closed_at = at_age + Duration::from_secs(1);
+    assert_eq!(tickets.close(&spec, closed_at), Some(0));
+    let closed_ends = [(-100, TicketEnd::Closed, AGE)];
+    assert_eq!(ended(spec.pool()), closed_ends);
+    assert_eq!(spec.pool().booked.get(), 1);
+    assert_eq!(tickets.reserved_room(low, GatewayId::LOCAL), Some(room_num));
+
+    assert!(tickets.give_up(low, &spec, closed_at));
+    assert_eq!(
+        spec.pool().booked.get(),
+        0,
+        "give_up after close must release the aged booking"
+    );
+    assert_eq!(
+        tickets.reserved_room(low, GatewayId::LOCAL),
+        None,
+        "give_up after close must clear reserved_room"
+    );
+    assert_eq!(
+        ended(spec.pool()),
+        closed_ends,
+        "give_up after close must not recount the ticket end"
+    );
+}
