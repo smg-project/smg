@@ -1589,8 +1589,6 @@ fn kimi_k3_xtml_non_string_call_id_converts_once_pin() {
     );
 }
 
-/// Stale-name tool result with an unused 64 KiB object call id builds the turn
-/// index once (reused from prescan into normalization) instead of twice.
 #[test]
 fn kimi_k3_xtml_stale_name_non_string_call_id_indexes_once_pin() {
     use serde_json::json;
@@ -1626,7 +1624,7 @@ fn kimi_k3_xtml_stale_name_non_string_call_id_indexes_once_pin() {
         apply_kimi_k3_xtml(&obj_msgs, &params).expect("render stale object-id turn")
     });
     assert_eq!(str_out, obj_out);
-    assert!(str_out.contains("tool=\"fb\""));
+    assert!(str_out.contains("role=\"tool\" tool=\"fb\" index=\"1\"<|sep|>r"));
     assert!(!str_out.contains("stale_name"));
     // One map build (1 alloc) + one serialization of the 64 KiB object id (3 allocs)
     // + one assistant-message clone inside normalization (3 allocs); rebuilding the

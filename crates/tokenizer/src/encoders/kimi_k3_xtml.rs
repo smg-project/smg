@@ -1134,8 +1134,13 @@ fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallInde
 }
 
 /// Re-sort each run of consecutive `tool` messages into the most recent
-/// assistant `tool_calls` order, matching by `tool_call_id == tool_calls[].id`,
-/// cloning `messages[..at.0]` unchanged and reusing `at.1` at `at.0`.
+/// assistant `tool_calls` order, matching by `tool_call_id == tool_calls[].id`.
+///
+/// A fully-matched run is sorted by the matched 1-based position (stable on
+/// original offset) and each matched message's `tool`/`name` is rewritten to the
+/// authoritative call name. A run that cannot be fully matched is left
+/// untouched. `at` must come from [`find_dirty_tool_run`] on the same `messages`
+/// (earlier runs render the same unnormalized; `at.1` is the latest assistant turn).
 fn normalize_from<'a>(messages: &'a [Value], at: (usize, ToolCallIndex<'a>)) -> Vec<Value> {
     let mut output: Vec<Value> = Vec::with_capacity(messages.len());
     let (mut i, mut current_index) = at;
@@ -2804,9 +2809,7 @@ mod tests {
             let p = params(Some(false), None);
             if needs_tool_result_normalization(&msgs) {
                 normalized += 1;
-                continue;
-            }
-            if expect_map {
+            } else if expect_map {
                 large_skip += 1;
             } else {
                 small_skip += 1;
@@ -2923,7 +2926,6 @@ mod tests {
         }
     }
 
-    /// Empty render leaves the segment buffer unallocated (matches `Vec::new()`).
     #[test]
     fn null_only_render_leaves_segments_capacity_zero() {
         let p = ChatTemplateParams {
@@ -2935,8 +2937,6 @@ mod tests {
         assert_eq!(rendered.segments.capacity(), 0);
     }
 
-    /// Prescan hands its built index to `normalize_from`, matching full normalization
-    /// across clean, dirty, and trailing assistant turns.
     #[test]
     fn dirty_run_reuses_prescan_index_and_matches_full_normalization() {
         let msgs = vec![
