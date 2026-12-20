@@ -764,12 +764,13 @@ fn plain_draw_writes_an_overlapping_holder_and_warming_row_once() {
     }
 
     let partial = pool_of(64, |i| i % 5 == 0);
+    let partial_warming: &[u32] = &[0, 2, 7, 10, 12];
     for cap in [Cap::Unsaid, Cap::Filled] {
         for seed in 0..16u64 {
             let facts = RequestFacts {
                 named: Some(AffinityRows {
                     holders: &mixed_holders,
-                    warming: &[0, 2, 7, 10, 12],
+                    warming: partial_warming,
                     cap,
                     ..AffinityRows::default()
                 }),
@@ -798,6 +799,16 @@ fn plain_draw_writes_an_overlapping_holder_and_warming_row_once() {
                 assert!(
                     writes <= 1,
                     "partial cap={cap:?} seed {seed}: row {row} written {writes} times"
+                );
+            }
+            for place in mixed_holders
+                .iter()
+                .map(|holder| holder.row)
+                .chain(partial_warming.iter().copied())
+            {
+                assert_eq!(
+                    seen[place as usize], 1,
+                    "partial cap={cap:?} seed {seed}: named row {place} written once"
                 );
             }
         }
