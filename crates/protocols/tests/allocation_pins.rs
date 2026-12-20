@@ -12,6 +12,9 @@
 //! The read of one accepted request of each family and of three multi-turn
 //! structured requests through the entry check is counted, in calls and in
 //! bytes asked, printed as a `RESULT` line and pinned at today's calls.
+//! Validation of an accepted Messages request without `tools` is pinned at
+//! no allocation with at most one pending tool call a turn, and at one (the
+//! pre-sized index) with many.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
