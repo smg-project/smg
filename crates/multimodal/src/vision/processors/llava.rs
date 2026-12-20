@@ -11,7 +11,7 @@ use crate::{
     buffer_pool,
     encoder_inputs::{f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
     pixel_convert::{
-        F16Formula, F16FormulaVerdict, PatchFormula, PatchGrid, StripWriter, WireWriter,
+        F16Formula, F16FormulaVerdict, F32Formula, PatchFormula, PatchGrid, StripWriter, WireWriter,
     },
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -131,11 +131,11 @@ fn float_wire_key(norm: &PixelNorm) -> FloatWireKey {
     )
 }
 
-/// Lazy per-processor cache for `float16` and `float32` strip writers; cloning resets.
+/// Lazy per-processor cache for `float16` and `float32` strip formulas; cloning resets.
 #[derive(Default)]
 struct LazyFloatWires {
     f16: OnceLock<(FloatWireKey, F16FormulaVerdict)>,
-    f32: OnceLock<(FloatWireKey, Option<WireWriter>)>,
+    f32: OnceLock<(FloatWireKey, Option<F32Formula>)>,
 }
 
 impl std::fmt::Debug for LazyFloatWires {
@@ -158,25 +158,19 @@ impl LazyFloatWires {
             record_wire_road(|c| c.f16_verdicts += 1);
             (key, F16FormulaVerdict::for_norm(norm))
         });
-        if *cached == key {
-            verdict.formula()
-        } else {
-            None
-        }
+        (*cached == key)
+            .then_some(*verdict)
+            .and_then(F16FormulaVerdict::formula)
     }
 
-    fn f32_writer(&self, norm: &PixelNorm) -> Option<&WireWriter> {
+    fn f32_writer(&self, norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<F32Formula> {
         let key = float_wire_key(norm);
-        let (cached, writer) = self.f32.get_or_init(|| {
+        let (cached, formula) = self.f32.get_or_init(|| {
             #[cfg(test)]
             record_wire_road(|c| c.f32_inits += 1);
-            (key, f32_planes_writer(norm))
+            (key, F32Formula::for_table(norm, table))
         });
-        if *cached == key {
-            writer.as_ref()
-        } else {
-            None
-        }
+        (*cached == key).then_some(*formula).flatten()
     }
 }
 
@@ -226,8 +220,8 @@ impl LlavaTransforms {
         self.float_wires.f16_formula(&self.norm)
     }
 
-    fn f32_writer(&self) -> Option<&WireWriter> {
-        self.float_wires.f32_writer(&self.norm)
+    fn f32_writer(&self) -> Option<F32Formula> {
+        self.float_wires.f32_writer(&self.norm, &self.table)
     }
 }
 
@@ -833,7 +827,7 @@ impl LlavaProcessor {
                             (w, h),
                             wire,
                             image_bytes,
-                            writer,
+                            &writer,
                         );
                     }
                 }
@@ -1199,7 +1193,7 @@ impl LlavaNextProcessor {
             }
             EncoderDtype::Float32 => {
                 if let Some(writer) = self.base.transforms.f32_writer() {
-                    return Some(self.write_wire_by_planes(images, writer, dtype));
+                    return Some(self.write_wire_by_planes(images, &writer, dtype));
                 }
             }
             EncoderDtype::BFloat16 | EncoderDtype::Uint8 => {}
@@ -1689,29 +1683,6 @@ fn batch_patches_into_wire<'a>(
         }
     }
     Ok((wire, shape))
-}
-
-/// Builds a pre-validated `float32` strip writer on x86-64 AVX2 when `norm` has
-/// finite parameters and non-zero divisors.
-fn f32_planes_writer(norm: &PixelNorm) -> Option<WireWriter> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return None;
-        }
-        if !norm.scale.is_finite()
-            || !norm.offset.iter().all(|v| v.is_finite())
-            || !norm.divisor.iter().all(|&d| d.is_finite() && d != 0.0)
-        {
-            return None;
-        }
-        WireWriter::new(norm, EncoderDtype::Float32)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = norm;
-        None
-    }
 }
 
 /// Submodule isolating striped `float16`/`float32` plane writers in their own
@@ -4993,7 +4964,7 @@ mod tests {
                     &raw,
                     splitter,
                     &mut scratch,
-                    f32w,
+                    &f32w,
                     &proc.transforms.table,
                 );
                 let c = take_wire_road_counts();

@@ -2,13 +2,15 @@
 //! formula writes only after it reproduces them for all 768 bytes.
 #![cfg_attr(target_arch = "aarch64", allow(unsafe_code))]
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use formula::Bf16Formula;
 #[cfg(all(
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
 ))]
 pub(crate) use formula::F16Formula;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use formula::{Bf16Formula, F32Formula};
+pub(crate) use formula::F32Formula;
 
 #[cfg(target_arch = "x86_64")]
 use self::avx2 as vector;
@@ -479,6 +481,36 @@ impl StripWriter for F16Formula {
     #[inline(always)]
     fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
         F16Formula::write_run(*self, dst, src, channel);
+    }
+}
+
+impl StripWriter for F32Formula {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        4
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        self.write(dst, src, channel);
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _ = (dst, src, channel);
+            match *self {}
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum F32Formula {}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+impl F32Formula {
+    #[inline]
+    pub(crate) fn for_table(_: &PixelNorm, _: &[[f32; 256]; 3]) -> Option<Self> {
+        None
     }
 }
 
@@ -1253,7 +1285,7 @@ mod formula {
     }
 
     /// `(byte * scale - offset) / divisor` in `f32` on the vector unit.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub(crate) struct F32Formula {
         scale: f32,
         offset: [f32; 3],
@@ -1261,6 +1293,19 @@ mod formula {
     }
 
     impl F32Formula {
+        pub(crate) fn for_table(norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<Self> {
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (norm, table);
+            #[cfg(target_arch = "x86_64")]
+            if norm.scale.is_finite()
+                && norm.offset.iter().all(|v| v.is_finite())
+                && norm.divisor.iter().all(|&d| d.is_finite() && d != 0.0)
+            {
+                return Self::reproducing(norm, &table.map(|c| c.map(f32::to_bits)));
+            }
+            None
+        }
+
         pub(crate) fn reproducing(norm: &PixelNorm, tables: &[[u32; 256]; 3]) -> Option<Self> {
             if !vector::detected() {
                 return None;
