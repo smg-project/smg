@@ -28,8 +28,8 @@ thread_local! {
 /// Runs `f`, the parse of a body of type `T`, with [`list`] and
 /// `common::read_direct` enabled only when `T` is `ChatCompletionRequest`,
 /// `DecisionsRequest`, or `SystemOneRequest`. The caller retries outside
-/// [`direct`] on refusal so errors keep derived paths and wording; nested
-/// parses and all other types turn the switch off.
+/// [`direct`] on refusal so errors keep derived paths and wording; every
+/// other type turns the switch off, keeping requests nested in it derived.
 #[cfg(feature = "axum")]
 pub(crate) fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
     /// Puts the switch back when the direct read ends, also by a panic.
