@@ -669,10 +669,7 @@ impl http_body::Body for RecvBody {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::{
-        net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-        time::Duration,
-    };
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 
     /// Holds a connection, not a listener. A made-up scheme would be dialled as HTTP/2 instead.
     pub(crate) struct RefusedEndpoint {
@@ -711,7 +708,7 @@ pub(crate) mod testing {
         let listener = socket.listen(1).expect("a listener");
         let mut queued = Vec::new();
         while let Ok(Ok(stream)) = tokio::time::timeout(
-            Duration::from_millis(250),
+            std::time::Duration::from_millis(250),
             tokio::net::TcpStream::connect(address),
         )
         .await
