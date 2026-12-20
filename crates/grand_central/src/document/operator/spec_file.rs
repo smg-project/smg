@@ -444,7 +444,7 @@ impl SpecFile {
             Seen::File(identity) => match read(identity) {
                 Some(document) => document,
                 None => {
-                    // Keep the pending state only if it belongs to this identity.
+                    // A file replaced between look and read keeps its pending digest and unread record.
                     if !matches!(&self.pending, Some(Pending::File { identity: p, .. }) if p == identity)
                     {
                         self.pending = None;
@@ -508,7 +508,6 @@ impl SpecFile {
         self.pending = None;
         self.unsettled = 0;
         let Some(leading) = lead else {
-            // A follower logs unreadable files at debug level and leaves rejection to a leader.
             if let Err(unread) = &document {
                 debug!(%unread, "policy spec file not read on a standby: its take tells it");
             }
