@@ -1,8 +1,3 @@
-//! The cases of the engine's start: each has its engine by [`InProcess::start`] alone, over the
-//! worker crate's own registry, and spawns the task the call answered, on a paused clock. The
-//! registry, the load monitor's stand-in and the requests are the neighbouring cases' own: the
-//! follow's and the task's.
-
 use std::{collections::BTreeSet, sync::Arc, thread, time::Instant};
 
 use kv_index::{request_prefix_hashes, ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
@@ -35,10 +30,9 @@ use crate::{
     },
 };
 
-/// Tokens a block in the program's index of cache events: twice the size a stock spec states.
+/// Twice the stock 16, so a prompt hashed by the spec's size fails the block count.
 const INDEX_BLOCK: u32 = 32;
 
-/// The model's worker list as `registry` publishes it now.
 fn list(registry: &Registry) -> Arc<[Arc<dyn Worker>]> {
     registry.get_by_model(MODEL)
 }
@@ -49,14 +43,11 @@ fn place_of(list: &[Arc<dyn Worker>], at: usize) -> u32 {
     place.expect("the worker is in the list") as u32
 }
 
-/// The spec of a built-in preset.
 fn preset(name: &str) -> AppliedSpec {
     let document = PolicySpec::preset(name).expect("a built-in preset");
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// A program's indexes of cache events: one model's chain index, of blocks
-/// of a size of its own.
 struct Indexes(Arc<ChainIndex>);
 
 impl CacheIndexes for Indexes {
@@ -69,13 +60,10 @@ impl CacheIndexes for Indexes {
     }
 }
 
-/// `index` as a program hands its indexes of cache events to the engine.
 fn indexes(index: &Arc<ChainIndex>) -> Arc<dyn CacheIndexes> {
     Arc::new(Indexes(Arc::clone(index)))
 }
 
-/// Stores `hashes`, a prompt's blocks from its first, for the worker at
-/// `url(at)`, as the worker's stream of cache events would.
 fn store(index: &ChainIndex, at: usize, hashes: &[u64]) {
     let number = index.intern_worker(&url(at)).expect("a number");
     let contents: Vec<ContentHash> = hashes.iter().map(|&hash| ContentHash(hash)).collect();
@@ -91,8 +79,6 @@ fn store(index: &ChainIndex, at: usize, hashes: &[u64]) {
     stored.expect("the blocks are stored");
 }
 
-/// How many of 64 requests of as many seeds each worker of `members` is
-/// named for. No request gives a load snapshot of its own.
 fn spread(engine: &InProcess, members: &PublishedList) -> Vec<u32> {
     let mut named = vec![0_u32; members.workers().len()];
     for seed in 0..64 {
@@ -101,8 +87,6 @@ fn spread(engine: &InProcess, members: &PublishedList) -> Vec<u32> {
     named
 }
 
-/// The load channel a program hands at the start is the one the engine's task reads. The start
-/// spawns nothing: with no task spawned the engine holds no snapshot and reads no report.
 #[tokio::test(start_paused = true)]
 async fn a_started_engine_reads_the_load_channel_it_was_handed() {
     let registry = registry(4);
@@ -120,8 +104,6 @@ async fn a_started_engine_reads_the_load_channel_it_was_handed() {
     let unread = spread(engine, &members);
     assert!(unread.iter().all(|&picks| picks > 0), "{unread:?}");
 
-    // Behind the task's first step a request that gives no snapshot goes to the worker the channel
-    // reports the shortest queue for, and to the next one once the task keeps the next publication.
     let task = spawned(task).await;
     for seed in 0..32 {
         let place = picked(engine, &asks(seed, &members, None));
@@ -138,9 +120,6 @@ async fn a_started_engine_reads_the_load_channel_it_was_handed() {
     task.abort();
 }
 
-/// The registry a program hands at the start is the one the engine's task follows, with no call of
-/// the program's: the spec's stages are told joins and leaves from the task's first step on, and
-/// the start tells nothing.
 #[tokio::test(start_paused = true)]
 async fn a_started_engine_follows_the_registry_it_was_handed() {
     let registry = registry(2);
@@ -165,9 +144,6 @@ async fn a_started_engine_follows_the_registry_it_was_handed() {
     task.abort();
 }
 
-/// The lists a program hands beside the start ([`InProcess::set_lists`]) are the ones the engine's
-/// task fills, with no further call of the program's; a request over a list so filled makes no
-/// value.
 #[tokio::test(start_paused = true)]
 async fn a_started_engine_fills_the_cells_of_the_lists_it_was_handed() {
     let program = Program::of(2);
@@ -178,13 +154,10 @@ async fn a_started_engine_fills_the_cells_of_the_lists_it_was_handed() {
     };
     let (engine, task) = InProcess::start(preset("least_load"), data);
     engine.set_lists(Arc::clone(&program) as Arc<dyn ModelLists>);
-    // With the runtime turned and no task spawned, the program is asked for no model and no value
-    // is made.
     settle().await;
     assert!(program.asked().is_empty(), "nothing is asked with no task");
     assert_eq!(engine.values_made(), 0);
 
-    // At its first step the task fills the cell of the list that stands, ahead of a request.
     let task = spawned(task).await;
     assert_eq!(program.asked(), [MODEL]);
     assert_eq!(engine.values_made(), 1, "the first step filled the cell");
@@ -192,7 +165,6 @@ async fn a_started_engine_fills_the_cells_of_the_lists_it_was_handed() {
     assert_eq!(answered(engine, &program, &standing), [true; 2]);
     assert_eq!(engine.values_made(), 1, "the requests read the cell");
 
-    // Behind a registration the task fills the cell of the model's newer list, ahead of a request.
     program.register(2);
     settle().await;
     assert_eq!(program.asked(), [MODEL]);
@@ -204,8 +176,6 @@ async fn a_started_engine_fills_the_cells_of_the_lists_it_was_handed() {
     task.abort();
 }
 
-/// The indexes of cache events a program hands at the start are the ones a decision reads: a prompt
-/// is hashed by the index's block size, not the spec's, and goes to the worker holding its blocks.
 #[tokio::test(start_paused = true)]
 async fn a_started_engine_reads_the_cache_indexes_it_was_handed() {
     let registry = registry(8);
@@ -237,16 +207,10 @@ async fn a_started_engine_reads_the_cache_indexes_it_was_handed() {
     task.abort();
 }
 
-/// Beside an index that holds a block for every worker of its list, a request of text goes by the
-/// prefixes the engine sent: each goes to the worker its first one went to, whatever its seed.
 #[tokio::test(start_paused = true)]
 async fn a_started_engine_places_a_text_by_the_prefix_it_sent_beside_the_index() {
     // An index speaks of token blocks, so the engine's record of sent prefixes speaks for every
-    // worker on a request of text, as the classic router's tree of sent texts does
-    // (`select_worker_scanned`, `select_worker_with_text`,
-    // `model_gateway/src/policies/cache_aware.rs`). A request of token ids goes to the worker the
-    // index holds its blocks for. The profile is handed its column whole (`whole_cache_aware`):
-    // under a tree index a request that is named its rows reads no record.
+    // worker on a request of text, as the classic router's tree of sent texts does.
     let registry = registry(8);
     let index = Arc::new(ChainIndex::new());
     let data = WorkerData {
@@ -291,9 +255,6 @@ async fn a_started_engine_places_a_text_by_the_prefix_it_sent_beside_the_index()
     task.abort();
 }
 
-/// The places 32 requests of one prompt of token ids go to, a seed each, under a started engine of
-/// `spec`. Its index of cache events holds a block of another prompt for every worker of the list,
-/// and none of the prompt asked.
 async fn placed_beside_blocks(spec: AppliedSpec) -> Vec<u32> {
     let registry = registry(8);
     let index = Arc::new(ChainIndex::new());
@@ -320,15 +281,10 @@ async fn placed_beside_blocks(spec: AppliedSpec) -> Vec<u32> {
     places
 }
 
-/// Under a hash index and a host that lends no placement map, beside an index with a block for
-/// every worker, a prefix stage that reads sent prefixes alone (`source: predictor`) places token
-/// ids by them.
 #[tokio::test(start_paused = true)]
 async fn a_started_engine_that_reads_sent_prefixes_alone_places_by_them_beside_the_index() {
     // Such a prefix stage reads no holder from the index, so the engine's record of sent prefixes
-    // speaks for every worker. The gateway's own selection reads its approximate token tree alone
-    // for such a request where the model has no index that holds a block (`select_worker_scanned`,
-    // `select_worker_with_tokens`, `model_gateway/src/policies/cache_aware.rs`).
+    // speaks for every worker.
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     for profile in document.profiles.values_mut() {
         for stage in &mut profile.score {
@@ -342,15 +298,11 @@ async fn a_started_engine_that_reads_sent_prefixes_alone_places_by_them_beside_t
     let places = placed_beside_blocks(alone).await;
     assert_eq!(places, [places[0]; 32], "the worker its first went to");
 
-    // Under the preset, whose prefix stage reads cache events too, the index speaks for those
-    // workers: the prompt takes its draws.
     let drawn = placed_beside_blocks(preset("cache_aware")).await;
     let distinct: BTreeSet<u32> = drawn.iter().copied().collect();
     assert!(distinct.len() > 1, "{drawn:?}");
 }
 
-/// A program with no load monitor and no index of cache events says so at the start, and its engine
-/// decides without them: no decision reads a load report and no block size is held.
 #[tokio::test(start_paused = true)]
 async fn an_engine_started_with_no_channel_and_no_index_decides_without_them() {
     let registry = registry(4);
@@ -369,9 +321,6 @@ async fn an_engine_started_with_no_channel_and_no_index_decides_without_them() {
     task.abort();
 }
 
-/// The engine a program starts stands for the life of the process: a request's guard holds it on
-/// another thread, behind the frame that started it, where the spec's stages hear the request's
-/// words.
 #[tokio::test(start_paused = true)]
 async fn a_started_engine_outlives_the_frame_that_started_it() {
     let registry = registry(2);
@@ -421,8 +370,6 @@ async fn a_started_engine_outlives_the_frame_that_started_it() {
     task.abort();
 }
 
-/// The task needs its runtime's timer: spawned on a runtime built with none, it ends at its first
-/// step with a panic its handle holds; the engine goes on deciding without the task's work.
 #[test]
 fn a_task_spawned_on_a_runtime_with_no_timer_ends_with_a_panic() {
     let registry = registry(4);

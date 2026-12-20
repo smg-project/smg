@@ -11,7 +11,7 @@ concurrency:
 jobs:
   branch-naming:
     name: Branch Naming Convention
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Only enforce on internal PRs, not forks
     if: github.event.pull_request.head.repo.full_name == 'smg-project/smg' && github.head_ref != 'main'
     permissions:
@@ -76,7 +76,7 @@ jobs:
 
   pr-validation:
     name: PR Title & Commit Messages
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: read

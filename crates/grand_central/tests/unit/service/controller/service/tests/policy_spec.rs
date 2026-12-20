@@ -1,6 +1,3 @@
-//! In an accepted audit, the standing profile still serves requests. The next generation
-//! pairs it with the audited shadow, whether the source is a file or a spec store.
-
 use super::*;
 
 #[tokio::test]
@@ -42,11 +39,9 @@ async fn the_read_call_answers_the_standing_document_once_a_source_applied_one()
     assert_eq!(denied.code(), Code::PermissionDenied);
 }
 
-/// The same under a filter no catalog holds: the validator refuses it.
 const NOWHERE: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [nowhere]\n    pick: random\n";
 
-/// A dry-run verdict gives the proposed generation on acceptance and the standing one on refusal.
 #[tokio::test]
 async fn a_dry_run_answers_its_documents_verdict_and_applies_nothing() {
     let (_elector, _standing, control) = sourced(true);
@@ -63,7 +58,6 @@ async fn a_dry_run_answers_its_documents_verdict_and_applies_nothing() {
     assert!(would.digest.starts_with("sha256:"), "{would:?}");
     assert_ne!(would.digest, standing_digest);
     assert!(would.issues.is_empty(), "{would:?}");
-    // The standing spec needs loads for every role. The proposed one needs no feed.
     let feed = would.needs.expect("the needs diff");
     let before = feed.before.expect("the feed before");
     assert_eq!(before.models.len(), 4, "{before:?}");
@@ -128,7 +122,6 @@ async fn a_dry_run_answers_its_documents_verdict_and_applies_nothing() {
 
 #[tokio::test]
 async fn a_dry_run_names_the_field_a_registered_filters_factory_refuses() {
-    /// Keeps the workers with `slots` of their eight request slots free.
     #[derive(Debug, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct MinFree {
@@ -200,7 +193,6 @@ async fn a_dry_run_names_the_field_a_registered_filters_factory_refuses() {
     assert_eq!(control.shared.generations.standing(), standing);
 }
 
-/// Dry run and enforce must flag the first conflicting binding, even if it uses the default.
 #[tokio::test]
 async fn the_write_call_names_the_binding_that_differs_on_the_overload_switch() {
     const FIELD: &str = "bindings[1].overload.enabled";
@@ -232,7 +224,6 @@ async fn the_write_call_names_the_binding_that_differs_on_the_overload_switch() 
     assert_eq!(control.shared.generations.generation(), 1);
 }
 
-/// On a leader with a file source, enforce and rollback return `read_only` without validation.
 #[tokio::test]
 async fn a_write_under_a_file_source_answers_read_only() {
     let (_elector, _standing, control) = sourced(true);
@@ -261,7 +252,6 @@ async fn a_write_under_a_file_source_answers_read_only() {
     assert_eq!(control.shared.generations.standing().0, 1);
 }
 
-/// The audit stays in memory. Neither enforce nor rollback can end it on a file source.
 #[tokio::test]
 async fn an_audit_under_a_file_source_runs_the_audited_profile_as_a_shadow() {
     let (_elector, _standing, control) = sourced(true);
@@ -300,7 +290,6 @@ async fn an_audit_under_a_file_source_runs_the_audited_profile_as_a_shadow() {
     let composed = String::from_utf8(standing.document).expect("a YAML document");
     assert!(composed.contains("shadow: audit/default"), "{composed}");
 
-    // The standing document's own profile again shadows nothing.
     let refused = write(proto::ApplyMode::Audit, LEAST_LOAD, "")
         .await
         .expect("an answer")
@@ -311,7 +300,6 @@ async fn an_audit_under_a_file_source_runs_the_audited_profile_as_a_shadow() {
         panic!("one issue: {refused:?}")
     };
     assert_eq!(issue.field_path, "bindings");
-    // The file's digest is the standing one no longer.
     let guarded = write(proto::ApplyMode::Audit, RANDOM, &file)
         .await
         .expect_err("another digest stands");
@@ -344,7 +332,6 @@ async fn an_audit_under_a_file_source_runs_the_audited_profile_as_a_shadow() {
     assert_eq!(follower.shared.generations.standing().0, 1);
 }
 
-/// With no source, a followed spec has no file update to end an audit. Refuse before validation.
 #[tokio::test]
 async fn an_audit_on_a_leader_built_with_no_source_answers_read_only() {
     use crate::service::controller::SpecRejected;
@@ -390,7 +377,6 @@ async fn an_audit_on_a_leader_built_with_no_source_answers_read_only() {
     assert!(!generations.status().expect("a source").audit);
 }
 
-/// An open fence alone is insufficient. Even dry runs are refused until the store enters the term.
 #[tokio::test]
 async fn a_spec_call_is_refused_until_the_store_stands_in_its_term() {
     let (mut elector, standing, control) = sourced(false);
@@ -427,14 +413,12 @@ async fn a_spec_call_is_refused_until_the_store_stands_in_its_term() {
     assert_eq!(control.shared.generations.standing(), stands);
 }
 
-/// For a bound source, check admission, lead, mode, source, guard, format and validity in order.
 #[tokio::test]
 async fn the_checks_of_a_write_call_run_in_one_order() {
     let (_elector, _standing, follower) = sourced(false);
     let (_elector, _standing, leader) = sourced(true);
     let unstated = proto::ApplyMode::Unspecified;
 
-    // Fail adjacent checks together to reveal which takes precedence.
     let unplaced = follower
         .apply_policy_spec(Request::new(proto::ApplyRequest::default()))
         .await
@@ -508,7 +492,6 @@ async fn the_checks_of_a_write_call_run_in_one_order() {
     assert_eq!(form.message(), "format: name yaml or json");
 }
 
-/// Dry runs share the door's turn, so only one enters the validator at a time.
 #[tokio::test]
 async fn a_second_call_of_a_dry_run_waits_its_turn() {
     use crate::service::controller::policy::generations::tests::{gate, gated, Gate, Gated};
@@ -560,7 +543,6 @@ async fn an_enforce_under_a_spec_store_runs_as_the_next_generation() {
     let write = |mode: proto::ApplyMode, document: &'static str, expected: &str| {
         control.apply_policy_spec(apply(mode, document, "yaml", expected))
     };
-    // An empty store already serves spec calls.
     let none = read().await.expect_err("no document yet");
     assert_eq!(none.code(), Code::NotFound);
 
@@ -596,7 +578,6 @@ async fn an_enforce_under_a_spec_store_runs_as_the_next_generation() {
     assert!(issue.message.contains("nowhere"), "{issue:?}");
     assert!(refused.needs.is_none(), "{refused:?}");
 
-    // Model a concurrent apply that changed the standing digest.
     let other = format!("sha256:{}", "0".repeat(64));
     let late = write(proto::ApplyMode::Enforce, LEAST_LOAD, &other)
         .await
@@ -610,7 +591,6 @@ async fn an_enforce_under_a_spec_store_runs_as_the_next_generation() {
         )
     );
 
-    // A dry run answers what an enforce would and applies nothing.
     let dry = write(proto::ApplyMode::DryRun, LEAST_LOAD, &first.digest)
         .await
         .expect("a verdict")
@@ -633,7 +613,6 @@ async fn an_enforce_under_a_spec_store_runs_as_the_next_generation() {
     );
 }
 
-/// An enforce ends a stored audit. The audit must leave the previous generation intact.
 #[tokio::test]
 async fn an_audit_under_a_spec_store_runs_the_audited_profile_as_a_shadow() {
     let (dir, _elector, _standing, control) = stored(true);
@@ -728,7 +707,6 @@ async fn a_follower_refuses_a_write_under_a_spec_store() {
     assert_eq!(control.shared.generations.generation(), 0);
 }
 
-/// A rollback reuses the stored bytes and digest under a new generation, like an enforce.
 #[tokio::test]
 async fn a_rollback_under_a_spec_store_runs_a_generation_on_file_again() {
     let (dir, _elector, _standing, control) = stored(true);
@@ -814,7 +792,6 @@ fn an_audit_whose_replicas_lead_ended_is_told_to_try_again() {
     );
 }
 
-/// Only current sessions with a `SpecAck` appear, in gateway order, even for refused generations.
 #[tokio::test]
 async fn the_read_call_lists_each_standing_sessions_answer_to_a_pushed_document() {
     use crate::service::controller::gateways::SpecAnswer;
@@ -858,7 +835,6 @@ async fn the_read_call_lists_each_standing_sessions_answer_to_a_pushed_document(
     let both = [refused.clone(), row("gateway-b", 1, true, "")];
     assert_eq!(rows().await, both);
 
-    // Ignoring duplicate answers lets the session log a refusal just once.
     assert!(!behind.answered(refusal.clone()));
     let (replaced, newer) = (silent, seat("gateway-c"));
     assert!(!replaced.answered(refusal));

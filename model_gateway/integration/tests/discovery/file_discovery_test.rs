@@ -1,6 +1,3 @@
-//! File discovery uses mock engines with the real registry and job queue. An empty worker list
-//! removes the file provider's workers. Missing or invalid files preserve its last good set.
-
 #![allow(clippy::unwrap_used, clippy::allow_attributes)]
 
 use std::{path::Path, sync::Arc, time::Duration};
@@ -15,12 +12,10 @@ use tokio::task::JoinHandle;
 use super::{start_mock_engine, test_context_with_drain};
 
 const REREAD: Duration = Duration::from_millis(200);
-/// Only the startup tick falls within the test, isolating watcher updates.
 const NO_REREAD: Duration = Duration::from_secs(3600);
 const CONVERGE: Duration = Duration::from_secs(15);
 
 async fn test_context() -> Arc<AppContext> {
-    // Remove at once rather than after the drain window.
     test_context_with_drain(0).await
 }
 
@@ -78,7 +73,6 @@ fn has_url(urls: &[String], port: u16) -> bool {
         .any(|url| url.ends_with(&format!("127.0.0.1:{port}")))
 }
 
-/// Give an erroneous registry change time to surface before checking for its absence.
 async fn let_rereads_pass() {
     tokio::time::sleep(REREAD * 5).await;
 }
@@ -148,7 +142,6 @@ async fn an_invalid_manifest_keeps_the_last_good_workers() {
 
     for broken in [
         r#"{"version": 1, "workers": ["#,
-        // A misspelled field, which a lenient parser would drop.
         r#"{"version": 1, "workers": [{"url": "127.0.0.1:1", "worker_typ": "regular"}]}"#,
     ] {
         write_manifest(&path, broken);
@@ -197,7 +190,6 @@ async fn a_missing_manifest_is_retried_not_emptied() {
     handle.abort();
 }
 
-/// `(discovery id, KV connector, Ready)` of every registered worker at `port`.
 fn registrations_at(app_context: &AppContext, port: u16) -> Vec<(String, Option<String>, bool)> {
     app_context
         .worker_registry
@@ -325,7 +317,6 @@ async fn a_manifest_created_after_startup_is_read_when_it_appears() {
     let (_engine, port) = start_mock_engine().await;
 
     let handle = start_file_discovery_every(&path, NO_REREAD, &app_context).await;
-    // Past the startup read, which found no manifest.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(app_context.worker_registry.get_all_urls().is_empty());
 
@@ -362,7 +353,6 @@ async fn a_recreated_directory_is_watched_again() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     std::fs::create_dir(&dir).unwrap();
     write_manifest(&path, &manifest(&[port_a, port_b]));
-    // The write usually precedes a successful retry, which triggers a reread.
     wait_for(
         &app_context,
         "the manifest in the new directory read",
@@ -370,7 +360,6 @@ async fn a_recreated_directory_is_watched_again() {
     )
     .await;
 
-    // Only the restored watch can report this later edit before the next tick.
     write_manifest(&path, &manifest(&[port_b]));
     wait_for(&app_context, "an edit the new watch reports", |urls| {
         !has_url(urls, port_a) && has_url(urls, port_b)

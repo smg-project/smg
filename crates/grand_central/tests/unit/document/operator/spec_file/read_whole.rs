@@ -1,8 +1,3 @@
-//! Matching path observations can hide a replacement. Check the descriptor before and after
-//! reading. Startup allows three attempts for movement and stops on a stable read error.
-//! The watch discards unstable bytes and retries a stable file's read error on the next poll.
-//! For each pending state and term, the leader reports a read error again only if it changes.
-
 use super::*;
 
 /// A rename can advance the file's change time, requiring two polls. Coarse timestamp
@@ -63,7 +58,6 @@ fn a_file_that_grew_since_its_look_is_not_read() {
     assert_eq!(unexpected_reads.load(Ordering::Relaxed), 0);
 }
 
-/// The extra byte distinguishes oversized input from a document exactly at the limit.
 #[test]
 fn a_read_stops_one_byte_past_the_bound() {
     let bed = bed(LEAST_LOAD.as_bytes());
@@ -75,7 +69,6 @@ fn a_read_stops_one_byte_past_the_bound() {
     assert_eq!(bytes.len(), bound + 1);
 }
 
-/// The resolved path matters even when two names share an inode.
 #[cfg(unix)]
 #[test]
 fn a_link_turned_to_another_name_of_the_file_is_a_new_identity() {
@@ -100,7 +93,6 @@ fn a_link_turned_to_another_name_of_the_file_is_a_new_identity() {
     );
 }
 
-/// Simulate a mount rotation that removed the resolved version before open.
 fn before_the_rotation(dir: &Path, path: &Path) -> Seen {
     match look(path) {
         Seen::File(identity) => Seen::File(Identity {
@@ -111,7 +103,6 @@ fn before_the_rotation(dir: &Path, path: &Path) -> Seen {
     }
 }
 
-/// A file missing at open counts as movement even if the path points back to it by the next look.
 #[test]
 fn a_file_gone_at_its_read_is_read_where_the_path_leads_next() {
     let rotated = bed(LEAST_LOAD.as_bytes());
@@ -402,7 +393,6 @@ fn a_descriptor_metadata_error_during_start_is_reported() {
     assert!(!bed.generations.bound());
 }
 
-/// Even after the bytes arrive, a metadata error on a stable file leaves the new state unread.
 #[test]
 fn a_descriptor_metadata_error_after_a_watch_read_is_reported() {
     const ERROR: &str = "descriptor metadata failed after the read";
@@ -435,7 +425,6 @@ fn a_descriptor_metadata_error_after_a_watch_read_is_reported() {
     assert_eq!((bed.rejected(), bed.generation()), (1, 1));
 }
 
-/// A stable file keeps its pending digest across read errors, so one matching read suffices here.
 #[test]
 fn a_state_whose_read_failed_is_read_again_at_the_look_after() {
     const NO_READ: &str = "Input/output error (os error 5)";

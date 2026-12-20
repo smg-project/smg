@@ -1,6 +1,3 @@
-//! On the regular HTTP router, realtime setup requires a worker labelled `realtime=true`.
-//! Grand Central uses the model's single binding and handles misses as for typed requests.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::header::RETRY_AFTER;
@@ -25,7 +22,6 @@ const MODEL: &str = "m";
 
 const A: &str = "http://a:8000";
 const B: &str = "http://b:8000";
-/// The worker that advertises no `realtime` label.
 const PLAIN: &str = "http://plain:8000";
 
 fn worker(url: &str, realtime: bool) -> BasicWorker {
@@ -40,7 +36,6 @@ fn worker(url: &str, realtime: bool) -> BasicWorker {
     }
 }
 
-/// A router over `workers`, with no engine.
 fn router(workers: Vec<BasicWorker>) -> Router {
     streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers)
 }
@@ -58,7 +53,6 @@ fn preset_on(router: &Router, preset: &str) {
     spec_on(router, &PolicySpec::preset(preset).expect("a stock preset"));
 }
 
-/// The presets used here bind every model. This spec binds only the canonical name.
 fn the_models_binding_on(router: &Router) {
     const BINDS_THE_MODEL: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
@@ -73,12 +67,10 @@ fn at(router: &Router, url: &str) -> Arc<dyn Worker> {
     found.expect("a registered worker")
 }
 
-/// One request more counted on `worker`, until the guard is let go.
 fn busy(worker: Arc<dyn Worker>) -> WorkerLoadGuard {
     WorkerLoadGuard::with_key(worker, None)
 }
 
-/// Dropping the handle here ends the session immediately.
 async fn set_up(router: &Router) -> String {
     let handle = router.select_realtime_worker(MODEL, None, || None).await;
     handle.expect("a realtime worker").url().to_owned()
@@ -89,7 +81,6 @@ async fn refusal(router: &Router, model: &str) -> Response {
     handle.expect_err("a refusal")
 }
 
-/// Without an engine only the guard returned by `hold_load` counts the session.
 #[tokio::test]
 async fn with_no_engine_a_set_up_takes_the_least_loaded_realtime_worker() {
     let router = two_realtime_and_one_plain();
@@ -108,7 +99,6 @@ async fn with_no_engine_a_set_up_takes_the_least_loaded_realtime_worker() {
     assert_eq!(b.load(), 0);
 }
 
-/// Round robin gives both labelled workers turns regardless of load.
 #[tokio::test]
 async fn the_engine_places_a_set_up_by_the_single_binding_among_realtime_workers() {
     let router = two_realtime_and_one_plain();
@@ -123,7 +113,6 @@ async fn the_engine_places_a_set_up_by_the_single_binding_among_realtime_workers
     assert_eq!((of(A), of(B)), (3, 3), "{turns:?}");
 }
 
-/// The idle worker wins on load alone but lacks the required label.
 #[tokio::test]
 async fn a_first_pick_the_rule_refuses_is_decided_again_among_realtime_workers() {
     let router = two_realtime_and_one_plain();
@@ -136,8 +125,6 @@ async fn a_first_pick_the_rule_refuses_is_decided_again_among_realtime_workers()
     }
 }
 
-/// The gateway's stage table declares label support. Rejecting the idle gold worker
-/// for lacking `realtime` must not relax `tier=gold`. Shed if no realtime worker matches.
 #[tokio::test]
 async fn a_labelled_binding_holds_a_set_up_to_its_labelled_realtime_workers() {
     const GOLD: &str = "http://gold:8000";
@@ -190,8 +177,6 @@ async fn a_labelled_binding_holds_a_set_up_to_its_labelled_realtime_workers() {
     );
 }
 
-/// A served model without realtime workers looks unserved with no engine and unavailable
-/// under `round_robin`. A pair-only binding leaves setup without a plan.
 #[tokio::test]
 async fn a_set_up_nobody_can_take_is_answered_by_the_front_under_the_engine() {
     let plain = || router(vec![worker(PLAIN, false)]);
@@ -223,8 +208,6 @@ async fn a_set_up_nobody_can_take_is_answered_by_the_front_under_the_engine() {
     );
 }
 
-/// A cardless realtime worker matches any model without an engine. The engine
-/// lists it only under its own model, `UNKNOWN_MODEL_ID` here.
 #[tokio::test]
 async fn a_worker_with_no_model_cards_takes_its_own_models_set_ups_under_the_engine() {
     let cardless = || {
@@ -246,7 +229,6 @@ async fn a_worker_with_no_model_cards_takes_its_own_models_set_ups_under_the_eng
     assert_eq!(own.expect("a set-up of its own model").url(), A);
 }
 
-/// A WebSocket upgrade or WebRTC call may supply an alias. The binding uses the canonical name.
 #[tokio::test]
 async fn a_set_up_that_names_an_alias_is_placed_over_its_models_list() {
     const ALIAS: &str = "m-latest";
@@ -268,7 +250,6 @@ async fn a_set_up_that_names_an_alias_is_placed_over_its_models_list() {
     assert_eq!(handle.expect("a realtime worker").url(), A);
 }
 
-/// The spec must match the gateway's choice to shed when all workers for the model are overloaded.
 #[tokio::test]
 async fn a_set_up_of_an_overloaded_pool_is_shed_with_no_engine_and_under_the_engine() {
     let overloaded = || {
@@ -335,7 +316,6 @@ async fn model_lists() -> (String, Arc<AtomicUsize>) {
     (format!("http://{addr}"), asked)
 }
 
-/// Without an engine this miss asks healthy external workers for model lists and retries lookup.
 #[tokio::test]
 async fn a_set_up_that_misses_asks_no_model_list_under_the_engine() {
     let (external, asked) = model_lists().await;
@@ -360,8 +340,6 @@ async fn a_set_up_that_misses_asks_no_model_list_under_the_engine() {
     assert_eq!(asked(), 1, "under the engine nobody is asked");
 }
 
-/// With an engine, the handle's guard reports dispatch at setup and no status on drop.
-/// REST and WebRTC holds add no load here. WebSocket keeps just the handle until the proxy ends.
 #[tokio::test]
 async fn a_session_keeps_its_placement_to_its_handles_end() {
     let router = router(vec![worker(A, true)]);
@@ -389,7 +367,6 @@ async fn a_session_keeps_its_placement_to_its_handles_end() {
     assert_eq!((a.load(), heard().len()), (0, 6));
 }
 
-/// The typed request accounts for the lone selection row alongside both setups.
 #[test]
 fn a_set_up_writes_no_row_of_the_selection_metric() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -491,16 +468,14 @@ fn a_realtime_refusal_block_with_a_404_counts_as_a_limit_on_each_transport() {
     }
 }
 
-/// Allow one send per worker and a ticket wait of at most `wait_ms` milliseconds.
-/// As at gateway startup, yield so the engine can read the registry before dispatch.
-/// A worker joining clears the count of sends recorded for it before the join.
 pub(super) async fn holding_on(router: &Router, wait_ms: u32) {
     let engine = holding_engine(&router.worker_registry, wait_ms, false);
     router.policy_registry.set_engine(engine);
+    // Yield so the engine reads the registry before dispatch; a worker's join clears sends
+    // counted before it.
     tokio::task::yield_now().await;
 }
 
-/// Releasing the unsent reservation lets setup proceed at upkeep, before the upgrade reply.
 #[tokio::test(start_paused = true)]
 async fn a_set_up_an_admission_holds_waits_for_its_turn_and_is_placed() {
     let router = router(vec![worker(A, true)]);
@@ -525,8 +500,6 @@ async fn a_set_up_an_admission_holds_waits_for_its_turn_and_is_placed() {
     assert_eq!(placed.url(), A);
 }
 
-/// The session counts as sent at placement. With no load report and the session still open,
-/// that send counts through three upkeeps.
 #[tokio::test(start_paused = true)]
 async fn a_set_up_whose_wait_runs_out_is_answered_429() {
     let router = router(vec![worker(A, true)]);

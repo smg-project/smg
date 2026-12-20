@@ -1,42 +1,21 @@
-//! The grammar spelled in the older structural-tag vocabulary: without `optional`, `plus` and
-//! `star`, which xgrammar reads from 0.1.33 on and an older grammar compiler refuses at compile
-//! time ("Format type not recognized"), so the request fails on every forced call. The spelling
-//! has the same language, written with the nodes every version reads:
-//!
-//! - `optional(X)` is `or(X, "")`; an optional list that may repeat (`Y (S Y)*`, below) is the
-//!   list with `at_least_one` off;
-//! - `star(X)` and `plus(X)` are a `tags_with_separator` with an empty separator, of `X` itself
-//!   when it is a tag or a choice of tags, else of a tag with an empty begin and end around it;
-//! - `Y star(S Y)` and `Y star(Y)`, the shapes the formats write for a separated list, are one
-//!   `tags_with_separator` with `S` as the separator and `at_least_one` on.
-//!
-//! Two rules of the older analyzer bind where those lists may stand: a list, like free text, is
-//! unlimited, and an unlimited element must end its sequence; so a sequence whose list is followed
-//! by constant text folds that text into the end of a tag around the list, and the constants
-//! before it into the tag's begin. A tag with an empty begin and end around a repeated item becomes
-//! the nearest tag of the item's texts, whose stop strings the engines read from it, so the
-//! enclosing tag's end joins those texts' excluded strings (it stopped them before). And the older
-//! matcher cannot build the text of a tag whose excluded strings name the tag's own end (equal to
-//! it, or extending it); where the text is the last thing before the end, those excludes are
-//! redundant (the end closes the text before it could hold them) and are left out. Nothing else
-//! changes: the tags, their begins and ends, the triggers, the JSON schemas, the regular
-//! expressions and the single-token markers are written as derived.
+//! The grammar without `optional`, `plus` and `star`, which xgrammar reads from 0.1.33 on and an
+//! older grammar compiler refuses at compile time.
 
 use super::{Bound, Grammar, Tag};
 
 impl Grammar {
-    /// The grammar in the older vocabulary (the module documentation): the same language without
-    /// `optional`, `plus` and `star`.
+    /// The same language as a grammar without `optional`, `plus` and `star`, which an older grammar
+    /// compiler refuses.
     #[must_use]
     pub fn in_older_vocabulary(self) -> Grammar {
         older(self, &[], true)
     }
 }
 
-/// `grammar` rewritten, under a tag whose ends are `ends` (none at the root); `tail` while the
-/// node is the last thing before that end.
 fn older(grammar: Grammar, ends: &[String], tail: bool) -> Grammar {
     match grammar {
+        // The older matcher cannot build a text whose excludes start with its tag's end; last
+        // before that end, they are redundant.
         Grammar::AnyText { excludes } if tail && !ends.is_empty() => Grammar::AnyText {
             excludes: excludes
                 .into_iter()
@@ -89,7 +68,6 @@ fn older(grammar: Grammar, ends: &[String], tail: bool) -> Grammar {
     }
 }
 
-/// A tag with its content rewritten under its own ends.
 fn in_tag(tag: Tag) -> Tag {
     let ends = match &tag.end {
         Bound::Text(text) => vec![text.clone()],
@@ -101,8 +79,6 @@ fn in_tag(tag: Tag) -> Tag {
     }
 }
 
-/// `content` or nothing: a list that may repeat with `at_least_one` off; a choice with the
-/// empty text otherwise.
 fn optional(content: Grammar) -> Grammar {
     match content {
         Grammar::TagsWithSeparator {
@@ -120,11 +96,9 @@ fn optional(content: Grammar) -> Grammar {
     }
 }
 
-/// `item` any number of times (at least once with `at_least_one`), `separator` between repeats:
-/// a list of the item's tags, or of a tag with an empty begin and end around it. That tag becomes
-/// the nearest tag of the item's texts, whose stop strings the engines read from it, so the
-/// enclosing tag's `ends` go into the excluded strings of every text not under a tag of its own:
-/// the same language, since the enclosing end stopped those texts before.
+/// An item that is not a tag goes under an empty tag, which becomes the nearest tag of the item's
+/// texts, whose stop strings the engines read from it, so the enclosing `ends` go into those
+/// texts' excludes.
 fn list(item: Grammar, separator: String, at_least_one: bool, ends: &[String]) -> Grammar {
     let tags = tags_of(&item).unwrap_or_else(|| {
         vec![Tag::bounded(
@@ -141,7 +115,6 @@ fn list(item: Grammar, separator: String, at_least_one: bool, ends: &[String]) -
     }
 }
 
-/// `grammar` with `ends` among the excluded strings of every text not under a tag of its own.
 fn with_ends(grammar: Grammar, ends: &[String]) -> Grammar {
     match grammar {
         Grammar::AnyText { mut excludes } => {
@@ -168,7 +141,6 @@ fn with_ends(grammar: Grammar, ends: &[String]) -> Grammar {
     }
 }
 
-/// The tags `grammar` is, when it is one tag or a choice of tags.
 fn tags_of(grammar: &Grammar) -> Option<Vec<Tag>> {
     match grammar {
         Grammar::Tag(tag) => Some(vec![tag.clone()]),
@@ -183,9 +155,8 @@ fn tags_of(grammar: &Grammar) -> Option<Vec<Tag>> {
     }
 }
 
-/// A sequence's elements rewritten: a repeated item folded with its repeats into one list, then
-/// an unlimited element that does not end the sequence put under a tag whose end is the constant
-/// text after it.
+/// An unlimited element that does not end the sequence, which the older analyzer refuses, goes
+/// under a tag whose end is the text after it, where that text is all constant.
 fn sequence(elements: Vec<Grammar>, ends: &[String], tail: bool) -> Grammar {
     let last = elements.len().saturating_sub(1);
     let mut out: Vec<Grammar> = Vec::with_capacity(elements.len());
@@ -193,9 +164,7 @@ fn sequence(elements: Vec<Grammar>, ends: &[String], tail: bool) -> Grammar {
     let mut at = 0;
     while let Some(element) = elements.next() {
         let repeat = match elements.peek() {
-            // Y star(Y): the item, then any number of it.
             Some(Grammar::Star(content)) if **content == element => Some(String::new()),
-            // Y star(S Y): the item, then any number of the separator and the item.
             Some(Grammar::Star(content)) => match content.as_ref() {
                 Grammar::Sequence(pair) => match pair.as_slice() {
                     [Grammar::ConstString(separator), item] if *item == element => {
@@ -237,7 +206,6 @@ fn sequence(elements: Vec<Grammar>, ends: &[String], tail: bool) -> Grammar {
     one_or_all(out)
 }
 
-/// The one element of `elements` as it is, or the elements as a sequence.
 fn one_or_all(mut elements: Vec<Grammar>) -> Grammar {
     match elements.len() {
         1 => elements.pop().unwrap_or(Grammar::Sequence(Vec::new())),
@@ -245,7 +213,6 @@ fn one_or_all(mut elements: Vec<Grammar>) -> Grammar {
     }
 }
 
-/// The text of `elements` when every one is a constant string, nested sequences included.
 fn constant_text(elements: &[Grammar]) -> Option<String> {
     let mut text = String::new();
     for element in elements {
@@ -258,10 +225,7 @@ fn constant_text(elements: &[Grammar]) -> Option<String> {
     Some(text)
 }
 
-/// Whether the older analyzer counts `grammar` as unlimited: free text without excluded strings,
-/// a list of tags, a sequence whose last element is, a choice with one; not a tag, a constant, a
-/// JSON value, a regular expression, a grammar or a token, nor free text or triggered tags held
-/// by their excluded strings.
+/// Whether the older analyzer counts `grammar` as unlimited.
 fn unlimited(grammar: &Grammar) -> bool {
     match grammar {
         Grammar::AnyText { excludes } => excludes.is_empty(),
@@ -333,7 +297,6 @@ mod tests {
         Tag::new(begin, content, end)
     }
 
-    /// The node types written in `value`.
     fn types(value: &Value, out: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
@@ -347,8 +310,6 @@ mod tests {
         }
     }
 
-    /// Every grammar a registry table writes: the forced and `auto` tags in every configuration
-    /// the gateway asks for, the answer grammars, and the whole-turn grammars.
     fn every_registry_grammar() -> Vec<(String, Grammar)> {
         let tools = tools();
         let schema =
@@ -434,7 +395,6 @@ mod tests {
             older.check().unwrap_or_else(|why| {
                 panic!("{name}: the engines refuse the older spelling: {why}")
             });
-            // The spelling is a fixed point: nothing to rewrite the second time.
             assert_eq!(older.clone().in_older_vocabulary(), older, "{name}");
             let mut before = Vec::new();
             types(&grammar.to_json(), &mut before);
@@ -444,7 +404,6 @@ mod tests {
             {
                 rewritten += 1;
             } else {
-                // Without the nodes, every node stays; only an exclude an end makes redundant goes.
                 assert_eq!(
                     found, before,
                     "{name}: a grammar without the nodes keeps its nodes"
@@ -476,7 +435,6 @@ mod tests {
 
     #[test]
     fn a_repeated_tag_is_a_list_of_that_tag() {
-        // The item's own text loses the exclude its end makes redundant.
         let item = tag("<p>", free(&["</p>", "<p>"]), "</p>");
         let grammar = Grammar::Tag(tag(
             "<call>",
@@ -519,8 +477,6 @@ mod tests {
 
     #[test]
     fn a_separated_list_between_brackets_is_a_tag_around_one_list() {
-        // `[ A (, A)* ]`, as the JSON list writes it: the brackets become the tag, since the
-        // older analyzer lets a list stand only last in its sequence.
         let item = Grammar::Sequence(vec![text("{"), text("}")]);
         let grammar = Grammar::Sequence(vec![
             text("["),
@@ -601,9 +557,6 @@ mod tests {
 
     #[test]
     fn a_wrapped_item_carries_the_enclosing_end_into_its_texts() {
-        // The tag around the repeated item becomes the nearest tag of the item's texts, so the
-        // enclosing end, which stopped them, joins their excluded strings; a text under a tag of
-        // the item's own keeps its list.
         let item = Grammar::Sequence(vec![
             text("<k>"),
             free(&["</k>"]),
@@ -623,7 +576,6 @@ mod tests {
                 text("<k>"),
                 free(&["</k>", "</call>"]),
                 text("</k>"),
-                // (the nested tag's text loses the exclude its own end makes redundant)
                 Grammar::Tag(tag("<v>", free(&[]), "</v>")),
             ])
         );
@@ -631,9 +583,6 @@ mod tests {
 
     #[test]
     fn a_text_last_before_its_tag_end_drops_the_excludes_the_end_makes_redundant() {
-        // The thought: its text may not hold the close that ends it, which the end already
-        // guarantees; a text with more after it keeps the exclude, since the end does not stop it
-        // there; an exclude the end merely begins stays (it is not redundant).
         let thought = Grammar::Tag(tag(
             "<think>",
             free(&["<think>", "</think>", "</think>more", "<tool>"]),

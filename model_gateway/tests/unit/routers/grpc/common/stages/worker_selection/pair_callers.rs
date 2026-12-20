@@ -1,7 +1,3 @@
-//! For caller matches, a pair's first selection uses the request's input. After the build drops
-//! the body, retries reread the caller and priority header from the dispatch context. Changing
-//! the tenant can change the binding. The retained plan supplies the retry's prompt.
-
 use openai_protocol::model_card::ModelCard;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
@@ -39,7 +35,6 @@ use crate::{
 
 const MODEL: &str = "test-model";
 
-/// Record the profile without favoring any worker.
 #[derive(Debug)]
 pub(super) struct SaysProfile(pub(super) Said, pub(super) &'static str);
 
@@ -57,7 +52,6 @@ impl Scorer for SaysProfile {
     }
 }
 
-/// `own` takes precedence. Other pairs above `default` match `high` even without tenant metadata.
 fn pair_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |prefill: &str| {
         format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"decode"}}"#)
@@ -73,7 +67,6 @@ fn pair_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     pair_stage_under(StageRegistry::stating_tenants, &bindings)
 }
 
-/// Only `own`, `high` and `rest` record names. The `decode` profile is silent on either side.
 /// The wildcard caps priority at 200 even for `OWN_TENANT`, which has no explicit cap.
 fn pair_stage_under(
     table: impl FnOnce(StageRegistry) -> StageRegistry,
@@ -108,7 +101,6 @@ fn pair_stage_under(
     (stage, registry, said)
 }
 
-/// With `budget`, the output limit gives the pair a budget to state alongside the caller.
 fn pair_ctx(
     registry: &Arc<WorkerRegistry>,
     tenant: Option<&str>,
@@ -152,7 +144,6 @@ async fn a_pairs_first_selection_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-/// On retry, the demand's budget, if present, applies over the limit kept by the first decode.
 #[tokio::test]
 async fn a_pairs_retry_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = pair_stage();
@@ -265,7 +256,6 @@ async fn placed_pair(
     placed_stating(stage, registry, tokens, &stated).await
 }
 
-/// Return the worker URLs in (prefill, decode) order.
 async fn placed_stating(
     stage: &WorkerSelectionStage,
     registry: &Arc<WorkerRegistry>,
@@ -293,7 +283,6 @@ async fn placed_stating(
     }
 }
 
-/// Both sides have a free alternative to their gold worker. Short prompts have no label constraint.
 fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     let sides = [
@@ -372,9 +361,7 @@ fn shadowed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// For binding `place`, return prefill then decode counts as (agreed, other worker, rest).
-/// The last count includes skips. These tests expect one decision over both lists per pair,
-/// including in encode mode, and no shadow counts for other sides of that binding.
+/// Counts are prefill then decode as (agreed, other worker, rest); the last includes skips.
 pub(super) fn side_shadows(stage: &WorkerSelectionStage, place: u32) -> [[u64; 3]; 2] {
     let engine = stage.policy_registry.engine().expect("the engine");
     let mut counted = [[0; 3]; 2];
@@ -395,7 +382,6 @@ pub(super) fn side_shadows(stage: &WorkerSelectionStage, place: u32) -> [[u64; 3
     counted
 }
 
-/// `named` enables both sides' shadows per binding, long prompts first.
 fn shadowed_by_size_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
@@ -420,7 +406,6 @@ fn shadowed_by_size_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<Worker
     (stage, registry)
 }
 
-/// A binding without shadows borrows none from the other binding, even on retry.
 #[tokio::test]
 async fn a_pairs_shadows_beside_a_match_are_counted_under_its_own_binding() {
     let rows = [
@@ -457,7 +442,6 @@ async fn a_pairs_shadows_beside_a_match_are_counted_under_its_own_binding() {
     }
 }
 
-/// Shadows follow pins, use their own stages for a new key and still run without a key.
 #[tokio::test]
 async fn a_pairs_shadows_are_counted_beside_the_sides_its_sessions_rule_places() {
     let (stage, registry) = shadowed_stage();
@@ -488,7 +472,6 @@ fn host_saying(stage: &WorkerSelectionStage, text: &str, says: &[&'static str]) 
     said
 }
 
-/// Use the gateway's own validation table augmented with [`SaysProfile`] for each name in `says`.
 fn hosted_spec(text: &str, says: &[&'static str]) -> (AppliedSpec, Said) {
     let said = Said::default();
     let mut stages = StageRegistry::builtin();
@@ -506,7 +489,6 @@ fn hosted_spec(text: &str, says: &[&'static str]) -> (AppliedSpec, Said) {
     (spec, said)
 }
 
-/// With both canaries at 100%, their decode profiles should handle every pair in this test.
 fn canaried_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
@@ -575,7 +557,6 @@ fn workers_of(placed: &[(String, String)], decodes: bool) -> usize {
     took.len()
 }
 
-/// Fresh keys keep session pins from masking either side's choice.
 #[tokio::test]
 async fn a_long_prompts_pair_is_decoded_where_its_key_stands_on_the_ring() {
     let (stage, registry) = ringed_stage();
@@ -629,7 +610,6 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// Both headers are present so a lookup by the wrong sessions rule can pick a different decode.
 #[tokio::test]
 async fn a_pair_is_decoded_where_the_key_of_its_own_binding_stands_on_the_ring() {
     let (stage, registry) = keyed_stage();
@@ -650,7 +630,6 @@ async fn a_pair_is_decoded_where_the_key_of_its_own_binding_stands_on_the_ring()
     }
 }
 
-/// Tokens per cache block. Pair and encode tests share this size and the `BOUND` threshold.
 pub(super) const BLOCK: usize = 16;
 pub(super) const BOUND: usize = 2 * BLOCK;
 
@@ -685,8 +664,6 @@ fn estimating_stage() -> (
     (stage, registry, said, index)
 }
 
-/// Use the gateway's `AppContext::engine_caches` wiring so pair and encode tests read the
-/// same kind of cache-event index.
 pub(super) fn index_handed_to(
     engine: &InProcess,
     policies: &PolicyRegistry,
@@ -742,7 +719,6 @@ async fn decided_by(
     said_since(said)
 }
 
-/// The estimate counts the whole prompt unless a prefill holds a prefix. Decode blocks don't count.
 #[tokio::test]
 async fn a_pair_takes_the_binding_its_estimated_uncached_tokens_name() {
     let (stage, registry, said, index) = estimating_stage();
@@ -751,7 +727,6 @@ async fn a_pair_takes_the_binding_its_estimated_uncached_tokens_name() {
     assert_eq!(decided(BOUND - 1).await, ["warm"], "no block is held");
     stores_first_block(&index, DECODES[0]);
     assert_eq!(decided(BOUND).await, ["cold"], "a decode holds the block");
-    // Once the list of holders refreshes, the estimate excludes the prefill's cached block.
     stores_first_block(&index, PREFILLS[1]);
     let mut last = Vec::new();
     let read = async {
