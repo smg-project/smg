@@ -1,11 +1,3 @@
-//! Grand Central and the classic policy must agree on media references with per-item hints.
-//! Both must match the two hinted rows in the media sheet Grand Central replays. Across
-//! pipeline pins and retry wires, only workers that apply hints may receive hinted requests.
-//! A refusal records status, code, message and whether Retry-After is present.
-//! Placements record the set of workers observed, regardless of frequency.
-//!
-//! For the other pools the sheet has no hinted answers, so compare the two policies directly.
-
 use std::fs;
 
 use serde_json::Value;
@@ -14,7 +6,6 @@ use super::super::classic_hard_demand_rows::{
     hinted_rows, media_pools_asked_hinted, recorded, Placer,
 };
 
-/// The hints-specific 400 when workers can take the references but none applies hints.
 const HINTS_NOT_APPLIED: &str = "multimodal_hint_unsupported_in_worker_mode";
 
 fn list<'a>(of: &'a Value, key: &str) -> &'a [Value] {
@@ -30,8 +21,6 @@ fn kept_sheet() -> Value {
     serde_json::from_str(&text).expect("a sheet")
 }
 
-/// For hinted requests, return the indices of recipients that do not apply hints,
-/// the number of requests placed and the number refused with the hints-specific 400.
 fn hinted_answers(row: &Value) -> (Vec<u64>, usize, usize) {
     let workers = list(row, "workers");
     let (mut strays, mut placed, mut refused) = (Vec::new(), 0, 0);

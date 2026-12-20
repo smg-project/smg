@@ -1,19 +1,3 @@
-//! Layouts learned from public chat templates, over the renderings `fixtures/chat_templates/`
-//! records with transformers 5.18.0.
-//!
-//! - The probe in code is the one the renderings were recorded with (`probe.json`): its tools and
-//!   each case's conversation, byte for byte as JSON.
-//! - Tables spelled from two public response templates whose calls are tagged parameters, as
-//!   symphony's own tests spell them and with this crate's value reader, learn from their chat
-//!   templates' renderings the layouts symphony's tests write by hand for them: Muse Glimmer
-//!   (`meta-models/Muse-Glimmer-30B`) and `transformers serve`'s Qwen 3.5 template, with
-//!   `Qwen/Qwen3.5-9B`'s chat template.
-//! - Every pair of a response template and a chat template the recordings' manifest names is
-//!   compiled and, where the template compiles, its layout learned in every setting recorded.
-//!   `layouts.tsv` pins the outcomes (`TO_SYMPHONY_WRITE=1` rewrites it). A pair whose template
-//!   compiles has a layout in the default setting where the manifest says it should, and one of a
-//!   single call where it says so.
-
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -51,7 +35,6 @@ fn chat_templates_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chat_templates")
 }
 
-/// The rendering of `case` by `template` in `setting`, as recorded.
 fn rendering(renders: &[Value], template: &str, setting: &str, case: Case) -> Option<String> {
     renders
         .iter()
@@ -64,7 +47,6 @@ fn rendering(renders: &[Value], template: &str, setting: &str, case: Case) -> Op
         .map(|row| row["text"].as_str().unwrap().to_owned())
 }
 
-/// The stop texts recorded for a public response template of `fixtures/compiled/`.
 fn stops_of(id: &str) -> Vec<String> {
     rows(&compiled_dir())
         .into_iter()
@@ -91,7 +73,6 @@ fn the_probe_is_the_one_the_renderings_were_recorded_with() {
             "{case}"
         );
     }
-    // The one recorded case the layout does not read: the prompt after a tool's result.
     let unread: Vec<&String> = cases
         .keys()
         .filter(|name| Case::ALL.iter().all(|case| case.name() != **name))
@@ -99,9 +80,6 @@ fn the_probe_is_the_one_the_renderings_were_recorded_with() {
     assert_eq!(unread, ["prompt_after_tool"]);
 }
 
-/// A class of Python `regex`'s, as bellwether's shape patterns record it (`word` for `\w`,
-/// `space` for `\s`, in `classes.json` under `patterns`): the class a compile resolves the escape
-/// into.
 fn recorded_class(patterns: &Path, table: &str) -> Class {
     let path = patterns.join("classes.json");
     let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -134,13 +112,6 @@ fn lit(text: &str) -> Atom {
     Atom::Lit(text.into())
 }
 
-/// The response template of `meta-models/Muse-Glimmer-30B` (`hub/muse-glimmer` in
-/// `fixtures/compiled/`), spelled as symphony's tests spell it: the turn after
-/// `<|start|>assistant`, a thought to the model itself and an answer to the user, both stripped,
-/// nothing kept outside them; a call's open `<atem:invoke\b[^>]*?\bname="(?P<name>[^"]+)">` is the
-/// terminal `<atem:invoke` and a header that names the tool, its close `</atem:invoke>`, and its
-/// parameters `<atem:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>(?P<value>.*?)</atem:parameter>`,
-/// each value read as JSON where it is JSON.
 fn muse(patterns: &Path) -> Format {
     let shape = shape::intern(CallShape {
         header: Pattern(
@@ -213,14 +184,6 @@ fn muse(patterns: &Path) -> Format {
         .reads_values_with(Arc::new(Transformers))
 }
 
-/// transformers v5.18.0's `transformers serve` template for Qwen 3.5 (`serve/qwen3_5` in
-/// `fixtures/compiled/`), spelled as symphony's tests spell it: the turn after
-/// `<|im_start|>assistant\n`, a thought between `<think>` and `</think>`, and the content outside
-/// them, stripped; a call's open `\s*<tool_call>\s*<function=(?P<name>[^>\n]+)>` is the terminal
-/// `<tool_call>` and a header that names the tool, its close `</function>\s*</tool_call>` the
-/// trailer `</function>\s*` and the terminal `</tool_call>`, and its parameters
-/// `<parameter=(?P<key>[^>\n]+)>\s*(?P<value>.*?)\s*</parameter>`, each value its text, typed by the
-/// request's tools.
 fn serve_qwen3_5(patterns: &Path) -> Format {
     let space = recorded_class(patterns, "space");
     let name = none_of(">\n");
@@ -285,12 +248,6 @@ fn piece(text: &str) -> Segment {
     Segment::Lit(text.into())
 }
 
-/// The layout symphony's tests write by hand for Muse Glimmer, from its chat template's
-/// rendering: a call is a message to the tool, ` to=NAME` and `<|message|>`, with
-/// `<atem:function_calls>` on a line of its own; the invoke's one attribute is the name; a
-/// parameter a line; between two calls the block's close, `<|eom|>` and the next message's start;
-/// after the last, the block's close. The thought and the answer are messages to the model itself
-/// and to the user, a space before the recipient; the answer ends at the stop.
 fn muse_layout() -> Layout {
     Layout {
         call: CallLayout {
@@ -331,10 +288,6 @@ fn muse_layout() -> Layout {
     }
 }
 
-/// The layout symphony's tests write by hand for Qwen 3.5: `<tool_call>`, the function's tag and
-/// each parameter's tag, value and close on lines of their own, `True` and `None` as Python writes
-/// them, a newline between two calls, nothing after the last but the stop; the thought's close
-/// followed by a blank line.
 fn serve_qwen3_5_layout() -> Layout {
     Layout {
         call: CallLayout {
@@ -374,8 +327,6 @@ fn serve_qwen3_5_layout() -> Layout {
     }
 }
 
-/// The layout `format` learns from `template`'s renderings in `setting`, with the stops of the
-/// response template `id`.
 fn learned(format: &Format, id: &str, template: &str, setting: &str) -> Result<Learned, NoLayout> {
     let renders = read_jsonl(&chat_templates_dir(), "renders");
     let stops = stops_of(id);
@@ -385,9 +336,6 @@ fn learned(format: &Format, id: &str, template: &str, setting: &str) -> Result<L
     })
 }
 
-/// That a table with `layout` has a tag for a forced call, a named function, one call and a JSON
-/// answer, with the prompt's thought open and not, and that every one of them passes the rule the
-/// engines' structural-tag parsers hold a tag to (`Grammar::check`).
 fn every_mode_has_a_tag(format: &Format, layout: Layout) {
     let format = format.clone().with_layout(layout);
     let tools: Vec<Tool> = serde_json::from_value(layout::tools()).unwrap();
@@ -440,12 +388,9 @@ fn qwen3_5s_layout_is_the_one_its_chat_template_renders() {
     };
     let format = serve_qwen3_5(&patterns);
     let on = learned(&format, "serve/qwen3_5", "Qwen/Qwen3.5-9B", "default").unwrap();
-    // The prompt opens the thought, so the turn's thought is the prompt's: no thinking first.
     assert!(!on.thinks_first);
     assert_eq!(on.layout, serve_qwen3_5_layout());
     every_mode_has_a_tag(&format, on.layout);
-    // With thinking turned off, the prompt closes an empty thought and no turn writes the probe's:
-    // the calls and the answer are written alike, and the thought has no layout.
     let off = learned(
         &format,
         "serve/qwen3_5",
@@ -463,7 +408,6 @@ fn qwen3_5s_layout_is_the_one_its_chat_template_renders() {
     );
 }
 
-/// One line for the pinned list: the pair, the setting, and the outcome.
 fn outcome(id: &str, template: &str, setting: &str) -> String {
     let row = rows(&compiled_dir())
         .into_iter()

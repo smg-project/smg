@@ -1,5 +1,3 @@
-//! The registration and removal data's cases.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -20,8 +18,6 @@ use crate::{
     workflow::host::{testing::RegistryHost, WorkflowHost},
 };
 
-/// A registration with every saved field filled, one entry a map so that its
-/// saved text is stable.
 fn registration() -> WorkerRegistrationWorkflowData<RegistryHost> {
     WorkerRegistrationWorkflowData {
         config: WorkerSpec::new("http://worker-a:8000"),
@@ -70,7 +66,6 @@ fn the_held_client_is_handed_before_the_host_is_asked() {
         .unwrap();
     data.http_client_handle = Some(Arc::clone(&held));
 
-    // No host stands on the data: the held client answers by itself.
     let client = data.http_client("a_step").unwrap();
 
     assert!(Arc::ptr_eq(&client, &held));
@@ -84,7 +79,6 @@ fn a_registration_read_back_takes_its_client_from_the_hosts_cache() {
     let first = data.http_client("a_step").unwrap();
     let second = data.http_client("a_step").unwrap();
 
-    // One cache, one pool configuration, one HTTP version: one client.
     assert!(Arc::ptr_eq(&first, &second));
 }
 
@@ -119,8 +113,6 @@ fn a_saved_registration_reads_back_with_its_asker() {
         SAVED_REGISTRATION
     );
 
-    // What was saved reads back whole, and what is never saved comes back
-    // empty.
     let read: WorkerRegistrationWorkflowData<RegistryHost> =
         serde_json::from_str(SAVED_REGISTRATION).unwrap();
     assert_eq!(serde_json::to_string(&read).unwrap(), SAVED_REGISTRATION);
@@ -181,7 +173,6 @@ fn saved_worker_data_without_an_asker_is_refused() {
     );
 }
 
-/// A registration enters the workflow with nothing found out about its worker.
 #[test]
 fn a_new_registration_holds_its_spec_mode_host_and_asker() {
     let host = host();
@@ -273,7 +264,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
         .get(&WorkerSpec::new("https://10.0.0.1:8443").http_pool, false)
         .unwrap();
 
-    // 1. https:// (and uppercase HTTPS://) inference-pool worker without a policy fails closed.
     for url in ["https://10.0.0.1:8443", "HTTPS://10.0.0.1:8443"] {
         let mut spec = WorkerSpec::new(url);
         spec.labels.insert(
@@ -301,7 +291,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
         );
     }
 
-    // 2. https:// inference-pool worker with missing or malformed pool label fails closed.
     let mut missing_label = WorkerSpec::new("https://10.0.0.1:8443");
     missing_label.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -317,7 +306,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
     let err = registration_client(host.as_ref(), &invalid_label, false, None).unwrap_err();
     assert!(err.contains(INFERENCE_POOL_LABEL), "{err}");
 
-    // 3. Once a policy is populated, registration_client and data.http_client build the TLS client.
     let policy = Arc::new(BackendTlsPolicyConfig {
         ca_certificates: vec![dummy_ca_pem("pool-ca-1")],
         sni_hostname: Some("llama.ml.svc".to_string()),
@@ -347,8 +335,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
         tls_target.request_base_url.as_deref(),
         Some("https://llama.ml.svc:8443")
     );
-    // Mismatched expected digest (queued under an earlier policy before rotation)
-    // fails closed instead of building a client for the wrong policy.
     let mismatch_digest_err =
         registration_client(host.as_ref(), &pooled_https, false, Some([0xee; 32]))
             .expect_err("expected digest mismatch must fail closed");
@@ -367,7 +353,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
     assert!(Arc::ptr_eq(&tls_client, &via_data));
     assert_eq!(via_data_base.as_deref(), Some("https://llama.ml.svc:8443"));
 
-    // Base path is preserved on IPv4 and IPv6 Pod URLs with SNI override.
     let mut ipv4_with_path = pooled_https.clone();
     ipv4_with_path.url = "https://10.0.0.1:8443/v1/".to_string();
     assert_eq!(
@@ -388,8 +373,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
         Some("https://llama.ml.svc:8443")
     );
 
-    // DNS-addressed pool workers validate SNI hostname match (case-insensitively)
-    // and fail closed on mismatch.
     let mut dns_match = pooled_https.clone();
     dns_match.url = "https://LLAMA.ML.SVC:8443".to_string();
     assert_eq!(
@@ -408,8 +391,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
         "{mismatch_err}"
     );
 
-    // Rotating the CA invalidates the earlier PoolTlsPolicyGuard immediately
-    // and produces a distinct cached TLS client.
     let rotated = Arc::new(BackendTlsPolicyConfig {
         ca_certificates: vec![dummy_ca_pem("pool-ca-2")],
         sni_hostname: Some("llama.ml.svc".to_string()),
@@ -426,7 +407,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
         .client;
     assert!(!Arc::ptr_eq(&tls_client, &rotated_client));
 
-    // IP pool worker without sni_hostname keeps request_base_url = None.
     let no_sni = Arc::new(BackendTlsPolicyConfig {
         ca_certificates: vec![dummy_ca_pem("pool-ca-3")],
         sni_hostname: None,
@@ -441,7 +421,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
         None
     );
 
-    // 4. Non-pool https workers and plaintext pool workers keep the default client.
     let manual_https = WorkerSpec::new("https://10.0.0.2:8443");
     let manual_target = registration_client(host.as_ref(), &manual_https, false, None).unwrap();
     assert!(Arc::ptr_eq(&manual_target.client, &default_client));
@@ -466,8 +445,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
     pooled_http
         .labels
         .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
-    // While the TLS policy is still installed for `pool_key`, plaintext
-    // registration must be refused fail-closed.
     let rejected = registration_client(host.as_ref(), &pooled_http, false, None)
         .expect_err("plaintext InferencePool registration must fail while TLS policy is active");
     assert!(
@@ -475,9 +452,6 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
         "{rejected}"
     );
 
-    // Once the pool is explicitly recorded as plaintext, it uses the default
-    // client with a live plaintext guard that fails closed if the pool leaves
-    // the snapshot (e.g. last route removed).
     host.pool_backend_tls()
         .replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
     let http_target = registration_client(host.as_ref(), &pooled_http, false, None).unwrap();

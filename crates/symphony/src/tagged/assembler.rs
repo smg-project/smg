@@ -1,34 +1,6 @@
-//! Events from the tagged calls of one block as they arrive.
-//!
-//! [`Assembler`] takes the calls written as tags, `<function=NAME>` and then `<parameter=KEY>`
-//! around each value's text, in pieces as the format cuts them out of the model's output, and
-//! turns each into the events of one call: `ToolCallStart` once the function tag is whole,
-//! `ToolCallArguments` as the arguments object is built, `ToolCallEnd` at `</function>`. The
-//! templates write one function block per call region; a model answering with several calls at
-//! once also writes them one after another inside one region
-//! (`<function=A>…</function><function=B>…</function>` between one pair of call markers), and the
-//! engines' own parsers read every block in the region as a call. So does the assembler: after
-//! `</function>` it stays in the block, and the next `<function=` starts the next call, at the
-//! next index, with the id that index mints ([`CallIds`]). The model writes no JSON object, so
-//! the assembler writes one per call, member by member, in the spelling the references use:
-//! `{"city": "Paris", "limit": 5}`. What each value's text means as JSON is [`json`]'s decision,
-//! from the type the tool declares for the parameter ([`Declared`]).
-//!
-//! A value declared a string is streamed: its opening fragment `{"key": "` (or `, "key": "`) is
-//! pushed at the parameter tag, each piece of its text as it arrives, and `"` at `</parameter>`.
-//! Any other value is pushed whole at its close, because its text has to be read before it is
-//! written. A string that may also be null streams from the first byte that rules null out.
-//!
-//! Where a template puts the value on a line of its own ([`Placement::OwnLine`]: Qwen 3.5,
-//! Qwen3-Coder) it writes one newline after `<parameter=KEY>` and one before `</parameter>`;
-//! neither is the value's, and the assembler takes exactly those two away, as the engine's parsers do.
-//! The second cannot be told from a newline the value ends with until the closing tag follows it,
-//! so a newline at the end of a streamed piece is held back until the next piece says which it is.
-//! Where a template writes the value between the tags directly ([`Placement::Direct`]: Seed-OSS,
-//! MiMo) every byte between them is the value's, a newline it ends with included, and nothing is
-//! taken away: a patch keeps its final newline, and a value that is one newline is one newline.
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
+//! Turns the tagged calls of one block (`<function=NAME>`, `<parameter=KEY>`) into tool-call
+//! events; the engines' parsers read every function block in one region as a call, and so does
+//! this.
 
 use std::borrow::Cow;
 
@@ -55,84 +27,47 @@ pub const TAGS: [&str; 4] = ["<function=", "<parameter=", "</parameter>", "</fun
 /// How a family's template writes a value that is not a string. Qwen 3.5, Qwen3-Coder and their
 /// kin write an object or a list as JSON (`tojson`) and a boolean or null as Python's word
 /// (`True`, `None`); Seed-OSS writes every value with Python's `str`, an object or a list as its
-/// repr (`{'size': 'large'}`). The assembler reads all of these as the JSON they stand for
-/// (`json`); the grammar derived from a table pins an object's or a list's
-/// shape only where the template writes it as JSON.
+/// repr (`{'size': 'large'}`). The grammar pins an object's or a list's shape only under `Json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spelling {
-    /// An object or a list as JSON, a boolean or null as Python's word: Qwen 3.5 and later,
-    /// Qwen3-Coder.
     Json,
-    /// Every value as Python's text, an object or a list as its repr: Seed-OSS.
     Python,
 }
 
-/// Where a family's template puts a value between its parameter tags. Qwen 3.5, Qwen3-Coder and
-/// their kin write a newline after `<parameter=KEY>` and one before `</parameter>`, so the value
-/// stands on a line of its own; Seed-OSS and MiMo write it between the tags directly. The
-/// assembler takes the template's two newlines away only where the template writes them, so a
-/// value that ends in a newline, a patch or a file's body, reaches the client whole under either.
+/// `OwnLine`: the template writes a newline after `<parameter=KEY>` and one before `</parameter>`,
+/// which the assembler takes away; under `Direct` a value's final newline is the value's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// On a line of its own: a newline after the opening tag and one before the closing tag,
-    /// neither of them the value's. Qwen 3.5 and later, Qwen3-Coder.
     OwnLine,
-    /// Between the tags directly, every byte between them the value's: Seed-OSS, MiMo.
     Direct,
 }
 
 /// The events of one block's tool calls, from the bytes of their tags.
 #[derive(Clone, Debug)]
 pub struct Assembler {
-    /// The index of the call that is open, or of the next one to start; its id is what `ids`
-    /// mints for that index.
     index: u32,
-    /// Where the output's call ids count from.
     ids: CallIds,
     scanner: Scanner,
-    /// Bytes no event has accounted for yet, in order; the next event takes them as its source.
     carried: String,
     stage: Stage,
-    /// The open call's function name once its tag is whole, which is when `ToolCallStart` was
-    /// pushed; nothing before the block's first call and between its calls.
     function: Option<String>,
-    /// Members written to the open call's arguments object so far.
     written: u32,
-    /// Whether a call of the block has ended, so that the bytes between tags are between calls.
     ended: bool,
-    /// Where the template puts a value: whether a newline on either side of it is the template's.
     placement: Placement,
-    /// Whether text between tags was refused since the last tag the syntax read: a
-    /// word where the syntax has tags, a tag out of its place, a tag refused with its bytes. The
-    /// whitespace carried after it is the model's, between two pieces of its text, and leaves with
-    /// the next piece; before any, the whitespace after a tag is the template's, dropped before a
-    /// report or carried into the next event's source.
     released: bool,
-    /// Whether the syntax refused bytes inside the started call (a word between tags, a tag out
-    /// of its place, cut short or written twice, an empty name, a key or a value held for its
-    /// close that the block's end cut; not a bare `</parameter>` between parameters,
-    /// [`Self::release_stray_close`]): the model's call had something in it the client will not
-    /// get, so it is no whole call, and nothing is made up for its close
-    /// ([`Self::close_object_if_whole`]).
+    /// Whether the syntax refused bytes inside the started call: such a call is no whole call, and
+    /// nothing is made up for its close.
     refused: bool,
-    /// The buffer the events of a piece the scanner held fill before they go out owned
-    /// (`take_owned`): kept between pieces with its room.
     scratch: Events<'static>,
 }
 
 #[derive(Clone, Debug)]
 enum Stage {
-    /// Before `<function=`.
     Opening,
-    /// Inside `<function=…>`: the name is `carried[start..]` until `>`.
     FunctionName { start: usize },
-    /// After the function tag or a `</parameter>`.
     Between,
-    /// Inside `<parameter=…>`: the key is `carried[start..]` until `>`.
     ParameterName { start: usize },
-    /// Inside a value.
     Value(ValueState),
-    /// After a call's `</function>`: the block may hold another call, which `<function=` opens.
     AfterCall,
 }
 
@@ -140,28 +75,20 @@ enum Stage {
 struct ValueState {
     key: String,
     kind: Option<Kind>,
-    /// Whether the newline the template writes after the tag may still come: no value text yet,
-    /// under a template that writes one.
     leading: bool,
     mode: Mode,
 }
 
 #[derive(Clone, Debug)]
 enum Mode {
-    /// Pushed piece by piece; `held_newline` says `carried` ends with a newline that may be the
-    /// template's, `wrote` that a fragment of the value's text went out (the opening fragment
-    /// goes out with the parameter tag, before any byte of the value).
     Streaming { held_newline: bool, wrote: bool },
-    /// Written at the close with [`json`]; the text is `carried[start..]`.
     Whole { start: usize },
-    /// A string that may be null: written whole if its text is a null word, streamed from the
-    /// first byte that rules the words out; the text is `carried[start..]` until then.
     Undecided { start: usize },
 }
 
 impl Assembler {
-    /// An assembler for the block's calls, the first at `index` and their ids counting from
-    /// `ids`, reading the values where the family's template puts them.
+    /// An assembler for the block's calls, the first at `index` and their ids counting from `ids`,
+    /// reading the values where the family's template puts them.
     pub fn new(index: u32, ids: CallIds, placement: Placement) -> Self {
         Self {
             index,
@@ -184,10 +111,8 @@ impl Assembler {
         self.function.is_some()
     }
 
-    /// Append the next bytes of the block, push the events they complete, and return how many of
-    /// the bytes were taken: all of them, since the block's calls follow one another and its
-    /// closing marker is the format's to read. The block's own feed, not the trait's: it is never
-    /// done before its close, and the region reads the count.
+    /// Returns how many bytes were taken: all of them, since the block's closing marker is the
+    /// format's to read.
     pub fn feed<'d>(&mut self, bytes: &'d str, declared: &Declared, out: &mut Events<'d>) -> usize {
         let scanned = self.scanner.feed(bytes);
         for piece in scanned.pieces_of_delta() {
@@ -197,25 +122,8 @@ impl Assembler {
         bytes.len()
     }
 
-    /// The block the model ended before `</function>`: after the last value the object is closed,
-    /// when the syntax read the call whole; the bytes of a value held for its close, a name or a
-    /// tag cut short are refused ([`refuse`](super::refuse)) and the member is never written; a
-    /// streamed string a byte of whose value went out is closed first
-    /// ([`Self::close_open_string`]), since the model ended the call and its bytes are the value
-    /// whole, under one `Malformed { OpenAtTheMarker }` event of no bytes; a string no byte of
-    /// the value followed is left open, since nothing is made up for a value the model never
-    /// wrote: the fragments stand, and one `Malformed` event with what was held, or no bytes,
-    /// says that the arguments are no whole value before the call's end ([`end_cut_call`]). A
-    /// call inside which the syntax refused bytes, here or earlier (`refused`), gets no close:
-    /// the model put something in the call that the client will not get, so its arguments stay
-    /// the strict JSON prefix the fragments wrote and no whole value, which is how a client that
-    /// reads them as JSON is told, as a cut call tells it ([`Self::close_object_if_whole`]; the
-    /// engine's own parser hands such a call out whole with the members its reader matched, `{}`
-    /// when none, and a client read a well-formed call with no word that the model's call had
-    /// failed). A block that never named a function has had its text refused as it came; what is
-    /// left of it is refused here. A block whose calls all closed at their own `</function>` has
-    /// no call to end: the whitespace after the last one is the template's, and a tag cut short
-    /// is refused.
+    /// The model ended the block before `</function>`: a call read whole gets its object closed,
+    /// and a name, a tag or a value cut short is refused ([`refuse`](super::refuse)).
     pub fn close(mut self, out: &mut Events) {
         self.close_open_string(MalformedReason::OpenAtTheMarker, out);
         let held = self.held_tag();
@@ -237,29 +145,19 @@ impl Assembler {
             if held.is_empty() {
                 self.close_object_if_whole(out);
             } else {
-                // A tag the block's end cut short after the last value is refused, so the call
-                // is no whole call and gets no close; the whitespace before the tag is the
-                // template's unless text was refused since the last tag, as before any tag.
                 self.carried.push_str(&held);
                 self.report_tag(MalformedReason::TagCutShort, out);
             }
         } else if self.open_string() {
-            // A string the model opened without writing a byte of it: its opening fragment went
-            // out with the parameter tag. The newline held as the template's and the start of a
-            // tag ride in the one word; the marker's bytes are the region's.
             self.carried.push_str(&held);
             end_cut_call(self.index, std::mem::take(&mut self.carried), "", out);
             return;
         } else {
-            // The call's name is complete: what the close cut short is the key being written, a
-            // value held for its close, or a second function tag, a call that closed before its
-            // name closed; refused, so the call gets no close.
             let why = match self.stage {
                 Stage::ParameterName { .. } => MalformedReason::KeyCutShort,
                 Stage::Value(_) => MalformedReason::ValueCutShort,
                 Stage::FunctionName { .. } => MalformedReason::ClosedBeforeTheName,
-                // Not reached once the call started (`Between` took the branch above, `Opening`
-                // and `AfterCall` have no call open); the match stays exhaustive.
+                // Not reached once the call started; the match stays exhaustive.
                 Stage::Opening | Stage::Between | Stage::AfterCall => MalformedReason::TagCutShort,
             };
             self.carried.push_str(&held);
@@ -273,43 +171,22 @@ impl Assembler {
         });
     }
 
-    /// No more bytes will come, and the call never closed. Nothing is closed for the client: an
-    /// open string stays open, and a started call ends with the arguments it sent, which are no
-    /// whole JSON since the object never closed; one `Malformed` event before its end says so,
-    /// with the bytes of a value, a name or a tag cut short, or none ([`end_cut_call`]). A block
-    /// that never named a function has had its text refused as it came; what is left of it is
-    /// refused here as `UnterminatedRegion`, as the keyed assembler refuses what it held, so that
-    /// the reader's release of a refused output that made no call takes the whole slice.
+    /// No more bytes will come, and the call never closed.
     pub fn finish(mut self, out: &mut Events) {
         let held = self.held_tag();
         self.carried.push_str(&held);
         if self.started() {
             end_cut_call(self.index, std::mem::take(&mut self.carried), "", out);
         } else if matches!(self.stage, Stage::AfterCall) {
-            // The block's calls ended at their own `</function>`: the whitespace after the last
-            // is the template's, and a tag cut short is what the region never finished.
             self.report_tag(MalformedReason::UnterminatedRegion, out);
         } else {
             self.leftover(MalformedReason::UnterminatedRegion, out);
         }
     }
 
-    /// The stream's stop inside the block: the model's own end of output, not a cut. The call
-    /// ends as the block's end would end it ([`Self::close`]): after the last value the object is
-    /// closed, when the syntax read the call whole; a name, a key, a value held for its close or
-    /// a tag that the stop found open is refused, and the call gets no close, as any call the
-    /// syntax refused bytes in (`refused`). A streamed string still open is closed first
-    /// ([`Self::close_open_string`]), under the stop's word. One `Malformed { OpenAtTheStop }`
-    /// event of no bytes stands before the fragment that closes what was open
-    /// ([`open_at_the_stop`](super::open_at_the_stop)): for a string the stop closed under any
-    /// table, and for the call itself where the table has no stop row (`as_marker`), since there
-    /// the template writes the marker the model skipped, and only for a call read whole: a call
-    /// that gets no close has none to announce.
+    /// The stream's stop inside the block: the model's own end of output, not a cut.
     pub fn stop(mut self, as_marker: bool, out: &mut Events) {
         let string_open = self.started() && self.open_string();
-        // A name, a key, a value held for its close or a tag the stop found open is refused by
-        // the close below, and a call the syntax refused bytes in gets no close: nothing to
-        // announce.
         let whole =
             !self.refused && matches!(self.stage, Stage::Between) && self.scanner.held().is_empty();
         let string_closed = self.close_open_string(MalformedReason::OpenAtTheStop, out);
@@ -319,16 +196,8 @@ impl Assembler {
         self.close(out);
     }
 
-    /// A streamed string still open when the call ends, at the block's end, the next call's
-    /// opener or the stream's stop, a byte of whose value went out: the model wrote nothing more
-    /// of the value after the call's end, so its bytes are the value whole, the start of a tag
-    /// the scanner held is its text too, since no tag followed, and a newline held as the
-    /// template's framing before the closing tag stays the template's, the closing quote's
-    /// source. The string is closed: the one word of no bytes (`why`: the end that closed it,
-    /// [`left_open`](super::left_open)), then the closing quote. A string no byte of the value
-    /// followed is left to the ending ([`Self::close`]): its opening fragment went out with the
-    /// parameter tag, and nothing is made up for a value the model never wrote. Says whether a
-    /// string was closed.
+    /// Says whether a string was closed; a string no byte of whose value went out is left open,
+    /// since nothing is made up for a value the model never wrote.
     fn close_open_string(&mut self, why: MalformedReason, out: &mut Events) -> bool {
         let written = matches!(
             &self.stage,
@@ -351,11 +220,8 @@ impl Assembler {
         true
     }
 
-    /// The whitespace the block ends with after its last call, which the engine drops as the
-    /// region's wrapping: taken from the block, so that neither ending says it again. Nothing while
-    /// a call is open or before the block's first; what the scanner holds as the start of a tag
-    /// stays for the ending to report, and after text released since the last call the whitespace
-    /// before such a tag is the model's ([`Self::release`]) and stays with it for the ending too.
+    /// The engine drops this whitespace after the block's last call as the region's wrapping;
+    /// taking it from the block keeps the block's ending from saying it again.
     pub fn trailing_whitespace(&mut self) -> String {
         if matches!(self.stage, Stage::AfterCall)
             && !(self.released && !self.scanner.held().is_empty())
@@ -366,13 +232,10 @@ impl Assembler {
         }
     }
 
-    /// The bytes the scanner held as the start of a tag. At an ending nothing completes them, and
-    /// a whole tag is never held, so they are text no event has used.
     fn held_tag(&mut self) -> String {
         self.scanner.held().to_string()
     }
 
-    /// The stage between tags when no call is open: before the block's first call, or after one.
     fn idle(&self) -> Stage {
         if self.ended {
             Stage::AfterCall
@@ -381,8 +244,6 @@ impl Assembler {
         }
     }
 
-    /// `</function>` closed the call: the next `<function=` in the block starts the next call, at
-    /// the next index, with nothing of this call's left in it.
     fn ended(&mut self) {
         self.index += 1;
         self.function = None;
@@ -403,10 +264,6 @@ impl Assembler {
         )
     }
 
-    /// The carried bytes refused, when there are any ([`refuse`](super::refuse)): the failure
-    /// counted by a `Malformed` event of no bytes, the bytes dropped as a malformed call's, never
-    /// shown; released, so the whitespace after them is the model's; inside a started call the
-    /// call is then no whole call ([`Self::close_object_if_whole`]).
     fn leftover(&mut self, why: MalformedReason, out: &mut Events) {
         let text = std::mem::take(&mut self.carried);
         if !text.is_empty() {
@@ -416,18 +273,11 @@ impl Assembler {
         }
     }
 
-    /// A tag that is refused, with the carried bytes: the whitespace before it is the template's
-    /// and is dropped ([`Self::wrapper_before_tag`]), the tag's own bytes are refused; after text
-    /// released since the last tag the syntax read, the whitespace is the model's and stays with
-    /// the tag.
     fn report_tag(&mut self, why: MalformedReason, out: &mut Events) {
         self.wrapper_before_tag(out);
         self.leftover(why, out);
     }
 
-    /// Drops the whitespace carried before a tag as the template's wrapper, unless text was
-    /// released since the last tag the syntax read, in which case the whitespace is the model's
-    /// and stays with the tag.
     fn wrapper_before_tag(&mut self, out: &mut Events) {
         if self.released {
             return;
@@ -446,9 +296,6 @@ impl Assembler {
         }
     }
 
-    /// The carried bytes as the template's wrapper, when there are any: the whitespace after a
-    /// tag the syntax read, before text that is released ([`Self::release`]), which cannot wait
-    /// for a later event's source.
     fn drop_carried(&mut self, out: &mut Events) {
         crate::event::drop_carried(std::mem::take(&mut self.carried), out);
     }
@@ -457,8 +304,6 @@ impl Assembler {
         let bytes = TAGS[tag];
         match self.stage {
             Stage::Opening | Stage::Between | Stage::AfterCall => self.tag_between(tag, out),
-            // A tag cuts the name short: the tag's bytes so far are refused, and the tag is read
-            // where the name began.
             Stage::FunctionName { .. } => {
                 self.report_tag(MalformedReason::TagCutShort, out);
                 self.stage = if self.started() {
@@ -474,13 +319,10 @@ impl Assembler {
                 self.tag_between(tag, out);
             }
             Stage::Value(_) if tag == PARAMETER_CLOSE => self.close_value(bytes, out),
-            // Inside a value, the other tags are the value's text.
             Stage::Value(_) => self.text(bytes, declared, out),
         }
     }
 
-    /// A tag where the syntax expects one: before the function tag, between parameters, or after a
-    /// call, where the next function tag starts the next call.
     fn tag_between(&mut self, tag: usize, out: &mut Events) {
         let bytes = TAGS[tag];
         let between = matches!(self.stage, Stage::Between);
@@ -506,8 +348,6 @@ impl Assembler {
                 });
                 self.ended();
             }
-            // A close before the block's first function tag: the call it would end never named a
-            // function. After a call, a second close is a tag out of its place, below.
             FUNCTION_CLOSE if matches!(self.stage, Stage::Opening) => {
                 self.carried.push_str(bytes);
                 self.leftover(MalformedReason::CallWithoutFunctionTag, out);
@@ -547,9 +387,6 @@ impl Assembler {
         }
     }
 
-    /// Text where the syntax has tags, or the block's next call: whitespace is carried, since
-    /// whose it is depends on what follows ([`Self::release`]), anything else is refused with
-    /// `why`.
     fn text_between(&mut self, text: &str, why: MalformedReason, out: &mut Events) {
         for (run, space) in runs(text) {
             if space {
@@ -560,12 +397,6 @@ impl Assembler {
         }
     }
 
-    /// `text` the syntax has no place for (a word between tags, a tag out of its place), refused
-    /// with `why` ([`Self::leftover`]): counted, dropped as a malformed call's bytes, never shown as
-    /// content. The whitespace carried before it is the template's after a tag the syntax read,
-    /// and is dropped on its own so the refused bytes are the model's text alone; after text
-    /// released already it is the model's, between two pieces of its text, and leaves with this
-    /// one, so that the dropped bytes read as the model wrote them, however the bytes were cut.
     fn release(&mut self, text: &str, why: MalformedReason, out: &mut Events) {
         if !self.released {
             self.drop_carried(out);
@@ -574,18 +405,14 @@ impl Assembler {
         self.leftover(why, out);
     }
 
-    /// A bare `</parameter>` between parameters, where the syntax has the next parameter's tag or
-    /// the function's close: refused and counted like any tag out of its place
-    /// ([`Self::release`]), but the one refusal that costs the call nothing, since the tag carries
-    /// no member the client could lose; the call is as whole after it as before.
+    /// Refused like any tag out of its place, but costs the call nothing, since the tag carries no
+    /// member the client could lose.
     fn release_stray_close(&mut self, bytes: &str, out: &mut Events) {
         let whole = !self.refused;
         self.release(bytes, MalformedReason::TagOutOfPlace, out);
         self.refused = !whole;
     }
 
-    /// The function tag is whole: the call starts, unless the name is empty or a call has started
-    /// already, in which case the tag is refused.
     fn function_named(&mut self, name: String, out: &mut Events) {
         if name.is_empty() {
             self.report_tag(MalformedReason::EmptyName, out);
@@ -610,10 +437,9 @@ impl Assembler {
         }
     }
 
-    /// The parameter's tag is whole: the value begins. A declared string opens its fragment now.
     fn parameter_named(&mut self, key: String, declared: &Declared, out: &mut Events) {
         if key.is_empty() {
-            // The engine's parser keeps an empty parameter name and writes `"": value`; here it is refused.
+            // The engine's parser writes an empty name as `"": value`; here it is refused.
             self.report_tag(MalformedReason::EmptyName, out);
             self.stage = Stage::Between;
             return;
@@ -644,7 +470,6 @@ impl Assembler {
         self.released = false;
     }
 
-    /// `{"key": "` or `, "key": "`, with the carried bytes as its source.
     fn open_string_fragment(&mut self, key: &str, out: &mut Events) {
         let mut opening = String::with_capacity(key.len() + 8);
         opening.push_str(self.separator());
@@ -674,7 +499,6 @@ impl Assembler {
             }
         }
         if text.is_empty() {
-            // The piece was the template's newline alone.
             return;
         }
         match value.mode {
@@ -690,7 +514,6 @@ impl Assembler {
         }
     }
 
-    /// A string that may have been null is not: open it now, then stream what has arrived.
     fn open_string_late(&mut self, start: usize, out: &mut Events) {
         let arrived = self.carried.split_off(start);
         let Stage::Value(value) = &mut self.stage else {
@@ -705,13 +528,8 @@ impl Assembler {
         self.stream(Cow::Owned(arrived), out);
     }
 
-    /// A piece of a streamed string. Under a template that writes a newline before the closing
-    /// tag, a newline the piece ends with is held, since it may be the template's, and a newline
-    /// held before it turns out to be the value's; under one that writes none, every byte is
-    /// the value's and goes out at once. A piece of the delta with nothing carried before it
-    /// reaches its fragment borrowed, as the JSON syntax's fragments do, its text and its source
-    /// alike (the text escaped into a copy where a character needs it); one after carried bytes,
-    /// or one the assembler holds (`Cow::Owned`), is written with them as its own.
+    /// Under a template that writes a newline before the closing tag, a newline the piece ends with
+    /// is held, since it may be the template's.
     fn stream<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
         let own_line = self.placement == Placement::OwnLine;
         let Stage::Value(ValueState {
@@ -741,7 +559,6 @@ impl Assembler {
         };
         *held_newline = ends_with_newline;
         if body.is_empty() && !had_newline {
-            // The piece is one newline; it waits with the carried bytes for the piece that follows.
             self.carried.push('\n');
             return;
         }
@@ -756,9 +573,6 @@ impl Assembler {
                     json.push_str("\\n");
                 }
                 push_escaped(&mut json, &body);
-                // The source: the carried bytes (the template's newline after the tag, or the
-                // newline that was held and is now the value's) and the piece, less the newline
-                // held in its turn.
                 let mut source = std::mem::take(&mut self.carried);
                 source.push_str(&body);
                 (Cow::Owned(json), Text::uncounted(source))
@@ -770,7 +584,6 @@ impl Assembler {
         self.push_fragment(json, source, out);
     }
 
-    /// `</parameter>`: a streamed string gets its closing quote, any other value is written whole.
     fn close_value(&mut self, tag: &str, out: &mut Events) {
         let Stage::Value(value) = &self.stage else {
             return;
@@ -795,8 +608,6 @@ impl Assembler {
         self.released = false;
     }
 
-    /// The text of a value written whole: what came after the tag and its newline, less the
-    /// newline the template writes before `</parameter>`, where the template writes one.
     fn whole_text(&self, start: usize) -> &str {
         let text = held_text(&self.carried, start, None);
         match self.placement {
@@ -805,7 +616,6 @@ impl Assembler {
         }
     }
 
-    /// `, ` before every member but the first, which opens the object.
     fn separator(&self) -> &'static str {
         if self.written == 0 {
             "{"
@@ -814,12 +624,6 @@ impl Assembler {
         }
     }
 
-    /// The call's end after its last member: the object closed ([`Self::close_object`]) with the
-    /// carried bytes as its source, when the syntax read the call whole; nothing for a call the
-    /// syntax refused bytes in (`refused`): the fragments stand, a strict JSON prefix and no
-    /// whole value, the refusal's own event of no bytes stands inside the call, as the contract
-    /// asks of a call that ends without whole arguments, and the whitespace carried since the
-    /// last tag is the template's, dropped as its wrapping.
     fn close_object_if_whole(&mut self, out: &mut Events) {
         if self.refused {
             self.drop_carried(out);
@@ -829,7 +633,6 @@ impl Assembler {
         }
     }
 
-    /// `}` after the members, or `{}` when there were none.
     fn close_object<'d>(&mut self, source: Text<'d>, out: &mut Events<'d>) {
         let closing = if self.written == 0 { "{}" } else { "}" };
         self.push_fragment(closing.to_string(), source, out);
@@ -849,15 +652,12 @@ impl Assembler {
     }
 }
 
-/// Appends `text` as a JSON string, quotes included.
 pub(crate) fn push_quoted(out: &mut String, text: &str) {
     out.push('"');
     push_escaped(out, text);
     out.push('"');
 }
 
-/// `text` as the inside of a JSON string: itself where no character of it needs an escape, so
-/// that a fragment of the model's own bytes borrows them; its escaped copy otherwise.
 pub(crate) fn escaped(text: &str) -> Cow<'_, str> {
     match text
         .bytes()
@@ -927,8 +727,7 @@ impl crate::engine::CallAssembler for Assembler {
         self.trailing_whitespace()
     }
 
-    /// The region's marker closes the call for the client; it belongs to the region, not to the
-    /// call.
+    /// The region's marker belongs to the region, not to the call.
     fn close(self: Box<Self>, _terminal: &str, out: &mut Events) -> bool {
         (*self).close(out);
         false
@@ -959,8 +758,6 @@ mod tests {
         CallIds::from_nonce("0123456789abcdef00000000").expect("24 hex")
     }
 
-    /// A tool `f` with a string `city`, an integer `limit`, a nullable string `note` and nothing
-    /// declared for `extra`.
     fn declared() -> Declared {
         Declared::of(&[Tool {
             tool_type: "function".to_string(),
@@ -984,8 +781,6 @@ mod tests {
     );
     const CALL_ARGUMENTS: &str = r#"{"city": "Paris", "limit": 5, "note": "No rain"}"#;
 
-    /// Feeds the pieces to an assembler reading values at `placement`, then the ending asked
-    /// for, and returns the events with how many bytes each feed took.
     fn run<'p>(
         pieces: &[&'p str],
         placement: Placement,
@@ -1002,12 +797,10 @@ mod tests {
         (out.drain(), taken)
     }
 
-    /// The values on a line of their own, Qwen 3.5's way, and the stream cut at the end.
     fn finished<'p>(pieces: &[&'p str]) -> Vec<Event<'p>> {
         run(pieces, Placement::OwnLine, Assembler::finish).0
     }
 
-    /// The values between the tags directly, Seed-OSS's and MiMo's way, and the stream cut.
     fn finished_direct<'p>(pieces: &[&'p str]) -> Vec<Event<'p>> {
         run(pieces, Placement::Direct, Assembler::finish).0
     }
@@ -1092,7 +885,6 @@ mod tests {
             assert!(malformed(&events).is_empty(), "cut at {cut}");
             nothing_empty(&events);
         }
-        // Byte by byte as well.
         let pieces: Vec<&str> = CALL
             .char_indices()
             .map(|(at, c)| &CALL[at..at + c.len_utf8()])
@@ -1109,7 +901,6 @@ mod tests {
         let events = finished(&[call]);
         assert_eq!(arguments(&events), r#"{"city": "\nTwo\nlines\n"}"#);
         assert_eq!(bytes(&events), call);
-        // The same with the value's text split after each newline, where the hold-back decides.
         let pieces = [
             "<function=f>\n<parameter=city>",
             "\n",
@@ -1140,9 +931,6 @@ mod tests {
 
     #[test]
     fn a_type_beside_an_enum_decides_and_an_array_stays_one() {
-        // bellwether's qwen3-coder-next/parse/bfcl-live-multiple-146-58-0: BFCL declares the list
-        // `{"type": "array", "items": {"type": "string"}, "enum": [...]}`, and the engine's parser reads it as an
-        // array; before this the enum made it a string holding `[]`.
         let declared = Declared::of(&[Tool {
             tool_type: "function".to_string(),
             function: Function {
@@ -1188,7 +976,6 @@ mod tests {
             );
             assert_eq!(bytes(&events), call, "{text:?}");
         }
-        // `No` is held as a possible `None`; `tes` settles it, and the string streams from there.
         let events = finished(&[
             "<function=f>\n<parameter=note>\nNo",
             "tes",
@@ -1287,10 +1074,6 @@ mod tests {
 
     #[test]
     fn a_second_function_block_in_the_block_is_the_next_call() {
-        // A parallel answer writes its calls one after another between one pair of call markers,
-        // and the engines' own parsers read every block as a call. The second starts at its
-        // `<function=` with the next index and the id that index mints; the whitespace between
-        // the blocks is its source, and the whitespace after the last block is the template's.
         let block = "<function=f>\n</function>\n<function=f>\n<parameter=limit>\n5\n</parameter>\n\
                      </function>\n";
         let start = |index: u32, source: &str| Event::ToolCallStart {
@@ -1352,8 +1135,6 @@ mod tests {
 
     #[test]
     fn after_a_call_text_is_between_calls_and_a_stray_or_cut_tag_is_refused() {
-        // Prose after a complete call, and a tag the block's close cut short: refused, never
-        // content.
         let block = "<function=f>\n</function>\nstray words\n<fun";
         let events = closed(&[block]);
         assert_eq!(ends(&events), 1);
@@ -1369,8 +1150,6 @@ mod tests {
         assert_eq!(dropped(&events), vec!["\n"]);
         assert_eq!(bytes(&events), block);
         nothing_empty(&events);
-        // The stream cut after the last call: the newline is the template's, a cut tag is what
-        // the region never finished, refused.
         let events = finished(&["<function=f>\n</function>\n<fun"]);
         assert_eq!(
             malformed(&events),
@@ -1378,8 +1157,6 @@ mod tests {
         );
         assert_eq!(refused(&events), ["<fun"]);
         assert_eq!(dropped(&events), vec!["\n"]);
-        // Whitespace alone after the last call is the template's at either ending, and nothing
-        // after `</function>` adds nothing.
         for ending in [finished, closed] {
             let events = ending(&["<function=f>\n</function>\n"]);
             assert!(malformed(&events).is_empty());
@@ -1388,7 +1165,6 @@ mod tests {
             let events = ending(&["<function=f>\n</function>"]);
             assert_eq!(events.last(), Some(&end("</function>")));
         }
-        // A second close and a parameter tag with no call open are out of their place.
         let events =
             closed(&["<function=f>\n</function>\n</function>\n<parameter=x>y</parameter>"]);
         assert_eq!(
@@ -1421,8 +1197,6 @@ mod tests {
             ending(assembler, &mut out);
             assert_eq!(out.len(), before, "{:?}", out.as_slice());
         }
-        // A tag the end cut short stays for the ending; before the first call, and while a call is
-        // open, nothing is handed back.
         let mut assembler = Assembler::new(0, ids(), Placement::OwnLine);
         let mut out = Events::new();
         assembler.feed("<function=f>\n</function>\n<fun", &declared, &mut out);
@@ -1441,10 +1215,6 @@ mod tests {
         assert_eq!(assembler.trailing_whitespace(), "");
     }
 
-    /// After text refused since the last call, the whitespace before a tag the ending cut short
-    /// is the model's and is not handed back: it leaves with the tag, refused, through either
-    /// ending, as the engine ends a region (`trailing_whitespace` first, then the ending). With no
-    /// tag held, the whitespace before the region's end is the template's and is handed back.
     #[test]
     fn after_released_text_the_whitespace_before_a_cut_tag_stays_with_it_for_the_ending() {
         let declared = declared();
@@ -1504,16 +1274,11 @@ mod tests {
 
     #[test]
     fn text_between_tags_keeps_the_models_whitespace_and_loses_the_templates_newline_before_it() {
-        // A parameter tag the model misspelt is refused, not read as a parameter and not shown:
-        // the newline after the function tag is the template's and is dropped on its own, the
-        // whitespace between the words is the model's and stays with them, up to the stray close.
         let call = concat!(
             "<function=f>\n<parameter city>\nParis\n</parameter>",
             "\n<parameter=limit>\n5\n</parameter>\n</function>"
         );
         let events = finished(&[call]);
-        // The pair the syntax read stands; the call refused bytes, so it gets no close, and the
-        // newline before `</function>` leaves as wrapping with no close fragment to carry it.
         assert_eq!(arguments(&events), r#"{"limit": 5"#);
         assert_eq!(
             malformed(&events),
@@ -1532,8 +1297,6 @@ mod tests {
         assert_eq!(dropped(&events), vec!["\n", "\n"]);
         assert_eq!(bytes(&events), call);
         nothing_empty(&events);
-        // Prose before the function tag is refused too, word by word with the spaces between them;
-        // the whitespace before the tag stays its source.
         let events = finished(&["I will call it now <function=f>\n</function>"]);
         assert_eq!(
             malformed(&events),
@@ -1564,13 +1327,6 @@ mod tests {
         );
     }
 
-    /// A parameter written in XML-attribute style, `<parameter name="city">`, which the syntax has
-    /// no tag for: the call is read with no arguments and no close, so a client is told the call
-    /// failed rather than handed `{}`; its lines are refused, never content, byte for byte as the
-    /// model wrote them, the whitespace between the words and the newline between the lines
-    /// included, the same however the bytes are cut. The template's newline after the function
-    /// tag is dropped, and so is the one before its close, which no close fragment is there to
-    /// carry.
     #[test]
     fn text_between_tags_is_refused_as_the_model_wrote_it_however_the_bytes_are_cut() {
         let call = concat!(
@@ -1590,8 +1346,6 @@ mod tests {
         assert_eq!(dropped(&whole), vec!["\n", "\n"]);
         assert_eq!(bytes(&whole), call);
         nothing_empty(&whole);
-        // At every two-way cut and one character at a time the events differ, the bytes refused
-        // and the bytes a client reads do not.
         let mut cuts: Vec<Vec<&str>> = (1..call.len())
             .filter(|&cut| call.is_char_boundary(cut))
             .map(|cut| vec![&call[..cut], &call[cut..]])
@@ -1614,8 +1368,6 @@ mod tests {
 
     #[test]
     fn a_tag_inside_a_name_cuts_the_name_short() {
-        // `</function>` inside the function's name closes a call that named no function; the
-        // block goes on, and what follows is text between its tags.
         let piece = "<function=f</function>rest";
         let (events, taken) = run(&[piece], Placement::OwnLine, Assembler::finish);
         assert_eq!(name_of(&events), None);
@@ -1630,8 +1382,6 @@ mod tests {
         assert_eq!(refused(&events), ["<function=f", "</function>", "rest"]);
         assert_eq!(taken, vec![piece.len()]);
         assert_eq!(ends(&events), 0);
-        // Inside a parameter's key, the call goes on and `</function>` ends it; the key the tag
-        // cut short is refused, so the call gets no close.
         let call = "<function=f>\n<parameter=a</function>";
         let events = finished(&[call]);
         assert_eq!(arguments(&events), "");
@@ -1643,8 +1393,6 @@ mod tests {
         assert_eq!(dropped(&events), vec!["\n"]);
         assert_eq!(events.last(), Some(&end("</function>")));
         assert_eq!(bytes(&events), call);
-        // A parameter tag inside the key starts the next parameter; the call refused the cut key,
-        // so it gets no close.
         let call = "<function=f>\n<parameter=a<parameter=limit>\n5\n</parameter>\n</function>";
         let events = finished(&[call]);
         assert_eq!(arguments(&events), r#"{"limit": 5"#);
@@ -1666,7 +1414,6 @@ mod tests {
             "\n<parameter=limit>\n5\n</parameter>\n</function>"
         );
         let events = finished(&[call]);
-        // The tag with no key is refused, so the call gets no close after the pair it read.
         assert_eq!(arguments(&events), r#"{"limit": 5"#);
         assert_eq!(
             malformed(&events),
@@ -1683,8 +1430,6 @@ mod tests {
 
     #[test]
     fn a_block_that_closed_before_its_function_tag_closed_leaves_the_arguments_no_whole_value() {
-        // Inside a value written whole: its key was never written, so its bytes are refused, and
-        // the call gets no close: the member the syntax read stands, and no whole value.
         let events =
             closed(&["<function=f>\n<parameter=city>\nParis\n</parameter>\n<parameter=limit>\n5"]);
         assert_eq!(arguments(&events), r#"{"city": "Paris""#);
@@ -1694,7 +1439,6 @@ mod tests {
         );
         assert_eq!(refused(&events), ["<parameter=limit>\n5"]);
         assert_eq!(dropped(&events), vec!["\n"]);
-        // A string that may still be null is a value written whole.
         let events = closed(&["<function=f>\n<parameter=note>\nnul"]);
         assert_eq!(arguments(&events), "");
         assert_eq!(
@@ -1702,8 +1446,6 @@ mod tests {
             vec![(String::new(), MalformedReason::ValueCutShort)]
         );
         assert_eq!(refused(&events), ["<parameter=note>\nnul"]);
-        // Inside a key, the key the end cut short; a tag the scanner held between parameters, the
-        // tag, refused after the whitespace before it left as wrapping: no close either way.
         let events = closed(&["<function=f>\n<parameter=ci"]);
         assert_eq!(arguments(&events), "");
         assert_eq!(
@@ -1730,19 +1472,11 @@ mod tests {
                 end(""),
             ]
         );
-        // Without any parameter: an empty object, with the whitespace as its source.
         let events = closed(&["<function=f>\n"]);
         assert_eq!(events[1..], [fragment("{}", "\n"), end("")]);
         assert_eq!(bytes(&events), "<function=f>\n");
     }
 
-    /// A call the block's end closes inside a declared string value (the model ended the block or the
-    /// next call began, before `</parameter>`): the model ended the call, so the value's bytes are
-    /// the value whole. The string is closed, under one `Malformed { OpenAtTheMarker }` event of no
-    /// bytes right before the closing quote, whose source is the newline held as the template's
-    /// framing when one was; the object closes, and the arguments read as JSON, under either
-    /// placement and however the bytes are cut. The start of a tag held at the close is the value's
-    /// text, since no tag followed. A call whose value closed needs no word.
     #[test]
     fn a_block_that_closed_inside_a_streamed_string_closes_it_there_and_says_so() {
         let said_closed = |events: &[Event], held: &str| {
@@ -1797,8 +1531,6 @@ mod tests {
             );
             assert_eq!(bytes(&streamed), call, "{call:?} per character");
         }
-        // The start of a tag held at the close is the value's text, after the newline held
-        // before it, since no tag followed.
         let held = closed(&["<function=f>\n<parameter=city>\nPar", "is\n</param"]);
         assert_eq!(arguments(&held), "{\"city\": \"Paris\\n</param\"}");
         assert!(said_closed(&held, ""), "{held:?}");
@@ -1807,16 +1539,12 @@ mod tests {
             "<function=f>\n<parameter=city>\nParis\n</param"
         );
         assert_eq!(ends(&held), 1);
-        // A string the model opened without a byte of its value is left open, as before: nothing
-        // is made up for a value the model never wrote, and the one word says the arguments are
-        // no whole value.
         let unwritten = closed(&["<function=f>\n<parameter=city>\n"]);
         assert_eq!(arguments(&unwritten), r#"{"city": ""#);
         assert_eq!(
             malformed(&unwritten),
             vec![("\n".to_string(), MalformedReason::UnterminatedRegion)]
         );
-        // The value's own close makes it whole: no word, however the block ended.
         let closed = closed(&["<function=f>\n<parameter=city>\nParis\n</parameter>\n"]);
         assert_eq!(arguments(&closed), r#"{"city": "Paris"}"#);
         assert!(malformed(&closed).is_empty());
@@ -1835,7 +1563,6 @@ mod tests {
             "<function=f>\n<parameter=city>\nParis\n</param"
         );
         assert_eq!(events.last(), Some(&end("")));
-        // A value written whole, cut short.
         let events = finished(&["<function=f>\n<parameter=limit>\n5"]);
         assert_eq!(arguments(&events), "");
         assert_eq!(
@@ -1845,7 +1572,6 @@ mod tests {
                 MalformedReason::UnterminatedRegion
             )]
         );
-        // A started call with no parameter still ends, and only what arrived is reported.
         let events = finished(&["<function=f>\n"]);
         assert_eq!(
             events[1..],
@@ -1857,7 +1583,6 @@ mod tests {
                 end(""),
             ]
         );
-        // Cut right after the function tag, nothing held: the word before the end has no bytes.
         let events = finished(&["<function=f>"]);
         assert_eq!(
             events[1..],
@@ -1871,10 +1596,6 @@ mod tests {
         );
     }
 
-    /// A call the stream's end cuts inside a declared string value: the fragments sent stand,
-    /// nothing is made up, and one `Malformed` event of no bytes before the call's end says that
-    /// the arguments are no whole value, under either placement and however the bytes are cut.
-    /// Bytes still held at the cut ride in that one event; a call that closed needs no word.
     #[test]
     fn a_call_cut_inside_a_string_value_says_so_before_its_end() {
         let said_cut = |events: &[Event]| {
@@ -1909,7 +1630,6 @@ mod tests {
             assert_eq!(malformed(&streamed).len(), 1, "{call:?} per character");
             assert_eq!(bytes(&streamed), call, "{call:?} per character");
         }
-        // A newline held at the cut, which may have been the template's, rides in the one word.
         let held = finished(&["<function=f>\n<parameter=city>\nPar\n"]);
         assert_eq!(arguments(&held), r#"{"city": "Par"#);
         assert_eq!(
@@ -1917,7 +1637,6 @@ mod tests {
             vec![("\n".to_string(), MalformedReason::UnterminatedRegion)]
         );
         assert_eq!(held.last(), Some(&end("")));
-        // The call's own close makes the arguments whole: no word.
         let closed = closed(&["<function=f>\n<parameter=city>\nParis\n</parameter>\n</function>"]);
         assert_eq!(arguments(&closed), r#"{"city": "Paris"}"#);
         assert!(malformed(&closed).is_empty());
@@ -1925,10 +1644,6 @@ mod tests {
 
     #[test]
     fn a_block_without_a_function_tag_refuses_every_byte_however_the_block_ends() {
-        // A JSON object where tags were expected: its words are text between tags with the space
-        // between them, refused, the newline before them the wrapper, and what is left at the end
-        // never closed, refused as the region the cut never finished, so that a reader releasing
-        // a refused output that made no call takes the whole slice.
         let events = finished(&["\n{\"name\": \"f\"}\n"]);
         assert_eq!(
             malformed(&events),
@@ -1942,7 +1657,6 @@ mod tests {
         assert_eq!(dropped(&events), vec!["\n"]);
         assert_eq!(ends(&events), 0);
         assert_eq!(bytes(&events), "\n{\"name\": \"f\"}\n");
-        // A function tag cut short by the end of the stream.
         let events = finished(&["\n<function=f"]);
         assert_eq!(
             malformed(&events),
@@ -1969,7 +1683,6 @@ mod tests {
         );
         assert_eq!(refused(&events), ["\n"]);
         assert!(closed(&[]).is_empty());
-        // Held bytes at the ending are refused too, with the whitespace before them.
         let events = closed(&["\n<para"]);
         assert_eq!(
             malformed(&events),
@@ -1983,8 +1696,6 @@ mod tests {
         );
         assert_eq!(refused(&events), ["<function=f</fun"]);
         assert_eq!(ends(&events), 0);
-        // `</function>` with no function open closes a call that named none; the block goes on,
-        // and what follows is text between its tags.
         let piece = "\nx</function>rest";
         let (events, taken) = run(&[piece], Placement::OwnLine, Assembler::finish);
         assert_eq!(
@@ -2005,7 +1716,6 @@ mod tests {
         let call = "<function=f>\n<function=g>\n<parameter=limit>\n5\n</parameter>\n</function>";
         let events = finished(&[call]);
         assert_eq!(name_of(&events), Some("f"));
-        // The second tag is refused, so the call gets no close after the pair it read.
         assert_eq!(arguments(&events), r#"{"limit": 5"#);
         assert_eq!(
             malformed(&events),
@@ -2014,8 +1724,6 @@ mod tests {
         assert_eq!(refused(&events), ["<function=g>"]);
         assert_eq!(dropped(&events), vec!["\n", "\n"]);
         assert_eq!(bytes(&events), call);
-        // The block ending inside the second function tag still ends the call, with no close:
-        // the cut tag is refused.
         let events = closed(&["<function=f>\n<parameter=city>\nParis\n</parameter>\n<function=g"]);
         assert_eq!(arguments(&events), r#"{"city": "Paris""#);
         assert_eq!(
@@ -2044,7 +1752,6 @@ mod tests {
         assert_eq!(refused(&events), ["x", "<function=g>", "y"]);
         assert!(dropped(&events).is_empty());
         nothing_empty(&events);
-        // Whitespace outside ASCII counts as the template's too.
         let events = finished(&["<function=f>\u{3000}\u{a0}x</function>"]);
         assert_eq!(dropped(&events), vec!["\u{3000}\u{a0}"]);
         assert_eq!(
@@ -2076,8 +1783,6 @@ mod tests {
     fn a_closing_parameter_tag_between_parameters_is_out_of_place() {
         let call = "<function=f>\n<parameter=limit>\n5\n</parameter>\n</parameter>\n</function>";
         let events = finished(&[call]);
-        // The stray tag is refused and counted, but it carries no member the client could lose,
-        // so the call closes whole; the newline before the tag is the template's.
         assert_eq!(arguments(&events), r#"{"limit": 5}"#);
         assert_eq!(
             malformed(&events),
@@ -2104,10 +1809,6 @@ mod tests {
 
     #[test]
     fn a_value_written_between_the_tags_directly_keeps_every_byte_newlines_included() {
-        // Seed-OSS's and MiMo's templates write `<parameter=KEY>`, the value and `</parameter>`
-        // with no newline of their own, so a newline the value ends with is the value's:
-        // bellwether's swebench call cases, whose patch ends in one, came back a byte short under
-        // the Qwen 3.5 reading (smg-lab #110).
         let call = concat!(
             "<function=f>\n<parameter=city>diff --git a/x b/x\n+line\n</parameter>\n",
             "<parameter=note>  spaced  </parameter>\n<parameter=limit>5\n</parameter>\n",
@@ -2121,7 +1822,6 @@ mod tests {
         assert_eq!(arguments(&events), expected);
         assert_eq!(bytes(&events), call);
         assert!(malformed(&events).is_empty());
-        // The same at every two-way cut: no newline is held back, since none is the template's.
         for cut in 1..call.len() {
             let (events, taken) = run(
                 &[&call[..cut], &call[cut..]],
@@ -2133,9 +1833,6 @@ mod tests {
             assert_eq!(taken.iter().sum::<usize>(), call.len(), "cut at {cut}");
             nothing_empty(&events);
         }
-        // A value of one newline is one newline, of two is two, of nothing is nothing, and a
-        // newline at the start is the value's too; under the own-line placement the same values
-        // stand between the template's two newlines.
         for (value, json) in [
             ("\n", r#""\n""#),
             ("\n\n", r#""\n\n""#),
@@ -2160,7 +1857,6 @@ mod tests {
         }
     }
 
-    /// Feeds the pieces at `placement`, then the stream's stop under a table with no stop row.
     fn stopped<'p>(pieces: &[&'p str], placement: Placement) -> Vec<Event<'p>> {
         let declared = declared();
         let mut assembler = Assembler::new(0, ids(), placement);
@@ -2174,9 +1870,6 @@ mod tests {
 
     #[test]
     fn the_stop_closes_a_string_a_byte_of_which_went_out_and_leaves_one_without_open() {
-        // The model's own end of output inside a streamed string: the string and the object
-        // close, the newline held as the template's framing is the quote's source, and the one
-        // word of no bytes says the stop closed them; under both placements.
         for (placement, output, source) in [
             (
                 Placement::OwnLine,
@@ -2201,9 +1894,6 @@ mod tests {
             );
             assert_eq!(bytes(&events), output, "{placement:?}");
         }
-        // The opening fragment went out with the parameter tag, no byte of the value followed:
-        // nothing is made up for a value the model never wrote, so the string is left open and
-        // the one word says the arguments are no whole value, as the block's end leaves it.
         for (placement, output) in [
             (Placement::OwnLine, "<function=f>\n<parameter=city>\n"),
             (Placement::OwnLine, "<function=f>\n<parameter=city>"),
@@ -2229,15 +1919,6 @@ mod tests {
         }
     }
 
-    /// A refused run inside a call that read a parameter before it and one after it, under both
-    /// placements: the members stand as the call's fragments, and nothing is made up for the
-    /// call's close at `</function>`, so the arguments are a strict JSON prefix and no whole
-    /// value (what the fragments promise until a call's own end says it is whole: a client that
-    /// reads them as JSON is told the call failed, where it read a closed object with the word
-    /// missing before); the word is counted and never content; the template's whitespace before
-    /// the word and before the close leaves as wrapping; whole and at every cut. A call the
-    /// syntax read whole still closes its object, and the block's next call starts clean after a
-    /// refused one.
     #[test]
     fn a_call_the_syntax_refused_bytes_inside_keeps_its_members_and_gets_no_close() {
         for (placement, call, wrapping) in [
@@ -2280,7 +1961,6 @@ mod tests {
                     serde_json::from_str::<Value>(&written).is_err(),
                     "{placement:?} {pieces:?}: {written:?} reads as a whole value"
                 );
-                // A cut inside the word splits its report in two; every report is of no bytes.
                 let reported = malformed(&events);
                 assert!(
                     !reported.is_empty()
@@ -2312,7 +1992,6 @@ mod tests {
             );
             assert!(malformed(&events).is_empty(), "{placement:?}");
         }
-        // The block's next call is a whole call of its own.
         let block = concat!(
             "<function=f>\njunk\n</function>\n",
             "<function=f>\n<parameter=limit>\n5\n</parameter>\n</function>"
@@ -2324,10 +2003,6 @@ mod tests {
         assert_eq!(bytes(&events), block);
     }
 
-    /// The stop inside a value held for its close, after a word the syntax refused, or inside a
-    /// tag the end cut short after the last value: what is held is refused, and no close is made
-    /// up for a call the syntax refused bytes in, so the stop announces none (its one word would
-    /// say a close followed that does not); a call read whole announces its close as before.
     #[test]
     fn the_stop_announces_no_close_for_a_call_the_syntax_refused_bytes_in() {
         for output in [

@@ -26,17 +26,14 @@ async fn visible_response(
         .filter(|stored| stored.is_visible_to(tenant)))
 }
 
-/// Match the models list error code and name the offending parameter first in the message.
 const INVALID_QUERY_PARAMETER: &str = "invalid_query_parameter";
 
 fn invalid_query_parameter(message: String) -> Response {
     error::bad_request(INVALID_QUERY_PARAMETER, message)
 }
 
-/// Validate `include` as on conversation items. Valid values change nothing because the stored
-/// object already contains everything the gateway kept. Ignore unknown parameters.
-/// Omit `stream` or send `false`. Reject `true` because there is no stored event stream
-/// and a stream client cannot read the single JSON object.
+/// Reject `stream=true` because there is no stored event stream and a stream client cannot read the
+/// single JSON object.
 pub fn parse_response_read_query(query: Option<&str>) -> Result<(), Response> {
     parse_item_include_query(query)?;
     let streams = url::form_urlencoded::parse(query.unwrap_or("").as_bytes())
@@ -61,10 +58,7 @@ pub fn parse_response_read_query(query: Option<&str>) -> Result<(), Response> {
     Ok(())
 }
 
-/// `GET /v1/responses/{id}/input_items` accepts `limit` (1–100, default 20) and `order`
-/// (`asc` for request order, `desc` by default). Start after the `after` id in that order.
-/// An unknown id starts at the first item, as on conversation item lists.
-/// Validate `include` as in [`parse_response_read_query`] and ignore unknown parameters.
+/// An unknown `after` id starts at the first item, as on conversation item lists.
 #[derive(Debug)]
 pub struct InputItemsQuery {
     limit: usize,
@@ -76,7 +70,8 @@ impl InputItemsQuery {
     pub const DEFAULT_LIMIT: usize = 20;
     pub const MAX_LIMIT: usize = 100;
 
-    /// An absent or empty query uses the defaults. Errors identify the invalid parameter.
+    /// The paging `query` asks for, defaults where it says nothing; an error response for a bad
+    /// `limit`, `order` or `include`.
     pub fn parse(query: Option<&str>) -> Result<Self, Response> {
         parse_item_include_query(query)?;
         let mut parsed = Self {
@@ -132,7 +127,7 @@ impl InputItemsQuery {
     }
 }
 
-/// `GET /v1/responses/{id}` for `tenant` under [`parse_response_read_query`].
+/// Answers `GET /v1/responses/{id}` with the stored response when `tenant` may see it, else 404.
 pub async fn get_response(
     response_storage: &Arc<dyn ResponseStorage>,
     tenant: Option<&str>,
@@ -153,7 +148,8 @@ pub async fn get_response(
     }
 }
 
-/// `DELETE /v1/responses/{id}` for a caller of `tenant`.
+/// Answers `DELETE /v1/responses/{id}`, deleting the stored response when `tenant` may see it,
+/// else 404.
 pub async fn delete_response(
     response_storage: &Arc<dyn ResponseStorage>,
     tenant: Option<&str>,

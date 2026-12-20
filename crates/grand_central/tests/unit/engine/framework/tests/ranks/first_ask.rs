@@ -1,11 +1,6 @@
-//! [`Scratch::first_alone`] marks a caller that reads only the first target. An eligible
-//! rank can then use a front even below [`RANK_FROM`]. If the ranks' tie band fits their
-//! room, a singleton front bypasses later stages and the picker.
-
 use super::*;
 use crate::engine::AffinityHolder;
 
-/// Model a first ask with no reader for the trace's best rows and all rows reported.
 fn first_asked(engine: &Engine, facts: &RequestFacts<'_>, pool: &[Candidate]) -> Decision {
     let mut scratch = Scratch::new();
     scratch.unread(true);
@@ -17,12 +12,10 @@ fn first_asked(engine: &Engine, facts: &RequestFacts<'_>, pool: &[Candidate]) ->
     engine.decide(facts, &said, pool, &Constraints::default(), &mut scratch)
 }
 
-/// Unlike [`ranked_pool`], this leaves small pools below [`RANK_FROM`].
 fn small_pool(rows: u32) -> Vec<Candidate> {
     (0..rows).map(|at| candidate(at, 0)).collect()
 }
 
-/// The probe records the last rows it saw and favors later positions.
 fn probe(handed: &Arc<Mutex<Vec<u32>>>) -> WeightedScorer {
     WeightedScorer {
         scorer: Box::new(Asked(Arc::clone(handed))),
@@ -30,7 +23,6 @@ fn probe(handed: &Arc<Mutex<Vec<u32>>>) -> WeightedScorer {
     }
 }
 
-/// Like the warm-up slice on host-named rows, this rank gives scores without a front count.
 #[derive(Debug)]
 struct Silent(Vec<f32>);
 
@@ -59,8 +51,6 @@ impl Scorer for Silent {
     }
 }
 
-/// Here a first ask takes just the ceiling rows if one to four of the eight reach it.
-/// Otherwise it returns the same four targets as the whole pass.
 #[test]
 fn a_first_ask_is_named_the_rows_a_rank_left_in_front_however_few() {
     let handed = Arc::new(Mutex::new(Vec::new()));
@@ -98,8 +88,6 @@ fn a_first_ask_is_named_the_rows_a_rank_left_in_front_however_few() {
     assert_eq!(four, vec![7, 6, 5, 4]);
 }
 
-/// Only a first ask infers the front here, both below and at the rank threshold.
-/// A score strictly between 0.5 and 1.0 prevents that inference.
 #[test]
 fn a_rank_that_says_nothing_has_its_word_read_off_its_scores_on_a_first_ask() {
     let handed = Arc::new(Mutex::new(Vec::new()));
@@ -142,8 +130,6 @@ fn a_rank_that_says_nothing_has_its_word_read_off_its_scores_on_a_first_ask() {
     assert_eq!(first.len(), 4);
 }
 
-/// Leaving the trace's best rows unread is insufficient. Here the host must also mark
-/// all rows as reported and the picker must allow a front.
 #[test]
 fn the_first_asks_front_stands_under_the_ranked_passs_own_conditions() {
     let handed = Arc::new(Mutex::new(Vec::new()));
@@ -192,7 +178,6 @@ fn the_first_asks_front_stands_under_the_ranked_passs_own_conditions() {
     assert_eq!(decided(&lowest, &reports, true), (vec![3, 7, 0, 1], every));
 }
 
-/// This rank cannot form a front unless the later stage declares it can score one.
 #[test]
 fn a_stage_that_answers_for_no_front_is_asked_of_every_row_on_a_first_ask() {
     let handed = Arc::new(Mutex::new(Vec::new()));
@@ -211,7 +196,6 @@ fn a_stage_that_answers_for_no_front_is_asked_of_every_row_on_a_first_ask() {
     assert_eq!(first, positions(&reported(&engine, &request(7), &pool)));
 }
 
-/// Each pick models a stateful picker advancing its cursor.
 #[derive(Debug)]
 struct Counting(Arc<Mutex<u32>>);
 
@@ -240,13 +224,10 @@ impl Picker for Counting {
     }
 }
 
-/// Skipping a later front-wise stage also skips its chance to request a whole pass
-/// or widen the tie band enough to allow a draw.
 #[test]
 fn one_row_in_front_of_a_first_ask_is_asked_of_no_stage_and_no_picker() {
     let pool = small_pool(8);
     let levels = [0.5, 0.5, 1.0, 0.0, 0.5, 0.5, 0.5, 0.0];
-    // `Wholly` would request a retry for fewer than eight rows.
     let asks = Arc::new(Mutex::new(Vec::new()));
     let picks = Arc::new(Mutex::new(0));
     let whole = WeightedScorer {
@@ -292,7 +273,6 @@ fn one_row_in_front_of_a_first_ask_is_asked_of_no_stage_and_no_picker() {
     assert_eq!(by_sum, [2, 4], "the whole pass's draw");
 }
 
-/// The request supplies overlaps in blocks. The default `Single` role uses the default drain rate.
 fn reporting_pool(in_flight: &[u32; 8]) -> Vec<Candidate> {
     (0..8u32)
         .map(|at| {
@@ -307,7 +287,6 @@ fn reporting_pool(in_flight: &[u32; 8]) -> Vec<Candidate> {
         .collect()
 }
 
-/// With no holder or the only holder over its spill gate, the first ask has no front here.
 #[test]
 fn one_holder_under_its_gate_is_the_first_asks_one_target() {
     let engine = preset("cache_aware");
@@ -340,7 +319,6 @@ fn one_holder_under_its_gate_is_the_first_asks_one_target() {
     }
 }
 
-/// Only a preset that can form a front by rank can enable first asks in the host.
 #[test]
 fn of_the_presets_cache_aware_alone_fronts_by_rank() {
     for name in crate::document::PRESETS {
@@ -352,8 +330,6 @@ fn of_the_presets_cache_aware_alone_fronts_by_rank() {
     }
 }
 
-/// The warm-up slice leaves the front implicit for a tree match. The holders' stage
-/// reports the lone holder explicitly.
 #[test]
 fn a_holder_a_trees_match_named_is_the_first_asks_one_target() {
     let engine = preset("cache_aware");
@@ -381,8 +357,6 @@ fn a_holder_a_trees_match_named_is_the_first_asks_one_target() {
     }
 }
 
-/// For these named rows the holders' stage reports counts below four and stays silent
-/// at four. The all-target call gives the probe every row below and at the rank threshold.
 #[test]
 fn a_caller_of_every_target_is_asked_of_every_row_behind_named_holders() {
     use crate::{
@@ -445,11 +419,8 @@ fn a_caller_of_every_target_is_asked_of_every_row_behind_named_holders() {
     }
 }
 
-/// The holders' rates differ by one token per second, about 2.56 µs of wait, outside the
-/// 1 µs tie. Scaling across more than 100 s of work rounds both sums to the same value.
 #[test]
 fn two_holders_are_ordered_by_the_first_ask_where_the_whole_pass_draws() {
-    // Scoring only the two holders preserves the difference even below the rank threshold.
     let engine = preset("cache_aware");
     let pool: Vec<Candidate> = (0..8u32)
         .map(|at| {
@@ -485,12 +456,8 @@ fn two_holders_are_ordered_by_the_first_ask_where_the_whole_pass_draws() {
     assert_eq!(by_sum, [vec![0, 1], vec![1, 0]]);
 }
 
-/// The holder waits 0.25 µs and the others are idle. Unequal waits within the 1 µs tie
-/// still affect scores. Here the band spans the full load share and can let any row win.
 #[test]
 fn a_holder_of_the_longest_wait_within_the_loads_tie_is_named_by_the_first_ask() {
-    // The gateway also picks the sole holder here. It compares waits only among
-    // holders under their spill gate.
     let engine = preset("cache_aware");
     let pool: Vec<Candidate> = (0..8u32)
         .map(|at| {
@@ -524,12 +491,9 @@ fn a_holder_of_the_longest_wait_within_the_loads_tie_is_named_by_the_first_ask()
     assert_eq!(by_sum, [0, 1, 2, 3, 4, 5, 6, 7], "the whole pass's draw");
 }
 
-/// A warm-up diversion cannot form a front because the following holders' rank needs
-/// all rows. Both engines must divert on the same turns.
 #[test]
 fn a_diverted_hit_is_answered_as_the_whole_pass_answers_it() {
     let (asked_first, asked_whole) = (preset("cache_aware"), preset("cache_aware"));
-    // The first row holds 24 of 32 blocks. The idle last row has an empty index.
     let pool = reporting_pool(&[2, 0, 0, 0, 0, 0, 0, 0]);
     let column: Vec<AffinityFacts> = (0..8u32)
         .map(|at| AffinityFacts {

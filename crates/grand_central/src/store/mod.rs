@@ -1,26 +1,5 @@
-//! [`MemoryStore`] holds membership, health and leases for the controller.
-//! Writers publish a [`StoreSnapshot`] by pointer swap. Decisions read the world and
-//! its engine in one load, without reading the tables. The snapshot holds gateway
-//! vetoes and, in controller builds, member ids. Only applying a spec replaces the
-//! generation ([`MemoryStore::apply`]).
-//!
-//! Hosts read and write rows through the worker object holder or apply a decided
-//! change via [`MemoryStore::follow`]. The holder can read back the reported status
-//! via `MemoryStore::told_status`. Worker facts and status stay out of the snapshot.
-//! The worker host owns the KV event index, lanes and cursors.
-//!
-//! - Writes that may race replacement at the same key must name the revision read.
-//!   Stale writes are refused, so status changes and probe completions cannot
-//!   update a successor.
-//! - Once per replica, hosts use [`MemoryStore::counted_by`] to supply the worker count
-//!   reader used when a lease books a worker. Neither this call nor [`MemoryStore::epoch`]
-//!   reads or writes rows. Decisions call neither.
-//! - Lease release is idempotent. The store uses the host's `Instant`. For these instants,
-//!   only durations cross the wire. The relay or session stream converts record ages
-//!   and deadline offsets at the boundary.
-//! - Leases carry the issuing leader's term. A term above the store's fails the term
-//!   check (`FAILED_PRECONDITION`). Earlier terms pass, allowing recovery from
-//!   gateway `Hello` pages after failover. Credits are rebuilt from `Hello`, never replicated.
+//! [`MemoryStore`] holds membership, health and leases for the controller; writers publish a
+//! [`StoreSnapshot`] by pointer swap.
 
 pub(crate) mod applied;
 pub(crate) mod encoding;
@@ -57,7 +36,6 @@ pub use workers::{
 };
 
 /// Fingerprint of the authenticated session subject, never a message field.
-/// Keys leases, vetoes and completed reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[expect(clippy::exhaustive_structs, reason = "its one value is the record")]
 pub struct GatewayId(pub u64);
@@ -67,7 +45,7 @@ impl GatewayId {
     pub const LOCAL: Self = Self(0);
 }
 
-/// The store accepts only generations above the standing one.
+/// The refusal of a generation that is not above the store's standing generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("generation {offered} is not above the standing generation {standing}")]
 #[expect(clippy::exhaustive_structs, reason = "its two numbers are the record")]

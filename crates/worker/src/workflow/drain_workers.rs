@@ -1,13 +1,3 @@
-//! Mark Ready workers and wait for drained workers before removal.
-//!
-//! Marking a worker `Draining` keeps policies from selecting it. The wait uses the longest settle
-//! window among the workers marked or already draining. Workers in other states can go straight
-//! to removal.
-//!
-//! A pinned removal (`WorkerRemovalRequest::expected_revisions`) reads its pins again here: a
-//! worker whose pin moved since the selection is a different incarnation and leaves the job, so
-//! the steps after this one touch nothing of it.
-
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -27,11 +17,8 @@ use crate::{
 /// What a removal's pins make of the worker at a URL in the live registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pin {
-    /// The registry holds no worker there.
     Absent,
-    /// The id is missing from the supplied pins, so the worker is left alone.
     LeftAlone,
-    /// The id and the revision to check, either pinned or read from the registry.
     Held { id: WorkerId, revision: u64 },
 }
 
@@ -66,11 +53,11 @@ pub fn pin<G: Generation>(
     }
 }
 
-/// Step that transitions Ready workers to `Draining` and waits for the
-/// resolved drain settle window before downstream steps remove them.
+/// Moves the job's `Ready` workers to `Draining` and waits out their drain settle window before
+/// later steps remove them.
 pub struct DrainWorkersStep;
 
-/// Waits for the settle windows of the workers the host's drain marked.
+/// Waits out the longest drain settle window among the workers the job marked drained.
 pub struct SettleDrainedWorkersStep;
 
 async fn settle_drained_workers(workers: &[Arc<dyn Worker>]) {
@@ -122,9 +109,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
 
         let registry = host.worker_registry();
         let pins = context.data.config.expected_revisions.as_ref();
-        // The workers that stay the job's. A worker whose pin moved since the
-        // selection (replaced under its id, or a registration under its URL)
-        // is left out, and the job's lists are rewritten without it below.
         let mut kept: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_remove.len());
 
         for snapshot in &workers_to_remove {
@@ -149,9 +133,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
                 }
                 Pin::Held { id, revision } => (id, revision),
             };
-            // Check Ready under the same lock as the write so a probe's
-            // demotion stands. Keep the worker from inside the lock so the
-            // settle uses the settings of the worker being settled.
+            // Check Ready under the same lock as the write so a probe's demotion stands.
             let drained = registry.apply_if_revision(&worker_id, revision, |worker| {
                 let status = worker.status();
                 (
@@ -161,19 +143,15 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
             });
             match drained {
                 Some(((worker, draining), transition)) => {
-                    // Another removal may already be settling this worker.
-                    // Waiting here keeps this job from removing it inside
-                    // that removal's drain window.
+                    // Another removal may already be settling this worker; waiting keeps this job
+                    // from removing it inside that removal's drain window.
                     if transition.is_some() || draining {
                         context.data.drained_workers.push(worker);
                     }
                     kept.push(Arc::clone(snapshot));
                 }
-                // A revision pin that no longer holds: the worker under the
-                // id is a replacement, which the job leaves alone (the next
-                // pass re-evaluates it). A worker gone altogether stays the
-                // job's, as a worker gone under any other pin does: the
-                // registry step finds nothing and the policy step prunes it.
+                // A revision the request pinned that no longer holds means a replacement, which the
+                // job leaves alone; otherwise the worker stays the job's.
                 None => match (
                     pins.and_then(|pins| pins.get(worker_id.as_str()).copied().flatten()),
                     registry.get(&worker_id),
@@ -341,7 +319,6 @@ mod tests {
         )]
         let step_handle = tokio::spawn(async move { DrainWorkersStep.execute(&mut ctx).await });
 
-        // Yield so the step starts and reaches the sleep.
         tokio::task::yield_now().await;
         assert_eq!(worker.status(), WorkerStatus::Draining);
 
@@ -369,7 +346,6 @@ mod tests {
         assert_eq!(w1.status(), WorkerStatus::Draining);
         assert_eq!(w2.status(), WorkerStatus::Draining);
 
-        // After 3s: still sleeping (max=7s).
         tokio::time::advance(Duration::from_secs(3)).await;
         tokio::task::yield_now().await;
         assert!(!step_handle.is_finished(), "step should still be in sleep");
@@ -432,15 +408,11 @@ mod tests {
         assert!(Arc::ptr_eq(retained, &drained));
     }
 
-    /// Status and revision come from the live registry, not the snapshot of
-    /// `find_workers_to_remove`: a worker that became Ready since the snapshot is still drained.
     #[tokio::test(start_paused = true)]
     async fn test_drain_workers_step_uses_live_registry_status_not_snapshot() {
         let worker = build_worker("http://w-live:8080", 5, WorkerStatus::Pending);
         let host = make_host(&[Arc::clone(&worker)]);
-        // The snapshot was taken while Pending; the step must not trust it.
         let snapshot = vec![Arc::clone(&worker)];
-        // The live state flips to Ready before the step runs (a probe succeeded in between).
         worker.set_status(WorkerStatus::Ready);
 
         let mut ctx = make_context(Arc::clone(&host), snapshot);
@@ -479,8 +451,6 @@ mod tests {
         assert_eq!(worker.status(), WorkerStatus::Draining);
     }
 
-    /// The Ready check and the write are one step under the worker's mutation lock, so a probe's
-    /// demotion between them is not written over: the worker stays NotReady, nothing is drained.
     #[tokio::test]
     async fn test_drain_workers_step_keeps_a_demotion_written_between_its_read_and_its_write() {
         use crate::registry::event::WorkerEvent;
@@ -540,8 +510,6 @@ mod tests {
         );
     }
 
-    /// The context of a pinned removal: the request's pins beside the workers
-    /// the selection found.
     fn make_pinned_context(
         host: Arc<RegistryHost>,
         workers: Vec<Arc<dyn Worker>>,
@@ -552,8 +520,6 @@ mod tests {
         ctx
     }
 
-    /// The pin is read again at the drain: a worker replaced under its id since (its revision
-    /// moved) is a different incarnation, which the step neither drains nor keeps in the job.
     #[tokio::test(start_paused = true)]
     async fn a_worker_replaced_after_the_selection_is_left_out_of_a_pinned_removal() {
         let url = "http://w1:8080";
@@ -607,9 +573,6 @@ mod tests {
         );
     }
 
-    /// A replacement written between the drain's read of its pin and its write lands first under
-    /// the worker's lock (the registry's seam hook): the pin no longer holds, so the step writes
-    /// nothing and leaves the replacement out of the job.
     #[tokio::test]
     async fn a_replacement_written_between_the_drains_read_and_its_write_is_left_out() {
         let url = "http://w1:8080";
@@ -653,8 +616,6 @@ mod tests {
         );
     }
 
-    /// A registration under the URL since the selection (the worker found left the registry) is not
-    /// in a pinned removal's map: the step leaves it alone and out of the job.
     #[tokio::test(start_paused = true)]
     async fn a_registration_under_the_url_since_the_selection_is_left_out_of_a_pinned_removal() {
         let url = "http://w1:8080";
@@ -692,8 +653,6 @@ mod tests {
         );
     }
 
-    /// An id pinned at no revision (a `DELETE`'s pin) is drained as it stands: a worker rebuilt
-    /// under the id since the selection is the one the `DELETE` named, so it stays in the job.
     #[tokio::test(start_paused = true)]
     async fn a_worker_pinned_at_no_revision_is_drained_as_it_stands() {
         let url = "http://w1:8080";
@@ -738,13 +697,8 @@ mod tests {
         );
     }
 
-    /// Two removals of one worker, queued under two keys: the second finds it `Draining` under the
-    /// first and waits its window too, in either order, so it is not removed before that window
-    /// ends.
     #[tokio::test(start_paused = true)]
     async fn a_second_removal_waits_for_a_worker_the_first_is_draining() {
-        // A discovery pass pins the revision it saw; a `DELETE` pins the id
-        // at no revision.
         for (first_pinned, second_pinned) in [(false, true), (true, false)] {
             let worker = build_worker("http://w1:8080", 20, WorkerStatus::Ready);
             let host = make_host(&[Arc::clone(&worker)]);

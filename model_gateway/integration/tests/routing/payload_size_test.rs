@@ -1,7 +1,3 @@
-//! Payload size integration tests
-//!
-//! Tests for request payload size limits and handling.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -20,7 +16,6 @@ use crate::common::{
 mod payload_size_tests {
     use super::*;
 
-    /// Test that small payloads are handled correctly
     #[tokio::test]
     async fn test_small_payload() {
         let mut config = RouterConfig::builder()
@@ -73,7 +68,6 @@ mod payload_size_tests {
         ctx.shutdown().await;
     }
 
-    /// Test that payloads within limit are accepted
     #[tokio::test]
     async fn test_payload_within_limit() {
         let mut config = RouterConfig::builder()
@@ -104,7 +98,6 @@ mod payload_size_tests {
 
         let app = ctx.create_app();
 
-        // Create a ~100KB payload (well within 1MB limit)
         let large_text = "x".repeat(100 * 1024);
         let payload = json!({
             "text": large_text,
@@ -128,7 +121,6 @@ mod payload_size_tests {
         ctx.shutdown().await;
     }
 
-    /// Test that payloads exceeding limit are rejected
     #[tokio::test]
     async fn test_payload_exceeds_limit() {
         let mut config = RouterConfig::builder()
@@ -159,7 +151,6 @@ mod payload_size_tests {
 
         let app = ctx.create_app();
 
-        // Create a payload larger than 1KB limit
         let large_text = "x".repeat(2048);
         let payload = json!({
             "text": large_text,
@@ -174,7 +165,6 @@ mod payload_size_tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Should be rejected with 413 Payload Too Large or similar
         assert!(
             resp.status() == StatusCode::PAYLOAD_TOO_LARGE
                 || resp.status() == StatusCode::BAD_REQUEST,
@@ -185,10 +175,8 @@ mod payload_size_tests {
         ctx.shutdown().await;
     }
 
-    /// Test edge case: payload exactly at limit
     #[tokio::test]
     async fn test_payload_at_exact_limit() {
-        // Use a more reasonable limit for this test
         let limit_bytes = 10 * 1024; // 10KB limit
 
         let mut config = RouterConfig::builder()
@@ -219,7 +207,6 @@ mod payload_size_tests {
 
         let app = ctx.create_app();
 
-        // Create a payload slightly under the limit (accounting for JSON overhead)
         let text_size = limit_bytes - 100; // Leave room for JSON structure
         let text = "x".repeat(text_size);
         let payload = json!({
@@ -235,7 +222,6 @@ mod payload_size_tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Payload at/near limit should be accepted
         assert!(
             resp.status() == StatusCode::OK || resp.status() == StatusCode::PAYLOAD_TOO_LARGE,
             "Payload at limit boundary, got status {}",
@@ -245,7 +231,6 @@ mod payload_size_tests {
         ctx.shutdown().await;
     }
 
-    /// Test default payload size limit (256MB)
     #[tokio::test]
     async fn test_default_payload_limit() {
         let mut config = RouterConfig::builder()
@@ -276,7 +261,6 @@ mod payload_size_tests {
 
         let app = ctx.create_app();
 
-        // Create a 1MB payload (well within 256MB)
         let large_text = "x".repeat(1024 * 1024);
         let payload = json!({
             "text": large_text,

@@ -1,5 +1,3 @@
-//! The metadata step's cases.
-
 use std::sync::Arc;
 
 use wfaas::WorkflowInstanceId;
@@ -31,8 +29,6 @@ fn local_context(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// An HTTP worker's labels are read with the host's worker client. With no
-/// runtime detected the read takes the default's, and settles no runtime.
 #[tokio::test]
 async fn an_http_workers_labels_are_read_with_the_hosts_client() {
     let base = serve_json_routes(vec![(
@@ -68,8 +64,6 @@ async fn an_http_workers_labels_are_read_with_the_hosts_client() {
     assert_eq!(ctx.data.detected_runtime_type, None);
 }
 
-/// A gRPC worker's labels are read through the host's connector, as the
-/// runtime the detection settled.
 #[tokio::test]
 async fn a_grpc_workers_labels_are_read_through_the_hosts_connector() {
     let runtime = DEFAULT_RUNTIME;
@@ -107,7 +101,6 @@ async fn a_grpc_workers_labels_are_read_through_the_hosts_connector() {
     );
 }
 
-/// A read that fails leaves the labels empty and does not fail the step.
 #[tokio::test]
 async fn a_read_that_fails_leaves_no_labels_and_passes() {
     let mut ctx = local_context(
@@ -126,8 +119,6 @@ async fn a_read_that_fails_leaves_no_labels_and_passes() {
     assert!(ctx.data.discovered_labels.is_empty());
 }
 
-/// Nothing is read for a ZMQ worker: what its host wrote stays. A worker
-/// that is not local is skipped.
 #[tokio::test]
 async fn a_zmq_worker_is_left_to_its_host() {
     let mut ctx = local_context(

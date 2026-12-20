@@ -22,16 +22,11 @@ fn at(n: u64) -> BlockRef {
     }
 }
 
-/// Random inserts, replacements, single and batched removals (present and absent keys), and
-/// batched runs of inserts against a hash map model; the table must agree after every step
-/// and at the end, entry for entry.
 #[test]
 fn matches_a_hash_map_under_random_operations() {
     let mut rng = Rng(20261005);
     let mut table = ChainBlockMap::default();
     let mut model: FxHashMap<SequenceHash, BlockRef> = FxHashMap::default();
-    // Keys from a small universe so the same ones come back after removal and probe runs
-    // overlap; a few structured keys (multiples of a power of two) stress the home hash.
     let key = |r: &mut Rng| {
         let n = r.next() % 6000;
         SequenceHash(if n.is_multiple_of(7) {
@@ -96,8 +91,6 @@ fn matches_a_hash_map_under_random_operations() {
     assert_eq!(drained, model);
 }
 
-/// Probe lengths at the load the table runs at: how many slots a hit walks and how many an
-/// insert walks to its empty slot, for uniform keys at just under three quarters full.
 #[test]
 fn probe_lengths_at_three_quarters_load() {
     let mut rng = Rng(7);
@@ -128,7 +121,6 @@ fn probe_lengths_at_three_quarters_load() {
     let tail = |h: &[usize; 65], d: usize| {
         h[d..].iter().sum::<usize>() as f64 / h.iter().sum::<usize>() as f64
     };
-    // Measured on this layout: hits 1.37 slots, inserts 6.16 with 11% past 16 slots.
     assert!(
         mean(&hit) < 4.0,
         "hit probe mean {:.2} (>4: {:.1}%, >16: {:.2}%)",
@@ -161,10 +153,6 @@ fn empty_map_answers_without_slots() {
     assert_eq!(table.len(), 1);
 }
 
-/// Keys whose product with the multiplier of the unkeyed home slot is small share every top bit
-/// of that product, so they would share one home slot at every table size. Under each of a
-/// fixed set of map words the keyed mix spreads them over the table, and every one stays
-/// findable.
 #[test]
 fn a_home_slot_does_not_follow_from_the_key_alone() {
     let inv = keyed::cases::inverse(0x9E37_79B9_7F4A_7C15);
@@ -188,5 +176,39 @@ fn a_home_slot_does_not_follow_from_the_key_alone() {
         for (index, &key) in keys.iter().enumerate() {
             assert_eq!(map.get(SequenceHash(key)), Some(at(index as u64)));
         }
+    }
+}
+
+/// Under each of a fixed set of map words, after inserts that grow the table and removals that
+/// shift it, `iter` gives back the keys that are left, each with its place, and `places` gives
+/// the same places in the same order.
+#[test]
+fn iter_gives_back_the_keys_and_places_their_places() {
+    for word in keyed::cases::words(16) {
+        let mut rng = Rng(word | 1);
+        let mut map = ChainBlockMap {
+            key_xor: word,
+            ..ChainBlockMap::default()
+        };
+        let mut model: FxHashMap<SequenceHash, BlockRef> = FxHashMap::default();
+        let keys: Vec<SequenceHash> = [0, 1, u64::MAX, word]
+            .into_iter()
+            .chain((0..600).map(|_| rng.next()))
+            .map(SequenceHash)
+            .collect();
+        for (index, &key) in keys.iter().enumerate() {
+            assert_eq!(
+                map.insert(key, at(index as u64)),
+                model.insert(key, at(index as u64))
+            );
+        }
+        for key in keys.iter().skip(1).step_by(3) {
+            assert_eq!(map.remove(*key), model.remove(key));
+        }
+        let seen: Vec<(SequenceHash, BlockRef)> = map.iter().collect();
+        assert_eq!(seen.len(), model.len());
+        let places: Vec<BlockRef> = seen.iter().map(|&(_, place)| place).collect();
+        assert_eq!(map.places().collect::<Vec<_>>(), places);
+        assert_eq!(seen.into_iter().collect::<FxHashMap<_, _>>(), model);
     }
 }

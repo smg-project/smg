@@ -1,5 +1,3 @@
-//! Checks of membership steps (`join`, `leave`, `restart`, `replace`, `kill`) and `joins: later`.
-
 use std::collections::BTreeSet;
 
 use anyhow::{ensure, Context, Result};
@@ -9,6 +7,13 @@ use super::{
     REQUEST_NUMBER,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replica {
+    Running,
+    Frozen,
+    Killed,
+}
+
 pub(super) struct Tracker<'a> {
     later: BTreeSet<&'a str>,
     started: BTreeSet<&'a str>,
@@ -16,6 +21,7 @@ pub(super) struct Tracker<'a> {
     alive: BTreeSet<&'a str>,
     gateways: &'a [String],
     leader: Option<&'a str>,
+    replica: Replica,
 }
 
 impl<'a> Tracker<'a> {
@@ -26,6 +32,11 @@ impl<'a> Tracker<'a> {
         let mut alive = BTreeSet::new();
         for worker in &cell.workers {
             let name = worker.name.as_str();
+            // A step that names a process reaches the replica of that name first.
+            ensure!(
+                cell.leader() != Some(name),
+                "a worker and the controller replica are both named `{name}`"
+            );
             if worker.starts_later() {
                 later.insert(name);
             } else {
@@ -45,7 +56,32 @@ impl<'a> Tracker<'a> {
             alive,
             gateways,
             leader: cell.leader(),
+            replica: Replica::Running,
         })
+    }
+
+    pub(super) fn freeze_or_wake(
+        &mut self,
+        step: &Step,
+        name: &str,
+        known: &impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
+        let (from, to, refused) = match step {
+            Step::Pause(_) => (Replica::Running, Replica::Frozen, "not running"),
+            _ => (Replica::Frozen, Replica::Running, "not frozen"),
+        };
+        if self.leader == Some(name) {
+            ensure!(
+                self.replica == from,
+                "the controller replica `{name}` is {refused}"
+            );
+            self.replica = to;
+            return Ok(());
+        }
+        let word = format!("`{}`", step.word());
+        self.refuse_non_worker(&word, name)?;
+        known(name)?;
+        Err(not_supported_yet(&format!("{word} of a worker")))
     }
 
     pub(super) fn join(
@@ -85,6 +121,10 @@ impl<'a> Tracker<'a> {
         name: &'a str,
         known: &impl Fn(&str) -> Result<()>,
     ) -> Result<()> {
+        if self.leader == Some(name) {
+            self.replica = Replica::Running;
+            return Ok(());
+        }
         self.refuse_non_worker("`restart`", name)?;
         known(name)?;
         ensure!(
@@ -118,6 +158,14 @@ impl<'a> Tracker<'a> {
         let Kill::Process(name) = kill else {
             return Err(not_supported_yet("`kill` at a lease point"));
         };
+        if self.leader == Some(name.as_str()) {
+            ensure!(
+                self.replica != Replica::Killed,
+                "the controller replica `{name}` is already stopped"
+            );
+            self.replica = Replica::Killed;
+            return Ok(());
+        }
         self.refuse_non_worker("`kill`", name)?;
         known(name)?;
         ensure!(
@@ -154,6 +202,11 @@ impl<'a> Tracker<'a> {
                     );
                 }
                 Condition::Metric(metric) => {
+                    let of = metric.of.as_ref().and_then(Option::as_deref);
+                    ensure!(
+                        of.is_none() || of != self.leader || self.replica == Replica::Running,
+                        "the controller replica is not running: its page cannot be read"
+                    );
                     metric.check(
                         &|text, of_req| self.require_placeholders(text, of_req),
                         &|_| Ok(()),
@@ -162,12 +215,23 @@ impl<'a> Tracker<'a> {
                 _ => {}
             },
             Step::StateLoad(state) => self.require_running(&state.worker)?,
+            Step::Health(health) => self.require_running(&health.worker)?,
+            // Under a controller the gateways hear of a worker from the controller alone.
+            Step::Join(_) | Step::Leave(_) | Step::Replace(_) | Step::Restart(_) => ensure!(
+                self.replica == Replica::Running,
+                "the controller replica is not running: no gateway learns of a worker's change \
+                 until it runs"
+            ),
             _ => {}
         }
         Ok(())
     }
 
     pub(super) fn finish(&self) -> Result<()> {
+        ensure!(
+            self.replica == Replica::Running,
+            "the script ends with the controller replica not running: the rules read its page"
+        );
         for name in &self.later {
             ensure!(
                 self.started.contains(name),
@@ -216,3 +280,7 @@ impl<'a> Tracker<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/cell/membership/tests.rs"]
+mod tests;

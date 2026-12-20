@@ -15,9 +15,6 @@ use crate::routers::{
     },
 };
 
-/// Generate request building stage
-///
-/// Extracts generate-specific request building logic from the old unified RequestBuildingStage.
 pub(crate) struct GenerateRequestBuildingStage {
     settings: PlanSettings,
 }
@@ -31,11 +28,8 @@ impl GenerateRequestBuildingStage {
 }
 
 impl GenerateRequestBuildingStage {
-    /// The stage's work, a plain function (nothing in it awaits); the
-    /// chat+generate dispatcher calls it directly.
     pub(crate) fn build_plan(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
-        // The build is the preparation's last reader: its ids move into the
-        // engine's request.
+        // The build is the preparation's last reader: its ids move into the engine's request.
         let token_ids = match stage_output(ctx.state.preparation.take(), FUNCTION)? {
             PreparationOutput::Generate { token_ids, .. } => token_ids,
             prep => prep.token_ids().to_vec(),
@@ -63,9 +57,8 @@ impl GenerateRequestBuildingStage {
             disaggregated,
         );
 
-        // Build proto request using centralized dispatch. A generate request
-        // carries no media: the ids are the prompt and the text stays off the
-        // wire (see `helpers::wire_prompt_text`).
+        // A generate request carries no media: the ids are the prompt and the text stays off the
+        // wire.
         let mut proto_request = builder_client
             .build_generate_request(request_id, &generate_request, None, token_ids)
             .map_err(|e| {
@@ -81,9 +74,6 @@ impl GenerateRequestBuildingStage {
             ctx.state.workers.as_ref(),
         );
 
-        // The client resolves string `stop`s its engine can't match and
-        // reports the router's residual trim obligation; no transport
-        // knowledge needed here.
         ctx.state.response.router_stop_obligations = builder_client
             .finalize_generate_request(&mut proto_request, ctx.tokenizer_arc().as_ref());
 
@@ -93,8 +83,6 @@ impl GenerateRequestBuildingStage {
             }
         }
 
-        // EPD: inject the prefill->decode KV rendezvous for backends that carry it
-        // in the request. No-op unless the selected workers are TokenSpeed EPD.
         if let Some(workers) = ctx.state.workers.as_ref() {
             helpers::maybe_inject_pd_rendezvous(&mut proto_request, workers);
         }
@@ -112,9 +100,7 @@ impl GenerateRequestBuildingStage {
         })
     }
 
-    /// Stable descriptor of the stage plus its mode-bearing args, compared
-    /// against golden literals in the pipeline parity test (through the
-    /// chat+generate dispatcher's own `signature`).
+    /// Compared against golden literals in the pipeline parity test.
     #[cfg(test)]
     pub(crate) fn signature(&self) -> String {
         format!(

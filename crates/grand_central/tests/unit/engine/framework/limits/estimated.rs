@@ -1,5 +1,3 @@
-//! An early refusal must hold for every cached split. Passing the look reserves no tokens.
-
 use std::mem::size_of;
 
 use super::*;
@@ -13,7 +11,6 @@ impl Limit {
     }
 }
 
-/// Per-minute budgets without a separate limit on total input.
 fn by_kind(plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit {
     let (requests, tokens) = plain;
     let [output, uncached, cached] = kinds;
@@ -41,7 +38,6 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
     true_up(limits, by_kind, word, counts, || now);
 }
 
-/// Admission spend in refusal order (`AMOUNTS`).
 fn spent(limit: &Limit) -> [f64; 6] {
     AMOUNTS.map(|amount| limit.spent_of(NOBODY, amount).expect("an amount it keeps"))
 }
@@ -85,7 +81,6 @@ fn a_decision_charges_its_estimate_as_cached_and_the_rest_as_uncached() {
     assert_eq!(counts.refused, [0, 0, 0, 1, 1, 0]);
 }
 
-/// A reported prompt corrects all three input charges. Output alone leaves them unchanged.
 #[test]
 fn an_end_corrects_each_input_budget_by_what_its_decision_charged() {
     let limits = [by_kind(
@@ -264,7 +259,6 @@ fn an_input_budget_refills_from_the_true_prompt_count() {
     assert_eq!(charge(1, MINUTE + one_token), Ok(1));
 }
 
-/// Another request can spend the remaining tokens before the estimate arrives.
 #[test]
 fn a_request_that_passes_the_look_may_be_refused_by_its_charge() {
     let limits = [by_kind((None, None), [None, Some(50), None])];
@@ -284,7 +278,6 @@ fn a_request_that_passes_the_look_may_be_refused_by_its_charge() {
 }
 
 /// `Held` caps the estimate at body size, then rounds down by at most 1/32,768 of the body.
-/// Units double from one token for each bit of body size beyond 16.
 #[test]
 fn a_word_keeps_its_cached_part_in_sixteen_bits() {
     assert_eq!(size_of::<Charged>(), 16);
@@ -315,7 +308,6 @@ fn a_word_keeps_its_cached_part_in_sixteen_bits() {
     assert_eq!(no_prompt.cached(), 0);
 }
 
-/// Rounding charges the remainder as costlier uncached input. A reported prompt corrects the split.
 #[test]
 fn a_long_bodys_end_gives_back_to_the_token_what_its_decision_charged() {
     for (tokens, cached) in [(65_536_u32, 65_535_u32), (200_001, 123_457)] {
@@ -338,8 +330,6 @@ fn a_long_bodys_end_gives_back_to_the_token_what_its_decision_charged() {
     }
 }
 
-/// Restore the ticket's cached charge on rebuild. A sized retry has no estimate and owes all
-/// cached tokens in the reported prompt. `Again::Taking` cannot refund uncached tokens.
 #[test]
 fn a_word_made_again_states_the_part_it_is_handed() {
     let limits = [by_kind(
@@ -363,8 +353,6 @@ fn a_word_made_again_states_the_part_it_is_handed() {
     assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 150.0, 140.0]);
 }
 
-/// An untrued end reports no usage by kind. Charge unconfirmed input as uncached because a retry
-/// gets no estimate. `Again::Taking` also keeps the cached charge.
 #[test]
 fn a_word_that_ends_untrued_moves_its_estimate_to_the_uncached_budget() {
     let limits = [by_kind(
@@ -392,7 +380,6 @@ fn a_word_that_ends_untrued_moves_its_estimate_to_the_uncached_budget() {
     assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 180.0, 40.0, 180.0]);
 }
 
-/// Only limits with a cached or uncached budget need the split, even in a mixed list.
 #[test]
 fn a_limit_with_no_input_kind_is_charged_as_it_was() {
     let plain = Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true);

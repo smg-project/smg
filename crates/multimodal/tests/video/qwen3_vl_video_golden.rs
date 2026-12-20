@@ -1,14 +1,3 @@
-//! The Qwen3-VL family's video path at the crate level, against the reference
-//! video processor: a short clip is decoded and sampled by the media connector,
-//! preprocessed by the family's processor and laid out by the family's spec.
-//! The shapes, the grid and the token count must equal what the reference
-//! processor produces for the same frames (`fixtures/golden/qwen3_vl_video.json`,
-//! written by `scripts/generate_qwen3_vl_video_golden.py`), and every tensor
-//! the spec's video layout names must be one the video batch carries, with the
-//! sizes tensor covering every encoder row: that is what assembly slices by.
-//!
-//! The clip decode needs ffmpeg on PATH; without it the test returns early,
-//! like the other video tests.
 #![allow(clippy::expect_used, clippy::panic, clippy::print_stderr)]
 
 use std::{fs, path::Path, process::Command};
@@ -24,7 +13,6 @@ use crate::common;
 
 const GOLDEN: &str = "tests/fixtures/golden/qwen3_vl_video.json";
 
-/// The spec lookup reads the model config only; no token is resolved here.
 struct NoTokenizer;
 
 impl Tokenizer for NoTokenizer {
@@ -79,7 +67,6 @@ async fn qwen3_vl_video_matches_the_reference_layout() {
     let clip =
         fs::read(crate_root.join(golden["clip"].as_str().expect("clip path"))).expect("clip bytes");
 
-    // The connector's own decode and sampling (2 fps, at least 4 frames).
     let connector = MediaConnector::new(
         common::http_client_builder(),
         MediaConnectorConfig::default(),
@@ -104,7 +91,6 @@ async fn qwen3_vl_video_matches_the_reference_layout() {
         "frame size"
     );
 
-    // The family's processor on those frames, with the family's video values.
     let config =
         PreProcessorConfig::from_value(golden["preprocessor_config"].clone()).expect("config");
     let processor = Qwen3VLProcessor::from_config_for(&config, Modality::Video);
@@ -135,8 +121,6 @@ async fn qwen3_vl_video_matches_the_reference_layout() {
         "video tokens"
     );
 
-    // The spec's video layout names only tensors this batch carries, and its
-    // sizes tensor accounts for every encoder row of the one clip.
     let model_config = json!({
         "model_type": "qwen3_vl",
         "image_token_id": 151655,

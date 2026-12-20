@@ -1,9 +1,3 @@
-//! The first attempt demands no wire. The retained request was built for its first worker's
-//! runtime and transport, encoded together in one ID. Before any stage, retries narrow the
-//! current generation to that ID. As in the gateway's `select_pass` without a strict target,
-//! tried workers step aside only while an eligible untried worker remains on that wire.
-//! An empty wire leaves no endpoint.
-
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, OnceLock, Weak,
@@ -35,7 +29,6 @@ pub(crate) const HTTP: Wire = (RuntimeType::Unspecified, ConnectionMode::Http);
 
 const OTHER: Wire = (RuntimeType::Generic, ConnectionMode::Grpc);
 
-/// Overlapping runtime and transport bits could make this wire indistinguishable from [`OTHER`].
 const OTHER_HTTP: Wire = (RuntimeType::Generic, ConnectionMode::Http);
 
 fn dialed(address: &str, kind: WorkerType, wire: Wire) -> Arc<dyn Worker> {
@@ -61,7 +54,6 @@ fn failing_at(failing: String) -> impl Fn(&dyn Worker) -> u16 + Send + Sync + 's
     move |worker: &dyn Worker| if worker.url() == failing { 502 } else { 200 }
 }
 
-/// A retry must skip the next worker in rotation if either part of its wire differs.
 #[test]
 fn a_retry_stays_on_the_wire_of_its_first_worker() {
     for (wire, another) in [
@@ -132,7 +124,6 @@ fn a_wire_with_no_worker_left_leaves_the_retry_no_endpoint() {
     assert_eq!(answer.unplaced, Some(no_endpoint));
 }
 
-/// The first prefill pins both sides of the retry, even if its decode used HTTP instead of gRPC.
 #[test]
 fn a_pairs_retry_holds_both_sides_to_its_wire() {
     let fleet = [
@@ -159,8 +150,6 @@ fn a_pairs_retry_holds_both_sides_to_its_wire() {
     assert!(answers.iter().any(beside_http), "{answers:?}");
 }
 
-/// As in the gateway's `RequestAgain`, the second ask must stay pinned despite a lighter,
-/// untried decode on another wire.
 #[test]
 fn a_pairs_retry_in_turn_holds_its_second_ask_to_its_wire() {
     let fleet = [

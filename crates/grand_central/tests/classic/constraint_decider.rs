@@ -1,13 +1,3 @@
-//! The classic constraint-decider rows: a pool of regular workers and a
-//! list of requests, a retry among them naming the worker its first
-//! attempt's constraint was decided on. A row holds the gateway's answer to
-//! each request: the workers it may be placed on, or its refusal.
-//!
-//! The rows replay on the hard demands' bed ([`Bed`]). Each worker states
-//! its decoding class as a number ([`Deciders`]), and a retry demands the
-//! number of its first attempt's worker ([`Demands`]). The replay reads
-//! the gateway's readings a row records and none of the labels beside them.
-
 use serde::Deserialize;
 use smg_grand_central::engine::{
     Constraints, DemandFacts, Demands, ShedReason, BINDING, PROFILE_OVERRIDE,
@@ -17,8 +7,6 @@ use super::demand_bed::{
     self, pool_refusal, wire_of, Answer, Bed, Pooled, Refusal, Replayed, State,
 };
 
-/// What these rows record, as a sheet's head names it: the workers that
-/// decide a retry's constraint as its first attempt's worker did.
 pub const POLICY: &str = "constraint-decider";
 
 #[derive(Debug, Deserialize)]
@@ -32,15 +20,10 @@ struct Worker {
 
 #[derive(Debug, Deserialize)]
 struct Asked {
-    /// The place of the worker the first attempt's constraint was decided
-    /// on; absent on a first attempt.
     decided_on: Option<usize>,
 }
 
-/// The numbers of a row's decoding classes, from 1: `0` states none. Two
-/// workers share a class where the gateway says they decide a constraint
-/// alike: one policy, one whole-turn reading, and one vocabulary where the
-/// turn is whole.
+/// Class numbers start at 1; `0` states none.
 #[derive(Default)]
 struct Deciders(Vec<(String, bool, Option<String>)>);
 
@@ -59,12 +42,8 @@ impl Deciders {
     }
 }
 
-/// The gateway's words for a shed. It answers the engine's decline of the
-/// request's binding or profile first. Then it judges overload over the
-/// pool's ready workers, whatever their decoding class: `pool_shed` is
-/// shedding on, a ready worker, and every ready worker over. Short of that,
-/// a saturated shed finds no worker available, and any other shed is the
-/// pool's ([`pool_refusal`]).
+/// The gateway answers the engine's decline of the binding or profile first, then judges overload
+/// over the pool's ready workers, whatever their decoding class.
 fn refusal(pool_shed: bool, reason: ShedReason, emptied_by: &str) -> Refusal {
     if reason == ShedReason::PolicyDeclined && emptied_by == BINDING {
         Refusal::of(501, "no_policy_plan_for_model")
@@ -82,7 +61,6 @@ fn refusal(pool_shed: bool, reason: ShedReason, emptied_by: &str) -> Refusal {
 #[derive(Debug, Deserialize)]
 pub struct Row {
     name: String,
-    /// Whether a pool whose ready workers are all over their thresholds is shed.
     shed: bool,
     workers: Vec<Worker>,
     requests: Vec<Asked>,
@@ -131,12 +109,10 @@ impl Replayed for Row {
     }
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Row>(text, source, POLICY)
 }
 
-/// The recorded sheet, whole: its rows are few.
 pub const INLINE: &str = r#"{
   "recorded_from": "a4935a5acd15151641b1988e234016a95fd172da",
   "policy": "constraint-decider",
@@ -245,7 +221,6 @@ pub const INLINE: &str = r#"{
   ]
 }"#;
 
-/// A pool whose ready workers are all over is shed, though a worker is down.
 #[test]
 fn a_down_worker_does_not_keep_an_over_pool_from_its_shed() {
     let sheet = r#"{"recorded_from": "a commit", "policy": "constraint-decider", "rows": [{
@@ -266,7 +241,6 @@ fn a_down_worker_does_not_keep_an_over_pool_from_its_shed() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
-/// A retry whose decider is down is shed where every ready worker is over.
 #[test]
 fn a_retry_whose_decider_is_down_is_shed_with_an_over_pool() {
     let sheet = r#"{"recorded_from": "a commit", "policy": "constraint-decider", "rows": [{
@@ -284,7 +258,6 @@ fn a_retry_whose_decider_is_down_is_shed_with_an_over_pool() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
-/// Each shed in the gateway's words, on a pool shed as over and on one not.
 #[test]
 fn a_shed_takes_the_gateways_words_in_the_gateways_order() {
     use ShedReason::{NoEndpoints, PolicyDeclined, Saturated};
