@@ -13,11 +13,12 @@ use smg_worker::{
     identity::basic::Worker,
     load,
     pd::pairing::PdPairingMode,
-    registry::{self, Generation, RoutingSnapshot},
+    registry::{self, Generation, PublishedModelAlias, RoutingSnapshot},
 };
 use symphony::grammar::GrammarStart;
 
 use crate::{
+    endpoints::models::ServedModels,
     policies::hash_ring::HashRing,
     routers::{
         common::{
@@ -76,6 +77,8 @@ pub struct ModelWorkerSnapshot {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
+    /// Published model entries for fleet generations; `None` on per-model generations.
+    served_models: Option<Arc<ServedModels>>,
 }
 
 impl ModelWorkerSnapshot {
@@ -95,6 +98,7 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
+            served_models: None,
         }
     }
 
@@ -281,8 +285,23 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self> {
+        let mut fleet = Self::new(Arc::clone(members));
+        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases())));
+        Some(fleet)
+    }
+
     fn again(&self) -> Self {
         Self::from_routing(Arc::clone(&self.routing))
+    }
+
+    fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
+        let mut fleet = self.again();
+        fleet.served_models.clone_from(&self.served_models);
+        Some(fleet)
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
@@ -310,6 +329,9 @@ pub(crate) trait WorkerRegistryExt {
     fn get_canonical_routing_snapshot(&self, model_id: &str) -> Arc<ModelWorkerSnapshot>;
 
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]>;
+
+    /// Published model entries for `/v1/models` and `/v1/models/{id}`; pins no worker.
+    fn served_models(&self) -> Arc<ServedModels>;
 }
 
 const EMPTY_WORKERS: &[Arc<dyn Worker>] = &[];
@@ -343,6 +365,12 @@ impl WorkerRegistryExt for WorkerRegistry {
 
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]> {
         Arc::clone(self.global_generation().members())
+    }
+
+    fn served_models(&self) -> Arc<ServedModels> {
+        // A registry that never published a fleet holds a generation of no worker.
+        let fleet = self.global_generation().served_models.clone();
+        fleet.unwrap_or_else(|| Arc::new(ServedModels::of(&[], &[])))
     }
 }
 
