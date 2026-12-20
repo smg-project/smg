@@ -798,6 +798,7 @@ async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
                     "expected {want:?}, got {other:?} for {at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}"
                 ),
             }
+            // Rows end on a whole millisecond: a timer rounds its deadline up to the next one.
             if wall_us % 1_000 != 0 {
                 time::advance(Duration::from_micros(1_000 - (wall_us % 1_000))).await;
             }
