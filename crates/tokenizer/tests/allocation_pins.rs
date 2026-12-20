@@ -1584,11 +1584,63 @@ fn kimi_k3_xtml_non_string_call_id_converts_once_pin() {
     });
     assert_eq!(str_out, obj_out);
     assert!(str_calls > 0 && obj_calls >= str_calls);
-    // Single serialization of the 64 KiB object plus one 2-entry map (<= 16 allocs);
-    // re-serializing per result on 200 results adds ~800 allocations.
-    assert!(
-        obj_calls - str_calls <= 16,
+    // One serialization of the 64 KiB object id (3 allocs) plus the 2-entry map
+    // (1 alloc); scanning instead re-serializes it for each of the 200 results
+    // (+600 over the string id).
+    assert_eq!(
+        obj_calls - str_calls,
+        4,
         "object call id added {} allocs across 200 results ({obj_calls} vs {str_calls})",
+        obj_calls - str_calls
+    );
+}
+
+/// Stale-name tool result with an unused 64 KiB object call id builds the turn
+/// index once (reused from prescan into normalization) instead of twice.
+#[test]
+fn kimi_k3_xtml_stale_name_non_string_call_id_indexes_once_pin() {
+    use serde_json::json;
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        thinking: Some(false),
+        ..Default::default()
+    };
+    let build = |unused_id: serde_json::Value| {
+        vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "b", "function": {"name": "fb", "arguments": {}}},
+                    {"id": unused_id, "function": {"name": "fa", "arguments": {}}}
+                ]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "b",
+                "name": "stale_name",
+                "content": "r"
+            }),
+        ]
+    };
+    let str_msgs = build(json!("a"));
+    let obj_msgs = build(json!({"payload": "x".repeat(65_536)}));
+    let (str_out, str_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&str_msgs, &params).expect("render stale string-id turn")
+    });
+    let (obj_out, obj_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&obj_msgs, &params).expect("render stale object-id turn")
+    });
+    assert_eq!(str_out, obj_out);
+    assert!(str_out.contains("tool=\"fb\""));
+    assert!(!str_out.contains("stale_name"));
+    // One map build (1 alloc) + one serialization of the 64 KiB object id (3 allocs)
+    // + one assistant-message clone inside normalization (3 allocs); rebuilding the
+    // map in the normalizer adds +4 (11 over the string id).
+    assert_eq!(
+        obj_calls - str_calls,
+        7,
+        "stale-name object call id added {} allocs ({obj_calls} vs {str_calls})",
         obj_calls - str_calls
     );
 }

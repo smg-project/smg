@@ -247,8 +247,7 @@ fn render_xtml(
     let messages = developer.as_deref().unwrap_or(messages);
     // Re-sort tool results by `tool_call_id` only when a run actually changes
     // order or resolved tool name; tool-call arguments normalize on the fly.
-    let reordered = needs_tool_result_normalization(messages)
-        .then(|| normalize_xtml_tool_result_messages(messages));
+    let reordered = find_dirty_tool_run(messages).map(|at| normalize_from(messages, at));
     let messages = reordered.as_deref().unwrap_or(messages);
 
     // Top-level tools declaration, written with sorted keys by `push_tool_declare`.
@@ -1017,7 +1016,9 @@ fn resolve_tool_arguments(arguments: Option<&Value>) -> NormalizedArgs<'_> {
 const TOOL_INDEX_MAP_MIN: usize = 16;
 
 /// First-match-wins `tool_calls[].id` -> `(1-based position, function name)`.
-/// Scans in place below [`TOOL_INDEX_MAP_MIN`] and builds a borrowed map above.
+/// Scans in place when the turn has fewer than [`TOOL_INDEX_MAP_MIN`] calls and
+/// every id is a string, a bool or absent, so no lookup allocates. Otherwise it
+/// builds a map, converting each number, array or object id once, at build time.
 enum ToolCallIndex<'a> {
     Scan(&'a [Value]),
     Map(HashMap<Cow<'a, str>, (usize, Option<&'a str>)>),
@@ -1025,13 +1026,14 @@ enum ToolCallIndex<'a> {
 
 impl<'a> ToolCallIndex<'a> {
     fn from_slice(tool_calls: &'a [Value]) -> Self {
-        let all_borrowed = tool_calls.iter().all(|tc| {
-            matches!(
-                raw_call_id(tc),
-                None | Some(Value::String(_) | Value::Bool(_))
-            )
-        });
-        if tool_calls.len() < TOOL_INDEX_MAP_MIN && all_borrowed {
+        if tool_calls.len() < TOOL_INDEX_MAP_MIN
+            && tool_calls.iter().all(|tc| {
+                matches!(
+                    raw_call_id(tc),
+                    None | Some(Value::String(_) | Value::Bool(_))
+                )
+            })
+        {
             return Self::Scan(tool_calls);
         }
         let mut map = HashMap::new();
@@ -1077,14 +1079,15 @@ fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
         .map(Vec::as_slice)
 }
 
-/// Returns `true` when [`normalize_xtml_tool_result_messages`] would reorder a
-/// `tool` run or change the tool name resolved by [`push_tool_message`].
-fn needs_tool_result_normalization(messages: &[Value]) -> bool {
+/// Finds the first `tool` run where normalization would reorder messages or
+/// change a resolved tool name, returning its start offset and the turn's
+/// already-built [`ToolCallIndex`] so the normalizer reuses it without rebuild.
+fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallIndex<'a>)> {
     if !messages.iter().any(|m| role_of(m) == Some("tool")) {
-        return false;
+        return None;
     }
-    let mut current_tool_calls: Option<&[Value]> = None;
-    let mut current_index: Option<ToolCallIndex<'_>> = None;
+    let mut current_tool_calls: Option<&'a [Value]> = None;
+    let mut current_index: Option<ToolCallIndex<'a>> = None;
     let mut tool_index = 0usize;
     let mut i = 0usize;
     while i < messages.len() {
@@ -1124,25 +1127,20 @@ fn needs_tool_result_normalization(messages: &[Value]) -> bool {
             Some(changed)
         }) == Some(true)
         {
-            return true;
+            return current_index.map(|idx| (start, idx));
         }
     }
-    false
+    None
 }
 
 /// Re-sort each run of consecutive `tool` messages into the most recent
-/// assistant `tool_calls` order, matching by `tool_call_id == tool_calls[].id`.
-///
-/// A fully-matched run is sorted by the matched 1-based position (stable on
-/// original offset) and each matched message's `tool`/`name` is rewritten to the
-/// authoritative call name. A run that cannot be fully matched is left
-/// untouched. Side-effect free: matched messages are shallow-copied; every other
-/// message is cloned through unchanged. Re-running is idempotent.
-fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
+/// assistant `tool_calls` order, matching by `tool_call_id == tool_calls[].id`,
+/// cloning `messages[..at.0]` unchanged and reusing `at.1` at `at.0`.
+fn normalize_from<'a>(messages: &'a [Value], at: (usize, ToolCallIndex<'a>)) -> Vec<Value> {
     let mut output: Vec<Value> = Vec::with_capacity(messages.len());
-    let mut current_index = ToolCallIndex::Scan(&[]);
+    let (mut i, mut current_index) = at;
+    output.extend_from_slice(&messages[..i]);
     let n = messages.len();
-    let mut i = 0;
 
     while i < n {
         let message = &messages[i];
@@ -1221,6 +1219,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn needs_tool_result_normalization(messages: &[Value]) -> bool {
+        find_dirty_tool_run(messages).is_some()
+    }
+
+    fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
+        normalize_from(messages, (0, ToolCallIndex::Scan(&[])))
+    }
 
     fn params(thinking: Option<bool>, tools: Option<&[Value]>) -> ChatTemplateParams<'_> {
         ChatTemplateParams {
@@ -2915,5 +2921,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Empty render leaves the segment buffer unallocated (matches `Vec::new()`).
+    #[test]
+    fn null_only_render_leaves_segments_capacity_zero() {
+        let p = ChatTemplateParams {
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let rendered = render_xtml(KimiXtml::K3, &[Value::Null], &p, None).expect("render [null]");
+        assert!(rendered.segments.is_empty());
+        assert_eq!(rendered.segments.capacity(), 0);
+    }
+
+    /// Prescan hands its built index to `normalize_from`, matching full normalization
+    /// across clean, dirty, and trailing assistant turns.
+    #[test]
+    fn dirty_run_reuses_prescan_index_and_matches_full_normalization() {
+        let msgs = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": {"k": 1}, "function": {"name": "f1", "arguments": {}}},
+                    {"id": "c2", "function": {"name": "f2", "arguments": {}}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "name": "f2", "content": "ok"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "b", "function": {"name": "fb", "arguments": {}}},
+                    {"id": {"k": 2}, "function": {"name": "fa", "arguments": {}}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "b", "name": "stale", "content": "r"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": {"k": 3}, "function": {"name": "f3", "arguments": {}}}]
+            }),
+        ];
+        let (start, idx) = find_dirty_tool_run(&msgs).expect("dirty second turn");
+        assert_eq!(start, 3);
+        assert!(matches!(idx, ToolCallIndex::Map(_)));
+        let p = params(Some(false), None);
+        let direct = render_xtml(KimiXtml::K3, &msgs, &p, None).expect("direct render");
+        let full = normalize_xtml_tool_result_messages(&msgs);
+        let via_full = render_xtml(KimiXtml::K3, &full, &p, None).expect("full norm render");
+        assert_eq!(direct.segments, via_full.segments);
+        assert_eq!(direct.pending, via_full.pending);
     }
 }
