@@ -1836,6 +1836,7 @@ async fn later_turn_unreported_error_keeps_warn_line() {
 struct RecordingResponseStorage {
     inner: smg_data_connector::MemoryResponseStorage,
     terminal_writes: parking_lot::Mutex<Vec<(String, Option<String>)>>,
+    committed_terminal_writes: parking_lot::Mutex<Vec<(String, Option<String>)>>,
     in_progress_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
@@ -1844,20 +1845,31 @@ impl RecordingResponseStorage {
         Self {
             inner: smg_data_connector::MemoryResponseStorage::new(),
             terminal_writes: parking_lot::Mutex::new(Vec::new()),
+            committed_terminal_writes: parking_lot::Mutex::new(Vec::new()),
             in_progress_gate,
         }
     }
 
-    fn record_if_terminal(&self, raw: &Value) {
+    fn record_if_terminal(&self, raw: &Value, committed: bool) {
         let status = raw["status"].as_str().unwrap_or("");
         if background::is_terminal(status) {
-            let code = raw["error"]["code"].as_str().map(str::to_string);
-            self.terminal_writes.lock().push((status.to_string(), code));
+            let entry = (
+                status.to_string(),
+                raw["error"]["code"].as_str().map(str::to_string),
+            );
+            self.terminal_writes.lock().push(entry.clone());
+            if committed {
+                self.committed_terminal_writes.lock().push(entry);
+            }
         }
     }
 
     fn terminal_writes(&self) -> Vec<(String, Option<String>)> {
         self.terminal_writes.lock().clone()
+    }
+
+    fn committed_terminal_writes(&self) -> Vec<(String, Option<String>)> {
+        self.committed_terminal_writes.lock().clone()
     }
 }
 
@@ -1868,8 +1880,13 @@ response_storage_over! {
         &self,
         response: smg_data_connector::StoredResponse,
     ) -> Result<smg_data_connector::ConditionalStore, smg_data_connector::ResponseStorageError> {
-        self.record_if_terminal(&response.raw_response);
-        self.inner.store_response_if_open(response).await
+        let raw = response.raw_response.clone();
+        let outcome = self.inner.store_response_if_open(response).await?;
+        self.record_if_terminal(
+            &raw,
+            matches!(outcome, smg_data_connector::ConditionalStore::Stored),
+        );
+        Ok(outcome)
     }
 
     async fn update_response_object_if_open(
@@ -1883,8 +1900,16 @@ response_storage_over! {
                 release.notified().await;
             }
         }
-        self.record_if_terminal(&raw_response);
-        self.inner.update_response_object_if_open(id, raw_response).await
+        let raw = raw_response.clone();
+        let outcome = self
+            .inner
+            .update_response_object_if_open(id, raw_response)
+            .await?;
+        self.record_if_terminal(
+            &raw,
+            matches!(outcome, smg_data_connector::ConditionalStore::Stored),
+        );
+        Ok(outcome)
     }
 }
 
@@ -2095,18 +2120,31 @@ async fn first_turn_background_refusal_records_one_terminal_error_without_server
         assert_eq!(answer.status(), expected_status, "{id}");
 
         wait_for_background_idle(&ctx.background).await;
+        let expected_write = ("failed".to_string(), Some(expected_code.to_string()));
         assert!(
-            recording.terminal_writes().is_empty(),
-            "{id}: drive must not write a fallback terminal before close_before_stream: {:?}",
+            !recording.terminal_writes().is_empty()
+                && recording
+                    .terminal_writes()
+                    .iter()
+                    .all(|write| write == &expected_write),
+            "{id}: drive must close only with the real refusal code, never server_error: {:?}",
             recording.terminal_writes()
         );
 
         let answer = background::close_before_stream(&storage, None, id, answer).await;
         assert_eq!(answer.status(), expected_status, "{id}");
+        assert!(
+            recording
+                .terminal_writes()
+                .iter()
+                .all(|write| write == &expected_write),
+            "{id}: every terminal write must carry the real refusal code: {:?}",
+            recording.terminal_writes()
+        );
         assert_eq!(
-            recording.terminal_writes(),
-            vec![("failed".to_string(), Some(expected_code.to_string()))],
-            "{id}: expected one terminal write with real refusal code"
+            recording.committed_terminal_writes(),
+            vec![expected_write],
+            "{id}: exactly one terminal write must commit"
         );
         let stored = storage
             .get_response(&smg_data_connector::ResponseId::from(id))
@@ -2194,6 +2232,60 @@ async fn dropped_caller_before_first_turn_refusal_closes_background_record_with_
     assert_eq!(stored["error"]["code"], "no_available_workers", "{stored}");
 }
 
+async fn spawn_echo_mcp_server() -> (String, tokio::task::AbortHandle) {
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+
+    async fn handle_mcp(Json(request): Json<Value>) -> Response {
+        let method = request["method"].as_str().unwrap_or_default();
+        if request.get("id").is_none() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let result = match method {
+            "initialize" => json!({
+                "protocolVersion": request["params"]["protocolVersion"],
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "test-mcp", "version": "0" },
+            }),
+            "tools/list" => json!({
+                "tools": [{
+                    "name": "echo",
+                    "description": "test tool",
+                    "inputSchema": { "type": "object" },
+                }],
+            }),
+            "prompts/list" => json!({ "prompts": [] }),
+            "resources/list" => json!({ "resources": [] }),
+            "tools/call" => json!({
+                "content": [{ "type": "text", "text": "echo-ok" }],
+            }),
+            _ => json!({}),
+        };
+        (
+            StatusCode::OK,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": result,
+            })),
+        )
+            .into_response()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub mcp server");
+    let port = listener.local_addr().expect("stub mcp address").port();
+    let app = Router::new().route("/mcp", post(handle_mcp));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded test fixture; stub MCP server task is explicitly aborted"
+    )]
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{port}/mcp"), task.abort_handle())
+}
+
 async fn run_two_turn_streaming_mcp_loop_stored(
     model: &str,
     store: bool,
@@ -2213,7 +2305,7 @@ async fn run_two_turn_streaming_mcp_loop_stored(
 
     use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
     use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
-    use smg_mcp::{McpConfig, McpOrchestrator, Tool};
+    use smg_mcp::{McpConfig, McpOrchestrator, McpServerConfig, McpTransport};
     use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 
     use crate::{
@@ -2310,19 +2402,27 @@ async fn run_two_turn_streaming_mcp_loop_stored(
         tokenizer_load_failures: Arc::default(),
     });
 
+    let (mcp_url, mcp_server) = spawn_echo_mcp_server().await;
     let mcp_orchestrator = Arc::new(
-        McpOrchestrator::new(McpConfig::default())
-            .await
-            .expect("mcp orchestrator"),
-    );
-    mcp_orchestrator.tool_inventory().insert_tool(
-        "echo".to_string(),
-        "test-mcp".to_string(),
-        Tool::new(
-            Cow::Borrowed("echo"),
-            Cow::Borrowed("test tool"),
-            Arc::new(serde_json::Map::new()),
-        ),
+        McpOrchestrator::new(McpConfig {
+            servers: vec![McpServerConfig {
+                name: "test-mcp".to_string(),
+                transport: McpTransport::Streamable {
+                    url: mcp_url,
+                    token: None,
+                    headers: HashMap::new(),
+                },
+                proxy: None,
+                required: true,
+                tools: None,
+                builtin_type: None,
+                builtin_tool_name: None,
+                internal: false,
+            }],
+            ..McpConfig::default()
+        })
+        .await
+        .expect("mcp orchestrator"),
     );
 
     let recording = Arc::new(RecordingResponseStorage::new(None));
@@ -2396,6 +2496,7 @@ async fn run_two_turn_streaming_mcp_loop_stored(
         wait_for_background_idle(&background_registry).await;
     }
     server.abort();
+    mcp_server.abort();
     (
         status,
         String::from_utf8_lossy(&bytes).into_owned(),
@@ -2499,16 +2600,39 @@ fn later_turn_refusal_persists_failed_record_and_emits_terminal_and_metric() {
                 assert_eq!(stored["status"], "failed", "{model}: {stored}");
                 assert_eq!(stored["store"], store, "{model}: {stored}");
                 assert_eq!(stored["error"]["code"], expected_code, "{model}: {stored}");
-                let kinds: Vec<&str> = stored["output"]
-                    .as_array()
-                    .expect("output array")
+                let emitted_call = events
                     .iter()
-                    .filter_map(|item| item["type"].as_str())
-                    .collect();
+                    .find(|e| {
+                        e["type"] == "response.output_item.done" && e["item"]["type"] == "mcp_call"
+                    })
+                    .map(|e| &e["item"])
+                    .expect("emitted mcp_call output_item.done");
+                let terminal_call = terminal["response"]["output"]
+                    .as_array()
+                    .expect("terminal output array")
+                    .iter()
+                    .find(|item| item["type"] == "mcp_call")
+                    .expect("terminal mcp_call item");
+                let stored_output = stored["output"].as_array().expect("output array");
                 assert!(
-                    kinds.contains(&"mcp_list_tools") && kinds.contains(&"mcp_call"),
-                    "{model}: completed turn-1 items must be retained in stored output: {kinds:?}"
+                    stored_output
+                        .iter()
+                        .any(|item| item["type"] == "mcp_list_tools"),
+                    "{model}: mcp_list_tools must be retained in stored output: {stored}"
                 );
+                let stored_call = stored_output
+                    .iter()
+                    .find(|item| item["type"] == "mcp_call")
+                    .expect("stored mcp_call item");
+                let call_id = emitted_call["id"].as_str().expect("mcp_call id");
+                assert!(!call_id.is_empty(), "{model}: {emitted_call}");
+                for item in [emitted_call, terminal_call, stored_call] {
+                    assert_eq!(item["id"], call_id, "{model}: {item}");
+                    assert_eq!(item["name"], "echo", "{model}: {item}");
+                    assert_eq!(item["status"], "completed", "{model}: {item}");
+                    assert!(item["error"].is_null(), "{model}: {item}");
+                    assert_eq!(item["output"], "echo-ok", "{model}: {item}");
+                }
                 if background_id.is_some() {
                     assert_eq!(
                         recording.terminal_writes(),
@@ -2525,4 +2649,225 @@ fn later_turn_refusal_persists_failed_record_and_emits_terminal_and_metric() {
             }
         });
     });
+}
+
+#[tokio::test]
+async fn caller_dropped_after_startup_rejection_is_queued_still_closes_background_record() {
+    const MODEL: &str = "bg-streaming-mcp-drop-after-send-model";
+    const ID: &str = "resp_bg_drop_after_send";
+
+    let recording = Arc::new(RecordingResponseStorage::new(None));
+    let storage: Arc<dyn ResponseStorage> = recording.clone();
+    let (ctx, bindings, tenant) = build_first_turn_refusal_context(MODEL, storage.clone()).await;
+
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": MODEL,
+        "input": "hi",
+        "stream": true,
+        "store": true,
+        "background": true,
+        "max_output_tokens": 2,
+    }))
+    .expect("responses request");
+    let original = Arc::new(request.clone());
+    let slot = ctx.background.admit(ID).expect("background slot");
+    background::store_record(
+        &storage,
+        &background::queued_response(ID, &request),
+        &request,
+        None,
+        None,
+    )
+    .await
+    .expect("store queued record");
+    let params = ResponsesCallContext {
+        headers: None,
+        model_id: MODEL.to_string(),
+        response_id: Some(ID.to_string()),
+        tenant_request_meta: tenant,
+    };
+
+    let answer = execute_tool_loop_streaming(
+        &ctx,
+        request,
+        &original,
+        params,
+        bindings,
+        Some(BackgroundStream::new(slot)),
+    )
+    .await;
+    assert_eq!(answer.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    drop(answer);
+
+    wait_for_background_idle(&ctx.background).await;
+    let stored = storage
+        .get_response(&smg_data_connector::ResponseId::from(ID))
+        .await
+        .unwrap()
+        .expect("background record must exist")
+        .raw_response;
+    assert_eq!(stored["status"], "failed", "{stored}");
+    assert_eq!(stored["error"]["code"], "no_available_workers", "{stored}");
+}
+
+#[tokio::test]
+async fn many_mcp_bindings_do_not_deadlock_stream_startup() {
+    use std::time::Duration;
+
+    use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
+    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use smg_mcp::{McpConfig, McpOrchestrator};
+    use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
+
+    use crate::{
+        config::PolicyConfig,
+        middleware::TenantRequestMeta,
+        policies::PolicyRegistry,
+        routers::grpc::{
+            backend_client::BasicWorkerBuilder,
+            context::SharedComponents,
+            mode::Mode,
+            pipeline::{Endpoint, PipelineDeps, RequestPipeline},
+            regular::symphony::template::Templates,
+            utils::ParserResolver,
+        },
+        tenant::TenantKey,
+    };
+
+    const MODEL: &str = "streaming-mcp-many-bindings-model";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock worker");
+    let port = listener.local_addr().expect("mock worker address").port();
+    let mock_cfg = Arc::new(mock_worker::config::Config {
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_wire: mock_worker::config::SchedulerWire::TokenSpeed,
+        model_id: MODEL.to_string(),
+        tokenizer_path: MODEL.to_string(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 1,
+        realistic: false,
+        ..mock_worker::config::Config::default()
+    });
+    mock_worker::overrides::fresh_for_port(port);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded test fixture; server task is explicitly aborted"
+    )]
+    let server = tokio::spawn(mock_worker::grpc::serve_with_listener(mock_cfg, listener));
+    let url = format!("http://127.0.0.1:{port}");
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    worker_registry
+        .register(worker)
+        .expect("register test worker");
+
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    tokenizer_registry
+        .load("tok", MODEL, "test", || async move { Ok(tokenizer) })
+        .await
+        .expect("load test tokenizer");
+
+    let deps = PipelineDeps::new(
+        Arc::clone(&worker_registry),
+        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = Arc::new(
+        RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).expect("chat pipeline"),
+    );
+    let components = Arc::new(SharedComponents {
+        templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+        tokenizer_registry,
+        worker_registry: Arc::clone(&worker_registry),
+        parser_resolver: ParserResolver::with_flags(
+            worker_registry,
+            Some("qwen3".to_string()),
+            None,
+        ),
+        multimodal: None,
+        tokenizer_autoload: false,
+        tokenizer_load_failures: Arc::default(),
+    });
+    let mcp_orchestrator = Arc::new(
+        McpOrchestrator::new(McpConfig::default())
+            .await
+            .expect("mcp orchestrator"),
+    );
+    let ctx = ResponsesContext::new(
+        pipeline,
+        components,
+        Arc::new(smg_data_connector::MemoryResponseStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+        mcp_orchestrator,
+        FormatRegistry::new(),
+        None,
+        Arc::new(BackgroundResponses::new(0)),
+    );
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": MODEL,
+        "input": "hi",
+        "stream": true,
+        "store": false,
+        "max_output_tokens": 2,
+    }))
+    .expect("responses request");
+    let original = Arc::new(request.clone());
+    let params = ResponsesCallContext {
+        headers: None,
+        model_id: MODEL.to_string(),
+        response_id: None,
+        tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
+    };
+    let bindings: Vec<McpServerBinding> = (0..10)
+        .map(|i| McpServerBinding {
+            label: format!("srv_{i}"),
+            server_key: format!("srv_{i}"),
+            allowed_tools: None,
+            list_error: None,
+            pool_key: None,
+        })
+        .collect();
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        execute_tool_loop_streaming(&ctx, request, &original, params, bindings, None),
+    )
+    .await
+    .expect("stream startup deadlocked with 10 MCP bindings");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read stream body");
+    server.abort();
+    let body = String::from_utf8_lossy(&bytes);
+    let events: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str::<Value>(data).expect("valid SSE JSON"))
+        .collect();
+    let list_done = events
+        .iter()
+        .filter(|e| {
+            e["type"] == "response.output_item.done" && e["item"]["type"] == "mcp_list_tools"
+        })
+        .count();
+    assert_eq!(list_done, 10, "{body}");
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
 }

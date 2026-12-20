@@ -548,6 +548,14 @@ fn error_object_from(status: StatusCode, ext_code: Option<&str>, body: &[u8]) ->
     json!({ "code": code, "message": message })
 }
 
+pub(crate) async fn split_error(response: Response) -> (Value, Response) {
+    let ext_code = non_empty_error_code(&response);
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
+    let error = error_object_from(parts.status, ext_code.as_deref(), &bytes);
+    (error, Response::from_parts(parts, Body::from(bytes)))
+}
+
 pub(crate) async fn close_before_stream(
     storage: &Arc<dyn ResponseStorage>,
     request_context: Option<StorageRequestContext>,
@@ -557,11 +565,8 @@ pub(crate) async fn close_before_stream(
     if response.status().is_success() {
         return response;
     }
-    let ext_code = non_empty_error_code(&response);
-    let (parts, body) = response.into_parts();
-    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
-    let error = error_object_from(parts.status, ext_code.as_deref(), &bytes);
-    info!(response_id = %id, status = %parts.status, "Background stream failed before it opened");
+    let (error, response) = split_error(response).await;
+    info!(response_id = %id, status = %response.status(), "Background stream failed before it opened");
     if close(
         storage,
         id,
@@ -591,7 +596,7 @@ pub(crate) async fn close_before_stream(
             .await;
         });
     }
-    Response::from_parts(parts, Body::from(bytes))
+    response
 }
 
 pub(crate) type BackgroundWork = Box<
@@ -625,61 +630,26 @@ pub(crate) fn spawn(
     });
 }
 
-pub(crate) enum WorkOutcome {
-    Finished,
-    RejectedBeforeStart,
-    Failed(Value),
-}
-
-impl From<Result<(), Value>> for WorkOutcome {
-    fn from(outcome: Result<(), Value>) -> Self {
-        match outcome {
-            Ok(()) => Self::Finished,
-            Err(error) => Self::Failed(error),
-        }
-    }
-}
-
 /// The work handles its own persistence and returns `Err(error)` on failure before storage.
-pub(crate) fn drive<F>(
+pub(crate) async fn drive<F>(
     storage: Arc<dyn ResponseStorage>,
     request_context: Option<StorageRequestContext>,
     slot: BackgroundSlot,
     work: F,
-) -> impl Future<Output = ()>
-where
+) where
     F: Future<Output = Result<(), Value>>,
 {
-    drive_watching(storage, request_context, slot, work, STATUS_WATCH)
+    drive_watching(storage, request_context, slot, work, STATUS_WATCH).await;
 }
 
-fn drive_watching<F>(
-    storage: Arc<dyn ResponseStorage>,
-    request_context: Option<StorageRequestContext>,
-    slot: BackgroundSlot,
-    work: F,
-    watch: Duration,
-) -> impl Future<Output = ()>
-where
-    F: Future<Output = Result<(), Value>>,
-{
-    drive_outcome(
-        storage,
-        request_context,
-        slot,
-        work.map(WorkOutcome::from),
-        watch,
-    )
-}
-
-async fn drive_outcome<F>(
+async fn drive_watching<F>(
     storage: Arc<dyn ResponseStorage>,
     request_context: Option<StorageRequestContext>,
     slot: BackgroundSlot,
     work: F,
     watch: Duration,
 ) where
-    F: Future<Output = WorkOutcome>,
+    F: Future<Output = Result<(), Value>>,
 {
     let id = slot.id().to_string();
     let token = slot.cancel_token();
@@ -730,7 +700,7 @@ async fn drive_outcome<F>(
             }
         }
         outcome = work => match outcome {
-            Ok(WorkOutcome::Finished) => {
+            Ok(Ok(())) => {
                 // Even successful work can leave the record open if persistence failed.
                 let error = json!({
                     "code": "server_error",
@@ -754,10 +724,7 @@ async fn drive_outcome<F>(
                     ),
                 }
             }
-            Ok(WorkOutcome::RejectedBeforeStart) => {
-                debug!(response_id = %id, "Background stream rejected before startup");
-            }
-            Ok(WorkOutcome::Failed(error)) => {
+            Ok(Err(error)) => {
                 info!(response_id = %id, error = %error, "Background response failed");
                 close_retrying(&storage, &id, "failed", Some(error), request_context, watch).await;
             }
@@ -863,25 +830,7 @@ impl BackgroundStream {
     where
         F: Future<Output = Result<(), Value>>,
     {
-        self.run_outcome(storage, request_context, work.map(WorkOutcome::from))
-    }
-
-    pub fn run_outcome<F>(
-        self,
-        storage: Arc<dyn ResponseStorage>,
-        request_context: Option<StorageRequestContext>,
-        work: F,
-    ) -> impl Future<Output = ()>
-    where
-        F: Future<Output = WorkOutcome>,
-    {
-        drive_outcome(
-            storage,
-            request_context,
-            self.slot,
-            Box::pin(work),
-            STATUS_WATCH,
-        )
+        drive(storage, request_context, self.slot, Box::pin(work))
     }
 }
 

@@ -2017,36 +2017,26 @@ async fn error_object_and_close_before_stream_preserve_gateway_error_code_withou
 }
 
 #[tokio::test]
-async fn rejected_before_start_leaves_record_open_for_close_before_stream() {
-    let counting = Arc::new(CountingStorage::new());
-    let storage: Arc<dyn ResponseStorage> = counting.clone();
-    store_queued(&storage, "resp_rejected").await;
-    let registry = Arc::new(BackgroundResponses::new(4));
-    let slot = registry.admit("resp_rejected").unwrap();
+async fn split_error_rebuilds_response_preserving_gateway_code_and_body() {
+    let mut response = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("x-test-header", "kept")
+        .body(Body::from("worker pool unavailable"))
+        .unwrap();
+    error::attach_gateway_error_code(&mut response, "no_available_workers");
 
-    BackgroundStream::new(slot)
-        .run_outcome(storage.clone(), None, async {
-            WorkOutcome::RejectedBeforeStart
-        })
-        .await;
-
-    assert_eq!(registry.in_flight(), 0);
+    let (err, rebuilt) = split_error(response).await;
+    assert_eq!(err["code"], "no_available_workers", "{err}");
     assert_eq!(
-        stored_status(&storage, "resp_rejected").await,
-        "in_progress",
-        "rejected startup must not write a generic server_error fallback"
+        err["message"], "The response failed with HTTP 503 Service Unavailable",
+        "{err}"
     );
-    let writes_before_close = counting.stores();
-    let answer = close_before_stream(
-        &storage,
-        None,
-        "resp_rejected",
-        error::service_unavailable("no_available_workers", "No workers ready"),
-    )
-    .await;
-    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let raw = stored_raw(&storage, "resp_rejected").await;
-    assert_eq!(raw["status"], "failed", "{raw}");
-    assert_eq!(raw["error"]["code"], "no_available_workers", "{raw}");
-    assert_eq!(counting.stores(), writes_before_close + 1);
+    assert_eq!(rebuilt.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rebuilt.headers()["x-test-header"], "kept");
+    assert_eq!(
+        error::extract_error_code_from_response(&rebuilt),
+        "no_available_workers"
+    );
+    let body = to_bytes(rebuilt.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(body.as_ref(), b"worker pool unavailable");
 }

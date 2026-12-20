@@ -297,7 +297,6 @@ impl GrpcRouter {
                         Some(tenant_meta.clone()),
                         Some(rate_limit_cell),
                         Some(&retry_config),
-                        None,
                     )
                     .await
             },
