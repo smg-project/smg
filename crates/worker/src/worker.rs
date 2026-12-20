@@ -1709,7 +1709,7 @@ pub struct FlushCacheResult {
     pub failed: Vec<(String, String)>,
     pub total_workers: usize,
     pub http_workers: usize,
-    /// gRPC workers, and direct-ZMQ engines whose wire carries the flush.
+    /// gRPC workers, and direct-ZMQ workers that were not skipped (including ones whose connection failed).
     #[serde(default)]
     pub grpc_workers: usize,
     /// Workers skipped because their transport has no cache-flush RPC

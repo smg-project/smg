@@ -3987,6 +3987,7 @@ struct FlushedEngine {
     flushes: Arc<AtomicUsize>,
     timed_out: usize,
     unavailable: bool,
+    unauthenticated: bool,
     gate: Option<Arc<FlushGate>>,
 }
 
@@ -4029,7 +4030,10 @@ impl EngineConnection for FlushedEngine {
         }
         let n = self.flushes.fetch_add(1, Ordering::SeqCst);
         if self.unavailable {
-            return Err(tonic::Status::unavailable("channel closed"));
+            return Err(tonic::Status::unavailable("keep-alive timed out"));
+        }
+        if self.unauthenticated {
+            return Err(tonic::Status::unauthenticated("stale key"));
         }
         if n < self.timed_out {
             return Err(tonic::Status::deadline_exceeded("the flush timed out"));
@@ -4609,23 +4613,198 @@ async fn a_grpc_dp_engine_deduplicates_timeouts_and_falls_back_past_a_broken_ran
     let healthy = FlushedEngine::default();
     let unavail_reg = WorkerRegistry::new();
     for (rank, engine) in [(0, &unavail), (1, &healthy)] {
-        let worker = BasicWorkerBuilder::new("grpc://fallback-unavail:9000")
+        let worker = BasicWorkerBuilder::new("grpc://terminal-unavail:9000")
             .connection_mode(ConnectionMode::Grpc)
             .dp_config(rank, 2)
             .engine_connection(engine.clone())
             .build();
         unavail_reg.register(Arc::new(worker)).unwrap();
     }
-    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&unavail_reg).await;
-    assert_eq!((unavail.flushes(), healthy.flushes()), (1, 1));
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&unavail_reg).await;
+    assert_eq!(
+        (unavail.flushes(), healthy.flushes()),
+        (1, 0),
+        "Unavailable (dial or keep-alive timeout) must not walk remaining ranks"
+    );
+    assert!(result.successful.is_empty() && flushed.is_empty());
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, "grpc://terminal-unavail:9000@0");
+    assert_eq!(failed[1].0, "grpc://terminal-unavail:9000@1");
+    for (worker, err) in &failed {
+        assert!(
+            err.starts_with(&format!("flush_cache failed for worker {worker}: ")),
+            "error for {worker} must name its own URL: {err}"
+        );
+    }
+
+    let unauth = FlushedEngine {
+        unauthenticated: true,
+        ..Default::default()
+    };
+    let auth_ok = FlushedEngine::default();
+    let auth_reg = WorkerRegistry::new();
+    for (rank, engine, key) in [(0, &unauth, "old-key"), (1, &auth_ok, "new-key")] {
+        let worker = BasicWorkerBuilder::new("grpc://fallback-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .api_key(key)
+            .engine_connection(engine.clone())
+            .build();
+        auth_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&auth_reg).await;
+    assert_eq!((unauth.flushes(), auth_ok.flushes()), (1, 1));
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        ["grpc://fallback-auth:9000@0", "grpc://fallback-auth:9000@1"]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    #[derive(Debug, Default)]
+    struct FailingDialConnector(AtomicUsize);
+    #[async_trait]
+    impl EngineConnector for FailingDialConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("connect timed out".to_string())
+        }
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(link.base_url)
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Err("connect timed out".to_string())
+        }
+    }
+    let dialer = Arc::new(FailingDialConnector::default());
+    let dial_reg = WorkerRegistry::new();
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new("grpc://dead-dial:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .engine_connector(Arc::clone(&dialer) as Arc<dyn EngineConnector>)
+            .build();
+        dial_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&dial_reg).await;
+    assert_eq!(
+        dialer.0.load(Ordering::SeqCst),
+        1,
+        "dead gRPC engine dial failure must not walk every rank sequentially"
+    );
+    assert!(result.successful.is_empty() && flushed.is_empty());
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, "grpc://dead-dial:9000@0");
+    assert_eq!(failed[1].0, "grpc://dead-dial:9000@1");
+    for (worker, err) in &failed {
+        assert!(
+            err.starts_with(&format!("Connection failed for worker {worker}: ")),
+            "error for {worker} must name its own URL: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn two_http_dp_engines_sharing_an_sni_override_each_flush_once() {
+    let pod_a_hits = Arc::new(AtomicUsize::new(0));
+    let pod_b_hits = Arc::new(AtomicUsize::new(0));
+    let (a, b) = (Arc::clone(&pod_a_hits), Arc::clone(&pod_b_hits));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().route(
+        "/flush_cache",
+        axum::routing::post(move |headers: HeaderMap| {
+            let (a, b) = (Arc::clone(&a), Arc::clone(&b));
+            async move {
+                match headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+                    Some("Bearer pod-a") => {
+                        a.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Some("Bearer pod-b") => {
+                        b.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => return StatusCode::BAD_REQUEST,
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let shared_sni_origin = format!("http://{addr}");
+
+    let registry = WorkerRegistry::new();
+    for (pod_base, key) in [
+        ("http://10.0.0.1:8000", "pod-a"),
+        ("http://10.0.0.2:8000", "pod-b"),
+    ] {
+        for rank in 0..2 {
+            let worker = BasicWorkerBuilder::new(pod_base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(rank, 2)
+                .api_key(key)
+                .http_request_base_url(&shared_sni_origin)
+                .build();
+            registry.register(Arc::new(worker)).unwrap();
+        }
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        (
+            pod_a_hits.load(Ordering::SeqCst),
+            pod_b_hits.load(Ordering::SeqCst)
+        ),
+        (1, 1),
+        "distinct pods sharing an SNI override must each flush once"
+    );
     flushed.sort();
     assert_eq!(
         flushed,
         [
-            "grpc://fallback-unavail:9000@0",
-            "grpc://fallback-unavail:9000@1"
+            "http://10.0.0.1:8000@0",
+            "http://10.0.0.1:8000@1",
+            "http://10.0.0.2:8000@0",
+            "http://10.0.0.2:8000@1",
         ]
     );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn an_http_dp_engine_falls_back_past_a_rank_builder_error() {
+    let (base, hits) = spawn_counted_flush_stub(StatusCode::OK, Some("Bearer good-key")).await;
+    let registry = WorkerRegistry::new();
+    for (rank, key) in [(0, "bad\nkey"), (1, "good-key")] {
+        let worker = BasicWorkerBuilder::new(&base)
+            .connection_mode(ConnectionMode::Http)
+            .dp_config(rank, 2)
+            .api_key(key)
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "pre-send builder error on rank 0 must fall back to rank 1"
+    );
+    flushed.sort();
+    assert_eq!(flushed, [format!("{base}@0"), format!("{base}@1")]);
     assert!(result.failed.is_empty(), "{:?}", result.failed);
 }
 

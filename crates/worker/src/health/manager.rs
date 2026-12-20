@@ -28,8 +28,8 @@ use crate::{
     connection::{
         engine::{AdminAnswer, NO_ENGINE_CONNECTOR},
         engine_admin::{
-            self, admin_backend_client, admin_grpc_result, admin_http_post, no_backend_client,
-            FLUSH_HTTP_TIMEOUT,
+            self, admin_backend_client, admin_grpc_result, admin_http_post_classified,
+            no_backend_client, AdminHttpPostError, FLUSH_HTTP_TIMEOUT,
         },
         http_client::STALE_POOL_TLS_POLICY,
     },
@@ -1879,10 +1879,21 @@ impl WorkerManager {
             .collect()
     }
 
+    fn log_dropped_rank_errors(per_rank: &[(String, String)]) {
+        for (worker_url, error) in per_rank {
+            warn!(
+                worker_url = %worker_url,
+                error = %error,
+                "cache flush fell back past rank error"
+            );
+        }
+    }
+
     async fn flush_http_group(members: Vec<Arc<dyn Worker>>) -> FlushOutcome {
         let pairs = Self::flush_pairs(&members);
         let mut per_rank = Vec::with_capacity(members.len());
-        let mut tried_auth: Vec<(Arc<reqwest::Client>, Option<String>, String)> = Vec::new();
+        let mut tried_rank: Vec<(Arc<reqwest::Client>, Option<String>, String, String)> =
+            Vec::new();
         for (worker, (redacted, raw)) in members.into_iter().zip(pairs.iter()) {
             let client = match try_http_client(worker.as_ref()) {
                 Ok(c) => c,
@@ -1893,55 +1904,83 @@ impl WorkerManager {
                 }
             };
             let api_key = worker.api_key().cloned();
-            if let Some((_, _, prior_err)) = tried_auth
+            let endpoint = worker.endpoint_url("/flush_cache");
+            if let Some((_, _, _, prior_err)) = tried_rank
                 .iter()
-                .find(|(c, k, _)| Arc::ptr_eq(c, &client) && *k == api_key)
+                .find(|(c, k, ep, _)| Arc::ptr_eq(c, &client) && *k == api_key && *ep == endpoint)
             {
                 per_rank.push((redacted.clone(), prior_err.clone()));
                 continue;
             }
-            let endpoint = worker.endpoint_url("/flush_cache");
             drop(worker);
-            let res = admin_http_post(
+            match admin_http_post_classified(
                 &client,
-                endpoint,
+                endpoint.clone(),
                 api_key.as_ref(),
                 None,
                 "flush_cache",
                 FLUSH_HTTP_TIMEOUT,
             )
-            .await;
-            let Err(e) = res else {
-                return (pairs, Vec::new());
-            };
-            let msg = e.to_string();
-            if matches!(
-                &e,
-                WorkerError::OperationFailed { reason, .. }
-                    if reason.starts_with("HTTP 401") || reason.starts_with("HTTP 403")
-            ) {
-                tried_auth.push((client, api_key, msg.clone()));
-                per_rank.push((redacted.clone(), msg));
-                continue;
+            .await
+            {
+                Ok(()) => {
+                    Self::log_dropped_rank_errors(&per_rank);
+                    return (pairs, Vec::new());
+                }
+                Err(AdminHttpPostError::RankLocal(e)) => {
+                    let msg = e.to_string();
+                    tried_rank.push((client, api_key, endpoint, msg.clone()));
+                    per_rank.push((redacted.clone(), msg));
+                }
+                Err(AdminHttpPostError::Terminal(e)) => {
+                    Self::log_dropped_rank_errors(&per_rank);
+                    let msg = e.to_string();
+                    return (
+                        Vec::new(),
+                        pairs.into_iter().map(|(r, _)| (r, msg.clone())).collect(),
+                    );
+                }
             }
-            return (
-                Vec::new(),
-                pairs.into_iter().map(|(r, _)| (r, msg.clone())).collect(),
-            );
         }
         (Vec::new(), per_rank)
     }
 
-    async fn flush_grpc_group(members: Vec<Arc<dyn Worker>>) -> FlushOutcome {
+    async fn flush_grpc_group(mut members: Vec<Arc<dyn Worker>>) -> FlushOutcome {
+        // Try already-connected ranks first so an unready rank never triggers an extra dial.
+        members.sort_by_key(|w| (w.engine_connection_if_initialized().is_none(), w.dp_rank()));
         let pairs = Self::flush_pairs(&members);
         let mut per_rank = Vec::with_capacity(members.len());
+        let mut tried_auth: Vec<(Option<String>, tonic::Status)> = Vec::new();
         for (worker, (redacted, raw)) in members.into_iter().zip(pairs.iter()) {
+            let api_key = worker.api_key().cloned();
+            if let Some((_, prior_status)) = tried_auth.iter().find(|(k, _)| *k == api_key) {
+                let err = engine_admin::failed(raw, "flush_cache", prior_status.to_string());
+                per_rank.push((redacted.clone(), err.to_string()));
+                continue;
+            }
             let client = match worker
                 .engine_connection()
                 .await
                 .and_then(|c| admin_backend_client(raw, "flush_cache", c))
             {
                 Ok(c) => c,
+                Err(WorkerError::ConnectionFailed { reason, .. })
+                    if reason.starts_with("Failed to connect to gRPC server: ")
+                        && !reason.contains(NO_ENGINE_CONNECTOR) =>
+                {
+                    Self::log_dropped_rank_errors(&per_rank);
+                    let failed = pairs
+                        .into_iter()
+                        .map(|(r, k)| {
+                            let err = WorkerError::ConnectionFailed {
+                                url: k,
+                                reason: reason.clone(),
+                            };
+                            (r, err.to_string())
+                        })
+                        .collect();
+                    return (Vec::new(), failed);
+                }
                 Err(e) => {
                     per_rank.push((redacted.clone(), e.to_string()));
                     continue;
@@ -1952,13 +1991,15 @@ impl WorkerManager {
             if let Err(ref status) = outcome {
                 if matches!(
                     status.code(),
-                    Code::Unavailable | Code::Unauthenticated | Code::PermissionDenied
+                    Code::Unauthenticated | Code::PermissionDenied
                 ) {
                     let err = engine_admin::failed(raw, "flush_cache", status.to_string());
+                    tried_auth.push((api_key, status.clone()));
                     per_rank.push((redacted.clone(), err.to_string()));
                     continue;
                 }
             }
+            Self::log_dropped_rank_errors(&per_rank);
             return Self::map_grpc_flush(pairs, outcome);
         }
         (Vec::new(), per_rank)
@@ -1996,12 +2037,10 @@ impl WorkerManager {
                 },
                 mode @ (ConnectionMode::Http | ConnectionMode::Grpc) => {
                     let ranked = worker.dp_rank().is_some();
-                    let addr = if !ranked {
-                        worker.url()
-                    } else if mode == ConnectionMode::Http {
-                        worker.http_base_url()
-                    } else {
+                    let addr = if ranked {
                         worker.base_url()
+                    } else {
+                        worker.url()
                     };
                     direct
                         .entry((mode, ranked, addr.to_string()))
