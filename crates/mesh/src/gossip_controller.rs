@@ -432,7 +432,7 @@ impl GossipController {
     ) -> DialOutcome
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<bool>>,
+        Fut: Future<Output = Result<DialResult>>,
     {
         let retry_manager = retry_managers.entry(peer.clone()).or_default();
         if !retry_manager.should_retry() {
@@ -441,13 +441,22 @@ impl GossipController {
             };
         }
         match connect().await {
-            Ok(_) if matches!(peer, PeerKey::Join(_)) && !has_another_member() => {
-                retry_manager.record_attempt();
-                DialOutcome::JoinPeerAlone {
-                    next_delay: retry_manager.next_delay(),
-                }
-            }
-            Ok(live) => {
+            Ok(result) => {
+                let live = if matches!(peer, PeerKey::Join(_)) {
+                    if !has_another_member() {
+                        retry_manager.record_attempt();
+                        return DialOutcome::JoinPeerAlone {
+                            next_delay: retry_manager.next_delay(),
+                        };
+                    }
+                    result != DialResult::Other
+                } else {
+                    match result {
+                        DialResult::Live => true,
+                        DialResult::SelfAlive => has_another_member(),
+                        DialResult::Other => false,
+                    }
+                };
                 retry_manager.reset();
                 DialOutcome::Connected { live }
             }
@@ -463,18 +472,20 @@ impl GossipController {
     }
 
     /// Returns `None` for statuses other than `Alive` and `Leaving`, this node, a stale socket or a
-    /// stale reply under the answering name; only an `Alive` reply to a probe that saw the latest
-    /// departure restores a member.
+    /// stale reply under the answering name; the boolean marks a fresh `Alive` reply from this node.
     fn record_in_table_with(
         state: &ClusterState,
         self_name: &str,
         probe: &Probe<'_>,
         node_update: &NodeUpdate,
         membership: Option<&watch::Sender<u64>>,
-    ) -> Option<NodeState> {
+    ) -> (Option<NodeState>, bool) {
         let mut changed = false;
-        let recorded = {
+        let (recorded, self_alive) = {
             let mut table = state.write();
+            let self_alive = node_update.name == self_name
+                && node_update.status() == NodeStatus::Alive
+                && probe.accepts(&table, self_name, node_update);
             let mut write = |change| {
                 let written = write_member(&mut table, self_name, change);
                 if membership_changed(written.as_ref()) {
@@ -501,14 +512,16 @@ impl GossipController {
                     log::info!("{}", member_transition_line(&entry, how));
                 }
             }
-            recorded
+            (recorded, self_alive)
         };
         if changed {
             if let Some(tx) = membership {
                 notify_membership(tx);
             }
         }
-        let (held, entry) = recorded?;
+        let Some((held, entry)) = recorded else {
+            return (None, self_alive);
+        };
         let held = held.as_ref().map(status_of);
         if held != Some(status_of(&entry)) {
             log::info!(
@@ -525,7 +538,7 @@ impl GossipController {
                 )
             );
         }
-        Some(entry)
+        (Some(entry), self_alive)
     }
 
     /// A live member must answer under its own name because another node may now hold the old
@@ -537,7 +550,7 @@ impl GossipController {
         relay_address: &str,
         node_update: &NodeUpdate,
         membership: Option<&watch::Sender<u64>>,
-    ) -> Option<bool> {
+    ) -> Option<DialResult> {
         if let Some(probed) = probe
             .live_target()
             .filter(|target| is_confirmed(target) && node_update.name != target.name)
@@ -551,19 +564,22 @@ impl GossipController {
             return None;
         }
         log::debug!("Received NodeUpdate through the relay: {:?}", node_update);
-        let recorded = Self::record_in_table_with(state, self_name, probe, node_update, membership);
-        let self_alive = node_update.name == self_name && node_update.status() == NodeStatus::Alive;
-        let has_other_live = self_alive
-            && state
-                .read()
-                .iter()
-                .any(|(name, node)| name != self_name && is_live(node));
-        Some(has_other_live || recorded.is_some_and(|entry| status_of(&entry) == NodeStatus::Alive))
+        let (recorded, self_alive) =
+            Self::record_in_table_with(state, self_name, probe, node_update, membership);
+        Some(
+            if recorded.is_some_and(|entry| status_of(&entry) == NodeStatus::Alive) {
+                DialResult::Live
+            } else if self_alive {
+                DialResult::SelfAlive
+            } else {
+                DialResult::Other
+            },
+        )
     }
 
-    async fn record_answer(&self, probe: &Probe<'_>, node_update: NodeUpdate) -> bool {
+    async fn record_answer(&self, probe: &Probe<'_>, node_update: NodeUpdate) -> DialResult {
         log::debug!("Received NodeUpdate from peer: {:?}", node_update);
-        let recorded = Self::record_in_table_with(
+        let (recorded, self_alive) = Self::record_in_table_with(
             &self.state,
             &self.self_name,
             probe,
@@ -571,7 +587,11 @@ impl GossipController {
             self.membership.as_deref(),
         );
         let Some(updated_peer) = recorded else {
-            return false;
+            return if self_alive {
+                DialResult::SelfAlive
+            } else {
+                DialResult::Other
+            };
         };
 
         if node_update.status == NodeStatus::Alive as i32 {
@@ -585,9 +605,9 @@ impl GossipController {
                     e
                 );
             }
-            return true;
+            return DialResult::Live;
         }
-        false
+        DialResult::Other
     }
 
     /// A failed probe advances only an unchanged live entry to `Suspected`, then
@@ -607,7 +627,7 @@ impl GossipController {
         Some(verdict)
     }
 
-    async fn connect_to_peer(&self, target: &DialTarget) -> Result<bool> {
+    async fn connect_to_peer(&self, target: &DialTarget) -> Result<DialResult> {
         let peer = &target.node;
         log::debug!("Connecting to peer {} at {}", peer.name, peer.address);
 
@@ -622,7 +642,7 @@ impl GossipController {
         };
         let peer_addr = &peer.address;
         let peer_name = &peer.name;
-        let live = match self
+        let result = match self
             .dialer
             .ping(
                 peer,
@@ -635,14 +655,13 @@ impl GossipController {
             Ok(node_update) => {
                 let answered = node_update.name.clone();
                 let status = node_update.status();
-                let self_alive = answered == self.self_name && status == NodeStatus::Alive;
-                let live = self.record_answer(&probe, node_update).await;
-                if matches!(target.key, PeerKey::Join(_)) && !live && !self_alive {
+                let result = self.record_answer(&probe, node_update).await;
+                if matches!(target.key, PeerKey::Join(_)) && result == DialResult::Other {
                     return Err(anyhow::anyhow!(
                         "Join peer {peer_name} at {peer_addr} answered as {answered} ({status:?}), not recorded live"
                     ));
                 }
-                live || (self_alive && self.has_another_member())
+                result
             }
             Err(e) => {
                 if matches!(target.key, PeerKey::Join(_)) {
@@ -663,7 +682,7 @@ impl GossipController {
                         && v.status == NodeStatus::Alive as i32
                 });
                 let random_nodes = get_random_values_refs(&map, 3);
-                let mut relayed_live = None;
+                let mut relayed_result = None;
                 for node in random_nodes {
                     log::debug!(
                         "Trying to ping-req node {}, req target: {}",
@@ -676,7 +695,7 @@ impl GossipController {
                         .ping(node, Some(relay_probe.relay_request()))
                         .await;
                     if let Ok(node_update) = relayed {
-                        let Some(live) = Self::record_relayed_answer_with(
+                        let Some(result) = Self::record_relayed_answer_with(
                             &self.state,
                             &self.self_name,
                             &relay_probe,
@@ -686,11 +705,11 @@ impl GossipController {
                         ) else {
                             continue;
                         };
-                        relayed_live = Some(live);
+                        relayed_result = Some(result);
                         break;
                     }
                 }
-                if relayed_live.is_none() {
+                if relayed_result.is_none() {
                     let failed = anyhow::anyhow!(
                         "Failed to connect to peer {peer_name}: direct ping and ping-req both failed"
                     );
@@ -771,13 +790,13 @@ impl GossipController {
                     );
                     return Err(failed);
                 }
-                relayed_live.unwrap_or(false)
+                relayed_result.unwrap_or(DialResult::Other)
             }
         };
 
         log::debug!("Successfully connected to peer {}", peer_addr);
 
-        Ok(live)
+        Ok(result)
     }
 
     fn is_live_peer(&self, name: &str, node: &NodeState) -> bool {
@@ -1024,9 +1043,17 @@ fn get_random_values_refs<K, V>(map: &BTreeMap<K, V>, k: usize) -> Vec<&V> {
     values.sample(&mut rng, k).copied().collect()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DialResult {
+    Live,
+    SelfAlive,
+    Other,
+}
+
 #[derive(Debug)]
 enum DialOutcome {
-    /// The peer answered; its retry state is reset. `live` is true for an accepted live reply or self.
+    /// The peer answered; its retry state is reset. `live` is true for an accepted `Alive` reply,
+    /// or this node's own fresh `Alive` word while another member is live.
     Connected { live: bool },
     /// The join peer answered without adding a live member. Its backoff still applies.
     JoinPeerAlone { next_delay: Duration },
@@ -1177,7 +1204,7 @@ impl GossipController {
         probe: &Probe<'_>,
         node_update: &NodeUpdate,
     ) -> Option<NodeState> {
-        Self::record_in_table_with(state, self_name, probe, node_update, None)
+        Self::record_in_table_with(state, self_name, probe, node_update, None).0
     }
 
     pub(crate) fn record_relayed_answer(
