@@ -1,8 +1,3 @@
-//! Storage request-context middleware.
-//!
-//! Maps configured request headers onto a [`StorageRequestContext`] so the
-//! storage layer can read tenant/user/etc. fields without re-parsing headers.
-
 use std::sync::Arc;
 
 use axum::{

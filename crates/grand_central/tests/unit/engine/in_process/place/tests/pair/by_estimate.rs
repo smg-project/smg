@@ -1,9 +1,3 @@
-//! For uncached-token matches, subtract the longest whole-block prefix the model's cache
-//! index reports for any listed prefill, even one without the binding's label. Only prefills
-//! count because they compute the prompt. Naming a worker by number skips the estimate,
-//! so both calls count the whole prompt as uncached. Name lookup, placement and decode label
-//! lookup share one count of held blocks. `decode_again` reuses it even after cache updates.
-
 use std::cell::Cell;
 
 use kv_index::ChainIndex;
@@ -28,8 +22,6 @@ fn gold_for_cold_prompts(generation: u64, estimates: bool) -> AppliedSpec {
     AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
 }
 
-/// With estimates enabled, only the first binding requires gold workers. Keeping the gold
-/// decode busier makes the unrestricted binding prefer the other decode.
 fn cold_prompts_document(generation: u64, estimates: bool) -> PolicySpec {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = generation;
@@ -102,7 +94,6 @@ fn a_pair_is_placed_by_the_binding_its_estimate_names() {
     lists.decodes[0].decrement_load();
 }
 
-/// The two cases catch both re-estimating after the send and dropping a saved nonzero count.
 #[test]
 fn a_pairs_decode_decided_again_states_the_estimate_its_first_call_took() {
     let (engine, index) = over_an_index(gold_for_cold_prompts(1, true));
@@ -175,7 +166,6 @@ fn a_pair_that_names_its_worker_takes_no_estimate_at_either_call() {
     }
 }
 
-/// Here the cold binding allows `decode` on both sides. The locked stock binding ignores the name.
 #[test]
 fn a_named_pair_goes_by_the_estimate_its_names_lookup_took() {
     let mut document = cold_prompts_document(1, true);
@@ -215,7 +205,6 @@ fn a_named_pair_goes_by_the_estimate_its_names_lookup_took() {
     }
 }
 
-/// The second header read caches the prompt between name lookup and placement.
 #[test]
 fn a_named_pair_goes_by_one_estimate_under_a_document_of_pairs_alone() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -233,7 +222,6 @@ fn a_named_pair_goes_by_one_estimate_under_a_document_of_pairs_alone() {
         .naming_profiles();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     let (engine, index) = over_an_index(spec.expect("the document validates"));
-    // No single bindings, sampling or lease listeners here. Pairs ignore `single_first`.
     assert_eq!(engine.in_force().single_first, SingleFirst::Place);
     let lists = Lists::of(2, 2);
     let classes = lists.every();
@@ -275,7 +263,6 @@ fn a_named_pair_goes_by_one_estimate_under_a_document_of_pairs_alone() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Here the model's two decode profiles require a label lookup by request after the decision.
 #[test]
 fn a_pairs_decode_label_is_that_of_the_binding_its_one_estimate_chose() {
     let mut document = PolicySpec::pair_presets("random", "random").expect("presets");
@@ -301,7 +288,6 @@ fn a_pairs_decode_label_is_that_of_the_binding_its_one_estimate_chose() {
     let classes = lists.every();
     let tokens: Vec<u32> = (0..1_600).collect();
     let prefill = lists.prefills[0].as_ref();
-    // With no turns or scorers, the rule first runs between the decision and the label lookup.
     let learns = |_: &dyn Worker| {
         prompt_entry::stores(engine, &index, prefill, &tokens);
         true
@@ -322,7 +308,6 @@ fn a_pairs_decode_label_is_that_of_the_binding_its_one_estimate_chose() {
     assert_eq!(placed_by("held", false), (Some(1), Some("decode")));
 }
 
-/// Without estimates the saved count is zero, so a later estimating spec counts the whole prompt.
 #[test]
 fn a_pair_placed_under_no_estimate_is_estimated_whole_at_its_decode_call() {
     let (engine, index) = over_an_index(gold_for_cold_prompts(1, false));

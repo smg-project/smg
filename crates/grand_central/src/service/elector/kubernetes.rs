@@ -1,13 +1,5 @@
-//! One `coordination.k8s.io/v1` Lease per election. The server checks the resource version
-//! on replacement. Acquiring an existing Lease requires the version observed because a
-//! reset can restore an identical record. Renewals and releases may retry after metadata
-//! changes if the record still matches.
-//!
-//! The spec stores wall times to the microsecond. After the first acquisition, a new
-//! `acquireTime` on a held record increments `leaseTransitions` even for the same holder.
-//! Renewals and releases keep the count. A release clears `holderIdentity` and records
-//! the acquisition in an annotation. The first write of a held record rejects a lease
-//! duration that is not a whole number of seconds.
+//! Acquiring an existing Lease requires the version observed because a reset can restore an
+//! identical record; a new `acquireTime` on a held record increments `leaseTransitions`.
 
 use std::{borrow::Cow, collections::BTreeMap, fmt, io};
 
@@ -21,7 +13,6 @@ use tokio::runtime::Handle;
 
 use super::{ConditionalWriteOutcome, ElectError, LeaseBackend, LeaseRecord};
 
-/// The annotation on the `Lease` object that carries the fencing term.
 pub const TERM_ANNOTATION: &str = "smg.policy/term";
 const RELEASE_ANNOTATION: &str = "smg.policy/released-by";
 
@@ -30,19 +21,13 @@ const MOVES_UNDER_AN_UNCHANGED_RECORD: usize = 3;
 const CONFLICT: u16 = 409;
 const NOT_FOUND: u16 = 404;
 
-/// Run the elector on a dedicated thread, never a runtime worker. Lease I/O blocks it.
-/// Build the client inside the multi-thread runtime that owns the handle. On a
-/// current-thread runtime, `Handle::block_on` needs another thread to drive I/O.
-/// A read timeout at or below the renew deadline bounds stalled reads. The fence expires
-/// independently. Disable the default retry in the client's `Config` or a try-later
-/// response can delay a call for the interval the server specifies.
+/// Run on a dedicated thread, never a runtime worker: Lease I/O blocks it. Disable the client's
+/// default retry, or a try-later response can delay a call.
 pub struct KubernetesLease {
     api: Api<Lease>,
     namespace: String,
     name: String,
     handle: Handle,
-    /// The last read or write response supplies the next write's
-    /// resource version and metadata.
     seen: Option<Lease>,
 }
 

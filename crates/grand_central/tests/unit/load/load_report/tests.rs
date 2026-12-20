@@ -46,7 +46,6 @@ pub(crate) fn ranked_load(at: Instant, ranks: &[(i32, Option<Instant>)]) -> Work
 
 type Publication = (Option<WorkerLoadResponse>, Option<(u32, Instant)>);
 
-/// Each publication and the sum a reader should accept, if any.
 pub(crate) fn poll_steps(pushed: Instant) -> impl Iterator<Item = Publication> {
     let quiet = pushed - Duration::from_millis(20);
     let live = (2, Some(pushed));
@@ -132,10 +131,6 @@ fn counts_add_over_the_ranks_and_ratios_average() {
     assert_eq!(row.report_age_ms, 0);
 }
 
-/// One rank without the count, a report that lists fewer ranks than it
-/// states, or a report with no rank, is a report that does not count
-/// resident tokens, not a count of zero: so reads the gateway's own
-/// total of the same report.
 #[test]
 fn resident_tokens_are_counted_only_when_every_rank_sends_them() {
     let now = Instant::now();
@@ -157,11 +152,6 @@ fn resident_tokens_are_counted_only_when_every_rank_sends_them() {
     );
 }
 
-/// Ranks that state counts past what one sum of their width holds make
-/// a counted row of the most its field states, and under the least
-/// count a row that reads none: nothing wraps. The sum is exact in any
-/// order of the ranks, so a rank of the other sign gives back what the
-/// ranks ahead of it took the sum past.
 #[test]
 fn resident_tokens_past_what_one_sum_holds_saturate() {
     let now = Instant::now();
@@ -175,8 +165,6 @@ fn resident_tokens_past_what_one_sum_holds_saturate() {
         let row = load_row(&stated, Role::Single, now, now, SignalSource::Poll);
         (row.resident_tokens, row.resident_counted)
     };
-    // The gateway's own total of the same reports is the same whole sum,
-    // held at the ends of its count.
     let total_of = |counts: &[i64]| {
         report(counts.iter().copied().map(stating).collect()).total_resident_tokens()
     };
@@ -184,8 +172,6 @@ fn resident_tokens_past_what_one_sum_holds_saturate() {
     assert_eq!(total_of(&[i64::MAX, i64::MAX]), Some(i64::MAX));
     assert_eq!(row_of(&[i64::MIN, i64::MIN]), (0, true));
     assert_eq!(total_of(&[i64::MIN, i64::MIN]), Some(i64::MIN));
-    // Mixed signs: a whole sum that one count of the ranks' width holds,
-    // past steps that one such count does not.
     for counts in [
         [i64::MAX, i64::MAX, i64::MIN],
         [i64::MAX, i64::MIN, i64::MAX],
@@ -198,8 +184,6 @@ fn resident_tokens_past_what_one_sum_holds_saturate() {
         row_of(&[i64::MIN, i64::MIN, i64::MAX, i64::MAX, 7]),
         (5, true)
     );
-    // A rank that sends no count leaves the report without a total, also
-    // behind ranks whose sum already left one count's width.
     let mut silent = stating(0);
     silent.num_resident_tokens = None;
     let silent_last = report(vec![stating(i64::MAX), stating(i64::MAX), silent]);
@@ -217,9 +201,7 @@ fn an_idle_rank_adds_no_generation_rate() {
     assert_eq!(row.live_rate, 40);
 }
 
-/// Zero is the row's word for no rate, and a scorer drains such a row at
-/// its peers' mean rate: a busy worker's rate under one must not read so,
-/// and a rate stated as zero still must.
+/// Zero is the row's word for no rate, and a scorer drains such a row at its peers' mean rate.
 #[test]
 fn a_rate_under_one_token_a_second_is_a_rate_of_one() {
     let now = Instant::now();
@@ -313,8 +295,6 @@ fn negative_counts_and_ratios_over_one_are_clamped() {
     assert_eq!(row.live_rate, 0);
 }
 
-/// The declared signals `names`, each under `unit` and its reduction,
-/// in name order as the applied document lists them.
 fn columns(names: &[(&str, &str, AcrossRanks)]) -> Vec<SignalColumn> {
     let mut names = names.to_vec();
     names.sort_by_key(|&(name, ..)| name);
@@ -333,7 +313,6 @@ fn stated(name: &str, unit: &str, value: f64, age_ms: Option<u32>) -> NamedValue
     }
 }
 
-/// One rank that states `values` by name and no fixed count.
 fn stating(values: Vec<NamedValue>) -> SchedulerLoadSnapshot {
     SchedulerLoadSnapshot {
         values,
@@ -341,10 +320,6 @@ fn stating(values: Vec<NamedValue>) -> SchedulerLoadSnapshot {
     }
 }
 
-/// What the conversion hands of `report` under `columns`, received at
-/// `received` from a record sampled 50 ms before: each value by its
-/// name and unit, with its age at the receipt in milliseconds. A
-/// stated age counts back from the record's sample.
 fn made(
     report: &WorkerLoadResponse,
     columns: &[SignalColumn],
@@ -373,9 +348,6 @@ fn several_ranks_make_one_rows_value_as_the_signal_declares_under_the_oldest_sam
         ("total", "ms", AcrossRanks::Sum),
     ]);
     let names = ["largest", "middle", "smallest", "total"];
-    // Three ranks state 2, 5 and 11 of each name. The first states no
-    // age, so its value is as old as its record: 50 ms. The second's
-    // is 300 ms older than the record.
     let rank = |value, age| stating(names.map(|name| stated(name, "ms", value, age)).into());
     let whole = report(vec![
         rank(2.0, None),
@@ -391,7 +363,6 @@ fn several_ranks_make_one_rows_value_as_the_signal_declares_under_the_oldest_sam
             value("total", "ms", 18.0, 350),
         ]
     );
-    // Scoped to one rank, a report hands that rank's values as they are.
     let scoped = whole.for_dp_rank(None).map(|mut all| {
         all.loads.truncate(1);
         all
@@ -401,12 +372,6 @@ fn several_ranks_make_one_rows_value_as_the_signal_declares_under_the_oldest_sam
     assert_eq!(alone, names.map(|name| value(name, "ms", 2.0, 50)));
 }
 
-/// Each rank's values are dated by the rank's own sample where its
-/// entry states one, and by the report's where it states none: the
-/// report here is sampled 50 ms before the receipt. A value's own age
-/// counts back from its entry's sample. The worker's value stands
-/// under the oldest of its ranks' samples. An entry's sample is not
-/// held to its report's: one that is newer is read as it is.
 #[test]
 fn a_ranks_values_are_dated_by_its_own_sample_where_its_entry_states_one() {
     let received = Instant::now() + Duration::from_secs(5);
@@ -417,14 +382,10 @@ fn a_ranks_values_are_dated_by_its_own_sample_where_its_entry_states_one() {
         rank
     };
     let total = |sum, age| [value("total", "ms", sum, age)];
-    // One rank, sampled 400 ms ago, its value 30 ms older.
     let alone = report(vec![own(2.0, Some(400), Some(30))]);
     assert_eq!(made(&alone, &columns, received), total(2.0, 430));
-    // One rank whose own sample is newer than its report's.
     let newer = report(vec![own(2.0, Some(10), None)]);
     assert_eq!(made(&newer, &columns, received), total(2.0, 10));
-    // Two ranks: the first sampled 400 ms ago, the second as old as the
-    // report. Then the second states the older sample.
     let both = report(vec![own(2.0, Some(400), None), own(5.0, None, None)]);
     assert_eq!(made(&both, &columns, received), total(7.0, 400));
     let turned = report(vec![own(2.0, Some(10), None), own(5.0, Some(900), None)]);
@@ -446,16 +407,12 @@ fn a_row_has_a_value_only_where_every_rank_states_the_name_under_one_unit() {
         stated("partial", "ms", 1.0, None),
         stated("turned", "ms", 1.0, None),
         stated("twice", "ms", 1.0, None),
-        // A second statement by one rank: its first one is read.
         stated("twice", "ms", 64.0, None),
         stated("whole", "ms", 1.0, None),
-        // A name the document does not declare is not offered.
         stated("other", "ms", 1.0, None),
     ]);
     let second = stating(vec![
         stated("mixed", "seconds", 2.0, None),
-        // A rank's first statement rules: under another unit the row
-        // has no value, whatever the rank states of the name next.
         stated("turned", "seconds", 9.0, None),
         stated("turned", "ms", 2.0, None),
         stated("twice", "ms", 2.0, None),
@@ -465,14 +422,11 @@ fn a_row_has_a_value_only_where_every_rank_states_the_name_under_one_unit() {
         made(&report(vec![first.clone(), second]), &columns, received),
         [value("twice", "ms", 3.0, 50), value("whole", "ms", 3.0, 50)]
     );
-    // The ranks in the other order: the names the first one leaves out
-    // are none of the row's, and the one both state is.
     let late = stating(vec![stated("partial", "ms", 2.0, None)]);
     assert_eq!(
         made(&report(vec![late, first]), &columns, received),
         [value("partial", "ms", 3.0, 50)]
     );
-    // No declared signal and no rank hand nothing.
     let one = report(vec![stating(vec![stated("whole", "ms", 1.0, None)])]);
     assert_eq!(made(&one, &[], received), []);
     assert_eq!(made(&report(vec![]), &columns, received), []);
@@ -491,8 +445,6 @@ fn a_report_of_one_rank_hands_each_declared_name_at_its_first_statement() {
         stated("depth", "items", 3.0, None),
         stated("wait", "ms", 64.0, None),
     ])]);
-    // In the report's order: the one rank's values are handed as they
-    // are read, each under its own age or its record's.
     assert_eq!(
         made(&alone, &columns, received),
         [
@@ -500,7 +452,6 @@ fn a_report_of_one_rank_hands_each_declared_name_at_its_first_statement() {
             value("depth", "items", 3.0, 50)
         ]
     );
-    // A value that is no number is handed on: the cell's write refuses it.
     let odd = report(vec![stating(vec![stated("wait", "ms", f64::NAN, None)])]);
     let made = made(&odd, &columns, received);
     assert!(matches!(made.as_slice(), [(_, _, value, _)] if value.is_nan()));
@@ -544,8 +495,6 @@ fn the_fixed_token_counts_are_offered_under_their_names() {
         made(&report(vec![rank(1_000), rank(24)]), &columns, received),
         [value("kv_tokens_used", "tokens", 1_024.0, 50)]
     );
-    // A rank that drains states zero: the row's sum still stands, and a
-    // drained rank alone reads zero where its last count stood.
     assert_eq!(
         made(&report(vec![rank(1_000), rank(0)]), &columns, received),
         [value("kv_tokens_used", "tokens", 1_000.0, 50)]
@@ -580,7 +529,6 @@ fn a_rank_a_newer_poll_left_out_adds_nothing_to_the_row() {
 fn a_rank_a_newer_poll_left_out_states_no_signal_value() {
     let received = Instant::now() + Duration::from_secs(5);
     let columns = columns(&[("depth", "items", AcrossRanks::Max)]);
-    // Each rank of the report, left out or not, and whether the row has a value.
     let cases: [(&[bool], bool); 5] = [
         (&[false], true),
         (&[true], false),
@@ -772,7 +720,6 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
         (holder_row, peer_row, out)
     };
 
-    // Partial 1-of-2 pushed rank sets fail lists_every_rank() and must not spill.
     monitor.apply_pushed_load(&holder, 0, &backlogged_rank, now);
     monitor.apply_pushed_load(&peer, 0, &idle_rank, now);
     monitor.flush_pushed_for_test();
@@ -807,7 +754,6 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     assert_eq!(legacy_peer.complete_queue_tokens(), None);
     assert_eq!(legacy_scores, [1.0, 0.5]);
 
-    // Once both workers complete verified 2-rank pushed sets, backlog spill activates.
     for (w, r0, r1) in [
         (&holder, &backlogged_rank, &idle_rank),
         (&peer, &idle_rank, &idle_rank),

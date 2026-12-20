@@ -6,7 +6,6 @@ const DEFAULT_PROJECT_NAME: &str = "smg";
 /// target directory (the repository's CI checks out fresh): the baked version follows HEAD.
 const VERSION_FOLLOWS_HEAD: &str = "SMG_VERSION_FOLLOWS_HEAD";
 
-/// Set a compile-time environment variable with the SMG_ prefix
 macro_rules! set_env {
     ($name:expr, $value:expr) => {
         println!("cargo:rustc-env=SMG_{}={}", $name, $value);
@@ -14,12 +13,8 @@ macro_rules! set_env {
 }
 
 fn main() {
-    // Rebuild triggers: the manifest, plus the git files only under `SMG_VERSION_FOLLOWS_HEAD`.
-    // With the manifest alone the git values stay cached for the life of a target directory. The
-    // git triggers are opt-in: a `git stash`, a bare `git reset --hard` or a checkout of the
-    // current branch moves the HEAD reflog and would recompile the gateway's lib, bin and test
-    // targets. The repository's CI checks out fresh and restores no workspace-crate artifacts, so
-    // the manifest trigger covers it.
+    // The git rebuild triggers are opt-in: a `git stash` or `git reset --hard` moves the HEAD
+    // reflog and would recompile the gateway's targets.
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-env-changed={VERSION_FOLLOWS_HEAD}");
     if std::env::var_os(VERSION_FOLLOWS_HEAD).is_some_and(|value| !value.is_empty()) {
@@ -69,12 +64,8 @@ fn main() {
     );
 }
 
-/// The git files whose change means HEAD names another commit, resolved with `git rev-parse
-/// --git-path` (handles a worktree): `HEAD`, the branch's loose ref or `packed-refs`, the HEAD
-/// reflog (covers a packed ref turned loose), the reftable table list on that backend. Only
-/// existing files: cargo treats a missing trigger as always stale. Index and working tree are
-/// unwatched (`git status` rewrites the index), so the dirty flag is as fresh as the last re-run.
-/// Empty outside a git checkout (a crate tarball, a source archive): the values fall back.
+/// Only existing files: cargo treats a missing trigger as always stale. Index and working tree are
+/// unwatched, so the dirty flag is as fresh as the last re-run.
 fn git_state_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
     let Some(head) = git_path("HEAD") else {
@@ -92,7 +83,6 @@ fn git_state_files() -> Vec<PathBuf> {
     files
 }
 
-/// `git rev-parse --git-path <name>` as an absolute path, when the file exists.
 fn git_path(name: &str) -> Option<PathBuf> {
     let path = run_cmd("git", &["rev-parse", "--git-path", name])?;
     std::fs::canonicalize(path).ok()

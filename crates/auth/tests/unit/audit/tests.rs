@@ -28,10 +28,6 @@ fn test_audit_outcome_display() {
     assert_eq!(AuditOutcome::Denied.to_string(), "denied");
 }
 
-/// A subscriber that keeps, per audit line, how each field was recorded:
-/// as a string value (`record_str`) or as `Debug` text (`record_debug`).
-/// Lines on other targets (the middleware's own debug and warn lines)
-/// are not kept.
 #[derive(Default)]
 pub(crate) struct FieldCapture {
     pub(crate) events: std::sync::Mutex<Vec<Vec<(String, String)>>>,
@@ -82,7 +78,6 @@ impl tracing::Subscriber for FieldCapture {
     fn exit(&self, _: &span::Id) {}
 }
 
-/// The audit lines `log` wrote, each as its recorded fields in order.
 pub(crate) fn recorded_events(log: impl FnOnce()) -> Vec<Vec<(String, String)>> {
     let capture = std::sync::Arc::new(FieldCapture::default());
     tracing::subscriber::with_default(capture.clone(), log);
@@ -90,15 +85,12 @@ pub(crate) fn recorded_events(log: impl FnOnce()) -> Vec<Vec<(String, String)>> 
     events.clone()
 }
 
-/// The value of `name` in one line's fields, without the `str:` or
-/// `debug:` prefix that says how it was recorded.
 pub(crate) fn field<'a>(line: &'a [(String, String)], name: &str) -> Option<&'a str> {
     line.iter()
         .find(|(field, _)| field == name)
         .map(|(_, value)| value.split_once(':').map_or(value.as_str(), |(_, v)| v))
 }
 
-/// The optional fields of every line `log` wrote, flattened.
 fn recorded_fields(log: impl FnOnce()) -> Vec<(String, String)> {
     recorded_events(log)
         .into_iter()
@@ -290,7 +282,6 @@ fn test_audit_event_sanitizes_inputs() {
         Some("error\x00with\x1bnull"),
     );
 
-    // Verify sanitization was applied
     assert!(!event.principal.contains('\n'));
     assert!(event.principal.contains("\\n"));
     assert!(!event.path.contains('\r'));

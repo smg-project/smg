@@ -1,13 +1,9 @@
-//! A draw that is refused and falls back to the whole pass: each worker's
-//! record is written at most once, and the decision reads it as written.
-
 use super::{
     draws::{answer, targets},
     *,
 };
 use crate::engine::decision::LiftedVeto;
 
-/// A draw that falls back to the whole pass writes each worker once, without rereading drawn rows.
 #[test]
 fn a_refused_draw_fallback_writes_each_worker_once() {
     use crate::{
@@ -73,7 +69,6 @@ fn a_refused_draw_fallback_writes_each_worker_once() {
         }
     }
 
-    // Masked and retried fallback arms also write each worker once.
     let masked_workers = fleet(DRAW_FROM);
     let stalled_all: Vec<u32> = (0..DRAW_FROM as u32).collect();
     let masked_cx = Constraints {
@@ -120,7 +115,6 @@ fn a_refused_draw_fallback_writes_each_worker_once() {
         assert_eq!(written, DRAW_FROM as u32, "excluded seed {seed}");
     }
 
-    // One ready worker in 16: `power_of_two` keeps worker 0 as first, then falls back on second.
     let sparse = fleet(DRAW_FROM);
     for worker in &sparse[1..] {
         worker.set_status(WorkerStatus::NotReady);
@@ -143,7 +137,6 @@ fn a_refused_draw_fallback_writes_each_worker_once() {
     }
     assert_eq!(widened, 64);
 
-    // Sampled `best` draws up to `2 * sample` rows and falls back when none pass.
     let best_doc: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["healthy"],"pick":{"best":{"sample":2}}}},"bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
     )
@@ -192,7 +185,6 @@ fn a_refused_draw_fallback_writes_each_worker_once() {
     }
     assert!(best_fallbacks > 0, "expected sampled best draw fallbacks");
 
-    // Taken-up `decide_or_again` draw writes each worker at most once across both asks.
     let mut cache_doc = PolicySpec::preset("cache_aware").expect("a built-in preset");
     cache_doc
         .profiles
@@ -270,7 +262,6 @@ fn a_refused_draw_fallback_writes_each_worker_once() {
     }
 }
 
-/// A worker whose state flips after the draw is still observed once in the decision.
 #[test]
 fn a_row_written_during_a_refused_draw_is_observed_once_in_the_decision() {
     let clock = DecisionClock::new();
@@ -325,7 +316,6 @@ fn a_row_written_during_a_refused_draw_is_observed_once_in_the_decision() {
         }
     }
 
-    // Sparse pool: worker 0 passes on first write and would flip NotReady if reread on fallback.
     let spec = applied("power_of_two");
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);

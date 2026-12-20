@@ -8,12 +8,10 @@ const THINK: &str = "<|via|>notes<|body|>";
 const REPLY: &str = "<|via|>reply<|body|>";
 const HEADER: &str = "<|via|>tool<|body|>";
 
-/// A neutral table with addressed calls and distinct thought, answer and argument states.
 fn table(next_key_closes: bool) -> Format {
     table_stopping_at(next_key_closes, &["<|done|>", "<eos>"])
 }
 
-/// [`table`] with `stops` the tokens the engine stops on.
 fn table_stopping_at(next_key_closes: bool, stops: &[&str]) -> Format {
     let thought_closes = [
         "<|stop|><|head|>assistant",
@@ -58,7 +56,6 @@ fn lit(text: &str) -> Atom {
     Atom::Lit(text.into())
 }
 
-/// An addressed call with raw tagged parameters.
 fn shape(next_key_closes: bool) -> CallShape {
     let run = |class: Class, min: u16, greedy: bool, slot: Slot| Atom::Run {
         class,
@@ -327,7 +324,6 @@ fn an_answer_format_is_the_answers_body() {
         )))["elements"][1]["elements"][1]
             .clone()
     };
-    // A JSON answer is the schema's JSON alone.
     assert_eq!(
         body(OutputAnswer::Json(&schema)),
         json!({"type": "json_schema", "json_schema": schema})
@@ -447,13 +443,9 @@ fn a_long_name_spells_its_other_names_on_a_small_stack() {
         .unwrap()
         .join()
         .unwrap();
-    // `root`, `t`, and one rule a node of the trie: its root and one a character.
     assert_eq!(text.lines().count(), LENGTH + 3);
 }
 
-/// Names given out of order, one a prefix of the others, one twice and one with a character the
-/// class escapes, spell the rules of their sorted trie: a node, then the nodes under it, child by
-/// child.
 #[test]
 fn names_out_of_order_spell_the_rules_of_their_sorted_trie() {
     assert_eq!(
@@ -595,9 +587,6 @@ fn a_json_value_takes_its_keys_in_the_schemas_order() {
     assert_eq!(keys, ["start", "end"]);
 }
 
-/// A required list that names one parameter many times is read once: whether each declared
-/// parameter is required costs one comparison with the one name, in the grammar and in the
-/// strict check, and every answer is that of the list naming it once.
 #[test]
 fn a_repeated_required_name_is_compared_once_a_parameter() {
     let spelling = spelling();
@@ -695,7 +684,6 @@ fn the_length_is_the_written_tags_without_building_it() {
         ),
     ];
     for next_key_closes in [true, false] {
-        // The table as it is, and bounding the answer's whitespace: the bound's key is counted.
         for bound in [None, Some(12)] {
             let mut table = table(next_key_closes);
             if let Some(run) = bound {
@@ -872,8 +860,6 @@ fn a_strict_tool_whose_schema_the_calls_hold_loosely_is_told() {
     assert!(unenforced(&loose, OutputPosition::InThought, OutputChoice::Required).is_some());
 }
 
-/// What a request asks of [`Format::turn_grammar`]: `tools` declared and callable under `choice`,
-/// with `answer`, the prompt ending at `prompt`.
 fn turn<'a>(
     tools: &'a [Tool],
     choice: OutputChoice,
@@ -901,14 +887,12 @@ fn the_turns_grammar_is_the_spellings_where_the_prompt_leaves_the_model() {
     };
     let auto = format.turn_grammar(&turn(&tools, OutputChoice::Auto, None, &start));
     assert_eq!(json_of(auto.unwrap()), built(OutputChoice::Auto, None));
-    // A forced call writes no answer: it leaves the answer's format out, Lark's included.
     let lark = OutputAnswer::Ebnf("start: \"y\"");
     let forced = format.turn_grammar(&turn(&tools, OutputChoice::Required, Some(lark), &start));
     assert_eq!(
         json_of(forced.unwrap()),
         built(OutputChoice::Required, None)
     );
-    // An answer in Lark's syntax is refused; one in xgrammar's is held.
     let why = format
         .turn_grammar(&turn(&[], OutputChoice::Auto, Some(lark), &start))
         .unwrap_err();
@@ -916,19 +900,14 @@ fn the_turns_grammar_is_the_spellings_where_the_prompt_leaves_the_model() {
     let xgrammar = OutputAnswer::Ebnf("root ::= \"y\"");
     let held = format.turn_grammar(&turn(&[], OutputChoice::Auto, Some(xgrammar), &start));
     assert!(held.unwrap().is_some());
-    // Inside an answer a forced call starts no grammar, and the table's tags decide.
     let answering = format!("user{OPENER}{REPLY}The answer");
     let inside = format.turn_grammar(&turn(&tools, OutputChoice::Required, None, &answering));
     assert_eq!(inside, Ok(None));
-    // A table whose calls spell no turn has no grammar for one.
     let unaddressed = crate::formats::qwen3(CallSyntax::Json);
     let none = unaddressed.turn_grammar(&turn(&tools, OutputChoice::Auto, None, &start));
     assert_eq!(none, Ok(None));
 }
 
-/// What the turn's grammar cannot hold refuses the request only where that grammar is built:
-/// where none starts, or one would be over its limits, the table's tags decide and the request's
-/// own grammar goes to the engine as it came.
 #[test]
 fn the_turns_grammar_refuses_only_what_it_would_hold() {
     let format = table(true);
@@ -956,18 +935,13 @@ fn the_turns_grammar_refuses_only_what_it_would_hold() {
             ..turn(tools, OutputChoice::Auto, answer, prompt)
         })
     };
-    // Where the grammar starts, each is refused.
     assert!(at(&[], Some(lark), &start).is_err());
     assert!(at(&weather, Some(regex), &start).is_err());
-    // Past text no field holds, no grammar starts.
     assert_eq!(at(&[], Some(lark), &elsewhere), Ok(None));
     assert_eq!(at(&weather, Some(regex), &elsewhere), Ok(None));
-    // A strict tool the calls would hold loosely, over the parameter limit: no grammar is built.
     assert_eq!(at(&crowded, None, &start), Ok(None));
 }
 
-/// A tool of `parameters` required parameters, each an object whose member refers to the first of
-/// `entries` definitions, each referring to the next.
 fn chained(parameters: usize, entries: usize) -> Tool {
     let defs: Map<String, Value> = (0..entries)
         .map(|k| {
@@ -997,9 +971,8 @@ fn chained(parameters: usize, entries: usize) -> Tool {
 
 #[test]
 fn a_long_chain_of_definitions_is_measured_and_built_in_one_walk() {
-    // Each definition is found by its name, so the chain costs its length, not its square: the
-    // grammar carries every definition, its length is still the written tag's, and twice the
-    // chain reads about twice the names, not four times as many.
+    // Each definition is found by its name, so a chain costs its length, not its square; twice the
+    // chain must read about twice the names.
     let names_read = |entries: usize| {
         let tools = [chained(1, entries)];
         let asked = output(OutputPosition::Start, &tools, OutputChoice::Required, None);
@@ -1021,9 +994,8 @@ fn a_long_chain_of_definitions_is_measured_and_built_in_one_walk() {
 
 #[test]
 fn values_past_the_size_bound_are_not_measured() {
-    // A thousand values each carry the same long chain: the turn's measure stops reading values
-    // once those it read pass the bound, so it reads no whole length, and the turn is refused as
-    // before. Each value is past a tenth of the bound, so ten at most are measured.
+    // Each value is past a tenth of the bound, so at most ten are measured before the turn's
+    // measure stops.
     let format = table(true);
     let tools = [chained(1000, 20_000)];
     let start = format!("user{OPENER}");
