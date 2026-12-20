@@ -5,11 +5,10 @@ use serde_json::json;
 use super::*;
 use crate::bed::{
     controller::Controller,
-    tests::{bed_of, writing},
+    tests::{bed_of, timed_out_behind_an_answer, writing},
     topology::WorkerPlace,
 };
 
-/// The gateway's worker list, in the shape the gateway answers it.
 fn worker_list() -> Value {
     json!({
         "workers": [
@@ -33,7 +32,6 @@ fn a_gateways_list_is_ready_when_it_names_every_worker_of_the_bed_as_healthy() {
     let urls =
         |urls: &[&str]| -> Vec<String> { urls.iter().map(|url| (*url).to_string()).collect() };
     assert!(all_healthy(&list, &urls(&["http://127.0.0.1:7001"])));
-    // A worker the list names as not healthy.
     assert!(!all_healthy(
         &list,
         &urls(&["http://127.0.0.1:7001", "http://127.0.0.1:7002"])
@@ -55,7 +53,6 @@ fn a_workers_load_is_the_sum_over_the_ranks_of_its_last_report() {
             waiting: 7
         })
     );
-    // A worker the gateway has read no report of, and a worker it does not list.
     assert_eq!(load_of(&list, "http://127.0.0.1:7002"), None);
     assert_eq!(load_of(&list, "http://127.0.0.1:7003"), None);
 }
@@ -69,7 +66,6 @@ fn a_grpc_workers_load_is_read_from_its_push_alone() {
         }] });
         load_of(&list, "http://127.0.0.1:7001").map(|load| load.waiting)
     };
-    // (the worker's wire, the version of its last report, the read)
     let cases = [
         ("grpc", "pushed", Some(5)),
         ("grpc", "mock", None),
@@ -88,8 +84,6 @@ fn a_grpc_workers_load_is_read_from_its_push_alone() {
 #[test]
 fn a_gateways_command_holds_one_attempt_where_its_cell_leaves_requests_to_it_open() {
     let bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
-    // The words of the gateway's command behind the harness's fixed ones,
-    // for a cell of these steps ahead of a read send, and of these words.
     let words = |steps: &str, args: &str| -> Vec<String> {
         let text = format!(
             "
@@ -112,14 +106,10 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
     };
     let workers = &["--worker-urls", "http://127.0.0.1:7001"][..];
     let log = &["--log-level", "debug"][..];
-    // An open send to the gateway: the limit stands ahead of the workers'
-    // addresses and of the cell's own words.
     assert_eq!(
         words("{ send: { as: held, open: true } }, ", "--log-level, debug"),
         [&["--retry-max-retries", "1"][..], workers, log].concat()
     );
-    // A cell that reads every answer keeps the limit it names, and one
-    // whose open requests go to a worker itself is given none.
     assert_eq!(
         words("", "--retry-max-retries, \"3\""),
         [workers, &["--retry-max-retries", "3"][..]].concat()
@@ -193,7 +183,6 @@ fn a_gateway_is_reached_by_its_name_and_the_first_one_where_none_is_named() {
         bed.metrics_page(Some("lead")).unwrap(),
         "http://127.0.0.1:7203/metrics"
     );
-    // A name that no gateway carries, and a bed with no gateway.
     let gone = bed.metrics_page(Some("g3")).unwrap_err().to_string();
     assert_eq!(gone, "the bed has no gateway `g3`");
     bed.gateways.clear();
@@ -229,26 +218,27 @@ expect: [{ answers: { of: read, status: 200 } }]
 async fn a_gateway_of_grpc_workers_is_not_up_before_it_answers_ready() {
     let urls = ["grpc://127.0.0.1:7001".to_string()];
     let list = json!({ "workers": [{ "url": urls[0], "is_healthy": true }] }).to_string();
-    let gateway = writing(move |number| match number {
-        0 => format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}",
-            list.len()
-        ),
-        _ => "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-            .to_string(),
-    });
+    let listed = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}",
+        list.len()
+    );
+    let busy = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
     let mut bed = bed_of(&[]);
     let client = http::client().unwrap();
-    let deadline = Instant::now() + Duration::from_millis(300);
-    let waited = bed
-        .until_serves(&client, &gateway, &urls, true, None, deadline)
-        .await;
-    let refused = format!("{:#}", waited.unwrap_err());
+    // A gateway for each wait: only the first answer of one is the list.
+    let refused = timed_out_behind_an_answer("/workers not ready", async |deadline| {
+        let listed = listed.clone();
+        let gateway = writing(move |number| match number {
+            0 => listed.clone(),
+            _ => busy.to_string(),
+        });
+        bed.until_serves(&client, &gateway, &urls, true, None, deadline)
+            .await
+    })
+    .await;
     assert!(refused.contains("/readiness not ready"), "{refused}");
 }
 
-/// With debug logging on, a gateway is not up until its log records the hash
-/// ring fill for every model's full worker count.
 #[tokio::test]
 async fn a_gateway_with_debug_logging_waits_for_its_hash_rings_to_fill() {
     let urls = [
@@ -285,7 +275,6 @@ async fn a_gateway_with_debug_logging_waits_for_its_hash_rings_to_fill() {
         refused.contains("Filled the hash ring model_id=\"mock-model\" workers=2 "),
         "{refused}"
     );
-    // Logging only `unknown` does not satisfy the named model's ring.
     std::fs::write(
         &log,
         "2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"unknown\" workers=2 elapsed=1ms\n",
@@ -300,7 +289,6 @@ async fn a_gateway_with_debug_logging_waits_for_its_hash_rings_to_fill() {
         refused.contains("Filled the hash ring model_id=\"mock-model\" workers=2 "),
         "{refused}"
     );
-    // Both rings filled satisfies the wait.
     std::fs::write(
         &log,
         "2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=2 elapsed=1ms\n\
@@ -406,8 +394,6 @@ expect: [{ answers: { of: read, status: 200 } }]
     assert_eq!(words[urls - 2..urls], ["--tokenizer-path", TOKENIZER]);
 }
 
-/// Every `--flag` `Bed::launch` sets, standalone or under a controller, is
-/// refused when a cell repeats it in `gateway.args`.
 #[test]
 fn every_flag_the_bed_sets_for_the_gateway_is_refused_in_a_cell() {
     let base = "

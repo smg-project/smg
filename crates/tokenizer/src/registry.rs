@@ -1,22 +1,3 @@
-//! Tokenizer registry for dynamic tokenizer loading.
-//!
-//! Thread-safe and deduplicated, for IGW mode: HTTP and gRPC routers share tokenizers
-//! across workers.
-//!
-//! ## ID vs Name Lookup
-//!
-//! A tokenizer has two keys:
-//! - **ID (UUID)**: generated at registration, immutable
-//! - **Name**: user-provided, must be unique
-//!
-//! Lookup behavior:
-//! - `get(key)`: tries name first, then ID
-//! - `get_by_id(id)`: Exact ID match only
-//! - `get_by_name(name)`: Exact name match only
-//! - `remove(name)`: Removes by name
-//! - `remove_by_id(id)`: Removes by ID
-//! - `remove_if_id(name, id)`: Removes by name while the name maps to that ID
-
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -31,14 +12,12 @@ use crate::traits::Tokenizer;
 /// Outcome of a tokenizer load operation
 #[derive(Debug, Clone)]
 pub enum LoadOutcome {
-    /// Newly loaded and registered
     Loaded { id: String },
-    /// Already registered under the name; carries the existing ID
     AlreadyExists { id: String },
 }
 
 impl LoadOutcome {
-    /// The ID, for either outcome
+    /// The ID, for either outcome.
     pub fn id(&self) -> &str {
         match self {
             LoadOutcome::Loaded { id } => id,
@@ -62,14 +41,11 @@ pub enum LoadError {
     LoadFailed(String),
 }
 
-/// Metadata and tokenizer instance for a registered tokenizer
+/// Metadata and tokenizer instance for a registered tokenizer.
 #[derive(Clone)]
 pub struct TokenizerEntry {
-    /// Unique identifier (UUID)
     pub id: String,
-    /// User-provided name, unique in the registry
     pub name: String,
-    /// Source path or HuggingFace model ID
     pub source: String,
     pub tokenizer: Arc<dyn Tokenizer>,
 }
@@ -85,20 +61,11 @@ pub struct TokenizerRegistry {
     tokenizers: DashMap<String, TokenizerEntry, FxBuildHasher>,
     /// Secondary index: name -> UUID
     name_to_id: DashMap<String, String, FxBuildHasher>,
-    /// Per-name loading locks, removed by [`LoadingLockGuard`]
     loading_locks: DashMap<String, Arc<Mutex<()>>>,
 }
 
-/// RAII guard that removes the loading lock entry on drop, on completion, early return,
-/// cancellation or panic.
-///
-/// The entry stays while another load holds a reference to the lock, so a load that arrives
-/// meanwhile (a failed load's retry) joins it instead of making a second lock: two loads of one
-/// name never run together and publish two entries. The last load out removes the entry.
-/// Declared before the mutex guard in [`TokenizerRegistry::load`], it drops after the mutex
-/// guard and after the pending lock future of a cancelled waiter, so it counts once this load's
-/// own reference is gone. `remove_if` and `entry` take the same shard lock, so no clone slips in
-/// between the count and the removal.
+/// Removes the loading lock entry only when no other load holds the lock; declared before the mutex
+/// guard in `load` so it drops after it, and `remove_if` shares `entry`'s shard lock.
 struct LoadingLockGuard<'a> {
     locks: &'a DashMap<String, Arc<Mutex<()>>>,
     key: String,
@@ -124,19 +91,7 @@ impl TokenizerRegistry {
         Uuid::now_v7().to_string()
     }
 
-    /// Load and register a tokenizer
-    ///
-    /// Validates inputs and deduplicates by name; the per-name lock lets one load per name run.
-    ///
-    /// # Arguments
-    /// * `id` - Pre-generated UUID (use `generate_id()` to create one)
-    /// * `name` - User-provided name (used for deduplication, must not be empty)
-    /// * `source` - Source path or HuggingFace model ID (must not be empty)
-    /// * `loader` - Async function that loads the tokenizer
-    ///
-    /// # Returns
-    /// `Loaded { id }` if newly loaded, `AlreadyExists { id }` if the name was registered, or
-    /// `Err(LoadError)` if validation or loading failed.
+    /// Load and register a tokenizer.
     pub async fn load<F, Fut>(
         &self,
         id: &str,
@@ -176,7 +131,6 @@ impl TokenizerRegistry {
             locks: &self.loading_locks,
             key: name.to_string(),
         };
-        // The mutex guard owns this load's reference to the lock.
         let _mutex_guard = lock.lock_owned().await;
 
         // Re-check under the lock: another load may have published the name meanwhile
@@ -211,10 +165,6 @@ impl TokenizerRegistry {
         Ok(LoadOutcome::Loaded { id: id.to_string() })
     }
 
-    /// Register a preloaded tokenizer with a pre-generated ID
-    ///
-    /// Atomically inserts it only if no tokenizer has the same name. Returns `Some(id)` if
-    /// registered, `None` if the name already existed. For tests; production code uses `load()`.
     #[cfg(test)]
     pub fn register(
         &self,
@@ -289,7 +239,7 @@ impl TokenizerRegistry {
         self.tokenizers.is_empty()
     }
 
-    /// List all registered tokenizers, sorted by name
+    /// List all registered tokenizers, sorted by name.
     pub fn list(&self) -> Vec<TokenizerEntry> {
         let mut entries: Vec<TokenizerEntry> =
             self.tokenizers.iter().map(|e| e.value().clone()).collect();
@@ -334,7 +284,7 @@ impl TokenizerRegistry {
         self.tokenizers.remove(id).map(|(_, entry)| entry)
     }
 
-    /// Remove a tokenizer by name; returns the entry if it was present
+    /// Remove a tokenizer by name; returns the entry if it was present.
     pub fn remove(&self, name: &str) -> Option<TokenizerEntry> {
         if let Some((_, id)) = self.name_to_id.remove(name) {
             self.tokenizers.remove(&id).map(|(_, e)| e)
@@ -476,7 +426,6 @@ mod tests {
             let handle = tokio::spawn(async move {
                 registry
                     .load(&id, "model1", "source", || async {
-                        // Slow loader, so the tasks overlap
                         sleep(Duration::from_millis(10)).await;
                         load_count.fetch_add(1, Ordering::SeqCst);
                         Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
@@ -613,7 +562,6 @@ mod tests {
         let result = handle.await;
         assert!(result.is_err(), "Task should have panicked");
 
-        // The guard removed the loading lock: a second load must not deadlock on a stale one.
         let id = TokenizerRegistry::generate_id();
         let outcome = registry
             .load(&id, "panic-model", "source", || async {
@@ -650,7 +598,6 @@ mod tests {
         assert!(outcome.is_newly_loaded());
         assert_eq!(registry.len(), 2);
 
-        // The loader is not called for a name that is already registered.
         let id3 = TokenizerRegistry::generate_id();
         let outcome = registry
             .load(&id3, "model1", "source1", || async {
@@ -663,8 +610,6 @@ mod tests {
         assert_eq!(outcome.id(), id1); // Returns original ID
     }
 
-    /// A removal by name and ID, for one that read the entry under its name and acts later:
-    /// another ID takes nothing; the ID read goes with its name.
     #[tokio::test]
     async fn test_remove_if_id() {
         let registry = TokenizerRegistry::new();
@@ -714,8 +659,6 @@ mod tests {
         assert!(registry.is_empty());
     }
 
-    /// A removal by ID of an entry whose name is published under another ID takes the entry
-    /// alone; the name keeps mapping to the replacement.
     #[tokio::test]
     async fn test_remove_by_id_leaves_a_replacements_name() {
         let registry = TokenizerRegistry::new();
@@ -726,8 +669,6 @@ mod tests {
             })
             .await
             .unwrap();
-        // A release between its two steps (name taken, entry still stored), then a load
-        // publishes a replacement.
         registry.name_to_id.remove("model1").unwrap();
         let replacement = TokenizerRegistry::generate_id();
         registry
@@ -738,7 +679,6 @@ mod tests {
             .unwrap();
         assert!(registry.contains_id(&old));
 
-        // Takes the old entry alone; the name stays the replacement's.
         assert_eq!(registry.remove_by_id(&old).unwrap().id, old);
         assert!(!registry.contains_id(&old));
         assert_eq!(
@@ -790,13 +730,10 @@ mod tests {
         panic!("the lock under {name} never reached {clones} references");
     }
 
-    /// A failed load's lock stays for its waiter and the retry joins it: one entry, no lock
-    /// left. A guard that removed the lock under a waiter let the retry load beside it.
     #[tokio::test]
     async fn test_a_failed_loads_lock_stays_for_its_waiter() {
         let registry = Arc::new(TokenizerRegistry::new());
 
-        // A holds the lock inside its loader until told to fail.
         let (a_started_tx, a_started_rx) = oneshot::channel();
         let (a_fail_tx, a_fail_rx) = oneshot::channel();
         let a = {
@@ -814,7 +751,6 @@ mod tests {
         };
         a_started_rx.await.unwrap();
 
-        // B waits on A's lock.
         let (b_started_tx, b_started_rx) = oneshot::channel();
         let (b_finish_tx, b_finish_rx) = oneshot::channel();
         let id_b = TokenizerRegistry::generate_id();
@@ -833,7 +769,6 @@ mod tests {
         };
         wait_for_lock_clones(&registry, "model1", 3).await;
 
-        // A fails: the lock stays for B, which loads next.
         a_fail_tx.send(()).unwrap();
         assert!(matches!(a.await.unwrap(), Err(LoadError::LoadFailed(_))));
         b_started_rx.await.unwrap();
@@ -842,8 +777,6 @@ mod tests {
             "the lock stays for the waiter"
         );
 
-        // C, A's retry, arrives while B loads: it joins B's lock and answers
-        // with B's entry once B has published.
         let id_c = TokenizerRegistry::generate_id();
         let c = {
             let registry = registry.clone();
@@ -872,9 +805,6 @@ mod tests {
         );
     }
 
-    /// A removal by ID of an entry whose name is published under another ID holds that
-    /// publication read-locked through the removal: parked at its write, it keeps writes to the
-    /// name refused.
     #[tokio::test]
     async fn test_remove_by_id_holds_the_names_publication_through_the_removal() {
         let registry = Arc::new(TokenizerRegistry::new());
@@ -885,7 +815,6 @@ mod tests {
             })
             .await
             .unwrap();
-        // A release between its two steps, then a replacement published.
         registry.name_to_id.remove("model1").unwrap();
         let replacement = TokenizerRegistry::generate_id();
         registry
@@ -895,7 +824,6 @@ mod tests {
             .await
             .unwrap();
 
-        // The old entry's shard held read: the removal parks at its write.
         let parked = registry.tokenizers.get(&old).unwrap();
         let removal = {
             let registry = registry.clone();
@@ -926,8 +854,6 @@ mod tests {
         assert_eq!(registry.get_by_name("model1").unwrap().id, replacement);
     }
 
-    /// A waiter cancelled before it takes the mutex (a registration step that times out) leaves
-    /// no lock behind: the last load out, whichever it is, removes the entry.
     #[tokio::test]
     async fn test_a_waiter_cancelled_before_the_mutex_leaves_no_lock() {
         let registry = Arc::new(TokenizerRegistry::new());
@@ -948,7 +874,6 @@ mod tests {
         };
         a_started_rx.await.unwrap();
 
-        // B, polled once by hand: it clones the lock and waits on the mutex.
         let id_b = TokenizerRegistry::generate_id();
         let mut b = Box::pin(registry.load(&id_b, "model1", "source1", || async {
             panic!("the cancelled waiter loads nothing");
@@ -957,7 +882,6 @@ mod tests {
         assert!(b.as_mut().poll(&mut cx).is_pending());
         wait_for_lock_clones(&registry, "model1", 3).await;
 
-        // A publishes and leaves: the entry stays for the waiter.
         a_finish_tx.send(()).unwrap();
         assert!(a.await.unwrap().unwrap().is_newly_loaded());
         assert!(
@@ -965,7 +889,6 @@ mod tests {
             "the lock stays for the waiter"
         );
 
-        // B is dropped before it is polled again: the last load out.
         drop(b);
         assert!(
             registry.loading_locks.is_empty(),

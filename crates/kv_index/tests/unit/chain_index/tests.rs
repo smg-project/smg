@@ -55,12 +55,6 @@ fn array_classes_round_up_and_back() {
     assert_eq!(table_class(1024), 9);
 }
 
-/// The arena takes memory from the process allocator a whole chunk at a time and keeps it: at a
-/// chunk boundary one more small array moves the bytes held by a chunk while the bytes handed
-/// out move by the array. An index whose arena sits near a boundary therefore holds one of two
-/// amounts a chunk apart for the same blocks, which `arena_chunk_bytes` names beside
-/// `arena_bytes`: nothing before the first array (the reserved word 0 is handed out, no chunk is
-/// held), then the handed-out words rounded up to whole chunks.
 #[test]
 fn the_arena_holds_whole_chunks_and_keeps_them() {
     const CHUNK_BYTES: usize = WORD_CHUNK * size_of::<AtomicU64>();
@@ -107,7 +101,6 @@ fn the_arena_holds_whole_chunks_and_keeps_them() {
         "the words handed out moved by one array and the chunk's tail, not by a chunk"
     );
     held_is_rounded_up(&arena);
-    // A freed array goes to a free list, never back to the allocator: the chunks stay.
     let last = arena.used() as u32 - ARRAY_WORDS as u32 + 2;
     arena.array_release(last);
     assert_eq!(arena.chunk_bytes(), 2 * CHUNK_BYTES);
@@ -201,7 +194,6 @@ fn a_hole_stops_the_match_at_the_hole() {
     index.apply_removed(w, &[blocks[3].seq_hash], &mut map);
     assert_eq!(scores(&index, &held), vec![(w, 3)]);
     assert_eq!(index.current_size(), 7);
-    // Re-storing the missing block after its parent heals the hole.
     index
         .apply_stored(w, &blocks[3..4], Some(blocks[2].seq_hash), &mut map)
         .expect("heal");
@@ -295,9 +287,6 @@ fn dead_runs_and_arrays_are_reused() {
     assert_eq!(index.current_size(), 0);
 }
 
-/// A chain stored as four blocks and grown one block at a time to twelve, the shape of a short
-/// prompt with its decode, ends with its hashes in a 12-word class: the one reallocation at the
-/// ninth block asks for eleven words and gets twelve, not sixteen.
 #[test]
 fn a_short_chain_grown_block_by_block_sits_in_a_twelve_word_class() {
     let index = ChainIndex::with_max_workers(8);
@@ -366,9 +355,6 @@ fn the_arena_caps_a_table_and_an_array_at_one_chunk() {
     assert!(!arena.array_fits(capacity_for(815_560)));
 }
 
-/// A child table of 8 slots or more takes live children only up to the three-quarters load it
-/// is built at: a run whose children reach a power of two from 8 up has grown its table first,
-/// so a lookup of a child it does not hold ends at an empty slot.
 #[test]
 fn a_child_table_holds_its_children_at_three_quarters_load_from_eight_slots() {
     let index = ChainIndex::with_max_workers(8);
@@ -408,9 +394,6 @@ fn a_child_table_holds_its_children_at_three_quarters_load_from_eight_slots() {
     }
 }
 
-/// Removals and stores at a steady child count leave tombstones that a claim never takes
-/// back: the table is rebuilt from its live entries before its claimed slots pass seven
-/// eighths of it, so a lookup of a child it does not hold still ends at an empty slot.
 #[test]
 fn a_child_table_is_rebuilt_before_its_tombstones_fill_it() {
     let index = ChainIndex::with_max_workers(8);
@@ -457,12 +440,9 @@ fn a_child_table_is_rebuilt_before_its_tombstones_fill_it() {
     }
 }
 
-/// Sharding position 0 across `ROOT_SHARDS` roots lets the index hold far more distinct first
-/// blocks than fit in a single child table, and `is_empty` tracks transitions across all shards.
 #[test]
 fn root_shards_hold_beyond_a_single_child_table_cap() {
     let mut index = ChainIndex::with_max_workers(8);
-    // 64-word cap -> largest_table_slots() = 16 -> 12 live children per table.
     index.lower_arena_cap(64);
     assert_eq!(index.arena.largest_table_slots(), 16);
     assert!(index.is_empty());
@@ -471,8 +451,6 @@ fn root_shards_hold_beyond_a_single_child_table_cap() {
     let mut mw = ChainBlockMap::default();
     let mut stored = Vec::new();
     let mut per_shard = [0usize; ROOT_SHARDS as usize];
-    // 200 distinct roots is >16x a single table's 12-child limit; cap per-shard occupancy at 8
-    // so the test stays deterministic under every random `child_key_xor`.
     let mut next_i = 0usize;
     while stored.len() < 200 {
         assert!(
@@ -502,12 +480,6 @@ fn root_shards_hold_beyond_a_single_child_table_cap() {
     assert!(index.is_empty());
 }
 
-/// With the arena's cap lowered to 64 words a run's child table stops at 16 slots and takes
-/// twelve live children, three-quarters of it: a chain of two blocks and twelve more sharing
-/// its first block fit under it (the first chain's second block is the run's own, the others
-/// its children), the next such store is declined and counted, the thirteen still score, and
-/// another run takes children as before. Two children gone, two more fit; the refusal after
-/// them finds an eighth of the table tombstoned and rebuilds it at its size.
 #[test]
 fn a_store_past_the_fan_out_cap_is_declined_and_counted() {
     let mut index = ChainIndex::with_max_workers(8);
@@ -574,10 +546,6 @@ fn a_store_past_the_fan_out_cap_is_declined_and_counted() {
     );
 }
 
-/// A store declined at a run's cap keeps what the walk placed before the block that would pass
-/// it: a second worker storing a chain under a run at the cap is a holder of the block it
-/// matched there, in the index and in its lane map (so its later removal works), and the error
-/// says how many leading blocks were placed.
 #[test]
 fn a_store_declined_at_the_cap_keeps_its_placed_prefix() {
     let mut index = ChainIndex::with_max_workers(8);
@@ -624,9 +592,6 @@ fn a_store_declined_at_the_cap_keeps_its_placed_prefix() {
     );
 }
 
-/// With the cap at 64 words the longest hash array is 56 words: a chain of 57 blocks is
-/// declined whole, a chain of 50 is stored and grows in place to 56, and the block that would
-/// move it to a 64-word array is declined, the chain keeping its 56.
 #[test]
 fn a_store_past_the_run_length_cap_is_declined_and_counted() {
     let mut index = ChainIndex::with_max_workers(8);
@@ -735,7 +700,6 @@ fn many_children_grow_the_table_and_stay_findable() {
     let mut unknown = prompt.clone();
     unknown.push(content(999, 0));
     assert_eq!(scores(&index, &unknown), vec![(w, 3)]);
-    // Unlinking every other branch tombstones its slot; the rest stay findable.
     for chain in chains.iter().step_by(2) {
         let hashes: Vec<SequenceHash> = blocks_of(chain)[3..].iter().map(|b| b.seq_hash).collect();
         index.apply_removed(w, &hashes, &mut map);
@@ -760,16 +724,11 @@ fn many_children_grow_the_table_and_stay_findable() {
     assert_eq!(index.debug_blocks(), reference.blocks());
 }
 
-/// Child hashes that differ only above their low 32 bits share every low bit of the unkeyed
-/// mix, so they would share one home slot of a child table and lie in one probe run. Under
-/// each of a fixed set of index key words, the keyed mix spreads them over the table, and
-/// every one stays findable.
 #[test]
 fn a_child_home_slot_does_not_follow_from_its_hash_alone() {
     let firsts: Vec<ContentHash> = (1..=512u64)
         .map(|i| ContentHash(0x5EED_0000_1234_5678 ^ (i << 32)))
         .collect();
-    // The key words are drawn by splitmix64 from a fixed seed, so every run reads the same.
     let mut state = 0x5EED_u64;
     for _ in 0..16 {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -785,9 +744,6 @@ fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
     let parent = content(99, 0);
-    // Hang the remaining 511 children off one non-root run (`firsts[0]` stays inside the parent
-    // run, so the other 511 branch at offset 1) so they land in a single 1,024-slot child table,
-    // exercising the full low 10-bit spread of `child_key`.
     for &first in firsts {
         index
             .apply_stored(w, &blocks_of(&[parent, first]), None, &mut map)
@@ -814,8 +770,6 @@ fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]
     }
 }
 
-/// Each index draws its own key word when it is made, so two indexes made one after the
-/// other hold different words.
 #[test]
 fn two_new_indexes_hold_different_key_words() {
     let first = ChainIndex::with_max_workers(8);
@@ -823,9 +777,6 @@ fn two_new_indexes_hold_different_key_words() {
     assert_ne!(first.child_key_xor, second.child_key_xor);
 }
 
-/// A run with thousands of children, every one of them unlinked in turn: each unlink lands on
-/// its child's slot by the child's key (its offset under the run and its first hash) in a few
-/// probes and never falls back to the scan of the whole table.
 #[test]
 fn a_child_unlink_probes_its_slot_instead_of_scanning_the_table() {
     let index = ChainIndex::with_max_workers(8);
@@ -865,9 +816,6 @@ fn a_child_unlink_probes_its_slot_instead_of_scanning_the_table() {
     }
 }
 
-/// The other derivation of a child's key: a split moves the children past its cut to the suffix,
-/// keyed by their offset under it. Unlinking them from the suffix lands by probe as well; a key
-/// the split and the unlink derived differently would show here as the scan being taken.
 #[test]
 fn a_child_moved_to_a_suffix_by_a_split_is_unlinked_by_probe_too() {
     let index = ChainIndex::with_max_workers(8);
@@ -877,7 +825,6 @@ fn a_child_moved_to_a_suffix_by_a_split_is_unlinked_by_probe_too() {
     index
         .apply_stored(w, &blocks_of(&prompt), None, &mut map)
         .expect("prompt");
-    // Children at offset 3 of the four-block run: chains that leave it after its third block.
     let mut chains = Vec::new();
     for branch in 0..200u64 {
         let mut chain = prompt[..3].to_vec();
@@ -888,8 +835,6 @@ fn a_child_moved_to_a_suffix_by_a_split_is_unlinked_by_probe_too() {
         chains.push(chain);
     }
     assert_eq!(index.stats().child_entries, 200);
-    // A hole at the second block splits the run at offset 2: the children hang off offset 1 of
-    // the suffix now, and the suffix is the prefix's one child.
     index.apply_removed(w, &[blocks_of(&prompt)[1].seq_hash], &mut map);
     let stats = index.stats();
     assert_eq!(
@@ -934,7 +879,6 @@ fn tail_evictions_and_regrowth_do_not_split() {
     let mut reference = ReferenceIndexer::new();
     reference.apply_stored(w, &blocks, None).expect("ref w");
     reference.apply_stored(v, &blocks, None).expect("ref v");
-    // v evicts its tail twice: a cutoff, not a split.
     for keep in [30usize, 12] {
         let gone: Vec<SequenceHash> = blocks[keep..].iter().map(|b| b.seq_hash).collect();
         index.apply_removed(v, &gone, &mut mv);
@@ -944,7 +888,6 @@ fn tail_evictions_and_regrowth_do_not_split() {
         assert_eq!(index.worker_block_count(v), keep);
         assert_eq!(index.entry_count(), 40);
     }
-    // A decode extends v back to the end of the run: full holder again, still one run.
     index
         .apply_stored(v, &blocks[12..], Some(blocks[11].seq_hash), &mut mv)
         .expect("regrow");
@@ -954,7 +897,6 @@ fn tail_evictions_and_regrowth_do_not_split() {
     assert_eq!(scores(&index, &held), vec![(w, 40), (v, 40)]);
     assert_eq!(index.stats().runs_live, 1);
     assert_eq!(index.debug_blocks(), reference.blocks());
-    // w evicts everything, v keeps a prefix: the run survives with one partial holder.
     let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(w, &all, &mut mw);
     reference.apply_removed(w, &all);
@@ -977,8 +919,6 @@ fn a_staircase_of_prefix_holders_is_a_few_runs() {
     for step in 0..64usize {
         assert_eq!(index.intern_worker(&format!("w{step}")), Ok(step as u32));
     }
-    // The longest holder stores first (a full prefill); every shorter prefix then joins as a
-    // partial holder, the way evictions and cache hits shape a shared prompt.
     for step in (0..64usize).rev() {
         index
             .apply_stored(step as u32, &blocks[..=step], None, &mut maps[step])
@@ -987,9 +927,6 @@ fn a_staircase_of_prefix_holders_is_a_few_runs() {
             .apply_stored(step as u32, &blocks[..=step], None)
             .expect("ref");
     }
-    // A divergence never splits, but more than `PARTIAL_CAP` prefix holders on one run do,
-    // at their median cutoff: 64 prefixes of one chain end up in a few runs with the longer
-    // holders whole on the prefixes, never in one run per holder.
     let runs = index.stats().runs_live;
     assert!(
         (2..=2 * 64 / PARTIAL_CAP).contains(&runs),
@@ -1004,7 +941,6 @@ fn a_staircase_of_prefix_holders_is_a_few_runs() {
     let mut early: Vec<(u32, u32)> = index.find_matches(&held, true).scores.into_iter().collect();
     early.sort_unstable();
     assert_eq!(early, (0..64u32).map(|w| (w, 1)).collect::<Vec<_>>());
-    // A hole in the longest holder's prefix still splits, and only for it.
     index.apply_removed(63, &[blocks[40].seq_hash], &mut maps[63]);
     reference.apply_removed(63, &[blocks[40].seq_hash]);
     assert_eq!(scores(&index, &held)[63], (63, 40));
@@ -1012,11 +948,8 @@ fn a_staircase_of_prefix_holders_is_a_few_runs() {
     assert_eq!(index.debug_blocks(), reference.blocks());
 }
 
-/// A lock-free reader may still hold a table id whose words were recycled and rewritten by
-/// the time it reads them; the version check discards the read, so the read itself must only
-/// return garbage, never panic. Rewrites the headers a recycled slot could carry: a child
-/// table that became a forwards table of another size, and a partial table whose used count
-/// outgrew its slots.
+/// A lock-free reader may hold a table id whose words were recycled; the version check discards the
+/// read, so the read must only return garbage, never panic.
 #[test]
 fn stale_table_headers_are_read_without_panicking() {
     let arena = WordArena::new();
@@ -1026,7 +959,6 @@ fn stale_table_headers_are_read_without_panicking() {
     arena.partial_put(partial_table, 3, 5);
     let forwards_table = arena.alloc_forwards(MIN_TABLE_SLOTS).expect("room");
     arena.forwards_push(forwards_table, 4, 9, 2);
-    // Garbage of every shape a recycled header might show: zero, not a power of two, huge.
     for garbage in [
         0u64,
         3,
@@ -1044,7 +976,6 @@ fn stale_table_headers_are_read_without_panicking() {
             let _ = arena.words(table + 2, used).len();
         }
     }
-    // A whole walk over an index keeps working after the headers it reads are rewritten.
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
@@ -1056,12 +987,6 @@ fn stale_table_headers_are_read_without_panicking() {
     assert_eq!(scores(&index, &held), vec![(w, 12)]);
 }
 
-/// The gateway's parent-missing fallback: a worker holds b0..b3, evicts b2 and b3, the
-/// engine extends after b3 but the parent is unknown, so b4 and b5 are stored without a
-/// parent and land at positions 0 and 1 under the hashes of positions 4 and 5; when the
-/// engine then announces the whole chain, each hash is held at one place only, the old
-/// memberships are released, the counts read six blocks, a query for the mislaid pair
-/// scores nothing, and a worker interned later into the freed id inherits nothing.
 #[test]
 fn a_hash_stored_again_at_another_position_releases_its_old_place() {
     let index = ChainIndex::with_max_workers(8);
@@ -1077,7 +1002,6 @@ fn a_hash_stored_again_at_another_position_releases_its_old_place() {
     let evicted = [blocks[2].seq_hash, blocks[3].seq_hash];
     index.apply_removed(w, &evicted, &mut map);
     reference.apply_removed(w, &evicted);
-    // The fallback: b4 and b5 with no parent, so at positions 0 and 1.
     index
         .apply_stored(w, &blocks[4..], None, &mut map)
         .expect("fallback");
@@ -1086,7 +1010,6 @@ fn a_hash_stored_again_at_another_position_releases_its_old_place() {
         .expect("ref fallback");
     assert_eq!(scores(&index, &chain[4..]), vec![(w, 2)]);
     assert_eq!(index.worker_block_count(w), 4);
-    // The engine announces the chain whole.
     index
         .apply_stored(w, &blocks, None, &mut map)
         .expect("whole");
@@ -1099,7 +1022,6 @@ fn a_hash_stored_again_at_another_position_releases_its_old_place() {
     assert_eq!(scores(&index, &chain[4..]), vec![]);
     assert_eq!(index.debug_blocks(), reference.blocks());
     assert_eq!(reference.find_matches(&chain[4..]).len(), 0);
-    // The id is freed and reused: nothing is inherited.
     index.remove_worker(w, map);
     assert!(index.is_empty());
     let v = index.intern_worker("v").expect("id");
@@ -1108,8 +1030,6 @@ fn a_hash_stored_again_at_another_position_releases_its_old_place() {
     assert_eq!(index.worker_block_count(v), 0);
 }
 
-/// A worker that stores its chain again beside another worker's fork off it re-stores every
-/// block at the same place: nothing moves, nothing is released.
 #[test]
 fn a_re_store_beside_a_fork_moves_nothing() {
     let index = ChainIndex::with_max_workers(8);
@@ -1124,7 +1044,6 @@ fn a_re_store_beside_a_fork_moves_nothing() {
     index
         .apply_stored(b, &blocks_of(&fork), None, &mut mb)
         .expect("b");
-    // a re-stores the whole chain and then a tail after its own parent.
     index
         .apply_stored(a, &blocks, None, &mut ma)
         .expect("a again");
@@ -1142,11 +1061,8 @@ fn a_re_store_beside_a_fork_moves_nothing() {
     assert_eq!(index.debug_blocks(), reference.blocks());
 }
 
-/// A split by another lane can land between a store's placement, recorded under the run's
-/// lock, and its lane-map write. The write then meets a recorded place that forwards to the
-/// suffix, exactly as the map's old entry for the block does: not a move, nothing released.
-/// Driven through the write phase directly, with the placement recorded before the split
-/// (a hole another holder opens; a divergence hangs a child and splits nothing).
+/// A split by another lane can land between a store's placement and its lane-map write; the write
+/// then meets a place that forwards to the suffix, which is not a move.
 #[test]
 fn a_placement_recorded_before_a_split_is_not_a_move() {
     let index = ChainIndex::with_max_workers(8);
@@ -1158,8 +1074,6 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
     index.apply_stored(a, &blocks, None, &mut ma).expect("a");
     index.apply_stored(b, &blocks, None, &mut mb).expect("b");
     let first = ma.get(blocks[0].seq_hash).expect("mapped");
-    // b drops block 1: a hole, the run is split at 2. a's map keeps its entries in the
-    // original run's coordinates, forwarded to the suffix that holds blocks 2..8 now.
     index.apply_removed(b, &[blocks[1].seq_hash], &mut mb);
     let (suffix, _) = index
         .resolve(BlockRef {
@@ -1169,8 +1083,6 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
         .expect("forwarded");
     assert_ne!(suffix.run, first.run);
     assert_eq!(suffix.offset, 0);
-    // What a's re-store of the chain records at this point: blocks 0..2 in the prefix,
-    // blocks 2..8 in the suffix.
     let pending = vec![
         Placed {
             run: first.run,
@@ -1187,7 +1099,6 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             conflicts: 0,
         },
     ];
-    // Before the write lands, b drops block 4: the suffix is split at 3.
     index.apply_removed(b, &[blocks[4].seq_hash], &mut mb);
     assert_ne!(
         index
@@ -1205,7 +1116,6 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
     assert_eq!(index.worker_block_count(a), 8);
     assert_eq!(ma.len(), 8);
     assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 1)]);
-    // The entries resolve to places that credit a: a store under block 6 finds its parent.
     index
         .apply_stored(a, &blocks[7..], Some(blocks[6].seq_hash), &mut ma)
         .expect("a tail");
@@ -1218,13 +1128,8 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
     assert_eq!(index.debug_blocks(), reference.blocks());
 }
 
-/// An engine that names one position by two engine hashes (the same content under the same
-/// parent: a twin) has the second filed onto the first by content, and the lane map carries
-/// both names for one held position. Removing the first name takes the position with it;
-/// a store under the second then points past what the worker holds, which cuts the run at
-/// the parent and joins what lies beyond. When nothing lies beyond (nobody else holds the
-/// tail, no child hangs there) there is nothing to join: the run ends at the cut and the
-/// blocks go after it.
+/// A store under a twin whose first name was removed points past what the worker holds, which cuts
+/// the run at the parent; with nothing beyond to join, the run ends at the cut.
 #[test]
 fn a_store_under_a_twin_whose_first_name_was_removed_does_not_panic() {
     let index = ChainIndex::with_max_workers(8);
@@ -1250,12 +1155,10 @@ fn a_store_under_a_twin_whose_first_name_was_removed_does_not_panic() {
     assert_eq!(index.stats().engine_conflicts, 4);
     assert_eq!(index.worker_block_count(w), 8);
     assert_eq!(map.len(), 12);
-    // The first names of positions 4..8 go: the positions go with them.
     let first_names: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
     index.apply_removed(w, &first_names, &mut map);
     assert_eq!(index.worker_block_count(w), 4);
     assert_eq!(scores(&index, &chain), vec![(w, 4)]);
-    // A store under the twin at position 5: the parent entry points past the holding.
     let tail = blocks_of(&[
         chain[0],
         chain[1],
@@ -1268,8 +1171,7 @@ fn a_store_under_a_twin_whose_first_name_was_removed_does_not_panic() {
     let stored = index.apply_stored(w, &tail[6..], Some(twins[1].seq_hash), &mut map);
     assert!(stored.is_ok(), "{stored:?}");
     assert_eq!(index.worker_block_count(w), 5);
-    // Positions 0..4 and the new block at 6 are held; positions 4 and 5 are not (the
-    // documented twin gap: one engine hash per held position).
+    // Positions 4 and 5 are not held: the documented twin gap of one engine hash per held position.
     assert_eq!(scores(&index, &chain[..4]), vec![(w, 4)]);
     let query: Vec<ContentHash> = tail.iter().map(|b| b.content_hash).collect();
     assert_eq!(scores(&index, &query), vec![(w, 4)]);
@@ -1368,10 +1270,6 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
     }
 }
 
-/// A run is matched by its engine chain: a store that agrees to the end of the window is
-/// taken whole on one compare, one that diverges inside is split exactly where the bisection
-/// lands, one that stops short is a prefix, one that runs past the end extends; the
-/// reference agrees on every block and no counter moves.
 #[test]
 fn stores_match_a_run_by_its_engine_chain() {
     let index = ChainIndex::with_max_workers(8);
@@ -1406,8 +1304,6 @@ fn stores_match_a_run_by_its_engine_chain() {
         assert_eq!(scores(&index, query), expected);
     }
     assert_eq!(index.debug_blocks(), reference.blocks());
-    // The run of the first 57 blocks is shared by four workers and the walk after the
-    // divergence took the fork's own run: a decode extension of the fork appends to it.
     let (fork_worker, fork_map) = &mut maps[1];
     let more: Vec<ContentHash> = (100..110).map(|p| content(6, p)).collect();
     let mut extended = forked.clone();
@@ -1431,10 +1327,6 @@ fn stores_match_a_run_by_its_engine_chain() {
     assert_eq!(stats.landing_mismatches, 0);
 }
 
-/// A worker whose engine names the same content by other hashes cannot match by engine
-/// hash; the walk sees the content continue past the mismatch, compares block by block and
-/// counts the conflicts, and the worker's own hashes key its lane map: lookups, an extension
-/// after its own parent hash and removals by its hashes all stay exact.
 #[test]
 fn a_worker_with_other_engine_hashes_matches_by_content() {
     let index = ChainIndex::with_max_workers(8);
@@ -1474,9 +1366,6 @@ fn a_worker_with_other_engine_hashes_matches_by_content() {
     assert_eq!(index.stats().landing_mismatches, 0);
 }
 
-/// A store that carries the engine hashes the index holds for other content (an engine
-/// whose hashes do not follow its content, which the relay's hash check refuses) is counted
-/// and placed by its content: the match ends where the content does.
 #[test]
 fn other_content_under_known_engine_hashes_is_counted_and_placed_by_content() {
     let index = ChainIndex::with_max_workers(8);
@@ -1523,13 +1412,9 @@ fn a_child_insert_planned_before_a_split_gives_up() {
     index.apply_stored(w, &blocks, None, &mut mw).expect("w");
     let parent = mw.get(blocks[9].seq_hash).expect("mapped").run;
     let (_, planned) = index.slab.run(parent).snapshot();
-    // A divergence inside the run leaves its end where it is (a fork hangs off its offset), and
-    // neither does a tail eviction (the cutoff drops, the array stays for regrowth); a hole
-    // does: w drops blocks 3 and 4, and the run is cut at 5.
     let hole: Vec<SequenceHash> = blocks[3..5].iter().map(|block| block.seq_hash).collect();
     index.apply_removed(w, &hole, &mut mw);
     assert_eq!(index.slab.run(parent).len(), 5);
-    // The child prepared for blocks after the old end must not be linked after the new one.
     let contents = [content(3, 0).0, content(3, 1).0];
     let block = index
         .arena
@@ -1563,8 +1448,6 @@ fn a_child_insert_planned_before_a_split_gives_up() {
     let mut freed = Vec::new();
     index.discard_run(child, w, &mut freed);
     index.recycle(&mut freed);
-    // The real path restarts from the parent block and lands the blocks after block 9, in
-    // the suffix the hole split off; the lookup still stops at the hole.
     let mut longer = held.clone();
     longer.extend([content(3, 0), content(3, 1)]);
     let longer_blocks = blocks_of(&longer);
@@ -1581,9 +1464,35 @@ fn a_child_insert_planned_before_a_split_gives_up() {
     assert_eq!(scores(&index, &longer), vec![(w, 3)]);
 }
 
-/// Interning and releasing worker slots from many threads at once: an intern holds a name-map
-/// shard and then the registry, a release must not hold the registry while it takes a shard,
-/// or the two deadlock (this test hung within seconds before the order was fixed).
+#[test]
+fn a_lookup_follows_a_prefix_holder_past_the_cut_of_a_split_in_progress() {
+    let index = ChainIndex::with_max_workers(8);
+    let first = index.intern_worker("first").expect("id");
+    let leaver = index.intern_worker("leaver").expect("id");
+    let (mut first_map, mut leaver_map) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let run: Vec<ContentHash> = (0..10).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&run);
+    index
+        .apply_stored(first, &blocks, None, &mut first_map)
+        .expect("first");
+    let mut left = run[..4].to_vec();
+    left.extend((0..6).map(|p| content(2, p)));
+    index
+        .apply_stored(leaver, &blocks_of(&left), None, &mut leaver_map)
+        .expect("leaver");
+    let told = vec![(first, 4), (leaver, 10)];
+    assert_eq!(scores(&index, &left), told);
+    let cut = first_map.get(blocks[0].seq_hash).expect("mapped").run;
+    let cut = index.slab.run(cut);
+    cut.begin_update();
+    cut.len.store(4, Ordering::Relaxed);
+    cut.end_update();
+    assert_eq!(scores(&index, &left), told, "beside the cut");
+    assert_eq!(deepest(&index, &left, &EVERY, 1, 1).0, vec![(leaver, 10)]);
+}
+
+/// An intern holds a name-map shard and then the registry; a release must not hold the registry
+/// while it takes a shard, or the two deadlock.
 #[test]
 fn worker_slots_churn_from_many_threads_without_deadlock() {
     let index = ChainIndex::with_max_workers(64);
@@ -1659,8 +1568,6 @@ fn worker_slots_are_bounded_and_reused_after_removal() {
     assert_eq!(index.intern_worker("a"), Err(WorkerIdExhausted));
 }
 
-/// The count of reused ids moves where a freed id is interned for the next name: a fresh id
-/// and a removal alone leave it.
 #[test]
 fn the_reuse_count_moves_where_a_freed_id_is_interned() {
     let index = ChainIndex::new();
@@ -1673,14 +1580,8 @@ fn the_reuse_count_moves_where_a_freed_id_is_interned() {
     assert_eq!(index.ids_reused(), 1);
 }
 
-// ---- the deepest holders under a cap
-
-/// Every worker: a caller that reads the whole fleet.
 const EVERY: [u64; MAX_WORDS] = [u64::MAX; MAX_WORDS];
 
-/// The deepest read of `query` under `cap` among `within`, sorted by worker, and how many
-/// values its draw was asked for. The draw is a fixed stream from `seed` and is never asked
-/// to pick one of one; what the list held before the read goes.
 fn deepest(
     index: &ChainIndex,
     query: &[ContentHash],
@@ -1709,8 +1610,6 @@ fn deepest(
     (kept, asked)
 }
 
-/// `count` workers that each hold the first `held(worker)` blocks of one chain of `len`
-/// blocks, stored from the last worker to the first.
 fn fleet(count: u32, len: usize, held: impl Fn(u32) -> usize) -> (ChainIndex, Vec<ContentHash>) {
     let index = ChainIndex::with_max_workers(1024);
     let chain: Vec<ContentHash> = (0..len).map(|p| content(9, p)).collect();
@@ -1731,9 +1630,6 @@ fn fleet(count: u32, len: usize, held: impl Fn(u32) -> usize) -> (ChainIndex, Ve
     (index, chain)
 }
 
-/// Under a cap it never reaches the deepest read is the lookup: every holder with its score.
-/// Under a smaller one, over 64 workers each a block deeper than the one before, it keeps the
-/// deepest exactly and asks its draw nothing: no score is cut.
 #[test]
 fn the_deepest_read_is_the_lookup_cut_at_the_cap_from_the_deepest_score() {
     let (index, chain) = fleet(64, 64, |worker| worker as usize + 1);
@@ -1744,7 +1640,6 @@ fn the_deepest_read_is_the_lookup_cut_at_the_cap_from_the_deepest_score() {
         assert_eq!(kept, all[64usize.saturating_sub(cap)..], "cap {cap}");
         assert_eq!(asked, 0, "cap {cap}: nothing ties");
     }
-    // A request that leaves the chain after ten blocks, a miss, no request and no room.
     let mut forked = chain[..10].to_vec();
     forked.push(content(8, 0));
     assert_eq!(
@@ -1756,8 +1651,6 @@ fn the_deepest_read_is_the_lookup_cut_at_the_cap_from_the_deepest_score() {
     assert_eq!(deepest(&index, &chain, &EVERY, 0, 7).0, vec![]);
 }
 
-/// A head the whole fleet holds: the cap cuts one score, and the workers kept are a draw of
-/// it by position, one value a worker kept, each worker as likely as another.
 #[test]
 fn a_score_the_cap_cuts_is_drawn_by_position_each_worker_as_likely() {
     let (index, chain) = fleet(600, 8, |_| 8);
@@ -1774,7 +1667,6 @@ fn a_score_the_cap_cuts_is_drawn_by_position_each_worker_as_likely() {
             picked[worker as usize] += 1;
         }
     }
-    // 2,000 draws of 16 in 600: about 53 a worker.
     let (least, most) = (picked.iter().min(), picked.iter().max());
     assert!(
         least >= Some(&25) && most <= Some(&90),
@@ -1785,14 +1677,12 @@ fn a_score_the_cap_cuts_is_drawn_by_position_each_worker_as_likely() {
 #[test]
 fn a_single_word_cut_score_is_drawn_by_position_each_worker_as_likely() {
     let (index, chain) = fleet(64, 8, |_| 8);
-    // Deterministic lowest-position check: always drawing index 0 yields the lowest worker ids.
     for cap in [3usize, 16] {
         let mut kept = Vec::new();
         index.deepest_into(&chain, |h| h.0, &EVERY, cap, |_| 0, &mut kept);
         let ids: Vec<u32> = kept.iter().map(|&(w, _)| w).collect();
         assert_eq!(ids, (0..cap as u32).collect::<Vec<_>>());
     }
-    // Uniformity across all 64 workers in a single coverage word at both small and large caps.
     for cap in [3usize, 16] {
         let mut picked = [0u32; 64];
         for seed in 0..2_000u64 {
@@ -1822,8 +1712,6 @@ fn a_single_word_cut_score_is_drawn_by_position_each_worker_as_likely() {
     }
 }
 
-/// The branchless `select` helper matches a naive bit scan across every bit position of
-/// edge-case masks and pseudo-random 64-bit words.
 #[test]
 fn select_matches_linear_scan() {
     fn reference(mut word: u64, nth: u32) -> u32 {
@@ -1867,9 +1755,6 @@ fn select_matches_linear_scan() {
     }
 }
 
-/// A few workers deeper than a head the fleet holds are kept whole and the head fills what is
-/// left by its draw; a cap the deeper ones fill reads nothing of the head, and one they pass
-/// cuts them.
 #[test]
 fn the_deeper_scores_are_kept_whole_above_the_score_the_cap_cuts() {
     let deep = [7u32, 40, 93];
@@ -1905,9 +1790,6 @@ fn the_deeper_scores_are_kept_whole_above_the_score_the_cap_cuts() {
     }
 }
 
-/// Workers that end alone inside a run tie like any others: twelve prefix holders of one
-/// depth under a worker that holds the whole run. The whole holder is kept and the twelve
-/// fill the rest, each as likely as another.
 #[test]
 fn single_workers_of_one_score_are_drawn_each_as_likely() {
     let (index, chain) = fleet(13, 24, |worker| if worker == 12 { 24 } else { 10 });
@@ -1926,23 +1808,18 @@ fn single_workers_of_one_score_are_drawn_each_as_likely() {
             picked[worker as usize] += 1;
         }
     }
-    // 2,400 draws of 3 in 12: about 600 a worker.
     assert!(
         picked.iter().all(|count| (480..=720).contains(count)),
         "{picked:?}"
     );
-    // Without the whole holder among the workers read: four of the twelve.
     let (kept, _) = deepest(&index, &chain, &[0x0fff], 4, 1);
     assert_eq!(kept.len(), 4);
     assert!(kept.iter().all(|kept| kept.0 < 12 && kept.1 == 10));
 }
 
-/// The read keeps only the workers its caller names: the cap is filled from them alone, and a
-/// word the caller hands none of names nobody.
 #[test]
 fn the_deepest_read_keeps_only_the_workers_its_caller_names() {
     let (index, chain) = fleet(64, 64, |worker| worker as usize + 1);
-    // Without the ten deepest: the sixteen under them.
     let (kept, asked) = deepest(&index, &chain, &[(1u64 << 54) - 1], 16, 3);
     let under: Vec<(u32, u32)> = (38u32..54).map(|worker| (worker, worker + 1)).collect();
     assert_eq!((kept, asked), (under, 0));
@@ -1959,15 +1836,11 @@ fn the_deepest_read_keeps_only_the_workers_its_caller_names() {
     assert_eq!(deepest(&index, &chain, &[], 16, 1).0, vec![]);
 }
 
-/// What one chunk of the run slab holds with `words` coverage words a run laid, its first
-/// block and its further block together.
 fn slab_chunk_bytes(words: usize) -> usize {
     RUN_CHUNK * (size_of::<Run>() + words * size_of::<AtomicU64>())
         + size_of::<OnceLock<Box<[AtomicU64]>>>()
 }
 
-/// A run's header is its fields with no padding, 48 bytes: the first chunk of the slab, at one
-/// coverage word a run, is 1,024 slots of 56 bytes and its 24-byte cell.
 #[test]
 fn a_run_header_is_48_bytes() {
     assert_eq!(size_of::<Run>(), 48);
@@ -1980,8 +1853,6 @@ fn a_run_header_is_48_bytes() {
     assert_eq!(index.stats().slab_bytes, 1024 * 56 + 24);
 }
 
-/// A fleet that fits the first coverage word holds one word a run, however high the index's
-/// ceiling of workers is.
 #[test]
 fn a_fleet_within_one_word_holds_one_coverage_word_a_run() {
     let index = ChainIndex::with_max_workers(MAX_WORDS * 64);
@@ -2005,9 +1876,6 @@ fn a_fleet_within_one_word_holds_one_coverage_word_a_run() {
     assert_eq!(holders, (0..8u32).map(|w| (w, 4)).collect::<Vec<_>>());
 }
 
-/// The 65th worker of an index is the first of the second coverage word: its store gives the
-/// chunk, made at one word a run, its further block, it is read as a holder beside the first
-/// 64, and its removal leaves them whole.
 #[test]
 fn the_sixty_fifth_worker_reads_and_writes_right() {
     let index = ChainIndex::with_max_workers(MAX_WORDS * 64);
@@ -2037,9 +1905,6 @@ fn the_sixty_fifth_worker_reads_and_writes_right() {
     assert_eq!(holders, (0..64u32).map(|w| (w, 4)).collect::<Vec<_>>());
 }
 
-/// A store and a split read a run's coverage as far as a worker can hold a bit. The 65th
-/// worker grows the leaf it alone holds in place, a hole it cuts into that run leaves it on
-/// the tail, and a worker of the first word does not grow in place a leaf the 65th holds too.
 #[test]
 fn a_split_and_a_store_read_a_holder_of_a_further_word() {
     let index = ChainIndex::with_max_workers(MAX_WORDS * 64);
@@ -2063,7 +1928,6 @@ fn a_split_and_a_store_read_a_holder_of_a_further_word() {
         1,
         "the far worker grows its own leaf"
     );
-    // A hole splits the run: the tail keeps its only holder, so the healed chain matches whole.
     index.apply_removed(far, &[blocks[2].seq_hash], &mut far_map);
     assert_eq!(scores(&index, &held), vec![(far, 2)]);
     assert_eq!(index.entry_count(), 7, "the hole takes one block");
@@ -2072,7 +1936,6 @@ fn a_split_and_a_store_read_a_holder_of_a_further_word() {
         .expect("heal");
     assert_eq!(scores(&index, &held), vec![(far, 8)]);
     assert_eq!(index.entry_count(), 8, "the heal gives it back");
-    // The near worker holds the tail whole too and stores past it: no leaf of one worker.
     index
         .apply_stored(near, &blocks[..8], None, &mut near_map)
         .expect("store near");
@@ -2095,9 +1958,6 @@ fn a_split_and_a_store_read_a_holder_of_a_further_word() {
     );
 }
 
-/// A removal reads a run's coverage as far as a worker can hold a bit: a run the 65th worker
-/// holds whole stays in the tree when the last holder of the first word leaves it, by an
-/// eviction of its blocks and by the removal of the worker.
 #[test]
 fn a_removal_leaves_a_run_a_holder_of_a_further_word_still_holds() {
     let index = ChainIndex::with_max_workers(MAX_WORDS * 64);
@@ -2138,8 +1998,6 @@ fn a_removal_leaves_a_run_a_holder_of_a_further_word_still_holds() {
     );
 }
 
-/// A coverage word no worker reached reads as zero and stays unmade: neither a read nor a
-/// clear makes the further block.
 #[test]
 fn a_missing_coverage_word_reads_as_zero() {
     let slab = RunSlab::new(MAX_WORDS);
@@ -2158,10 +2016,6 @@ fn a_missing_coverage_word_reads_as_zero() {
     assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(MAX_WORDS));
 }
 
-/// A chunk made while the pool's workers span more than one coverage word lays every word of
-/// the ceiling a run, a run's words side by side: an index whose 65 workers are interned
-/// before its second chunk lays the ceiling there and makes no further block for a holder of
-/// the second word, while the chunk made with the index stays at one word a run.
 #[test]
 fn a_chunk_made_at_a_wider_pool_lays_its_words_side_by_side() {
     let index = ChainIndex::with_max_workers(MAX_WORDS * 64);
@@ -2193,8 +2047,6 @@ fn a_chunk_made_at_a_wider_pool_lays_its_words_side_by_side() {
     assert_eq!(scores(&index, &[content(7_000, 0)]), vec![(first, 1)]);
 }
 
-/// A chunk made while the pool spans the whole ceiling lays every word in its first block: no
-/// further block is ever made, and the last worker of the last run reads and writes right.
 #[test]
 fn a_chunk_made_at_the_ceiling_never_makes_a_further_block() {
     let slab = RunSlab::new(MAX_WORDS);
@@ -2213,9 +2065,6 @@ fn a_chunk_made_at_the_ceiling_never_makes_a_further_block() {
     assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(MAX_WORDS));
 }
 
-/// A worker past the first block of a chunk made while the pool fit one word: its bit lands
-/// in the further block of its own run alone, beside the bits of the first block, and its
-/// removal leaves every other holder of the run and of the runs beside it.
 #[test]
 fn a_worker_past_the_first_block_of_a_chunk_reads_and_writes_right() {
     let slab = RunSlab::new(MAX_WORDS);
@@ -2248,8 +2097,6 @@ fn a_worker_past_the_first_block_of_a_chunk_reads_and_writes_right() {
     assert_eq!(workers(copy), vec![63, 1023]);
 }
 
-/// Two stores that meet at the first bit of a word: the further block is made once and both
-/// bits stand.
 #[test]
 fn two_stores_that_meet_at_the_first_bit_of_a_word_both_land() {
     for round in 0..200u32 {
@@ -2269,15 +2116,11 @@ fn two_stores_that_meet_at_the_first_bit_of_a_word_both_land() {
     }
 }
 
-/// The directory of chunks is made whole with the index, one entry for every chunk it may ever
-/// hold: an entry is five pointers, as it is without the further words.
 #[test]
 fn a_directory_entry_is_no_larger_for_the_further_words() {
     assert_eq!(size_of::<OnceLock<RunChunk>>(), 5 * size_of::<usize>());
 }
 
-/// A few words short of the end of the arena no hash array of a new run fits: the store is
-/// declined and counted, and what stood answers as before.
 #[test]
 fn a_store_at_the_end_of_the_arena_is_declined_and_counted() {
     let index = ChainIndex::with_max_workers(8);
@@ -2301,9 +2144,6 @@ fn a_store_at_the_end_of_the_arena_is_declined_and_counted() {
     assert_eq!(scores(&index, &second), vec![], "nothing claimed");
 }
 
-/// With every run id taken a hole cannot split its tail into a run of its own: the index forgets
-/// every block of the worker, as at a clear, so it holds no block the worker let go and the
-/// worker's map names no place the index no longer holds for it.
 #[test]
 fn a_hole_with_no_run_id_left_forgets_the_worker() {
     let index = ChainIndex::with_max_workers(8);
@@ -2324,8 +2164,6 @@ fn a_hole_with_no_run_id_left_forgets_the_worker() {
     assert!(map.is_empty());
 }
 
-/// With every run id taken, a store under a block of a forgotten run finds no parent once the
-/// run id is handed out again, where it would otherwise continue the other chain.
 #[test]
 fn a_forgotten_parent_is_not_found_in_a_run_id_handed_out_again() {
     let index = ChainIndex::with_max_workers(8);
@@ -2361,8 +2199,6 @@ fn a_forgotten_parent_is_not_found_in_a_run_id_handed_out_again() {
     assert_eq!(scores(&index, &crossed), vec![(w, 8)]);
 }
 
-/// A worker that holds nothing of a run and stores a prefix of it needs a partial entry: with
-/// no room left in the arena the store is declined and counted, and the worker holds nothing.
 #[test]
 fn a_prefix_store_with_no_room_for_its_entry_is_declined_and_counted() {
     let index = ChainIndex::with_max_workers(8);
@@ -2387,9 +2223,6 @@ fn a_prefix_store_with_no_room_for_its_entry_is_declined_and_counted() {
     assert_eq!(scores(&index, &chain[..4]), vec![(a, 4)]);
 }
 
-/// A worker that holds a whole run and evicts its tail needs a partial entry for what it keeps:
-/// with no room left in the arena the index forgets the worker, and its count stays with what
-/// the index holds for it.
 #[test]
 fn a_tail_eviction_with_no_room_for_its_entry_forgets_the_worker() {
     let index = ChainIndex::with_max_workers(8);
@@ -2411,9 +2244,6 @@ fn a_tail_eviction_with_no_room_for_its_entry_forgets_the_worker() {
     assert!(map.is_empty());
 }
 
-/// A store that moves hashes the worker holds mid-run needs a hole split to release the old
-/// places: with every run id taken the index forgets the worker, this store's blocks too, so the
-/// store is declined as at a cap with nothing placed, and counted.
 #[test]
 fn a_store_whose_moves_forget_the_worker_is_declined_with_nothing_placed() {
     let index = ChainIndex::with_max_workers(8);
@@ -2455,8 +2285,6 @@ fn end_the_arena_keeping_free_arrays(index: &ChainIndex) {
     }
 }
 
-/// A chain under the run of `content(1, 0..4)`: its first two blocks, then two of `stream`, so
-/// each stream is a child of that run at offset 2.
 fn child_of_the_first_run(stream: u64) -> Vec<StoredBlock> {
     let chain: Vec<ContentHash> = (0..4)
         .map(|p| content(if p < 2 { 1 } else { stream }, p))
@@ -2464,14 +2292,10 @@ fn child_of_the_first_run(stream: u64) -> Vec<StoredBlock> {
     blocks_of(&chain)
 }
 
-/// The hashes of the two blocks a child adds under the first run.
 fn tail_of(blocks: &[StoredBlock]) -> Vec<SequenceHash> {
     blocks[2..].iter().map(|block| block.seq_hash).collect()
 }
 
-/// A run with no child table takes its first child at the end of the arena, the child's arrays
-/// from a free list: with no words and no free table for a first table, the store is declined
-/// and the index holds what it held.
 #[test]
 fn a_first_child_at_the_end_of_the_arena_is_declined_without_a_table() {
     let index = ChainIndex::with_max_workers(8);
@@ -2501,9 +2325,6 @@ fn a_first_child_at_the_end_of_the_arena_is_declined_without_a_table() {
     assert_eq!(index.debug_blocks(), before);
 }
 
-/// A child table of 16 slots holds 10 live children and 4 tombstones when the arena reaches its
-/// end: one more child finds the table at its claim bound, with no words to grow it nor to
-/// rebuild it at its size, so the store is declined and the index holds what it held.
 #[test]
 fn a_full_table_with_tombstones_at_the_end_of_the_arena_declines_the_store() {
     let index = ChainIndex::with_max_workers(8);
@@ -2535,9 +2356,6 @@ fn a_full_table_with_tombstones_at_the_end_of_the_arena_declines_the_store() {
     assert_eq!(index.debug_blocks(), before);
 }
 
-/// Five of six children leave a table of 8 slots, the fifth at the end of the arena: the table
-/// is then more than half tombstones with no words to rebuild it, so it stands as it is and the
-/// child left in it is still held.
 #[test]
 fn a_half_dead_table_at_the_end_of_the_arena_stands_at_an_unlink() {
     let index = ChainIndex::with_max_workers(8);
@@ -2565,10 +2383,6 @@ fn a_half_dead_table_at_the_end_of_the_arena_stands_at_an_unlink() {
         .any(|block| block.0 == a && block.3 == last[3].seq_hash));
 }
 
-/// Stores and removals of three workers drawn from a fixed stream, with a few thousand words of
-/// the arena and a few dozen run ids left: once they run out stores are declined and a removal
-/// the index cannot follow forgets the worker, and after every step the index holds no block
-/// the plain model does not and each worker's count is what the index holds for it.
 #[test]
 fn at_the_end_of_the_arena_and_the_slab_the_index_never_claims_more_than_the_model() {
     let index = ChainIndex::with_max_workers(8);
@@ -2630,14 +2444,10 @@ fn at_the_end_of_the_arena_and_the_slab_the_index_never_claims_more_than_the_mod
     );
 }
 
-/// The words of the arena in use: what its bump pointer passed less what its free lists keep,
-/// read from the two counters (the totals of `stats` walk every run id the slab handed out).
 fn words_in_use(index: &ChainIndex) -> usize {
     index.arena.used() as usize - index.arena.free_words()
 }
 
-/// A store declined at the end of the run slab takes no run id and gives back the two arrays
-/// it took for the run: the slab counts the ids it had and the words in use stand as they did.
 #[test]
 fn a_store_declined_at_the_end_of_the_slab_keeps_no_id_and_no_words() {
     let index = ChainIndex::with_max_workers(8);
@@ -2661,9 +2471,6 @@ fn a_store_declined_at_the_end_of_the_slab_keeps_no_id_and_no_words() {
     assert_eq!(words_in_use(&index), words, "the arrays went back");
 }
 
-/// A hole at the end of the run slab cannot split off its tail: the split gives back the
-/// tables it took, so once the worker is forgotten the words in use stand as they did, and the
-/// other holder keeps the run.
 #[test]
 fn a_split_declined_at_the_end_of_the_slab_gives_back_its_tables() {
     let index = ChainIndex::with_max_workers(8);
@@ -2690,9 +2497,6 @@ fn a_split_declined_at_the_end_of_the_slab_gives_back_its_tables() {
     assert_eq!(words_in_use(&index), words, "the tables went back");
 }
 
-/// One removal reaches two runs of a worker, a hole the slab has no run id left to split off
-/// in one and a tail in the other: the worker is forgotten whichever run the removal reads
-/// first, so its map names no place the index no longer holds for it.
 #[test]
 fn a_removal_over_two_runs_forgets_the_worker_whichever_run_it_reads_first() {
     for (hole, tail) in [(0, 1), (1, 0)] {

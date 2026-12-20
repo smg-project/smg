@@ -1,17 +1,8 @@
-//! Ageing in the file of tickets: the first ticket of an entry of `bands`
-//! that waited the entry's `starvation_threshold_ms` is starved, and is
-//! tried ahead of the order where room opens. The ask that takes such a
-//! turn up counts the ticket as aged.
-
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
-/// The age the cases' entries state: half a second.
 const AGE: Duration = Duration::from_millis(500);
 
-/// One entry for the bands from `bands.0` to `bands.1`, which ages at
-/// `starves_ms` milliseconds, and at zero does not. Its cap and its
-/// longest wait are the admission's own, and it reserves nothing.
 fn entry(bands: (i32, i32), starves_ms: u32) -> BandTerms {
     BandTerms {
         bands,
@@ -23,7 +14,6 @@ fn entry(bands: (i32, i32), starves_ms: u32) -> BandTerms {
     }
 }
 
-/// A document whose one room has no free place and states `entries`.
 fn ageing(entries: &[BandTerms]) -> Spec {
     let pool = Pool {
         entries: BandEntries::of(entries.iter().copied()),
@@ -32,8 +22,6 @@ fn ageing(entries: &[BandTerms]) -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// The request of `band` that was issued the ticket `id`, asking again
-/// with it.
 fn again(band: i32, id: u64) -> Asked<'static> {
     Asked {
         ticket: Some(id),
@@ -41,10 +29,6 @@ fn again(band: i32, id: u64) -> Asked<'static> {
     }
 }
 
-/// Under its threshold a ticket waits behind the higher band. At the
-/// threshold it is starved: it takes the next room ahead of a higher
-/// band's ticket, its turn books at once, and the ask that takes the turn
-/// up counts it as aged, behind the wait to its turn.
 #[test]
 fn a_starved_ticket_takes_the_next_room_ahead_of_a_higher_band() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -52,14 +36,12 @@ fn a_starved_ticket_takes_the_next_room_ahead_of_a_higher_band() {
     let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     let high = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
 
-    // A millisecond under the threshold: the order stands.
     let under = now + AGE - Duration::from_millis(1);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
     assert_eq!(stands(&tickets, high), Some(Wait::Now));
     assert_eq!(stands(&tickets, low), None, "not starved yet");
 
-    // At the threshold the low ticket goes ahead of the next high one.
     let next = held(tickets.admit(&asked(-10, 3), spec.pool(), &spec, under));
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
@@ -77,9 +59,6 @@ fn a_starved_ticket_takes_the_next_room_ahead_of_a_higher_band() {
     assert_eq!(ended(spec.pool()), [(-100, TicketEnd::Aged, AGE)]);
 }
 
-/// A band whose entry states no threshold does not age, and neither does
-/// a band that no entry names: however long its ticket waited, the higher
-/// band goes first.
 #[test]
 fn a_band_that_states_no_threshold_does_not_age() {
     let spec = ageing(&[entry((-100, -100), 0), entry((-50, -50), 500)]);
@@ -95,10 +74,6 @@ fn a_band_that_states_no_threshold_does_not_age() {
     assert_eq!(stands(&tickets, unnamed), None, "no entry names its band");
 }
 
-/// The starved tickets are tried the lowest band's first, whatever the
-/// order the document lists their entries in: with room for one the
-/// lowest entry's ticket goes, and the next entry's with the next room.
-/// Both go ahead of the higher band.
 #[test]
 fn the_lowest_band_is_tried_first_among_the_starved() {
     let spec = ageing(&[entry((-50, -50), 500), entry((-100, -100), 500)]);
@@ -122,8 +97,6 @@ fn the_lowest_band_is_tried_first_among_the_starved() {
     assert_eq!(stands(&tickets, high), Some(Wait::Now));
 }
 
-/// A starved ticket that does not fit is passed over: the order goes on
-/// without it, and the higher band's ticket takes the room.
 #[test]
 fn the_order_goes_on_past_a_starved_ticket_that_does_not_fit() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -138,7 +111,6 @@ fn the_order_goes_on_past_a_starved_ticket_that_does_not_fit() {
     let low = held(tickets.admit(&large, spec.pool(), &spec, now));
     let high = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
 
-    // Room for a part of the cases' size, and none for the large one.
     spec.pool().largest.set(PART.tokens);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
@@ -146,9 +118,6 @@ fn the_order_goes_on_past_a_starved_ticket_that_does_not_fit() {
     assert_eq!(stands(&tickets, high), Some(Wait::Now), "the order went on");
 }
 
-/// A starved ticket that fits goes ahead of a new arrival too, whatever
-/// the arrival's band: the arrival finds the room taken and takes a
-/// ticket. Under the threshold an arrival of a higher band passes.
 #[test]
 fn a_starved_ticket_goes_ahead_of_an_arrival_of_a_higher_band() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -179,9 +148,6 @@ fn a_starved_ticket_goes_ahead_of_an_arrival_of_a_higher_band() {
     assert_eq!(spec.pool().booked.get(), 2);
 }
 
-/// Behind a starved ticket's turn an arrival reads the order as that turn
-/// left it. Where room is left and nobody waits any more, the arrival
-/// passes: the ticket that went stands ahead of it no more.
 #[test]
 fn an_arrival_passes_with_the_room_a_starved_turn_left() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -203,9 +169,6 @@ fn an_arrival_passes_with_the_room_a_starved_turn_left() {
     assert_eq!(spec.pool().booked.get(), 2);
 }
 
-/// So it reads the queue: the place a starved ticket's turn freed in an
-/// admission that stood full is the arrival's. It files behind the
-/// tickets that wait on: the room that is left is their order's.
 #[test]
 fn an_arrival_takes_the_place_a_starved_turn_freed_in_a_full_queue() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -221,9 +184,6 @@ fn an_arrival_takes_the_place_a_starved_turn_freed_in_a_full_queue() {
     assert_eq!(spec.pool().booked.get(), 1, "the starved turn's alone");
 }
 
-/// And so it reads its entry's own cap: an entry that still holds its
-/// `queue_size` of waiting tickets behind the pass refuses the arrival of
-/// its band.
 #[test]
 fn an_arrival_of_a_full_entry_is_refused_behind_the_pass() {
     let capped = BandTerms {
@@ -235,13 +195,10 @@ fn an_arrival_of_a_full_entry_is_refused_behind_the_pass() {
     held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
 
-    // No room opened: the starved tickets wait on, and their entry is full.
     let refused = tickets.admit(&asked(-100, 3), spec.pool(), &spec, now + AGE);
     assert!(matches!(refused, Admitted::Full { .. }), "{refused:?}");
 }
 
-/// A starved ticket's turn that no ask takes up ends as abandoned, as any
-/// turn does, and its booking ends with it.
 #[test]
 fn a_starved_turn_that_nobody_takes_up_ends_as_abandoned() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -256,9 +213,6 @@ fn a_starved_turn_that_nobody_takes_up_ends_as_abandoned() {
     assert_eq!(spec.pool().booked.get(), 0, "its booking ended");
 }
 
-/// No timer is kept for a threshold. Room that opened with no event is
-/// found by the upkeep's pass, which tries the ticket that turned starved
-/// since the last one.
 #[test]
 fn the_upkeeps_pass_tries_a_ticket_that_turned_starved() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -271,8 +225,6 @@ fn the_upkeeps_pass_tries_a_ticket_that_turned_starved() {
     assert_eq!(stands(&tickets, high), None);
 }
 
-/// The room that a leaving ticket frees is tried for the starved ticket
-/// first, as the room that a load report opens is.
 #[test]
 fn the_room_a_ticket_leaves_goes_to_a_starved_ticket_first() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -290,8 +242,6 @@ fn the_room_a_ticket_leaves_goes_to_a_starved_ticket_first() {
     assert_eq!(spec.pool().booked.get(), 1);
 }
 
-/// Only an entry's earliest ticket, of any band, is asked its age: it
-/// goes ahead of a higher queue once starved, and the next one does not.
 #[test]
 fn an_entrys_first_ticket_is_its_earliest_whatever_band_its_request_states() {
     let spec = ageing(&[entry((-100, -90), 500)]);
@@ -317,8 +267,6 @@ fn an_entrys_first_ticket_is_its_earliest_whatever_band_its_request_states() {
     assert_eq!(stands(&tickets, later), None, "no room is left for it");
 }
 
-/// An entry's first ticket is the earliest over all its bands: one of the
-/// entry's lowest band is starved as a ticket of any band of the entry is.
 #[test]
 fn a_ticket_of_an_entrys_lowest_band_ages_where_it_is_the_entrys_first() {
     let spec = ageing(&[entry((-100, -50), 500)]);
@@ -332,10 +280,6 @@ fn a_ticket_of_an_entrys_lowest_band_ages_where_it_is_the_entrys_first() {
     assert_eq!(stands(&tickets, high), None, "it went ahead");
 }
 
-/// An entry's threshold ages the tickets of its own bands alone. A ticket
-/// that stands first in the order is not asked the age of a higher entry
-/// that holds no ticket: under its own entry's threshold its turn is the
-/// order's, and the ask that takes it up counts a turn.
 #[test]
 fn a_higher_entrys_threshold_does_not_age_the_first_ticket_of_a_lower_band() {
     let spec = ageing(&[entry((-100, -100), 5_000), entry((-50, -50), 500)]);
@@ -356,15 +300,11 @@ fn a_higher_entrys_threshold_does_not_age_the_first_ticket_of_a_lower_band() {
     assert_eq!(ended(spec.pool()), [(-100, TicketEnd::Turn, AGE)]);
 }
 
-/// A turn that books nothing is no starved ticket's. Over a pool with no
-/// worker every ticket's turn comes as the order has it, and the ask that
-/// takes one up counts a turn.
 #[test]
 fn a_turn_that_books_nothing_is_not_aged() {
     let spec = ageing(&[entry((-100, -100), 500)]);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
-    // A place stands free on the room's count: no turn books it there.
     spec.pool().free.set(1);
     spec.pool().unstaffed.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
@@ -376,16 +316,12 @@ fn a_turn_that_books_nothing_is_not_aged() {
     assert_eq!(ended(spec.pool()), [(-100, TicketEnd::Turn, AGE)]);
 }
 
-/// Between two lists of its host a room counts no worker: one ticket's
-/// turn comes with nothing booked, as the order has it, and a starved
-/// ticket behind it waits. It books its turn where the next list stands.
 #[test]
 fn between_two_lists_a_starved_ticket_keeps_its_place_in_the_order() {
     let spec = ageing(&[entry((-100, -100), 500)]);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     let high = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
-    // Two places stand free on the room's count: no turn books one there.
     spec.pool().free.set(2);
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
@@ -398,9 +334,6 @@ fn between_two_lists_a_starved_ticket_keeps_its_place_in_the_order() {
     assert_eq!(spec.pool().booked.get(), 1);
 }
 
-/// The pass starts again behind each starved turn: the entry's next
-/// ticket is its first then, and may be starved too. With room for two,
-/// two starved tickets of one entry go ahead of the higher band.
 #[test]
 fn the_next_ticket_of_an_entry_is_tried_behind_a_starved_turn() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -416,8 +349,6 @@ fn the_next_ticket_of_an_entry_is_tried_behind_a_starved_turn() {
     assert_eq!(stands(&tickets, high), None, "both went ahead of it");
 }
 
-/// A starved turn leaves the queue as any turn does: an admission that
-/// stood full takes the next ticket.
 #[test]
 fn a_starved_turn_frees_its_place_in_the_queue() {
     let spec = ageing(&[entry((-100, -100), 500)]);
@@ -435,9 +366,6 @@ fn a_starved_turn_frees_its_place_in_the_queue() {
     assert!(matches!(next, Admitted::Held { .. }), "{next:?}");
 }
 
-/// A starved turn books on the room of its document. Under the next
-/// document its request passes with nothing booked, as any turn's does,
-/// and the ticket still counts as aged.
 #[test]
 fn a_starved_turn_taken_up_under_the_next_document_counts_as_aged() {
     let before = ageing(&[entry((-100, -100), 500)]);
@@ -454,10 +382,6 @@ fn a_starved_turn_taken_up_under_the_next_document_counts_as_aged() {
     assert_eq!(ended(after.pool()), [(-100, TicketEnd::Aged, AGE)]);
 }
 
-/// A starved turn may stand where a later document is applied that holds
-/// its ticket no more. It counts there under its admission's name, as
-/// aged, behind the wait to its turn. The give-up that follows counts
-/// none.
 #[test]
 fn a_starved_turn_that_stood_counts_as_aged_where_the_next_document_holds_it_no_more() {
     let before = ageing(&[entry((-100, -100), 500)]);
@@ -476,10 +400,6 @@ fn a_starved_turn_that_stood_counts_as_aged_where_the_next_document_holds_it_no_
     assert_eq!(by_name(&after), at_the_apply, "counted once, at the apply");
 }
 
-/// An ask may take a starved turn up under a later document than the file
-/// has heard put in force. Where that document holds the ticket no more,
-/// the turn counts under its admission's name, as aged, and no room
-/// counts it. The apply that follows finds the ticket on file no more.
 #[test]
 fn a_starved_turn_taken_up_ahead_of_the_apply_counts_as_aged_under_its_name() {
     let next = "daily";
@@ -490,7 +410,6 @@ fn a_starved_turn_taken_up_ahead_of_the_apply_counts_as_aged_under_its_name() {
     wake(&tickets, ADMISSION, MODEL, before.pool(), now + AGE);
     assert_eq!(stands(&tickets, low), Some(Wait::Now));
 
-    // The later document binds the model to another admission.
     let after = Spec::default()
         .later()
         .with(next, MODEL, Pool::with_room(0));
@@ -509,10 +428,6 @@ fn a_starved_turn_taken_up_ahead_of_the_apply_counts_as_aged_under_its_name() {
     assert_eq!(by_name(&after), counted, "the apply finds none on file");
 }
 
-/// The close counts a starved turn that stands as it counts every ticket
-/// on file: as closed, behind the wait to its turn. Under a document that
-/// holds the ticket no more it counts under the admission's name, and the
-/// give-up that follows counts none.
 #[test]
 fn the_close_counts_a_starved_turn_that_stands_as_closed() {
     let before = ageing(&[entry((-100, -100), 500)]);
@@ -531,9 +446,6 @@ fn the_close_counts_a_starved_turn_that_stands_as_closed() {
     assert_eq!(by_name(&after), closed, "counted once, at the close");
 }
 
-/// A call may be lent a later document than the file has heard put in
-/// force. Its arrival tries no starved ticket on that document's room:
-/// the order is woken where the document is applied, as any order is.
 #[test]
 fn an_arrival_lent_a_later_document_tries_no_starved_ticket() {
     let before = ageing(&[entry((-100, -100), 500)]);
@@ -559,8 +471,6 @@ fn an_arrival_lent_a_later_document_tries_no_starved_ticket() {
     assert_eq!(after.pool().booked.get(), 2);
 }
 
-/// A later document may state a threshold. The tickets on file age from
-/// their filing, and the starved one goes where that document is applied.
 #[test]
 fn a_later_documents_threshold_ages_the_tickets_on_file() {
     let before = Spec::of(0);
@@ -575,10 +485,6 @@ fn a_later_documents_threshold_ages_the_tickets_on_file() {
     assert_eq!(stands(&tickets, high), None);
 }
 
-/// Under a controller a starved ticket's turn is listed for the gateway
-/// that holds it, ahead of a higher band's ticket: its session tells it
-/// as any turn. The list stands open ahead of the turn, so the turn
-/// itself lists the ticket.
 #[test]
 fn a_starved_turn_is_told_to_its_gateways_session() {
     let spec = ageing(&[entry((-100, -100), 500)]);

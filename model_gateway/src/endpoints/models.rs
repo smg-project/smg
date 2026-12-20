@@ -1,10 +1,5 @@
-//! On `GET /v1/models` and `GET /v1/models/{id}`, the presence of `anthropic-version` selects
-//! Anthropic responses and errors. Without it the gateway uses OpenAI shapes. Only Anthropic
-//! lists support paging (`limit`, `after_id`, `before_id`) and `lifecycle` filtering.
-//!
-//! The registry list includes self-hosted models and their routable aliases. Adding external
-//! registration cards with `include_external=true` requires a recognized gateway key. This
-//! option makes no upstream request, adds no external aliases and affects only the list.
+//! The presence of `anthropic-version` selects Anthropic responses and errors, else OpenAI shapes.
+//! `include_external=true` requires a recognized gateway key and makes no upstream request.
 
 use std::collections::HashSet;
 
@@ -47,9 +42,8 @@ impl ModelShape {
         }
     }
 
-    /// Match credential scope on a model refresh after a serving miss. A provider key sent with
-    /// Messages headers may reach only Anthropic providers. With OpenAI headers it may reach
-    /// only OpenAI-compatible providers.
+    /// Match credential scope: a provider key sent with Messages headers may reach only Anthropic
+    /// providers, with OpenAI headers only OpenAI-compatible ones.
     fn router(self) -> ExternalRouterSpec {
         match self {
             Self::OpenAi => known::OPENAI,
@@ -57,8 +51,6 @@ impl ModelShape {
         }
     }
 
-    /// Page Anthropic results locally, returning a Messages 400 for an unknown cursor.
-    /// OpenAI clients get the whole inventory.
     async fn list(
         self,
         cards: Vec<ModelCard>,
@@ -87,7 +79,6 @@ impl ModelShape {
         }
     }
 
-    /// An unknown id gets the standard model 404, mapped to `not_found_error` for Messages.
     async fn not_found(self, model_id: &str, request_id: String) -> Response {
         self.error(error::model_not_found(model_id), request_id)
             .await
@@ -101,7 +92,6 @@ impl ModelShape {
         .await
     }
 
-    /// Keep OpenAI errors intact. Messages errors carry a top-level `type` and `request_id`.
     async fn error(self, response: Response, request_id: String) -> Response {
         match self {
             Self::OpenAi => response,
@@ -110,7 +100,8 @@ impl ModelShape {
     }
 }
 
-/// Pass the caller's headers and URI query. Messages errors identify the request by `request_id`.
+/// The model list in the shape the caller's headers ask for, from the registry or, for a caller's
+/// own bearer token, from the upstream provider.
 pub async fn list_models(
     context: &AppContext,
     headers: &HeaderMap,
@@ -196,7 +187,6 @@ pub(crate) async fn list_models_with(
         }
     }
 
-    // Try the caller's provider key first. Fall back to the registry if no upstream succeeds.
     if let Some(ref token) = bearer_token {
         let asked = match shape {
             ModelShape::Anthropic => Some(&page),
@@ -214,8 +204,7 @@ pub(crate) async fn list_models_with(
     registry_models_response(registry, shape, &page, request_id).await
 }
 
-/// Look up a self-hosted model by id or alias. Return a 404 in the caller's error shape
-/// for unknown names, with `request_id` for Messages.
+/// Look up a self-hosted model by id or alias.
 pub async fn retrieve_model(
     context: &AppContext,
     headers: &HeaderMap,
@@ -242,7 +231,6 @@ pub(crate) async fn retrieve_model_with(
     }
 }
 
-/// Accept at most one boolean `include_external` (default false). Ignore other fields here.
 fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
     let mut include = None;
     for (key, value) in url::form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
@@ -304,7 +292,6 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// Copy only the first matching self-hosted card to avoid cloning whole card lists.
 fn self_hosted_card(registry: &WorkerRegistry, wanted: &str) -> Option<ModelCard> {
     let mut card = None;
     for worker in &registry.get_all() {
@@ -334,11 +321,8 @@ fn self_hosted_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
         .collect()
 }
 
-/// List cards first, then their self-hosted aliases so clients can discover each name they can use.
-/// Sort each group by id because registry order varies and cursors must work across replicas.
-/// List an alias only under the model `resolve_self_hosted_model_alias` gives for it. This excludes
-/// registered ids, losing claims to a contested alias, the reserved wildcard, aliases only external
-/// workers claim, and a self-hosted promotion an open membership batch still holds back.
+/// Sort each group by id because registry order varies and cursors must work across replicas. List
+/// an alias only under the model `resolve_self_hosted_model_alias` gives for it.
 fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = self_hosted_cards(registry);
     cards.sort_by(|a, b| a.id.cmp(&b.id));
@@ -363,14 +347,11 @@ fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     cards
 }
 
-/// Relay Anthropic pages with their lifecycle, token limits and page markers intact.
-/// OpenAI lists supply the full inventory for local paging when requested.
 enum UpstreamModels {
     Page(messages::ListModelsResponse),
     Cards(Vec<ModelCard>),
 }
 
-/// Return 503 for an empty self-hosted inventory, before applying the requested page.
 async fn registry_models_response(
     registry: &WorkerRegistry,
     shape: ModelShape,
@@ -385,9 +366,7 @@ async fn registry_models_response(
     }
 }
 
-/// Try healthy external upstreams concurrently, restricted to providers the caller's `router`
-/// accepts. Use `provider_of` as in admission. Pass the requested page for Messages clients
-/// and `None` for OpenAI. Return the first successful inventory or `None` if all fail.
+/// Restrict to providers the caller's `router` accepts, using `provider_of` as in admission.
 async fn fetch_upstream_models(
     registry: &WorkerRegistry,
     client: &reqwest::Client,
@@ -490,11 +469,8 @@ async fn fetch_models_from(
     }
 }
 
-/// For a Messages client, a boolean `has_more` marks a page. A page that fails to deserialize
-/// is an upstream failure. Never page it again. Accept an empty page only for a cursor or
-/// `lifecycle` filter, never for `limit` alone.
-/// For other bodies or OpenAI clients, read `data[].id` as the full inventory or return
-/// `None` if there are no usable ids.
+/// A page that fails to deserialize is an upstream failure and is never paged again. Accept an
+/// empty page only for a cursor or `lifecycle` filter, never for `limit` alone.
 fn upstream_models(
     json: &Value,
     provider: Option<ProviderType>,

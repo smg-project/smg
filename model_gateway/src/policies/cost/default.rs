@@ -1,12 +1,3 @@
-//! The cache-aware decision as it was before the policy layer, expressed as a policy.
-//!
-//! Only workers with a positive effective (decayed) overlap are candidates; the picker returns
-//! the top effective-score group: the exact maximum at temperature zero, or the softmax-sampled
-//! score group otherwise. The host then resolves that group exactly as it always has: the
-//! per-request pressure gate, then LeastLoad's expected-wait selection and credit. An empty group
-//! is the miss path. Decisions are therefore identical to the pre-policy code; the tests in
-//! `cache_aware/tests.rs` compare the two at zero temperature and under a temperature.
-
 use super::{
     inputs::{CandidateInputs, RequestInputs},
     policy::{Needs, Pick, WorkerFilter, WorkerPicker, WorkerScorer, WorkerSelectionPolicy},
@@ -61,8 +52,6 @@ impl WorkerPicker for AffinityGroupPicker {
         let selected = if self.temperature > 0.0 {
             sample_by_score_temperature(&scores, self.temperature)
         } else {
-            // `max_by` keeps the last of equal maxima, as the pre-policy code did; the group
-            // expansion below makes which one immaterial.
             scores
                 .iter()
                 .enumerate()
@@ -89,7 +78,6 @@ pub(super) fn policy(temperature: f32) -> WorkerSelectionPolicy {
         vec![Box::new(NegatedAffinity)],
         Box::new(AffinityGroupPicker { temperature }),
     )
-    // `AffinityGroupPicker` books nothing: its `on_request_complete` is the
-    // trait's empty default.
+    // `AffinityGroupPicker` books nothing: its `on_request_complete` is the trait's empty default.
     .picker_ignores_request_complete()
 }

@@ -1,6 +1,3 @@
-//! An encode request's pair inside the token trees its host lends, a tree
-//! a side, as a pair's own decision is.
-
 use std::borrow::Cow;
 
 use kv_index::TokenTree;
@@ -8,8 +5,6 @@ use kv_index::TokenTree;
 use super::*;
 use crate::engine::{CacheIndex, CacheIndexes, TokenKey};
 
-/// A host that keeps a token tree for each side of the model's pair and
-/// lends it for that side's phase alone: the prefills' first.
 struct SideTrees([Arc<TokenTree>; 2]);
 
 impl CacheIndexes for SideTrees {
@@ -30,8 +25,6 @@ impl CacheIndexes for SideTrees {
     }
 }
 
-/// An encode request of the prompt `tokens`, hashed as `prompt`, that
-/// draws by `seed`: its host names its entry in a token tree, the ids.
 struct Entered<'a> {
     asks: Asks<'a>,
     prompt: &'a PromptHashes,
@@ -62,11 +55,6 @@ impl LendsLists for Entered<'_> {
     }
 }
 
-/// An encode request's pair walks its sides' trees as a pair's does, at
-/// the entry that takes no lease and at the one that issues: a prompt sent
-/// to the pair is stored in each side's own tree for that side's worker,
-/// its next decisions go to that pair under any draw, and the record of
-/// sent prefixes takes nothing.
 #[test]
 fn an_encode_requests_pair_is_decided_inside_its_sides_trees() {
     let aware = "cache_aware";

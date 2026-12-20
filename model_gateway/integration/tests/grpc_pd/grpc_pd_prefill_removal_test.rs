@@ -1,9 +1,3 @@
-//! A prefill worker leaves a PD deployment whose prefill policy partitions
-//! requests by size across the prefill workers (`bucket`). The removal runs
-//! the real removal workflow; afterwards a request of a size the departed
-//! worker owned has to find a prefill worker still. The partition must
-//! forget the worker, not keep handing its size range to a URL that is gone.
-
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use common::grpc_harness::{
@@ -31,15 +25,12 @@ use super::{completion_request, prefill_worker_for};
 use crate::common;
 
 const MODEL: &str = "pd-prefill-removal-test-model";
-/// The bucket's first split hands 4096 size units out evenly: with three
-/// prefill workers the middle one owns [1365, 2729]. The mock tokenizer
-/// turns every `test` of a prompt into one token, so a prompt's word count
-/// is the size the policy sees.
+/// The bucket's first split hands 4096 size units out evenly: with three prefill workers the middle
+/// one owns [1365, 2729]. The mock tokenizer turns every `test` of a prompt into one token.
 const IN_THE_FIRST_RANGE: usize = 100;
 const IN_THE_MIDDLE_RANGE: usize = 2000;
 const IN_THE_LAST_RANGE: usize = 3000;
 
-/// Spawn a canned mock gRPC worker in-process.
 async fn start_mock_grpc_worker() -> u16 {
     serve_canned_worker(Canned {
         model: MODEL,
@@ -55,18 +46,12 @@ struct Bed {
     prefill_urls: Vec<String>,
 }
 
-/// A PD gRPC router with the bucket prefill policy over `prefill_ports` mock
-/// prefill workers and one mock decode worker, all registered as the
-/// rendezvous-room runtime the canned mock serves, each with a drain window
-/// of `drain_settle_secs` before its removal.
 async fn build_bed(prefill_ports: &[u16], decode_port: u16, drain_settle_secs: u64) -> Bed {
     let config = grpc_router_config()
         .mode(RoutingMode::PrefillDecode {
             prefill_urls: vec![],
             decode_urls: vec![],
             prefill_policy: Some(PolicyConfig::Bucket {
-                // Selection follows the size partition alone: no load spill
-                // and no boundary adjustment within the test.
                 balance_abs_threshold: usize::MAX,
                 balance_rel_threshold: 1.0001,
                 bucket_adjust_interval_secs: 3600,
@@ -104,8 +89,6 @@ async fn build_bed(prefill_ports: &[u16], decode_port: u16, drain_settle_secs: u
         .cloned()
         .collect();
     let router = grpc_router(&app_context, workers).await;
-    // What the registration workflow's policy step does once prefill workers
-    // are in: the bucket policy learns their URLs and splits the sizes.
     app_context
         .policy_registry
         .init_pd_bucket_policies(&prefill_workers);
@@ -124,7 +107,6 @@ fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("pd-prefill-removal-test-tenant"))
 }
 
-/// Route one completion of `words` tokens; the status and the body.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -141,8 +123,6 @@ async fn route(bed: &Bed, words: usize) -> (http::StatusCode, String) {
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Submit the removal of `url` the way the control plane does: a removal
-/// job, which runs the removal workflow (drain, then the removal).
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -161,7 +141,6 @@ async fn submit_removal(bed: &Bed, url: &str) {
         .expect("submit the removal");
 }
 
-/// Wait until the registry holds `url` with `status`.
 async fn wait_for_status(bed: &Bed, url: &str, status: WorkerStatus) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -181,7 +160,6 @@ async fn wait_for_status(bed: &Bed, url: &str, status: WorkerStatus) {
     }
 }
 
-/// Wait until `url` has left the registry and its removal job has settled.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -214,9 +192,6 @@ async fn await_removed(bed: &Bed, url: &str) {
     }
 }
 
-/// Three prefill workers; the middle one is removed through the removal
-/// workflow while requests of every size flow. Afterwards every size still
-/// finds a prefill worker, the removed worker's own range included.
 #[tokio::test]
 async fn requests_in_a_removed_prefill_workers_size_range_still_find_a_worker() {
     let prefill = [
@@ -251,12 +226,8 @@ async fn requests_in_a_removed_prefill_workers_size_range_still_find_a_worker() 
     }
 }
 
-/// The removal drains the worker first: for its drain window it is still
-/// listed by the bucket but no longer offered to the policy. From the first
-/// draining moment on, a request of the middle size goes to the previous
-/// worker, the neighbour the removal hands the range to afterwards: the range
-/// moves once, and no request of it is scattered over the other workers. The
-/// other sizes keep their owners throughout.
+/// A draining worker is still listed by the bucket but no longer offered to the policy, so its size
+/// range goes to the previous worker at once, the neighbour that takes the range on removal.
 #[tokio::test]
 async fn a_draining_prefill_workers_size_range_goes_to_its_neighbour_at_once() {
     let prefill = [

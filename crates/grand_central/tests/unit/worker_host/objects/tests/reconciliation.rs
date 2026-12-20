@@ -1,12 +1,7 @@
-//! A row against its object: the three acts of a write, the status copied
-//! from the table, the entry under a row's two keys, and a cut laid whole.
-
 use super::*;
 
-/// One write of a replica's store, under the name a failure says.
 type Write<'a> = (&'a str, &'a dyn Fn(&Replica));
 
-/// The first act: a row written through the holder.
 #[test]
 fn a_row_that_arrives_has_its_object_built() {
     let mut replica = Replica::new();
@@ -59,7 +54,6 @@ fn the_row_is_answered_only_for_the_object_the_entry_was_written_for() {
     );
 }
 
-/// The second act.
 #[test]
 fn a_row_that_goes_has_its_object_dropped() {
     let mut replica = Replica::new();
@@ -77,8 +71,6 @@ fn a_row_that_goes_has_its_object_dropped() {
     assert_eq!(replica.told(), [("removed", id)]);
 }
 
-/// The third act, at each write of a row's facts (patch, registration refresh, new width): the id
-/// stands, the object is another and keeps the old one's running state; never a removal and an add.
 #[test]
 fn a_row_whose_facts_change_has_its_object_replaced_under_the_same_id() {
     let mut replica = Replica::new();
@@ -127,8 +119,6 @@ fn a_row_whose_facts_change_has_its_object_replaced_under_the_same_id() {
     }
 }
 
-/// The holder's copy of the status a table holds, as a told status's
-/// lay and a cut's call it.
 #[test]
 fn a_status_copied_from_the_table_makes_a_worker_available_only_while_ready() {
     let mut replica = Replica::new();
@@ -152,7 +142,6 @@ fn a_status_copied_from_the_table_makes_a_worker_available_only_while_ready() {
         assert!(Arc::ptr_eq(&worker, &replica.at(A)));
         assert_eq!(worker.status(), object_status);
         assert_eq!(worker.is_available(), available);
-        // The registry's subscribers hear each change once.
         assert_eq!(replica.told(), [("status", id.clone())]);
     }
 
@@ -253,7 +242,6 @@ fn a_cut_laid_whole_lays_the_status_of_both_kept_and_replaced_objects() {
     assert!(a.is_available());
     assert!(!Arc::ptr_eq(&b, &replica.at(B)));
     assert!(replica.at(B).is_available());
-    // Each object's change is told, kept or laid again.
     let told = replica.told();
     for id in [&id_a, &id_b] {
         assert!(told.contains(&("status", id.clone())), "{told:?}");
@@ -270,9 +258,6 @@ fn a_cut_laid_whole_lays_the_status_of_both_kept_and_replaced_objects() {
     assert_eq!(replica.told(), [("status", id_a)]);
 }
 
-/// A new incarnation of a key is laid in the old object's place: the address keeps its id, the new
-/// object takes the old one's running state, one replacement is told, and the old row's entry gives
-/// way to the new row's.
 #[test]
 fn a_new_incarnation_of_a_key_is_laid_in_the_old_objects_place_with_its_running_state() {
     let mut replica = Replica::new();
@@ -301,11 +286,6 @@ fn a_new_incarnation_of_a_key_is_laid_in_the_old_objects_place_with_its_running_
     assert_eq!(replica.told(), [("replaced", new_id)]);
 }
 
-/// A cut laid whole holds each row against the row read back off its object, so a row whose object
-/// another writer set models on is laid again, and its new object states the cut's row. The row
-/// beside it keeps its object. Classic sets models so, in `refresh_worker_models`
-/// (`model_gateway/src/routers/common/worker_selection.rs`), but builds no holder, so no cut is
-/// laid whole over its registry.
 #[test]
 fn a_cut_laid_whole_lays_a_row_again_where_models_were_set_on_its_object() {
     let mut replica = Replica::new();
@@ -317,8 +297,6 @@ fn a_cut_laid_whole_lays_a_row_again_where_models_were_set_on_its_object() {
     assert!(registry.refresh_models(&set, vec![card("m"), card("late")]));
     replica.told();
 
-    // The cut of a leader whose objects state each row's models as the
-    // row stated them: no writer of its registry set any.
     let leader = Replica::new();
     leader.write(facts(A, 1));
     leader.write(facts(B, 1));
@@ -333,13 +311,8 @@ fn a_cut_laid_whole_lays_a_row_again_where_models_were_set_on_its_object() {
     assert_eq!(replica.told(), [("replaced", a)]);
 }
 
-/// The entry keeps what stands for a row under two keys, the row's id and its object's id: behind
-/// each write (lay, lay in a standing object's place, next life, restate, end) both keys hold the
-/// same allocations, for every row.
 #[test]
 fn a_rows_two_entries_name_one_remainder_and_one_object() {
-    /// How many rows the entry holds, the same count each way, where each
-    /// row's two entries name one remainder and one object.
     fn shared(replica: &Replica) -> usize {
         let held = replica.objects.held.read();
         for (row, (id, by_row)) in &held.objects {
@@ -360,7 +333,6 @@ fn a_rows_two_entries_name_one_remainder_and_one_object() {
     replica.write(labelled(A, 1, "gold"));
     replica.write(facts(B, 2));
     assert_eq!(shared(&replica), 3, "a lay in place and a next life");
-    // The same facts and revision, admitted at another time.
     let mut row = replica.row(C);
     row.admitted_at += Duration::from_secs(1);
     replica.objects.restate(&row);
@@ -372,14 +344,8 @@ fn a_rows_two_entries_name_one_remainder_and_one_object() {
     assert_eq!(shared(&replica), 2, "a row's end");
 }
 
-/// The entry keeps a third key, the standing object by its place in memory: behind each write (lay,
-/// lay in a standing object's place, next life, restate, end) every object finds its row and the
-/// map holds no other entry. A lay in place writes the incoming object twice, found behind both
-/// writes. The object it replaced finds no row, nor does a key's old life's or a left row's.
 #[test]
 fn a_standing_object_finds_its_row_by_itself() {
-    /// How many rows the entry holds, where each row's object finds that
-    /// row by itself and the map by the object holds one entry a row.
     fn found(replica: &Replica) -> usize {
         let standing: Vec<(WorkerId, Arc<dyn Worker>)> = {
             let held = replica.objects.held.read();
@@ -408,8 +374,6 @@ fn a_standing_object_finds_its_row_by_itself() {
     let gone = |object: &Arc<dyn Worker>| replica.objects.row_standing(object).is_none();
     assert!(gone(&stood), "the object another was laid in the place of");
     assert!(gone(&old_life), "the object of a key's old life");
-    // The same facts and revision, admitted at another time: the very
-    // object is written again.
     let (mut row, kept) = (replica.row(C), replica.at(C));
     row.admitted_at += Duration::from_secs(1);
     replica.objects.restate(&row);
@@ -421,9 +385,6 @@ fn a_standing_object_finds_its_row_by_itself() {
     assert_eq!(found(&replica), 2, "a row's end");
 }
 
-/// The holder reads a standing row's reach by the row's record and by its object: both state the
-/// wires and dialing gateway the registration stated; a worker stating no gateway is dialed by any;
-/// a left row answers neither.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_holder_reads_a_rows_reach_by_its_record_and_by_its_object() {
@@ -449,12 +410,6 @@ fn a_holder_reads_a_rows_reach_by_its_record_and_by_its_object() {
     assert_eq!(replica.objects.reach_standing(&object), None);
 }
 
-/// A cut laid whole reads every row once, after writes that went around the holder. The object of a
-/// row that left its address to no row leaves first; a row whose address a row of the cut takes
-/// leaves right ahead of that row's registration. Each row not standing as its object was built is
-/// laid again: a registration refreshed with equal facts moved its revision, and a row that left
-/// and came back under its id and revision has new facts. A row only a status write touched keeps
-/// its object and takes the cut's status.
 #[test]
 fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     let mut replica = Replica::new();
@@ -477,14 +432,12 @@ fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     replica.remove_around(F);
     assert_eq!(replica.store.upsert(labelled(F, 1, "gold")).id(), back);
     assert_eq!(replica.row(F).revision, 1, "the first revision again");
-    // A status write moves neither E's facts nor its revision.
     let unmoved = replica.row(E);
     assert!(replica
         .store
         .set_status(unmoved.id, WorkerStatus::NotReady, unmoved.revision)
         .is_some());
     assert_eq!(replica.row(E).revision, unmoved.revision);
-    // A registration refreshed with equal facts moves G's revision alone.
     let refreshed = replica.row(G);
     replica.store.upsert(facts(G, 1));
     assert_eq!(replica.row(G).facts, refreshed.facts);
@@ -501,13 +454,10 @@ fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     assert_eq!(replica.tier(B).as_deref(), Some("gold"));
     assert_eq!((replica.id(E), replica.id(F)), (e.clone(), f.clone()));
     assert_eq!(replica.tier(F).as_deref(), Some("gold"));
-    // E stands as its object was built: the very object, and its entry
-    // names the row's revision still. A cut's status is laid on it.
     assert!(Arc::ptr_eq(&stood, &replica.at(E)));
     assert_eq!(stood.status(), ObjectStatus::NotReady);
     let standing = replica.objects.standing(&e).expect("E's row");
     assert_eq!(standing.revision, replica.row(E).revision);
-    // G's revision moved: an object in its place, built at that revision.
     assert_eq!(replica.id(G), g);
     let standing = replica.objects.standing(&g).expect("G's row");
     assert_eq!(standing.revision, replica.row(G).revision);
@@ -536,10 +486,8 @@ fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     assert_eq!((told.len(), laid), (7, HashSet::from(each)));
 }
 
-/// The holder reads a row's told status under the object's mutation lock, never ahead of it. An
-/// adapter's write lands where the registry's test entry pauses the holder at that lock
-/// (`WorkerRegistry::with_another_write_before_the_lock`), and the object keeps the status the
-/// adapter told; a read ahead of the lock would lay the older status over it.
+/// The holder reads a row's told status under the object's mutation lock, never ahead of it; a read
+/// ahead of the lock would lay an older status over the adapter's.
 #[test]
 fn a_holder_reads_the_status_an_adapter_told_while_it_stood_at_the_objects_lock() {
     let registry = Arc::new(WorkerRegistry::<Members>::new());
@@ -579,7 +527,6 @@ fn a_holder_reads_the_status_an_adapter_told_while_it_stood_at_the_objects_lock(
     );
 }
 
-/// The holder is the registry's one writer.
 #[test]
 fn an_object_another_writer_left_under_a_rows_url_gives_way_to_the_rows() {
     let mut replica = Replica::new();
@@ -599,10 +546,6 @@ fn an_object_another_writer_left_under_a_rows_url_gives_way_to_the_rows() {
     assert_eq!(format!("{:?}", replica.objects), "Objects { held: 1, .. }");
 }
 
-/// Another writer takes a row's object out of the registry, and the registry forgets its address's
-/// id with it; the row then moves and is laid again there. The id reserved for the lay stays
-/// through the end of the entry it replaces, so entry and object stand under one id and both a told
-/// status and the row's removal reach it.
 #[test]
 fn a_row_laid_again_behind_another_writers_removal_stands_under_one_id() {
     let mut replica = Replica::new();
@@ -639,8 +582,6 @@ fn a_row_laid_again_behind_another_writers_removal_stands_under_one_id() {
     assert!(replica.objects.is_empty());
 }
 
-/// Another store's cut can hold a row of other facts under one id and one revision: the row reads
-/// as the one held, and its facts tell it apart.
 #[test]
 fn a_store_that_took_another_historys_rows_has_its_moved_rows_laid_again() {
     let mut replica = Replica::new();
@@ -667,7 +608,6 @@ fn a_store_that_took_another_historys_rows_has_its_moved_rows_laid_again() {
     assert_eq!(replica.tier(A).as_deref(), Some("gold"));
     assert!(replica.objects.registry().get_by_url(B).is_none());
     assert_eq!(replica.objects.len(), 3);
-    // D states the same facts in the other history: the very object.
     assert!(Arc::ptr_eq(&stood, &replica.at(D)));
     let c = replica.id(C);
     assert_eq!(
@@ -677,15 +617,11 @@ fn a_store_that_took_another_historys_rows_has_its_moved_rows_laid_again() {
 }
 
 thread_local! {
-    /// The holder and the row a case watches.
     static WATCHED: RefCell<Option<(Arc<Objects<Seen>>, WorkerId)>> =
         const { RefCell::new(None) };
-    /// What each publish read of them.
     static READ: RefCell<Vec<Option<u64>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A generation that reads, where the registry publishes it inside its own write, the revision the
-/// holder says the watched row's object was built from.
 #[derive(Debug)]
 struct Seen(Arc<[Arc<dyn Worker>]>);
 
@@ -708,8 +644,6 @@ impl Generation for Seen {
     }
 }
 
-/// An object's entry is written before the registry tells of it, at a build and a replacement: what
-/// the registry publishes inside its write already reads the row's revision of that write.
 #[test]
 fn an_objects_entry_stands_before_the_registry_tells_of_it() {
     let store = MemoryStore::new();
@@ -737,10 +671,6 @@ fn an_objects_entry_stands_before_the_registry_tells_of_it() {
     WATCHED.set(None);
 }
 
-/// A row holds its worker's KV connector as a label, and every object the holder lays of the row
-/// states it in its own field, whether laid by a write, a patch of another label, a cut laid whole
-/// or the label's own move. A row that drops the label states none. A host's dispatch reads the
-/// registry's object, so each is a followed side's connector.
 #[test]
 fn a_rows_connector_stands_on_each_object_laid_of_it() {
     let stated = |connector: Option<&str>, tier: &str| {
@@ -764,8 +694,6 @@ fn a_rows_connector_stands_on_each_object_laid_of_it() {
     replica.write(stated(Some("NixlConnector"), "gold"));
     assert_eq!(held("gold").as_deref(), Some("NixlConnector"));
 
-    // A replacement: another label moves, by a registration's write, by a
-    // patch, and by a patch around the holder that a cut laid whole lays.
     replica.write(stated(Some("NixlConnector"), "silver"));
     assert_eq!(held("silver").as_deref(), Some("NixlConnector"));
     let relabelled = |tier: &str| WorkerPatch {
@@ -793,9 +721,6 @@ fn a_rows_connector_stands_on_each_object_laid_of_it() {
     assert_eq!(held("copper"), None);
 }
 
-/// A row holds its worker's KV transfer engine id as a label, and every object the holder lays of
-/// the row is built with it: by a write, a patch of another label, or the id's own move (as a
-/// follower lays a row its controller wrote again). A row that drops the label states none.
 #[test]
 fn a_rows_engine_id_stands_on_each_object_laid_of_it() {
     let stated = |id: Option<&str>, tier: &str| {

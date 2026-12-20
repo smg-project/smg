@@ -1,10 +1,4 @@
-//! The committed `smg:policy` WIT is the rendering of its template with the
-//! `types` interface generated from the engine's types: this test renders it
-//! again and compares byte for byte, so neither the template nor the Rust
-//! types can drift from the file a plugin is built against. A change to
-//! either is committed by `SMG_POLICY_WIT_WRITE=1 cargo test -p
-//! smg-grand-central --test wit`, which rewrites the file (the pattern of
-//! the committed spec schema, `tests/document/schema.rs`).
+//! `SMG_POLICY_WIT_WRITE=1 cargo test -p smg-grand-central --test wit` rewrites the committed file.
 
 use std::path::PathBuf;
 
@@ -42,17 +36,12 @@ fn the_committed_wit_is_the_rendering_of_its_template() {
     );
 }
 
-/// Every record's fields are the engine's struct's, by name and with its
-/// types in WIT spelling, the host-only fields left out (the WIT order is
-/// the descriptor's, held by the byte-for-byte test).
 #[test]
 fn the_records_are_the_engines_types_field_for_field() {
     let drift = wit::drift();
     assert!(drift.is_empty(), "{}", drift.join("\n"));
 }
 
-/// The rendering stays a WIT package the component tooling resolves, with
-/// both worlds.
 #[test]
 fn the_rendering_resolves_as_the_package_with_both_worlds() {
     let template =
@@ -70,7 +59,6 @@ fn the_rendering_resolves_as_the_package_with_both_worlds() {
     assert_eq!(worlds, ["policy", "policy-packed"]);
 }
 
-/// The cost of the check, for the Numbers: one rendering of the package.
 #[test]
 #[ignore = "a measurement for the Numbers table; run in release with --nocapture"]
 #[expect(

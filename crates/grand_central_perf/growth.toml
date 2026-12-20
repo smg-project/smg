@@ -29,6 +29,7 @@ full_pass = [
   "score-least-requests",
   "score-fewest-sessions",
   "score-session-affinity",
+  "score-session-affinity-pinned",
   "score-prefix-affinity",
   "score-kv-pressure",
   "score-warmup-slice",
@@ -109,4 +110,4 @@ note = "n - 1 overloaded workers force full-pool scans during placement"
 [[allow]]
 cell = "cache-aware-held"
 issue = "#13260"
-note = "the cache-event index's lookup reads an entry for each worker that holds a prefix of its first run"
+note = "1.11 since the cap on a run's prefix holders: a decision scores more named holders beside its drawn rows, and the index's lookup reads more coverage words of the head's holders"
