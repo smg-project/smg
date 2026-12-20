@@ -1987,6 +1987,10 @@ mod tests {
                 "partial",
                 make_wav((1, 1, 16_000, 16), &[], &[], &[0; 5], &[]),
             ),
+            (
+                "stereo_half",
+                make_wav((1, 2, 16_000, 16), &[], &[], &[0; 6], &[]),
+            ),
             ("trail", trail),
             ("data_ff", patch(40, &u32::MAX.to_le_bytes())),
             ("data_big", patch(40, &100_u32.to_le_bytes())),
@@ -2281,11 +2285,9 @@ mod tests {
     }
 
     /// 2,000 generated PCM16 WAV clips (mono/stereo, 0..=600 frames + multi-chunk edges, extremes,
-    /// trailing partial bytes, and chunked feeding) match the scalar reference and exact capacity.
+    /// trailing partial bytes, and chunked feeding) match Symphonia bit-for-bit and exact capacity.
     #[test]
-    fn direct_wav_pcm16_extend_matches_scalar_and_symphonia_across_2000_clips_and_edges() {
-        const MONO_SCALE: f32 = 1.0 / 32768.0;
-        const STEREO_SCALE: f32 = 1.0 / 65536.0;
+    fn direct_wav_pcm16_extend_matches_symphonia_across_2000_clips_and_edges() {
         let max_bytes = 64 * 1024 * 1024;
         let timeout = Duration::from_secs(30);
         let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
@@ -2342,6 +2344,7 @@ mod tests {
                 lens.push(n);
             }
             for (idx, &frames) in lens.iter().take(1000).enumerate() {
+                let tag = format!("ch={channels} idx={idx} frames={frames}");
                 let count = frames * usize::from(channels);
                 let mut pcm = Vec::with_capacity(count);
                 for k in 0..count {
@@ -2363,7 +2366,7 @@ mod tests {
                 let wav = wav_i16(16_000, channels, &pcm);
                 let got = try_decode_wav_pcm_mono_f32(&wav, max_bytes, Instant::now(), timeout);
                 if frames == 0 {
-                    assert!(got.is_none(), "empty WAV declines direct path");
+                    assert!(got.is_none(), "{tag}: empty WAV declines direct path");
                     assert!(
                         decode_audio_mono_f32_symphonia_only(
                             Bytes::from(wav),
@@ -2372,44 +2375,32 @@ mod tests {
                             timeout,
                         )
                         .is_err(),
-                        "empty WAV must refuse"
+                        "{tag}: empty WAV must refuse"
                     );
                     clips_checked += 1;
                     continue;
                 }
                 let decoded = got
-                    .expect("direct WAV path must take plain PCM16")
-                    .expect("non-empty PCM16 WAV decodes");
-                assert_eq!(decoded.sample_rate, 16_000);
-                assert_eq!(decoded.samples.len(), frames);
+                    .unwrap_or_else(|| panic!("{tag}: direct WAV path must take plain PCM16"))
+                    .unwrap_or_else(|e| panic!("{tag}: non-empty PCM16 WAV decodes: {e}"));
+                assert_eq!(decoded.sample_rate, 16_000, "{tag}");
+                assert_eq!(decoded.samples.len(), frames, "{tag}");
                 assert_eq!(
                     decoded.samples.capacity(),
                     frames,
-                    "direct decode must preserve exact try_reserve_exact capacity"
+                    "{tag}: direct decode must preserve exact try_reserve_exact capacity"
                 );
-                let expected: Vec<f32> = if channels == 1 {
-                    pcm.iter().map(|&s| f32::from(s) * MONO_SCALE).collect()
-                } else {
-                    pcm.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|lr| (i32::from(lr[0]) + i32::from(lr[1])) as f32 * STEREO_SCALE)
-                        .collect()
-                };
-                assert_slice_bits(&decoded.samples, &expected, "scalar parity");
                 if frames > SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET {
                     multi_chunk_hits += 1;
                 }
-                if idx < 12 || frames >= SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET {
-                    let sym = decode_audio_mono_f32_symphonia_only(
-                        Bytes::from(wav),
-                        max_bytes,
-                        Instant::now(),
-                        timeout,
-                    )
-                    .expect("symphonia parity");
-                    assert_bits_eq(&decoded, &sym, "symphonia parity");
-                }
+                let sym = decode_audio_mono_f32_symphonia_only(
+                    Bytes::from(wav),
+                    max_bytes,
+                    Instant::now(),
+                    timeout,
+                )
+                .unwrap_or_else(|e| panic!("{tag}: symphonia parity: {e}"));
+                assert_bits_eq(&decoded, &sym, &tag);
                 clips_checked += 1;
             }
         }
@@ -2451,17 +2442,5 @@ mod tests {
         let mut stereo_half_out = Vec::with_capacity(1200);
         decode_pcm16_stereo_chunk(&stereo_half, &mut stereo_half_out);
         assert_slice_bits(&stereo_half_out, &stereo_all, "stereo half frame");
-
-        // Odd trailing byte / stereo half-frame in a WAV container declines direct path to Symphonia.
-        let bad_mono_wav = make_wav((1, 1, 16_000, 16), &[], &[], &mono_odd, &[]);
-        assert!(
-            try_decode_wav_pcm_mono_f32(&bad_mono_wav, max_bytes, Instant::now(), timeout)
-                .is_none()
-        );
-        let bad_stereo_wav = make_wav((1, 2, 16_000, 16), &[], &[], &stereo_half, &[]);
-        assert!(
-            try_decode_wav_pcm_mono_f32(&bad_stereo_wav, max_bytes, Instant::now(), timeout)
-                .is_none()
-        );
     }
 }
