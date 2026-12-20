@@ -6,9 +6,12 @@ use std::collections::BTreeSet;
 
 use axum::{
     body::Body,
-    http::{header::CONTENT_TYPE, Request, StatusCode},
+    http::{
+        header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
+        Request, StatusCode,
+    },
 };
-use smg::routers::error::HEADER_X_SMG_ERROR_CODE;
+use smg::{config::RouterConfig, routers::error::HEADER_X_SMG_ERROR_CODE};
 use tower::ServiceExt;
 
 use crate::common::AppTestContext;
@@ -340,6 +343,221 @@ async fn every_data_plane_json_route_refuses_malformed_body_and_wrong_content_ty
 
     let pct = verified * 100 / total;
     eprintln!("RESULT data_plane_json_routes_verified={verified}/{total} pct={pct}");
+
+    ctx.shutdown().await;
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: in-process router request and body reading must succeed"
+)]
+async fn send_raw_probe(
+    app: &axum::Router,
+    request: Request<Body>,
+) -> (
+    StatusCode,
+    String,
+    Option<String>,
+    Option<String>,
+    serde_json::Value,
+) {
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("in-process router answers");
+    let status = response.status();
+    let response_content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let accept_encoding = response
+        .headers()
+        .get(ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let error_code = response
+        .headers()
+        .get(HEADER_X_SMG_ERROR_CODE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body reads");
+    let parsed = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| serde_json::json!({"not_json": String::from_utf8_lossy(&bytes)}));
+    (
+        status,
+        response_content_type,
+        accept_encoding,
+        error_code,
+        parsed,
+    )
+}
+
+/// Every registered data-plane JSON-body route holds all five universal
+/// `ValidatedJson` wire-refusal classes in its JSON error envelope.
+#[tokio::test]
+#[expect(
+    clippy::print_stderr,
+    reason = "prints the matrix RESULT summary line when run with --nocapture"
+)]
+async fn every_data_plane_json_route_holds_five_entry_check_refusal_classes_in_the_envelope() {
+    let mut config = RouterConfig::builder()
+        .regular_mode(vec![])
+        .random_policy()
+        .host("127.0.0.1")
+        .port(3002)
+        .max_payload_size(64)
+        .request_timeout_secs(600)
+        .worker_startup_timeout_secs(1)
+        .worker_startup_check_interval_secs(1)
+        .max_concurrent_requests(64)
+        .queue_timeout_secs(60)
+        .build_unchecked();
+    config.health_check.disable_health_check = true;
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app();
+
+    let oversized = format!("{{\"model\":\"{}\"}}", "x".repeat(128));
+    let total = DATA_PLANE_JSON_ROUTES.len();
+    let mut verified = 0usize;
+
+    for &(method, template) in DATA_PLANE_JSON_ROUTES {
+        let uri = concrete_path(template);
+        let is_messages = matches!(template, "/v1/messages" | "/v1/messages/count_tokens");
+        let probes = [
+            (
+                "malformed_json",
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from("{bad"))
+                    .expect("probe request builds"),
+                StatusCode::BAD_REQUEST,
+                None,
+                "invalid_json",
+                "invalid_request_error",
+            ),
+            (
+                "wrong_content_type",
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(CONTENT_TYPE, "text/plain")
+                    .body(Body::from("{}"))
+                    .expect("probe request builds"),
+                StatusCode::BAD_REQUEST,
+                None,
+                "json_parse_error",
+                "invalid_request_error",
+            ),
+            (
+                "unsupported_content_encoding",
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(CONTENT_ENCODING, "br")
+                    .body(Body::from("{}"))
+                    .expect("probe request builds"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Some("identity"),
+                "json_parse_error",
+                "invalid_request_error",
+            ),
+            (
+                "corrupt_gzip",
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(CONTENT_ENCODING, "gzip")
+                    .body(Body::from("not-a-gzip-stream"))
+                    .expect("probe request builds"),
+                StatusCode::BAD_REQUEST,
+                None,
+                "json_parse_error",
+                "invalid_request_error",
+            ),
+            (
+                "oversized_body_chunked",
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized.clone()))
+                    .expect("probe request builds"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                None,
+                "request_body_too_large",
+                if is_messages {
+                    "request_too_large"
+                } else {
+                    "invalid_request_error"
+                },
+            ),
+            (
+                "oversized_body_content_length",
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(CONTENT_LENGTH, oversized.len().to_string())
+                    .body(Body::from(oversized.clone()))
+                    .expect("probe request builds"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                None,
+                "request_body_too_large",
+                if is_messages {
+                    "request_too_large"
+                } else {
+                    "invalid_request_error"
+                },
+            ),
+        ];
+
+        for (label, request, expected_status, expected_ae, expected_code, expected_type) in probes {
+            let case = format!("{method} {uri} ({label})");
+            let (status, response_type, accept_encoding, error_code, body) =
+                send_raw_probe(&app, request).await;
+
+            assert_eq!(status, expected_status, "{case}: {body}");
+            assert!(
+                media_type(&response_type)
+                    .is_some_and(|mt| mt.eq_ignore_ascii_case("application/json")),
+                "{case}: expected application/json, got {response_type:?} ({body})"
+            );
+            if let Some(ae) = expected_ae {
+                assert_eq!(
+                    accept_encoding.as_deref(),
+                    Some(ae),
+                    "{case}: expected Accept-Encoding={ae}, got {accept_encoding:?}"
+                );
+            }
+            assert_eq!(
+                error_code.as_deref(),
+                Some(expected_code),
+                "{case}: expected {HEADER_X_SMG_ERROR_CODE}={expected_code}, got {error_code:?} ({body})"
+            );
+            assert_eq!(body["error"]["type"], expected_type, "{case}: {body}");
+            assert!(body["error"]["message"].is_string(), "{case}: {body}");
+
+            if is_messages {
+                assert_eq!(body["type"], "error", "{case}: {body}");
+                assert!(body["request_id"].is_string(), "{case}: {body}");
+            } else {
+                assert_eq!(body["error"]["code"], expected_code, "{case}: {body}");
+            }
+        }
+        verified += 1;
+    }
+
+    let pct = verified * 100 / total;
+    eprintln!("RESULT data_plane_entry_check_matrix_verified={verified}/{total} pct={pct}");
 
     ctx.shutdown().await;
 }
