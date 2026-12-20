@@ -88,6 +88,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
             end_released(world, found, &said);
         }
     }
+    let _wake = (booked || hearers.sends.ends_sends()).then(|| WakeOwed(world));
     if found.decode.is_none() {
         let settles = Settles::of(hearers.sends, said);
         let pools = if booked { lease_events::FIRST_POOL } else { 0 };
@@ -109,6 +110,14 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     });
 }
 
+struct WakeOwed<'a>(&'a StoreSnapshot);
+
+impl Drop for WakeOwed<'_> {
+    fn drop(&mut self) {
+        self.0.front().wake_owed_orders();
+    }
+}
+
 /// Ends at its drop the booking of a lease whose request booked its part on an admission's load
 /// limits ([`PickRecord::booked`](crate::store::PickRecord)), on the pools it names, then the
 /// limits' part of a single's end or release ([`Settles`]). [`tell`] makes it ahead of the word,
@@ -127,10 +136,9 @@ impl Drop for Unbooks<'_> {
         // A value made for the limits alone names no pool: its lease
         // keeps no booking to end.
         if pools != 0 || settles.is_none() {
-            let front = world.front();
-            front.booked_under(generation, |on| on.unbook(key, pools));
-            // A part that came off a worker may give it room again.
-            front.wake_owed_orders();
+            world
+                .front()
+                .booked_under(generation, |on| on.unbook(key, pools));
         }
         if let Some(settles) = settles {
             settles.end(world, key);
@@ -232,10 +240,10 @@ impl Drop for PairEnds<'_> {
         let engine = world.spec().engine();
         let decode = found.decode.as_ref();
         if found.record.picked.booked() {
-            let (front, pools) = (world.front(), ended_by(said, decode));
-            front.booked_under(found.record.lease.generation, |on| on.unbook(key, pools));
-            // A part that came off a worker may give it room again.
-            front.wake_owed_orders();
+            let pools = ended_by(said, decode);
+            world
+                .front()
+                .booked_under(found.record.lease.generation, |on| on.unbook(key, pools));
         }
         if let Some(settles) = Settles::of_pair(engine, said, decode) {
             settles.end_pair(world, key);

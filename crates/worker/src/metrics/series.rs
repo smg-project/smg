@@ -175,6 +175,12 @@ impl WorkerSeries {
             .retain(|key, _| !keyed_to(key, url));
     }
 
+    /// Drops gauge series named `name` keyed to `url`.
+    pub fn remove_gauge(&self, name: &str, url: &str) {
+        self.registry
+            .retain_gauges(|key, _| !(key.name() == name && keyed_to(key, url)));
+    }
+
     fn describe(&self, name: &KeyName, description: &SharedString) {
         self.descriptions
             .write()
@@ -878,6 +884,44 @@ mod tests {
                 &format!("transitions_total{{worker=\"{WORKER_A}\"")
             ),
             Some(format!("transitions_total{{worker=\"{WORKER_A}\",to=\"open\"}} 1").as_str()),
+            "{workers}"
+        );
+    }
+
+    #[test]
+    fn remove_gauge_drops_only_the_named_gauge_for_that_worker() {
+        let series = store();
+        let (_, workers) = scrape(&series, || {
+            for worker in [WORKER_A, WORKER_B] {
+                gauge!("smg_pd_admission_window", "worker" => worker).set(64.0);
+                gauge!("health", "worker" => worker).set(1.0);
+            }
+        });
+        assert!(
+            workers.contains(&format!(
+                "smg_pd_admission_window{{worker=\"{WORKER_A}\"}} 64"
+            )),
+            "{workers}"
+        );
+
+        series.remove_gauge("smg_pd_admission_window", WORKER_A);
+        let (_, workers) = scrape(&series, || {});
+        assert!(
+            !workers.contains(&format!("smg_pd_admission_window{{worker=\"{WORKER_A}\"}}")),
+            "{workers}"
+        );
+        assert!(
+            workers.contains(&format!("health{{worker=\"{WORKER_A}\"}} 1")),
+            "{workers}"
+        );
+        assert!(
+            workers.contains(&format!(
+                "smg_pd_admission_window{{worker=\"{WORKER_B}\"}} 64"
+            )),
+            "{workers}"
+        );
+        assert!(
+            workers.contains(&format!("health{{worker=\"{WORKER_B}\"}} 1")),
             "{workers}"
         );
     }

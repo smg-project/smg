@@ -18,6 +18,7 @@ use smg_worker::{
         STAGE_PD_ADMISSION, STAGE_SELECTION,
     },
     identity::basic::Worker,
+    runtime::RoutingState,
 };
 use tracing::debug;
 
@@ -110,6 +111,33 @@ pub(crate) enum VetoOutcome {
     Unavailable,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum VetoRead {
+    Published,
+    Live,
+}
+
+fn live_routing_state(worker: &dyn Worker) -> RoutingState {
+    if !(worker.is_healthy() && worker.circuit_breaker_can_execute()) {
+        return RoutingState {
+            healthy: false,
+            can_execute: false,
+            load: 0,
+            processed: 0,
+            overloaded: false,
+            stalled: false,
+        };
+    }
+    RoutingState {
+        healthy: true,
+        can_execute: true,
+        load: worker.load(),
+        processed: 0,
+        overloaded: worker.is_overloaded(),
+        stalled: worker.stall_reason().is_some(),
+    }
+}
+
 pub(crate) fn evaluate_veto_miss(
     candidates: &[Arc<dyn Worker>],
     model_id: &str,
@@ -117,6 +145,7 @@ pub(crate) fn evaluate_veto_miss(
     shedding: bool,
     overload_lifted: bool,
     collect_available: bool,
+    read: VetoRead,
 ) -> VetoOutcome {
     let (mut any_routable, mut any_unvetoed, mut all_overloaded) = (false, false, true);
     let mut available = Vec::new();
@@ -124,7 +153,10 @@ pub(crate) fn evaluate_veto_miss(
     let mut rng = rand::rng();
 
     for worker in candidates {
-        let state = worker.routing_state();
+        let state = match read {
+            VetoRead::Published => worker.routing_state(),
+            VetoRead::Live => live_routing_state(worker.as_ref()),
+        };
         if !(state.healthy && state.can_execute) {
             continue;
         }
@@ -201,7 +233,15 @@ pub fn fallback_if_all_vetoed(
     stage: &'static str,
     shedding: bool,
 ) -> Option<Arc<dyn Worker>> {
-    match evaluate_veto_miss(candidates, model_id, stage, shedding, false, false) {
+    match evaluate_veto_miss(
+        candidates,
+        model_id,
+        stage,
+        shedding,
+        false,
+        false,
+        VetoRead::Published,
+    ) {
         VetoOutcome::Steered(worker) => Some(worker),
         VetoOutcome::AllOverloaded | VetoOutcome::AvailableNow(..) | VetoOutcome::Unavailable => {
             None
