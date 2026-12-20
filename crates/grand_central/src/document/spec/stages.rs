@@ -593,11 +593,32 @@ enum UnreportedEntry {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OverLeastMap {
-    #[serde(rename = "over-least")]
-    over_least: RequestCost,
+struct OverLeastKey;
+
+impl<'de> Deserialize<'de> for OverLeastKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Key;
+
+        impl Visitor<'_> for Key {
+            type Value = OverLeastKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`over-least`")
+            }
+
+            fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+                match key {
+                    "over-least" => Ok(OverLeastKey),
+                    "missing-as-zero" => Err(E::custom(
+                        "write `missing-as-zero` as a bare string with no colon, or `{ over-least: { request_cost } }`",
+                    )),
+                    other => Err(E::unknown_field(other, &["over-least"])),
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(Key)
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -625,12 +646,18 @@ impl<'de> Deserialize<'de> for Unreported {
                 }
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                let OverLeastMap { over_least } =
-                    OverLeastMap::deserialize(de::value::MapAccessDeserializer::new(map))?;
-                Ok(Unreported::OverLeast {
-                    request_cost: over_least.request_cost,
-                })
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut over_least = None;
+                while map.next_key::<OverLeastKey>()?.is_some() {
+                    if over_least.is_some() {
+                        return Err(de::Error::duplicate_field("over-least"));
+                    }
+                    over_least = Some(map.next_value::<RequestCost>()?);
+                }
+                let Some(RequestCost { request_cost }) = over_least else {
+                    return Err(de::Error::missing_field("over-least"));
+                };
+                Ok(Unreported::OverLeast { request_cost })
             }
         }
 

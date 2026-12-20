@@ -1183,27 +1183,67 @@ bindings:
 }
 
 #[test]
-fn a_bare_unreported_over_least_reports_the_required_map_shape() {
-    let yaml = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{least-cost: {terms: {load.queued: 1}, unreported: over-least}}]\n    pick: best\n";
-    let json = r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"score":[{"least-cost":{"terms":{"load.queued":1},"unreported":"over-least"}}],"pick":"best"}}}"#;
-    let message = r#"invalid value: string "over-least", expected `missing-as-zero` or `{ over-least: { request_cost } }`"#;
-    for (format, bytes) in [
-        (Format::Yaml, yaml.as_bytes()),
-        (Format::Json, json.as_bytes()),
-    ] {
-        let err = format
-            .read(bytes)
-            .expect_err("bare over-least must be refused");
-        assert_eq!(
-            err.field_path(),
-            "profiles.default.score[0].least-cost.unreported"
-        );
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "not a policy spec in {}: profiles.default.score[0].least-cost.unreported: {message}",
-                format.as_str()
-            )
-        );
+fn unreported_refuses_bad_words_colon_slip_and_bad_map_keys() {
+    let yaml_doc = |unreported: &str| {
+        format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score:\n    - least-cost:\n        terms: {{load.queued: 1}}\n        unreported: {unreported}\n    pick: best\n"
+        )
+    };
+    let json_doc = |unreported: &str| {
+        format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"score":[{{"least-cost":{{"terms":{{"load.queued":1}},"unreported":{unreported}}}}}],"pick":"best"}}}}}}"#
+        )
+    };
+    let base = "profiles.default.score[0].least-cost.unreported";
+    let cases = [
+        (
+            "over-least",
+            r#""over-least""#,
+            base.to_owned(),
+            r#"invalid value: string "over-least", expected `missing-as-zero` or `{ over-least: { request_cost } }`"#,
+        ),
+        (
+            "nonsense",
+            r#""nonsense""#,
+            base.to_owned(),
+            r#"invalid value: string "nonsense", expected `missing-as-zero` or `{ over-least: { request_cost } }`"#,
+        ),
+        (
+            "\n          missing-as-zero:",
+            r#"{"missing-as-zero":null}"#,
+            format!("{base}.missing-as-zero"),
+            "write `missing-as-zero` as a bare string with no colon, or `{ over-least: { request_cost } }`",
+        ),
+        (
+            "{}",
+            "{}",
+            format!("{base}.over-least"),
+            "missing field `over-least`",
+        ),
+        (
+            "{over-least: {request_cost: 1.5}, typo: 1}",
+            r#"{"over-least":{"request_cost":1.5},"typo":1}"#,
+            format!("{base}.typo"),
+            "unknown field `typo`, expected `over-least`",
+        ),
+    ];
+    for (yaml_val, json_val, path, message) in cases {
+        for (format, bytes) in [
+            (Format::Yaml, yaml_doc(yaml_val).into_bytes()),
+            (Format::Json, json_doc(json_val).into_bytes()),
+        ] {
+            let err = format
+                .read(&bytes)
+                .expect_err("malformed unreported must be refused");
+            assert_eq!(err.field_path(), path, "{format:?} {yaml_val}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "not a policy spec in {}: {path}: {message}",
+                    format.as_str()
+                ),
+                "{format:?} {yaml_val}"
+            );
+        }
     }
 }
