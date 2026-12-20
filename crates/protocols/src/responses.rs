@@ -2456,11 +2456,11 @@ pub enum ResponseInputOutputItem {
 /// field, and the same for a `message` sent without an `id`, which fails
 /// its tagged variant and lands in the same fallback. Both are read field
 /// by field instead, so the refusal names the field (`content[1].detail:
-/// unknown variant ...`); every other item is read in place by the reader
-/// of the tagged shapes alone ([`TaggedItem`]) when its `type` names one,
-/// and by the derived reader otherwise or when that shape refuses it, its
-/// refusal traced to the part it is about when the item carries parts, or
-/// to the item's own field (see [`typed_item_refusal`]).
+/// unknown variant ...`); every other tagged item tries moving the four
+/// hot kinds (`message`, `reasoning`, `function_call`, `function_call_output`)
+/// directly out of `ItemFields` first ([`try_take_hot_tagged_item`]), then
+/// falls back to [`TaggedItem`] and the derived reader when declined or
+/// refused, tracing refusals to the failing part or field (see [`typed_item_refusal`]).
 struct InputItem(ResponseInputOutputItem);
 
 impl<'de> Deserialize<'de> for InputItem {
@@ -3363,6 +3363,8 @@ fn take_opt_str(entries: &mut [(String, Value)], idx: Option<usize>) -> Option<S
     }
 }
 
+/// Moves the four hot kinds out of `f`; returning `None` leaves `f` untouched
+/// because every check runs before the first `std::mem::take`.
 #[inline(never)]
 fn try_take_hot_tagged_item(i: usize, f: &mut ItemFields) -> Option<ResponseInputOutputItem> {
     match f.0[i].1.as_str()? {
