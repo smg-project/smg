@@ -1,11 +1,11 @@
 //! Direct reads of tagged object lists: `ChatCompletionRequest` messages by
 //! `role`, and `ResponsesRequest` content parts and reasoning elements by
-//! `type`. Inside [`direct`] an item is read straight into the variant its
-//! kind names; values before that key are kept until the kind is known. Every
-//! read outside [`direct`] uses the derived read, which buffers into a generic
-//! tree. Both read the same values and refuse the same bodies: ignored values
-//! are parsed before they are dropped, and every refusal is worded by the
-//! derived read.
+//! `type`. While a [`DirectGuard`] from [`enter_direct`] is live, object items
+//! are read straight into the variant their kind names, buffering values that
+//! precede the kind key. Every read outside such a guard uses the derived read,
+//! which buffers into a generic tree. Both read the same values and refuse the
+//! same bodies: ignored values are parsed before they are dropped, and every
+//! refusal is worded by the derived read.
 
 use std::{borrow::Cow, cell::Cell, fmt, marker::PhantomData};
 
@@ -26,28 +26,38 @@ thread_local! {
     static DIRECT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `f`, the parse of a body of type `T`, with the direct read on when `T`
-/// is `ChatCompletionRequest` or `ResponsesRequest`. The caller parses again
-/// outside when `f` refuses a body, so that the refusal names the path and the
-/// place of the error as the derived read does. Either request nested in
-/// another body type may be parsed where a refusal is not retried, so it keeps
-/// the derived read: every other type turns the switch off.
+/// Restores the direct-read switch on drop, including on unwind. Not `Send`:
+/// the switch is per thread, so the guard drops on the thread that set it.
 #[cfg(feature = "axum")]
-pub(crate) fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the switch back when the direct read ends, also by a panic.
-    struct Restore(bool);
+#[must_use = "the direct read is switched back as soon as the guard drops"]
+pub(crate) struct DirectGuard(bool, PhantomData<*const ()>);
 
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DIRECT.set(self.0);
-        }
+#[cfg(feature = "axum")]
+impl Drop for DirectGuard {
+    #[inline]
+    fn drop(&mut self) {
+        DIRECT.set(self.0);
     }
+}
 
+/// Enables direct reading for `ChatCompletionRequest` and `ResponsesRequest`
+/// (off for other types), restoring the prior state on drop without moving `T`
+/// across a closure. On refusal, re-parse outside the guard for full error
+/// paths; other types disable it because nested requests may not retry.
+#[cfg(feature = "axum")]
+#[inline]
+pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
     let on = std::any::TypeId::of::<T>()
         == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
         || std::any::TypeId::of::<T>()
             == std::any::TypeId::of::<crate::responses::ResponsesRequest>();
-    let _restore = Restore(DIRECT.replace(on));
+    DirectGuard(DIRECT.replace(on), PhantomData)
+}
+
+/// The closure form of [`enter_direct`], for the tests that compare the two reads.
+#[cfg(all(feature = "axum", test))]
+fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
+    let _restore = enter_direct::<T>();
     f()
 }
 
@@ -1651,5 +1661,56 @@ mod tests {
             assert_eq!(via_direct, via_stock, "entry-check refusal differs: {body}");
         }
         assert!(misplaced.is_empty(), "in the wrong list: {misplaced:#?}");
+    }
+
+    /// `DirectGuard` turns direct reading on for `ChatCompletionRequest` and
+    /// `ResponsesRequest`, turns it off for nested other types, and restores
+    /// the prior setting on both normal drop and panic unwind.
+    #[test]
+    fn direct_guard_restores_switch_on_drop_nesting_and_unwind() {
+        assert!(!super::DIRECT.get());
+        {
+            let guard = super::enter_direct::<crate::responses::ResponsesRequest>();
+            assert!(super::DIRECT.get());
+            drop(guard);
+        }
+        assert!(!super::DIRECT.get());
+        {
+            let outer = super::enter_direct::<ChatCompletionRequest>();
+            assert!(super::DIRECT.get());
+            {
+                let inner = super::enter_direct::<String>();
+                assert!(!super::DIRECT.get());
+                drop(inner);
+            }
+            assert!(super::DIRECT.get());
+            let nested_unwind = std::panic::catch_unwind(|| {
+                let _inner = super::enter_direct::<String>();
+                assert!(!super::DIRECT.get());
+                panic!("unwind inside nested guard");
+            });
+            let Err(payload) = nested_unwind;
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"unwind inside nested guard"),
+                "closure must reach its planned panic so the inner assertion held"
+            );
+            assert!(super::DIRECT.get());
+            drop(outer);
+        }
+        assert!(!super::DIRECT.get());
+
+        let unwind = std::panic::catch_unwind(|| {
+            let _guard = super::enter_direct::<ChatCompletionRequest>();
+            assert!(super::DIRECT.get());
+            panic!("unwind inside chat guard");
+        });
+        let Err(payload) = unwind;
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"unwind inside chat guard"),
+            "closure must reach its planned panic so the inner assertion held"
+        );
+        assert!(!super::DIRECT.get());
     }
 }
