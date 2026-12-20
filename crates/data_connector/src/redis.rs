@@ -1589,64 +1589,16 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.response_key(response_id.0.as_str());
         let mut conn = self.conn().await?;
 
-        let mut keys = self
+        let item_keys = self
             .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
             .await?;
-        // The record goes last: a pipeline cut short never tightens it ahead
-        // of an item key, which `delete_response` finds only through it.
-        keys.push(key);
         let millis = i64::try_from(after.as_millis().max(1)).unwrap_or(i64::MAX);
-        let mut pipe = redis::pipe();
-        pipe.ignore_errors();
-        for key in &keys {
-            pipe.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+        // Expire item keys before the record: any item failure leaves the record
+        // untouched so `delete_response` can still discover all item keys.
+        if !item_keys.is_empty() {
+            expire_keys_if_earlier(&mut conn, &item_keys, millis).await?;
         }
-        let results: Vec<redis::RedisResult<i64>> = pipe
-            .query_async(&mut conn)
-            .await
-            .map_err(ResponseStorageError::from_redis)?;
-        let last = keys.len() - 1;
-        let mut first_error = None;
-        let mut retry = redis::pipe();
-        retry.ignore_errors();
-        for (idx, (key, result)) in keys.iter().zip(results).enumerate() {
-            match result {
-                Ok(_) => {}
-                Err(e) if is_noscript(&e) => {
-                    if idx < last || first_error.is_none() {
-                        retry.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
-                    }
-                }
-                Err(e) => {
-                    first_error.get_or_insert(e);
-                }
-            }
-        }
-        if !retry.is_empty() {
-            if let Err(e) = EXPIRE_IF_EARLIER.load_async(&mut conn).await {
-                first_error.get_or_insert(e);
-            } else {
-                match retry
-                    .query_async::<Vec<redis::RedisResult<i64>>>(&mut conn)
-                    .await
-                {
-                    Ok(retried) => {
-                        for result in retried {
-                            if let Err(e) = result {
-                                first_error.get_or_insert(e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        first_error.get_or_insert(e);
-                    }
-                }
-            }
-        }
-        if let Some(e) = first_error {
-            return Err(ResponseStorageError::from_redis(e));
-        }
-        Ok(())
+        expire_keys_if_earlier(&mut conn, std::slice::from_ref(&key), millis).await
     }
 
     async fn list_identifier_responses(
@@ -1749,6 +1701,61 @@ fn server_answered(error: &redis::RedisError) -> bool {
 
 fn is_noscript(error: &redis::RedisError) -> bool {
     error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
+}
+
+async fn expire_keys_if_earlier(
+    conn: &mut Connection,
+    keys: &[String],
+    millis: i64,
+) -> ResponseResult<()> {
+    let mut pipe = redis::pipe();
+    pipe.ignore_errors();
+    for key in keys {
+        pipe.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+    }
+    let results: Vec<redis::RedisResult<i64>> = pipe
+        .query_async(conn)
+        .await
+        .map_err(ResponseStorageError::from_redis)?;
+    let mut first_error = None;
+    let mut retry = redis::pipe();
+    retry.ignore_errors();
+    for (key, result) in keys.iter().zip(results) {
+        match result {
+            Ok(_) => {}
+            Err(e) if is_noscript(&e) => {
+                retry.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if !retry.is_empty() {
+        if let Err(e) = EXPIRE_IF_EARLIER.load_async(conn).await {
+            first_error.get_or_insert(e);
+        } else {
+            match retry
+                .query_async::<Vec<redis::RedisResult<i64>>>(conn)
+                .await
+            {
+                Ok(retried) => {
+                    for result in retried {
+                        if let Err(e) = result {
+                            first_error.get_or_insert(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        return Err(ResponseStorageError::from_redis(e));
+    }
+    Ok(())
 }
 
 static STORE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(&store_script(false)));
