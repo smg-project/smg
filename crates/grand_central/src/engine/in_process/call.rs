@@ -81,10 +81,11 @@ impl Call<'_> {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn held_taken(&self) -> u16 {
-        let hashes = self.hashes.get();
-        let blocks = hashes.and_then(|made| Some(made.held_tokens()? / made.block_size().max(1)));
-        blocks.map_or(0, |blocks| u16::try_from(blocks).unwrap_or(u16::MAX))
+    pub(super) fn held_tokens_taken(&self) -> u32 {
+        self.hashes
+            .get()
+            .and_then(PromptHashes::held_tokens)
+            .unwrap_or(0)
     }
 
     #[cold]

@@ -181,8 +181,8 @@ The facts state that prefix as a count of tokens, in whole blocks of the size th
 The count is kept with the call's hashes of the prompt, so a match that found its binding by it finds that binding at every later statement of the request.
 A ticket that an admission holds the request on keeps the count too, in the engine's file of tickets, from its issue to its end (`Tickets::held_tokens`).
 The call that places the request again with its ticket states that count and asks no list, so it finds the binding whose admission issued the ticket, whatever block size it hashes by.
-A pair's lease keeps the count while the pair's decode stands chosen, as a count of blocks (`DecisionGuard::held_blocks`).
-The decode decided again states that count in its own call's block size and asks no list, so its decision finds the binding that the pair's first decision found while the model's block size stands.
+A pair's lease keeps the count while the pair's decode stands chosen (`DecisionGuard::held_tokens`).
+The decode decided again states that count and asks no list, so its decision finds the binding that the pair's first decision found, whatever block size it hashes by.
 Such a document hashes every prompt whole, and none of its requests is picked or drawn ahead of its making.
 A tenant is compared by its fingerprint, and by its text where the request holds the text.
 A header is found by its place in `view.headers`.

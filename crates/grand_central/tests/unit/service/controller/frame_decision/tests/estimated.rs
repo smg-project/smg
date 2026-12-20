@@ -205,7 +205,6 @@ fn a_held_frame_finds_at_its_turn_the_binding_of_its_first_estimate() {
     assert_eq!(turned.trace().made_under(), Some(PART), "by `part` again");
 }
 
-/// [`holding_a_head`] with the one worker in `role`, the list a frame of that side is decided over.
 fn holding_a_head_as(document: AppliedSpec, role: Role) -> Bed {
     let head: Vec<u64> = (1..=HEAD).collect();
     let store = Arc::new(MemoryStore::new());
@@ -235,10 +234,7 @@ fn holding_a_head_as(document: AppliedSpec, role: Role) -> Bed {
     (store, objects, tables)
 }
 
-/// What a controller answers a frame that hands its ticket back cut in blocks of 64 tokens, where
-/// the frame that took the ticket was cut in blocks of 16. The frames are of `phase`, over one
-/// worker in `role` that holds 256 blocks of 16 tokens of the 8,192-token prompt. The ticket's turn
-/// has not come. With `retaken`, a take of the lead between the two frames drops the ticket.
+/// Hands back a ticket taken in 16-token blocks at size 64; `retaken` drops it via a lead take.
 fn handed_back_in_wider_blocks(role: Role, phase: proto::Phase, retaken: bool) -> String {
     let (store, objects, _) = &holding_a_head_as(by_estimate(true), role);
     let of_phase = |id: u8| {
@@ -294,9 +290,6 @@ fn handed_back_in_wider_blocks(role: Role, phase: proto::Phase, retaken: bool) -
     }
 }
 
-/// The ticket's first estimate is 4,096 uncached tokens, which `part` takes and holds. Read in the
-/// wider blocks its 256 blocks would be more than the prompt: an estimate of zero, which `warm`
-/// takes with no admission. So for a single frame, and for a prefill frame decided alone.
 #[test]
 fn a_ticket_handed_back_in_another_block_size_keeps_its_binding() {
     let single = handed_back_in_wider_blocks(Role::Single, proto::Phase::Single, false);
@@ -305,8 +298,6 @@ fn a_ticket_handed_back_in_another_block_size_keeps_its_binding() {
     assert_eq!([single.as_str(), prefill.as_str()], [waits, waits]);
 }
 
-/// The replica keeps a dropped ticket's estimate with what its request paid: the request asked
-/// again in wider blocks is filed under `part` again.
 #[test]
 fn a_dropped_tickets_request_asked_again_in_another_block_size_keeps_its_binding() {
     let dropped = handed_back_in_wider_blocks(Role::Single, proto::Phase::Single, true);

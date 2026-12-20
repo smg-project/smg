@@ -19,7 +19,6 @@ fn holding_part() -> (&'static InProcess, Arc<ChainIndex>) {
     (engine, index)
 }
 
-/// [`holding_part`] over the indexes of `host`, with the scheduler's `queues`.
 fn holding_part_over(host: Arc<dyn CacheIndexes>, queues: &str) -> &'static InProcess {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "profiles":{
@@ -126,9 +125,7 @@ type Under = (&'static str, Option<u32>);
 
 const PART: Under = ("part", Some(1));
 
-/// A worker holds the first 800 of the prompt's 1,600 tokens: 800 uncached tokens, which `part`
-/// takes. They are 50 blocks of 16 tokens. Read as blocks of 64 tokens, the 50 would be more than
-/// the prompt, and `warm` would take the request with no admission.
+/// 800 of 1,600 tokens held (50 blocks of 16 -> `part`); at block size 64, 50 blocks select `warm`.
 fn half_held(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker) -> Vec<u32> {
     let long: Vec<u32> = (0..1_600).collect();
     prompt_entry::stores(engine, index, holder, &long[..800]);
@@ -164,8 +161,6 @@ fn decided_under(engine: &InProcess, placed: &Placement<'_>, id: &str) -> Under 
     )
 }
 
-/// The model's workers teach the host blocks of 64 tokens while the ticket waits: the turn states
-/// the 800 tokens that the first call counted as held, whatever blocks it hashes by.
 #[tokio::test]
 async fn a_held_request_keeps_its_estimate_when_the_models_block_size_moves() {
     let index = Arc::new(ChainIndex::new());
@@ -194,8 +189,6 @@ async fn a_held_request_keeps_its_estimate_when_the_models_block_size_moves() {
     assert_eq!(decided_under(engine, &turned, "turn"), PART);
 }
 
-/// An arrival puts the request out, and the host is taught blocks of 64 tokens before the
-/// put-back's turn: its ticket keeps the 800 tokens that the request's first call counted as held.
 #[tokio::test]
 async fn a_put_back_keeps_its_requests_estimate_when_the_models_block_size_moves() {
     let index = Arc::new(ChainIndex::new());
@@ -209,7 +202,6 @@ async fn a_put_back_keeps_its_requests_estimate_when_the_models_block_size_moves
     let others: [Vec<u32>; 2] = [(10_000..10_800).collect(), (20_000..20_800).collect()];
     let long = half_held(engine, &index, list[0].as_ref());
 
-    // The host takes a wait for the request alone: the plain call beside it is never put out.
     let (out, wait) = engine.preemptible(|| place(&long, "out", -100, None));
     let (out, wait) = (out.expect("room"), wait.expect("listed"));
     assert_eq!(decided_under(engine, &out, "out"), PART);
@@ -228,7 +220,6 @@ async fn a_put_back_keeps_its_requests_estimate_when_the_models_block_size_moves
     };
 
     host.learns(64);
-    // Both sends end: the arrival's ticket and the put-back's each find a worker with room.
     let turn = engine.turn(back);
     drop((out, wait, stays));
     engine.sweep(Instant::now());

@@ -64,7 +64,7 @@ pub(super) struct Made<'r, 'a> {
     pub(super) dated: Dated,
     pub(super) decode_alone: bool,
     /// `0` for every request but a pair's decode decided again.
-    pub(super) held_first: u16,
+    pub(super) held_tokens_first: u32,
     pub(super) sized: bool,
     pub(super) side_trees: bool,
     pub(super) key_from: Cell<KeyRead>,
@@ -170,7 +170,7 @@ impl<'r, 'a> Made<'r, 'a> {
             encoders: RefCell::new(Answered(Vec::new())),
             dated: Dated(Cell::new(None)),
             decode_alone: false,
-            held_first: 0,
+            held_tokens_first: 0,
             sized: false,
             side_trees: false,
             key_from: Cell::new(KeyRead::NONE),
@@ -440,7 +440,7 @@ impl<'r, 'a> Made<'r, 'a> {
             return taken;
         }
         let kept = if self.decode_alone {
-            Some(u32::from(self.held_first).saturating_mul(hashes.block_size()))
+            Some(self.held_tokens_first)
         } else {
             self.held_tokens_of_ticket()
         };
