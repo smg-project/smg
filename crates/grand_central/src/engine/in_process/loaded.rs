@@ -72,7 +72,7 @@ impl<'d> Loaded<'_, 'd> {
     }
 
     /// Tells `word` the admissions that keep the bookings of the leases of `generation`: this
-    /// document's own, with no lock, or another's while it lives ([`InProcess::admitted_of`]).
+    /// document's own, read of it alone, or another's while it lives ([`InProcess::admitted_of`]).
     pub(crate) fn booked_under(self, generation: u64, word: impl FnOnce(&Admitted)) {
         let document = self.document;
         if generation == document.spec.generation() {

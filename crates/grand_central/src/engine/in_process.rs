@@ -84,7 +84,7 @@ use std::{
     time::Instant,
 };
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
@@ -240,8 +240,9 @@ pub struct InProcess {
     /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
     first: FirstPass,
-    /// What [`Self::keep_admitted`] keeps. Unset until a document keeps a booking.
-    admitted_under: OnceLock<Mutex<Vec<KeptAdmitted>>>,
+    /// What [`Self::keep_admitted`] keeps, each value published whole: a word reads it with no
+    /// lock. Unset until a document keeps a booking.
+    admitted_under: ArcSwapOption<Vec<KeptAdmitted>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
@@ -852,7 +853,7 @@ impl InProcess {
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
             first,
-            admitted_under: OnceLock::new(),
+            admitted_under: ArcSwapOption::empty(),
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -872,24 +873,32 @@ impl InProcess {
     }
 
     /// Keeps `document`'s admissions, where they keep a booking, for the words of its leases
-    /// told behind a later document, and lets go of each document that is gone.
+    /// told behind a later document, and lets go of each document that is gone. One writer at a
+    /// time reads the value it replaces: the engine's start, then each apply under `telling`.
     fn keep_admitted(&self, document: &InForce) {
-        let admitted = document.spec.engine().admitted();
-        let admitted = admitted.filter(|admitted| admitted.holds());
-        if admitted.is_none() && self.admitted_under.get().is_none() {
+        let admitted = document.spec.engine().admitted().filter(|on| on.holds());
+        let kept = self.admitted_under.load();
+        if admitted.is_none() && kept.is_none() {
             return;
         }
-        let mut kept = self.admitted_under.get_or_init(Mutex::default).lock();
-        kept.retain(|(_, of)| of.strong_count() != 0);
-        let generation = document.spec.generation();
-        kept.extend(admitted.map(|admitted| (generation, Arc::downgrade(admitted))));
+        let live = kept.as_deref().into_iter().flatten();
+        let live = live.filter(|(_, of)| of.strong_count() != 0).cloned();
+        let added = admitted.map(|on| (document.spec.generation(), Arc::downgrade(on)));
+        let next: Vec<_> = live.chain(added).collect();
+        drop(kept);
+        #[cfg(test)]
+        tests::run_keeping_admitted();
+        self.admitted_under
+            .store((!next.is_empty()).then(|| Arc::new(next)));
     }
 
     /// The admissions of the document of `generation` while that document lives: `None` where
     /// it kept no booking, and where it is gone and its bookings with it.
     fn admitted_of(&self, generation: u64) -> Option<Arc<Admitted>> {
-        let kept = self.admitted_under.get()?.lock();
-        let found = kept.iter().find(|(of, _)| *of == generation)?;
+        #[cfg(test)]
+        tests::looked_up();
+        let kept = self.admitted_under.load();
+        let found = kept.as_deref()?.iter().find(|(of, _)| *of == generation)?;
         found.1.upgrade()
     }
 
@@ -1186,8 +1195,10 @@ impl InProcess {
                 }
             }
             // The lease's own document keeps its booking: it ends there, ahead of the stages.
-            if let Some(admitted) = self.admitted_of(held.lease.generation) {
-                self.word_caught(|| lease_events::unbooked_behind(&admitted, held, said));
+            if let Some(end) = lease_events::ends_behind(held, said) {
+                if let Some(admitted) = self.admitted_of(held.lease.generation) {
+                    self.word_caught(|| lease_events::unbooked_behind(&admitted, held, said, end));
+                }
             }
             let stood = document.stood_at(held.lease.generation);
             self.told_of(stood, document.spec.engine(), held, said);

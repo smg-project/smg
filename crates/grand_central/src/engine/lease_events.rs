@@ -676,38 +676,51 @@ fn released_pools(side: Option<Side>, chosen: bool) -> (u8, bool) {
     (first | second, ends_prefill && !ends_decode)
 }
 
-/// Ends what a word told behind a later document ends of its request's booking in `admitted`,
-/// its lease's own document's, as [`single`] and [`pair`] do. A dispatch ends its side's part
-/// with no send: the engine in force counts that send.
+/// What a word told behind a later document ends of its request's booking: the key, the pools
+/// ended, and whether the decodes' part leaves as at the prefill's end. `None` for a word that
+/// ends no part, so the caller reads no index and enters no catch.
 #[cold]
-#[inline(never)]
-pub(crate) fn unbooked_behind(admitted: &Admitted, held: &HeldDecision<'_>, said: Said) {
+pub(crate) fn ends_behind(held: &HeldDecision<'_>, said: Said) -> Option<(Key, u8, bool)> {
     let pair = match held.lease.side {
         Side::Single => false,
         Side::Prefill => true,
-        Side::Decode | Side::Encode => return,
+        Side::Decode | Side::Encode => return None,
     };
+    let (pools, leaves) = match said {
+        Said::Dispatched(dispatch, _) => match (pair, dispatch.side) {
+            (false, _) | (true, Side::Prefill) => (FIRST_POOL, false),
+            (true, Side::Decode) => (DECODE_POOL, false),
+            (true, Side::Single | Side::Encode) => return None,
+        },
+        Said::Completed(outcome) if pair && outcome.side == Side::Prefill => (0, true),
+        Said::Completed(_) => return None,
+        Said::Released(..) if !pair => (FIRST_POOL, false),
+        Said::Released(side, _) => match released_pools(side, held.decode.chosen) {
+            (0, false) => return None,
+            ended => ended,
+        },
+    };
+    Some((booked(held.decision, held.lease)?, pools, leaves))
+}
+
+/// Ends what [`ends_behind`] found of a request's booking in `admitted`, its lease's own
+/// document's, as [`single`] and [`pair`] do. A dispatch ends its side's part with no send:
+/// the engine in force counts that send.
+#[cold]
+#[inline(never)]
+pub(crate) fn unbooked_behind(
+    admitted: &Admitted,
+    held: &HeldDecision<'_>,
+    said: Said,
+    (key, pools, leaves): (Key, u8, bool),
+) {
     match said {
-        Said::Dispatched(dispatch, _) => {
-            let pool = match (pair, dispatch.side) {
-                (false, _) | (true, Side::Prefill) => FIRST_POOL,
-                (true, Side::Decode) => DECODE_POOL,
-                (true, Side::Single | Side::Encode) => return,
-            };
-            if let Some(key) = booked(held.decision, held.lease) {
-                admitted.unbook(key, pool);
-            }
-        }
-        Said::Completed(outcome) if pair && outcome.side == Side::Prefill => admitted.left(held),
+        Said::Dispatched(..) => admitted.unbook(key, pools),
         Said::Completed(_) => {}
-        Said::Released(..) if !pair => admitted.ended(held, FIRST_POOL),
-        Said::Released(side, _) => {
-            let (pools, leaves) = released_pools(side, held.decode.chosen);
-            admitted.ended(held, pools);
-            if leaves {
-                admitted.left(held);
-            }
-        }
+        Said::Released(..) => admitted.ended(held, pools),
+    }
+    if leaves {
+        admitted.left(held);
     }
 }
 

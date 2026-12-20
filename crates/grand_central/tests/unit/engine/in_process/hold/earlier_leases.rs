@@ -2,11 +2,16 @@
 //! lease's own document, while that document lives. The document in force never held the
 //! booking, and counts none of it.
 
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc, sync::mpsc, thread, time::Duration};
 
 use super::*;
 use crate::engine::{
-    framework::admission::booked::tests::records, in_process::SpecHandle, view::WorkerId,
+    framework::admission::booked::tests::records,
+    in_process::{
+        tests::{keeping_admitted, lookups},
+        SpecHandle,
+    },
+    view::WorkerId,
 };
 
 fn singles(generation: u64) -> PolicySpec {
@@ -45,9 +50,9 @@ fn own(document: &SpecHandle) -> (Vec<f64>, usize) {
     (sums, booked(admitted))
 }
 
-fn prefill_ended(served: WorkerId) -> Outcome {
+fn ended(side: Side, served: WorkerId) -> Outcome {
     Outcome {
-        side: Side::Prefill,
+        side,
         served,
         status: 200,
         class: TransportClass::Ok,
@@ -119,7 +124,7 @@ fn a_prefills_end_behind_a_reload_takes_its_chosen_decodes_part_in_its_own_docum
     assert_eq!(own(&earlier), (vec![1.0, 1.0], 1), "the decode books on");
     engine.apply(validated(&pairs(2))).expect("applies");
 
-    pair.ended(Side::Prefill, prefill_ended(pair.id()));
+    pair.ended(Side::Prefill, ended(Side::Prefill, pair.id()));
     assert_eq!(
         own(&earlier),
         (vec![1.0, 0.0], 0),
@@ -202,7 +207,7 @@ fn a_kept_decode_called_behind_a_reload_books_on_to_its_send_in_its_own_document
     engine.apply(validated(&kept_pairs(2))).expect("applies");
 
     assert_eq!(kept.decode_again(&request), Ok(()));
-    kept.ended(Side::Prefill, prefill_ended(kept.id()));
+    kept.ended(Side::Prefill, ended(Side::Prefill, kept.id()));
     assert_eq!(
         own(&earlier),
         (vec![2.0, 2.0], 1),
@@ -215,8 +220,7 @@ fn a_kept_decode_called_behind_a_reload_books_on_to_its_send_in_its_own_document
 
 /// How many documents the engine keeps the admissions of.
 fn kept_documents(engine: &InProcess) -> usize {
-    let kept = engine.admitted_under.get();
-    kept.map_or(0, |kept| kept.lock().len())
+    engine.admitted_under.load().as_deref().map_or(0, Vec::len)
 }
 
 #[test]
@@ -256,6 +260,10 @@ fn the_engine_keeps_the_admissions_of_no_document_that_is_gone() {
         0,
         "no document that lives keeps a booking"
     );
+    assert!(
+        engine.admitted_under.load().is_none(),
+        "unset once no living document keeps a booking"
+    );
 }
 
 #[test]
@@ -279,4 +287,153 @@ fn a_word_of_a_lease_whose_document_is_gone_ends_nothing() {
         "generation 2 stands as it stood"
     );
     drop(second);
+}
+
+/// How often `words` asked the engine for another document's admissions, on this thread.
+fn lookups_during(words: impl FnOnce()) -> u32 {
+    let before = lookups();
+    words();
+    lookups() - before
+}
+
+#[test]
+fn a_word_behind_a_reload_looks_its_document_up_only_to_end_a_part() {
+    let engine = hosted(&singles(1));
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32| {
+        let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request).expect("a placement")
+    };
+    let (mut sent, given_up, mut unbooked) = (place(-100), place(-100), place(0));
+    assert!(unbooked.leased(), "an unbooked single still holds a lease");
+    engine.apply(validated(&singles(2))).expect("applies");
+    drop(place(0));
+    let served = sent.id();
+    let single_looked = [
+        lookups_during(|| sent.sent(Side::Single)),
+        lookups_during(|| sent.ended(Side::Single, ended(Side::Single, served))),
+        lookups_during(|| drop(given_up)),
+        lookups_during(|| unbooked.sent(Side::Single)),
+        lookups_during(|| drop(unbooked)),
+    ];
+
+    let engine = hosted(&pairs(1));
+    let sides = Sides::two();
+    let mut pair = engine.place(&sides.request(false)).expect("room");
+    engine.apply(validated(&pairs(2))).expect("applies");
+    drop(engine.place(&sides.request(false)).expect("room"));
+    let (prefill, decode) = (pair.id(), pair.decode_id().expect("a pair"));
+    let pair_looked = [
+        lookups_during(|| pair.sent(Side::Prefill)),
+        lookups_during(|| pair.sent(Side::Decode)),
+        lookups_during(|| pair.ended(Side::Decode, ended(Side::Decode, decode))),
+        lookups_during(|| pair.ended(Side::Prefill, ended(Side::Prefill, prefill))),
+    ];
+    assert_eq!(
+        (single_looked, pair_looked),
+        ([1, 0, 1, 0, 0], [1, 1, 0, 1]),
+        "a single's dispatch, completion, release and unbooked words; a pair's dispatches and completions"
+    );
+}
+
+/// The index holds the document in force too, and no word or decode call of its own lease reads it.
+#[test]
+fn a_lease_of_the_document_in_force_looks_no_document_up() {
+    let single_engine = hosted(&singles(1));
+    single_engine
+        .apply(validated(&singles(2)))
+        .expect("applies");
+    let members = PublishedList::new(pool(1));
+    let single =
+        || single_engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())));
+    let single_looked = lookups_during(|| {
+        let mut sent = single().expect("room");
+        let served = sent.id();
+        sent.sent(Side::Single);
+        sent.ended(Side::Single, ended(Side::Single, served));
+        drop(single().expect("room"));
+    });
+    assert_eq!(
+        kept_documents(single_engine),
+        2,
+        "both single documents keep bookings"
+    );
+    assert_eq!(single_looked, 0, "each word of generation 2's single");
+
+    let engine = hosted(&pairs(1));
+    engine.apply(validated(&pairs(2))).expect("applies");
+    let sides = Sides::two();
+    let refuses = Cell::new(false);
+    let admits = |_: &dyn Worker| !refuses.get();
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..sides.request(true)
+    };
+    let looked = lookups_during(|| {
+        let mut pair = engine.place(&request).expect("room on both pools");
+        pair.sent(Side::Prefill);
+        refuses.set(true);
+        assert_eq!(pair.decode_again(&request), Err(Unplaced::NoWorkers));
+        refuses.set(false);
+        assert_eq!(pair.decode_again(&request), Ok(()));
+        pair.sent(Side::Decode);
+        pair.ended(Side::Prefill, ended(Side::Prefill, pair.id()));
+        drop(pair);
+        drop(engine.place(&request).expect("room on both pools"));
+    });
+    assert_eq!(
+        kept_documents(engine),
+        2,
+        "both pair documents keep bookings"
+    );
+    assert_eq!(looked, 0, "each word and each decode call of generation 2");
+}
+
+/// While an apply is inside `keep_admitted`, another thread's decode call of an earlier lease
+/// reads the index and finishes with no wait on the apply.
+#[test]
+fn a_decode_call_behind_a_reload_finishes_while_an_apply_updates_the_index() {
+    let engine = hosted(&pairs(1));
+    let earlier = engine.spec();
+    let (says, said) = mpsc::channel();
+    let (answers, answered) = mpsc::channel();
+    let (places, placed) = mpsc::channel();
+    let calling = thread::spawn(move || {
+        let sides = Sides::two();
+        let request = sides.request(true);
+        let mut pair = engine.place(&request).expect("room on both pools");
+        pair.sent(Side::Prefill);
+        places.send(()).expect("the case waits for the pair");
+        said.recv().expect("the case says when to call");
+        let mut called = Ok(());
+        let looked = lookups_during(|| called = pair.decode_again(&request));
+        answers
+            .send((called, looked))
+            .expect("the case reads the answer");
+        // Keep the pair alive until the case has read generation 1's counts.
+        said.recv().ok();
+    });
+    placed.recv().expect("a pair of generation 1");
+    engine.apply(validated(&pairs(2))).expect("applies");
+    let ended = Rc::new(Cell::new(None));
+    let (ends, calls) = (Rc::clone(&ended), says.clone());
+    keeping_admitted(move || {
+        calls
+            .send(())
+            .expect("the pair's thread waits for the word");
+        ends.set(Some(answered.recv_timeout(Duration::from_secs(5))));
+    });
+    engine.apply(validated(&pairs(3))).expect("applies");
+    assert_eq!(
+        ended.take(),
+        Some(Ok((Ok(()), 1))),
+        "the call looked generation 1 up and finished while the apply updated the index"
+    );
+    assert_eq!(
+        own(&earlier),
+        (vec![1.0, 0.0], 0),
+        "and its issue ended the decodes' part in generation 1"
+    );
+    drop(says);
+    calling.join().expect("the pair's thread");
 }
