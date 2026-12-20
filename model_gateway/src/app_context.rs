@@ -621,6 +621,7 @@ impl AppContextBuilder {
         // before that build (`from_config` and the test harness do).
         // This call covers a context assembled without such a constructor.
         liveness::configure_from(router_config.worker_liveness_budgets());
+        crate::rayon_pool::build().map_err(AppContextBuildError::InvalidConfig)?;
         let configured_reasoning_parser = router_config.reasoning_parser.clone();
         let configured_tool_parser = router_config.tool_call_parser.clone();
 
@@ -833,6 +834,8 @@ impl AppContextBuilder {
         // registry is built below (the first call wins; `build` keeps its
         // call for a context assembled without this constructor).
         liveness::configure_from(router_config.worker_liveness_budgets());
+        // Ahead of the first work on rayon's pool: the storage hook's compile.
+        crate::rayon_pool::build()?;
         Ok(Self::new_with_connector(connector)
             .with_client(&router_config, request_timeout_secs)?
             .maybe_rate_limiter(&router_config)
