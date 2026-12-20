@@ -131,12 +131,10 @@ pub struct Assembler {
     /// A tag being read: the bytes after its `<`, while they still spell a tag.
     tag: Option<String>,
     /// Opening tags the open leaf took as its text right after the template's separator, and any it
-    /// took inside one of those, each until a closing tag pairs with it, with or without the
-    /// separator (a count, not a match of names): the model is writing tags of its own inside the
-    /// value, and their closing tags are the value's text as they are ([`Self::close_tag`]). An
-    /// opening tag that never closes (`<br>`, a generic's `<String>`) holds the count up to the
-    /// value's own close, so a separator-led close of an element around it after one is the value's
-    /// text too.
+    /// took inside one of those, each until a closing tag pairs with it, separator or not: the
+    /// model's own tags inside the value, whose closes are its text too ([`Self::close_tag`]). A
+    /// count, not a match of names, so an opening tag that never closes holds it up to the value's
+    /// own close.
     nested: u32,
     /// Where the open leaf's held text was found to have a `<` ([`Self::holds_text_alone`]): a
     /// hint, trusted only while that byte is still a `<`, so a text cleared and held again
