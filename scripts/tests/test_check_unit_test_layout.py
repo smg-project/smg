@@ -2018,6 +2018,130 @@ def test_non_test_route_merging_preserves_common_constraints_regardless_of_order
     ]
 
 
+def test_non_test_guard_widening_terminates_when_sat_budget_exhausts(tmp_path):
+    conj = ", ".join(f"any(a{i}, b{i})" for i in range(10))
+    guard = f"all({conj})"
+    files = dict(VIEW)
+    files["src/lib.rs"] = f"mod view;\n#[cfg({guard})]\nmod again;\n"
+    files["src/again.rs"] = f'#[cfg(not({guard}))]\ninclude!("again.rs");\n'
+    assert faults(tmp_path, files) == []
+
+
+def test_disabled_cfg_attr_not_test_path_in_shared_unit_file_is_flagged(tmp_path):
+    shared = dict(VIEW)
+    shared["examples/demo.rs"] = '#[path = "../tests/unit/view/tests.rs"]\nmod demo_view;\n'
+    shared["tests/unit/view/tests.rs"] = (
+        '#[cfg(any())]\n#[cfg_attr(not(test), path = "helper.rs")]\nmod hidden;\nmod helper;\n'
+    )
+    shared["tests/unit/view/helper.rs"] = ""
+    assert faults(tmp_path / "shared", shared) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+    live_in_example = dict(VIEW)
+    live_in_example["examples/demo.rs"] = (
+        '#[path = "../tests/unit/view/tests.rs"]\nmod demo_view;\n'
+    )
+    live_in_example["tests/unit/view/tests.rs"] = (
+        '#[cfg(not(test))]\n#[cfg_attr(not(test), path = "helper.rs")]\nmod hidden;\n'
+        '#[path = "hidden.rs"]\nmod real_hidden;\n'
+    )
+    live_in_example["tests/unit/view/helper.rs"] = ""
+    live_in_example["tests/unit/view/hidden.rs"] = ""
+    assert faults(tmp_path / "live-in-example", live_in_example) == []
+
+    guarded = dict(VIEW)
+    guarded["src/view.rs"] = (
+        '#[cfg(any(test, feature = "bench"))]\n#[path = "../tests/unit/view/tests.rs"]\nmod shared;\n'
+        + pointer("../tests/unit/view/tests.rs")
+    )
+    guarded["tests/unit/view/tests.rs"] = (
+        "#[cfg(any())]\n"
+        '#[cfg_attr(all(not(test), not(feature = "bench")), path = "helper.rs")]\n'
+        "mod hidden;\nmod helper;\n"
+    )
+    guarded["tests/unit/view/helper.rs"] = ""
+    assert faults(tmp_path / "unreachable-non-test-branch", guarded) == []
+
+    reachable = dict(guarded)
+    reachable["tests/unit/view/tests.rs"] = (
+        "#[cfg(any())]\n"
+        '#[cfg_attr(all(not(test), feature = "bench"), path = "helper.rs")]\n'
+        "mod hidden;\nmod helper;\n"
+    )
+    assert faults(tmp_path / "reachable-non-test-branch", reachable) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+
+def test_live_file_relative_cfg_attr_path_survives_different_non_test_child_dir(tmp_path):
+    with_example = dict(VIEW)
+    with_example["examples/demo.rs"] = '#[path = "../tests/unit/view/helper.rs"]\nmod helper;\n'
+    with_example["tests/unit/view/tests.rs"] = "mod helper;\n"
+    with_example["tests/unit/view/helper.rs"] = (
+        '#[cfg_attr(not(test), path = "sibling.rs")]\nmod cases;\n'
+    )
+    with_example["tests/unit/view/sibling.rs"] = ""
+    with_example["tests/unit/view/helper/cases.rs"] = ""
+    assert faults(tmp_path / "with-example", with_example) == []
+
+    without_example = dict(with_example)
+    del without_example["examples/demo.rs"]
+    assert faults(tmp_path / "without-example", without_example) == [
+        f"tests/unit/view/sibling.rs: {UNNAMED}"
+    ]
+
+
+def test_widening_preserves_common_disjunction_with_reordered_operands(tmp_path):
+    files = dict(VIEW)
+    files["src/lib.rs"] = "mod view;\nmod c0;\n"
+    files["tests/unit/view/tests.rs"] = (
+        '#[cfg(all(not(test), not(feature = "a"), not(feature = "b")))]\nmod helper;\n'
+    )
+    files["tests/unit/view/helper.rs"] = ""
+    for i in range(10):
+        disj = (
+            'any(feature = "b", feature = "a")' if i == 9 else 'any(feature = "a", feature = "b")'
+        )
+        next_mod = f'#[path = "c{i + 1}.rs"]\nmod c{i + 1};\n' if i < 9 else ""
+        files[f"src/c{i}.rs"] = (
+            f'#[cfg(all({disj}, feature = "opt{i}"))]\n'
+            '#[path = "../tests/unit/view/tests.rs"]\nmod shared;\n' + next_mod
+        )
+    assert faults(tmp_path, files) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+
+def test_pending_route_guards_do_not_grow_exponentially_across_complementary_hops(tmp_path):
+    hops = 16
+    files = dict(VIEW)
+    files["src/lib.rs"] = 'mod view;\n#[cfg(feature = "bench")]\nmod a0;\n'
+    files["tests/unit/view/tests.rs"] = (
+        '#[cfg(all(not(test), not(feature = "bench")))]\nmod helper;\n'
+    )
+    files["tests/unit/view/helper.rs"] = ""
+    for i in range(hops):
+        files[f"src/a{i}.rs"] = (
+            f'#[cfg(feature = "f{i}")]\n#[path = "a{i + 1}.rs"]\nmod left;\n'
+            f'#[cfg(not(feature = "f{i}"))]\n#[path = "a{i + 1}.rs"]\nmod right;\n'
+        )
+    files[f"src/a{hops}.rs"] = '#[path = "../tests/unit/view/tests.rs"]\nmod shared;\n'
+    assert faults(tmp_path / "complementary", files) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+    non_complementary = dict(files)
+    for i in range(hops):
+        non_complementary[f"src/a{i}.rs"] = (
+            f'#[cfg(feature = "f{i}")]\n#[path = "a{i + 1}.rs"]\nmod left;\n'
+            f'#[cfg(feature = "g{i}")]\n#[path = "a{i + 1}.rs"]\nmod right;\n'
+        )
+    assert faults(tmp_path / "non-complementary", non_complementary) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+
 def test_disabled_test_target_does_not_exempt_unit_file_from_cfg_test(tmp_path):
     files = {
         **VIEW,

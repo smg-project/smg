@@ -100,6 +100,7 @@ CONST_TRUE = ("const", True)
 CONST_FALSE = ("const", False)
 TEST_ATOM = ("test", None)
 SAT_STEP_LIMIT = 256
+GUARD_NODE_LIMIT = 64
 _OPAQUE_COUNTER = itertools.count()
 # No leading `\b`, so a search scans for the word fast; `Source` checks where it starts.
 INCLUDE = re.compile(r'include\s*!\s*[({\[]\s*(?=r#*"|")')
@@ -331,7 +332,11 @@ def simplify(expr, env=None):
                 parts.append(entry)
     other = "any" if kind == "all" else "all"
     parts = [part for part in parts if not (part[0] == other and any(s in seen for s in part[1]))]
-    return keep if not parts else parts[0] if len(parts) == 1 else (kind, tuple(parts))
+    if not parts:
+        return keep
+    if len(parts) == 1:
+        return parts[0]
+    return (kind, tuple(sorted(parts, key=repr)))
 
 
 def to_nnf(expr, negated=False):
@@ -345,6 +350,16 @@ def to_nnf(expr, negated=False):
         return to_nnf(payload, not negated)
     out_kind = ("any" if kind == "all" else "all") if negated else kind
     return simplify((out_kind, tuple(to_nnf(item, negated) for item in payload)))
+
+
+def expr_size(expr):
+    """Total AST node count of `expr`."""
+    kind, payload = expr
+    if kind in ("const", "var"):
+        return 1
+    if kind == "not":
+        return 1 + expr_size(payload)
+    return 1 + sum(expr_size(item) for item in payload)
 
 
 def conjunct_set(expr):
@@ -382,6 +397,32 @@ def widen_guard(old, new, env):
     if right is None:
         return old
     return simplify(("all", tuple(sorted(left & right, key=repr))), env)
+
+
+def coalesce_guard(left, right, env=None):
+    """Compact disjunction of `left` and `right` under `env`, factoring common
+    top-level conjuncts and widening if AST size exceeds `GUARD_NODE_LIMIT`."""
+    if left == right:
+        return left
+    if left == CONST_FALSE:
+        return right
+    if right == CONST_FALSE:
+        return left
+    if left == CONST_TRUE or right == CONST_TRUE:
+        return CONST_TRUE
+    pa = left[1] if left[0] == "all" else (left,)
+    pb = right[1] if right[0] == "all" else (right,)
+    common = set(pa) & set(pb)
+    if common:
+        rem_a = simplify(("all", tuple(x for x in pa if x not in common)), env)
+        rem_b = simplify(("all", tuple(x for x in pb if x not in common)), env)
+        rem = simplify(("any", (rem_a, rem_b)), env)
+        merged = simplify(("all", (*sorted(common, key=repr), rem)), env)
+    else:
+        merged = simplify(("any", (left, right)), env)
+    if expr_size(merged) > GUARD_NODE_LIMIT:
+        return widen_guard(left, right, env)
+    return merged
 
 
 def _polarities(expr, counts):
@@ -721,44 +762,47 @@ class Source:
         ]
 
     def guarded_children(self, at, own, folder, test_value=None, gate=None):
-        """Each `(folder, guard)` where a child of the `mod` line at `at` may
-        stand: `own`, the folder of the file's first-level children, and each
-        inline module the line stands in adds its name or `#[path]` under the
-        conjunction of their guards with `gate`."""
+        """Each `(folder, guard, independent)` where a child of the `mod` line
+        at `at` may stand: `own`, the folder of the file's first-level children,
+        and each inline module the line stands in adds its name or `#[path]`
+        under the conjunction of their guards with `gate`. `independent` is True
+        when an outermost inline `#[path]` decoupled the folder from `own`."""
         env = env_for(test_value)
         start_guard = CONST_TRUE if gate is None else simplify(gate, env)
         if not is_sat(start_guard):
             start_guard = CONST_TRUE
-        # Each folder so far: where a path counts from, where a name is added, and its guard.
-        places = [(folder, own, start_guard)]
+        # Each folder so far: base for #[path], parent for default name, guard, and independence.
+        places = [(folder, own, start_guard, True, False)]
         for head, start, end, name in self.inline:
             if not start < at < end:
                 continue
             paths, uncovered = guarded_paths_of(self.attributes(head)[0], test_value, start_guard)
             merged = {}
-            for base, parent, place_guard in places:
+            for base, parent, place_guard, base_indep, parent_indep in places:
                 for path, path_guard in paths:
                     combined = simplify(("all", (place_guard, path_guard)), env)
                     if is_sat(combined):
                         place = posixpath.normpath(posixpath.join(base, path))
-                        key = (place, place)
+                        key = (place, base_indep)
                         merged[key] = (
                             combined
                             if key not in merged
-                            else simplify(("any", (merged[key], combined)), env)
+                            else coalesce_guard(merged[key], combined, env)
                         )
                 if uncovered != CONST_FALSE:
                     combined = simplify(("all", (place_guard, uncovered)), env)
                     if is_sat(combined):
                         place = posixpath.join(parent, raw(name))
-                        key = (place, place)
+                        key = (place, parent_indep)
                         merged[key] = (
                             combined
                             if key not in merged
-                            else simplify(("any", (merged[key], combined)), env)
+                            else coalesce_guard(merged[key], combined, env)
                         )
-            places = [(base, parent, guard) for (base, parent), guard in merged.items()]
-        return [(parent, guard) for _, parent, guard in places]
+            places = [
+                (place, place, guard, indep, indep) for (place, indep), guard in merged.items()
+            ]
+        return [(parent, guard, parent_indep) for _, parent, guard, _, parent_indep in places]
 
     def in_macro(self, at):
         return any(start <= at < end for start, end in self.macros)
@@ -888,39 +932,45 @@ def named_by_path(path):
 
 
 def mod_targets(source, at, name, chain, children, folder, test_value, gate):
-    """Each reachable `(child_file, child_dir, guard)` of the `mod` line at `at`,
-    filtering out mutually exclusive inline-module folder and child path guards."""
+    """Each reachable `(child_file, child_dir, guard, independent)` of the `mod`
+    line at `at`, filtering out mutually exclusive inline-module folder and
+    child path guards. `independent` is True when the target path does not
+    depend on `children`."""
     env = env_for(test_value)
     paths, uncovered = guarded_paths_of(source.attributes(at)[0], test_value, gate)
     out = []
-    for place, place_guard in source.guarded_children(at, children, folder, test_value, gate):
+    for place, place_guard, place_indep in source.guarded_children(
+        at, children, folder, test_value, gate
+    ):
         for path, path_guard in paths:
             combined = simplify(("all", (place_guard, path_guard)), env)
             if is_sat(combined):
                 child_file, child_dir = named_by_path(
                     posixpath.join(place if chain else folder, path)
                 )
-                out.append((child_file, child_dir, combined))
+                out.append((child_file, child_dir, combined, True if not chain else place_indep))
         if uncovered != CONST_FALSE:
             combined = simplify(("all", (place_guard, uncovered)), env)
             if is_sat(combined):
                 own = posixpath.join(place, name)
-                out.append((own + ".rs", own, combined))
-                out.append((posixpath.join(own, "mod.rs"), own, combined))
+                out.append((own + ".rs", own, combined, place_indep))
+                out.append((posixpath.join(own, "mod.rs"), own, combined, place_indep))
     return out
 
 
 def non_test_reached(package, roots, sources):
     """What non-test `roots` compile under `test = False`, carrying accumulated
     cfg predicates across files and coalescing alternative routes:
-    `(non_test_files, item_loads, pair_loads)`."""
+    `(pair_guards, file_guards, item_loads, pair_loads, file_loads)`."""
     env = {TEST_ATOM: False}
     guards = {}
+    seen_guards = {}
     merges = {}
     pending = {}
     worklist = deque()
     item_loads = {}
     pair_loads = {}
+    file_loads = {}
     home = package.as_posix()
 
     def push(file, children, route):
@@ -931,7 +981,7 @@ def non_test_reached(package, roots, sources):
             pending[key] = route
             worklist.append(key)
         else:
-            pending[key] = simplify(("any", (pending[key], route)), env)
+            pending[key] = coalesce_guard(pending[key], route, env)
 
     for root in roots:
         push(*named_by_path(root), CONST_TRUE)
@@ -953,16 +1003,19 @@ def non_test_reached(package, roots, sources):
             continue
         old = guards.get(key)
         if old is not None:
-            if not is_sat(simplify(("all", (file_cond, ("not", old))), env)):
+            if file_cond == old or not is_sat(simplify(("all", (file_cond, ("not", old))), env)):
                 continue
             count = merges.get(key, 0) + 1
             merges[key] = count
             file_cond = (
                 widen_guard(old, file_cond, env)
                 if count > 8
-                else simplify(("any", (old, file_cond)), env)
+                else coalesce_guard(old, file_cond, env)
             )
+            if file_cond == old or file_cond in seen_guards[key]:
+                continue
         guards[key] = file_cond
+        seen_guards.setdefault(key, set()).add(file_cond)
         folder = posixpath.dirname(file)
         for at, name, body, chain in source.mods:
             if body:
@@ -973,7 +1026,7 @@ def non_test_reached(package, roots, sources):
             mod_cond = simplify(("all", (file_cond, gate)), env)
             if not is_sat(mod_cond):
                 continue
-            for child_file, child_dir, target_guard in mod_targets(
+            for child_file, child_dir, target_guard, indep in mod_targets(
                 source, at, name, chain, children, folder, False, mod_cond
             ):
                 norm_file = posixpath.relpath(posixpath.join(home, child_file), home)
@@ -982,6 +1035,8 @@ def non_test_reached(package, roots, sources):
                     (norm_file, norm_dir)
                 )
                 pair_loads.setdefault((file, children, at), set()).add((norm_file, norm_dir))
+                if indep:
+                    file_loads.setdefault((file, at), set()).add((norm_file, norm_dir))
                 push(norm_file, norm_dir, target_guard)
         for head, path in source.includes:
             dead, _, gate = source.item_gate(head, False)
@@ -997,8 +1052,14 @@ def non_test_reached(package, roots, sources):
                 (norm_file, norm_dir)
             )
             pair_loads.setdefault((file, children, head), set()).add((norm_file, norm_dir))
+            file_loads.setdefault((file, head), set()).add((norm_file, norm_dir))
             push(norm_file, norm_dir, inc_cond)
-    return {file for file, _ in guards}, item_loads, pair_loads
+    file_guards = {}
+    for (file, _), guard in guards.items():
+        file_guards[file] = (
+            guard if file not in file_guards else coalesce_guard(file_guards[file], guard, env)
+        )
+    return guards, file_guards, item_loads, pair_loads, file_loads
 
 
 def loaded(
@@ -1029,12 +1090,12 @@ def loaded(
     it touches a file in `watch`, the walk records `(file, line, target)`
     (`target` is None for a file's own inner cfg) in `disabled` and still walks
     that file so its children are not reported as unbuilt. `test_only`, when
-    given as `(scope_files, non_test_files, item_loads, pair_loads)`, evaluates
-    files in `scope_files` (or all visited files when None) under `cfg(test)`
-    while treating any file or declaration target reached live by
-    `non_test_reached` as active. Any other cfg loads its file, and each file a
-    path under a `cfg_attr` names where its predicate can hold. A file reached
-    in two ways looks for its children in each of their folders."""
+    given as `(scope_files, pair_guards, file_guards, item_loads, pair_loads,
+    file_loads)`, evaluates files in `scope_files` (or all visited files when
+    None) under `cfg(test)` while preserving non-test reachability from
+    `non_test_reached`. Any other cfg loads its file, and each file a path
+    under a `cfg_attr` names where its predicate can hold. A file reached in
+    two ways looks for its children in each of their folders."""
     named = set()
     # Each file with the folder of its children, as it was reached.
     reached = set()
@@ -1064,10 +1125,10 @@ def loaded(
         source = sources[file]
         in_scope = test_only is not None and (test_only[0] is None or file in test_only[0])
         if in_scope:
-            _, non_test_files, item_loads, pair_loads = test_only
-            own_gate = source.file_disabled(None if file in non_test_files else True)
+            _, pair_guards, file_guards, item_loads, pair_loads, file_loads = test_only
+            own_gate = source.file_disabled(None if file in file_guards else True)
         else:
-            item_loads = pair_loads = None
+            pair_guards = file_guards = item_loads = pair_loads = file_loads = None
             own_gate = source.file_disabled()
         if own_gate is not None:
             if disabled is None or watch is None or file not in watch:
@@ -1085,23 +1146,61 @@ def loaded(
                 continue
             targets = [
                 (cf, cd)
-                for cf, cd, _ in mod_targets(
+                for cf, cd, _, _ in mod_targets(
                     source, at, name, chain, children, folder, effective_test, gate
                 )
             ]
             if in_scope:
+                live_in_pair = False
+                extra_dead = []
+                report_dead = dead
+                if dead is not None:
+                    nt_pair = pair_guards.get((file, children))
+                    nt_file = file_guards.get(file)
+                    if nt_pair is not None:
+                        dead_f, _, gate_f = source.item_gate(at, False, own_gate is None)
+                        comb_f = simplify(("all", (nt_pair, gate_f)), {TEST_ATOM: False})
+                        if dead_f is None and is_sat(comb_f):
+                            live_in_pair = True
+                        else:
+                            if dead_f is not None:
+                                report_dead = dead_f
+                            extra_gate = comb_f if is_sat(comb_f) else nt_pair
+                            extra_dead = [
+                                (cf, cd)
+                                for cf, cd, _, _ in mod_targets(
+                                    source, at, name, chain, children, folder, False, extra_gate
+                                )
+                            ]
+                    elif nt_file is not None:
+                        dead_f, _, gate_f = source.item_gate(at, False, own_gate is None)
+                        comb_f = simplify(("all", (nt_file, gate_f)), {TEST_ATOM: False})
+                        if dead_f is not None or not is_sat(comb_f):
+                            extra_gate = comb_f if is_sat(comb_f) else nt_file
+                            extra_dead = [
+                                (cf, cd)
+                                for cf, cd, _, indep in mod_targets(
+                                    source, at, name, chain, children, folder, False, extra_gate
+                                )
+                                if indep
+                            ]
                 seen = set()
-                for child_file, child_dir in targets:
-                    norm = posixpath.relpath(posixpath.join(home, child_file), home)
-                    if dead is not None and norm in live_map:
-                        for pair in live_map[norm]:
+                if not live_in_pair:
+                    for child_file, child_dir in targets + extra_dead:
+                        norm = posixpath.relpath(posixpath.join(home, child_file), home)
+                        pair = (norm, posixpath.relpath(posixpath.join(home, child_dir), home))
+                        if dead is not None and norm in live_map:
+                            for live_pair in live_map[norm]:
+                                seen.add(live_pair)
+                                queue.append(live_pair)
+                        elif pair not in seen:
                             seen.add(pair)
-                            queue.append(pair)
-                    else:
-                        seen.add((norm, posixpath.relpath(posixpath.join(home, child_dir), home)))
-                        enqueue(file, source, dead, [(child_file, child_dir)])
-                for pair in pair_loads.get((file, children, at), ()):
+                            enqueue(file, source, report_dead, [(child_file, child_dir)])
+                for pair in pair_loads.get((file, children, at), set()) | file_loads.get(
+                    (file, at), set()
+                ):
                     if pair not in seen:
+                        seen.add(pair)
                         queue.append(pair)
             else:
                 enqueue(file, source, dead, targets)
@@ -1115,6 +1214,10 @@ def loaded(
             if dead is not None and norm in live_map:
                 queue.extend(live_map[norm])
             else:
+                if dead is not None and in_scope and file in file_guards:
+                    dead_f = source.item_gate(head, False, own_gate is None)[0]
+                    if dead_f is not None:
+                        dead = dead_f
                 enqueue(file, source, dead, [(child_file, child_dir)])
     return named
 
@@ -1377,14 +1480,14 @@ def check_package(package, label, sources, moving=False):
             )
     unit_files = {path.relative_to(package).as_posix() for path in rust_files(package / UNIT)}
     disabled = set()
-    non_test_files, item_loads, pair_loads = (
+    non_test = (
         non_test_reached(
             package,
             [target.path for target in targets if target.kind != "test"],
             sources,
         )
         if pointers
-        else (set(), {}, {})
+        else ({}, {}, {}, {}, {})
     )
     # The rule names a file by a pointer or a `mod` line; an `include!` names none.
     named = loaded(
@@ -1394,7 +1497,7 @@ def check_package(package, label, sources, moving=False):
         includes=False,
         watch=unit_files,
         disabled=disabled,
-        test_only=(None, non_test_files, item_loads, pair_loads),
+        test_only=(None, *non_test),
     )
     faults += disabled_faults(label, disabled)
     for rel in sorted(unit_files):
@@ -1405,7 +1508,7 @@ def check_package(package, label, sources, moving=False):
                 f"{label}/{rel}: no pointer under src and no module of a named file names it: "
                 "its cases run nowhere"
             )
-    return faults, (pointers, targets, non_test_files, item_loads, pair_loads)
+    return faults, (pointers, targets, non_test)
 
 
 def check_test_files(package, label, sources, bound, unit_context=None):
@@ -1429,10 +1532,10 @@ def check_test_files(package, label, sources, bound, unit_context=None):
     targets = unit_context[1] if unit_context is not None else targets_of(package)
     test_only = None
     if unit_context is not None:
-        pointers, _, non_test_files, item_loads, pair_loads = unit_context
+        pointers, _, non_test = unit_context
         if pointers:
             unit_files_all = loaded(package, pointers, sources)
-            test_only = (unit_files_all, non_test_files, item_loads, pair_loads)
+            test_only = (unit_files_all, *non_test)
     disabled = set()
     built = loaded(
         package,
