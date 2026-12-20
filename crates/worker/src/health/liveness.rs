@@ -623,7 +623,9 @@ pub fn on_transport_failure(worker: &Arc<dyn Worker>, what: &'static str) {
     let Some(s) = state.as_deref() else {
         return set(worker, None, Some(StallReason::Unreachable), what);
     };
-    if let Some(prev) = s.note_request_transport_failure() {
+    let prev = s.note_request_transport_failure();
+    publish_liveness(worker, s);
+    if let Some(prev) = prev {
         apply_stall(
             worker,
             Some(s),
@@ -632,7 +634,6 @@ pub fn on_transport_failure(worker: &Arc<dyn Worker>, what: &'static str) {
             what,
             false,
         );
-        publish_liveness(worker, s);
     }
 }
 
@@ -3340,7 +3341,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_transport_failure_refreshes_expiry_window_atomically() {
+    fn a_later_transport_failure_restarts_the_reentry_window() {
         let w: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://w1:8000")
                 .health_config(no_health_check())
@@ -3348,12 +3349,77 @@ mod tests {
         );
         let rt = w.runtime_state().expect("runtime");
         on_transport_failure(&w, "http request");
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(300));
         on_transport_failure(&w, "http request");
         assert!(
-            !rt.try_expire_request_veto(Duration::from_millis(5)),
-            "fresh failure stamp must reject expiry against an older window"
+            !rt.try_expire_request_veto(Duration::from_millis(200)),
+            "fresh failure stamp must reject expiry against a bound that would expire the first"
         );
         assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    #[test]
+    fn concurrent_transport_failure_publishes_state_even_when_stall_was_already_set() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        assert!(w.published_available());
+        let rt = w.runtime_state().expect("runtime");
+        assert_eq!(rt.note_request_transport_failure(), Some(None));
+        assert!(
+            w.published_available(),
+            "first failure has not published yet"
+        );
+        on_transport_failure(&w, "request stream");
+        assert!(
+            !w.published_available(),
+            "second failing caller must publish or invalidate AVAILABLE_CODE before returning"
+        );
+        assert!(w.routing_state().stalled);
+    }
+
+    #[test]
+    fn earlier_contact_does_not_clear_fresher_transport_failure() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().expect("runtime");
+        on_transport_failure(&w, "request stream");
+        rt.note_contact();
+        on_transport_failure(&w, "request stream");
+        assert_eq!(
+            rt.clear_stall_for_contact(true),
+            None,
+            "earlier contact must reject clear once a fresher failure timestamp appeared"
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.transport_failure_pending());
+    }
+
+    #[test]
+    fn health_disabled_unmonitored_grpc_worker_reenters_after_request_only_veto() {
+        use crate::identity::basic::{ConnectionMode, RuntimeType};
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w1:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Mlx)
+                .health_config(no_health_check())
+                .build(),
+        );
+        on_transport_failure(&w, "grpc request");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        thread::sleep(Duration::from_millis(5));
+        sweep_with(&w, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "health-disabled unmonitored gRPC worker (e.g. MLX) must re-enter after request-only veto"
+        );
     }
 }

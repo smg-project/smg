@@ -1057,6 +1057,9 @@ impl WorkerRuntime {
     ) -> Option<(StallReason, bool)> {
         let prev = self
             .update_liveness(|old| {
+                if (old >> FAILED_MS_SHIFT) != 0 {
+                    return None;
+                }
                 let s = StallReason::from_u8((old & STALL_MASK) as u8)?;
                 (!only_unreach || s == StallReason::Unreachable).then_some(0)
             })
@@ -1078,8 +1081,14 @@ impl WorkerRuntime {
                 .is_ok()
     }
 
+    #[inline]
+    pub(crate) fn liveness_stall_bits(&self) -> u64 {
+        self.liveness_word.load(Ordering::Acquire) & STALL_MASK
+    }
+
+    #[inline]
     pub fn stall_reason(&self) -> Option<StallReason> {
-        StallReason::from_u8((self.liveness_word.load(Ordering::Acquire) & STALL_MASK) as u8)
+        StallReason::from_u8(self.liveness_stall_bits() as u8)
     }
 
     /// Set or clear the veto; `true` when it changed.

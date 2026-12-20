@@ -1288,8 +1288,8 @@ impl BasicWorker {
     }
 
     pub(crate) fn expire_unreachable(&self, rt: &WorkerRuntime, bound: Duration) -> bool {
-        if self.metadata.spec.connection_mode != ConnectionMode::Http
-            || !self.metadata.health_config.disable_health_check
+        if !self.metadata.health_config.disable_health_check
+            || rt.pushes_load_records()
             || !rt.try_expire_request_veto(bound)
         {
             return false;
@@ -1299,15 +1299,36 @@ impl BasicWorker {
         true
     }
 
-    fn stall_reason_under(&self, rt: &WorkerRuntime) -> Option<StallReason> {
-        let stall = rt.stall_reason();
-        if stall == Some(StallReason::Unreachable)
-            && self.expire_unreachable(rt, liveness::reentry_bound(None))
-        {
-            rt.stall_reason()
-        } else {
-            stall
+    #[inline]
+    fn is_stalled_under(&self, rt: &WorkerRuntime) -> bool {
+        let bits = rt.liveness_stall_bits();
+        if bits == 0 {
+            return false;
         }
+        self.is_stalled_slow(rt, bits)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn routing_state_stalled(&self, rt: &WorkerRuntime, bits: u64) -> RoutingState {
+        let stalled = self.is_stalled_slow(rt, bits);
+        RoutingState {
+            healthy: rt.status() == WorkerStatus::Ready,
+            can_execute: self.breaker_allows(rt),
+            load: rt.load(),
+            processed: rt.processed_requests(),
+            overloaded: rt.is_overloaded(),
+            stalled,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_stalled_slow(&self, rt: &WorkerRuntime, bits: u64) -> bool {
+        if bits == StallReason::Unreachable as u64 {
+            self.expire_unreachable(rt, liveness::reentry_bound(None));
+        }
+        rt.stall_reason().is_some()
     }
 
     /// Record an outcome on `breaker` only while its circuit is closed, and return whether it was
@@ -1802,15 +1823,13 @@ impl Worker for BasicWorker {
         }
         rt.status() == WorkerStatus::Ready
             && !rt.is_overloaded()
-            && self.stall_reason_under(&rt).is_none()
+            && !self.is_stalled_under(&rt)
             && self.breaker_allows(&rt)
     }
 
     fn is_healthy_and_eligible(&self) -> bool {
         let rt = self.runtime.load();
-        rt.status() == WorkerStatus::Ready
-            && !rt.is_overloaded()
-            && self.stall_reason_under(&rt).is_none()
+        rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && !self.is_stalled_under(&rt)
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
@@ -1845,13 +1864,17 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false);
         }
+        let bits = rt.liveness_stall_bits();
+        if bits != 0 {
+            return self.routing_state_stalled(&rt, bits);
+        }
         RoutingState {
             healthy: rt.status() == WorkerStatus::Ready,
             can_execute: self.breaker_allows(&rt),
             load: rt.load(),
             processed: rt.processed_requests(),
             overloaded: rt.is_overloaded(),
-            stalled: self.stall_reason_under(&rt).is_some(),
+            stalled: false,
         }
     }
 

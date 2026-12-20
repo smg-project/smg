@@ -680,7 +680,7 @@ async fn embedding_batch_invalid_argument_does_not_mask_later_transport_failure(
             let _ = tokio::io::copy(&mut in_r, &mut out_w).await;
         });
         let mut seen_rx = both_seen_rx.clone();
-        let mut saw_end_headers = false;
+        let mut saw_end_stream = false;
         let mut hdr = [0u8; 9];
         while out_r.read_exact(&mut hdr).await.is_ok() {
             let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
@@ -697,14 +697,14 @@ async fn embedding_batch_invalid_argument_does_not_mask_later_transport_failure(
                 break;
             }
             if ftype == 0x01 && (flags & 0x01) != 0 {
-                saw_end_headers = true;
+                saw_end_stream = true;
                 while !*seen_rx.borrow() && seen_rx.changed().await.is_ok() {}
                 let _ = in_w.shutdown().await;
                 break;
             }
         }
         assert!(
-            saw_end_headers,
+            saw_end_stream,
             "proxy must flush InvalidArgument HEADERS(END_STREAM) before closing"
         );
         req_fwd.abort();
@@ -775,8 +775,11 @@ async fn embedding_batch_invalid_argument_does_not_mask_later_transport_failure(
     }
 
     let _ = both_seen_tx.send(true);
-    let _ = accept_task.await;
+    let proxy_joined = tokio::time::timeout(CASE_CAP, accept_task).await;
     let _ = let_go.send(true);
+    proxy_joined
+        .expect("proxy finishes")
+        .expect("proxy task joined");
 
     let ((status, body), breaker) = tokio::time::timeout(CASE_CAP, task)
         .await
