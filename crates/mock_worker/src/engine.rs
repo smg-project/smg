@@ -7079,14 +7079,15 @@ mod tests {
         dropped: bool,
     }
 
-    const COV_REMOVED: u8 = 1 << 0;
-    const COV_CLEARED: u8 = 1 << 1;
-    const COV_CACHED: u8 = 1 << 2;
-    const COV_OVER_CAP: u8 = 1 << 3;
-    const COV_ABORT: u8 = 1 << 4;
-    const COV_DROP: u8 = 1 << 5;
-    const COV_ZERO_NEW: u8 = 1 << 6;
-    const COV_PREEMPT: u8 = 1 << 7;
+    const COV_REMOVED: u16 = 1 << 0;
+    const COV_CLEARED: u16 = 1 << 1;
+    const COV_CACHED: u16 = 1 << 2;
+    const COV_OVER_CAP: u16 = 1 << 3;
+    const COV_ABORT: u16 = 1 << 4;
+    const COV_DROP: u16 = 1 << 5;
+    const COV_ZERO_NEW: u16 = 1 << 6;
+    const COV_PREEMPT: u16 = 1 << 7;
+    const COV_EMPTY_PROMPT: u16 = 1 << 8;
 
     #[derive(Debug, PartialEq)]
     enum Delivered {
@@ -7116,7 +7117,7 @@ mod tests {
             &mut self,
             pass: usize,
             p: &EngineParams,
-            cov: &mut u8,
+            cov: &mut u16,
             deliveries: &mut Vec<(usize, String, Delivered)>,
             ctx: &str,
         ) {
@@ -7165,7 +7166,8 @@ mod tests {
                                     "{ctx}: {} finished early",
                                     self.id
                                 );
-                                *cov |= u8::from(self.max_new == 0) * COV_ZERO_NEW;
+                                *cov |= u16::from(self.max_new == 0) * COV_ZERO_NEW;
+                                *cov |= u16::from(self.prompt.is_empty()) * COV_EMPTY_PROMPT;
                             }
                             "abort" => assert!(self.aborted, "{ctx}: unexpected abort {}", self.id),
                             other => panic!("{ctx}: unexpected finish_reason {other}"),
@@ -7196,12 +7198,11 @@ mod tests {
                     "{ctx}: cached_tokens changed for {}",
                     self.id
                 );
-                *cov |= u8::from(ct > 0) * COV_CACHED;
+                *cov |= u16::from(ct > 0) * COV_CACHED;
             }
         }
     }
 
-    // Prompts stay non-empty: empty prompts under prefill_first can be preempted after finishing.
     fn gen_workload(
         mut s: u64,
         bs: usize,
@@ -7211,13 +7212,15 @@ mod tests {
         let reqs = (0..3 + rng_next(&mut s, 9))
             .map(|idx| {
                 let arrive = rng_next(&mut s, 7);
-                let len = if rng_next(&mut s, 3) == 0 {
-                    let m = 1 + rng_next(&mut s, (max_p / bs.max(1)).max(1));
-                    (m * bs + rng_next(&mut s, 3))
-                        .saturating_sub(1)
-                        .clamp(1, max_p)
-                } else {
-                    1 + rng_next(&mut s, max_p)
+                let len = match rng_next(&mut s, 10) {
+                    0 => 0,
+                    1..=3 => {
+                        let m = 1 + rng_next(&mut s, (max_p / bs.max(1)).max(1));
+                        (m * bs + rng_next(&mut s, 3))
+                            .saturating_sub(1)
+                            .clamp(1, max_p)
+                    }
+                    _ => 1 + rng_next(&mut s, max_p),
                 };
                 let prompt: Vec<u32> = if rng_next(&mut s, 3) < 2 {
                     let (shared, stem) = (
@@ -7326,7 +7329,7 @@ mod tests {
         seed: u64,
         p: &EngineParams,
         shape: (usize, u32, usize),
-    ) -> (PropTrace, u8) {
+    ) -> (PropTrace, u16) {
         let (bs, (max_p, max_n, max_passes)) = (p.block_size.max(1), shape);
         let (mut reqs, reset_pass) = gen_workload(seed, bs as usize, max_p, max_n);
         let main_idx = p
@@ -7347,7 +7350,7 @@ mod tests {
         let mut st = SchedulerState::new();
         let mut sets = vec![BTreeSet::<u64>::new(); p.kv_cache_groups.len().clamp(1, 8)];
         let mut mirror: KeyMap<u8> = KeyMap::default();
-        let (mut seq, mut eid, mut passes, mut cov) = (0u64, 0u64, 0, 0u8);
+        let (mut seq, mut eid, mut passes, mut cov) = (0u64, 0u64, 0, 0u16);
         let (mut batches, mut deliveries) = (Vec::new(), Vec::new());
 
         for pass in 0..max_passes {
@@ -7381,7 +7384,7 @@ mod tests {
                         assert_eq!(t.done, Some("abort"), "{ctx}: missing abort Done");
                         assert!(st.abort(&t.id, p).is_empty(), "{ctx}: repeat abort");
                     }
-                    cov |= u8::from(verify_pool(&st, p, &ctx)) * COV_OVER_CAP;
+                    cov |= u16::from(verify_pool(&st, p, &ctx)) * COV_OVER_CAP;
                 }
             }
             if reset_pass == Some(pass) {
@@ -7465,13 +7468,7 @@ mod tests {
                 }
                 batches.push((pass, b.sequence_number, b.events.clone()));
             }
-            if step.cleared {
-                mirror.clear();
-            }
-            for k in &step.evicted {
-                mirror.remove(k);
-            }
-            mirror.extend(step.inserted.iter().copied());
+            apply_mirror(&mut mirror, step.cleared, &step.evicted, &step.inserted);
             if p.prefix_cache {
                 let refs = &st.pool.refs;
                 for (g, set) in sets.iter().enumerate() {
@@ -7497,7 +7494,7 @@ mod tests {
             } else {
                 assert!(mirror.is_empty(), "{ctx}: mirror non-empty with cache off");
             }
-            cov |= u8::from(verify_pool(&st, p, &ctx)) * COV_OVER_CAP;
+            cov |= u16::from(verify_pool(&st, p, &ctx)) * COV_OVER_CAP;
             let s = &step.snapshot;
             assert_eq!(
                 s.num_running_reqs,
@@ -7632,15 +7629,28 @@ mod tests {
                 t,
             ),
             ("tiny_bs1", base_params(1, 12, 4, 4), (6, 6, 600)),
+            (
+                "tiny_bs1_prefill_first",
+                EngineParams {
+                    prefill_first: true,
+                    ..base_params(1, 6, 4, 4)
+                },
+                (6, 6, 600),
+            ),
             ("tiny_bs16", base_params(16, 64, 20, 4), (36, 12, 600)),
         ];
-        let mut all = 0u8;
+        let mut all = 0u16;
+        let per_cfg = COV_CACHED | COV_EMPTY_PROMPT;
         for (name, p, shape) in &configs {
-            let mut cov = 0u8;
+            let mut cov = 0u16;
             for seed in 0..300u64 {
                 cov |= run_prop(name, seed, p, *shape).1;
             }
-            assert_ne!(cov & COV_CACHED, 0, "{name}: no cache hit in 300 seeds");
+            assert_eq!(
+                cov & per_cfg,
+                per_cfg,
+                "{name}: coverage {cov:#b} missing {per_cfg:#b}"
+            );
             all |= cov;
         }
         let want = COV_REMOVED
@@ -7649,7 +7659,8 @@ mod tests {
             | COV_ABORT
             | COV_DROP
             | COV_ZERO_NEW
-            | COV_PREEMPT;
+            | COV_PREEMPT
+            | COV_EMPTY_PROMPT;
         assert_eq!(all & want, want, "coverage {all:#b} missing {want:#b}");
     }
 
@@ -7691,13 +7702,13 @@ mod tests {
             ),
         ];
         for (name, p) in &configs {
-            let mut cov = 0u8;
+            let mut cov = 0u16;
             for seed in 0..300u64 {
                 cov |= run_prop(name, seed, p, (24, 10, 800)).1;
             }
             let want = COV_OVER_CAP
-                | (u8::from(p.max_running > 1) * COV_PREEMPT)
-                | (u8::from(p.prefix_cache) * COV_CACHED);
+                | (u16::from(p.max_running > 1) * COV_PREEMPT)
+                | (u16::from(p.prefix_cache) * COV_CACHED);
             assert_eq!(
                 cov & want,
                 want,
@@ -7732,7 +7743,7 @@ mod tests {
         ];
         let want = COV_REMOVED | COV_CACHED;
         for (name, p, shape) in &configs {
-            let mut cov = 0u8;
+            let mut cov = 0u16;
             for seed in 0..200u64 {
                 cov |= run_prop(name, seed, p, *shape).1;
             }
