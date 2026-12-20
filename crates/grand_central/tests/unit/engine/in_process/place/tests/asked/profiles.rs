@@ -1,7 +1,3 @@
-//! Protocol 3 can carry a profile name. Protocol 2 omits it and uses the binding's profile. The
-//! host and controller each interpret names under their own spec.
-//! For frame checks, budget credit and a distinct ID per ask left unanswered. Its ID stays in use.
-
 use super::{
     super::overriding::{naming, spec, DECLINED},
     *,
@@ -11,13 +7,11 @@ use crate::{
     service::protocol::frame_ranges::MAX_NAMED_PROFILE,
 };
 
-/// `first` picks the first worker and `turns` rotates through the list.
 fn allowed(workers: usize, peer: &Peer) -> Host {
     let document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
     Host::of(naming(&document), workers, peer)
 }
 
-/// The host's request under the id of one byte `id`.
 fn under<'a>(host: &'a Host, id: &'a str) -> PlaceRequest<'a> {
     PlaceRequest {
         request_id: Some(id),
@@ -48,7 +42,6 @@ fn frame_naming(
     sent
 }
 
-/// An overlong name stays local and is declined here because no profile has that name.
 #[tokio::test(start_paused = true)]
 async fn a_frame_states_the_profile_its_request_names() {
     let mut peer = Peer::speaking(8, 3);
@@ -82,7 +75,6 @@ async fn a_frame_states_the_profile_its_request_names() {
     assert!(sent.named_profile.is_empty(), "protocol 2 reads no name");
 }
 
-/// After a busy reply or with no session, the host applies the rules of direct placement.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_engine_decides_a_named_request_by_its_name() {
     let mut peer = Peer::speaking(4, 3);
@@ -203,8 +195,6 @@ fn rings_allowed(own: &str) -> PolicySpec {
     document
 }
 
-/// The deciding profile supplies ring positions unless the current binding uses the plain ring.
-/// Then the controller expects the routing value's position alone, or none without a value.
 #[tokio::test(start_paused = true)]
 async fn the_frame_of_a_request_that_names_its_profile_states_the_deciding_documents_list() {
     let mut peer = Peer::speaking(20, 3);
@@ -265,7 +255,6 @@ fn two_rings_allowed(long: &str, short: &str) -> PolicySpec {
     document
 }
 
-/// Swapping rings exposes lookups by the model's first ring instead of the matched binding.
 #[tokio::test(start_paused = true)]
 async fn a_named_requests_frame_is_asked_by_its_own_binding_under_two_ring_rules() {
     let mut peer = Peer::speaking(6, 3);
@@ -276,7 +265,6 @@ async fn a_named_requests_frame_is_asked_by_its_own_binding_under_two_ring_rules
     let (prefix, plain) = ("prefix_hash", "consistent_hashing");
     let mut asks = 0_u8;
     for (long, short) in [(plain, prefix), (prefix, plain)] {
-        // Use the gateway's stage registry so placement keys by the request's binding.
         let catalog = StageRegistry::builtin()
             .lending_rings()
             .asking_by_placing_calls()
@@ -347,8 +335,6 @@ fn named_by_size(own: &str) -> InProcess {
     InProcess::new(applied.expect("the document validates"))
 }
 
-/// These frames carry the target number either way. When the deciding profile is `ring`, it uses
-/// the target for decode. `turns` ignores it and keeps the later decode.
 #[tokio::test(start_paused = true)]
 async fn a_pair_that_names_its_profile_states_its_later_decode_by_that_profile() {
     let headers = [(target::TARGET, "1")];
@@ -425,8 +411,6 @@ fn named_three(own: &str) -> InProcess {
     naming(&document)
 }
 
-/// With items, a side using the target keeps the pair local. `turns` ignores the number here, but
-/// the frame carries it so a controller with a locked ring binding can honor it.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_that_names_its_profile_is_read_by_that_profiles_sides() {
     let headers = [(target::TARGET, "1")];

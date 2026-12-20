@@ -17,13 +17,8 @@ use openai_protocol::{
 use serde_json::{json, Value};
 use smg_mcp::{ApprovalMode, BuiltinToolType, McpToolSession};
 
-/// Map a single `ResponseTool` variant to the `BuiltinToolType` the MCP
-/// router uses for resolution. `None` for non-builtin tool kinds (e.g.
-/// `Function`, `Mcp`, `Computer`). Centralizing here keeps the four
-/// hosted families (web_search_preview / code_interpreter / file_search /
-/// image_generation) in lockstep — every caller that previously matched
-/// on `ResponseTool::*` independently was at risk of forgetting a variant
-/// when a new builtin lands.
+/// The `BuiltinToolType` of a hosted `ResponseTool` (web search, code interpreter, file search,
+/// image generation); `None` for any other tool.
 pub fn builtin_type_for_response_tool(tool: &ResponseTool) -> Option<BuiltinToolType> {
     match tool {
         ResponseTool::WebSearchPreview(_) => Some(BuiltinToolType::WebSearchPreview),
@@ -39,9 +34,6 @@ fn schema_to_value(schema: &serde_json::Map<String, Value>) -> Value {
     Value::Object(schema.clone())
 }
 
-/// `(exposed_name, description, &schema)` triples for every tool exposed by
-/// `session`. Centralizes name-resolution (alias / disambiguation) so the
-/// per-protocol builders below stay one-liners.
 fn exposed_tool_fields<'a>(
     session: &'a McpToolSession<'a>,
 ) -> impl Iterator<Item = (&'a str, Option<&'a str>, &'a serde_json::Map<String, Value>)> + 'a {
@@ -73,7 +65,6 @@ pub fn function_tools_json(session: &McpToolSession<'_>) -> Vec<Value> {
         .collect()
 }
 
-/// Chat API function tools.
 pub fn chat_function_tools(session: &McpToolSession<'_>) -> Vec<Tool> {
     exposed_tool_fields(session)
         .map(|(name, description, parameters)| Tool {
@@ -89,8 +80,7 @@ pub fn chat_function_tools(session: &McpToolSession<'_>) -> Vec<Tool> {
         .collect()
 }
 
-/// Responses API function tools. MCP tools surface to the model as
-/// `{"type": "function", ...}` entries.
+/// The session's exposed MCP tools as Responses API function tools.
 pub fn response_tools(session: &McpToolSession<'_>) -> Vec<ResponseTool> {
     exposed_tool_fields(session)
         .map(|(name, description, parameters)| {
@@ -107,15 +97,8 @@ pub fn response_tools(session: &McpToolSession<'_>) -> Vec<ResponseTool> {
         .collect()
 }
 
-/// `McpToolInfo` records used inside `mcp_list_tools` output items.
-///
-/// `annotations` is narrowed to `{"read_only": …}` to match OpenAI's
-/// Responses API shape. The hint is read straight off the rmcp tool
-/// (`tool.annotations.read_only_hint`) rather than the SMG
-/// `ToolAnnotations` wrapper — the wrapper applies conservative policy
-/// defaults (destructive=true on absent hint) that are intended for the
-/// approval pipeline, not the wire surface, and reading them here would
-/// surface the wrong `read_only` for tools the server didn't annotate.
+/// The read-only hint is read from the rmcp tool, not the SMG `ToolAnnotations` wrapper, whose
+/// approval defaults would report the wrong `read_only` for unannotated tools.
 pub fn build_mcp_tool_infos(entries: &[smg_mcp::ToolEntry]) -> Vec<McpToolInfo> {
     entries
         .iter()
@@ -128,7 +111,6 @@ pub fn build_mcp_tool_infos(entries: &[smg_mcp::ToolEntry]) -> Vec<McpToolInfo> 
         .collect()
 }
 
-/// The rmcp `read_only_hint` of a tool, false when the server did not annotate it.
 fn read_only_hint(entry: &smg_mcp::ToolEntry) -> bool {
     entry
         .tool
@@ -138,9 +120,6 @@ fn read_only_hint(entry: &smg_mcp::ToolEntry) -> bool {
         .unwrap_or(false)
 }
 
-/// `McpToolInfo` as JSON for one tool, the schema copied once: the typed
-/// record above serialised (`the_json_tool_info_is_the_typed_one` pins the
-/// two) without the second copy its serialisation makes.
 fn mcp_tool_info_json(entry: &smg_mcp::ToolEntry) -> Value {
     let mut info = serde_json::Map::with_capacity(4);
     info.insert(
@@ -179,10 +158,7 @@ pub fn mcp_list_tools_item(
     }
 }
 
-/// JSON form of `mcp_list_tools_item`, built in place: the typed item's shape
-/// (`the_json_list_tools_item_is_the_typed_one` pins the two) with each
-/// tool's schema copied once, where the typed item serialised to JSON
-/// copied every schema twice.
+/// The JSON form of [`mcp_list_tools_item`], built directly so each tool's schema is copied once.
 pub fn mcp_list_tools_json(
     session: &McpToolSession<'_>,
     server_label: &str,
@@ -210,13 +186,6 @@ pub fn mcp_list_tools_json(
 }
 
 /// Inject only client-visible MCP metadata and call items into a response output array.
-///
-/// Visibility policy:
-/// - Hide builtin `mcp_list_tools` (builtin tools surface under their own type).
-/// - Hide internal non-builtin `mcp_list_tools`.
-/// - Hide internal non-builtin passthrough `mcp_call`/`mcp_approval_request`.
-/// - Keep builtin-routed call items visible.
-/// - Keep user-defined function calls visible even on name collisions.
 pub fn inject_client_visible_mcp_output_items(
     session: &McpToolSession<'_>,
     output: &mut Vec<ResponseOutputItem>,
@@ -250,34 +219,14 @@ pub fn inject_client_visible_mcp_output_items(
     }
 }
 
-/// Apply request-time approval configuration to exposed tools in `session`.
-///
-/// Parses `ResponseTool::Mcp::require_approval`/`allowed_tools` and forwards
-/// the resolved approval mode + scoping to `session.set_approval_mode`.
-///
-/// An approval is asked where `require_approval` is the string `always` or
-/// the object form with an `always` filter: a filter of `tool_names` alone
-/// asks it of the named tools, one that reads `read_only` or names nothing
-/// asks it of every tool the entry allows (over-gate, as below). A `never`
-/// filter asks none, and a tool named under both is asked for.
-///
-/// `McpAllowedTools` projection (T11):
-/// - `None` or `Filter { None, None }` → no name constraint (every binding
-///   on the server inherits the explicit approval mode).
-/// - `List(names)` / `Filter { tool_names: Some(v), .. }` → constrain by
-///   explicit names.
-/// - `Filter { tool_names: None, read_only: Some(_) }` → `None`. The
-///   `readOnlyHint`-based filter is unimplemented; the safe direction for
-///   approval scoping is "over-gate" — return `None` so the requested mode
-///   applies to every binding.
+/// A `read_only` filter is unimplemented and ignored, so the approval over-gates: it covers every
+/// tool the entry allows.
 pub fn configure_response_tools_approval(session: &mut McpToolSession<'_>, tools: &[ResponseTool]) {
     for tool in tools {
         let ResponseTool::Mcp(mcp_tool) = tool else {
             continue;
         };
 
-        // The names an `always` filter narrows the approval to; `None` asks
-        // it of every tool the entry allows.
         let always_names: Option<&[String]> = match mcp_tool.require_approval.as_ref() {
             Some(RequireApproval::Mode(RequireApprovalMode::Always)) => None,
             Some(RequireApproval::Rules(rules)) => match rules.always.as_ref() {
@@ -305,8 +254,6 @@ pub fn configure_response_tools_approval(session: &mut McpToolSession<'_>, tools
 }
 
 /// True when a JSON tool entry should be hidden from client-facing responses.
-/// Used by OpenAI non-streaming response normalization (tools handled as
-/// `serde_json::Value` payloads).
 pub fn should_hide_tool_json(
     session: &McpToolSession<'_>,
     tool: &Value,
@@ -315,8 +262,6 @@ pub fn should_hide_tool_json(
     match tool.get("type").and_then(|v| v.as_str()) {
         Some("function") => function_tool_name_json(tool)
             .is_some_and(|name| session.should_hide_function_call_like(name, user_function_names)),
-        // MCP tool entries are keyed by server metadata; function-name
-        // collision handling does not apply.
         Some("mcp") => tool
             .get("server_label")
             .and_then(|v| v.as_str())
@@ -326,8 +271,6 @@ pub fn should_hide_tool_json(
 }
 
 /// True when a JSON output item should be hidden from client-facing responses.
-/// Mirrors `is_client_visible_output_item` for the non-streaming path that
-/// operates on raw JSON instead of typed `ResponseOutputItem`s.
 pub fn should_hide_output_item_json(
     session: &McpToolSession<'_>,
     item: &Value,
@@ -401,8 +344,6 @@ fn is_client_visible_output_item(
                 user_function_names,
             )
         }
-        // Custom tool calls are user-declared (never MCP-hosted), so they are
-        // always client-visible.
         ResponseOutputItem::CustomToolCall { .. } => true,
         ResponseOutputItem::WebSearchCall { .. }
         | ResponseOutputItem::CodeInterpreterCall { .. }

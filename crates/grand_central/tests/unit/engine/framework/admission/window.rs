@@ -19,7 +19,6 @@ use crate::{
 const RUNNING: CostTerm = CostTerm::Load(LoadField::Running);
 const SENT: CostTerm = CostTerm::SentRequests;
 
-/// A ready worker at `place` whose label states the running window `window`, if any.
 fn worker(place: usize, window: Option<u16>) -> Arc<dyn Worker> {
     let mut made = <BasicWorkerBuilder>::new(format!("http://worker-{place}:8000"))
         .worker_type(WorkerType::Regular)
@@ -34,19 +33,16 @@ fn worker(place: usize, window: Option<u16>) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// A room under `rule` limited at `rest` percent of each worker's window `stated`.
 fn windowed(rule: LoadLimitRule, rest: u8, stated: &[Option<u16>]) -> Room {
     windowed_under(COUNT_ONLY, rule, rest, stated)
 }
 
-/// A hold whose part follows the count of hosts: its share word reads 0 until the first count.
 const FOLLOWING: Hold = Hold {
     enforce: true,
     share: Hold::FOLLOWS,
     ..COUNT_ONLY
 };
 
-/// [`windowed`], under the words `hold` of its admission.
 fn windowed_under(hold: Hold, rule: LoadLimitRule, rest: u8, stated: &[Option<u16>]) -> Room {
     let rule = LoadLimitRule {
         capacity: Some(OwnLimit::RunningWindow),
@@ -77,7 +73,6 @@ fn stating(room: &Room, reports: &[(usize, i32, i32)], at: Instant) -> Arc<LoadS
     LoadSnapshot::from_loads_for_test(reports.collect())
 }
 
-/// The workers of the first load limit that state no running window, as a reader is told.
 fn without_window(room: &Room) -> u32 {
     let mut first = None;
     room.admitted
@@ -85,24 +80,20 @@ fn without_window(room: &Room) -> u32 {
     first.expect("a load limit of a model that was asked")
 }
 
-/// How a request of a held band is judged in `room`.
 fn judged(room: &Room) -> Option<Judged> {
     judge(&room.load_limits, &request(-100))
 }
 
-/// The member that `worker` stands on in the room's first pool.
 fn member(room: &Room, worker: usize) -> Arc<Since> {
     let named = (room.ids[worker], 0);
     let member = room.admitted.member_of(&room.load_limits, 0, named);
     member.expect("a load limit counts the worker")
 }
 
-/// The word of `worker`: the marks it stands over.
 fn word(room: &Room, worker: usize) -> u64 {
     member(room, worker).load.over.load(Relaxed)
 }
 
-/// What the load limit at `rule` held of `worker` at its last restate, and what it can hold.
 fn stated(room: &Room, worker: usize, rule: usize) -> ((f64, f64), f64) {
     member(room, worker).load.stated[rule].read()
 }
@@ -166,8 +157,6 @@ fn a_controller_takes_over_the_report_but_the_host_still_counts_its_sends() {
     assert_eq!(judged(&room), Some(Judged::WouldHold));
 }
 
-/// Under a controller the host books queue turns only on pools it counts by itself:
-/// a decode limit that also reads a report reserves no decode for a ticket.
 #[test]
 fn a_controller_host_books_no_turn_on_a_pool_it_cannot_count() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -213,7 +202,6 @@ fn a_worker_is_held_to_the_window_that_its_report_states() {
     assert_eq!(judged(&room), Some(Judged::Passed));
     let full = ((8.0, 8.0, 1), true);
     assert_eq!(told(8, 8, 1), full, "8 running of a window of 8");
-    // 8 of 16 stands at the reopen mark of these cases, a half.
     let wider = ((8.0, 16.0, 1), false);
     assert_eq!(told(8, 16, 2), wider, "the window its report states now");
 }
@@ -239,7 +227,6 @@ fn a_shrunk_window_closes_at_its_own_ceiling() {
     assert!(room.overloaded(0));
 }
 
-/// One warning names a worker that states no window, whatever the count of its restates.
 #[test]
 fn a_worker_that_states_no_window_is_warned_of_once() {
     let rule = load_limit(&[(RUNNING, 1.0)], 1.0, None);
@@ -293,14 +280,12 @@ fn a_role_that_counts_a_worker_with_no_window_holds_nobody() {
             .reported(&stating(&room, reports, at), &room.clock, at);
         (room.first(), judged(&room))
     };
-    // The first worker runs over its window; the second states none.
     room.staffed(&stating(&room, &[(0, 9, 4), (1, 3, 0)], start), start);
     assert_eq!(room.first(), (9.0, 4.0, 2), "the second is in neither sum");
     assert_eq!(without_window(&room), 1);
     assert_eq!(judged(&room), Some(Judged::Passed), "the second has room");
     assert_ne!(word(&room, 0) & OVER, 0, "the first stands over its own");
     assert_eq!(word(&room, 1) & OVER, 0);
-    // The second states a window, and stands at half of it.
     let half = ((12.0, 10.0, 2), Some(Judged::Passed));
     assert_eq!(told(&[(0, 9, 4), (1, 3, 6)], 1), half, "3 of its own 6");
     assert_eq!(without_window(&room), 0, "it states one now");
@@ -310,10 +295,8 @@ fn a_role_that_counts_a_worker_with_no_window_holds_nobody() {
         closed,
         "each over its own"
     );
-    // It states none again: it has room with no fall of what it runs.
     let open = ((9.0, 4.0, 2), Some(Judged::Passed));
     assert_eq!(told(&[(0, 9, 4), (1, 6, 0)], 3), open);
-    // It leaves the pool: the first worker alone is judged.
     room.workers[1].set_status(WorkerStatus::NotReady);
     room.admitted
         .swept(&room.clock, start + Duration::from_secs(4));
@@ -396,7 +379,6 @@ fn a_registration_states_the_window_where_no_fresh_report_states_one() {
     assert_eq!(room.first().2, 1, "counted all the while");
 }
 
-/// Under a limit whose metrics read no report.
 #[test]
 fn a_stale_report_leaves_a_worker_with_no_label_unbound() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -412,7 +394,6 @@ fn a_stale_report_leaves_a_worker_with_no_label_unbound() {
     assert_eq!((room.first(), without_window(&room)), ((0.0, 0.0, 1), 1));
 }
 
-/// Its label binds nobody there, since the load to hold against it is unknown.
 #[test]
 fn a_metric_of_the_report_leaves_a_worker_with_no_fresh_report_out() {
     let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(4)]);
@@ -484,7 +465,6 @@ fn a_share_bounds_nothing_on_a_worker_with_no_window() {
         assert!(room.admitted.awaits_hosts(), "no count is stated");
         room
     };
-    // A request passes where the worker has room, and its pick goes on the worker.
     let passes = |room: &Room, seed: u64| room.load_limits.open() && room.pick(seed, 0, part);
 
     let open = following(None);

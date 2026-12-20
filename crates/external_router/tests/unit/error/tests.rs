@@ -1,8 +1,5 @@
 use super::*;
 
-/// A reason phrase ("Bad Request", "Not Found") is not a `type` the SDKs
-/// know; the envelope's `type` is the public vocabulary, `code` stays the
-/// gateway's string and `param` is present (null when no field is named).
 #[tokio::test]
 async fn envelope_type_is_the_public_vocabulary_for_every_status_class() {
     for (status, expected) in [
@@ -36,9 +33,6 @@ async fn envelope_type_is_the_public_vocabulary_for_every_status_class() {
     }
 }
 
-/// A store call that exceeded its bound is answered 503 `storage_unavailable`
-/// (a `server_error`), any other store failure with the endpoint's own 500
-/// code; the message opens with the endpoint's context.
 #[tokio::test]
 async fn a_timed_out_store_call_is_answered_as_unavailable() {
     use smg_data_connector::ResponseStorageError;
@@ -113,7 +107,6 @@ fn extract_error_code_reads_gateway_minted_code() {
         extract_error_code_from_response(&response),
         "model_not_found"
     );
-    // The client-facing header is still set.
     assert_eq!(
         response.headers().get(HEADER_X_SMG_ERROR_CODE).unwrap(),
         "model_not_found"

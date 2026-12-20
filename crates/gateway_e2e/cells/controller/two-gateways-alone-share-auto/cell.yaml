@@ -1,0 +1,69 @@
+shows: Under a share written auto, two gateways whose controller is killed hand out five requests each of a budget of ten a minute, and refuse the rest with 429 policy_rate_limit_exceeded.
+
+not_under:
+  - file: not-under-whole-share.yaml
+    why: With a whole share each gateway passes all eight, sixteen of a budget of ten.
+
+controller: { replicas: [lead] }
+gateways: [g1, g2]
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+
+script:
+  # The controller states its count of gateways ten seconds behind its take.
+  # Under the neighbouring spec's whole share a gateway is ready before that,
+  # so the script waits for the count itself.
+  - until:
+      metric: { of: each, name: smg_policy_hosts, is: 2 }
+      within_ms: 40000
+  # A gateway is not ready until its engine has put the controller's count of
+  # gateways in force: until then its share of the budget is nothing.
+  - until:
+      ready: each
+      within_ms: 40000
+  - kill: lead
+  # Eight at once to each gateway: a whole budget would pass all eight.
+  - send: { as: burst-g1, via: g1, count: 8, at_once: true }
+  - send: { as: burst-g2, via: g2, count: 8, at_once: true }
+  - restart: lead
+
+expect:
+  - answers:
+      of: burst-g1
+      status: { 200: 5, 429: 3 }
+      worker: { a: 5 }
+  - answers:
+      of: burst-g1
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+  - answers:
+      of: burst-g2
+      status: { 200: 5, 429: 3 }
+      worker: { a: 5 }
+  - answers:
+      of: burst-g2
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+  - received: { a: 10 }
+  - metric: { of: each, name: smg_policy_hosts, is: 2 }
+  - metric:
+      of: each
+      name: smg_policy_placed_without_controller_total
+      labels: { reason: no-session }
+      is: 5
+  - metric:
+      of: each
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: ten, result: passed }
+      is: 5
+  - metric:
+      of: each
+      name: smg_policy_sheds_total
+      labels: { reason: flow-limit, name: admission-limit }
+      is: 3

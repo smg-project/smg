@@ -1,10 +1,3 @@
-//! What a host's value of a generation can count on, proved with a value
-//! that counts itself: every publish builds one, a generation has one value,
-//! a value answers the members it was built from, a replaced value falls
-//! once its write let the index go, the model-less generation carries a
-//! value like any other, and a superseded one of those falls at the next
-//! membership change.
-
 use std::{
     any::Any,
     cell::{Cell, RefCell},
@@ -27,20 +20,15 @@ use crate::{
     worker::{WorkerStatus, WorkerType},
 };
 
-/// The registry and the model a case watches.
 type Watched = (Weak<WorkerRegistry<Counted>>, &'static str);
 
 thread_local! {
-    /// The values built on this thread, and the values standing.
     static BUILT: Cell<usize> = const { Cell::new(0) };
     static STANDING: Cell<usize> = const { Cell::new(0) };
-    /// What a case watches, and the values that fell while the watched
-    /// model's shard of the index was locked.
     static WATCHED: RefCell<Option<Watched>> = const { RefCell::new(None) };
     static FELL_LOCKED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// A host's value that keeps the members and counts itself.
 #[derive(Debug)]
 struct Counted(Arc<[Arc<dyn Worker>]>);
 
@@ -147,7 +135,6 @@ fn inside_a_batch_only_a_replacement_publishes_at_once() {
     use crate::test_support::{worker_with_model_aliases, Members};
 
     type Write = fn(&WorkerRegistry<Members>, &WorkerId);
-    // Each write, and whether the fleet shows it before the batch ends.
     let cases: [(&str, Write, bool); 4] = [
         (
             "a worker entering",
@@ -216,8 +203,6 @@ fn inside_a_batch_only_a_replacement_publishes_at_once() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// The fleet's count is the models of the published fleet and of the workers
-/// a batch holds back from it, as is a body edit; the index's count is its keys.
 #[test]
 fn each_model_count_is_the_models_of_the_state_it_counts() {
     use std::thread;
@@ -225,10 +210,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
     use crate::test_support::Members;
 
     type Write = fn(&WorkerRegistry<Members>, &[WorkerId]);
-    // (fleet's models, index's models, a held-back body edit)
     type Counts = (usize, usize, bool);
-    // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`. Each
-    // case states its counts inside the batch and after it.
     type Case = (&'static str, Write, [Counts; 2]);
     let cases: [Case; 8] = [
         (
@@ -259,7 +241,6 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
             "another writer emptying a model the batch left",
             |registry, ids| {
                 let a = registry.get(&ids[0]).expect("a");
-                // The other writer's removal, published before the batch's.
                 thread::scope(|threads| {
                     threads.spawn(|| {
                         let update = registry.global_routing_update.lock();
@@ -350,8 +331,6 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// A refresh writes a worker's cards under the publication lock, so a fleet
-/// build that holds it reads one list for its count and its value.
 #[test]
 fn a_refresh_writes_the_cards_under_the_publication_lock() {
     use crate::test_support::Members;
@@ -371,8 +350,6 @@ fn a_refresh_writes_the_cards_under_the_publication_lock() {
     assert_eq!(registry.model_count(), 2, "primary `m` and the card `n`");
 }
 
-/// A batch publishing between the two reads leaves its body edit in the
-/// flag or in the fleet read.
 #[test]
 fn a_fleet_read_beside_its_flag_keeps_a_body_edit_published_between_them() {
     use std::{sync::mpsc, thread, time::Duration};
@@ -412,8 +389,6 @@ fn a_fleet_read_beside_its_flag_keeps_a_body_edit_published_between_them() {
     assert!(held_back || fleet.members().len() == 2);
 }
 
-/// A worker that records whether its registry's publication lock was held
-/// at its last card write.
 struct WritesCards {
     inner: Arc<dyn Worker>,
     registry: Option<&'static WorkerRegistry<crate::test_support::Members>>,
@@ -814,7 +789,6 @@ fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
     assert!(previous.upgrade().is_none());
 }
 
-/// Self-hosted alias promotion inside a batch waits for fleet publication.
 #[test]
 fn alias_self_hosted_promotion_waits_for_batch_publication() {
     use crate::test_support::Members;
@@ -830,8 +804,6 @@ fn alias_self_hosted_promotion_waits_for_batch_publication() {
     assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("m"));
     assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
 
-    // Inside a batch, adding two self-hosted claimants and removing one keeps
-    // self-hosted promotion held back until the fleet publishes at batch end.
     let kept_local: Arc<dyn Worker> = Arc::new(
         crate::test_support::BasicWorkerBuilder::new("http://local-2:8000")
             .model(ModelCard::new("m").with_alias("x"))
@@ -868,8 +840,6 @@ fn alias_self_hosted_promotion_waits_for_batch_publication() {
     assert_eq!(registry.resolve_model_alias("x"), None);
 }
 
-/// A deferred promotion queued in a batch must not outrank a later first
-/// surviving claimant after the earlier model releases all its claims.
 #[test]
 fn stale_deferred_promotion_does_not_outrank_first_surviving_claimant_in_batch() {
     use crate::test_support::Members;
@@ -914,9 +884,6 @@ fn stale_deferred_promotion_does_not_outrank_first_surviving_claimant_in_batch()
     );
 }
 
-/// Cross-model alias handoff inside a batch stays routable immediately while
-/// holding self-hosted promotion until fleet publication, and survives chained
-/// removals in the same batch.
 #[test]
 fn cross_model_handoff_in_batch_waits_for_fleet_publication() {
     use crate::test_support::Members;
@@ -950,7 +917,6 @@ fn cross_model_handoff_in_batch_waits_for_fleet_publication() {
         Some("B")
     );
 
-    // Chained removals in one batch hand off immediately and promote at flush.
     let local_c: Arc<dyn Worker> = Arc::new(
         crate::test_support::BasicWorkerBuilder::new("http://local-c:8000")
             .model(ModelCard::new("C").with_alias("x"))
@@ -975,8 +941,6 @@ fn cross_model_handoff_in_batch_waits_for_fleet_publication() {
     );
 }
 
-/// A racing stale mutation lock and mesh reimport of the same worker ID must
-/// register at most once without double-counting alias claims or clobbering origin.
 #[test]
 fn racing_stale_lock_and_mesh_reimport_do_not_double_count_alias_claims() {
     use std::{thread, time::Duration};
@@ -1007,8 +971,6 @@ fn racing_stale_lock_and_mesh_reimport_do_not_double_count_alias_claims() {
         .clone();
     registry.remove(&worker_id).expect("remove initial");
 
-    // Recreate the window where a registrant cloned the old mutation lock
-    // before removal unmapped it and a mesh import restored the same ID.
     registry
         .url_to_id
         .insert(url.to_string(), worker_id.clone());
@@ -1083,8 +1045,6 @@ fn racing_stale_lock_and_mesh_reimport_do_not_double_count_alias_claims() {
     assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
 }
 
-/// A competing thread registering during an open batch must not steal either a
-/// vacant deferred alias or a batched cross-model handoff from an earlier claimant.
 #[test]
 fn competing_registration_during_batch_cannot_steal_deferred_alias() {
     use std::thread;
@@ -1117,8 +1077,6 @@ fn competing_registration_during_batch_cannot_steal_deferred_alias() {
         Some("B")
     );
 
-    // Same for a batched cross-model handoff: removing A hands off to B at once
-    // so a competing thread registering C cannot steal the alias.
     let ext_a: Arc<dyn Worker> = Arc::new(
         crate::test_support::BasicWorkerBuilder::new("https://ext-a2.example.com")
             .runtime_type(RuntimeType::External)
@@ -1153,8 +1111,6 @@ fn competing_registration_during_batch_cannot_steal_deferred_alias() {
     );
 }
 
-/// Replacing a pending claimant inside a batch with the same alias must keep
-/// its earlier claim order ahead of a later claimant.
 #[test]
 fn replacing_pending_claimant_in_batch_preserves_claim_order() {
     use crate::test_support::Members;
@@ -1190,10 +1146,6 @@ fn replacing_pending_claimant_in_batch_preserves_claim_order() {
     );
 }
 
-/// Held aliases wait until `publish_global` swaps in the new fleet: a
-/// concurrent reader observing the registry while `G::of` builds the next
-/// generation sees neither a deferred self-hosted promotion nor a vacant
-/// held alias before `global_generation()` includes its worker.
 #[test]
 fn held_aliases_wait_until_after_fleet_swap_during_publish() {
     use std::{thread, time::Duration};
@@ -1296,6 +1248,28 @@ fn held_aliases_wait_until_after_fleet_swap_during_publish() {
 }
 
 #[test]
+fn canonical_generation_ignores_model_aliases() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let worker = crate::test_support::BasicWorkerBuilder::new("http://backup:8000")
+        .worker_type(WorkerType::Regular)
+        .model(ModelCard::new("backup").with_alias("prod"))
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::new(worker)).expect("registered");
+
+    assert!(registry.model_generation("prod").is_some());
+    assert!(registry.canonical_model_generation("prod").is_none());
+    assert!(registry.canonical_generation("prod").members().is_empty());
+    assert!(registry.get_canonical_by_model("prod").is_empty());
+    assert!(!registry.contains_canonical_model("prod"));
+
+    assert!(registry.canonical_model_generation("backup").is_some());
+    assert_eq!(registry.canonical_generation("backup").members().len(), 1);
+    assert_eq!(registry.get_canonical_by_model("backup").len(), 1);
+    assert!(registry.contains_canonical_model("backup"));
+}
+
+#[test]
 fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_of() {
     thread_local! {
         static OF: Cell<usize> = const { Cell::new(0) };
@@ -1357,7 +1331,6 @@ fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_o
     assert!(!Arc::ptr_eq(&n1, &n2) && Arc::ptr_eq(&n1.shared, &n2.shared));
     assert!(!Arc::ptr_eq(&g1, &g2) && Arc::ptr_eq(&g1.shared, &g2.shared));
 
-    // Card refresh must build via `of` so host card projections rebuild.
     let (of_before, again_before) = (OF.get(), AGAIN.get());
     assert!(registry.refresh_models(&first, a_changed_card()));
     assert_eq!(
@@ -1371,7 +1344,6 @@ fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_o
     assert!(!Arc::ptr_eq(&m2.shared, &m3.shared));
     assert!(!Arc::ptr_eq(&g2.shared, &g3.shared));
 
-    // `publish_again` during an unpublished batch uses `again` on models and `of` on changed global.
     registry.batch_membership(2, || {
         registry.remove(&first_id).expect("remove first");
         let (of_before, again_before) = (OF.get(), AGAIN.get());
@@ -1440,9 +1412,6 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
     assert!(registry.global_generation().several_models());
     assert_eq!(registry.model_count(), 2);
 
-    // While a card write is pending, publish_again builds the global value via `of` with
-    // model_count() already raised before the snapshot swap, then returns to `again` once
-    // the pending card write has been published.
     #[derive(Debug)]
     struct Shared {
         members: Arc<[Arc<dyn Worker>]>,
@@ -1511,7 +1480,6 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
         );
         assert_eq!(split.model_count(), 2);
 
-        // Pending card write was cleared by the publish above, so a second publish_again uses again.
         split.publish_again();
         let after = split.global_generation();
         assert!(
@@ -1554,8 +1522,6 @@ impl Generation for FleetWithAliases {
     }
 }
 
-/// Fleet publications receive active aliases with their self-hosted ownership,
-/// deferring promotions and vacant alias activations inside a batch until publication.
 #[test]
 fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() {
     let registry = WorkerRegistry::<FleetWithAliases>::new();
@@ -1619,7 +1585,6 @@ fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() 
         }]
     );
 
-    // Mid-batch replacement publishes while `batch` is still active and must include held promotions.
     let builds_before = registry.fleet_builds();
     let mid_batch_local_id = registry.batch_membership(2, || {
         let local: Arc<dyn Worker> = Arc::new(
@@ -1647,7 +1612,6 @@ fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() 
     registry.remove(&ext_id).expect("remove external");
     assert!(registry.global_generation().aliases.is_empty());
 
-    // Vacant aliases held during a batch stay hidden until the batch publishes.
     let builds_before = registry.fleet_builds();
     let vacant_id = registry.batch_membership(2, || {
         let local: Arc<dyn Worker> = Arc::new(
@@ -1671,7 +1635,6 @@ fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() 
     registry.remove(&vacant_id).expect("remove local");
     assert!(registry.global_generation().aliases.is_empty());
 
-    // Mid-batch replacement must also publish held vacant aliases while `batch` is still active.
     let builds_before = registry.fleet_builds();
     let mid_batch_vacant_id = registry.batch_membership(2, || {
         let local: Arc<dyn Worker> = Arc::new(
@@ -1716,7 +1679,6 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
     }];
     let collections = || ACTIVE_ALIASES_CALLS.with(Cell::get);
 
-    // Default `again_fleet` delegates to `of_fleet`, preserving aliases across `publish_again`.
     let start = collections();
     let registry = WorkerRegistry::<FleetWithAliases>::new();
     registry.register(aliased_worker()).expect("external");
@@ -1729,7 +1691,6 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
     assert_eq!(after.aliases, expected);
     assert_eq!(collections() - start, 2, "one for each fleet build");
 
-    // Generations that override `again` without `of_fleet` keep `again` and skip alias collection.
     #[derive(Debug)]
     struct AgainOnly {
         members: Arc<[Arc<dyn Worker>]>,
@@ -1765,7 +1726,6 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
     assert!(!Arc::ptr_eq(&g1, &g2) && Arc::ptr_eq(&g1.shared, &g2.shared));
     assert_eq!(collections() - start, 0, "the host takes no aliases");
 
-    // Overriding `again_fleet` preserves fleet state without re-collecting aliases.
     #[derive(Debug)]
     struct CustomFleetAgain {
         members: Arc<[Arc<dyn Worker>]>,

@@ -122,7 +122,6 @@ impl Fixture {
     }
 }
 
-/// Use the gated `engine/view_build` fleet and build as a baseline without store access.
 fn floor(c: &mut Criterion, fixtures: &mut [Fixture]) {
     let mut group = c.benchmark_group("policy_store/floor");
     for fixture in fixtures.iter_mut() {
@@ -169,9 +168,6 @@ fn join_or_leave(store: &MemoryStore, joining: &WorkerRow, turn: &mut Turn) {
     turn.joined = !turn.joined;
 }
 
-/// In the largest pool, eight other gateways veto the same 64 members (512 vetoes).
-/// Time a veto change on one of those members and a separate worker's join or leave.
-/// Restore the pool after the run.
 fn writes_beside_vetoes(c: &mut Criterion, fixtures: &mut [Fixture]) {
     let Some(fixture) = fixtures.iter_mut().max_by_key(|fixture| fixture.n) else {
         return;
@@ -223,8 +219,6 @@ fn writes_beside_vetoes(c: &mut Criterion, fixtures: &mut [Fixture]) {
     filled::filled(&fixture.ids, MODEL);
 }
 
-/// Each of twelve gateways vetoes all 512 members across 64 pools (6,144 vetoes).
-/// Only eight entries per gateway belong to the first pool, where the worker joins and leaves.
 fn member_write_beside_spread_vetoes(c: &mut Criterion) {
     const MEMBERS: usize = 512;
     const POOLS: usize = 64;
@@ -265,17 +259,14 @@ fn member_write_beside_spread_vetoes(c: &mut Criterion) {
     landed(&store, turn.epoch);
 }
 
-/// The gate times joins and leaves with engine families, zones and label selectors.
 fn member_write_under_lists(c: &mut Criterion) {
     member_write_under(c, "policy_store", "member_write_listed", true);
 }
 
-/// Label selectors alone cannot leave a member outside the lists. The gate skips this case.
 fn member_write_under_labels_alone(c: &mut Criterion) {
     member_write_under(c, "policy_store_labels", "member_write", false);
 }
 
-/// In both cases the store reads none of the spec's view lists on a join or leave.
 fn member_write_under(c: &mut Criterion, group: &str, cell: &str, places: bool) {
     const MEMBERS: usize = 512;
     let store = MemoryStore::new();
@@ -322,9 +313,6 @@ fn member_write_under(c: &mut Criterion, group: &str, cell: &str, places: bool) 
     landed(&store, turn.epoch);
 }
 
-/// Use a separate store per size because the other pools have a single role.
-/// Both roles start without a named runtime. The gate compares unchanged (`kept`)
-/// and changed (`moved`) prefill offers at 512 workers per role.
 fn pair_writes(c: &mut Criterion) {
     for n in SIZES {
         let facts_of = |index: usize| {
@@ -394,8 +382,6 @@ fn pair_writes(c: &mut Criterion) {
     }
 }
 
-/// Refresh a single-model worker beside one listing `ids` models. The gate selects the
-/// 1,024-model case to catch writes that scan earlier entries for each model in the list.
 fn member_write_beside_many_models(c: &mut Criterion) {
     let facts_of = |key: String, models: Vec<String>| WorkerFacts {
         engine: key.clone(),
@@ -439,9 +425,8 @@ fn member_write_beside_many_models(c: &mut Criterion) {
 }
 
 fn store_view(c: &mut Criterion) {
-    // Place each size once, before any store. A fifth call for the same size hits the retry
-    // limit because the allocator reuses rejected addresses. Under Callgrind the stores exceed
-    // the program break limit, so later buffers get separate mappings that miss the page boundary.
+    // Place each size once, before any store. A fifth call for the same size hits the retry limit
+    // because the allocator reuses rejected addresses.
     let placed: Vec<Vec<Candidate>> = SIZES.iter().map(|&n| page_start_buffer(n)).collect();
     let mut fixtures: Vec<Fixture> = SIZES
         .iter()

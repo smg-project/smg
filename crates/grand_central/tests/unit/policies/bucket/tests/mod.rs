@@ -21,8 +21,6 @@ mod placement;
 mod retirement;
 
 const SECOND: u64 = 1_000_000;
-/// An absolute threshold no booking of a case reaches: the balance rule
-/// never spills under it.
 const NEVER: u32 = u32::MAX;
 
 fn scorer(abs_threshold: u32, rel_threshold: f32, interval_s: u32) -> Bucket {
@@ -62,9 +60,6 @@ fn prefill(model: &str, tokens: u32, now_micros: u64) -> RequestFacts<'_> {
     }
 }
 
-/// The first row of the worker the scorer leads with among `kept`; `None`
-/// when every survivor scores equal. Every row of one worker at most
-/// leads, at the top of the scale, and every other stands at zero.
 fn led_by(
     scorer: &Bucket,
     facts: &RequestFacts<'_>,
@@ -98,13 +93,10 @@ fn led_by(
     leads.first().copied()
 }
 
-/// The row a prefill request of `tokens` leads with over the whole pool.
 fn led(scorer: &Bucket, pool: &[Candidate], tokens: u32, now_micros: u64) -> Option<u32> {
     led_by(scorer, &prefill("m", tokens, now_micros), pool, &all(pool))
 }
 
-/// Book `tokens` on the worker of `row` at `at_micros`, as an issued
-/// decision that names it first.
 fn book(scorer: &Bucket, pool: &[Candidate], row: u32, tokens: u32, at_micros: u64) {
     let lease = Lease {
         tokens,
@@ -114,8 +106,6 @@ fn book(scorer: &Bucket, pool: &[Candidate], row: u32, tokens: u32, at_micros: u
     issue(scorer, pool, row, &lease);
 }
 
-/// Tell the scorer the issue of `lease` on the worker of `row`, as a
-/// decision that names it first.
 fn issue(scorer: &Bucket, pool: &[Candidate], row: u32, lease: &Lease) {
     let mut targets = Targets::new();
     targets.push(Target {
@@ -131,7 +121,6 @@ fn issue(scorer: &Bucket, pool: &[Candidate], row: u32, lease: &Lease) {
     scorer.on_decision_issued(lease, &decision);
 }
 
-/// The partition of `model`, which a decision listed.
 fn of(scorer: &Bucket, model: &str) -> Partition {
     Arc::clone(
         scorer
@@ -142,8 +131,6 @@ fn of(scorer: &Bucket, model: &str) -> Partition {
     )
 }
 
-/// The workers `model`'s partition keeps a place for, in the listing's
-/// order.
 fn kept_of(scorer: &Bucket, model: &str) -> Vec<WorkerId> {
     let partition = of(scorer, model);
     let pool = partition.lock();
@@ -159,9 +146,6 @@ fn kept_of(scorer: &Bucket, model: &str) -> Vec<WorkerId> {
         .collect()
 }
 
-/// What a partition's open ranges must be: each range under the member
-/// that serves it, the nearest below that a row can take, else the nearest
-/// above, and the ranges one member serves joined.
 fn open_of(pool: &Pool) -> Vec<Range> {
     let shown = pool.shown() as u32;
     let mut open: Vec<Range> = Vec::new();
@@ -182,22 +166,16 @@ fn open_of(pool: &Pool) -> Vec<Range> {
     open
 }
 
-/// How many partitions the workers' index names under `id`: where a
-/// booking of that worker lands.
 fn listed_under(scorer: &Bucket, id: WorkerId) -> usize {
     scorer.listed.load().get(&id).map_or(0, Vec::len)
 }
 
-/// The members of a partition in the listing's order, a kept place where
-/// its worker was listed.
 fn in_order(pool: &Pool) -> Vec<usize> {
     Pool::in_order(&pool.away, pool.members.len())
         .map(|member| member as usize)
         .collect()
 }
 
-/// The ranges of model `m`: each as its member's place in the listing's
-/// order, its lower and its upper end.
 fn ranges(scorer: &Bucket) -> Vec<(u32, u32, u32)> {
     let partition = of(scorer, "m");
     let pool = partition.lock();
@@ -215,8 +193,6 @@ fn ranges(scorer: &Bucket) -> Vec<(u32, u32, u32)> {
         .collect()
 }
 
-/// The booked tokens of model `m`'s members, in the listing's order, and
-/// the window's total.
 fn loads(scorer: &Bucket) -> (Vec<u64>, u64) {
     let partition = of(scorer, "m");
     let pool = partition.lock();
@@ -229,8 +205,6 @@ fn loads(scorer: &Bucket) -> (Vec<u64>, u64) {
     )
 }
 
-/// A scorer over a listed pool with `tokens[row]` booked on each row at
-/// the listing's instant, one second on the clock.
 fn booked(abs_threshold: u32, rel_threshold: f32, tokens: &[u32]) -> (Bucket, Vec<Candidate>) {
     let scorer = scorer(abs_threshold, rel_threshold, 5);
     let pool = pool(tokens.len() as u32);
@@ -243,8 +217,6 @@ fn booked(abs_threshold: u32, rel_threshold: f32, tokens: &[u32]) -> (Bucket, Ve
     (scorer, pool)
 }
 
-/// Three workers listed at ten seconds, then ten bookings of 100 tokens,
-/// five of 400 and two of 1,500 at eleven: 6,000 tokens, 2,000 a worker.
 fn three_classes() -> (Bucket, Vec<Candidate>) {
     let scorer = scorer(NEVER, 1.5, 5);
     let pool = pool(3);

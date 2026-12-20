@@ -238,7 +238,6 @@ fn prepare_run(cmd: &RunCmd) -> Result<(Settings, Gates)> {
     memory_readable(Path::new("/proc/self/status"))?;
     let (counters, counters_note) = choose(cmd.counters, cmd.cores.as_deref())?;
     let gates = report::gates_of(cmd.gates.as_deref())?;
-    // A run that names no repeats takes its gate file's.
     let repeats = match cmd.repeats {
         Some(repeats) => usize::try_from(repeats).unwrap_or(usize::MAX),
         None => gates.repeats,

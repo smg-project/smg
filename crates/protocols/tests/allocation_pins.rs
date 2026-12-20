@@ -9,11 +9,9 @@
 //! noise.
 //! The drain of a part the transcription form does not read is pinned by
 //! the bytes it holds at its peak.
-//! The read of one accepted request of each family, three multi-turn
-//! structured requests, Responses content-part and reasoning shapes, and
-//! 128-part accepted and refused Responses messages through the entry check
-//! is counted, in calls and in bytes asked, printed as a `RESULT` line and
-//! pinned at today's calls.
+//! Entry-check reads for each family, multi-turn structured requests,
+//! Responses content-part/reasoning shapes, and 128-part accepted/refused
+//! Responses messages are printed as `RESULT` lines and pinned by call count.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -43,23 +41,16 @@ use openai_protocol::{
 use serde_json::{json, Value};
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
-    /// Bytes this thread holds from the allocator.
     static LIVE: Cell<isize> = const { Cell::new(0) };
-    /// The most [`LIVE`] reached since the last [`peak_held_during`] began.
     static PEAK: Cell<isize> = const { Cell::new(0) };
-    /// Bytes this thread asked the allocator for: the size of every
-    /// allocation and the new size of every reallocation.
     static ASKED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Adds `bytes` to [`ASKED`].
 fn ask(bytes: usize) {
     ASKED.with(|asked| asked.set(asked.get() + bytes));
 }
 
-/// Moves [`LIVE`] by `delta` bytes and [`PEAK`] along when it rises past it.
 fn hold(delta: isize) {
     let live = LIVE.with(|live| {
         live.set(live.get() + delta);
@@ -97,15 +88,12 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// What `work` returns, and the most bytes this thread held during it
-/// beyond what it held when `work` began.
 #[cfg(feature = "axum")]
 fn peak_held_during<T>(work: impl FnOnce() -> T) -> (T, isize) {
     let start = LIVE.with(Cell::get);
@@ -114,11 +102,8 @@ fn peak_held_during<T>(work: impl FnOnce() -> T) -> (T, isize) {
     (out, PEAK.with(Cell::get) - start)
 }
 
-/// An id is its prefix, an underscore and 50 lowercase hex digits, built in
-/// the one string that is returned: one allocation per id.
 #[test]
 fn generating_an_id_allocates_once() {
-    // Warm: the thread's random generator is set up by the first call, not the pin's.
     assert!(generate_id("warm").starts_with("warm_"));
     let (id, calls) = allocations_during(|| generate_id("resp"));
     eprintln!("allocation calls per generated id: {calls}");
@@ -133,12 +118,6 @@ fn generating_an_id_allocates_once() {
     assert_eq!(calls, 1, "one allocation per id");
 }
 
-/// An engine's rerank answer is read with its keys compared in place: the
-/// read allocates for the results, the document texts, the id and the
-/// usage, and makes no owned copy of a key. The id and the usage are
-/// buffered as a `Value` first, so a dependency that stores a `Value` in
-/// another way moves this figure; the case below holds the same claim on
-/// answers that buffer nothing.
 #[test]
 fn reading_a_rerank_answer_copies_no_key() {
     let answer = r#"{"id":"rerank-1","results":[{"index":0,"relevance_score":0.9,"document":{"text":"alpha"}},{"index":1,"relevance_score":0.1,"document":{"text":"beta"}}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#;
@@ -151,11 +130,6 @@ fn reading_a_rerank_answer_copies_no_key() {
     assert_eq!(calls, 9, "no allocation for a key: 14 with owned keys");
 }
 
-/// A key the visitors ignore costs no allocation either, on answers that
-/// buffer nothing, so neither figure rests on how a dependency stores a
-/// map: an answer of ignored keys around an empty list reads without one
-/// allocation, and a `{text}` object beside an ignored key costs what the
-/// same text costs as a plain string.
 #[test]
 fn an_ignored_key_of_a_rerank_answer_costs_nothing() {
     let read = |answer: &str| {
@@ -186,8 +160,6 @@ fn an_ignored_key_of_a_rerank_answer_costs_nothing() {
     );
 }
 
-/// A strict schema that pins every object node is the common request: the
-/// walk that looks for an unpinned node allocates nothing on it.
 #[test]
 fn walking_a_pinned_strict_schema_allocates_nothing() {
     let schema = json!({
@@ -214,8 +186,6 @@ fn walking_a_pinned_strict_schema_allocates_nothing() {
     );
 }
 
-/// The path a refused body is answered with is one text extended in place, so
-/// what a refusal allocates grows with the doublings of its buffers.
 #[cfg(feature = "axum")]
 #[test]
 fn refusing_a_body_allocates_by_the_doublings_of_its_path() {
@@ -229,7 +199,6 @@ fn refusing_a_body_allocates_by_the_doublings_of_its_path() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime of one thread");
-    // The heads differ from one to the next, so the path shows their order.
     let heads_of = |heads: usize| {
         ["a", "b", "c"]
             .into_iter()
@@ -251,7 +220,6 @@ fn refusing_a_body_allocates_by_the_doublings_of_its_path() {
             &(),
         ))
     };
-    // Warm: what the first read of a thread sets up is not the pin's.
     assert!(read(posted(2)).is_err(), "a number is no text of metadata");
     let calls_of = |heads: usize| {
         let request = posted(heads);
@@ -287,8 +255,6 @@ fn refusing_a_body_allocates_by_the_doublings_of_its_path() {
     );
 }
 
-/// What `work` returns, the allocation calls this thread made during it and
-/// the bytes it asked for.
 #[cfg(feature = "axum")]
 fn calls_and_bytes_during<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
     let (calls, asked) = (CALLS.with(Cell::get), ASKED.with(Cell::get));
@@ -365,8 +331,6 @@ fn assert_entry_check_pin(family: &str, calls: usize, bytes: usize, pinned: usiz
     );
 }
 
-/// Reads `body` as `T` through the entry check and pins its calls at
-/// `pinned`.
 #[cfg(feature = "axum")]
 fn entry_check_allocations<T>(family: &str, pinned: usize, body: &'static str) -> Result<(), String>
 where
@@ -377,7 +341,6 @@ where
     Ok(())
 }
 
-/// A chat request of a system and a user message.
 #[cfg(feature = "axum")]
 #[test]
 fn reading_a_chat_request_through_the_entry_check() {
@@ -389,7 +352,6 @@ fn reading_a_chat_request_through_the_entry_check() {
     .expect("the body is accepted");
 }
 
-/// A chat request of one user message and one function tool.
 #[cfg(feature = "axum")]
 #[test]
 fn reading_a_chat_request_with_a_tool_through_the_entry_check() {
@@ -533,8 +495,6 @@ fn reading_a_realtime_session_request_through_the_entry_check() {
     .expect("the body is accepted");
 }
 
-/// An empty body of a route that reads a JSON value (the Conversations
-/// routes): what the entry check costs before a field is read.
 #[cfg(feature = "axum")]
 #[test]
 fn reading_an_empty_conversations_body_through_the_entry_check() {
@@ -546,11 +506,6 @@ fn reading_an_empty_conversations_body_through_the_entry_check() {
     .expect("the body is accepted");
 }
 
-/// Three multi-turn structured requests (Chat Completions with content parts
-/// and tool turns, Messages with content blocks and paired tool turns, and
-/// Responses with structured input items) read through the entry check on one
-/// thread: each cell prints its own `RESULT` line and is pinned individually,
-/// alongside their combined `structured-total` `RESULT` line.
 #[cfg(feature = "axum")]
 #[test]
 fn reading_structured_requests_through_the_entry_check() {
@@ -580,7 +535,6 @@ fn reading_structured_requests_through_the_entry_check() {
     let total_bytes = chat_bytes + msg_bytes + resp_bytes;
     eprintln!("RESULT family=structured-total calls={total_calls} bytes={total_bytes}");
 
-    // Confirm each structured body parsed into its typed variants without fallback.
     assert_eq!(chat_req.messages.len(), 4);
     assert!(matches!(
         &chat_req.messages[0],
@@ -672,10 +626,8 @@ fn reading_structured_requests_through_the_entry_check() {
     assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 116);
 }
 
-/// Every `ResponseContentPart`, `SummaryTextContent`, and
-/// `ResponseReasoningContent` variant read through the entry check in both
-/// leading-`type` and sorted-key orders (including nested annotations, enum
-/// `detail` forms, and `function_call_output` arrays).
+/// Pins `ResponseContentPart`, `SummaryTextContent`, and
+/// `ResponseReasoningContent` variants in leading-`type` and sorted-key orders.
 #[cfg(feature = "axum")]
 #[test]
 fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
@@ -738,10 +690,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
     }
 }
 
-/// A 128-part Responses message preallocates its 128-part vector in one shot
-/// (within the 1 MiB cap) and reads sequence-form parts without `Content`
-/// buffering, and a 128-part message whose first part carries an unknown
-/// `type` refuses without preallocating the output vector.
+/// Pins 128-part Responses messages: one-shot preallocation (within 1 MiB) and
+/// direct sequence-form reads, plus no output preallocation on part-0 refusal.
 #[cfg(feature = "axum")]
 #[test]
 fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
@@ -829,8 +779,6 @@ fn call_id(index: usize) -> String {
     format!("call_{index:024}")
 }
 
-/// A user message and `calls` function calls behind it, each followed by its
-/// output where `answered`: the JSON a stored history is read from.
 fn history(calls: usize, answered: bool) -> Value {
     let mut items = vec![json!({"type": "message", "id": "msg_1", "role": "user",
         "content": [{"type": "input_text", "text": "hi"}]})];
@@ -847,8 +795,6 @@ fn history(calls: usize, answered: bool) -> Value {
     Value::Array(items)
 }
 
-/// A history that holds no tool output has nothing the cleanup could remove:
-/// it comes back as it came, without an allocation.
 #[test]
 fn cleaning_a_history_with_no_tool_output_allocates_nothing() {
     let items: Vec<ResponseInputOutputItem> =
@@ -866,20 +812,14 @@ fn cleaning_a_history_with_no_tool_output_allocates_nothing() {
     );
 }
 
-/// A history whose outputs all have their calls keeps every item: the cleanup
-/// allocates the set of the borrowed call ids and nothing else: it builds no
-/// mask and copies no id.
 #[test]
 fn cleaning_a_history_with_nothing_to_remove_copies_no_call_id() {
     let items: Vec<ResponseInputOutputItem> =
         serde_json::from_value(history(64, true)).expect("the items deserialize");
     let before = serde_json::to_value(&items).expect("the items serialize");
-    // What a set of 64 borrowed ids allocates as it grows, read here so that
-    // the pin does not rest on the growth rule of the hash table. The filter
-    // removes nothing: it keeps the lower size hint of the iterator at zero,
-    // as the `filter_map` of the cleanup does, so that this set grows step by
-    // step like the set of the cleanup. Without it the set would reserve its
-    // room in one allocation and the two counts would differ.
+    // Read the set's growth here so the pin does not rest on the hash table's growth rule; the
+    // filter keeps the iterator's lower size hint at zero, as the cleanup's `filter_map` does, so
+    // the set grows step by step.
     let ids: Vec<String> = (0..64).map(call_id).collect();
     let (set, set_calls) = allocations_during(|| {
         ids.iter()
@@ -902,12 +842,6 @@ fn cleaning_a_history_with_nothing_to_remove_copies_no_call_id() {
     );
 }
 
-/// The root messages of a chat request are merged into one by appending each
-/// text to the first, so what a normalize allocates grows with the doublings
-/// of two buffers (the list of the roots and the joined text) and not with
-/// the count of the roots. A join that builds a new text for every root
-/// allocates for each of them and copies the text gathered so far every time:
-/// the bytes copied then grow with the square of the count.
 #[test]
 fn merging_root_messages_allocates_by_the_doublings_not_by_the_root() {
     let text = "r".repeat(100);
@@ -917,7 +851,6 @@ fn merging_root_messages_allocates_by_the_doublings_not_by_the_root() {
         serde_json::from_value(json!({"model": "MiniMax-M3", "messages": messages}))
             .expect("the request deserializes")
     };
-    // Warm: what the first normalize of a thread sets up is not the pin's.
     request(2).normalize();
     let calls_of = |roots: usize| {
         let mut req = request(roots);
@@ -949,11 +882,6 @@ fn merging_root_messages_allocates_by_the_doublings_not_by_the_root() {
     );
 }
 
-/// The text of message evidence is every text of the messages in order, one
-/// space between two, and its length is known before a byte is copied: a read
-/// that gives a text allocates once, a buffer of the size of that text, and a
-/// read that gives none allocates nothing. A buffer that grows push by push
-/// allocates again at every doubling and copies what it gathered so far.
 #[test]
 fn reading_the_text_of_message_evidence_allocates_once() {
     let read = |input: Value| {
@@ -968,7 +896,6 @@ fn reading_the_text_of_message_evidence_allocates_once() {
     let image = json!({"type": "input_image", "image_url": "data:image/png;base64,AA=="});
     let empty = json!({"type": "input_text", "text": ""});
 
-    // A plain text, then parts: an image and a part with no text take no room.
     let (joined, calls) = read(json!([
         {"role": "user", "content": "text 0"},
         {"role": "user", "content": [
@@ -999,9 +926,6 @@ fn reading_the_text_of_message_evidence_allocates_once() {
     assert_eq!((none.as_str(), calls), ("", 0), "no text, no buffer");
 }
 
-/// A part the transcription form does not read (here a file under another
-/// name) is drained one chunk at a time: while the body arrives frame by
-/// frame, a part sixteen times larger holds at most one frame more at the peak.
 #[cfg(feature = "axum")]
 #[test]
 fn draining_an_ignored_part_holds_a_chunk_not_the_part() {
@@ -1023,8 +947,6 @@ fn draining_an_ignored_part_holds_a_chunk_not_the_part() {
     const BOUNDARY: &str = "pinboundary";
     const FRAME: usize = 64 << 10;
 
-    /// The form, its ignored part made frame by frame, each frame behind one
-    /// pending poll, as a body read from a connection.
     struct Arriving {
         head: Option<Bytes>,
         left: usize,
@@ -1101,7 +1023,6 @@ fn draining_an_ignored_part_holds_a_chunk_not_the_part() {
         assert_eq!(response.status(), StatusCode::OK);
         peak
     };
-    // Warm: what the first call of a thread sets up is not the pin's.
     held(FRAME);
     let (one, sixteen) = (held(1 << 20), held(16 << 20));
     eprintln!("peak bytes held draining an ignored part of 1 MiB and 16 MiB: {one} and {sixteen}");

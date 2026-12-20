@@ -1,7 +1,3 @@
-//! Request capture: `--capture` records every gRPC `Generate` request the worker receives,
-//! one JSON object per line, so a test can check what the gateway put on the wire.
-//! (The trace replayer is the `replay` binary, `src/bin/replay.rs`.)
-
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
@@ -16,9 +12,6 @@ use serde_json::{json, Map, Number, Value};
 use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto as ts;
 use ts::sampling_params::Constraint;
 
-/// Open `path` for appending, creating it if it does not exist. The file holds what requests
-/// carried, so one this creates is readable by its owner only (mode 0o600 on Unix). A file
-/// that already exists keeps its mode.
 pub(crate) fn append_owner_only(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
@@ -27,15 +20,11 @@ pub(crate) fn append_owner_only(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// An append-mode capture file holding one JSON object per `Generate` request.
 pub struct Capture {
     file: Mutex<File>,
 }
 
 impl Capture {
-    /// Open `path` for appending, creating it if it does not exist. A capture holds prompts,
-    /// so a file this creates is readable by its owner only (mode 0o600 on Unix). A file that
-    /// already exists keeps its mode.
     pub fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
             file: Mutex::new(append_owner_only(path)?),
@@ -55,11 +44,6 @@ impl Capture {
     }
 }
 
-/// The capture line for `req`, written by hand because the prost types do not derive
-/// `Serialize`. Keys are the proto field names. An optional the client left unset is `null`;
-/// an absent `tokenized` or `sampling_params` message reads as its defaults, as it does for an
-/// engine. Fields that carry payloads (`custom_params`, `mm_inputs`, the bootstrap infos) and
-/// `data_parallel_rank` are recorded only as present or absent.
 fn capture_json(req: &ts::GenerateRequest) -> Value {
     let (input_ids, original_text) = match &req.tokenized {
         Some(tokenized) => (
@@ -70,8 +54,6 @@ fn capture_json(req: &ts::GenerateRequest) -> Value {
     };
     let unset = ts::SamplingParams::default();
     let sampling = req.sampling_params.as_ref().unwrap_or(&unset);
-    // `logit_bias` decodes into a `HashMap` whose order varies; sorted keys give the same
-    // request the same bytes.
     let logit_bias: Map<String, Value> = sampling
         .logit_bias
         .iter()
@@ -115,9 +97,6 @@ fn capture_json(req: &ts::GenerateRequest) -> Value {
     })
 }
 
-/// An `f32` as the shortest decimal that reads back as the same `f32`, so `0.7` is captured
-/// as `0.7`, not as the `0.699999988079071` that widening to `f64` prints. JSON has no NaN or
-/// infinity and `null` means unset, so a non-finite value is written as its name, e.g. `"NaN"`.
 pub(crate) fn f32_json(value: f32) -> Value {
     let shortest = value.to_string();
     match shortest.parse::<f64>().ok().and_then(Number::from_f64) {
@@ -126,7 +105,6 @@ pub(crate) fn f32_json(value: f32) -> Value {
     }
 }
 
-/// `{"kind", "value"}` for the constraint oneof, with the value as sent.
 fn constraint_json(constraint: Option<&Constraint>) -> Value {
     let (kind, value) = match constraint {
         None => return Value::Null,
@@ -142,7 +120,6 @@ fn constraint_json(constraint: Option<&Constraint>) -> Value {
 mod tests {
     use super::*;
 
-    /// A set non-finite value is captured as something other than `null`, which means unset.
     #[test]
     fn non_finite_floats_are_not_captured_as_unset() {
         assert_eq!(f32_json(f32::NAN), json!("NaN"));
@@ -150,7 +127,6 @@ mod tests {
         assert_eq!(f32_json(f32::NEG_INFINITY), json!("-inf"));
     }
 
-    /// A capture file the mock creates is owner-only; an existing file keeps its mode.
     #[cfg(unix)]
     #[test]
     fn a_new_capture_file_is_owner_only() {

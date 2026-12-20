@@ -1,10 +1,5 @@
-//! One JSON line on a local filesystem. Network filesystems may ignore advisory locks
-//! between hosts. Hold the exclusive `<path>.lock` from comparison through directory sync.
-//! Dropping the lock file handle releases it on every exit. Renaming a synced `<path>.tmp`
-//! lets unlocked readers see the old or new record whole, even after a host crash.
-//! Controllers save the term and last renewal in `<path>.term` so a restore cannot reuse
-//! an ID or hide a renewal from a standby that saw the restored record earlier.
-//! Deleting or emptying a file seen held counts as record loss (see `TickOutcome`).
+//! Network filesystems may ignore advisory locks between hosts. Hold the exclusive `<path>.lock`
+//! from comparison through directory sync.
 
 use std::{
     ffi::OsStr,
@@ -24,7 +19,7 @@ pub struct FileLease {
 }
 
 impl FileLease {
-    /// The directory must exist. Construction opens no files.
+    /// A lease kept in the file at `path`, whose directory must exist.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let lock = with_suffix(&path, ".lock");
