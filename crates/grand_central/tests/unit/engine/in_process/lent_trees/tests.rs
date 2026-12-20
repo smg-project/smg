@@ -44,7 +44,6 @@ pub(in crate::engine::in_process) struct Host {
 }
 
 impl Host {
-    /// The words the owner said so far.
     fn said(&self) -> Vec<String> {
         self.said.lock().clone()
     }
@@ -82,7 +81,6 @@ impl TreeHost for Host {
     }
 }
 
-/// The owner over a case's host.
 type LentTrees = super::LentTrees<Host>;
 
 /// The engine's one object over a case's host and a stand-in for a host's
@@ -106,7 +104,6 @@ impl CacheIndexes for Monitor {
     }
 }
 
-/// An index of cache events that holds no worker and names nobody.
 struct Quiet;
 
 impl CacheIndex for Quiet {
@@ -161,18 +158,14 @@ fn document(max_tree_size: usize, every_secs: u64) -> PolicySpec {
     settings.policy_document().expect("the settings' document")
 }
 
-/// The owner under `document`, at pages of 16 tokens.
 fn owner(document: PolicySpec) -> LentTrees {
     LentTrees::of_document(Host::default(), document, 16)
 }
 
-/// A cell of lent trees that holds `trees`, or nothing.
 fn cell(trees: Option<Arc<LentTrees>>) -> Arc<OnceLock<Arc<LentTrees>>> {
     Arc::new(trees.map_or_else(OnceLock::new, OnceLock::from))
 }
 
-/// An `index` entry of `max_size` tokens trimmed every `sweep_s`
-/// seconds.
 fn entry(max_size: u64, sweep_s: u32) -> IndexSpec {
     IndexSpec {
         max_size,
@@ -187,9 +180,8 @@ fn sides(trees: &LentTrees, model: &str) -> [Arc<TokenTree>; 2] {
     [Kept::Prefills, Kept::Decodes].map(|side| trees.token_tree_of(model, side))
 }
 
-/// Whether each of `model`'s two trees and each of its pair's two sides'
-/// holds a prompt for `workers` and for no other worker: one a tree lists
-/// at no size holds none.
+/// Whether each of `model`'s two trees and each of its pair's two sides' holds a prompt for
+/// `workers` and for no other worker: one a tree lists at no size holds none.
 fn holds(trees: &LentTrees, model: &str, workers: &[&str]) -> bool {
     let named = |sizes: HashMap<String, usize>| {
         let mut held: Vec<String> = sizes
@@ -317,7 +309,6 @@ fn a_store_is_one_size_and_one_cadence() {
     assert_eq!(stores[0].trees.token_tree_count(), 2, "both slow models");
 }
 
-/// Registers a worker at `url` that serves [`MODEL`].
 fn worker_at(registry: &WorkerRegistry, url: &str) {
     registry
         .register(ready_worker(url, MODEL))
@@ -386,7 +377,6 @@ fn sent(trees: &LentTrees, model: &str, workers: &[&str]) {
     }
 }
 
-/// Waits for the task that follows the registry to get to `holds`.
 async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     let bound = Instant::now() + Duration::from_secs(60);
     while !holds() {
@@ -583,7 +573,6 @@ fn a_prompt_written_while_the_trees_are_emptied_stays_counted() {
 
     let counted = tree.get_tenant_token_counts();
     let mut left: HashMap<String, usize> = HashMap::new();
-    // The root's own entry lists the addresses, and is no prompt.
     let prompts = tree.iter_entries().filter(|(prompt, _)| !prompt.is_empty());
     for (prompt, workers) in prompts {
         assert_eq!(prompt.len(), 64, "a whole prompt, of one worker");
@@ -624,7 +613,7 @@ async fn the_task_ends_with_the_registry_or_the_trees() {
 /// The size pass holds a model's token tree to its own `index` entry's size on that entry's timer
 /// (the settings' numbers under the document the settings mean, a narrower entry's for its models),
 /// and each side of a pair on its own; a string tree is held to its entry's size in its own unit (a
-/// node counts 1,024 beside its chars). So the string trees use a document whose two sizes lie some
+/// node counts 1,024 beside its chars), so the string trees use a document whose two sizes lie some
 /// nodes apart. The settings' interval of zero runs no pass.
 #[test]
 fn the_size_pass_holds_a_tree_to_its_index_entrys_size() {
@@ -710,8 +699,8 @@ fn a_pass_hands_the_host_the_stores_own_map_and_then_each_sides() {
     assert_eq!(calls, [own, prefills, decodes, own], "a pass, and the next");
 }
 
-/// The engine is lent the owner's own two trees for a single request's model; each side of a pair a
-/// token tree of its own at the owner's page (not the single requests' or the other side's), so a
+/// The engine is lent the owner's own two trees for a single request's model; each side of a pair
+/// a token tree of its own at the owner's page (not the single requests' or the other side's), so a
 /// prompt written for one stands in no other; a side no string tree, an encode request nothing, and
 /// where no owner stands the engine none.
 #[test]
@@ -807,9 +796,9 @@ fn the_engines_object_reads_the_trees_a_later_document_lends() {
     assert_eq!(trees.follows(), second.generation);
 }
 
-/// The owner sizes a model's trees by its `index` entry in the document in force at the ask. Behind
-/// a follow, a model whose entry stands as it stood keeps its tree; a model the new document writes
-/// an entry of its own for is handed that entry's store's tree, and so is each side of its pair.
+/// The owner sizes a model's trees by its `index` entry in the document in force at the ask: behind
+/// a follow, a model whose entry stands as it stood keeps its tree; one with a new entry is handed
+/// that entry's store's tree, each side of its pair too.
 #[test]
 fn a_models_trees_are_sized_by_the_document_in_force_at_the_ask() {
     let start = document(128, 1);
@@ -841,8 +830,7 @@ fn a_models_trees_are_sized_by_the_document_in_force_at_the_ask() {
     assert_eq!(numbers, [(128, 1), (64, 2)]);
 }
 
-/// The numbers of the owner's stores of trees, in the order they were
-/// made: each store's size and cadence.
+/// Each of the owner's stores' size and cadence, in the order the stores were made.
 fn stores_of(trees: &LentTrees) -> Vec<(u64, u32)> {
     let stores = trees.stores.lock();
     stores
@@ -982,13 +970,11 @@ fn the_owner_says_whether_a_block_size_is_its_page() {
     assert!(!trees.pages_by(16));
 }
 
-/// `document` with a stated block size of `tokens`.
 fn sized(mut document: PolicySpec, tokens: u32) -> PolicySpec {
     document.view.block_size = Some(tokens);
     document
 }
 
-/// What the host was told of the trees and maps let go, in one order.
 fn told(trees: &LentTrees) -> Vec<(String, Option<LentTree>)> {
     let mut let_go = trees.host.let_go.lock().clone();
     let_go.sort_by(|one, other| format!("{one:?}").cmp(&format!("{other:?}")));
@@ -1037,10 +1023,10 @@ fn a_follow_of_another_block_size_moves_the_page_and_the_retirement_lets_the_old
 }
 
 /// The way back behind a refused apply: a host puts trees under a document ahead of its apply and
-/// back under the one they followed where the engine refuses it. Behind a follow of another block
-/// size and a follow of the document answered, the page is the first document's again; every tree
-/// is the tree it was, with its prompts (the retirement keeps it), and the one store an ask made
-/// under the refused page is the retirement's to let go.
+/// back under the one they followed where the engine refuses it. After a follow of another block
+/// size and a follow back, the page is the first document's again and every tree is the tree it
+/// was, with its prompts (the retirement keeps it); the one store an ask made under the refused
+/// page is the retirement's to let go.
 #[test]
 fn a_follow_back_from_another_block_size_finds_every_tree_with_its_prompts() {
     let start = document(1_000_000, 3_600);
@@ -1097,9 +1083,8 @@ fn a_follow_of_the_block_size_in_force_keeps_every_tree() {
 }
 
 /// A follow reads the page as its document's applied form answers the block size: the stated size,
-/// the default where none. The owner's maker is handed a page beside its document; an owner made
-/// with a page not its document's block size has it moved by its first follow, of the same document
-/// even.
+/// the default where none. An owner made with a page not its document's block size has it moved by
+/// its first follow, of the same document even.
 #[test]
 fn a_follow_reads_the_page_its_documents_applied_form_answers() {
     let unstated = document(128, 1);
@@ -1133,8 +1118,6 @@ fn under_a_standing_owner_the_page_is_the_documents_and_not_the_one_handed() {
     assert_eq!(trees.token_tree(MODEL).page_size(), 64);
 }
 
-/// A hash `index` entry whose holders live `ttl_s` seconds, swept every
-/// `sweep_s` seconds.
 fn hashed(ttl_s: u32, sweep_s: u32) -> IndexSpec {
     IndexSpec {
         kind: IndexKind::Hash,
@@ -1149,8 +1132,7 @@ fn head(prompt: u32) -> Vec<u32> {
     (prompt * 1_000..prompt * 1_000 + 32).collect()
 }
 
-/// Writes `worker` as a holder of `head(prompt)` at its boundary of 16
-/// tokens, touched at `at`.
+/// Writes `worker` as a holder of `head(prompt)` at its boundary of 16 tokens, touched at `at`.
 fn placed(map: &PlacementMap, prompt: u32, worker: &str, at: Instant) {
     let a_day = Duration::from_secs(86_400);
     record_in(
@@ -1164,8 +1146,7 @@ fn placed(map: &PlacementMap, prompt: u32, worker: &str, at: Instant) {
     );
 }
 
-/// Who `map` holds for `head(prompt)` at its boundary of 16 tokens,
-/// sorted: every holder, whatever its age.
+/// Who `map` holds for `head(prompt)` at its boundary of 16 tokens, sorted, whatever their age.
 fn held(map: &PlacementMap, prompt: u32) -> Vec<String> {
     let key = (16, hash_token_head(None::<[u32; 2]>, &head(prompt)[..16]));
     let names = map.get(&key).map(|holders| {
@@ -1178,8 +1159,7 @@ fn held(map: &PlacementMap, prompt: u32) -> Vec<String> {
 
 /// A model is handed one placement map at every ask, another model another; the empty name is the
 /// unknown model's, as for a tree. A store is one lifetime and one cadence: entries differing in
-/// either are two stores, each with its sweep, and a model the document writes no entry for takes
-/// the entry's own defaults.
+/// either are two stores, each with its sweep; a model with no entry takes the entry's defaults.
 #[test]
 fn a_model_is_handed_one_placement_map() {
     let mut stated = document(1_000, 0);
@@ -1329,9 +1309,8 @@ fn the_engine_is_lent_a_single_requests_placement_map_and_no_sides() {
 }
 
 /// The owner times a model's placement map by its `index` entry in the document in force at the
-/// ask, as it sizes its trees. Behind a follow, a model whose entry stands as it stood keeps its
-/// map; a model the new document writes another lifetime for is handed the map of that entry's
-/// store.
+/// ask, as it sizes its trees: behind a follow, a model whose entry stands as it stood keeps its
+/// map, and one the new document writes another lifetime for is handed that entry's store's map.
 #[test]
 fn a_models_placement_map_is_timed_by_the_document_in_force_at_the_ask() {
     let mut start = document(128, 1);
@@ -1490,11 +1469,11 @@ fn a_store_no_sweep_bounds_is_said_to_the_host_when_its_first_map_is_lent() {
     assert_eq!(maps.placements.lock().len(), 3, "a store a timing");
 }
 
-/// A store that is let go sets its models' gauges no more: its pass ended with it. The retirement
-/// tells the host of each tree it kept, with the tree's kind, and of each placement map: a model's
-/// token tree, its string tree, another model's map, and nothing of a kind a model never had. A
-/// pair side's tree is told as its model's token tree (the host keeps a tree's size by model name),
-/// so a model with its own token tree and one per side is told of a token tree three times.
+/// A store let go sets its models' gauges no more: its pass ended with it. The retirement tells the
+/// host of each tree it kept, with the tree's kind, and of each placement map, and of nothing of a
+/// kind a model never had. A pair side's tree is told as its model's token tree (the host keeps a
+/// tree's size by model name), so a model with its own token tree and one per side is told of a
+/// token tree three times.
 #[test]
 fn a_store_that_is_let_go_is_told_to_the_host_by_tree_and_by_map() {
     let mut start = document(1_000_000, 3_600);
@@ -1530,9 +1509,9 @@ fn a_store_that_is_let_go_is_told_to_the_host_by_tree_and_by_map() {
     assert_eq!(let_go, told);
 }
 
-/// The object answers a model's index and block size as the host's indexes of cache events do: the
-/// host's own index, by its pointer, and nothing for a model the host keeps none for; where the
-/// host keeps no such indexes it answers neither.
+/// The object answers a model's index (the host's own, by its pointer) and block size as the host's
+/// indexes of cache events do: nothing for a model the host keeps none for, and neither where the
+/// host keeps no such indexes.
 #[test]
 fn the_hosts_index_and_block_size_are_read_through_the_one_object() {
     let index = Arc::new(Quiet);

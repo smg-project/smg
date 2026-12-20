@@ -439,7 +439,7 @@ impl Filter for Shown {
 
 /// A stage of a host's own that reads the stalled bit and the mask, and knows no lift, refuses a
 /// held row in every pass: the first, and the lifted one, where a doubted row reads clear. Rows the
-/// host wrote and rows it borrowed beside its lists show the stage the same.
+/// host wrote and rows it lent beside its lists show the stage the same.
 #[test]
 fn a_held_row_reads_as_vetoed_to_a_stage_in_every_pass() {
     let shown = Arc::new(Mutex::new(Vec::new()));
@@ -467,7 +467,6 @@ fn a_held_row_reads_as_vetoed_to_a_stage_in_every_pass() {
         );
         assert_eq!(order(&decision), vec![1]);
         assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
-        // Row by row: the first pass, then the lifted one.
         let passes = std::mem::take(&mut *shown.lock().expect("no reader panics"));
         assert_eq!(passes, [true, true, true, false]);
     }
@@ -507,7 +506,7 @@ fn a_mask_of_held_rows_alone_costs_no_further_pass() {
 }
 
 /// A held row that carries a doubt of its own gains nobody either: the hold stands through the
-/// tier, on a borrowed row with its leader's bit as on any other. A pool held on every row costs
+/// tier, on a lent row with its leader's bit as on any other. A pool held on every row costs
 /// its one pass whether or not a row carries the bit.
 #[test]
 fn a_held_row_that_carries_its_own_doubt_costs_no_further_pass() {

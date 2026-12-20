@@ -18,7 +18,7 @@ use ts::sampling_params::Constraint;
 
 /// Open `path` for appending, creating it if it does not exist. The file holds what requests
 /// carried, so one this creates is readable by its owner only (mode 0o600 on Unix). A file
-/// that already exists keeps its mode.
+/// that already exists keeps its mode: whoever made it chose who may read it.
 pub(crate) fn append_owner_only(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);

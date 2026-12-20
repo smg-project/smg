@@ -10,16 +10,17 @@
 //! wide gap on a scaling row indicates interference; a contending row can still read two states
 //! at low thread counts.
 //!
-//! Give the process one idle CPU per thread (`taskset -c`): scheduler sharing reads as false
-//! scaling loss. Because the workspace denies unsafe code, `pin` invokes `taskset` on
-//! `/proc/thread-self`.
+//! Give the process one CPU of an idle core per thread (`taskset -c`): SMT siblings or
+//! scheduler sharing read as false scaling loss. Because the workspace denies unsafe code,
+//! `pin` invokes `taskset` on `/proc/thread-self`.
 //!
 //! `RESULT metric=reads_scale` reports the lowest top-thread mean % linear across the three
 //! rows and the gap (`spread`) between its two runs. `--lock` serializes reads behind one mutex
-//! to verify lost scaling is reported. Without `--bench` (as under `cargo test`), smoke mode
-//! runs 64 reads per thread with no warm-up and no `RESULT`: a check that the rows run, not a
-//! measure. Spawn errors, pre-gate aborts, reader panics, non-positive/non-finite intervals,
-//! and zero-read points exit non-zero without printing `RESULT`.
+//! to verify lost scaling is reported. Without `--bench`, as under
+//! `cargo test -p kv-index --bench reads`, smoke mode runs 64 reads per thread per point with
+//! no warm-up and no `RESULT`: a check that the rows run, not a measure. Spawn errors,
+//! pre-gate aborts, reader panics, non-positive/non-finite intervals, and zero-read points
+//! exit non-zero without printing `RESULT`.
 #![expect(
     clippy::expect_used,
     reason = "a bench: a set-up step or a poisoned --lock mutex ends the run; no request runs it"
@@ -85,7 +86,7 @@ struct Args {
     /// Take one mutex around every read: the bench's check that it reports lost scaling.
     #[arg(long)]
     lock: bool,
-    /// Passed by `cargo bench`; without it each thread runs a fixed smoke count of reads.
+    /// Passed by `cargo bench`; without it each thread runs a fixed smoke count per point.
     #[arg(long, hide = true)]
     bench: bool,
 }

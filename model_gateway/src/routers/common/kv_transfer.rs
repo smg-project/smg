@@ -1,10 +1,9 @@
 //! vLLM PD KV-transfer connector handling, shared by both transports.
 //!
-//! The prefill side is tagged with connector params, the engine returns (or
-//! the router mints) the handoff params, and the decode side carries them;
-//! only a MoRI-IO WRITE decode side can also go out first, with params minted
-//! up front. The gRPC pipeline and the HTTP PD router both implement that
-//! flow; the connector vocabulary lives here so the two stay in lockstep.
+//! The prefill side is tagged with connector params, the engine returns (or the router mints)
+//! the handoff params, and the decode side carries them; only a MoRI-IO WRITE decode side can
+//! also go out first, with params minted up front. The gRPC pipeline and the HTTP PD router both
+//! implement that flow; the connector vocabulary lives here so the two stay in lockstep.
 
 use std::borrow::Cow;
 
@@ -20,17 +19,15 @@ use tracing::warn;
 
 use crate::observability::metrics::metrics_labels;
 
-/// KV-transfer params tagged onto the NIXL prefill side so the engine pins its
-/// KV blocks and returns the handoff params for the decode worker.
+/// KV-transfer params tagged onto the NIXL prefill side so the engine pins its KV blocks and
+/// returns the handoff params for the decode worker.
 pub(crate) const NIXL_PREFILL_KV_PARAMS: &str =
     r#"{"do_remote_decode":true,"do_remote_prefill":false}"#;
 
-/// PD KV-transfer behavior derived from prefill worker metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum KvConnectorMode {
     /// Mint a transfer_id, tag both sides, synthesize decode params from worker metadata;
-    /// legacy host/port injection when the servicer predates kv_engine_id reporting (or DP
-    /// runs without a pinned rank).
+    /// legacy host/port injection without a kv_engine_id (old servicer, or DP with no pinned rank).
     Mooncake {
         host: String,
         port: u32,
@@ -42,10 +39,10 @@ pub(crate) enum KvConnectorMode {
     /// the validated handoff to decode, or, dispatched concurrently, tag decode with the
     /// prefill peer ([`moriio_decode_params`]).
     MoriIo,
-    /// A connector whose sides meet in a store the deployment shares (Mooncake store,
-    /// shared-storage, FlexKV, 3FS; see [`KvTransferProfile::Store`]): the decode engine reads
-    /// the prefill's blocks back by prefix hash, so the gateway mints nothing and tags neither
-    /// side. Params the engine does return are relayed, for a store with a handoff of its own.
+    /// A connector whose sides meet in a store the deployment shares
+    /// ([`KvTransferProfile::Store`]): the decode engine reads the prefill's blocks back by
+    /// prefix hash, so the gateway mints nothing and tags neither side. Params the engine does
+    /// return are relayed, for a store with a handoff of its own.
     Store,
     /// Unknown or absent connector: relay returned params opportunistically.
     Passthrough,
@@ -85,9 +82,8 @@ pub(crate) fn kv_connector_mode(
     }
 }
 
-/// Worker labels carrying a MoRI-IO engine's side channel. HTTP vLLM workers
-/// report none of this, so the operator sets them at registration to match
-/// the engine's `kv_connector_extra_config`.
+/// Worker labels carrying a MoRI-IO engine's side channel. HTTP vLLM workers report none, so the
+/// operator sets them at registration to match the engine's `kv_connector_extra_config`.
 pub(crate) const MORIIO_HOST_LABEL: &str = "moriio_host";
 pub(crate) const MORIIO_HANDSHAKE_PORT_LABEL: &str = "moriio_handshake_port";
 pub(crate) const MORIIO_NOTIFY_PORT_LABEL: &str = "moriio_notify_port";
@@ -125,13 +121,13 @@ pub(crate) struct MoriIoEndpoint {
     pub(crate) host: String,
     pub(crate) handshake_port: u16,
     pub(crate) notify_port: u16,
-    /// From the `tp_size` label. Unset means the peer's TP is unknown, which
-    /// the connector treats as equal to its own.
+    /// From the `tp_size` label. Unset means the peer's TP is unknown, which the connector
+    /// treats as equal to its own.
     pub(crate) tp_size: Option<usize>,
     /// From the worker's `dp_size` or the `dp_size` label, 1 when unset.
     pub(crate) dp_size: usize,
-    /// Send the WRITE sides at once. Opt-in: a decode request aborted before
-    /// the prefill pushes leaves its blocks allocated in the vLLM connector.
+    /// Send the WRITE sides at once. Opt-in: a decode request aborted before the prefill
+    /// pushes leaves its blocks allocated in the vLLM connector.
     pub(crate) concurrent_write: bool,
 }
 
@@ -225,13 +221,12 @@ pub(crate) fn moriio_endpoint(worker: &dyn Worker) -> Result<MoriIoEndpoint, Str
     })
 }
 
-/// The header by which vLLM's API server sends a request to one data-parallel
-/// engine core.
+/// The header by which vLLM's API server sends a request to one data-parallel engine core.
 pub(crate) const DATA_PARALLEL_RANK_HEADER: &str = "x-data-parallel-rank";
 
-/// Why one data-parallel rank cannot serve both sides. A WRITE decode engine
-/// notifies the prefill only from the rank the prefill ran on, so both sides
-/// go to the same rank, which both engines must have.
+/// Why one data-parallel rank cannot serve both sides. A WRITE decode engine notifies the
+/// prefill only from the rank the prefill ran on, so both sides go to the same rank, which both
+/// engines must have.
 pub(crate) fn moriio_dp_mismatch_error(
     prefill: &MoriIoEndpoint,
     decode: &MoriIoEndpoint,
@@ -245,11 +240,10 @@ pub(crate) fn moriio_dp_mismatch_error(
     })
 }
 
-/// Prefill-side params for MoRI-IO. `remote_tp_size` is the decode's TP (the
-/// connector reads it as the peer's), sent only when labeled; the prefill
-/// engine returns its own as `tp_size` in the handoff. `dp_rank` is the
-/// data-parallel rank both sides are pinned to. WRITE also names the decode's
-/// side channel: the producer pushes KV before the decode side exists.
+/// Prefill-side params for MoRI-IO. `remote_tp_size` is the decode's TP (the connector reads it
+/// as the peer's), sent only when labeled; the prefill engine returns its own as `tp_size` in
+/// the handoff. `dp_rank` is the data-parallel rank both sides are pinned to. WRITE also names
+/// the decode's side channel: the producer pushes KV before the decode side exists.
 pub(crate) fn moriio_prefill_params(
     transfer_id: &str,
     decode: &MoriIoEndpoint,
@@ -277,10 +271,9 @@ pub(crate) fn moriio_prefill_params(
     params.to_string()
 }
 
-/// Decode-side params for MoRI-IO WRITE, minted up front so both sides can go
-/// out at once: the decode engine allocates its blocks and tells the prefill
-/// engine where to push them, through the side channel of the prefill's
-/// `dp_rank`.
+/// Decode-side params for MoRI-IO WRITE, minted up front so both sides can go out at once: the
+/// decode engine allocates its blocks and tells the prefill engine where to push them, through
+/// the side channel of the prefill's `dp_rank`.
 pub(crate) fn moriio_decode_params(
     transfer_id: &str,
     prefill: &MoriIoEndpoint,
@@ -390,8 +383,8 @@ pub(crate) fn validate_moriio_handoff(
             return Err(format!("handoff is missing {key}"));
         }
     }
-    // The decode engine's connector parses these in its scheduler step, where
-    // a value of the wrong shape raises instead of failing one request.
+    // The decode engine's connector parses these in its scheduler step, where a value of the
+    // wrong shape raises instead of failing one request.
     let malformed = |key: &str| format!("handoff {key} is malformed: {}", params[key]);
     if !params["remote_engine_id"]
         .as_str()
@@ -413,9 +406,8 @@ pub(crate) fn validate_moriio_handoff(
             return Err(malformed(key));
         }
     }
-    // The connector uses some of these without converting them (a string
-    // `remote_dp_rank` never equals the engine's own rank), and the producer
-    // reports them as integers.
+    // The connector uses some of these unconverted (a string `remote_dp_rank` never equals the
+    // engine's own rank), and the producer reports them as integers.
     for key in [
         "remote_dp_size",
         "remote_dp_size_local",
@@ -430,8 +422,8 @@ pub(crate) fn validate_moriio_handoff(
             return Err(malformed(key));
         }
     }
-    // A WRITE decode engine notifies the prefill only when it runs on the
-    // rank the handoff names, and the decode side goes to the pinned rank.
+    // A WRITE decode engine notifies the prefill only when it runs on the rank the handoff
+    // names, and the decode side goes to the pinned rank.
     if let Some(rank) = dp_rank {
         let named = params.get("remote_dp_rank").and_then(Value::as_u64);
         if named.and_then(|n| usize::try_from(n).ok()) != Some(rank) {
@@ -444,8 +436,8 @@ pub(crate) fn validate_moriio_handoff(
     Ok(())
 }
 
-/// Block ids as a MoRI-IO producer reports them: one list per KV cache group,
-/// which the decode engine pairs with its own groups, and at least one block.
+/// Block ids as a MoRI-IO producer reports them: one list per KV cache group, which the decode
+/// engine pairs with its own groups, and at least one block.
 fn is_block_id_list(value: &Value) -> bool {
     let Some(groups) = value.as_array() else {
         return false;
@@ -463,8 +455,7 @@ fn is_block_id_list(value: &Value) -> bool {
     blocks > 0
 }
 
-/// A side-channel port in a handoff: the engine reports its configured port
-/// as a string or a number.
+/// A side-channel port in a handoff: the engine reports it as a string or a number.
 fn handoff_port(value: &Value) -> Option<u16> {
     let port = match value {
         Value::String(port) => port.trim().parse::<u16>().ok(),
@@ -475,7 +466,8 @@ fn handoff_port(value: &Value) -> Option<u16> {
 }
 
 /// Why a valid handoff from `prefill` does not match the side channel a concurrent decode
-/// side was sent to notify: that decode engine then waits for a push that never comes.
+/// side was sent to notify: that decode engine then waits for a push that never comes. The
+/// engine reports its configured base ports.
 pub(crate) fn moriio_side_channel_error(
     handoff: &RawValue,
     prefill: &MoriIoEndpoint,
@@ -502,9 +494,9 @@ pub(crate) fn moriio_side_channel_error(
     ))
 }
 
-/// Connector id of the engine core serving the prefill side. With DP the cores
-/// suffix the configured id as `{base}_dp{rank}`, so minting needs a pinned
-/// rank; unpinned DP>1 yields None (no mint — decode recomputes locally).
+/// Connector id of the engine core serving the prefill side. With DP the cores suffix the
+/// configured id as `{base}_dp{rank}`, so minting needs a pinned rank; unpinned DP>1 yields None
+/// (no mint: decode recomputes locally).
 fn effective_kv_engine_id(
     base: Option<&str>,
     dp_size: Option<usize>,
@@ -518,9 +510,9 @@ fn effective_kv_engine_id(
     }
 }
 
-/// The connector mode for a PD pair, read off the prefill worker's metadata.
-/// Discovered dp_size matters for a worker that is not a rank worker too:
-/// a DP>1 engine behind an unexpanded worker must not be minted for.
+/// The connector mode for a PD pair, read off the prefill worker's metadata. Discovered dp_size
+/// matters for a worker that is not a rank worker too: a DP>1 engine behind an unexpanded worker
+/// must not be minted for.
 pub(crate) fn connector_mode_for_worker(worker: &dyn Worker) -> KvConnectorMode {
     let meta = worker.metadata();
     let engine_id = worker_kv_engine_id(worker).unwrap_or_else(|dp_label| {
@@ -558,9 +550,9 @@ fn worker_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, Option<&St
     ))
 }
 
-/// Whether a handoff to `worker` is minted a KV engine id, read as
-/// [`connector_mode_for_worker`] does but without its warning: for selection's per-candidate
-/// probes, where the dispatch's own read reports a bad label once.
+/// Whether a handoff to `worker` is minted a KV engine id, read as [`connector_mode_for_worker`]
+/// does but without its warning: for selection's per-candidate probes, where the dispatch's own
+/// read reports a bad label once.
 pub(crate) fn mints_kv_engine_id(worker: &dyn Worker) -> bool {
     matches!(worker_kv_engine_id(worker), Ok(Some(_)))
 }
