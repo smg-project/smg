@@ -92,6 +92,34 @@ fn a_hold_counts_the_requests_routing_key() {
     assert_eq!((worker.load(), worker.routing_key_load()), (0, 0));
 }
 
+#[test]
+fn gateway_and_placed_workers_forward_default_provider() {
+    use openai_protocol::worker::WorkerSpec;
+
+    let mut declared_spec = WorkerSpec::new("http://proxy.internal:8000");
+    declared_spec.provider = Some(ProviderType::Anthropic);
+    let declared: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(declared_spec).build());
+    assert_eq!(
+        GatewayWorker::handle(Arc::clone(&declared)).default_provider(),
+        Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        GatewayWorker::placed(&Placed::from(Arc::clone(&declared)), None).default_provider(),
+        Some(&ProviderType::Anthropic)
+    );
+
+    let plain: Arc<dyn Worker> =
+        Arc::new(BasicWorkerBuilder::new("http://proxy.internal:8000").build());
+    assert_eq!(
+        GatewayWorker::handle(Arc::clone(&plain)).default_provider(),
+        None
+    );
+    assert_eq!(
+        GatewayWorker::placed(&Placed::from(Arc::clone(&plain)), None).default_provider(),
+        None
+    );
+}
+
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn external_router_fails_closed_when_inference_pool_scope_is_present() {

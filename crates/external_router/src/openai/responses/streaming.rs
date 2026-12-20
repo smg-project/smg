@@ -48,7 +48,6 @@ use crate::{
     error,
     header_utils::{
         extract_forwardable_request_headers, insert_routed_worker_id, preserve_response_headers,
-        ApiProvider,
     },
     mcp_utils::DEFAULT_MAX_ITERATIONS,
     metrics::Metrics,
@@ -61,6 +60,7 @@ use crate::{
             skip_streaming_tool_calls, StreamAction, StreamingToolHandler, ToolLoopState,
             NOT_EXECUTED_AT_STREAM_BREAK, NOT_EXECUTED_AT_TOOL_CALL_LIMIT, TOOL_CALL_LIMIT_REASON,
         },
+        router::resolve_api_provider,
     },
     persistence_utils::persist_conversation_items_owned,
     sse::{sse_channel, SseEncoder, SseSender},
@@ -619,7 +619,7 @@ pub(super) async fn handle_simple_streaming_passthrough(
     req: StreamingRequest,
 ) -> Response {
     let mut request_builder = client.post(&req.url).json(&req.payload);
-    let provider = ApiProvider::from_url(&req.url);
+    let provider = resolve_api_provider(worker.as_ref(), &req.url);
     let auth_header = provider.extract_auth_header(headers, worker.api_key());
     request_builder = provider.apply_headers(request_builder, auth_header.as_ref());
 
@@ -1132,7 +1132,7 @@ pub(super) fn handle_streaming_with_tool_interception(
             session: Some(&session),
             mcp_format_registry: Some(&format_registry),
         };
-        let provider = ApiProvider::from_url(&url_clone);
+        let provider = resolve_api_provider(worker.as_ref(), &url_clone);
         let auth_header = provider.extract_auth_header(headers_opt.as_ref(), worker.api_key());
 
         let mut read_ahead_full_logged = false;

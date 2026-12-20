@@ -16,11 +16,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::{
     context::{ComponentRefs, RequestContext, WorkerSelection},
     provider::ProviderRegistry,
-    router::resolve_provider,
+    router::{resolve_api_provider, resolve_provider},
 };
 use crate::{
     error,
-    header_utils::{apply_provider_headers, extract_auth_header},
+    header_utils::ApiProvider,
     known,
     metrics::{
         bool_to_static_str, error_reason_for_refused_selection, error_reason_from_status,
@@ -45,13 +45,12 @@ async fn send_attempt(
     client: &reqwest::Client,
     url: &str,
     payload: &serde_json::Value,
-    headers: Option<&HeaderMap>,
-    worker_api_key: Option<&String>,
+    api_provider: ApiProvider,
+    auth_header: Option<&HeaderValue>,
     streaming: bool,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let mut req = client.post(url).json(payload);
-    let auth_header = extract_auth_header(headers, worker_api_key);
-    req = apply_provider_headers(req, url, auth_header.as_ref());
+    req = api_provider.apply_headers(req, auth_header);
     if streaming {
         req = req.header("Accept", "text/event-stream");
     }
@@ -215,8 +214,8 @@ pub(super) async fn route_chat(
     let url = format!("{}/v1/chat/completions", worker.url());
 
     let payload_json = Arc::new(payload);
-    let headers_cloned = Arc::new(ctx.headers().cloned());
-    let worker_api_key = Arc::new(worker.api_key().cloned());
+    let api_provider = resolve_api_provider(worker.as_ref(), &url);
+    let auth_header = api_provider.extract_auth_header(ctx.headers(), worker.api_key());
     let is_streaming = ctx.is_streaming();
     let model_name: Arc<str> = Arc::from(model);
 
@@ -227,8 +226,7 @@ pub(super) async fn route_chat(
             let client = worker.http_client();
             let url = url.clone();
             let payload = Arc::clone(&payload_json);
-            let headers = Arc::clone(&headers_cloned);
-            let worker_api_key = Arc::clone(&worker_api_key);
+            let auth_header = auth_header.clone();
             let worker = Arc::clone(&worker);
             let model_name = Arc::clone(&model_name);
 
@@ -237,8 +235,8 @@ pub(super) async fn route_chat(
                     &client,
                     &url,
                     &payload,
-                    (*headers).as_ref(),
-                    (*worker_api_key).as_ref(),
+                    api_provider,
+                    auth_header.as_ref(),
                     is_streaming,
                 )
                 .await;

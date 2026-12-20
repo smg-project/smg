@@ -16,7 +16,7 @@ use crate::{
     header_utils::ApiProvider,
     mcp_utils::{prepare_hosted_dispatch_args, DEFAULT_MAX_ITERATIONS},
     metrics::{metrics_labels, Metrics},
-    openai::responses::utils,
+    openai::{responses::utils, router::resolve_api_provider},
     openai_bridge,
     openai_bridge::{
         extract_embedded_openai_responses, mcp_response_item_id, FormatRegistry, ResponseFormat,
@@ -1039,7 +1039,7 @@ pub(crate) async fn execute_tool_loop(
         "Starting tool loop: max_tool_calls={:?}, max_iterations={}",
         max_tool_calls, DEFAULT_MAX_ITERATIONS
     );
-    let provider = ApiProvider::from_url(url);
+    let provider = resolve_api_provider(worker, url);
     let auth_header = provider.extract_auth_header(headers, worker.api_key());
 
     loop {

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use openai_protocol::responses::ResponsesRequest;
+use openai_protocol::{responses::ResponsesRequest, worker::ProviderType};
 use serde_json::json;
 use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage, ResponseId,
@@ -18,7 +18,8 @@ use crate::{
     },
     tenant::{RouteRequestMeta, TenantKey},
     test_support::{
-        answering, text_of, RefusedAddress, StubWorker, CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
+        answering, http_client, http_client_resolving, recording_upstream, text_of, RefusedAddress,
+        StubWorker, CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
     },
 };
 
@@ -182,4 +183,96 @@ async fn an_answer_that_is_no_json_is_answered_without_the_workers_address() {
     let body = text_of(response).await;
     assert!(body.contains("Failed to parse upstream response"), "{body}");
     assert!(!body.contains(&addr.to_string()), "{body}");
+}
+
+#[tokio::test]
+async fn non_streaming_response_uses_default_provider_override_and_falls_back_to_url() {
+    const RESPONSE_JSON: &str =
+        r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[]}"#;
+    let (addr, recorded, server) = recording_upstream("application/json", RESPONSE_JSON).await;
+    let proxy_base = format!("http://{addr}");
+    let vendor_base = format!("http://api.anthropic.com:{}", addr.port());
+
+    let cases = [
+        (
+            proxy_base.as_str(),
+            http_client(),
+            Some(ProviderType::Anthropic),
+            "proxy-key",
+            Some("proxy-key"),
+            Some("2023-06-01"),
+            None,
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            Some(ProviderType::OpenAI),
+            "openai-key",
+            None,
+            None,
+            Some("Bearer openai-key"),
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            None,
+            "fallback-key",
+            Some("fallback-key"),
+            Some("2023-06-01"),
+            None,
+        ),
+        (
+            proxy_base.as_str(),
+            http_client(),
+            None,
+            "generic-key",
+            None,
+            None,
+            Some("Bearer generic-key"),
+        ),
+    ];
+
+    for (base, client, provider, key, want_x_api_key, want_version, want_auth) in cases {
+        let request: ResponsesRequest =
+            serde_json::from_value(json!({"model": "m", "input": "hi"})).expect("a request");
+        let mut ctx = RequestContext::for_responses(
+            Arc::new(request),
+            None,
+            Some("m".to_string()),
+            ComponentRefs::None,
+        );
+        ctx.state.worker = Some(WorkerSelection {
+            worker: StubWorker::with_provider(base, client, Some(key), provider.clone()),
+            provider: Arc::new(OpenAIProvider),
+        });
+        ctx.state.payload = Some(PayloadState {
+            json: json!({}),
+            url: format!("{base}/v1/responses"),
+        });
+
+        let response = handle_non_streaming_response(ctx).await;
+        assert_eq!(response.status(), StatusCode::OK, "{base} {provider:?}");
+        let sent = recorded
+            .lock()
+            .expect("recorder")
+            .pop()
+            .expect("recorded headers");
+        assert_eq!(
+            sent.get("x-api-key").and_then(|v| v.to_str().ok()),
+            want_x_api_key,
+            "{base} {provider:?}"
+        );
+        assert_eq!(
+            sent.get("anthropic-version").and_then(|v| v.to_str().ok()),
+            want_version,
+            "{base} {provider:?}"
+        );
+        assert_eq!(
+            sent.get("authorization").and_then(|v| v.to_str().ok()),
+            want_auth,
+            "{base} {provider:?}"
+        );
+    }
+
+    server.abort();
 }
