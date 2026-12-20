@@ -7582,7 +7582,7 @@ mod tests {
 
     #[test]
     fn scheduler_invariants_hold_across_roomy_and_pressured_workloads() {
-        // prefill_first + !reserve_full_isl with max_running > 1 livelocks; left out for a fix.
+        // prefill_first + !reserve_full_isl with max_running > 1 is covered after #13568.
         let tiny = base_params(4, 20, 5, 4);
         let t = (10, 10, 600);
         let configs = [
@@ -7600,6 +7600,16 @@ mod tests {
                 "tiny_prefill_first",
                 EngineParams {
                     prefill_first: true,
+                    ..tiny.clone()
+                },
+                t,
+            ),
+            (
+                "tiny_prefill_first_no_reserve",
+                EngineParams {
+                    prefill_first: true,
+                    reserve_full_isl: false,
+                    max_batched_tokens: 3,
                     ..tiny.clone()
                 },
                 t,
@@ -7644,9 +7654,17 @@ mod tests {
 
     #[test]
     fn scheduler_invariants_hold_for_lone_oversized_requests_and_single_slot() {
-        // Multi-slot oversized + prefix_cache drops evicted blocks when fits() sees allocated > cap.
+        // Multi-slot oversized + prefix_cache is covered after #13566.
         let tiny = base_params(4, 8, 5, 4);
         let configs = [
+            ("oversized_cache", tiny.clone()),
+            (
+                "oversized_cache_no_isl",
+                EngineParams {
+                    reserve_full_isl: false,
+                    ..tiny.clone()
+                },
+            ),
             (
                 "single_slot",
                 EngineParams {
