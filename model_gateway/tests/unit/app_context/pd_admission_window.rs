@@ -562,3 +562,144 @@ fn remote_follower_with_pd_admission_disabled_publishes_zero_and_never_warns() {
         });
     });
 }
+
+#[test]
+fn remote_follower_warns_again_for_new_controller_incarnation_at_same_url() {
+    const D_REINC: &str = "grpc://127.0.0.1:19131";
+
+    let logs = every_line();
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let mut controller = Controller::bind(controller_config())
+                .await
+                .expect("controller binds");
+            controller
+                .identity_as_told("gateway")
+                .expect("gateway listener");
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("gateway scope");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                holder
+                    .upsert(
+                        &store,
+                        decode_facts(D_REINC, WireModes::GRPC, None),
+                        Registrant::Control,
+                    )
+                    .expect("incarnation 1 row");
+
+                let config = RouterConfig {
+                    grand_central: true,
+                    grand_central_address: Some(address.to_string()),
+                    ..RouterConfig::default()
+                };
+                let app = AppContext::from_config(config, 60, None, None)
+                    .await
+                    .expect("follower gateway starts");
+
+                until("incarnation 1 reaches follower", || {
+                    app.worker_follower
+                        .as_ref()
+                        .is_some_and(|follower| follower.has_first_snapshot())
+                        && app.worker_registry.get_by_url(D_REINC).is_some()
+                })
+                .await;
+                let first = app
+                    .worker_registry
+                    .get_by_url(D_REINC)
+                    .expect("incarnation 1 standing");
+                assert_eq!(
+                    window_gauge(&render_worker_series(series), D_REINC),
+                    Some(0.0)
+                );
+
+                let mut second_facts = decode_facts(D_REINC, WireModes::GRPC, None);
+                second_facts.incarnation = 2;
+                let second_id = holder
+                    .upsert(&store, second_facts, Registrant::Control)
+                    .expect("incarnation 2 replacement")
+                    .id();
+                until("incarnation 2 replaces incarnation 1 at same URL", || {
+                    app.worker_registry
+                        .get_by_url(D_REINC)
+                        .is_some_and(|current| !Arc::ptr_eq(&current, &first))
+                })
+                .await;
+                assert_eq!(
+                    window_gauge(&render_worker_series(series), D_REINC),
+                    Some(0.0)
+                );
+
+                let second_rev = holder.read_row(second_id).expect("incarnation 2").revision;
+                holder
+                    .patch(
+                        &store,
+                        second_id,
+                        WorkerPatch {
+                            labels: Some(BTreeMap::from([(
+                                "tier".to_owned(),
+                                "silver".to_owned(),
+                            )])),
+                            ..WorkerPatch::default()
+                        },
+                        second_rev,
+                    )
+                    .expect("in-place relabel on incarnation 2");
+                until("in-place relabel reaches follower", || {
+                    app.worker_registry
+                        .get_by_url(D_REINC)
+                        .and_then(|w| w.metadata().spec.labels.get("tier").cloned())
+                        .as_deref()
+                        == Some("silver")
+                })
+                .await;
+
+                logs.assert(|lines: &[&str]| {
+                    let warns = lines
+                        .iter()
+                        .filter(|line| {
+                            line.contains("PD admission is off for this decode worker")
+                                && line.contains(D_REINC)
+                        })
+                        .count();
+                    if warns == 2 {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "expected 2 warnings (one per controller incarnation, none for relabel), got {warns}"
+                        ))
+                    }
+                });
+
+                app.worker_follower
+                    .as_ref()
+                    .expect("follower present")
+                    .stop()
+                    .await;
+                stop.send(()).expect("controller still serves");
+            };
+
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("controller stops cleanly");
+        });
+    });
+}

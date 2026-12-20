@@ -20,6 +20,8 @@ use crate::{identity::basic::Worker, metrics::intern_model_label};
 pub const KV_EVENT_LAG_SECONDS: &str = "smg_kv_event_lag_seconds";
 /// `smg_kv_event_apply_seconds`, named for the exporter's bucket list.
 pub const KV_EVENT_APPLY_SECONDS: &str = "smg_kv_event_apply_seconds";
+/// `smg_pd_admission_window`, shared by gateway writers and registry role-change cleanup.
+pub const PD_ADMISSION_WINDOW: &str = "smg_pd_admission_window";
 
 // Interned strings are never freed; only intern low-cardinality, server-controlled
 // labels (model IDs, worker URLs, normalized paths), never user-controlled input.
@@ -1610,6 +1612,30 @@ impl Metrics {
         }
         handles::worker_set_changed();
         STRING_INTERNER.remove(worker_url);
+    }
+
+    /// Drops `smg_pd_admission_window` from the per-worker series store, or resets it to zero on a
+    /// plain recorder when `worker` had a positive gRPC-pipeline window.
+    pub(crate) fn clear_pd_admission_window(worker: &dyn Worker) {
+        Self::clear_pd_admission_window_with(worker, series::installed().map(Arc::as_ref));
+    }
+
+    /// Resets `smg_pd_admission_window` on removal only when no per-worker series store is
+    /// installed (`remove_worker_metrics` already retires the series when one is).
+    pub(crate) fn clear_pd_admission_window_on_plain_recorder(worker: &dyn Worker) {
+        if series::installed().is_none() {
+            Self::clear_pd_admission_window_with(worker, None);
+        }
+    }
+
+    fn clear_pd_admission_window_with(worker: &dyn Worker, store: Option<&series::WorkerSeries>) {
+        if let Some(store) = store {
+            store.remove_gauge(PD_ADMISSION_WINDOW, worker.url());
+        } else if worker.connection_mode().uses_grpc_pipeline()
+            && worker.max_running_requests().is_some()
+        {
+            gauge!(PD_ADMISSION_WINDOW, "worker" => worker.url().to_owned()).set(0.0);
+        }
     }
 
     /// Callers pass an existing `Arc<str>` URL label so clearing never re-interns a removed

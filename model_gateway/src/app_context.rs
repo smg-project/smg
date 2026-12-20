@@ -1242,10 +1242,11 @@ impl AppContextBuilder {
             )?;
             let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
             let followed_windows =
-                pd_admission::FollowedDecodeWindows::new(config.disable_pd_admission);
+                pd_admission::FollowedDecodeWindows::new(registry, config.disable_pd_admission);
             let followed_registry = Arc::clone(registry);
+            let followed_objects = Arc::clone(&objects);
             let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), move || {
-                followed_windows.sync(&followed_registry);
+                followed_windows.drain(&followed_registry, &followed_objects);
             });
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);

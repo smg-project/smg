@@ -1032,6 +1032,59 @@ fn an_applied_batch_renders_as_its_separate_records() {
 }
 
 #[test]
+fn clear_pd_admission_window_removes_from_series_and_resets_on_plain_recorder() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        test_support::no_health_check,
+    };
+
+    let grpc_decode = <BasicWorkerBuilder>::new("grpc://pd-clear:9001")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .label("max_running_requests", "64")
+        .health_config(no_health_check())
+        .build();
+    let http_decode = <BasicWorkerBuilder>::new("http://pd-clear:9002")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Http)
+        .label("max_running_requests", "16")
+        .health_config(no_health_check())
+        .build();
+
+    let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
+    let series_recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(&workers),
+    );
+    metrics::with_local_recorder(&series_recorder, || {
+        gauge!(PD_ADMISSION_WINDOW, "worker" => grpc_decode.url().to_owned()).set(64.0);
+        Metrics::clear_pd_admission_window_with(&grpc_decode, Some(&workers));
+        let mut rendered = String::new();
+        workers.render_into(&mut rendered);
+        assert!(!rendered.contains(PD_ADMISSION_WINDOW), "{rendered}");
+    });
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        gauge!(PD_ADMISSION_WINDOW, "worker" => grpc_decode.url().to_owned()).set(64.0);
+        Metrics::clear_pd_admission_window_with(&grpc_decode, None);
+        Metrics::clear_pd_admission_window_with(&http_decode, None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        rendered.contains("smg_pd_admission_window{worker=\"grpc://pd-clear:9001\"} 0"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("http://pd-clear:9002"), "{rendered}");
+}
+
+#[test]
 fn kept_kv_event_handles_follow_the_workers_registrations() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
     let recorder = WorkerSeriesRecorder::new(

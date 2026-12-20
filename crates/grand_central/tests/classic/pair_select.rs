@@ -722,6 +722,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "power_of_two:least_requests",
       "decode_policy": "random",
       "shed": false,
+      "wire": "grpc",
       "prefills": [
         {"in_flight": 4, "state": "over", "transport": "a"},
         {"in_flight": 2, "state": "over", "transport": "b"}

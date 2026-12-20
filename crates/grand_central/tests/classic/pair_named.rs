@@ -465,6 +465,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "consistent_hashing",
       "decode_policy": "consistent_hashing",
       "shed": false,
+      "wire": "grpc",
       "target": "0",
       "prefills": [
         {"in_flight": 0, "state": "free", "transport": null},
@@ -591,6 +592,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "consistent_hashing",
       "decode_policy": "power_of_two:least_requests",
       "shed": false,
+      "wire": "grpc",
       "target": "1",
       "prefills": [
         {"in_flight": 0, "state": "free", "transport": null},
@@ -705,6 +707,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "power_of_two:least_requests",
       "decode_policy": "consistent_hashing",
       "shed": false,
+      "wire": "grpc",
       "target": "0",
       "prefills": [
         {"in_flight": 1, "state": "free", "transport": null},

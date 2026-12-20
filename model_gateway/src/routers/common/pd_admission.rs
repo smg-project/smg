@@ -2,29 +2,36 @@
 //! bootstrap deadlines do not race a queue the gateway created.
 
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Weak,
+        Arc,
     },
     time::Duration,
 };
 
 use axum::response::Response;
 use parking_lot::Mutex;
+use smg_grand_central::{engine::WorkerId as RowId, worker_host::Objects};
 use smg_worker::{
     identity::basic::{PdTry, Worker, WorkerType},
-    registry::WorkerId,
+    registry::{event::WorkerEvent, WorkerId},
 };
 use tokio::{
-    sync::{watch, Notify},
+    sync::{
+        broadcast::{self, error::TryRecvError},
+        watch, Notify,
+    },
     time::Instant,
 };
 use tracing::{debug, warn};
 
 use crate::{
     observability::metrics::Metrics,
-    routers::common::{overload, snapshot::WorkerRegistry},
+    routers::common::{
+        overload,
+        snapshot::{ModelWorkerSnapshot, WorkerRegistry},
+    },
 };
 
 /// Well under the engines' bootstrap deadline (120 s on one engine), so a request that waits still
@@ -71,12 +78,18 @@ pub(crate) fn is_disabled() -> bool {
     PD_ADMISSION_DISABLED.load(Ordering::Relaxed)
 }
 
+fn accepts_admission(worker: &dyn Worker, disabled: bool) -> bool {
+    !disabled && worker.connection_mode().uses_grpc_pipeline()
+}
+
+fn window_under(worker: &dyn Worker, disabled: bool) -> Option<u16> {
+    accepts_admission(worker, disabled)
+        .then(|| worker.max_running_requests())
+        .flatten()
+}
+
 pub(crate) fn admission_window(worker: &dyn Worker) -> Option<u16> {
-    if is_disabled() || !worker.connection_mode().uses_grpc_pipeline() {
-        None
-    } else {
-        worker.max_running_requests()
-    }
+    window_under(worker, is_disabled())
 }
 
 fn window_now(worker: &dyn Worker, last: usize) -> usize {
@@ -371,7 +384,7 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
             worker = worker.redacted_url(),
             window, "PD admission bounds dispatch to this decode worker by its running window"
         ),
-        None if is_disabled() || !worker.connection_mode().uses_grpc_pipeline() => {}
+        None if !accepts_admission(worker, is_disabled()) => {}
         None => warn!(
             worker = worker.redacted_url(),
             "PD admission is off for this decode worker until a load record states its running \
@@ -386,8 +399,6 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
 pub(crate) fn follow_rebuilt_decode_window(worker: &dyn Worker) {
     if matches!(worker.worker_type(), WorkerType::Decode) {
         publish_decode_window(worker);
-    } else {
-        Metrics::remove_pd_admission_window(worker.url());
     }
 }
 
@@ -396,9 +407,7 @@ fn publish_decode_window(worker: &dyn Worker) -> Option<u16> {
     let moves = worker.running_window_moves();
     let window = admission_window(worker);
     Metrics::set_pd_admission_window(worker.url(), window);
-    if let Some(moves) =
-        moves.filter(|_| !is_disabled() && worker.connection_mode().uses_grpc_pipeline())
-    {
+    if let Some(moves) = moves.filter(|_| accepts_admission(worker, is_disabled())) {
         publish_window_moves(worker.url(), moves);
     }
     window
@@ -418,98 +427,101 @@ fn publish_window_moves(url: &str, mut moves: watch::Receiver<u16>) {
     });
 }
 
-struct PublishedDecode {
-    worker_id: WorkerId,
-    worker: Weak<dyn Worker>,
-    window: Option<u16>,
-    warned: bool,
-}
-
-/// Keeps `smg_pd_admission_window` and the unbounded-decode warning in sync with a remote
-/// controller's followed worker list.
+/// Publishes `smg_pd_admission_window` and the one-time unbounded warning for remote
+/// controller-followed decode workers from registry events, retaining only warned row IDs.
 pub(crate) struct FollowedDecodeWindows {
     disabled: bool,
-    published: Mutex<HashMap<String, PublishedDecode>>,
+    events: Mutex<broadcast::Receiver<WorkerEvent>>,
+    warned_rows: Mutex<HashSet<RowId>>,
 }
 
 impl FollowedDecodeWindows {
-    pub(crate) fn new(disabled: bool) -> Self {
+    pub(crate) fn new(registry: &WorkerRegistry, disabled: bool) -> Self {
         Self {
             disabled,
-            published: Mutex::new(HashMap::new()),
+            events: Mutex::new(registry.subscribe_events()),
+            warned_rows: Mutex::new(HashSet::new()),
         }
     }
 
-    pub(crate) fn sync(&self, registry: &WorkerRegistry) {
-        let mut published = self.published.lock();
-        let mut previous = std::mem::take(&mut *published);
-        let mut next = HashMap::with_capacity(previous.len());
-        for worker in registry.get_decode_workers().iter() {
-            let url = worker.url();
-            let Some(worker_id) = registry.get_id_by_url(url) else {
-                continue;
-            };
-            let grpc_pipeline = worker.connection_mode().uses_grpc_pipeline();
-            let window = if self.disabled || !grpc_pipeline {
-                None
-            } else {
-                worker.max_running_requests()
-            };
-            let (key, prev) = match previous.remove_entry(url) {
-                Some((key, entry))
-                    if entry.worker_id == worker_id
-                        && entry.window == window
-                        && entry
-                            .worker
-                            .upgrade()
-                            .is_some_and(|standing| Arc::ptr_eq(&standing, worker)) =>
-                {
-                    next.insert(key, entry);
-                    continue;
+    pub(crate) fn drain(&self, registry: &WorkerRegistry, objects: &Objects<ModelWorkerSnapshot>) {
+        let mut events = self.events.lock();
+        let mut lagged = false;
+        let mut pruned = false;
+        loop {
+            match events.try_recv() {
+                Ok(WorkerEvent::Registered { worker_id, worker }) => {
+                    self.publish_if_standing(objects, &worker_id, &worker);
                 }
-                Some((key, entry)) => (key, Some(entry)),
-                None => (url.to_owned(), None),
-            };
-            Metrics::set_pd_admission_window(url, window);
-            let already_warned = prev
-                .as_ref()
-                .is_some_and(|entry| entry.worker_id == worker_id && entry.warned);
-            let warned = match window {
-                Some(window) => {
-                    debug!(
-                        worker = worker.redacted_url(),
-                        window,
-                        "PD admission bounds dispatch to this decode worker by its running window"
-                    );
-                    already_warned
-                }
-                None if self.disabled || !grpc_pipeline || already_warned => already_warned,
-                None => {
-                    warn!(
-                        worker = worker.redacted_url(),
-                        "PD admission is off for this decode worker on a controller-following \
-                         gateway (it has no `max_num_seqs` or `max_running_requests` label on \
-                         its controller row, and following gateways do not poll engine loads): \
-                         until a window label is set, a burst wider than its scheduler runs at \
-                         once queues at the engine, not at the gateway"
-                    );
-                    true
-                }
-            };
-            next.insert(
-                key,
-                PublishedDecode {
+                Ok(WorkerEvent::Replaced {
                     worker_id,
-                    worker: Arc::downgrade(worker),
-                    window,
-                    warned,
-                },
-            );
+                    old,
+                    new,
+                }) => {
+                    if matches!(old.worker_type(), WorkerType::Decode) {
+                        pruned = true;
+                    }
+                    self.publish_if_standing(objects, &worker_id, &new);
+                }
+                Ok(WorkerEvent::Removed { worker, .. }) => {
+                    if matches!(worker.worker_type(), WorkerType::Decode) {
+                        pruned = true;
+                    }
+                }
+                Ok(WorkerEvent::StatusChanged { .. }) => {}
+                Err(TryRecvError::Lagged(_)) => {
+                    lagged = true;
+                    pruned = true;
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
         }
-        for url in previous.keys() {
-            Metrics::remove_pd_admission_window(url);
+        drop(events);
+        if lagged {
+            for worker in registry.get_decode_workers().iter() {
+                if let Some(worker_id) = registry.get_id_by_url(worker.url()) {
+                    self.publish_if_standing(objects, &worker_id, worker);
+                }
+            }
         }
-        *published = next;
+        if pruned {
+            let mut warned = self.warned_rows.lock();
+            if !warned.is_empty() {
+                warned.retain(|&row| objects.object(row).is_some());
+            }
+        }
+    }
+
+    fn publish_if_standing(
+        &self,
+        objects: &Objects<ModelWorkerSnapshot>,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+    ) {
+        if !matches!(worker.worker_type(), WorkerType::Decode) {
+            return;
+        }
+        let Some(standing) = objects.standing_of(worker_id, worker) else {
+            return;
+        };
+        let window = window_under(worker.as_ref(), self.disabled);
+        Metrics::set_pd_admission_window(worker.url(), window);
+        match window {
+            Some(window) => debug!(
+                worker = worker.redacted_url(),
+                window, "PD admission bounds dispatch to this decode worker by its running window"
+            ),
+            None if !accepts_admission(worker.as_ref(), self.disabled) => {}
+            None if self.warned_rows.lock().insert(standing.row) => warn!(
+                worker = worker.redacted_url(),
+                "PD admission is off for this decode worker on a controller-following gateway \
+                 (it has no `max_num_seqs` or `max_running_requests` label on its controller row, \
+                 and following gateways do not poll engine loads): until a window label is set, a \
+                 burst wider than its scheduler runs at once queues at the engine, not at the \
+                 gateway"
+            ),
+            None => {}
+        }
     }
 }
 
