@@ -1,7 +1,3 @@
-//! For eligible single requests, `key_ahead` must agree with going straight to a decision.
-//! A successful keyless pick uses one worker read and no lease. If a keyed request is built,
-//! it must reuse the key from the first read.
-
 use super::*;
 use crate::{
     engine::{
@@ -18,7 +14,6 @@ const ASSIGNMENTS: [Assignment; 4] = [
     Assignment::MinGroup,
 ];
 
-/// The gateway's sticky override uses the `manual` rule keyed by `MANUAL_SESSION_HEADER`.
 fn under_rule(preset: &str, assignment: Assignment) -> PolicySpec {
     let mut document = PolicySpec::preset(preset).expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
@@ -39,7 +34,6 @@ fn first_under(engine: &InProcess) -> SingleFirst {
     engine.in_force().single_first
 }
 
-/// Whether the session table alone takes a word of a lease under `engine`.
 fn table_alone(engine: &InProcess) -> bool {
     let document = engine.in_force();
     document.hears_leases() && !document.hears_leases_of(SessionVerdict::None)
@@ -50,7 +44,6 @@ fn place_in(list: &[Arc<dyn Worker>], placement: &Placement<'_>) -> usize {
     list.iter().position(taken).expect("a worker of the list")
 }
 
-/// Compare `place` (`ahead`) with asking `single` for a decision immediately.
 fn asked<'a>(
     engine: &'static InProcess,
     request: &PlaceRequest<'a>,
@@ -116,7 +109,6 @@ impl Picker for First {
         "first"
     }
 
-    // A picker that places by itself refuses by no report.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -178,7 +170,6 @@ fn first_of(
     (hosted(engine), decisions)
 }
 
-/// With only the table hearing leases, `Key` requires no sampling and one pick per keyless single.
 #[test]
 fn a_document_whose_table_alone_takes_a_word_has_a_key_asked_first() {
     for name in ["round_robin", "random", "passthrough"] {
@@ -217,7 +208,6 @@ fn a_document_whose_table_alone_takes_a_word_has_a_key_asked_first() {
         assert_eq!(first_under(&engine), SingleFirst::Decision, "{name}");
     }
 
-    // A pick over the whole list could bypass binding labels, even on a binding without a rule.
     let gold = || vec!["tier=gold".to_owned()];
     let catalog = StageRegistry::builtin().holding_labels();
     let first_holding = |document: &PolicySpec| {
@@ -416,7 +406,6 @@ fn a_key_is_asked_by_the_sources_of_the_requests_own_binding() {
     }
 }
 
-/// The list caches the first model's binding. A different model must resolve its own key sources.
 #[test]
 fn a_request_of_another_model_than_its_lists_is_asked_its_own_key() {
     const OWN: &str = "x-own-session";
@@ -452,7 +441,6 @@ fn a_request_of_another_model_than_its_lists_is_asked_its_own_key() {
     }
 }
 
-/// The fallback decision must report the shed without spending another turn on a pick.
 #[test]
 fn a_pick_behind_the_key_that_keeps_nobody_is_asked_once() {
     let mut said = Vec::new();
@@ -484,7 +472,6 @@ fn a_pick_behind_the_key_that_keeps_nobody_is_asked_once() {
     assert_eq!(said, vec![shed; 6]);
 }
 
-/// The engine must catch a header panic even when it reads the key ahead of the decision.
 #[test]
 fn a_key_asked_ahead_that_panics_costs_its_request_alone() {
     let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
@@ -548,7 +535,6 @@ fn a_budget_is_counted_from_ahead_of_the_key() {
     }
 }
 
-/// Route rules and retries need a decision even when the spec allows checking the key first.
 #[test]
 fn a_request_that_states_a_rule_or_a_retry_is_asked_a_decision() {
     let engine = ruled();
