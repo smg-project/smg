@@ -6081,6 +6081,7 @@ impl TorchAaBicubicWeights {
             full,
             out,
             scratch: Some(&mut scratch.work),
+            identity_band: true,
         };
         scratch.out = torch_aa_resize(data, in_w, &x, y, |_, byte| f32::from(byte));
         Ok(())
@@ -6176,6 +6177,7 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
         },
         out: Vec::new(),
         scratch: None,
+        identity_band: false,
     };
     torch_aa_resize(data, in_w, &x, y, |channel, byte| {
         table[channel][usize::from(byte)]
@@ -6230,6 +6232,7 @@ struct TorchAaRows<'a, F> {
     full: F,
     out: Vec<f32>,
     scratch: Option<&'a mut TorchAaWork>,
+    identity_band: bool,
 }
 
 /// Inlined into its callers so that the fused taps compile to the caller's instruction set.
@@ -6242,6 +6245,251 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
     torch_aa_passes_of::<F, false>(data, in_w, x, y, sample)
+}
+
+fn fill_band_u8_f32_scalar(src: &[u8], in_w: usize, band_rows: usize, band: &mut [[[f32; 4]; 8]]) {
+    const BAND: usize = 8;
+    const TILE: usize = 64;
+    let row_bytes = in_w * 3;
+    let rows = band_rows.min(BAND);
+    for first in (0..in_w).step_by(TILE) {
+        let end = (first + TILE).min(in_w);
+        let dst_tile = &mut band[first..end];
+        for (row, src_row) in (0..rows).zip(src.chunks_exact(row_bytes)) {
+            let (pixels, _) = src_row[first * 3..end * 3].as_chunks::<3>();
+            for (dst, &[r, g, b]) in dst_tile.iter_mut().zip(pixels) {
+                dst[row] = [f32::from(r), f32::from(g), f32::from(b), 0.0];
+            }
+        }
+    }
+    #[cfg(test)]
+    torch_aa_test::record_band_fill(0, rows * in_w);
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
+fn fill_band_u8_f32(src: &[u8], in_w: usize, band_rows: usize, band: &mut [[[f32; 4]; 8]]) {
+    #[cfg(test)]
+    if torch_aa_test::band_avx2_hidden() {
+        fill_band_u8_f32_scalar(src, in_w, band_rows, band);
+        return;
+    }
+    multiversion::target::match_target! {
+        "x86_64+avx2" => {
+            use std::arch::x86_64::{
+                __m128i, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32, _mm_alignr_epi8,
+                _mm_shuffle_epi8, _mm_srli_si128, _mm_unpackhi_epi32, _mm_unpacklo_epi32,
+            };
+            const BAND: usize = 8;
+            let shuf_lo: __m128i = bytemuck::must_cast([
+                0_u8, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
+            ]);
+            let shuf_hi: __m128i = bytemuck::must_cast([
+                4_u8, 5, 6, 0x80, 7, 8, 9, 0x80, 10, 11, 12, 0x80, 13, 14, 15, 0x80,
+            ]);
+            #[inline(always)]
+            fn load16<const OFF: usize>(block: &[u8; 48]) -> __m128i {
+                let mut raw = [0_u8; 16];
+                raw.copy_from_slice(&block[OFF..OFF + 16]);
+                bytemuck::must_cast(raw)
+            }
+            macro_rules! store_quad_pair {
+                ($qa:expr, $qb:expr, $dst16:expr, $base:expr, $pair:expr) => {{
+                    let lo = _mm_unpacklo_epi32($qa, $qb);
+                    let hi = _mm_unpackhi_epi32($qa, $qb);
+                    bytemuck::must_cast_mut::<_, [[f32; 8]; 4]>(&mut $dst16[$base])[$pair] =
+                        bytemuck::must_cast(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)));
+                    bytemuck::must_cast_mut::<_, [[f32; 8]; 4]>(&mut $dst16[$base + 1])[$pair] =
+                        bytemuck::must_cast(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                            _mm_srli_si128::<8>(lo),
+                        )));
+                    bytemuck::must_cast_mut::<_, [[f32; 8]; 4]>(&mut $dst16[$base + 2])[$pair] =
+                        bytemuck::must_cast(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)));
+                    bytemuck::must_cast_mut::<_, [[f32; 8]; 4]>(&mut $dst16[$base + 3])[$pair] =
+                        bytemuck::must_cast(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                            _mm_srli_si128::<8>(hi),
+                        )));
+                }};
+            }
+            macro_rules! store_quad_all8 {
+                ($off:expr, $mask:expr, $dst16:expr, $base:expr, $s0:expr, $s1:expr, $s2:expr, $s3:expr, $s4:expr, $s5:expr, $s6:expr, $s7:expr) => {{
+                    store_quad_pair!(
+                        _mm_shuffle_epi8(load16::<$off>($s0), $mask),
+                        _mm_shuffle_epi8(load16::<$off>($s1), $mask),
+                        $dst16, $base, 0
+                    );
+                    store_quad_pair!(
+                        _mm_shuffle_epi8(load16::<$off>($s2), $mask),
+                        _mm_shuffle_epi8(load16::<$off>($s3), $mask),
+                        $dst16, $base, 1
+                    );
+                    store_quad_pair!(
+                        _mm_shuffle_epi8(load16::<$off>($s4), $mask),
+                        _mm_shuffle_epi8(load16::<$off>($s5), $mask),
+                        $dst16, $base, 2
+                    );
+                    store_quad_pair!(
+                        _mm_shuffle_epi8(load16::<$off>($s6), $mask),
+                        _mm_shuffle_epi8(load16::<$off>($s7), $mask),
+                        $dst16, $base, 3
+                    );
+                }};
+            }
+            let row_bytes = in_w * 3;
+            let rows = band_rows.min(BAND);
+            if rows == 0 || src.len() < rows * row_bytes || band.len() < in_w {
+                return;
+            }
+            #[cfg(test)]
+            let (mut vec_quads, mut scalar_px) = (0_usize, 0_usize);
+
+            if rows == BAND {
+                let [r0, r1, r2, r3, r4, r5, r6, r7]: [&[u8]; BAND] =
+                    std::array::from_fn(|r| &src[r * row_bytes..(r + 1) * row_bytes]);
+                let blocks = in_w / 16;
+                let (b0, b1, b2, b3, b4, b5, b6, b7) = (
+                    &r0.as_chunks::<48>().0[..blocks],
+                    &r1.as_chunks::<48>().0[..blocks],
+                    &r2.as_chunks::<48>().0[..blocks],
+                    &r3.as_chunks::<48>().0[..blocks],
+                    &r4.as_chunks::<48>().0[..blocks],
+                    &r5.as_chunks::<48>().0[..blocks],
+                    &r6.as_chunks::<48>().0[..blocks],
+                    &r7.as_chunks::<48>().0[..blocks],
+                );
+                let (dst16s, rem_dst) = band[..in_w].as_chunks_mut::<16>();
+                for ((((((((dst16, s0), s1), s2), s3), s4), s5), s6), s7) in dst16s[..blocks]
+                    .iter_mut()
+                    .zip(b0)
+                    .zip(b1)
+                    .zip(b2)
+                    .zip(b3)
+                    .zip(b4)
+                    .zip(b5)
+                    .zip(b6)
+                    .zip(b7)
+                {
+                    store_quad_all8!(0, shuf_lo, dst16, 0, s0, s1, s2, s3, s4, s5, s6, s7);
+                    store_quad_all8!(12, shuf_lo, dst16, 4, s0, s1, s2, s3, s4, s5, s6, s7);
+                    store_quad_all8!(24, shuf_lo, dst16, 8, s0, s1, s2, s3, s4, s5, s6, s7);
+                    store_quad_all8!(32, shuf_hi, dst16, 12, s0, s1, s2, s3, s4, s5, s6, s7);
+                }
+                #[cfg(test)]
+                {
+                    vec_quads += blocks * 4 * BAND;
+                }
+                let rem_start = blocks * 48;
+                if !rem_dst.is_empty() {
+                    for (row, &src_row) in [r0, r1, r2, r3, r4, r5, r6, r7].iter().enumerate() {
+                        let mut rem_bytes = &src_row[rem_start..];
+                        let mut dst_off = 0_usize;
+                        while let Some((raw16, _)) = rem_bytes.split_first_chunk::<16>() {
+                            let Some(dst4) = rem_dst.get_mut(dst_off..dst_off + 4) else {
+                                break;
+                            };
+                            let q = _mm_shuffle_epi8(bytemuck::must_cast(*raw16), shuf_lo);
+                            let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q));
+                            let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                                _mm_srli_si128::<8>(q),
+                            ));
+                            let [a0, a1]: [[f32; 4]; 2] = bytemuck::must_cast(lo);
+                            let [a2, a3]: [[f32; 4]; 2] = bytemuck::must_cast(hi);
+                            dst4[0][row] = a0;
+                            dst4[1][row] = a1;
+                            dst4[2][row] = a2;
+                            dst4[3][row] = a3;
+                            rem_bytes = &rem_bytes[12..];
+                            dst_off += 4;
+                            #[cfg(test)]
+                            {
+                                vec_quads += 1;
+                            }
+                        }
+                        let (tail_px, _) = rem_bytes.as_chunks::<3>();
+                        for (dst, &[r, g, b]) in rem_dst[dst_off..].iter_mut().zip(tail_px) {
+                            dst[row] = [f32::from(r), f32::from(g), f32::from(b), 0.0];
+                            #[cfg(test)]
+                            {
+                                scalar_px += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let (dst16s, rem_dst) = band[..in_w].as_chunks_mut::<16>();
+                for row in 0..rows {
+                    let src_row = &src[row * row_bytes..(row + 1) * row_bytes];
+                    let (blocks48, mut rem_bytes) = src_row.as_chunks::<48>();
+                    for (dst16, block48) in dst16s.iter_mut().zip(blocks48) {
+                        let [w0, w1, w2]: [__m128i; 3] = bytemuck::must_cast(*block48);
+                        for (q_idx, q) in [
+                            _mm_shuffle_epi8(w0, shuf_lo),
+                            _mm_shuffle_epi8(_mm_alignr_epi8::<12>(w1, w0), shuf_lo),
+                            _mm_shuffle_epi8(_mm_alignr_epi8::<8>(w2, w1), shuf_lo),
+                            _mm_shuffle_epi8(w2, shuf_hi),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q));
+                            let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                                _mm_srli_si128::<8>(q),
+                            ));
+                            let [a0, a1]: [[f32; 4]; 2] = bytemuck::must_cast(lo);
+                            let [a2, a3]: [[f32; 4]; 2] = bytemuck::must_cast(hi);
+                            let base = q_idx * 4;
+                            dst16[base][row] = a0;
+                            dst16[base + 1][row] = a1;
+                            dst16[base + 2][row] = a2;
+                            dst16[base + 3][row] = a3;
+                        }
+                    }
+                    #[cfg(test)]
+                    {
+                        vec_quads += blocks48.len() * 4;
+                    }
+                    let mut dst_off = 0_usize;
+                    while let Some((raw16, _)) = rem_bytes.split_first_chunk::<16>() {
+                        let Some(dst4) = rem_dst.get_mut(dst_off..dst_off + 4) else {
+                            break;
+                        };
+                        let q = _mm_shuffle_epi8(bytemuck::must_cast(*raw16), shuf_lo);
+                        let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q));
+                        let hi =
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(q)));
+                        let [a0, a1]: [[f32; 4]; 2] = bytemuck::must_cast(lo);
+                        let [a2, a3]: [[f32; 4]; 2] = bytemuck::must_cast(hi);
+                        dst4[0][row] = a0;
+                        dst4[1][row] = a1;
+                        dst4[2][row] = a2;
+                        dst4[3][row] = a3;
+                        rem_bytes = &rem_bytes[12..];
+                        dst_off += 4;
+                        #[cfg(test)]
+                        {
+                            vec_quads += 1;
+                        }
+                    }
+                    let (tail_px, _) = rem_bytes.as_chunks::<3>();
+                    for (dst, &[r, g, b]) in rem_dst[dst_off..].iter_mut().zip(tail_px) {
+                        dst[row] = [f32::from(r), f32::from(g), f32::from(b), 0.0];
+                        #[cfg(test)]
+                        {
+                            scalar_px += 1;
+                        }
+                    }
+                }
+            }
+            #[cfg(test)]
+            torch_aa_test::record_band_fill(vec_quads, scalar_px);
+        }
+        _ => fill_band_u8_f32_scalar(src, in_w, band_rows, band),
+    }
+}
+
+#[cfg(any(not(target_arch = "x86_64"), target_feature = "avx2"))]
+fn fill_band_u8_f32(src: &[u8], in_w: usize, band_rows: usize, band: &mut [[[f32; 4]; 8]]) {
+    fill_band_u8_f32_scalar(src, in_w, band_rows, band);
 }
 
 fn ensure_f32_scratch(buf: &mut Vec<f32>, len: usize) {
@@ -6270,6 +6518,7 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
         ref mut full,
         ref mut out,
         ref mut scratch,
+        identity_band,
     } = y;
     let mut local = TorchAaWork::default();
     let scratch = scratch.as_deref_mut().unwrap_or(&mut local);
@@ -6327,37 +6576,43 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
                 *out = sample(k % 3, byte);
             }
         } else {
-            let (all, _) = src.as_chunks::<3>();
-            if all.len() == BAND * in_w {
-                let lines: [&[[u8; 3]]; BAND] =
-                    std::array::from_fn(|row| &all[row * in_w..][..in_w]);
-                for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
-                    for (values, pixels) in values.iter_mut().zip(&lines) {
-                        let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
-                        *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
-                    }
-                }
+            if identity_band {
+                fill_band_u8_f32(src, in_w, band_rows, band);
             } else {
-                for first in (0..in_w).step_by(BAND_TILE) {
-                    let tile = first..(first + BAND_TILE).min(in_w);
-                    for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-                        let (pixels, _) = src.as_chunks::<3>();
-                        let nexts = pixels.get(first + 1..).unwrap_or_default();
-                        for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
-                            .iter_mut()
-                            .zip(&pixels[tile.clone()])
-                            .zip(nexts)
-                        {
-                            values[row] =
-                                [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                let (all, _) = src.as_chunks::<3>();
+                if all.len() == BAND * in_w {
+                    let lines: [&[[u8; 3]]; BAND] =
+                        std::array::from_fn(|row| &all[row * in_w..][..in_w]);
+                    for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
+                        for (values, pixels) in values.iter_mut().zip(&lines) {
+                            let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
+                            *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                        }
+                    }
+                } else {
+                    for first in (0..in_w).step_by(BAND_TILE) {
+                        let tile = first..(first + BAND_TILE).min(in_w);
+                        for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                            let (pixels, _) = src.as_chunks::<3>();
+                            let nexts = pixels.get(first + 1..).unwrap_or_default();
+                            for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
+                                .iter_mut()
+                                .zip(&pixels[tile.clone()])
+                                .zip(nexts)
+                            {
+                                values[row] =
+                                    [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                            }
                         }
                     }
                 }
-            }
-            for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-                let (pixels, _) = src.as_chunks::<3>();
-                if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
-                    values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
+                for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                    let (pixels, _) = src.as_chunks::<3>();
+                    if let (Some(values), Some(&[r, g, b])) =
+                        (band.get_mut(in_w - 1), pixels.last())
+                    {
+                        values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
+                    }
                 }
             }
             for (sum, (&(start, count), weights)) in
@@ -7640,7 +7895,35 @@ mod torch_aa_test {
         static RAN: Cell<Option<bool>> = const { Cell::new(None) };
         static FMA_HIDDEN: Cell<bool> = const { Cell::new(false) };
         static TOOK_FMA: Cell<bool> = const { Cell::new(false) };
+        static BAND_AVX2_HIDDEN: Cell<bool> = const { Cell::new(false) };
+        static BAND_AVX2_QUADS: Cell<usize> = const { Cell::new(0) };
+        static BAND_SCALAR_PX: Cell<usize> = const { Cell::new(0) };
         static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn band_avx2_hidden() -> bool {
+        BAND_AVX2_HIDDEN.get()
+    }
+
+    pub(super) fn record_band_fill(quads: usize, scalar_px: usize) {
+        BAND_AVX2_QUADS.set(BAND_AVX2_QUADS.get() + quads);
+        BAND_SCALAR_PX.set(BAND_SCALAR_PX.get() + scalar_px);
+    }
+
+    pub(super) fn take_band_fill() -> (usize, usize) {
+        (BAND_AVX2_QUADS.replace(0), BAND_SCALAR_PX.replace(0))
+    }
+
+    pub(super) fn without_band_avx2<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BAND_AVX2_HIDDEN.set(self.0);
+            }
+        }
+        let _reset = Reset(BAND_AVX2_HIDDEN.replace(true));
+        run()
     }
 
     pub(super) fn ran(width_kept: bool) {
@@ -12225,6 +12508,7 @@ mod tests {
                 weights: &x_weights,
             };
             let mut y = TorchAaRows {
+                identity_band: false,
                 axis: TorchAaAxis {
                     bounds: &y_bounds,
                     weights: &y_weights,
@@ -12343,6 +12627,75 @@ mod tests {
     }
 
     #[test]
+    fn torch_aa_band_fill_four_pixels_matches_scalar_across_widths_short_bands_and_nan_scratch() {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        let expect_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(any(not(target_arch = "x86_64"), target_feature = "avx2"))]
+        let expect_avx2 = false;
+
+        // Every width 1..=40 plus odd/large widths, one row, one column, and all short last bands.
+        let mut shapes: Vec<(u32, u32, u32, u32)> = (1_u32..=40)
+            .map(|w| (w, 1 + (w % 15), if w == 7 { 5 } else { 7 }, 5))
+            .collect();
+        shapes.extend([
+            (1, 1, 3, 2),
+            (1, 11, 4, 3),
+            (113, 1, 32, 3),
+            (113, 9, 32, 5),
+            (113, 15, 32, 7),
+            (64, 10, 32, 4),
+            (65, 11, 32, 4),
+            (1919, 13, 64, 6),
+        ]);
+        for rem in 1_u32..=7 {
+            shapes.push((23, 8 + rem, 11, 5));
+        }
+        let mut scratch = TorchAaScratch::default();
+        for (w, h, ow, oh) in shapes {
+            let raw: Vec<u8> = (0..(w as usize) * (h as usize) * 3)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8)
+                .collect();
+            let weights = TorchAaBicubicWeights::new(w, h, ow, oh).unwrap();
+            let want = torch_aa_test::without_band_avx2(|| weights.resize(&raw).unwrap());
+            let (sc_q, sc_px) = torch_aa_test::take_band_fill();
+            assert_eq!(
+                sc_q, 0,
+                "scalar reference must take 0 avx2 quads for {w}x{h}"
+            );
+            assert!(sc_px > 0, "scalar reference must fill pixels for {w}x{h}");
+
+            // Poison every scratch buffer with NaN before the vectorized call.
+            scratch.work.band.fill(f32::NAN);
+            scratch.work.sums.fill(f32::NAN);
+            scratch.work.rows.fill(f32::NAN);
+            scratch.out.fill(f32::NAN);
+            let mut got = Vec::new();
+            weights
+                .resize_strips_with_scratch(&raw, oh as usize, &mut scratch, |strip| {
+                    got.extend_from_slice(strip);
+                })
+                .unwrap();
+            let (vec_q, tail_px) = torch_aa_test::take_band_fill();
+            if expect_avx2 && w >= 6 {
+                assert!(vec_q > 0, "{w}x{h} must take 4-pixel AVX2 band fill");
+            } else {
+                assert_eq!(vec_q, 0, "{w}x{h} must stay scalar");
+            }
+            if w % 16 != 0 {
+                assert!(tail_px > 0, "{w}x{h} must exercise scalar tail");
+            }
+            assert_eq!(got.len(), want.len(), "{w}x{h}");
+            for (idx, (&g, &e)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    e.to_bits(),
+                    "{w}x{h}->{ow}x{oh} mismatch at {idx}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_torch_passes_read_every_byte_through_its_own_channel() {
         fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
             let plain = torch_aa_plain_until(taps.len());
@@ -12401,6 +12754,7 @@ mod tests {
                     weights: &x_weights,
                 };
                 let rows = || TorchAaRows {
+                    identity_band: false,
                     axis: TorchAaAxis {
                         bounds: &y_bounds,
                         weights: &y_weights,
@@ -12507,6 +12861,7 @@ mod tests {
                             got.extend_from_slice(rows);
                         };
                         let last = run(TorchAaRows {
+                            identity_band: false,
                             axis: TorchAaAxis {
                                 bounds: &y_bounds,
                                 weights: &y_weights,
@@ -12571,6 +12926,7 @@ mod tests {
             weights: &weights.x.1,
         };
         let mut rows = TorchAaRows {
+            identity_band: false,
             axis: TorchAaAxis {
                 bounds: &weights.y.0,
                 weights: &weights.y.1,
@@ -12601,6 +12957,7 @@ mod tests {
             weights: &x_weights,
         };
         let rows = TorchAaRows {
+            identity_band: false,
             axis: TorchAaAxis {
                 bounds: &y_bounds,
                 weights: &y_weights,
@@ -13080,6 +13437,7 @@ mod tests {
                 weights: &x_weights,
             };
             let mut y = TorchAaRows {
+                identity_band: false,
                 axis: TorchAaAxis {
                     bounds: &y_bounds,
                     weights: &y_weights,
