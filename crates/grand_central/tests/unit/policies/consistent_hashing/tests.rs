@@ -1540,11 +1540,11 @@ fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
         assert_exact(&ring, "edge-and-duplicate");
     }
     let mut tied = Ring::new();
-    tied.add_many(ids(9).into_iter().map(|id| (id, 7)));
+    tied.add_many(ids(MAX_SCAN as u64 + 1).into_iter().map(|id| (id, 7)));
     let b = (key_position(7) >> tied.bucket_shift) as usize;
     assert!(
-        tied.buckets[b + 1] - tied.buckets[b] > 8,
-        "nine tied entries must hit the binary-search branch"
+        (tied.buckets[b + 1] - tied.buckets[b]) as usize > MAX_SCAN,
+        "tied entries past MAX_SCAN must hit the binary-search branch"
     );
     assert_eq!(owner(&tied, 7), WorkerId(1_000));
     assert_exact(&tied, "tied-oversized-bucket");

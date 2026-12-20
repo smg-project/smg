@@ -104,6 +104,9 @@ pub struct Ring {
 /// Cap bucket directory at 1 Mi slots (4 MiB) for very large fleets.
 const MAX_BUCKETS: usize = 1 << 20;
 
+/// The most entries a lookup scans in order; a larger bucket is binary searched.
+const MAX_SCAN: usize = 8;
+
 const NO_POOL: u32 = u32::MAX;
 
 const MANY_POOLS: u32 = u32::MAX - 1;
@@ -445,7 +448,7 @@ impl Ring {
             return lo;
         }
         let w = &self.entries[lo..hi];
-        lo + if w.len() <= 8 {
+        lo + if w.len() <= MAX_SCAN {
             w.iter().take_while(|&&(p, _)| p < at).count()
         } else {
             w.partition_point(|&(p, _)| p < at)
