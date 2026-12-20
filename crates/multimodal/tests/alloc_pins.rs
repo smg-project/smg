@@ -3943,6 +3943,49 @@ fn small_pixtral_wires_allocate_no_heap_table() {
 }
 
 #[test]
+fn small_write_u8_float16_wires_allocate_no_heap_table() {
+    use llm_multimodal::vision::processors::{
+        Glm53FlashProcessor, MiniMaxM3VisionProcessor, MuseSparkVisionProcessor, PixtralProcessor,
+        Qwen2VLProcessor, Qwen3OmniVisionProcessor, Qwen3VLProcessor,
+    };
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let image = DynamicImage::ImageRgb8(RgbImage::new(32, 32));
+    let procs: [(&str, Box<dyn VisionPreProcessor>); 7] = [
+        ("pixtral", Box::new(PixtralProcessor::new())),
+        ("minimax_m3", Box::new(MiniMaxM3VisionProcessor::default())),
+        ("muse_spark", Box::new(MuseSparkVisionProcessor::new())),
+        ("glm53_flash", Box::new(Glm53FlashProcessor::default())),
+        ("qwen2_vl", Box::new(Qwen2VLProcessor::new())),
+        ("qwen3_vl", Box::new(Qwen3VLProcessor::new())),
+        ("qwen3_omni", Box::new(Qwen3OmniVisionProcessor::default())),
+    ];
+    for (name, proc) in procs {
+        let inputs = proc.preprocess(&[&image]).expect("small image");
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (wire, count) = std::thread::scope(|s| {
+            s.spawn(|| {
+                counted(|| {
+                    inputs
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::Float16)
+                        .unwrap()
+                })
+            })
+            .join()
+            .expect("wire thread")
+        });
+        let wire_cap = wire.capacity();
+        buffer_pool::recycle(wire);
+        assert!(
+            count.bytes < wire_cap + 1_536,
+            "{name} write_u8 f16 allocated {} B for {wire_cap} B wire cap",
+            count.bytes
+        );
+    }
+}
+
+#[test]
 fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
     use common::counting_alloc::HELD_BYTES;
     use llm_multimodal::vision::{preprocessor_config::PatchSize, processors::PixtralProcessor};

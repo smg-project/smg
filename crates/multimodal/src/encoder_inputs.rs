@@ -903,6 +903,11 @@ fn narrow_wire(bytes: &[u8], out: &mut [u8], convert: impl Fn(f32) -> u16) -> Re
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static WRITE_U8_F16_FORMULA_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn write_u8(
     patches: &ArrayViewD<'_, u8>,
     norm: &PixelNorm,
@@ -935,6 +940,8 @@ fn write_u8(
                 .then(|| pixel_convert::f16_formula_for_tables(norm, &table))
                 .flatten()
             {
+                #[cfg(test)]
+                WRITE_U8_F16_FORMULA_CALLS.with(|c| c.set(c.get() + 1));
                 fill_rows_bytes(out, src, row, 2, |dst, src| {
                     pixel_convert::write_f16_formula(dst, src, block, formula);
                 });
@@ -2832,11 +2839,25 @@ mod buffer_pool_tests {
         );
 
         // Unaligned channel blocks, zero-sided tensors, and < 256 B vs >= 256 B slices.
-        for block in [
-            1usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257,
+        for (block, n) in [
+            (1usize, 3usize),
+            (7, 21),
+            (8, 24),
+            (9, 27),
+            (15, 45),
+            (85, 255),
+            (16, 304),
+            (17, 306),
+            (31, 310),
+            (32, 320),
+            (33, 330),
+            (63, 315),
+            (64, 320),
+            (65, 325),
+            (255, 765),
+            (256, 256),
+            (257, 771),
         ] {
-            let n = (block * 3).max(if block >= 16 { 300 } else { block * 3 });
-            let n = n - (n % block);
             let bytes: Vec<u8> = (0..n).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
             let bn = PixelNorm {
                 channel_block: block,
@@ -2844,6 +2865,7 @@ mod buffer_pool_tests {
             };
             let patches = Array2::from_shape_vec((1, n), bytes.clone()).unwrap();
             let mut got = vec![0xA5u8; n * 2];
+            let before = WRITE_U8_F16_FORMULA_CALLS.with(std::cell::Cell::get);
             write_u8(
                 &patches.view().into_dyn(),
                 &bn,
@@ -2851,6 +2873,19 @@ mod buffer_pool_tests {
                 EncoderDtype::Float16,
                 &mut got,
             );
+            let hits = WRITE_U8_F16_FORMULA_CALLS.with(std::cell::Cell::get) - before;
+            if f16c_kernel_runs() {
+                let want_hits = usize::from(n >= 256);
+                assert_eq!(
+                    hits, want_hits,
+                    "write_u8 f16 formula road block={block} n={n}"
+                );
+            } else {
+                assert_eq!(
+                    hits, 0,
+                    "no-F16C host must keep write_u8 f16 formula hits at 0"
+                );
+            }
             let mut want = vec![0x5Au8; n * 2];
             pixel_convert::write_u16(&mut want, &bytes, block, &clip_table);
             assert_eq!(got, want, "block={block} n={n}");
@@ -2911,10 +2946,13 @@ mod buffer_pool_tests {
         let m_table = mismatch_norm.table_u16(f32_to_f16_bits);
         let mut want_m = vec![0xA5u8; 768 * 2];
         pixel_convert::write_u16(&mut want_m, &bytes, 256, &m_table);
+        let before_m = WRITE_U8_F16_FORMULA_CALLS.with(std::cell::Cell::get);
+        let got_m = m_input.write_as(EncoderDtype::Float16);
         assert_eq!(
-            m_input.write_as(EncoderDtype::Float16),
-            want_m,
-            "mismatch_norm must keep scalar f16 bits"
+            WRITE_U8_F16_FORMULA_CALLS.with(std::cell::Cell::get) - before_m,
+            0,
+            "mismatch_norm must not take write_u8 f16 formula road"
         );
+        assert_eq!(got_m, want_m, "mismatch_norm must keep scalar f16 bits");
     }
 }
