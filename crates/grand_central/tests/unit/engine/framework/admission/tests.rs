@@ -46,7 +46,7 @@ mod index;
 mod interleaved;
 mod limited;
 mod load_gates;
-pub(super) mod load_panics;
+pub(crate) mod load_panics;
 pub(super) mod look;
 mod measure;
 mod ranks;

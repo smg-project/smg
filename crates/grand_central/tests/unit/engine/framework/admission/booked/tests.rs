@@ -4,6 +4,7 @@ use std::sync::{atomic::Ordering::SeqCst, Arc};
 
 use rustc_hash::FxHashMap;
 
+pub(crate) use super::super::tests::load_panics::on_worker_load;
 use super::{Admitted, Bookings, Standing, SHARDS};
 
 /// Bookings that still hold a pool must end by the request's last word.

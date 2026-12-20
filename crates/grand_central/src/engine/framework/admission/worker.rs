@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    cell::Cell,
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
@@ -332,16 +333,18 @@ struct PendingFree<'a> {
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
     any: bool,
+    local_wake: Option<&'a Cell<bool>>,
 }
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
+    fn new(load_limits: &'a LoadLimits, pool: usize, local_wake: Option<&'a Cell<bool>>) -> Self {
         Self {
             load_limits,
             pool,
             deltas: [0; BandEntries::LEVELS],
             any: false,
+            local_wake,
         }
     }
 
@@ -428,7 +431,10 @@ impl Drop for PendingFree<'_> {
     fn drop(&mut self) {
         if self.apply() {
             self.load_limits.latched();
-            self.load_limits.owe();
+            match self.local_wake {
+                Some(woke) => woke.set(true),
+                None => self.load_limits.owe(),
+            }
         }
     }
 }
@@ -628,8 +634,17 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn rejudge_added(&self) -> bool {
-        self.stabilize(false)
+    pub(super) fn judge_added(&self, woke: &Cell<bool>) -> bool {
+        if self.unobservable {
+            return self.stabilize_with(false, Some(woke));
+        }
+        if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
+            let newly_set = self.crossed();
+            if newly_set != 0 && self.load.live_worker.is_some() {
+                return self.stabilize_with(false, Some(woke));
+            }
+        }
+        false
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
@@ -661,7 +676,13 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
-        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+        self.stabilize_with(notify_resized, None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stabilize_with(&self, notify_resized: bool, local_wake: Option<&Cell<bool>>) -> bool {
+        let mut pending = PendingFree::new(&self.load_limits, self.pool, local_wake);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some();
@@ -686,7 +707,10 @@ impl Since {
         let flushed = pending.flush();
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
-            self.load_limits.owe();
+            match local_wake {
+                Some(woke) => woke.set(true),
+                None => self.load_limits.owe(),
+            }
             return true;
         }
         false

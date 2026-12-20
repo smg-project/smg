@@ -3,13 +3,17 @@
 use std::{
     future::Future,
     pin::pin,
-    sync::{atomic::Ordering, mpsc},
-    task::{Context, Poll, Waker},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    task::{Context, Poll, Wake, Waker},
     thread,
     time::Duration,
 };
 
-use smg_worker::identity::basic::WorkerLoadGuard;
+use parking_lot::Mutex;
+use smg_worker::{identity::basic::WorkerLoadGuard, test_support::without_runtime_state};
 
 use super::{
     in_flight::{counting_hosted, counting_validated, recording_waker, zero_load_snapshot},
@@ -18,11 +22,79 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::admission::{at_the_in_flight_read, booked::tests::with_kept_locked},
-        in_process::InFlightDrop,
+        framework::admission::{
+            at_the_in_flight_read,
+            booked::tests::{on_worker_load, with_kept_locked},
+        },
+        in_process::{tickets::tests::at_the_wake_one, InFlightDrop},
     },
     tracking::{Placed, PlacedPair, Placement, RequestEnd, Stated, Unsent},
 };
+
+fn unobservable_sides() -> (Sides, Arc<dyn Worker>) {
+    let observed = side("prefill", WorkerType::Prefill, 1);
+    let prefill = without_runtime_state(Arc::clone(&observed[0]));
+    let published = [
+        Arc::from([Arc::clone(&prefill)]),
+        side("decode", WorkerType::Decode, 1),
+    ];
+    let sides = Sides {
+        published: published.map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    (sides, prefill)
+}
+
+struct ReopenSetup {
+    engine: &'static InProcess,
+    sides: Sides,
+    prefill: Arc<dyn Worker>,
+    primary: Arc<WorkerLoadGuard>,
+    decode: Placed,
+    ticket: Ticket,
+}
+
+fn reopen_engine() -> &'static InProcess {
+    let load_limits = json!({
+        "prefill": [{
+            "limit": 3,
+            "reopen_at_percent": 100,
+            "metrics": [{ "name": "sent.in_flight" }]
+        }]
+    });
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    counting_hosted(&holding(presets, 1, load_limits, 8))
+}
+
+fn reopen_setup_on(engine: &'static InProcess) -> ReopenSetup {
+    let (sides, prefill) = unobservable_sides();
+
+    let placement = engine.place(&sides.request(false)).expect("room");
+    let placed = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
+    let (worker, unsent, _) = placed.prefill.unsent();
+    let mut unsent = unsent.expect("owed");
+    let ahead = unsent.ahead(worker, None);
+    let primary = Arc::new(unsent.sent(ahead));
+    let classic1 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
+    let classic2 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
+    assert_eq!(prefill.load(), 3);
+
+    let ticket = held_pair(engine, &sides);
+    drop((classic1, classic2));
+    assert_eq!(prefill.load(), 1);
+    ReopenSetup {
+        engine,
+        sides,
+        prefill,
+        primary,
+        decode: placed.decode,
+        ticket,
+    }
+}
+
+fn reopen_setup() -> ReopenSetup {
+    reopen_setup_on(reopen_engine())
+}
 
 fn prefill_limit(limit: u32) -> PolicySpec {
     let load_limits = json!({
@@ -190,16 +262,7 @@ async fn a_prefill_guard_made_at_its_send_frees_its_place_at_its_drop() {
     let mut spec = prefill_limit(1);
     spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let engine = counting_hosted(&spec);
-    let observed = side("prefill", WorkerType::Prefill, 1);
-    let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
-    let published = [
-        Arc::from([Arc::clone(&prefill)]),
-        side("decode", WorkerType::Decode, 1),
-    ];
-    let sides = Sides {
-        published: published.map(PublishedList::new),
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
-    };
+    let (sides, prefill) = unobservable_sides();
     let placement = engine.place(&sides.request(true)).expect("room");
     assert!(placement.decode_chosen(), "decode stands chosen");
     let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("a pair's two answers");
@@ -347,16 +410,7 @@ async fn a_prefill_split_before_reload_wakes_new_in_flight_ticket_before_decode(
             gen2.plans.pd_pair.decode = DecodePick::AfterPrefill;
 
             let engine = counting_hosted(&gen1);
-            let observed = side("prefill", WorkerType::Prefill, 1);
-            let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
-            let published = [
-                Arc::from([Arc::clone(&prefill)]),
-                side("decode", WorkerType::Decode, 1),
-            ];
-            let sides = Sides {
-                published: published.map(PublishedList::new),
-                classes: PartnerClasses::number(1, [&[0_u32][..]]),
-            };
+            let (sides, prefill) = unobservable_sides();
 
             let placement = engine.place(&sides.request(true)).expect("gen1 room");
             assert!(placement.decode_chosen(), "decode stands chosen");
@@ -411,16 +465,7 @@ async fn an_unsent_unobservable_prefill_ahead_wakes_ticket_after_disable_and_ree
     gen3.generation = 3;
 
     let engine = counting_hosted(&gen1);
-    let observed = side("prefill", WorkerType::Prefill, 1);
-    let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
-    let published = [
-        Arc::from([Arc::clone(&prefill)]),
-        side("decode", WorkerType::Decode, 1),
-    ];
-    let sides = Sides {
-        published: published.map(PublishedList::new),
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
-    };
+    let (sides, prefill) = unobservable_sides();
 
     let placement = engine.place(&sides.request(false)).expect("gen1 room");
     let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
@@ -455,16 +500,7 @@ async fn an_unsent_unobservable_prefill_ahead_wakes_ticket_after_disable_and_ree
 #[tokio::test]
 async fn a_replicated_prefill_batch_guard_updates_without_locking_admitted_kept() {
     let engine = counting_hosted(&prefill_limit(2));
-    let observed = side("prefill", WorkerType::Prefill, 1);
-    let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
-    let published = [
-        Arc::from([Arc::clone(&prefill)]),
-        side("decode", WorkerType::Decode, 1),
-    ];
-    let sides = Sides {
-        published: published.map(PublishedList::new),
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
-    };
+    let (sides, prefill) = unobservable_sides();
 
     let placement = engine.place(&sides.request(false)).expect("room");
     let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
@@ -501,60 +537,7 @@ async fn a_replicated_prefill_batch_guard_updates_without_locking_admitted_kept(
 }
 
 #[tokio::test]
-async fn a_replicated_prefill_batch_guard_wakes_ticket_when_unobservable_load_dropped_below_reopen()
-{
-    let load_limits = json!({
-        "prefill": [{
-            "limit": 3,
-            "reopen_at_percent": 100,
-            "metrics": [{ "name": "sent.in_flight" }]
-        }]
-    });
-    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = counting_hosted(&holding(presets, 1, load_limits, 8));
-    let observed = side("prefill", WorkerType::Prefill, 1);
-    let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
-    let published = [
-        Arc::from([Arc::clone(&prefill)]),
-        side("decode", WorkerType::Decode, 1),
-    ];
-    let sides = Sides {
-        published: published.map(PublishedList::new),
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
-    };
-
-    let placement = engine.place(&sides.request(false)).expect("room");
-    let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
-    let (worker, unsent, _) = pair.prefill.unsent();
-    let mut unsent = unsent.expect("owed");
-    let ahead = unsent.ahead(worker, None);
-    let primary = unsent.sent(ahead);
-    let classic1 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
-    let classic2 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
-    assert_eq!(prefill.load(), 3);
-
-    let ticket = held_pair(engine, &sides);
-    let mut turn = pin!(engine.turn(ticket));
-    let (woke, waker) = recording_waker();
-    let mut cx = Context::from_waker(&waker);
-    assert!(turn.as_mut().poll(&mut cx).is_pending());
-
-    drop((classic1, classic2));
-    assert_eq!(prefill.load(), 1);
-    assert!(!woke.0.load(Ordering::SeqCst));
-
-    let replica = RequestEnd::kept_by_replica_of(&primary);
-    assert_eq!(prefill.load(), 2);
-    assert!(
-        woke.0.load(Ordering::SeqCst),
-        "replica registration rechecks unobservable capacity and wakes ticket"
-    );
-    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
-    drop((replica, primary, pair.decode));
-}
-
-#[tokio::test]
-async fn a_replicated_prefill_batch_guard_catches_worker_load_panic_and_registers_lease() {
+async fn a_replicated_prefill_batch_guard_catches_judgment_unwind_and_registers_lease() {
     let load_limits = json!({
         "prefill": [{
             "limit": 2,
@@ -564,16 +547,7 @@ async fn a_replicated_prefill_batch_guard_catches_worker_load_panic_and_register
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = counting_hosted(&putting_out(holding(presets, 1, load_limits, 4)));
-    let observed = side("prefill", WorkerType::Prefill, 1);
-    let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
-    let published = [
-        Arc::from([Arc::clone(&prefill)]),
-        side("decode", WorkerType::Decode, 1),
-    ];
-    let sides = Sides {
-        published: published.map(PublishedList::new),
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
-    };
+    let (sides, _prefill) = unobservable_sides();
 
     let (victim, preempted) =
         engine.preemptible(|| engine.place(&sides.request(false)).map(Placement::kept));
@@ -586,12 +560,12 @@ async fn a_replicated_prefill_batch_guard_catches_worker_load_panic_and_register
     let primary = unsent.sent(ahead);
 
     let faults_before = engine.unheard();
-    at_the_in_flight_read(|| panic!("simulated Worker::load panic on replica"));
+    at_the_in_flight_read(|| panic!("simulated unwind during replica judgment"));
     let replica = RequestEnd::kept_by_replica_of(&primary);
     assert_eq!(
         engine.unheard(),
         faults_before + 1,
-        "replica worker.load() panic is caught and counted"
+        "replica judgment unwind is caught and counted"
     );
 
     let high = PlaceRequest {
@@ -604,60 +578,26 @@ async fn a_replicated_prefill_batch_guard_catches_worker_load_panic_and_register
     let mut noop_cx = Context::from_waker(Waker::noop());
     assert!(
         pin!(preempted.preempted()).poll(&mut noop_cx).is_ready(),
-        "lease registration still ran after the caught panic"
+        "lease registration still ran after the caught unwind"
     );
     drop((replica, primary, pair.decode));
 }
 
 #[tokio::test]
 async fn a_replicated_prefill_batch_guard_reopens_and_wakes_without_locking_admitted_kept() {
-    let load_limits = json!({
-        "prefill": [{
-            "limit": 3,
-            "reopen_at_percent": 100,
-            "metrics": [{ "name": "sent.in_flight" }]
-        }]
-    });
-    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = counting_hosted(&holding(presets, 1, load_limits, 8));
-    let observed = side("prefill", WorkerType::Prefill, 1);
-    let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
-    let published = [
-        Arc::from([Arc::clone(&prefill)]),
-        side("decode", WorkerType::Decode, 1),
-    ];
-    let sides = Sides {
-        published: published.map(PublishedList::new),
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
-    };
-
-    let placement = engine.place(&sides.request(false)).expect("room");
-    let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
-    let (worker, unsent, _) = pair.prefill.unsent();
-    let mut unsent = unsent.expect("owed");
-    let ahead = unsent.ahead(worker, None);
-    let primary = Arc::new(unsent.sent(ahead));
-    let classic1 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
-    let classic2 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
-    assert_eq!(prefill.load(), 3);
-
-    let ticket = held_pair(engine, &sides);
-    let mut turn = pin!(engine.turn(ticket));
+    let setup = reopen_setup();
+    let mut turn = pin!(setup.engine.turn(setup.ticket));
     let (woke, waker) = recording_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(turn.as_mut().poll(&mut cx).is_pending());
 
-    drop((classic1, classic2));
-    assert_eq!(prefill.load(), 1);
-    assert!(!woke.0.load(Ordering::SeqCst));
-
-    let document = engine.in_force();
+    let document = setup.engine.in_force();
     let admitted = document.spec.engine().admitted().expect("admission on");
     let room = admitted
         .room(document.spec.engine(), "batch", MODEL, Phase::Prefill)
         .expect("room exists");
     assert!(!room.open(), "stale overload mark still closes room");
-    let primary_for_thread = Arc::clone(&primary);
+    let primary_for_thread = Arc::clone(&setup.primary);
     let (tx, rx) = mpsc::channel();
     let (outcome, handle) = with_kept_locked(admitted, || {
         let handle = thread::spawn(move || {
@@ -668,75 +608,169 @@ async fn a_replicated_prefill_batch_guard_reopens_and_wakes_without_locking_admi
     });
     let replica = outcome.expect("reopening wake must not lock Admitted::kept");
     handle.join().expect("replica thread finishes");
-    assert_eq!(prefill.load(), 2);
+    assert_eq!(setup.prefill.load(), 2);
     assert!(
         woke.0.load(Ordering::SeqCst),
         "indexed wake notifies waiting ticket without locking Admitted::kept"
     );
+    assert!(
+        !admitted.takes_owed(),
+        "targeted replica wake leaves global Admitted::owes clear"
+    );
     assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
     assert!(
-        self::pair(engine, &sides, Some(ticket)).is_ok(),
+        pair(setup.engine, &setup.sides, Some(setup.ticket)).is_ok(),
         "woken ticket places in the reopened slot"
     );
-    drop((replica, primary, pair.decode));
+    drop((replica, setup.primary, setup.decode));
 }
 
 #[tokio::test]
-async fn a_replicated_prefill_batch_guard_wakes_ticket_when_second_live_load_read_panics() {
-    let load_limits = json!({
-        "prefill": [{
-            "limit": 3,
-            "reopen_at_percent": 100,
-            "metrics": [{ "name": "sent.in_flight" }]
-        }]
-    });
-    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = counting_hosted(&holding(presets, 1, load_limits, 8));
-    let observed = side("prefill", WorkerType::Prefill, 1);
-    let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
-    let published = [
-        Arc::from([Arc::clone(&prefill)]),
-        side("decode", WorkerType::Decode, 1),
-    ];
-    let sides = Sides {
-        published: published.map(PublishedList::new),
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
-    };
-
-    let placement = engine.place(&sides.request(false)).expect("room");
-    let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
-    let (worker, unsent, _) = pair.prefill.unsent();
-    let mut unsent = unsent.expect("owed");
-    let ahead = unsent.ahead(worker, None);
-    let primary = unsent.sent(ahead);
-    let classic1 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
-    let classic2 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
-    assert_eq!(prefill.load(), 3);
-
-    let ticket = held_pair(engine, &sides);
-    let mut turn = pin!(engine.turn(ticket));
+async fn a_replicated_prefill_batch_guard_revalidates_unobservable_load_under_ticket_lock() {
+    let setup = reopen_setup();
+    let mut turn = pin!(setup.engine.turn(setup.ticket));
     let (woke, waker) = recording_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(turn.as_mut().poll(&mut cx).is_pending());
 
-    drop((classic1, classic2));
-    assert_eq!(prefill.load(), 1);
-    assert!(!woke.0.load(Ordering::SeqCst));
-
-    let faults_before = engine.unheard();
-    at_the_in_flight_read(|| {
-        at_the_in_flight_read(|| panic!("simulated panic on second Worker::load read"));
+    let race_guard: Arc<Mutex<Option<WorkerLoadGuard>>> = Arc::new(Mutex::new(None));
+    let race_hook = Arc::clone(&race_guard);
+    let prefill_hook = Arc::clone(&setup.prefill);
+    at_the_wake_one(move || {
+        let guard = WorkerLoadGuard::with_key(prefill_hook, None);
+        *race_hook.lock() = Some(guard);
     });
-    let replica = RequestEnd::kept_by_replica_of(&primary);
-    assert_eq!(engine.unheard(), faults_before + 1);
+    let replica = RequestEnd::kept_by_replica_of(&setup.primary);
+    assert!(
+        race_guard.lock().is_some(),
+        "racing classic guard was acquired before wake_rooms locked the file"
+    );
+    assert_eq!(setup.prefill.load(), 3);
+    assert!(
+        !woke.0.load(Ordering::SeqCst) && turn.as_mut().poll(&mut cx).is_pending(),
+        "revalidation under ticket lock must not grant Turn::Now at 3/3 load"
+    );
+    drop((race_guard, replica, setup.primary, setup.decode));
+}
+
+#[tokio::test]
+async fn a_replicated_prefill_batch_guard_leaves_global_owes_clear_and_does_not_deadlock_waker() {
+    struct DropGuardWaker {
+        woke: AtomicBool,
+        guard: Mutex<Option<WorkerLoadGuard>>,
+    }
+    impl Wake for DropGuardWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            let _ = self.guard.lock().take();
+        }
+    }
+
+    let engine = reopen_engine();
+    let other_published = [
+        side("other-prefill", WorkerType::Prefill, 1),
+        side("other-decode", WorkerType::Decode, 1),
+    ];
+    let other_prefill = Arc::clone(&other_published[0][0]);
+    let other_sides = Sides {
+        published: other_published.map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let other_req = PlaceRequest {
+        model: "other-model",
+        ..other_sides.request(false)
+    };
+    drop(engine.place(&other_req).expect("staffs observable model"));
+    let other_guard = WorkerLoadGuard::with_key(other_prefill, None);
+
+    let setup = reopen_setup_on(engine);
+    let document = setup.engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("admission on");
+    let _ = admitted.takes_owed();
+
+    let drop_waker = Arc::new(DropGuardWaker {
+        woke: AtomicBool::new(false),
+        guard: Mutex::new(Some(other_guard)),
+    });
+    let waker = Waker::from(Arc::clone(&drop_waker));
+    let mut turn = pin!(setup.engine.turn(setup.ticket));
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let primary_for_thread = Arc::clone(&setup.primary);
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let replica = RequestEnd::kept_by_replica_of(&primary_for_thread);
+        let _ = tx.send(replica);
+    });
+    let replica = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("synchronous waker dropping an observable guard must not deadlock wake_rooms");
+    handle.join().expect("replica thread finishes");
+    assert!(drop_waker.woke.load(Ordering::SeqCst));
+    assert!(drop_waker.guard.lock().is_none());
+    assert!(!admitted.takes_owed());
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop((replica, setup.primary, setup.decode));
+}
+
+#[tokio::test]
+async fn a_replicated_prefill_batch_guard_wakes_ticket_after_post_cas_unwind() {
+    let setup = reopen_setup();
+    let mut turn = pin!(setup.engine.turn(setup.ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let document = setup.engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("admission on");
+    let _ = admitted.takes_owed();
+    let faults_before = setup.engine.unheard();
+    at_the_in_flight_read(|| {
+        at_the_in_flight_read(|| panic!("simulated post-CAS unwind on second live-load read"));
+    });
+    let replica = RequestEnd::kept_by_replica_of(&setup.primary);
+    assert_eq!(setup.engine.unheard(), faults_before + 1);
     assert!(
         woke.0.load(Ordering::SeqCst),
-        "reopening restored during unwind still wakes waiting ticket"
+        "reopening restored during post-CAS unwind still wakes waiting ticket"
+    );
+    assert!(
+        !admitted.takes_owed(),
+        "unwind wake is recorded locally without setting global Admitted::owes"
     );
     assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
     assert!(
-        self::pair(engine, &sides, Some(ticket)).is_ok(),
+        pair(setup.engine, &setup.sides, Some(setup.ticket)).is_ok(),
         "woken ticket places in the restored slot"
     );
-    drop((replica, primary, pair.decode));
+    drop((replica, setup.primary, setup.decode));
+}
+
+#[tokio::test]
+async fn a_replicated_prefill_batch_guard_keeps_ticket_pending_on_worker_load_panic() {
+    let setup = reopen_setup();
+    let mut turn = pin!(setup.engine.turn(setup.ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let panic_hook = on_worker_load(|_| panic!("worker load read panics"));
+    let replica = RequestEnd::kept_by_replica_of(&setup.primary);
+    assert_eq!(setup.prefill.load(), 2);
+    assert!(
+        !woke.0.load(Ordering::SeqCst) && turn.as_mut().poll(&mut cx).is_pending(),
+        "contained Worker::load panic reads full sentinel and keeps ticket pending"
+    );
+
+    drop(panic_hook);
+    setup.engine.sweep(Instant::now());
+    assert!(
+        woke.0.load(Ordering::SeqCst) && turn.as_mut().poll(&mut cx) == Poll::Ready(Turn::Now),
+        "healthy restate wakes the ticket once Worker::load recovers"
+    );
+    drop((replica, setup.primary, setup.decode));
 }

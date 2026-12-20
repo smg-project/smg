@@ -917,14 +917,15 @@ impl InProcess {
                 .admitted()
                 .filter(|admitted| admitted.reads_in_flight())
             {
-                let wake = door
-                    .word_caught(|| admitted.judge_in_flight_at((worker, rank)))
-                    .unwrap_or_else(|| admitted.in_flight_rooms_at((worker, rank)));
+                let mut wake = Vec::new();
+                door.word_caught(|| admitted.judge_in_flight_at((worker, rank), &mut wake));
                 if !wake.is_empty() {
                     door.word_caught(|| {
                         let now = tokio::time::Instant::now().into_std();
                         door.tickets
-                            .wake_rooms(wake, document.thread_keeps_under, now);
+                            .wake_rooms(wake, document.thread_keeps_under, now, || {
+                                admitted.revalidate_unobservable_at((worker, rank));
+                            });
                     });
                 }
             }

@@ -2,6 +2,7 @@
 //! part on the picked workers before any turn is given back.
 
 use std::{
+    cell::Cell,
     collections::hash_map::{Entry, OccupiedEntry},
     sync::{
         atomic::{
@@ -1409,39 +1410,54 @@ impl Admitted {
         (guard, None, reopened)
     }
 
-    /// Returns the rooms whose revalidation cleared an overload mark and owe a wake.
-    pub(crate) fn judge_in_flight_at(&self, worker: (WorkerId, u16)) -> Vec<Arc<LoadLimits>> {
-        let mut reopened = Vec::new();
-        if let Some(members) = self.senders.load().get(&worker) {
-            for since in &**members {
-                if since.load.live_worker.is_some() {
-                    let woke = if since.unobservable {
-                        since.rejudge_added()
-                    } else {
-                        since.judged()
-                    };
-                    if woke {
-                        reopened.push(Arc::clone(&since.load_limits));
-                    }
+    /// Records every room whose revalidation cleared an overload mark without touching global
+    /// `Admitted::owes`, including rooms whose `PendingFree` flushed during an unwind.
+    pub(crate) fn judge_in_flight_at(
+        &self,
+        worker: (WorkerId, u16),
+        reopened: &mut Vec<Arc<LoadLimits>>,
+    ) {
+        struct Record<'a> {
+            woke: &'a Cell<bool>,
+            room: &'a Arc<LoadLimits>,
+            reopened: &'a mut Vec<Arc<LoadLimits>>,
+        }
+        impl Drop for Record<'_> {
+            fn drop(&mut self) {
+                if self.woke.get() {
+                    self.reopened.push(Arc::clone(self.room));
                 }
             }
         }
-        reopened
+        if let Some(members) = self.senders.load().get(&worker) {
+            for since in &**members {
+                if since.load.live_worker.is_some() {
+                    let woke = Cell::new(false);
+                    let _record = Record {
+                        woke: &woke,
+                        room: &since.load_limits,
+                        reopened,
+                    };
+                    let _ = since.judge_added(&woke);
+                }
+            }
+        }
     }
 
-    pub(crate) fn in_flight_rooms_at(&self, worker: (WorkerId, u16)) -> Vec<Arc<LoadLimits>> {
-        self.senders
-            .load()
-            .get(&worker)
-            .map_or_else(Vec::new, |members| {
-                members
-                    .iter()
-                    .filter(|since| since.load.live_worker.is_some())
-                    .map(|since| Arc::clone(&since.load_limits))
-                    .collect()
-            })
+    /// Revalidates indexed unobservable memberships for `worker` without taking `Admitted::kept`
+    /// or touching global `Admitted::owes`.
+    pub(crate) fn revalidate_unobservable_at(&self, worker: (WorkerId, u16)) {
+        if let Some(members) = self.senders.load().get(&worker) {
+            let woke = Cell::new(false);
+            for since in &**members {
+                if since.load.live_worker.is_some() && since.unobservable {
+                    let _ = since.judge_added(&woke);
+                }
+            }
+        }
     }
 
+    /// Returns whether any stale-cross revalidation cleared an overload mark and owed a wake.
     fn judge_in_flight(&self, worker: (WorkerId, u16), but: Option<&Arc<Since>>) -> bool {
         let mut reopened = false;
         if let Some(members) = self.senders.load().get(&worker) {
