@@ -64,7 +64,7 @@ pub(super) struct Made<'r, 'a> {
     pub(super) dated: Dated,
     pub(super) decode_alone: bool,
     /// `0` for every request but a pair's decode decided again.
-    pub(super) held_first: u16,
+    pub(super) held_tokens_first: u32,
     pub(super) sized: bool,
     pub(super) side_trees: bool,
     pub(super) key_from: Cell<KeyRead>,
@@ -170,7 +170,7 @@ impl<'r, 'a> Made<'r, 'a> {
             encoders: RefCell::new(Answered(Vec::new())),
             dated: Dated(Cell::new(None)),
             decode_alone: false,
-            held_first: 0,
+            held_tokens_first: 0,
             sized: false,
             side_trees: false,
             key_from: Cell::new(KeyRead::NONE),
@@ -264,7 +264,6 @@ impl<'r, 'a> Made<'r, 'a> {
         self.request.admits.is_none() && self.of_call.is_some_and(|call| call.spent.get() == 0)
     }
 
-    /// A `true` is kept with the call ([`Call::alone`]).
     pub(super) fn names_first_target_alone(&self) -> bool {
         match self.of_call {
             Some(call) if self.reads_first_target_alone() => {
@@ -417,8 +416,8 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 
     /// Writes into `facts` ([`Self::matched`]) what the estimate of uncached tokens reads under
-    /// `spec` ([`RequestFacts::uncached_tokens`]): the call's one held-block count
-    /// ([`Self::held_blocks`]) and its block size. A prompt no making hashed yet is hashed here
+    /// `spec` ([`RequestFacts::uncached_tokens`]): the call's one count of held tokens
+    /// ([`Self::held_tokens`]). A prompt no making hashed yet is hashed here
     /// into the call's one value, whole and placed on no ring; the making then borrows it. A
     /// request over no list, or with no prompt, leaves `facts` as they are.
     #[cold]
@@ -428,8 +427,7 @@ impl<'r, 'a> Made<'r, 'a> {
         let listed = !matches!(self.request.lists, WorkerLists::None);
         if listed && (prompt.tokens.is_some() || prompt.text.is_some()) {
             let hashes = self.hashes_of_call(spec, false);
-            facts.block_size = hashes.block_size();
-            facts.held_blocks = self.held_blocks(spec, hashes);
+            facts.held_tokens = self.held_tokens(spec, hashes);
         }
     }
 
@@ -437,17 +435,17 @@ impl<'r, 'a> Made<'r, 'a> {
     /// statement reads it, so a match finds the same binding again.
     #[cold]
     #[inline(never)]
-    pub(super) fn held_blocks(&self, spec: &AppliedSpec, hashes: &PromptHashes) -> u16 {
-        if let Some(taken) = hashes.held_blocks() {
+    pub(super) fn held_tokens(&self, spec: &AppliedSpec, hashes: &PromptHashes) -> u32 {
+        if let Some(taken) = hashes.held_tokens() {
             return taken;
         }
         let kept = if self.decode_alone {
-            Some(self.held_first)
+            Some(self.held_tokens_first)
         } else {
-            self.held_blocks_of_ticket()
+            self.held_tokens_of_ticket()
         };
         if let Some(kept) = kept {
-            hashes.keep_held_blocks(kept);
+            hashes.keep_held_tokens(kept);
             return kept;
         }
         let lent = match &self.request.lists {
@@ -473,14 +471,14 @@ impl<'r, 'a> Made<'r, 'a> {
                 &facts,
             )
         });
-        hashes.keep_held_blocks(held);
+        hashes.keep_held_tokens(held);
         held
     }
 
-    fn held_blocks_of_ticket(&self) -> Option<u16> {
+    fn held_tokens_of_ticket(&self) -> Option<u32> {
         let ticket = self.request.ticket?;
         let (own, model) = (GatewayId::LOCAL, self.request.model);
-        self.engine.tickets.held_blocks(ticket.id, own, model)
+        self.engine.tickets.held_tokens(ticket.id, own, model)
     }
 
     fn carries_number(&self, spec: &AppliedSpec) -> bool {
@@ -733,14 +731,14 @@ impl<'r, 'a> Made<'r, 'a> {
 impl Loaded<'_, '_> {
     #[cfg(feature = "controller")]
     #[cold]
-    pub(crate) fn held_blocks_of_frame(
+    pub(crate) fn held_tokens_of_frame(
         self,
         members: &super::PoolMembers,
         facts: &RequestFacts<'_>,
         asker: &super::Asker,
-    ) -> u16 {
+    ) -> u32 {
         let ticket = asker.ticket;
-        let kept = ticket.and_then(|id| self.tickets.held_blocks(id, asker.gateway, facts.model));
+        let kept = ticket.and_then(|id| self.tickets.held_tokens(id, asker.gateway, facts.model));
         kept.unwrap_or_else(|| {
             let spec = &self.document.spec;
             let ids = members.records(spec, self.clock()).ids();

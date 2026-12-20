@@ -142,8 +142,8 @@ impl SchedulerWire {
         }
     }
 
-    /// vLLM's connector parameters go to the decode side only, so a prefill on that wire takes a
-    /// request without them.
+    /// vLLM's connector parameters go to the decode side and reach the prefill only when the
+    /// gateway relays a connector's own, so a prefill on that wire takes a request without them.
     pub fn prefill_takes_rendezvous(self) -> bool {
         !matches!(self, Self::Vllm)
     }

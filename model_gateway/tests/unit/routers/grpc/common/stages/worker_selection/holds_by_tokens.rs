@@ -14,6 +14,7 @@ const MODEL: &str = "test-model";
 
 const ROOM: usize = 12;
 
+/// Several of the engine's one-second upkeeps run in this sleep, so a wrong turn would show.
 const NO_TURN: Duration = Duration::from_secs(5);
 
 fn token_stage(wait_ms: u32, tickets: u32) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {

@@ -1205,7 +1205,7 @@ fn an_honest_multi_stage_plugin_clamped_under_its_own_frame_is_not_charged_in_a_
     profile.scorers = scorers;
     let engine = single_engine(profile);
     // A burn is about 118 ms of fuel-time but 0.1 ms on the wall, so one call held about 60 ms off
-    // the core can spend the half burn.
+    // the core can spend half a burn.
     let budget_micros = burn_micros * 11 / 2 + burn_micros / 10;
     let mut worst = std::time::Duration::ZERO;
     for seed in 1..=65 {

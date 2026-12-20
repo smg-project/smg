@@ -15,8 +15,8 @@ fn a_booking_counts_for_its_worker_until_it_is_older_than_the_interval() {
     assert_eq!(loads(&scorer), (vec![0, 50], 50), "the first booking left");
     book(&scorer, &pool, 0, 7, 6 * SECOND - 5);
     assert_eq!(loads(&scorer), (vec![7, 50], 57));
-    // One dated more than an interval before it is a clock that went
-    // back: it ends what it passed.
+    // One dated more than an interval before the window's oldest is a
+    // clock that went back: it ends what it passed.
     book(&scorer, &pool, 0, 3, SECOND / 2);
     assert_eq!(loads(&scorer), (vec![3, 0], 3));
     let stranger = self::pool(3);

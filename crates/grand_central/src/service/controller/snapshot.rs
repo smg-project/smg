@@ -172,7 +172,6 @@ impl SnapshotQuery {
     }
 }
 
-/// 0 is no session's value.
 fn session_keys(stated: &[u64], sliced: bool) -> Result<Vec<Session>, Status> {
     let refused = |why: &str| Err(Status::invalid_argument(format!("session_keys: {why}")));
     match (sliced, stated.len()) {

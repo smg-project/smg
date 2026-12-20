@@ -99,9 +99,9 @@ const SHOWS: &str = "<!-- documents: ";
 
 const TENANTS: &str = "<!-- a host that states tenants -->";
 
-/// The documents the pages show under that mark: the two worked examples of
+/// The documents the pages show under that mark: the three worked examples of
 /// the page of a rate limit by tenant.
-const TENANT_DOCUMENTS: usize = 2;
+const TENANT_DOCUMENTS: usize = 3;
 
 /// The mark before a hold document. It runs under a host that holds requests, as an SMG gateway
 /// does with its priority scheduler off. The stock catalog refuses it at its `scheduler.mode`.

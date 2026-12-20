@@ -1034,9 +1034,8 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
 
 #[tokio::test]
 async fn an_emptied_rank_sheds_its_stale_queue_counts() {
-    // A terminal batch's snapshot is sampled before its own finish commits, so an idle rank's last
-    // report is "still busy"; once a rank's in-flight set empties its stored queue counts must be
-    // zeroed.
+    // An idle rank's last report may still read busy, so once a rank's in-flight set empties its
+    // stored queue counts must be zeroed.
     let (client, mut engines, _ns) = connect_ranks(2, false).await;
 
     let mut stream = client.submit(request_for("last", 0)).await.unwrap();
@@ -1361,6 +1360,7 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
 
     for (id, dropped) in [("pd-live", false), ("pd-dropped", true)] {
         let stream = client.submit(pd_prefill_request(id, 0)).await.unwrap();
+        // No await between the drop and the routing, so the queued abort cannot run first.
         let mut live = (!dropped).then_some(stream);
         Dispatcher {
             inner: client.inner.clone(),
@@ -3798,6 +3798,8 @@ async fn saturate_input(client: &EngineCoreClient) {
     .expect("transport-owned payload budget becomes full");
 }
 
+/// One large request fits under it, so a submit queued behind the stall is admitted however late it
+/// starts; two do not, so the writer stalls on the second saturation frame.
 const QUEUED_SUBMIT_BYTES: usize = 96 << 20;
 
 async fn saturate_input_for_a_queued_submit(client: &EngineCoreClient) {
@@ -4742,6 +4744,7 @@ async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
     );
     let deadline = std::time::Instant::now() + 20 * WINDOW;
     loop {
+        // `refused` first: read after `waiting_since`, a write between them would fail the assert.
         let refused = client.inner.refused.load(Ordering::Acquire);
         let oldest = client.inner.waiting_since.lock().front().copied();
         let Some(since) = oldest else {
@@ -5638,6 +5641,7 @@ async fn an_add_the_engine_never_received_queues_no_allowance_on_the_wire() {
         3,
         "only the prompt the engine read is in hand"
     );
+    // Set only now, so the window counts from the one output below and not from the setup.
     let window = Duration::from_secs(2);
     client.set_silence_death_timeout(window);
     let answered = std::time::Instant::now();

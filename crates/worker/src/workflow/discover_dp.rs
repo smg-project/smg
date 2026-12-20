@@ -24,6 +24,8 @@ use crate::{
     UNKNOWN_MODEL_ID,
 };
 
+/// The DP info the discovered labels hold: `None` where they name no DP size, an error where the
+/// size they name is not a usable number.
 pub fn dp_info_from_labels(labels: &HashMap<String, String>) -> Result<Option<DpInfo>, String> {
     let dp_size = crate::labels::routing_dp_width_from_labels(labels)?;
 
@@ -141,8 +143,9 @@ fn plain_worker_warning(url: &str, ranks: usize, read: &str) -> String {
     )
 }
 
-/// An HTTP worker of several ranks keeps its shape only if one read of its load route holds a row
-/// for every rank; its rank workers read loads there alone.
+/// Unless the host's connector keeps a load source for it, an HTTP worker of several ranks keeps
+/// its shape only if one read of its load route holds a row for every rank; its rank workers read
+/// loads there alone.
 pub struct DiscoverDpInfoStep;
 
 #[async_trait]

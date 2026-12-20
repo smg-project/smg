@@ -132,7 +132,7 @@ impl<G> fmt::Debug for Asked<'_, G> {
 
 impl InProcess {
     /// `wait` sets the timeout and the controller budget in microseconds (capped at `u32::MAX` on
-    /// the wire); zero `wait` disables asking.
+    /// the wire), which a filed ticket's remaining time can extend; zero `wait` disables asking.
     pub fn place_asked<'k, G: Generation>(
         &'static self,
         link: &'k Link,
@@ -156,6 +156,8 @@ impl InProcess {
         self.place_asked_with_cancel(link, objects, request, profile, wait, None)
     }
 
+    /// If this wait is dropped after queuing a new frame, the callback receives the supplied start
+    /// time.
     pub fn place_asked_with_cancel<'k, G: Generation>(
         &'static self,
         link: &'k Link,
@@ -593,8 +595,8 @@ fn named_places<'m>(
     }
 }
 
-/// Every list must supply the same usable runtime number or the ask could constrain the wrong set
-/// of workers.
+/// Every list must lack facts (the stated demand is used) or every list supply the same usable
+/// runtime number, else the ask could constrain the wrong set of workers.
 fn read_by_all<'l, G: Generation>(
     objects: &Objects<G>,
     lists: impl Iterator<Item = LentList<'l>>,
@@ -663,11 +665,15 @@ impl<G: Generation> Asked<'_, G> {
         cause.as_ref()
     }
 
+    /// Whether a new frame received a readable decision or [`DecisionUnavailable::Busy`] within the
+    /// wait; `None` for an unsent frame or a resumed wait.
     #[must_use]
     pub fn heard(&self) -> Option<bool> {
         self.heard
     }
 
+    /// Why the host may place the request, including a skipped ask; `None` when the controller
+    /// answered.
     #[must_use]
     pub fn by_host(&self) -> Option<ByHost> {
         let (cause, _) = self.answer.as_ref().err()?;
@@ -681,10 +687,12 @@ impl<G: Generation> Asked<'_, G> {
         matches!(&self.answer, Ok((held, _)) if picked(held.decision()).is_err())
     }
 
+    /// Places `request` by the controller's answer, restated against the current lists.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         self.placed(request, &mut None)
     }
 
+    /// [`Self::place`], also saying why the controller's pick was given up when it was.
     pub fn place_saying<'a>(
         self,
         request: &PlaceRequest<'a>,
@@ -843,6 +851,8 @@ impl<G: Generation> Asked<'_, G> {
     }
 }
 
+/// Consume a decode answer once with `decode_placed` on the placement or side that called
+/// `decode_asked`.
 #[must_use = "a decode call's answer is placed by `decode_placed`: one dropped gives the side up"]
 pub struct DecodeAsked<'k, G> {
     objects: &'k Objects<G>,
@@ -914,6 +924,7 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
         }
     }
 
+    /// Whether the controller answered this call, as for [`Asked::heard`].
     #[must_use]
     pub fn heard(&self) -> Option<bool> {
         self.heard

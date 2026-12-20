@@ -13,7 +13,7 @@ use crate::service::gossip::{self, gossip_message, NodeState, NodeStatus, NodeUp
 
 pub type ClusterState = Arc<RwLock<BTreeMap<String, NodeState>>>;
 
-/// An unknown status value reads as `Init`.
+/// The status a table entry carries, for the log lines (an unknown value reads as `Init`).
 pub fn status_of(entry: &NodeState) -> NodeStatus {
     NodeStatus::try_from(entry.status).unwrap_or(NodeStatus::Init)
 }
@@ -26,6 +26,8 @@ pub(crate) fn is_live(entry: &NodeState) -> bool {
 /// its member answered under, it marks a retired alias.
 pub(crate) const DISCOVERED: &str = "discovered";
 
+/// Whether `entry` is marked discovered: written from a watch of pods, a probe verdict or a retired
+/// alias rather than by the member itself.
 pub fn is_discovered(entry: &NodeState) -> bool {
     entry.metadata.contains_key(DISCOVERED)
 }
@@ -1553,6 +1555,8 @@ fn replaces(
     later || (same && (leave || word))
 }
 
+/// A node's membership table, for a writer outside the mesh such as a watch of pods: its writes
+/// happen only where the membership rule (`write_member`) lets them.
 #[derive(Clone)]
 pub struct MemberTable {
     state: ClusterState,
@@ -1590,14 +1594,19 @@ impl MemberTable {
         self.write(Write::Terminating { name, socket })
     }
 
+    /// Records that the pod `name`, which took the name after waiting for it, is terminating at
+    /// `socket`, and writes its confirmed member Down where the membership rule lets it.
     pub fn pod_seen_terminating(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::SeenTerminating { name, socket })
     }
 
+    /// Gives the pod `name`, which waited while another pod held the name and takes it at `socket`,
+    /// the members it answered as there while it waited, so its end ends them.
     pub fn pod_took_name(&self, name: &str, socket: String) {
         self.pod_took_name_since(name, socket, 0);
     }
 
+    /// As [`Self::pod_took_name`], adopting only provisional claims marked at or after `since`.
     pub fn pod_took_name_since(&self, name: &str, socket: String, since: u64) {
         self.write(Write::TookName {
             name,
@@ -1616,10 +1625,14 @@ impl MemberTable {
         self.write(Write::Deleted(name))
     }
 
+    /// Ends the pod `name` that a new pod of that name replaced, so no answer to a probe of the old
+    /// pod counts for the new one.
     pub fn pod_replaced(&self, name: &str) {
         self.write(Write::Replaced(name));
     }
 
+    /// Ends the pod `name` that waited while another pod held the name, at `sockets` alone, so no
+    /// answer to a probe sent there before counts.
     pub fn namesake_ended(&self, name: &str, sockets: Vec<String>) -> Option<Written> {
         self.write(Write::NamesakeEnded {
             name,
@@ -1628,6 +1641,8 @@ impl MemberTable {
         })
     }
 
+    /// Ends, as [`Self::namesake_ended`] does, the pod `name` that waited and starts to terminate
+    /// at `sockets`, keeping the member its discovery answered as for its removal to end.
     pub fn namesake_terminating(&self, name: &str, sockets: Vec<String>) -> Option<Written> {
         self.write(Write::NamesakeEnded {
             name,
@@ -1636,6 +1651,7 @@ impl MemberTable {
         })
     }
 
+    /// Whether `address` is the one this node's own table entry carries (false while it has none).
     pub fn is_own_address(&self, address: &str) -> bool {
         self.state
             .read()
@@ -1654,7 +1670,8 @@ impl MemberTable {
     }
 }
 
-/// The caller writes it only when the status held before differs.
+/// `crates/mesh/src/README.md` lists this format and every `how` spelling. The caller writes it
+/// only when the status held before differs.
 pub fn member_transition_line(entry: &NodeState, how: impl std::fmt::Display) -> String {
     format!(
         "Member {} is {:?} at version {} ({how})",

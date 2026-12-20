@@ -1,10 +1,3 @@
-//! The resize target of the Qwen-family `smart_resize`, pinned to the
-//! reference image processor's values, including the degenerate shapes where
-//! a side rounds to zero and the order of the rounding, the floor to one
-//! factor and the pixel-budget test decides the grid. The golden comes from
-//! `scripts/generate_qwen_smart_resize_golden.py`; its MiniMax-M3 section,
-//! whose reference floors first, is checked by the base processor's own
-//! unit tests.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -46,8 +39,6 @@ fn preprocessor_config(family: &Family) -> PreProcessorConfig {
     .unwrap()
 }
 
-/// The crate's resize for a Qwen family of the golden, through the processor
-/// built from the family's preprocessor configuration.
 fn resize_for(name: &str, family: &Family) -> Resize {
     match name {
         "qwen2_vl" => {

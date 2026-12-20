@@ -4,7 +4,10 @@ use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqA
 use serde_json::{map::Entry, Map, Number, Value};
 use serde_path_to_error::Segment;
 
-use crate::document::spec::{PolicySpec, DOCUMENT_BYTES};
+use crate::document::{
+    spec::{PolicySpec, DOCUMENT_BYTES},
+    MapStructs,
+};
 
 /// Sized for a controller's 64 MiB budget per apply beyond the input.
 pub const MAX_DOCUMENT_BYTES: u64 = DOCUMENT_BYTES;
@@ -37,6 +40,7 @@ pub enum Format {
 }
 
 impl Format {
+    /// The format of the file at `path`: JSON for a `json` extension in any ASCII case, else YAML.
     pub fn of(path: &Path) -> Self {
         let json = path
             .extension()
@@ -55,6 +59,7 @@ impl Format {
         }
     }
 
+    /// The format whose [`Format::as_str`] name is exactly `name`, or `None`.
     pub fn named(name: &str) -> Option<Self> {
         [Self::Yaml, Self::Json]
             .into_iter()
@@ -89,7 +94,7 @@ fn placed(values: Value) -> Result<PolicySpec, Refused> {
             item: false,
         });
     }
-    serde_path_to_error::deserialize(values).map_err(|refused| {
+    serde_path_to_error::deserialize(MapStructs(values)).map_err(|refused| {
         let item = matches!(refused.path().iter().next_back(), Some(Segment::Seq { .. }));
         let renamed = renamed(refused.path());
         let path = refused.path().to_string();
@@ -116,8 +121,8 @@ fn cured(message: String, item: bool) -> String {
         .and_then(|(found, expected)| {
             let word = found.split([' ', '`']).next().unwrap_or(found);
             let text = expected == "a string";
-            let holds =
-                ["a sequence", "a map"].contains(&expected) || expected.starts_with("struct ");
+            let seq = expected == "a sequence";
+            let map = expected == "a map" || expected.starts_with("struct ");
             match word {
                 "integer" | "floating" | "boolean" if text => {
                     Some("text that reads as a number, a boolean or a null is written in quotes")
@@ -128,12 +133,18 @@ fn cured(message: String, item: bool) -> String {
                 "null" if text => Some(
                     "a key with nothing under it is a null: take the key out, or write its text in quotes",
                 ),
-                "null" if holds && item => Some(
-                    "a list item with nothing in it is a null: take the item out, or write [] or {}",
+                "null" if seq && item => Some(
+                    "a list item with nothing in it is a null: take the item out, or write []",
                 ),
-                "null" if holds => Some(
-                    "a key with nothing under it is a null: take the key out, or write [] or {}",
+                "null" if seq => {
+                    Some("a key with nothing under it is a null: take the key out, or write []")
+                }
+                "null" if map && item => Some(
+                    "a list item with nothing in it is a null: take the item out, or write {}",
                 ),
+                "null" if map => {
+                    Some("a key with nothing under it is a null: take the key out, or write {}")
+                }
                 _ => None,
             }
         });
@@ -187,8 +198,6 @@ impl Refused {
     }
 }
 
-/// The parser follows at most 100 aliases per input node; lists nest 128 deep, maps with keys 127
-/// because reading a key takes one level.
 pub(super) fn read_yaml(document: &[u8]) -> Result<Value, String> {
     let left = Left::whole();
     Weighed(&left)
@@ -222,6 +231,7 @@ struct Left {
 }
 
 impl Left {
+    /// The whole bound even for a small file, so its profiles can share values by alias.
     fn whole() -> Self {
         let bytes = usize::try_from(MAX_DOCUMENT_BYTES).unwrap_or(usize::MAX);
         Self {

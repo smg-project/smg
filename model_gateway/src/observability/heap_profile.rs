@@ -12,12 +12,14 @@ use metrics::{counter, describe_counter};
 use serde::Serialize;
 use smg_external_router::error;
 
+/// Whether this binary's allocator can write a profile.
 pub const BUILT: bool = cfg!(all(
     feature = "jemalloc-profiling",
     not(target_env = "msvc"),
     not(target_env = "musl")
 ));
 
+/// What a dump request came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HeapProfile {
     /// The profile is at `path`; `prof_active` is jemalloc's sampling state
@@ -68,6 +70,8 @@ impl IntoResponse for HeapProfile {
     }
 }
 
+/// Write a heap profile into `dir`, blocking the thread, and count each attempt that reaches
+/// jemalloc.
 pub fn dump(dir: Option<&Path>) -> HeapProfile {
     if !BUILT {
         return HeapProfile::NotBuilt;

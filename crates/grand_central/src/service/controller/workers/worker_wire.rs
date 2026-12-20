@@ -571,6 +571,7 @@ pub(crate) fn generation_told(generation: u64) -> proto::GenerationEvent {
     }
 }
 
+/// `now` must be the part's arrival: a row's instant is `now` less the age told at its send.
 pub(crate) fn told_part(
     told: &proto::ReplicationSnapshot,
     now: Instant,
@@ -759,7 +760,7 @@ fn over(
         facts.models.clone_from(&spec.models);
     }
     // The labels of record are the registration's, whole; the call that lays them keeps the
-    // engine's KV transfer id the standing row holds.
+    // standing row's engine KV transfer id only where a registration in place states none.
     facts.labels = spec
         .labels
         .iter()

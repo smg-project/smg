@@ -480,6 +480,7 @@ pub struct GatewayController {
 }
 
 impl GatewayController {
+    /// A controller and the handle its compiled state is read through.
     pub fn new(
         client: Client,
         config: GatewayControllerConfig,
@@ -517,6 +518,8 @@ impl GatewayController {
         }
     }
 
+    /// Watch the cluster, publish each compiled snapshot and, while leader, write status until
+    /// `shutdown` completes.
     pub async fn run(self, shutdown: impl Future<Output = ()>) {
         let (classes, class_writer) = reflector::store();
         let (gateways, gateway_writer) = reflector::store();

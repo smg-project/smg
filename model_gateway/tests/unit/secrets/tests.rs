@@ -855,6 +855,7 @@ fn relative_paths_deduplicate_to_a_single_normalized_watch_directory() {
     let _ = write(dir.path(), "server.pem", "cert");
     let _ = write(dir.path(), "server.key", "key");
 
+    // Built from the cwd, not by changing it: the cwd is process-wide and tests run in parallel.
     let cwd = std::env::current_dir().expect("cwd");
     let canon_dir = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
     let cert_file = canon_dir.join("server.pem");

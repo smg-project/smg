@@ -15,6 +15,8 @@ use crate::{
     json::Prefix,
 };
 
+/// A whole output as the Messages API reports it: the content blocks and the stop reason, and the
+/// calls whose `tool_use` block could not carry their arguments.
 #[derive(Clone, Debug)]
 pub struct Output {
     pub content: Vec<ContentBlock>,
@@ -24,6 +26,8 @@ pub struct Output {
     pub refused: Vec<RefusedInput>,
 }
 
+/// A call whose `tool_use` block carries `{}` in place of arguments that are JSON by their syntax
+/// ([`Output::refused`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusedInput {
     pub index: u32,
@@ -32,6 +36,7 @@ pub struct RefusedInput {
     pub why: String,
 }
 
+/// The message's content and stop reason, folded from a whole event sequence.
 pub fn output<'a, 'd: 'a>(events: impl IntoIterator<Item = &'a Event<'d>>) -> Output {
     let folded = fold(events);
     let mut blocks = Vec::new();
@@ -75,6 +80,7 @@ pub fn output<'a, 'd: 'a>(events: impl IntoIterator<Item = &'a Event<'d>>) -> Ou
     }
 }
 
+/// One per message and choice: block indices count on from the last block fed.
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
     open: Option<Block>,
@@ -98,15 +104,19 @@ enum Block {
 }
 
 impl Stream {
+    /// A machine with no block open; the first block gets index zero.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// For a request whose `thinking.display` is `omitted`: a thinking block opens, carries one
+    /// empty `thinking_delta` before its signature, and closes; its text is withheld.
     pub fn withholding_thinking_text(mut self) -> Self {
         self.thinking_text_withheld = true;
         self
     }
 
+    /// Appends the stream events `event` produces to `out`, in order.
     pub fn feed(
         &mut self,
         event: &Event<'_>,
@@ -155,7 +165,7 @@ impl Stream {
         None
     }
 
-    /// For a stream that ends without `Finish`; `feed` does this itself at `Finish`.
+    /// Closes the open block for a stream that ends without `Finish`; `feed` does so at `Finish`.
     pub fn close(&mut self, out: &mut Vec<MessageStreamEvent>) {
         self.stop_open(out);
         self.held.clear();
@@ -295,7 +305,7 @@ fn tool_use_id(id: &str) -> String {
 }
 
 /// `Err` is the reader's refusal when the arguments are one whole JSON text that no value holds;
-/// incomplete JSON gives the value its complete members make, or `{}`.
+/// other text gives the value its complete members make, or `{}`.
 fn input(arguments: &str) -> Result<Value, String> {
     match serde_json::from_str(arguments) {
         Ok(value) => Ok(value),

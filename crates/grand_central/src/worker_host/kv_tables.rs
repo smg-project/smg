@@ -22,6 +22,8 @@ use crate::{engine::view::WorkerId, store::workers::WorkerRow};
 #[path = "../../tests/unit/worker_host/kv_tables/tests.rs"]
 mod tests;
 
+/// Workers one model's index holds at once (the chain index's ceiling); a row stated past it holds
+/// no lane until a later statement of it finds a place.
 pub const INDEX_WORKERS: usize = 1_024;
 
 trait Blocks {
@@ -58,6 +60,7 @@ pub struct LaneWriter<'a> {
 }
 
 impl LaneWriter<'_> {
+    /// The row's id in its model's index.
     pub fn worker(&self) -> u32 {
         self.held.worker
     }
@@ -95,6 +98,8 @@ impl LaneWriter<'_> {
         self.held.index.chain.apply_cleared(self.held.worker, map);
     }
 
+    /// The row's view of its cache groups other than main attention, in the model's group views,
+    /// created at the first call.
     pub fn groups(&self) -> Arc<WorkerGroups> {
         self.held.index.groups.get_or_create(self.held.worker)
     }
@@ -319,12 +324,13 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
     facts.models.first().filter(|_| facts.signals.events)
 }
 
+/// The worker host's KV tables: the lanes, the indexes they write and the block sizes of record.
 #[derive(Default)]
 pub struct KvTables {
     table: Mutex<Table>,
     resyncs: [AtomicU64; REASONS],
-    /// Bumped whenever `block_sizes` changes so [`super::kv::KvAdapter`] can skip its `learn()`
-    /// lock path without missing updates.
+    /// Bumped inside `table` lock on every `block_sizes` change so [`super::kv::KvAdapter`] skips
+    /// `learn()` and [`Self::block_sizes`] reads `(epoch, sizes)` atomically.
     block_sizes_epoch: AtomicU32,
 }
 
@@ -552,6 +558,8 @@ impl KvTables {
         pending
     }
 
+    /// The cursor of the row `id` at `rank`, once the rank has been heard from; `None` for a row
+    /// that holds no lane at that rank.
     pub fn cursor(&self, id: WorkerId, rank: u16) -> Option<KvCursor> {
         let lane = self.lane(id, Some(rank))?;
         let lane = lane.lock();
@@ -564,22 +572,26 @@ impl KvTables {
         }
     }
 
-    /// Block size in tokens; provisional and only raised until a stored block confirms it. `None`
-    /// where none was named.
+    /// Block size in tokens: a registration's, only raised, until a stored block sets it to the
+    /// engines' widest stored block; registrations then no longer move it. `None` where none was
+    /// named.
     pub fn block_size(&self, model: &str) -> Option<u32> {
         self.table.lock().block_sizes.get(model).copied()
     }
 
+    /// Returns `(block_sizes_epoch, sizes)` under one `table` lock for `Welcome`, `HashingPush`
+    /// and `unlike_block_sizes`; writers must bump `block_sizes_epoch` inside that lock.
     #[cfg(feature = "controller")]
-    pub(crate) fn block_sizes(&self) -> Vec<(String, u32)> {
+    pub(crate) fn block_sizes(&self) -> (u32, Vec<(String, u32)>) {
         let table = self.table.lock();
         let sizes = table.block_sizes.iter();
-        sizes.map(|(model, size)| (model.clone(), *size)).collect()
+        let sizes = sizes.map(|(model, size)| (model.clone(), *size)).collect();
+        (self.block_sizes_epoch.load(Ordering::Acquire), sizes)
     }
 
     /// Monotonic counter bumped whenever `block_sizes` is updated or cleared.
     #[inline]
-    pub(super) fn block_sizes_epoch(&self) -> u32 {
+    pub(crate) fn block_sizes_epoch(&self) -> u32 {
         self.block_sizes_epoch.load(Ordering::Acquire)
     }
 
@@ -594,18 +606,23 @@ impl KvTables {
 
     /// Drop the size of record so a returning model can set it anew.
     pub(super) fn forget_block_size(&self, model: &str) {
-        self.table.lock().block_sizes.remove(model);
-        self.block_sizes_epoch.fetch_add(1, Ordering::Release);
+        let mut table = self.table.lock();
+        if table.block_sizes.remove(model).is_some() {
+            self.block_sizes_epoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn note(&self, reason: ResyncReason) {
         self.resyncs[slot(reason)].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// How many resyncs were recorded for `reason`.
     pub fn resyncs(&self, reason: ResyncReason) -> u64 {
         self.resyncs[slot(reason)].load(Ordering::Relaxed)
     }
 
+    /// Blocks the index holds for the row of `id` at `rank`; `0` for a row that holds no lane
+    /// there.
     pub fn indexed_blocks(&self, id: WorkerId, rank: u16) -> usize {
         let Some(lane) = self.lane(id, Some(rank)) else {
             return 0;

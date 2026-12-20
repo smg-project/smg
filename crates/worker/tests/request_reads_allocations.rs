@@ -132,7 +132,7 @@ fn reads_of_a_request(
     ]
 }
 
-/// Each is taken on its second run: the first builds what the later ones share.
+/// Each row is taken on its second run: the first builds what the later ones share.
 fn rows() -> Vec<Vec<(&'static str, usize)>> {
     WORKERS
         .iter()

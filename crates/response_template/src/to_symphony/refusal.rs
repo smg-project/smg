@@ -55,6 +55,7 @@ pub enum Construct {
 }
 
 impl Construct {
+    /// The stable code: the variant's name.
     pub fn code(self) -> &'static str {
         match self {
             Self::InlineFlags => "InlineFlags",
@@ -115,6 +116,8 @@ impl fmt::Display for Construct {
     }
 }
 
+/// A construct of the template that the compile cannot carry, scoped to `response_template` or
+/// `Field 'name'`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{scope}: {construct}: {detail}")]
 pub struct Refusal {
@@ -128,10 +131,12 @@ pub struct Refusal {
 pub struct Refusals(pub(super) Vec<Refusal>);
 
 impl Refusals {
+    /// Every refusal, in the order the compile met them.
     pub fn refusals(&self) -> &[Refusal] {
         &self.0
     }
 
+    /// The distinct constructs refused, sorted.
     pub fn constructs(&self) -> Vec<Construct> {
         let mut codes: Vec<Construct> = self.0.iter().map(|refusal| refusal.construct).collect();
         codes.sort_unstable();

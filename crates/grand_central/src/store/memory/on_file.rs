@@ -160,6 +160,7 @@ impl MemoryStore {
         (kept.sides.into_sorted_vec(), kept.left_out)
     }
 
+    /// Reads only the gateways already in `counts`: each gains its leases with a side in flight.
     pub(crate) fn in_flight_by_gateway(&self, counts: &mut FxHashMap<GatewayId, u32>) {
         for file in self.files.iter() {
             let mut named = counts.iter_mut();

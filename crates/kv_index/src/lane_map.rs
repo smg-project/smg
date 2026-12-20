@@ -21,13 +21,10 @@ pub struct BlockRef {
     pub offset: u32,
 }
 
-/// Smallest table a non-empty map allocates.
 const MIN_SLOTS: usize = 16;
-/// How many keys ahead a batch touches.
 const AHEAD: usize = 8;
 /// Run id that marks an empty slot (never a live location: run ids are below 2^26).
 const EMPTY: u32 = u32::MAX;
-/// Tag of an empty slot; a full slot's tag is seven bits of its mixed key with the top bit set.
 const VACANT: u8 = 0;
 
 #[derive(Clone, Copy)]
@@ -47,9 +44,7 @@ const EMPTY_SLOT: Slot = Slot {
 
 /// One worker's blocks by engine hash: where each lives in the chain index.
 pub struct ChainBlockMap {
-    /// Power-of-two length, or empty before the first insert.
     slots: Box<[Slot]>,
-    /// One tag per slot: `VACANT`, or the key's fingerprint.
     tags: Box<[u8]>,
     len: usize,
     shift: u32,
@@ -160,7 +155,6 @@ impl ChainBlockMap {
         })
     }
 
-    /// Room for `additional` more entries under three-quarters load.
     fn reserve(&mut self, additional: usize) {
         let needed = self.len + additional;
         if needed * 4 <= self.slots.len() * 3 {
@@ -214,10 +208,17 @@ impl ChainBlockMap {
 
     /// Remove `key`; its location when it was present.
     pub fn remove(&mut self, key: SequenceHash) -> Option<BlockRef> {
-        self.remove_mixed(self.mixed(key.0))
+        self.remove_one(self.mixed(key.0))
+    }
+
+    /// Keeps `remove_mixed` out of line for `remove` without exporting a non-inlined `remove`.
+    #[inline(never)]
+    fn remove_one(&mut self, mixed: u64) -> Option<BlockRef> {
+        self.remove_mixed(mixed)
     }
 
     /// [`Self::remove`] given the mixed key, which a batch keeps from the key's touch.
+    #[inline(always)]
     fn remove_mixed(&mut self, mixed: u64) -> Option<BlockRef> {
         if self.len == 0 {
             return None;
@@ -252,7 +253,6 @@ impl ChainBlockMap {
         Some(removed)
     }
 
-    /// Prefetch hint for the home slot of a mixed key, so the misses of a batch overlap.
     #[inline]
     fn touch(&self, mixed: u64) {
         if !self.slots.is_empty() {
@@ -262,9 +262,6 @@ impl ChainBlockMap {
         }
     }
 
-    /// Remove every key of a batch, reporting each present one's location. Home slots are touched
-    /// `AHEAD` keys early; each key is mixed once, at its touch, and waits in a ring of `AHEAD`
-    /// words.
     pub(crate) fn remove_all(
         &mut self,
         keys: &[SequenceHash],
@@ -290,11 +287,8 @@ impl ChainBlockMap {
         }
     }
 
-    /// Insert consecutive blocks starting at `first` for the keys given: the lane map writes of one
-    /// store. Home slots and mixing are batched as in [`Self::remove_all`]. A key already present
-    /// moves to its new place and `on_moved` sees its old and new places; a key stored again at
-    /// the same `BlockRef` gets no call. A changed `BlockRef` need not be a move (a split forwards
-    /// places), so the caller filters with `forwards_to`.
+    /// A changed `BlockRef` need not be a move (a split forwards places), so the caller filters
+    /// with `forwards_to`.
     pub(crate) fn insert_run(
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash>,

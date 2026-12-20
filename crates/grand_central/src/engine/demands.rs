@@ -1,3 +1,4 @@
+/// Where a request's media by reference may be processed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum References {
@@ -32,6 +33,7 @@ pub struct Demands {
 }
 
 impl Demands {
+    /// Whether the request demands nothing, so no worker fact needs reading.
     #[must_use]
     pub const fn is_none(self) -> bool {
         // Every field by name, no rest: a demand added later does not build until read here.
@@ -57,6 +59,8 @@ impl Demands {
             && matches!(references_unless_stripped, References::None)
     }
 
+    /// The demand a worker fails first, in the order of [`UnmetDemand`]: `vision` is the bit its
+    /// row carries, whether it takes images, and `facts` what it states beside its row.
     #[must_use]
     pub const fn unmet_by(self, vision: bool, facts: DemandFacts) -> Option<UnmetDemand> {
         if !self.on_runtime(facts) {
@@ -119,6 +123,8 @@ impl Demands {
         None
     }
 
+    /// What an encoder beside a pair is held to: these demands without windows, decoding or cache
+    /// keys.
     #[must_use]
     pub const fn beside_pair(self) -> Self {
         let references = match self.references {
@@ -137,6 +143,8 @@ impl Demands {
         }
     }
 
+    /// What a side of a pair is held to where an encoder takes the request's media: these demands
+    /// without the media's.
     #[must_use]
     pub const fn beside_encoders(self) -> Self {
         Self {
@@ -150,12 +158,14 @@ impl Demands {
         }
     }
 
+    /// Whether a worker meets every demand ([`Self::unmet_by`]).
     #[must_use]
     pub const fn met_by(self, vision: bool, facts: DemandFacts) -> bool {
         self.unmet_by(vision, facts).is_none()
     }
 }
 
+/// What a worker offers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DemandFacts<Support = RouteSupport> {
@@ -196,6 +206,7 @@ impl RouteSupport {
     }
 }
 
+/// A demand this entry meets is met by every worker of the list, so the list is judged once by it.
 /// The reverse does not hold: where two workers state different things the entry keeps the lesser,
 /// and a demand it fails may still be met by each of them.
 #[cfg(feature = "in-process")]
@@ -249,6 +260,7 @@ impl LeastStated {
     }
 }
 
+/// A demand a worker fails; [`Demands::unmet_by`] names the first in variant order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum UnmetDemand {

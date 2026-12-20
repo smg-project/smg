@@ -2,6 +2,7 @@ use tokio_postgres::GenericClient;
 
 use crate::{core::describe_error, schema::SchemaConfig};
 
+/// A single forward-only schema migration.
 pub struct Migration {
     pub version: u32,
     pub description: &'static str,
@@ -10,8 +11,8 @@ pub struct Migration {
 
 pub const VERSIONS_TABLE: &str = "_schema_versions";
 
-/// Earlier builds hold the same key at session level while they migrate; the two kinds exclude each
-/// other.
+/// Held per transaction; earlier builds hold the same key at session level while they migrate, and
+/// the two kinds exclude each other.
 pub(crate) const POSTGRES_SCHEMA_LOCK_ID: i64 = 0x736D_675F_6D69_6772;
 
 fn oracle_versions_table(schema: &SchemaConfig) -> String {
@@ -194,6 +195,8 @@ pub(crate) fn bootstrap_oracle_schema(
     Ok(())
 }
 
+/// Runs the pending Oracle migrations on a synchronous `oracle::Connection` and returns the
+/// versions it applied.
 pub fn run_oracle_migrations(
     conn: &oracle::Connection,
     schema: &SchemaConfig,
@@ -408,6 +411,8 @@ pub async fn run_postgres_migrations(
     Ok(applied)
 }
 
+/// The statement that records one migration as applied, doing nothing when its version is already
+/// recorded.
 pub fn postgres_stamp_version_sql() -> String {
     format!(
         "INSERT INTO {VERSIONS_TABLE} (version, description) VALUES ($1, $2) \
@@ -415,6 +420,8 @@ pub fn postgres_stamp_version_sql() -> String {
     )
 }
 
+/// Records every migration in `migrations` as applied inside `tx`, for a fresh database whose
+/// tables were just created in their final shape.
 pub async fn stamp_postgres_versions(
     tx: &tokio_postgres::Transaction<'_>,
     migrations: &[Migration],
@@ -434,10 +441,13 @@ pub async fn stamp_postgres_versions(
     Ok(())
 }
 
+/// The query that tells whether the table named by `$1`, schema-qualified or not, exists on the
+/// connection's search path.
 pub fn postgres_table_exists_sql() -> &'static str {
     "SELECT to_regclass($1) IS NOT NULL"
 }
 
+/// Whether `table` exists in the database `tx` is connected to.
 pub async fn postgres_table_exists(
     tx: &tokio_postgres::Transaction<'_>,
     table: &str,

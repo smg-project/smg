@@ -80,6 +80,7 @@ const fn kv_stream_error_label(code: tonic::Code) -> &'static str {
     }
 }
 
+/// gRPC status code labels in [`KvEventTotals::stream_errors`] order.
 pub const KV_STREAM_ERRORS: [&str; 17] = {
     let mut labels = [""; 17];
     let mut i = 0;
@@ -176,6 +177,7 @@ const _: () = {
     }
 };
 
+/// Snapshot of a worker's KV event counters and availability state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KvEventTotals {

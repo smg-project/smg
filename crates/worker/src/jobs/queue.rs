@@ -25,14 +25,22 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
+/// What the queue reads of a job.
 pub trait QueueJob: Clone + Send + Sync + 'static {
+    /// The type name that marks a registration in the status records.
     const REGISTRATION_TYPE: &'static str;
 
+    /// The kind's name in a status record and a log line.
     fn job_type(&self) -> &'static str;
+    /// The address or name the job is recorded under.
     fn key(&self) -> &str;
+    /// The key as a log line may show it.
     fn shown_key(job_type: &str, key: &str) -> String;
+    /// Whether the job is a removal, which the kept slot takes first.
     fn is_removal(&self) -> bool;
+    /// Merges two kept removals that can run together into one job, else returns both in `Err`.
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)>;
+    /// The asker shown in logs and used to identify a kept removal.
     fn asker(&self) -> Option<&WorkerJobAsker> {
         None
     }
@@ -40,24 +48,32 @@ pub trait QueueJob: Clone + Send + Sync + 'static {
 
 #[async_trait]
 pub trait JobHost: Send + Sync + 'static {
+    /// The jobs this host runs.
     type Job: QueueJob;
+    /// The host's name in errors when it has shut down.
     const NAME: &'static str;
 
+    /// Runs the job to its end.
     async fn execute(self: &Arc<Self>, job: &Self::Job, run: &JobRun<'_>)
         -> Result<String, String>;
+    /// The id whose cancel mark the job owns, if any.
     fn mark_id(&self, _job: &Self::Job) -> Option<WorkerId> {
         None
     }
+    /// Called after a dispatcher slot is held, just before the job is sent.
     fn accepted(&self, _job: &Self::Job) {}
+    /// Called on failure before the job's status turns terminal.
     fn failed(&self, _job: &Self::Job) {}
 }
 
+/// The cancel marks available to a running job.
 pub struct JobRun<'a> {
     pub cancelled_before_start: &'a DashSet<WorkerId>,
     pub own_id: Option<&'a WorkerId>,
     pub ended_by_delete: &'a AtomicBool,
 }
 
+/// The queue capacity and the number of dispatcher permits.
 #[derive(Clone, Debug)]
 pub struct JobQueueConfig {
     pub queue_capacity: usize,
@@ -73,6 +89,7 @@ impl Default for JobQueueConfig {
     }
 }
 
+/// Queues jobs for a host and tracks their status and outcomes.
 pub struct JobQueue<H: JobHost> {
     tx: mpsc::Sender<Queued<H::Job>>,
     host: Weak<H>,
@@ -90,6 +107,7 @@ struct Queued<J> {
     waiter: Option<u64>,
 }
 
+/// Why [`JobQueue::submit_and_wait`] returned no success message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobOutcomeError {
     NotQueued(String),
@@ -123,13 +141,18 @@ impl<H: JobHost> std::fmt::Debug for JobQueue<H> {
 mod slots {
     use super::*;
 
+    /// The caller waiting on a job's outcome under the job's key, one per key at a time; `id` is
+    /// the caller's own, so a caller leaving takes its own entry alone.
     pub struct Waiter {
         pub id: u64,
         pub sender: oneshot::Sender<Result<String, String>>,
     }
 
+    /// The waiters for a job's outcome, by job key.
     pub type Outcomes = Arc<DashMap<String, Waiter>>;
 
+    /// Removes the caller's own waiter when the caller leaves [`JobQueue::submit_and_wait`] by any
+    /// path.
     pub struct WaiterSlot {
         pub outcomes: Outcomes,
         pub key: String,
@@ -143,6 +166,8 @@ mod slots {
         }
     }
 
+    /// The jobs kept for one key: its removals, taken in order before the latest job of any other
+    /// kind.
     pub struct Kept<J> {
         pub removals: VecDeque<J>,
         pub other: Option<J>,
@@ -318,6 +343,7 @@ impl<H: JobHost> JobQueue<H> {
         queue
     }
 
+    /// Returns the number of queued jobs and the number of free dispatcher permits.
     pub fn get_load_info(&self) -> (usize, usize) {
         let queue_depth = self.tx.max_capacity() - self.tx.capacity();
         let available_permits = self.concurrency_limit.available_permits();
@@ -534,6 +560,7 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
+    /// Submits a job without first claiming its key.
     pub async fn submit(&self, job: H::Job) -> Result<(), String> {
         self.submit_inner(job, false, None).await
     }
@@ -640,14 +667,17 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
+    /// Reads the status of the job recorded under the key.
     pub fn get_status(&self, worker_url: &str) -> Option<JobStatus> {
         self.status_map.get(worker_url).map(|entry| entry.clone())
     }
 
+    /// Gets the host if it is still alive.
     pub fn host(&self) -> Option<Arc<H>> {
         self.host.upgrade()
     }
 
+    /// Sets the cancel mark a job of this id reads when it starts.
     pub fn set_cancel_mark(&self, id: &WorkerId) {
         let marks = &self.cancelled_before_start;
         // A mark its job or the job's end took leaves its count behind.
@@ -661,6 +691,7 @@ impl<H: JobHost> JobQueue<H> {
         };
     }
 
+    /// Takes back the mark one `DELETE` set for this id.
     pub fn clear_cancel_mark(&self, id: &WorkerId) {
         if let Entry::Occupied(mut count) = self.mark_holders.entry(id.clone()) {
             *count.get_mut() -= 1;

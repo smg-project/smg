@@ -52,6 +52,7 @@ pub(crate) type DecodeParts<'p> = (
     Option<&'p mut DecisionGuard<&'static InProcess>>,
 );
 
+/// The encoders of an encode request's items, as the host's own worker objects.
 #[derive(Debug, Default)]
 pub struct Encoders(Option<Box<Named>>);
 
@@ -234,8 +235,8 @@ pub(crate) struct Followed {
     pub(crate) at_micros: u64,
 }
 
-/// The table reads the send's word as it stands then: where a claim took the pin's place since the
-/// follow, the worker joins the key's pins again.
+/// The table reads the send's word as it stands at the send: where a claim took the pin's place
+/// since the follow, the worker joins the key's pins again.
 struct PinOwed {
     door: &'static InProcess,
     stated: Followed,
@@ -490,11 +491,15 @@ impl Encoders {
         tell.is_some_and(Tell::owes)
     }
 
+    /// The placed items' encoders in the items' order: one per item, one per chunk of items, or one
+    /// for all where the items were placed as one; empty where nothing was placed.
     #[must_use]
     pub fn workers(&self) -> &[Arc<dyn Worker>] {
         self.0.as_deref().map_or(&[], |named| &named.workers)
     }
 
+    /// Whether the items were placed as one, on the one encoder
+    /// ([`EncodePlaced::one`](crate::engine::EncodePlaced::one)).
     #[must_use]
     pub fn one(&self) -> bool {
         self.0.as_deref().is_some_and(|named| named.one)
@@ -567,6 +572,7 @@ impl Named {
     }
 }
 
+/// One placed request, kept by its host until the request ends.
 #[derive(Debug)]
 pub struct Placement<'a> {
     pub worker: Arc<dyn Worker>,
@@ -638,8 +644,6 @@ impl Placement<'_> {
         let leased = decided.lease.is_some();
         let mut held = Held(if leased {
             let (door, gateway) = (engine.object, GatewayId::LOCAL);
-            // The guard's room is taken first and the guard written into it: made as a value and
-            // boxed afterwards, it would be written twice.
             let room = Box::new_uninit();
             let guard = DecisionGuard::holding(door, gateway, decided.copied(), later, now);
             Some(Box::write(room, guard))
@@ -652,8 +656,6 @@ impl Placement<'_> {
                 // Stated in the call that decided: a lease's word goes to the stages that stood at
                 // its issue, whatever document is in force when the placement is split.
                 held.take_as_told(told, index)?;
-                // After the take, which reads the guard last: a call that may write the guard
-                // before it makes every later read load its field again.
                 states(held);
                 Encoders::default()
             }
@@ -705,9 +707,9 @@ impl Placement<'_> {
         })
     }
 
-    pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
+    pub(crate) fn keep_held_tokens(&mut self, tokens: u32) {
         if let Some(held) = self.held.guard_mut() {
-            held.keep_held_blocks(blocks);
+            held.keep_held_tokens(tokens);
         }
     }
 
@@ -751,6 +753,8 @@ impl Placement<'_> {
         }
     }
 
+    /// The kind of source each side's sessions rule read its routing key from as an override: the
+    /// single side or a pair's prefill first, then a pair's decode.
     #[must_use]
     #[inline]
     pub fn key_read(&self) -> [KeyRead; 2] {
@@ -777,6 +781,8 @@ impl Placement<'_> {
         }
     }
 
+    /// The count owed where the host's own engine placed the request in its controller's stead
+    /// ([`WithoutController`]); an answer made of this placement makes it once, at the send.
     #[cfg(feature = "follower")]
     #[must_use]
     #[inline]
@@ -789,6 +795,8 @@ impl Placement<'_> {
         self.encoders.host_placed().count = Some(count);
     }
 
+    /// The id of the worker the request goes to, for the workers a next attempt states as tried:
+    /// the host's own id of it.
     #[must_use]
     pub fn id(&self) -> WorkerId {
         match self.held.guard() {
@@ -839,6 +847,8 @@ impl Placement<'_> {
         Some((door, key))
     }
 
+    /// The id of a pair's decode worker, as [`Self::id`] answers the prefill's; `None` where the
+    /// placement holds no decode worker.
     #[must_use]
     pub fn decode_id(&self) -> Option<WorkerId> {
         let decode = self.decode.as_deref()?;
@@ -894,6 +904,8 @@ impl Placement<'_> {
         self.decode_taken(request, None).map(|_| ())
     }
 
+    /// [`Self::decode_again`], also answering the routing key the call's decision read where it
+    /// differs from the first decision's: the host counts the decode under it from then on.
     pub fn decode_again_keyed<'k>(
         &mut self,
         request: &PlaceRequest<'k>,
@@ -902,7 +914,7 @@ impl Placement<'_> {
     }
 
     /// `counted` is the fingerprint of the key the host's load guard counts the request under on
-    /// its first decode, `0` for no key.
+    /// its first decode, `0` for no key; `None` goes by the key the pair's first decision read.
     pub(crate) fn decode_taken<'k>(
         &mut self,
         request: &PlaceRequest<'k>,
@@ -945,6 +957,7 @@ impl Placement<'_> {
         (&self.worker, &mut self.decode, self.held.guard_mut())
     }
 
+    /// Places the pair's decode by the answer [`Self::decode_asked`] waited for.
     #[cfg(feature = "follower")]
     pub fn decode_placed<G: Generation>(
         &mut self,
@@ -954,6 +967,8 @@ impl Placement<'_> {
         asked.placed(self, request, &mut None, None).map(|_| ())
     }
 
+    /// [`Self::decode_placed`], and beside its answer why the call gave a pick up: for a host that
+    /// counts or logs it.
     #[cfg(feature = "follower")]
     pub fn decode_placed_saying<G: Generation>(
         &mut self,

@@ -18,11 +18,14 @@ use tokio::sync::Notify;
 /// Called lock-free, outside any `WorkerRuntime` mutex, immediately after the atomic load counter
 /// update.
 pub trait WorkerLoadObserver: Send + Sync + fmt::Debug {
+    /// Called immediately after `load_counter` increased.
     fn on_load_incremented(&self);
 
+    /// Called immediately after `load_counter` decreased.
     fn on_load_decremented(&self);
 }
 
+/// RAII handle that unregisters a [`WorkerLoadObserver`] from its [`WorkerRuntime`] on drop.
 #[derive(Debug)]
 pub struct LoadObserverGuard {
     runtime: Weak<WorkerRuntime>,
@@ -45,9 +48,10 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    worker::WorkerStatus,
+    worker::{WorkerStatus, WorkerType},
 };
 
+/// Why the liveness tracker keeps a worker out of routing (see the `liveness` module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StallReason {
@@ -72,6 +76,8 @@ impl StallReason {
     }
 }
 
+/// A worker's health, breaker, load, overload and stall facts, read together for one routing
+/// decision.
 #[derive(Clone, Copy, Debug)]
 pub struct RoutingState {
     pub healthy: bool,
@@ -83,10 +89,14 @@ pub struct RoutingState {
 }
 
 impl RoutingState {
+    /// Whether the worker may take a request, overload aside: healthy, its circuit breaker closed
+    /// or half-open, and not stalled.
     pub const fn eligible_ignoring_overload(self) -> bool {
         self.healthy && self.can_execute && !self.stalled
     }
 
+    /// Whether the worker may take a request: [`Self::eligible_ignoring_overload`] and not
+    /// overloaded.
     pub const fn eligible(self) -> bool {
         self.eligible_ignoring_overload() && !self.overloaded
     }
@@ -158,6 +168,7 @@ const _: () = assert!(
         && BREAKER_OPEN_BIT & STALE_BIT == 0
 );
 
+/// Summary of a worker's published routing state for O(1) pool checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[repr(u8)]
@@ -183,6 +194,7 @@ const fn classify_published_state(code: u8) -> PublishedRouting {
     }
 }
 
+/// Coherent snapshot of one pool's published routing-state counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolRoutingSnapshot {
     len: usize,
@@ -190,16 +202,19 @@ pub struct PoolRoutingSnapshot {
 }
 
 impl PoolRoutingSnapshot {
+    /// Number of pool members in `state` at the snapshot instant.
     #[inline]
     pub const fn count(self, state: PublishedRouting) -> usize {
         self.counts[state as usize]
     }
 
+    /// Whether every member is [`PublishedRouting::Available`] (true if empty).
     #[inline]
     pub const fn all_available(self) -> bool {
         self.count(PublishedRouting::Available) == self.len
     }
 
+    /// Whether at least one member is [`PublishedRouting::Available`].
     #[inline]
     pub const fn any_available(self) -> bool {
         self.count(PublishedRouting::Available) > 0
@@ -220,8 +235,9 @@ const IN_FLIGHT_BITS: u32 = 20;
 const IN_FLIGHT_MASK: u64 = (1u64 << IN_FLIGHT_BITS) - 1;
 const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
 
-/// Writers add `EPOCH_STEP + 1` to `seq`, fence(Release) and store `published_state`, then
-/// decrement `counts[before]` before incrementing `counts[after]`, then decrement `seq`.
+/// Writers run three passes, each over every live summary attached to the runtime: add
+/// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
+/// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
 #[derive(Debug)]
 pub struct PoolRoutingSummary {
     len: usize,
@@ -292,12 +308,28 @@ impl PoolRoutingSummary {
         Some(summary)
     }
 
+    /// [`Self::from_workers`] of each of the `N` parts that `part_of` puts a worker's type in. A
+    /// type whose part is `N` or more is in none. It blocks on nothing.
+    pub fn by_worker_type<const N: usize>(
+        workers: &[Arc<dyn Worker>],
+        part_of: impl Fn(WorkerType) -> usize,
+    ) -> [Option<Arc<Self>>; N] {
+        let mut parts: [Vec<Arc<dyn Worker>>; N] = std::array::from_fn(|_| Vec::new());
+        for worker in workers {
+            if let Some(part) = parts.get_mut(part_of(*worker.worker_type())) {
+                part.push(Arc::clone(worker));
+            }
+        }
+        parts.map(|part| Self::from_workers(&part))
+    }
+
     /// Number of pool members tracked by this summary.
     #[inline]
     pub const fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether this summary tracks zero members.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
@@ -337,12 +369,15 @@ impl PoolRoutingSummary {
             .then_some(snaps)
     }
 
-    /// Non-blocking snapshot of all four counts; `None` if initialization or a writer is in flight or raced.
+    /// Non-blocking snapshot of all four counts; `None` if initialization or a writer is in flight
+    /// or raced.
     #[inline]
     pub fn try_snapshot(&self) -> Option<PoolRoutingSnapshot> {
         Self::read_coherent([self]).map(|[s]| s)
     }
 
+    /// Counts of two pools read at one instant, without blocking; `None` if initialization or a
+    /// writer is in flight or raced.
     #[inline]
     pub fn coherent_pair(
         first: &Self,
@@ -351,6 +386,8 @@ impl PoolRoutingSummary {
         Self::read_coherent([first, second]).map(|[a, b]| (a, b))
     }
 
+    /// Counts of three pools read at one instant, without blocking; `None` if initialization or a
+    /// writer is in flight or raced.
     #[inline]
     pub fn coherent_triple(
         first: &Self,
@@ -372,21 +409,64 @@ struct RoutingSummaries {
 }
 
 impl RoutingSummaries {
-    fn push(&mut self, observer: Weak<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
-        for (weak, weight) in self.inline.iter_mut().flatten().chain(&mut self.overflow) {
-            if weak.ptr_eq(&observer) {
-                *weight += 1;
-                return Some(observer);
+    fn push(&mut self, summary: &Arc<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
+        let ptr = Arc::as_ptr(summary);
+        let mut free = None;
+        for (i, slot) in self.inline.iter_mut().enumerate() {
+            match slot {
+                Some((w, wt)) if std::ptr::eq(w.as_ptr(), ptr) => {
+                    *wt += 1;
+                    return None;
+                }
+                Some((w, _)) if free.is_none() && w.strong_count() == 0 => free = Some(i),
+                None if free.is_none() => free = Some(i),
+                _ => {}
             }
         }
-        for slot in &mut self.inline {
-            if slot.as_ref().is_none_or(|(w, _)| w.strong_count() == 0) {
-                return slot.replace((observer, 1)).map(|(old, _)| old);
-            }
+        if !self.overflow.is_empty() {
+            return self.push_with_overflow(summary, free);
         }
-        self.overflow.retain(|(w, _)| w.strong_count() > 0);
-        self.overflow.push((observer, 1));
+        let entry = (Arc::downgrade(summary), 1);
+        if let Some(i) = free {
+            return self.inline[i].replace(entry).map(|(old, _)| old);
+        }
+        self.overflow.push(entry);
         None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_with_overflow(
+        &mut self,
+        summary: &Arc<PoolRoutingSummary>,
+        free: Option<usize>,
+    ) -> Option<Weak<PoolRoutingSummary>> {
+        let ptr = Arc::as_ptr(summary);
+        let replaced = if let Some((_, wt)) = self
+            .overflow
+            .iter_mut()
+            .find(|(w, _)| std::ptr::eq(w.as_ptr(), ptr))
+        {
+            *wt += 1;
+            None
+        } else if let Some(i) = free {
+            self.inline[i]
+                .replace((Arc::downgrade(summary), 1))
+                .map(|(old, _)| old)
+        } else {
+            self.overflow.retain(|(w, _)| w.strong_count() > 0);
+            self.overflow.push((Arc::downgrade(summary), 1));
+            return None;
+        };
+        if free.is_some() {
+            self.overflow.retain(|(w, _)| w.strong_count() > 0);
+            for slot in &mut self.inline {
+                if slot.as_ref().is_none_or(|(w, _)| w.strong_count() == 0) {
+                    *slot = self.overflow.pop();
+                }
+            }
+        }
+        replaced
     }
 
     fn notify(
@@ -408,12 +488,26 @@ impl RoutingSummaries {
             }
         }
         let mut overflow = Vec::new();
-        self.overflow.retain(|(w, wt)| {
-            w.upgrade().is_some_and(|s| {
-                overflow.push((s, *wt));
-                true
-            })
-        });
+        if !self.overflow.is_empty() {
+            let mut i = 0;
+            while i < self.overflow.len() {
+                let Some(s) = self.overflow[i].0.upgrade() else {
+                    self.overflow.swap_remove(i);
+                    continue;
+                };
+                let wt = self.overflow[i].1;
+                if n < 4 {
+                    if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
+                        *slot = Some(self.overflow.swap_remove(i));
+                        inline[n] = Some((s, wt));
+                        n += 1;
+                        continue;
+                    }
+                }
+                overflow.push((s, wt));
+                i += 1;
+            }
+        }
         if n == 0 && overflow.is_empty() {
             return publish();
         }
@@ -540,6 +634,7 @@ impl LoadTimeline {
     }
 }
 
+/// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
     status: AtomicU8,
@@ -570,6 +665,8 @@ pub struct WorkerRuntime {
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
+    /// Fast-path flag paired with `pending_summaries` so uncontended unlocks skip `ArcSwap::load`.
+    has_pending_summaries: AtomicBool,
     routing_summaries: Mutex<RoutingSummaries>,
     pending_summaries: ArcSwapOption<PendingSummary>,
     /// In [`super::health::liveness::now_ms`] milliseconds.
@@ -590,6 +687,8 @@ pub struct WorkerRuntime {
     busy_since_ms: AtomicU64,
     tracked_in_flight: AtomicUsize,
     producing_streams: AtomicUsize,
+    /// One lock for the whole book: a request's end racing another's start would otherwise lose
+    /// the busy interval.
     prefill: Mutex<PrefillBook>,
     has_load_observers: AtomicBool,
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
@@ -597,6 +696,8 @@ pub struct WorkerRuntime {
     kv_events: OnceLock<Box<KvEventStats>>,
 }
 
+/// Low on purpose: a higher prior can call a cold engine wedged on a burst of long prompts before
+/// it can have answered.
 pub(crate) const COLD_PREFILL_TOKENS_PER_SEC: u64 = 10_000;
 
 const PREFILL_WINDOW_MS: u64 = 1_000;
@@ -609,7 +710,7 @@ const PREFILL_AVERAGE_SPAN_MS: u64 = 30_000;
 struct PrefillBook {
     pending: u64,
     timed: u64,
-    /// Tokens per second; zero until a window of first tokens has been seen.
+    /// Zero until a window of first tokens has been seen.
     rate_tps: u64,
     average_tokens: u64,
     average_busy_ms: u64,
@@ -802,6 +903,7 @@ impl PrefillBook {
     }
 }
 
+/// Outcome of trying to claim PD admission rooms immediately or join the queue.
 #[derive(Debug)]
 #[must_use = "a queued place goes back through `pd_dequeue`"]
 pub enum PdTry {
@@ -916,6 +1018,7 @@ impl WorkerRuntime {
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
             publish_lock: Mutex::new(()),
+            has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries::default()),
             pending_summaries: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1005,15 +1108,19 @@ impl WorkerRuntime {
         self.liveness_signalled.swap(false, Ordering::AcqRel);
     }
 
+    /// The code of the `smg_worker_state` series published last (0 when none was), with `STALE_BIT`
+    /// and `BREAKER_OPEN_BIT` set as they apply.
     pub fn published_state(&self) -> u8 {
         self.published_state.load(Ordering::Acquire)
     }
 
+    /// Classify the last published routing state for O(1) pool-level checks.
     #[inline]
     pub fn published_routing(&self) -> PublishedRouting {
         classify_published_state(self.published_state())
     }
 
+    /// Number of live [`PoolRoutingSummary`] observers currently attached to this runtime.
     #[cfg(any(test, feature = "test-util"))]
     pub fn live_routing_summary_count(&self) -> usize {
         let mut summaries = self.routing_summaries.lock();
@@ -1029,6 +1136,7 @@ impl WorkerRuntime {
         count
     }
 
+    /// Number of live [`PoolRoutingSummary`] observers currently stored past the inline slots.
     #[cfg(any(test, feature = "test-util"))]
     pub fn routing_summary_overflow_len(&self) -> usize {
         let mut summaries = self.routing_summaries.lock();
@@ -1042,6 +1150,7 @@ impl WorkerRuntime {
         count
     }
 
+    /// Hold the `routing_summaries` mutex so a test can verify a path does not lock it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn lock_routing_summaries_for_test(&self) -> impl Drop + '_ {
         struct Guard<'a>(&'a WorkerRuntime, Option<MutexGuard<'a, RoutingSummaries>>);
@@ -1055,17 +1164,27 @@ impl WorkerRuntime {
         Guard(self, Some(self.routing_summaries.lock()))
     }
 
+    #[inline]
     fn drain_pending(&self, summaries: &mut RoutingSummaries) {
-        if self.pending_summaries.load().is_none() {
-            return;
+        if self.has_pending_summaries.load(Ordering::Relaxed) {
+            self.drain_pending_slow(summaries);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_pending_slow(&self, summaries: &mut RoutingSummaries) {
+        // Cleared before the take, so a push after the take raises the flag again.
+        // Acquire pairs with every producer's Release RMW sequence on `has_pending_summaries`.
+        self.has_pending_summaries.swap(false, Ordering::Acquire);
+        summary_hook(15);
         let Some(mut node) = self.pending_summaries.swap(None) else {
             return;
         };
         let state = classify_published_state(self.published_state.load(Ordering::Relaxed));
         loop {
             if let Some(summary) = node.observer.upgrade() {
-                let _ = summaries.push(Arc::downgrade(&summary));
+                let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
                 summary.complete_init_step();
             }
@@ -1076,12 +1195,14 @@ impl WorkerRuntime {
         }
     }
 
+    #[inline]
     fn unlock_and_drain<'a>(&'a self, mut guard: MutexGuard<'a, RoutingSummaries>) {
         loop {
             self.drain_pending(&mut guard);
+            summary_hook(13);
             drop(guard);
             fence(Ordering::SeqCst);
-            if self.pending_summaries.load().is_none() {
+            if !self.has_pending_summaries.load(Ordering::Relaxed) {
                 return;
             }
             let Some(next) = self.routing_summaries.try_lock() else {
@@ -1096,12 +1217,19 @@ impl WorkerRuntime {
         summary: &Arc<PoolRoutingSummary>,
     ) -> Option<PublishedRouting> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
-            let replaced = guard.push(Arc::downgrade(summary));
+            let replaced = guard.push(summary);
             let code = self.published_state.load(Ordering::Relaxed);
             self.unlock_and_drain(guard);
             drop(replaced);
             return Some(classify_published_state(code));
         }
+        self.attach_routing_summary_deferred(summary);
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attach_routing_summary_deferred(&self, summary: &Arc<PoolRoutingSummary>) {
         summary.pending_init.fetch_add(1, Ordering::Relaxed);
         let observer = Arc::downgrade(summary);
         self.pending_summaries.rcu(|head| {
@@ -1110,11 +1238,13 @@ impl WorkerRuntime {
                 next: head.as_ref().cloned(),
             }))
         });
+        summary_hook(14);
+        // Release RMW preserves C++20 release sequences across concurrent producers.
+        self.has_pending_summaries.swap(true, Ordering::Release);
         fence(Ordering::SeqCst);
         if let Some(guard) = self.routing_summaries.try_lock() {
             self.unlock_and_drain(guard);
         }
-        None
     }
 
     fn update_published_state(&self, next: impl FnOnce(u8) -> Option<u8>) -> u8 {
@@ -1150,6 +1280,8 @@ impl WorkerRuntime {
         self.update_published_state(|prev| (prev != code).then_some(code))
     }
 
+    /// The lock a publish of the `smg_worker_state` series holds from the read of the facts to its
+    /// last gauge write.
     pub fn publish_lock(&self) -> MutexGuard<'_, ()> {
         self.publish_lock.lock()
     }
@@ -1165,6 +1297,7 @@ impl WorkerRuntime {
         self.note_token_progress_at(super::health::liveness::now_ms());
     }
 
+    /// [`Self::note_token_progress`] at `now` on the gateway clock.
     pub fn note_token_progress_at(&self, now: u64) {
         // A token within the stamped millisecond returns after one load; otherwise per-token stores
         // and the notifier would bounce cache lines between cores.
@@ -1253,10 +1386,13 @@ impl WorkerRuntime {
         self.engine_stalled.load(Ordering::Relaxed)
     }
 
+    /// Time without a token or completion, counted from the later of the last one and the start of
+    /// the current run of in-flight requests.
     pub fn token_progress_age(&self) -> Duration {
         Self::age_of(self.progress_reference_ms())
     }
 
+    /// The stamp [`Self::token_progress_age`] counts from.
     pub fn progress_reference_ms(&self) -> u64 {
         self.last_token_ms
             .load(Ordering::Relaxed)
@@ -1267,6 +1403,7 @@ impl WorkerRuntime {
         self.note_prefill_started_at(tokens, timed, super::health::liveness::now_ms().max(1));
     }
 
+    /// [`Self::note_prefill_started`] at `now_ms` on the gateway clock.
     pub fn note_prefill_started_at(&self, tokens: u64, timed: bool, now_ms: u64) {
         self.prefill.lock().started(tokens, timed, now_ms);
     }
@@ -1280,6 +1417,7 @@ impl WorkerRuntime {
         );
     }
 
+    /// [`Self::note_prefill_ended`] at `now_ms` on the gateway clock.
     pub fn note_prefill_ended_at(
         &self,
         tokens: u64,
@@ -1306,14 +1444,18 @@ impl WorkerRuntime {
         self.prefill_answered_ago_at(super::health::liveness::now_ms().max(1))
     }
 
+    /// [`Self::prefill_answered_ago`] as of `now_ms` on the gateway clock.
     pub fn prefill_answered_ago_at(&self, now_ms: u64) -> Option<Duration> {
         self.prefill.lock().answered_ago(now_ms)
     }
 
+    /// Stamp now as the last time a decode worker showed output from KV this prefill worker handed
+    /// off, apart from its answers.
     pub fn note_prefill_handoff(&self) {
         self.note_prefill_handoff_at(super::health::liveness::now_ms().max(1));
     }
 
+    /// [`Self::note_prefill_handoff`] at `now_ms` on the gateway clock.
     pub fn note_prefill_handoff_at(&self, now_ms: u64) {
         self.prefill.lock().handed_off(now_ms);
     }
@@ -1322,6 +1464,7 @@ impl WorkerRuntime {
         self.prefill_handed_off_ago_at(super::health::liveness::now_ms().max(1))
     }
 
+    /// [`Self::prefill_handed_off_ago`] as of `now_ms` on the gateway clock.
     pub fn prefill_handed_off_ago_at(&self, now_ms: u64) -> Option<Duration> {
         self.prefill.lock().handed_off_ago(now_ms)
     }
@@ -1334,6 +1477,7 @@ impl WorkerRuntime {
         self.prefill_unanswered_run_at(super::health::liveness::now_ms().max(1))
     }
 
+    /// [`Self::prefill_unanswered_run`] as of `now_ms` on the gateway clock.
     pub fn prefill_unanswered_run_at(&self, now_ms: u64) -> Option<Duration> {
         self.prefill.lock().unanswered_run(now_ms)
     }
@@ -1342,6 +1486,7 @@ impl WorkerRuntime {
         self.prefill_unanswered_total_at(super::health::liveness::now_ms().max(1))
     }
 
+    /// [`Self::prefill_unanswered_total`] as of `now_ms` on the gateway clock.
     pub fn prefill_unanswered_total_at(&self, now_ms: u64) -> Duration {
         self.prefill.lock().unanswered_total(now_ms)
     }
@@ -1390,8 +1535,8 @@ impl WorkerRuntime {
         self.revision.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// The claim publishes at this revision, which restarts at zero with the process, and peers
-    /// follow only above their recorded version.
+    /// A mesh import's claim publishes at this revision, which restarts at zero with the process,
+    /// and peers follow only above their recorded version.
     pub fn raise_revision_to(&self, floor: u64) {
         self.revision.fetch_max(floor, Ordering::AcqRel);
     }
@@ -1433,7 +1578,7 @@ impl WorkerRuntime {
     }
 
     /// Synchronizes with `load_counter` RMWs via `SeqCst` (flag published under the lock before
-    /// reading the counter) so no racing update is missed.
+    /// reading the counter; each RMW precedes its read of the flag) so no racing update is missed.
     pub fn enable_load_timeline(&self) {
         if self.load_timeline_enabled.load(Ordering::Acquire) {
             return;
@@ -1502,6 +1647,8 @@ impl WorkerRuntime {
         }
     }
 
+    /// Register an observer called lock-free after every load counter increment or decrement, until
+    /// the returned guard drops.
     #[must_use]
     pub fn register_load_observer(
         self: &Arc<Self>,
@@ -1576,6 +1723,8 @@ impl WorkerRuntime {
             self.note_busy_started();
         }
     }
+    /// [`Self::note_tracked_started`] at `now_ms`: the dispatch's instant, read once by the caller
+    /// and shared with its prefill booking.
     pub fn note_tracked_started_at(&self, now_ms: u64) {
         if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
             self.note_busy_started_at(now_ms);
@@ -1591,9 +1740,11 @@ impl WorkerRuntime {
     pub fn tracked_load(&self) -> usize {
         self.tracked_in_flight.load(Ordering::Relaxed)
     }
+    /// A stream from this worker produced its first token or completion.
     pub fn note_output_started(&self) {
         self.producing_streams.fetch_add(1, Ordering::Relaxed);
     }
+    /// A stream that had produced output ended.
     pub fn note_output_ended(&self) {
         let _ = self
             .producing_streams
@@ -1601,6 +1752,8 @@ impl WorkerRuntime {
                 Some(n.saturating_sub(1))
             });
     }
+    /// The age of the last token or completion while a stream that produced output is still open;
+    /// `None` when none is open.
     pub fn output_silence(&self) -> Option<Duration> {
         (self.producing_streams.load(Ordering::Relaxed) > 0)
             .then(|| Self::age_of(self.last_token_ms.load(Ordering::Relaxed)))
@@ -1638,10 +1791,12 @@ impl WorkerRuntime {
         self.pd_admitted.load(Ordering::Relaxed)
     }
 
+    /// The rooms that all places waiting in the PD admission queue need together.
     pub fn pd_waiting_rooms(&self) -> usize {
         self.pd_waiting_rooms.load(Ordering::Relaxed)
     }
 
+    /// Claim `count` rooms, but only while the claimed total stays within `window`.
     pub fn try_admit_pd(&self, count: usize, window: usize) -> bool {
         self.pd_admitted
             .try_update(Ordering::AcqRel, Ordering::Acquire, |admitted| {
@@ -1650,6 +1805,7 @@ impl WorkerRuntime {
             .is_ok()
     }
 
+    /// Release `count` claimed rooms, saturating at zero, and wake the waits that may claim now.
     pub fn release_pd(&self, count: usize) {
         let _ = self
             .pd_admitted
@@ -1674,12 +1830,15 @@ impl WorkerRuntime {
         queued
     }
 
+    /// Claim `rooms` without queueing when no older waiter needs as few rooms.
     #[must_use]
     pub fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
         let queue = self.pd_queue.lock();
         queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window)
     }
 
+    /// Claim `rooms` now as [`Self::pd_try_claim_immediate`] would, else take a place in the queue
+    /// in the same hold of its lock.
     pub fn pd_try_admit_or_enqueue(&self, rooms: usize, window: usize) -> PdTry {
         let mut queue = self.pd_queue.lock();
         if queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window) {
@@ -1698,10 +1857,14 @@ impl WorkerRuntime {
         self.enqueue_locked(&mut self.pd_queue.lock(), rooms).0
     }
 
+    /// Whether `place` may claim: no older place still waiting needs as few rooms as it does, or
+    /// fewer (see `PdQueue::may_claim`).
     pub fn pd_may_claim(&self, place: u64) -> bool {
         self.pd_queue.lock().may_claim(place)
     }
 
+    /// Take `place` out of the PD admission queue, whether it claimed, was refused or stopped
+    /// waiting early, and wake the places that may claim.
     pub fn pd_dequeue(&self, place: u64) {
         let wakes = {
             let mut queue = self.pd_queue.lock();
@@ -1720,6 +1883,7 @@ impl WorkerRuntime {
         }
     }
 
+    /// The notifier of `place` (see [`Worker::pd_wake`]); `None` once the place is given back.
     pub fn pd_wake(&self, place: u64) -> Option<Arc<Notify>> {
         self.pd_queue
             .lock()

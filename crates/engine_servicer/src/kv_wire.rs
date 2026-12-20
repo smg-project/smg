@@ -84,12 +84,14 @@ pub struct EventTail {
     pub group_mask: Option<u64>,
 }
 
+/// Eagle publishers can send `(token, next token)` pairs instead of plain IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireTokens {
     Ids(Vec<u32>),
     Bigrams(Vec<(u32, u32)>),
 }
 
+/// One entry of vLLM's untagged per-block `extra_keys`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtraKey {
     Text(String),
@@ -603,6 +605,7 @@ impl DropReason {
     }
 }
 
+/// What one stream has forwarded and dropped, by reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub forwarded_stored: u64,
@@ -670,6 +673,8 @@ const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 struct RankState {
     tiers: HashMap<i32, TierState>,
     groups: HashMap<u32, bool>,
+    /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
+    /// reach the record once the rank has a main group.
     window_forwarded: HashSet<i64>,
 }
 
@@ -701,12 +706,16 @@ pub struct Normalizer {
     hash_check: Option<EngineHash>,
 }
 
+/// The environment variable that turns the engine-hash check on for every relay in the process:
+/// `sglang` or `vllm-sha256-cbor`.
 pub const HASH_CHECK_ENV: &str = "SMG_KV_EVENT_HASH_CHECK";
 
 /// Main attention feeds the prefix index. This list must match the gateway's.
 pub(crate) const MAIN_ATTENTION_KINDS: [&str; 3] =
     ["full_attention", "mla_attention", "sink_full_attention"];
 
+/// The cache tier an event's `medium` names, the device when absent; `None` for a medium not
+/// known.
 pub fn tier_of(medium: Option<&str>) -> Option<KvCacheTier> {
     let Some(medium) = medium else {
         return Some(KvCacheTier::Device);
@@ -792,6 +801,8 @@ impl Normalizer {
         Self::default()
     }
 
+    /// A normalizer that also rehashes every verifiable store outside the group lane with `check`
+    /// and counts mismatches; nothing is dropped for it.
     pub fn with_hash_check(check: EngineHash) -> Self {
         Self {
             hash_check: Some(check),
@@ -799,6 +810,8 @@ impl Normalizer {
         }
     }
 
+    /// [`Self::new`], or [`Self::with_hash_check`] when [`HASH_CHECK_ENV`] names an algorithm; an
+    /// unknown value is logged and the check stays off.
     pub fn from_env() -> Self {
         match std::env::var(HASH_CHECK_ENV) {
             Ok(value) if !value.trim().is_empty() => match EngineHash::parse(&value) {

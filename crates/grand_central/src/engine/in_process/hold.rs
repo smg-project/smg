@@ -30,8 +30,9 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
-                ENCODERS, FIRST,
+                booked::{BookingKey, Key},
+                put_out::Carried,
+                Admitted, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
             limits::Charged,
         },
@@ -210,6 +211,8 @@ impl Booking<'_> {
 
     fn keep(self, own: Loaded<'_, '_>, later: u8, key: Key, decision: &mut Decision) {
         let pools = self.pools;
+        // A side its sessions rule keeps from the profile books on to its dispatch, which the
+        // admissions' own count takes, whatever `later` says of it.
         let hears = |side, pool| {
             let kept = pools & pool != 0 && !lease_events::stages_hear(decision, side);
             if later & pool != 0 || kept {
@@ -381,8 +384,8 @@ fn leave_unfiled(word: Charged) {
     UNFILED.set(word);
 }
 
-/// Kept under no seed because a seed is its gateway's to state: two requests of one seed on two
-/// threads would meet under it, and one would take the other's word.
+/// `word` waits with the thread, not under the seed: a seed is its gateway's to state, so two
+/// requests of one seed on two threads would meet under it, and one would take the other's word.
 pub(super) fn charged_unfiled(decision: &Decision, word: Charged) {
     let files = |pick: &Pick| pick.targets.first().is_some();
     if decision.pick().is_some_and(files) {
@@ -624,7 +627,7 @@ const fn unheld(facts: &RequestFacts<'_>) -> Carried {
     Carried {
         seed: facts.seed,
         waited: Duration::ZERO,
-        held_blocks: facts.held_blocks,
+        held_tokens: facts.held_tokens,
         under: None,
     }
 }
@@ -724,7 +727,7 @@ fn filed<'m>(
         minted_under: asker.minted_under,
         holds: asker.holds,
         gateway: asker.gateway,
-        held_blocks: facts.held_blocks,
+        held_tokens: facts.held_tokens,
     };
     let trace = Trace {
         seed: facts.seed,
@@ -1463,18 +1466,14 @@ pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease)
     let Some(key) = lease_events::booked(first, lease) else {
         return;
     };
-    if let Some(admitted) = own.document.spec.engine().admitted() {
-        admitted.asked_by_call(key, false);
-    }
+    own.booked_under(lease.generation, |on| on.asked_by_call(key, false));
 }
 
 pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
     let Some(key) = lease_events::booked(first, lease) else {
         return;
     };
-    if let Some(admitted) = own.document.spec.engine().admitted() {
-        admitted.asked_by_call(key, true);
-    }
+    own.booked_under(lease.generation, |on| on.asked_by_call(key, true));
 }
 
 /// Behind a decode call that took no decode: none of the decodes its
@@ -1483,15 +1482,13 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
 /// stood before the call, its decode chosen again. So its part stands on
 /// the decodes' load limits again, under the booking's `key`: a decode that
 /// stands chosen books on to its send, and the load limit reads the pair
-/// until then ([`Admitted::books_again`]). The engine in force is asked:
-/// behind a later document it keeps no booking of the pair, and nothing
-/// stands again.
+/// until then ([`Admitted::books_again`]). The pair's own document is
+/// asked: behind a later document the part stands again there, while
+/// that document lives.
 ///
 /// [`Admitted::books_again`]: crate::engine::framework::admission::Admitted::books_again
-pub(super) fn decode_stands_again(own: Loaded<'_, '_>, key: Key) {
-    if let Some(admitted) = own.document.spec.engine().admitted() {
-        admitted.books_again(key);
-    }
+pub(super) fn decode_stands_again(own: Loaded<'_, '_>, (generation, key): BookingKey) {
+    own.booked_under(generation, |on| on.books_again(key));
 }
 
 #[cold]

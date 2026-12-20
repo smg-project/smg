@@ -124,6 +124,7 @@ use crate::{
     tagged::{self, attributed::TagEnd, keyed},
 };
 
+/// How the model writes a call between the call markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallSyntax {
     Json,
@@ -151,6 +152,8 @@ pub enum CallSyntax {
     ForcedArguments,
     ForcedList,
     Gemma(gemma::Spelling),
+    /// The stream's stop closes one JSON value or object where the trailer ends with the stream,
+    /// and tagged parameters wherever the trailer stands.
     Shaped(&'static CallShape),
 }
 
@@ -180,6 +183,8 @@ pub(crate) fn json_calls(syntax: Option<&CallSyntax>) -> bool {
 }
 
 impl CallSyntax {
+    /// The tags the syntax writes inside a call besides the table's terminals, which a client that
+    /// shows a call as text has to strip.
     pub fn tag_texts(&self) -> Vec<&'static str> {
         match self {
             Self::Tagged(..) => tagged::assembler::TAGS.to_vec(),
@@ -208,6 +213,7 @@ impl CallSyntax {
     }
 }
 
+/// What the text inside a state is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Emits {
     Content,
@@ -216,6 +222,7 @@ pub enum Emits {
     Wrapper,
 }
 
+/// How much whitespace a JSON answer may hold between its tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Whitespace {
     #[default]
@@ -225,12 +232,15 @@ pub enum Whitespace {
     Bounded(u32),
 }
 
+/// How the JSON of a forced call is written under the gateway's JSON-schema constraint
+/// ([`Format::with_forced_call`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ForcedCall {
     Arguments,
     List,
 }
 
+/// Where a call's id comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CallId {
     #[default]
@@ -311,7 +321,8 @@ struct Terminal {
     text: String,
     ignored: bool,
     shown: bool,
-    /// Set by [`Format::without_calls`], so that a variant made after it keeps the framing dropped.
+    /// Set by [`Format::without_calls`] and [`Format::without_calls_as_written`], so that a variant
+    /// made after it keeps the framing dropped, or shows all of it where the frame is written.
     frames_messages: bool,
 }
 
@@ -364,6 +375,7 @@ fn unknown(kind: &str, name: &str, format: &str) -> ! {
 }
 
 impl Format {
+    /// An empty table with a name; add terminals, states and transitions to it.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -401,6 +413,7 @@ impl Format {
         }
     }
 
+    /// Adds a terminal `name` that the model writes as `text`.
     #[must_use]
     pub fn terminal(mut self, name: &str, text: &str) -> Self {
         self.terminals.push(Terminal {
@@ -445,6 +458,7 @@ impl Format {
         self
     }
 
+    /// Adds a state whose text is `emits`; the first state added is the initial one.
     #[must_use]
     pub fn state(mut self, name: &str, emits: Emits) -> Self {
         self.states.push(State {
@@ -545,12 +559,15 @@ impl Format {
         self
     }
 
+    /// Sets the syntax of a call inside an arguments state.
     #[must_use]
     pub fn calls(mut self, syntax: CallSyntax) -> Self {
         self.calls = Some(syntax);
         self
     }
 
+    /// Where a call's id comes from: the engine's nonce, or the call's header as the model wrote it
+    /// ([`CallId::Header`]).
     #[must_use]
     pub fn call_id(mut self, source: CallId) -> Self {
         self.call_id = source;
@@ -565,6 +582,8 @@ impl Format {
         self
     }
 
+    /// Marks `state`, a content or wrapper state, as text the template discards: every byte of it,
+    /// held bytes included, is `Dropped { Wrapper }` at every finish.
     #[must_use]
     pub fn framing(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -578,6 +597,8 @@ impl Format {
         self
     }
 
+    /// The text of `state`, a content or reasoning state, is trimmed stay by stay: whitespace at a
+    /// stay's edges is `Dropped { Whitespace }` (see the trim row in [`crate::format`]).
     #[must_use]
     pub fn trims(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -585,6 +606,8 @@ impl Format {
         self
     }
 
+    /// The text of `state`, a content state, stands as written: whitespace alone in a stay is
+    /// content (see the kept row in [`crate::format`]).
     #[must_use]
     pub fn keeps(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -608,6 +631,8 @@ impl Format {
         self
     }
 
+    /// Whether `text` is a terminal the engine stops on ([`Self::stop_tokens`]), so a constraint
+    /// can end the region it closes with no text of its own.
     pub fn is_stop_token(&self, text: &str) -> bool {
         self.stop_tokens.iter().any(|stop| stop == text)
     }
@@ -634,6 +659,7 @@ impl Format {
         &self.engine_stops
     }
 
+    /// Makes the table's shaped calls read and type their values with `reader`.
     #[must_use]
     pub fn reads_values_with(mut self, reader: Arc<dyn ValueRead>) -> Self {
         self.values = Values::Reader(reader);
@@ -644,6 +670,8 @@ impl Format {
         self.values.clone()
     }
 
+    /// Sets the text that opens the model's turn (`<|im_start|>assistant` for ChatML), where the
+    /// prompt's replay starts.
     #[must_use]
     pub fn opens_turn(mut self, text: &str) -> Self {
         self.turn_opener = Some(TurnOpener::new(text));
@@ -665,6 +693,8 @@ impl Format {
         self
     }
 
+    /// A turn anchor after which the output starts in `state`: an anchor that already opened the
+    /// thought, or closed it.
     #[must_use]
     pub fn turn_anchor_starting_in(mut self, text: &str, state: &str) -> Self {
         let state = self.state_named(state);
@@ -675,6 +705,8 @@ impl Format {
         self
     }
 
+    /// Sets the state a turn starts in when its first piece is not a terminal whose row leads into
+    /// another state.
     #[must_use]
     pub fn starts_in(mut self, state: &str) -> Self {
         self.start = Some(self.state_named(state));
@@ -701,6 +733,7 @@ impl Format {
         self
     }
 
+    /// Marks that the template writes the thought before every call and answer it renders.
     #[must_use]
     pub fn thinks_first(mut self) -> Self {
         self.thinks_first = true;
@@ -751,6 +784,8 @@ impl Format {
         self.keeps_exits_out_of_json
     }
 
+    /// Limits the answer's JSON to runs of at most `run` whitespace characters between its tokens,
+    /// a bound the answer grammar writes into the answer's schema node.
     #[must_use]
     pub fn bounds_answer_whitespace(mut self, run: u32) -> Self {
         self.answer_whitespace = Whitespace::Bounded(run);
@@ -801,6 +836,8 @@ impl Format {
         self
     }
 
+    /// Replaces the text the layout writes after the thought's close with `after`; a table whose
+    /// layout has no thought is unchanged.
     #[must_use]
     pub fn with_thought_after(mut self, after: &str) -> Self {
         if let Some(thought) = self
@@ -817,6 +854,8 @@ impl Format {
         self.layout.as_deref()
     }
 
+    /// The table for a request with `separate_reasoning: false`: the thought and every marker that
+    /// is not a call's stay in the content as the model wrote them.
     #[must_use]
     pub fn without_reasoning(mut self) -> Self {
         let calls = self.terminals_of_calls();
@@ -869,6 +908,8 @@ impl Format {
         self
     }
 
+    /// The table for a request that declares no tools or whose `tool_choice` is `none`: a call's
+    /// states and markers become content, so its bytes stay as the model wrote them.
     #[must_use]
     pub fn without_calls(mut self) -> Self {
         self.reads_undeclared_calls = false;
@@ -911,6 +952,8 @@ impl Format {
         self
     }
 
+    /// Like [`Self::without_calls`], but also shows the message frame's markers that open no
+    /// thought, for a reader that hands the text after the thought on to a reader of calls.
     #[must_use]
     pub fn without_calls_as_written(self) -> Self {
         let reasons = |state: usize| self.emits(state) == Emits::Reasoning;
@@ -949,6 +992,8 @@ impl Format {
         kept
     }
 
+    /// The table for a request whose call a JSON-schema constraint forces: the thought, then the
+    /// call's JSON alone, written as `written` says, with no marker and no answer.
     #[must_use]
     pub fn with_forced_call(mut self, written: ForcedCall) -> Self {
         let mut states = vec![State {
@@ -1076,6 +1121,7 @@ impl Format {
             .collect()
     }
 
+    /// The turn opener, if the table names one: what the template writes before the model's turn.
     pub fn turn_opener(&self) -> Option<&str> {
         self.turn_opener.as_ref().map(|opener| opener.text.as_str())
     }
@@ -1264,7 +1310,8 @@ impl Format {
         }
     }
 
-    /// A terminal the table ignores decides nothing, and gives `None`.
+    /// Without a start row the turn starts where it stands; with one, a terminal the table ignores
+    /// decides nothing, and gives `None`.
     pub(crate) fn opening(&self, state: usize, piece: &Piece<'_>) -> Option<usize> {
         let Some(start) = self.start else {
             return Some(state);
@@ -1371,6 +1418,8 @@ impl Format {
         self.replayed(prompt).state
     }
 
+    /// Whether `prompt` leaves the model inside its thought: its terminals replayed over the table
+    /// from the turn's opener or its last anchor, as the engine replays them before the output.
     pub fn reasoning_open(&self, prompt: &str) -> bool {
         self.emits(self.prompt_state(prompt)) == Emits::Reasoning
     }
@@ -1459,6 +1508,8 @@ impl Format {
             })
     }
 
+    /// Whether `prompt` itself closed the thought and wrote what the template writes after the
+    /// close, as a request with thinking switched off does.
     pub fn thought_closed(&self, prompt: &str) -> bool {
         match self.layout().and_then(|layout| layout.thought.as_ref()) {
             Some(thought) if !thought.after.is_empty() => {
@@ -1501,7 +1552,8 @@ impl Format {
         &self.name
     }
 
-    /// Such a table reads a bare JSON answer as a call.
+    /// Whether the output starts in an arguments state no row enters; such a table reads a bare
+    /// JSON answer as a call.
     pub fn starts_in_calls(&self) -> bool {
         let starts_in_arguments = self
             .states
@@ -1620,10 +1672,12 @@ impl Format {
             .map(|transition| (transition.from, transition.on, transition.to))
     }
 
+    /// The call syntax, for a format with an arguments state: how the model writes a call there.
     pub fn call_syntax(&self) -> Option<&CallSyntax> {
         self.calls.as_ref()
     }
 
+    /// Where a call's id comes from.
     pub fn call_id_source(&self) -> CallId {
         self.call_id
     }
@@ -1660,6 +1714,8 @@ impl Format {
         json_calls(self.calls.as_ref())
     }
 
+    /// Checks that the table holds what an engine needs to run it; the error describes the first
+    /// rule the table breaks.
     pub fn validate(&self) -> Result<(), String> {
         let Some(first) = self.states.first() else {
             return Err(format!("format {}: a table with no state", self.name));

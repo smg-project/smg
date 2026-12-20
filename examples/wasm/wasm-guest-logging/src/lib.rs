@@ -1,4 +1,4 @@
-//! WASM Guest Logging Example for Shepherd Model Gateway This example demonstrates logging and
+//! WASM Guest Logging Example for Shepherd Model Gateway. This example demonstrates logging and
 //! tracing middleware for Shepherd Model Gateway using the WebAssembly Component Model.
 
 wit_bindgen::generate!({

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::common::RESPONSE_COLUMNS;
 
+/// Top-level schema configuration; drives SQL generation and key naming.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SchemaConfig {
@@ -26,6 +27,7 @@ pub struct SchemaConfig {
     pub conversation_item_links: TableConfig,
 }
 
+/// Per-table schema configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TableConfig {
@@ -41,6 +43,7 @@ pub struct TableConfig {
     pub skip_columns: HashSet<String>,
 }
 
+/// Column definition for extra (user-defined) columns declared in schema config.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ColumnDef {
     pub sql_type: String,
@@ -79,6 +82,7 @@ impl TableConfig {
         }
     }
 
+    /// The override for `field`, or `field` itself.
     pub fn col<'a>(&'a self, field: &'a str) -> &'a str {
         self.columns.get(field).map(String::as_str).unwrap_or(field)
     }
@@ -98,6 +102,8 @@ impl TableConfig {
 }
 
 impl SchemaConfig {
+    /// Uppercases table names, column override values and non-colliding `extra_columns` keys in
+    /// place; keys that collide under ASCII uppercasing are left as written for [`Self::validate`].
     pub fn uppercase_for_oracle(&mut self) {
         for tc in [
             &mut self.conversations,
@@ -109,17 +115,30 @@ impl SchemaConfig {
             for val in tc.columns.values_mut() {
                 val.make_ascii_uppercase();
             }
-            let keys: Vec<String> = tc.extra_columns.keys().cloned().collect();
-            for key in keys {
-                if let Some(def) = tc.extra_columns.remove(&key) {
-                    tc.extra_columns.insert(key.to_ascii_uppercase(), def);
+            if !tc.extra_columns.is_empty() {
+                let mut upper_counts: HashMap<String, usize> =
+                    HashMap::with_capacity(tc.extra_columns.len());
+                for key in tc.extra_columns.keys() {
+                    *upper_counts.entry(key.to_ascii_uppercase()).or_insert(0) += 1;
                 }
+                let mut rekeyed = HashMap::with_capacity(tc.extra_columns.len());
+                for (key, def) in tc.extra_columns.drain() {
+                    let upper = key.to_ascii_uppercase();
+                    let next = if upper_counts.get(&upper) == Some(&1) {
+                        upper
+                    } else {
+                        key
+                    };
+                    rekeyed.insert(next, def);
+                }
+                tc.extra_columns = rekeyed;
             }
             // `skip_columns` stay as they are: they are logical names looked up case-sensitively by
             // `is_skipped()`, and callers pass lowercase literals.
         }
     }
 
+    /// Validates the owner and every table config at startup; returns the first violation.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref owner) = self.owner {
             validate_identifier(owner).map_err(|e| format!("owner: {e}"))?;

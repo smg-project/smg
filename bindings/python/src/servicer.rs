@@ -1667,8 +1667,8 @@ impl SglangEncodeDispatcher for PythonEncodeDispatcher {
                     },
                 on_error,
             } = request;
-            // A handler gone before this task ends drops the task's output, and the guard still
-            // releases the receiver's thread.
+            // The release becomes its `EncodeRelease` guard inside this task: a handler gone before
+            // the task ends drops its output, and the guard still releases the receiver's thread.
             let runtime = tokio::runtime::Handle::current();
             let answer = tokio::task::spawn_blocking(move || {
                 let (need_wait_for_mm_inputs, num_items_assigned, encoder_urls, release) =

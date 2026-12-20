@@ -1,5 +1,5 @@
-//! The host ends a lazy `init` or a warm-up at its frame's deadline on the wall clock, so a test
-//! that reads one makes the try again.
+//! The host ends a lazy `init` or a warm-up at its frame's deadline on the wall clock, so a try
+//! that deadline may have ended is made again.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -250,8 +250,9 @@ fn the_longest_span_is_kept_also_where_a_span_unwinds() {
     assert!(stayed, "a clocked span stays behind a shorter clocked one");
 }
 
-/// `thread_local` gives a new thread the lowest free id, freed at join behind that crate's
-/// destructors. A pair that shared no place is made again, [`PLACES`] pairs at most.
+/// `thread_local` gives a new thread the lowest free id; an exited thread's id is freed at its
+/// join, behind that crate's destructors. A pair that shared no place is made again, [`PLACES`]
+/// pairs at most.
 struct LeftLent {
     plugin: Arc<Plugin>,
     engine: Engine,

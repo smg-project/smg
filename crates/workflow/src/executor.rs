@@ -2,20 +2,22 @@ use async_trait::async_trait;
 
 use crate::types::{StepResult, WorkflowContext, WorkflowData, WorkflowError, WorkflowResult};
 
+/// The work of one workflow step, with its retry rule and what runs after it succeeds or fails.
 #[async_trait]
 pub trait StepExecutor<D: WorkflowData>: Send + Sync {
     async fn execute(&self, context: &mut WorkflowContext<D>) -> WorkflowResult<StepResult>;
 
-    /// By default, all errors are considered retry-able.
+    /// Whether an attempt that failed with this error may be retried; by default every error is.
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         true
     }
 
+    /// Called when the step succeeds.
     async fn on_success(&self, _context: &WorkflowContext<D>) -> WorkflowResult<()> {
         Ok(())
     }
 
-    /// Called when the step fails after all retries.
+    /// Called once, when a failed attempt will not be retried.
     async fn on_failure(
         &self,
         _context: &WorkflowContext<D>,
@@ -25,6 +27,7 @@ pub trait StepExecutor<D: WorkflowData>: Send + Sync {
     }
 }
 
+/// A [`StepExecutor`] that runs a closure.
 pub struct FunctionStep<D, F>
 where
     D: WorkflowData,

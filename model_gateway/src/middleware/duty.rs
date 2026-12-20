@@ -7,9 +7,14 @@ use std::{
 use axum::response::Response;
 use pin_project_lite::pin_project;
 
+/// What a layer holds for one request between its arrival and the route's answer.
 pub trait Duty {
+    /// Called with the route's answer: does the layer's bookkeeping and returns the answer, wrapped
+    /// or as it is.
     fn answered<E>(self, answer: Result<Response, E>) -> Result<Response, E>;
 
+    /// Called instead of `answered` when the request's future is dropped before the route answers,
+    /// as when the client closes the connection.
     fn unanswered(self)
     where
         Self: Sized,

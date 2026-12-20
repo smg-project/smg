@@ -31,6 +31,7 @@ impl RouterId {
     }
 }
 
+/// The ids of the gateway's routers, as constants.
 pub mod router_ids {
     use smg_external_router::ids as external_ids;
 
@@ -51,6 +52,8 @@ type IgwRouterEntry = (RouterId, &'static str, Result<Box<dyn RouterTrait>, Stri
 pub struct RouterFactory;
 
 impl RouterFactory {
+    /// Builds the router that `ctx`'s connection mode and routing mode call for, or gives the
+    /// build's error.
     pub async fn create_router(ctx: &Arc<AppContext>) -> Result<Box<dyn RouterTrait>, String> {
         match ctx.router_config.connection_mode {
             ConnectionMode::Grpc | ConnectionMode::Zmq => {
@@ -128,6 +131,8 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
+    /// Builds the HTTP PD router after setting the prefill and decode policies on `ctx`, each
+    /// side's own or else the main one.
     pub async fn create_pd_router(
         prefill_policy_config: Option<&PolicyConfig>,
         decode_policy_config: Option<&PolicyConfig>,
@@ -206,6 +211,8 @@ impl RouterFactory {
         );
     }
 
+    /// Mounts the external router that `backend` names; the error names the Cargo feature it needs
+    /// when it is not compiled in, or says the backend is unknown.
     pub async fn create_external_router(
         backend: &str,
         ctx: &Arc<AppContext>,
@@ -219,6 +226,7 @@ impl RouterFactory {
         }
     }
 
+    /// Builds every router of IGW (multi-router) mode, each with its id, name and build result.
     pub async fn create_igw_routers(
         policy: &PolicyConfig,
         ctx: &Arc<AppContext>,

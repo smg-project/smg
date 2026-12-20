@@ -228,6 +228,7 @@ fn an_arrival_puts_out_the_one_request_that_holds_the_whole_pool() {
     let document = holding(stock("round_robin"), 1, load_limits, 4);
     let engine = hosted(&putting_out(document));
     let members = PublishedList::new(pool(1));
+    // At this size the sum less the freed part reads over 0.1, so an engine that subtracts fails.
     let ids = vec![7_u32; 40_960];
     let place = |priority: i32, tokens: usize| {
         let prompt = Prompt {
@@ -1969,8 +1970,8 @@ const STEPS: [&str; 8] = [
     "the round's last reads and drops",
 ];
 
-/// Without pacing, back-to-back lock acquisitions could starve the rounds thread because the locks
-/// do not favor the longest waiter.
+/// Each loop takes at most one turn per step: without that pacing, back-to-back lock acquisitions
+/// could starve the rounds thread because the locks do not favor the longest waiter.
 #[derive(Default)]
 struct Stood {
     at: AtomicUsize,

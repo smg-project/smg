@@ -13,11 +13,12 @@ use smg_worker::{
     identity::basic::Worker,
     load,
     pd::pairing::PdPairingMode,
-    registry::{self, Generation, RoutingSnapshot},
+    registry::{self, Generation, PublishedModelAlias, RoutingSnapshot},
 };
 use symphony::grammar::GrammarStart;
 
 use crate::{
+    endpoints::models::ServedModels,
     policies::hash_ring::HashRing,
     routers::{
         common::{
@@ -76,6 +77,8 @@ pub struct ModelWorkerSnapshot {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
+    /// Published model entries for fleet generations; `None` on per-model generations.
+    served_models: Option<Arc<ServedModels>>,
 }
 
 impl ModelWorkerSnapshot {
@@ -95,11 +98,12 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
+            served_models: None,
         }
     }
 
     /// Kept with the model id as spelled, since another spelling can read other cards' windows.
-    /// `None` for another spelling: the caller then asks the workers themselves.
+    /// `None` for another spelling over a nonempty pool: the caller then asks the workers.
     pub(crate) fn window_floor(
         &self,
         pool: RoutingPool,
@@ -147,6 +151,8 @@ impl ModelWorkerSnapshot {
             .get_or_init(|| read(self.pool(RoutingPool::HttpRegular)))
     }
 
+    /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`
+    /// may read only what a worker holds from its construction and those two flags.
     pub(crate) fn encode_columns(
         &self,
         hinted: bool,
@@ -279,8 +285,23 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self> {
+        let mut fleet = Self::new(Arc::clone(members));
+        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases())));
+        Some(fleet)
+    }
+
     fn again(&self) -> Self {
         Self::from_routing(Arc::clone(&self.routing))
+    }
+
+    fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
+        let mut fleet = self.again();
+        fleet.served_models.clone_from(&self.served_models);
+        Some(fleet)
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
@@ -288,7 +309,9 @@ impl Generation for ModelWorkerSnapshot {
     }
 }
 
+/// The worker registry shared by the gateway and its load monitor.
 pub type WorkerRegistry = registry::WorkerRegistry<ModelWorkerSnapshot>;
+/// The load monitor over a [`WorkerRegistry`].
 pub type WorkerMonitor = load::monitor::WorkerMonitor<ModelWorkerSnapshot>;
 
 pub(crate) trait WorkerRegistryExt {
@@ -306,6 +329,9 @@ pub(crate) trait WorkerRegistryExt {
     fn get_canonical_routing_snapshot(&self, model_id: &str) -> Arc<ModelWorkerSnapshot>;
 
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]>;
+
+    /// Published model entries for `/v1/models` and `/v1/models/{id}`; pins no worker.
+    fn served_models(&self) -> Arc<ServedModels>;
 }
 
 const EMPTY_WORKERS: &[Arc<dyn Worker>] = &[];
@@ -339,6 +365,12 @@ impl WorkerRegistryExt for WorkerRegistry {
 
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]> {
         Arc::clone(self.global_generation().members())
+    }
+
+    fn served_models(&self) -> Arc<ServedModels> {
+        // A registry that never published a fleet holds a generation of no worker.
+        let fleet = self.global_generation().served_models.clone();
+        fleet.unwrap_or_else(|| Arc::new(ServedModels::of(&[], &[])))
     }
 }
 

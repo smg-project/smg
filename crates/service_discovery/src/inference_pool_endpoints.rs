@@ -25,6 +25,7 @@ use super::{
     provider::DiscoveredWorker,
 };
 
+/// Why an [`InferencePoolSliceTarget`] specification cannot be projected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferencePoolSliceError {
     EmptyServiceName,
@@ -49,12 +50,15 @@ impl fmt::Display for InferencePoolSliceError {
 
 impl std::error::Error for InferencePoolSliceError {}
 
+/// How an `InferencePool` selects `EndpointSlice`s in its own namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointSliceSource {
     Service(String),
     Selector(LabelSelectorMatcher),
 }
 
+/// Optional label selectors mapping `EndpointSlice` labels to a disaggregated [`WorkerType`] in
+/// `encode` -> `prefill` -> `decode` precedence order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoleSelectors {
     pub encode: Option<LabelSelectorMatcher>,
@@ -63,6 +67,8 @@ pub struct RoleSelectors {
 }
 
 impl RoleSelectors {
+    /// The worker type whose non-empty selector matches `labels`, trying encode, prefill, then
+    /// decode; `Regular` when none matches.
     pub fn worker_type_for(&self, labels: Option<&BTreeMap<String, String>>) -> WorkerType {
         let matches = |sel: Option<&LabelSelectorMatcher>| {
             sel.is_some_and(|m| !m.is_empty() && m.matches_optional(labels))
@@ -79,6 +85,7 @@ impl RoleSelectors {
     }
 }
 
+/// One validated `EndpointSlice`-backed `InferencePool` projection target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferencePoolSliceTarget {
     key: InferencePoolKey,
@@ -90,6 +97,8 @@ pub struct InferencePoolSliceTarget {
 }
 
 impl InferencePoolSliceTarget {
+    /// A target of the Service `service_name` in the pool's namespace, on its port named
+    /// `port_name` (`None` or empty for its unnamed port); an empty Service name is refused.
     pub fn for_service(
         key: InferencePoolKey,
         service_name: impl Into<String>,
@@ -110,6 +119,8 @@ impl InferencePoolSliceTarget {
         })
     }
 
+    /// Project endpoints from `EndpointSlice`s matching `selector` in the pool's namespace, on the
+    /// port named `port_name` as in [`Self::for_service`].
     pub fn for_selector(
         key: InferencePoolKey,
         selector: LabelSelectorMatcher,
@@ -174,6 +185,7 @@ impl InferencePoolSliceTarget {
         &self.role_selectors
     }
 
+    /// Whether `slice` belongs to this target's namespace and matches its source.
     pub fn selects_slice(&self, slice: &EndpointSlice) -> bool {
         if slice.metadata.deletion_timestamp.is_some() {
             return false;
@@ -223,6 +235,7 @@ fn parse_app_protocol(
     }
 }
 
+/// One ready `EndpointSlice` endpoint projected for an `InferencePool`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferencePoolSliceEndpoint {
     pub pool: InferencePoolKey,
@@ -235,6 +248,8 @@ pub struct InferencePoolSliceEndpoint {
 }
 
 impl InferencePoolSliceEndpoint {
+    /// `http://{host}:{port}` or `grpc://{host}:{port}`, preserving bracketed IPv6 addresses and
+    /// DNS FQDNs verbatim.
     pub fn url(&self) -> String {
         let scheme = match self.connection_mode {
             ConnectionMode::Grpc => "grpc",
@@ -346,12 +361,16 @@ pub fn project_endpoints_from_slices(
     out
 }
 
+/// An `EndpointSlice` endpoint whose address and port the earlier pool `kept_by` already claims, so
+/// the reconciler drops it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowedInferencePoolSliceEndpoint {
     pub endpoint: InferencePoolSliceEndpoint,
     pub kept_by: InferencePoolKey,
 }
 
+/// `endpoints` must be as the projections return them, pools in key order; a pool listed earlier
+/// wins the same address and port.
 pub fn shadowed_inference_pool_slice_endpoints(
     endpoints: &[InferencePoolSliceEndpoint],
 ) -> Vec<ShadowedInferencePoolSliceEndpoint> {

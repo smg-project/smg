@@ -1,7 +1,7 @@
 //! General-purpose pickers choose among filtered rows without allocating per decision.
 
 use crate::{
-    document::spec::Needs,
+    document::spec::{Needs, MAX_SAMPLE},
     engine::{
         decision::{Target, Targets, MAX_TARGETS},
         framework::{top_drawn, top_pass, Picker, PoolWord, Shortlist, TieBand, DRAW_BOUND},
@@ -589,9 +589,10 @@ pub struct SampledBest {
 }
 
 impl SampledBest {
+    /// Clamps `sample` to `1..=64`, matching the policy spec limit.
     pub fn new(sample: u32) -> Self {
         Self {
-            sample: sample.max(1),
+            sample: sample.clamp(1, MAX_SAMPLE),
         }
     }
 }

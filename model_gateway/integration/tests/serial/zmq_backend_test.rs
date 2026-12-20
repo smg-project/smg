@@ -1,20 +1,3 @@
-//! Gateway-level integration test for the direct ZMQ backend
-//! (`routers/grpc/zmq_client.rs`), driven against a real in-process mock
-//! EngineCore (`mock-worker`'s `zmq` mode) over `ipc://` data-plane sockets.
-//!
-//! Everything below the router is real: the worker's background handshake
-//! driver binds the frontend sockets, completes the vLLM handshake with the
-//! mock engine(s), and streams `EngineCoreOutputs` back through the shared
-//! gRPC request pipeline (`ConnectionMode::Zmq` rides `uses_grpc_pipeline`). Before this
-//! suite, that whole path had CPU coverage only inside `engine-zmq-client`;
-//! the gateway half was exercised only on GPU e2e lanes.
-//!
-//! Determinism relies on `mock-worker`'s canned (non-`realistic`) ZMQ mode: it
-//! emits exactly `output_tokens` synthetic token ids then a `stop`-terminated
-//! output, regardless of the prompt. The ids are outside `MockTokenizer`'s tiny
-//! vocab, so decoded text is empty by construction -- the assertions are on
-//! token accounting and stream shape, not on text.
-
 use std::{ops::Range, sync::Arc, time::Duration};
 
 use common::grpc_harness::{build_grpc_router, grpc_router_config, health_checks_off};
@@ -39,12 +22,8 @@ use smg_worker::{
 use crate::common;
 
 const MODEL: &str = "zmq-backend-test-model";
-/// Canned tokens the mock engine emits per request.
 const OUTPUT_TOKENS: u32 = 4;
 
-/// A ZMQ frontend under test: the gateway's worker URL plus the TCP handshake
-/// address the mock engines dial. The tempdir backs the `ipc://` data plane and
-/// must stay alive for the test's whole body.
 struct ZmqFixture {
     worker_url: String,
     handshake: String,
@@ -57,11 +36,9 @@ struct ZmqFixture {
 )]
 fn zmq_fixture() -> ZmqFixture {
     let dir = tempfile::tempdir().expect("tempdir for ipc sockets");
-    // The gateway derives `<path>-in.sock` / `-out.sock` from this base path.
     let worker_url = format!("ipc://{}", dir.path().join("engine").display());
-    // Pin the handshake port rather than letting the gateway derive it from the
-    // socket path: the derived port is a hash of a tempdir path, so it could
-    // collide with anything else on the runner.
+    // Pin the handshake port because the derived port is a hash of a tempdir path and could collide
+    // with anything else on the runner.
     let port = pick_unused_port().expect("no free port for the zmq handshake");
     ZmqFixture {
         worker_url,
@@ -70,22 +47,14 @@ fn zmq_fixture() -> ZmqFixture {
     }
 }
 
-/// Spawn `count` mock EngineCore ranks dialing `handshake`, canned mode.
-/// Each rank runs until the test process exits.
 fn start_mock_zmq_engines(handshake: &str, count: u16) {
     start_mock_zmq_engines_with_delay(handshake, count, Duration::ZERO);
 }
 
-/// [`start_mock_zmq_engines`] with `gen_delay` ahead of every canned token:
-/// an engine that holds a request's first token for that long is silent on
-/// its stream from the dispatch on.
 fn start_mock_zmq_engines_with_delay(handshake: &str, count: u16, gen_delay: Duration) {
     start_mock_zmq_engines_from(handshake, 0, count, gen_delay);
 }
 
-/// [`start_mock_zmq_engines_with_delay`] with the ranks' engine indices (their
-/// ZMQ identities) counted from `first`, as a headless vLLM group launched at
-/// data-parallel start rank `first` numbers its engines.
 #[expect(
     clippy::disallowed_methods,
     reason = "test helper - the mock engine tasks are fire-and-forget for the test process's lifetime"
@@ -119,9 +88,6 @@ fn start_mock_zmq_engines_from(handshake: &str, first: u32, count: u16, gen_dela
     }
 }
 
-/// Build a real gRPC-pipeline router with a single ZMQ worker registered
-/// against `fixture`. `engine_count > 1` registers a grouped worker: one
-/// worker, one socket set, N engines dialing in.
 async fn build_router(fixture: &ZmqFixture, engine_count: usize) -> Box<dyn RouterTrait> {
     build_router_with(
         fixture,
@@ -133,13 +99,6 @@ async fn build_router(fixture: &ZmqFixture, engine_count: usize) -> Box<dyn Rout
     .0
 }
 
-/// [`build_router`] under `request_timeout` (`--request-timeout-secs`), the
-/// bound the registration step hands the ZMQ worker's link from the router
-/// config; here the worker is built directly, so the test hands it over; and
-/// with sticky requests to a grouped worker pinned to its engines as
-/// `grouped_dp_sticky` says (`--grouped-dp-sticky`). The retry layer is off:
-/// one attempt answers the client. The worker comes back with the router,
-/// for a look at its load and its link.
 async fn build_router_with(
     fixture: &ZmqFixture,
     engine_count: usize,
@@ -173,9 +132,8 @@ async fn build_router_with(
     let router =
         build_grpc_router(config, MODEL, vec![Arc::clone(&worker) as Arc<dyn Worker>]).await;
 
-    // Acquisition fails fast while the background driver completes the
-    // handshake; wait for it to land so requests hit a connected worker. The
-    // budget covers a loaded CI runner, not the local ~100ms case.
+    // Acquisition fails fast while the background driver completes the handshake, so wait for it to
+    // land.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !matches!(worker.engine_connection().await, Ok(Some(_))) {
         assert!(
@@ -187,10 +145,6 @@ async fn build_router_with(
     (router, worker)
 }
 
-/// The worker idle again after a request the gateway cut, within a short
-/// grace for the detached release: its load back at zero (the gateway's
-/// slot), and its ZMQ link's in-flight accounting released (the engine
-/// request retired by the abort the cut sent).
 #[expect(
     clippy::expect_used,
     clippy::panic,
@@ -246,10 +200,6 @@ fn test_meta() -> RouteRequestMeta {
     RouteRequestMeta::new(TenantKey::from("zmq-backend-test"))
 }
 
-/// The full gateway path over ZMQ: router -> handshaked backend -> mock
-/// EngineCore -> streamed outputs -> assembled non-streaming response. A regression
-/// anywhere in the ipc:// bind, handshake, or output translation fails here on
-/// CPU, without an H100 e2e lane.
 #[tokio::test]
 #[serial]
 async fn non_streaming_generate_over_zmq() {
@@ -278,10 +228,6 @@ async fn non_streaming_generate_over_zmq() {
     );
 }
 
-/// The streaming half of the same path: every engine output must reach the
-/// client as its own SSE event, terminated by `[DONE]`. Non-streaming assembly
-/// buffers the same outputs, so a stream that stalls mid-generation would pass
-/// the test above and fail here.
 #[tokio::test]
 #[serial]
 async fn streaming_generate_over_zmq() {
@@ -315,9 +261,6 @@ async fn streaming_generate_over_zmq() {
     );
 }
 
-/// Two concurrent requests over one ZMQ transport must not cross-talk: the
-/// connector demultiplexes outputs by request id off a single shared output
-/// socket, so a mix-up here would show as a request never terminating.
 #[tokio::test]
 #[serial]
 async fn concurrent_requests_share_one_zmq_transport() {
@@ -335,9 +278,6 @@ async fn concurrent_requests_share_one_zmq_transport() {
     assert_eq!(second.status(), http::StatusCode::OK);
 }
 
-/// A grouped ZMQ worker: two engines dial one socket set and the connector
-/// balances across them. This is the `dp_size`-on-one-worker topology
-/// `zmq_engine_group` builds, exercised end-to-end through the router.
 #[tokio::test]
 #[serial]
 async fn grouped_zmq_worker_serves_requests_from_either_rank() {
@@ -353,14 +293,8 @@ async fn grouped_zmq_worker_serves_requests_from_either_rank() {
     }
 }
 
-/// The first token of a scripted answer that names the engine serving a
-/// request: the engine of index `i` answers `ENGINE_MARK + i`.
 const ENGINE_MARK: u32 = 900;
 
-/// Scripted answers that name the engine serving a request: the engine of
-/// each index in `engines` answers its next `requests` requests with the one
-/// token [`ENGINE_MARK`] plus its index. Dropped, the answers left are taken
-/// back, so no later test is answered by them.
 struct EngineMarks {
     engines: Range<u32>,
 }
@@ -387,7 +321,6 @@ impl EngineMarks {
         Self { engines }
     }
 
-    /// The index of the engine that answered `response`.
     #[expect(
         clippy::expect_used,
         clippy::panic,
@@ -425,11 +358,6 @@ impl Drop for EngineMarks {
     }
 }
 
-/// Under `--grouped-dp-sticky hash` every request that carries a routing key
-/// reaches the engine of a grouped worker its key hashes to,
-/// `xxh3(key) % dp_size`, turn after turn: the gateway pins the request's
-/// `data_parallel_rank` and the connector honours the pin. Each engine
-/// answers with a token of its own, which names it.
 #[tokio::test]
 #[serial]
 async fn a_routing_key_keeps_its_engine_of_a_grouped_worker() {
@@ -457,11 +385,6 @@ async fn a_routing_key_keeps_its_engine_of_a_grouped_worker() {
     }
 }
 
-/// A vLLM group whose engines are indexed from 2 (a headless group launched
-/// at data-parallel start rank 2) has no engine of index 0 or 1, the ranks
-/// its keys hash to. vLLM's connector matches a pin against the engine's
-/// index and would refuse such a pin, so under `--grouped-dp-sticky hash`
-/// the group's keyed requests are left unpinned and still served.
 #[tokio::test]
 #[serial]
 async fn a_vllm_group_indexed_from_a_later_rank_serves_its_keys_unpinned() {
@@ -481,13 +404,6 @@ async fn a_vllm_group_indexed_from_a_later_rank_serves_its_keys_unpinned() {
     }
 }
 
-/// An engine that goes silent on a request (here: one that holds the first
-/// token well past the bound) no longer keeps the client waiting: the
-/// gateway ends the request at `--request-timeout-secs` counted from its
-/// dispatch, as it ends one to an HTTP worker. A streamed response ends with
-/// the `stream_error` event naming the timeout, then `[DONE]`; a non-streamed
-/// one is the 504 under `worker_stream_failed`. Either way the engine request
-/// is aborted at the cut, not when the engine would have answered.
 #[tokio::test]
 #[serial]
 #[expect(
@@ -496,8 +412,6 @@ async fn a_vllm_group_indexed_from_a_later_rank_serves_its_keys_unpinned() {
 )]
 async fn a_silent_zmq_engine_ends_the_request_at_the_request_timeout() {
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
-    // The mock holds every first token this long: longer than both requests
-    // below take to be cut, so an answer never arrives in time.
     const FIRST_TOKEN_AFTER: Duration = Duration::from_secs(20);
     let fixture = zmq_fixture();
     start_mock_zmq_engines_with_delay(&fixture.handshake, 1, FIRST_TOKEN_AFTER);
@@ -564,9 +478,6 @@ async fn a_silent_zmq_engine_ends_the_request_at_the_request_timeout() {
     expect_worker_idle(&worker, "non-streamed, after the cut").await;
 }
 
-/// Read the grammar and reasoning gate on real ZMQ requests. A worker starting its
-/// grammar at the first token receives both the call and JSON answer grammars led for
-/// that start. A worker gating on reasoning receives the grammar after the thought.
 #[tokio::test]
 #[serial]
 async fn a_grammar_led_for_the_first_token_tells_the_engine_so_over_zmq() {
@@ -592,7 +503,6 @@ async fn grammar_over_zmq(first_token: bool) {
     use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
 
     let fixture = zmq_fixture();
-    // The prompt leaves the thought open.
     let config = grpc_router_config()
         .regular_mode(vec![])
         .random_policy()
@@ -629,8 +539,6 @@ async fn grammar_over_zmq(first_token: bool) {
             .build(),
     );
     let context = common::grpc_harness::grpc_test_context_with_tokenizer(config, MODEL, tokenizer);
-    // The mock engine dials while the gateway binds and handshakes, as a real
-    // one would.
     let (engine, router) = tokio::join!(
         connect_to_frontend(
             &fixture.handshake,
@@ -656,7 +564,6 @@ async fn grammar_over_zmq(first_token: bool) {
         },
     );
     let (mut input, mut output) = engine.expect("the mock engine connects").split();
-    // The engine's whole answer to a request: one token, then the stop.
     let answer = |request_id: &str| {
         EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index: 0,
@@ -673,11 +580,8 @@ async fn grammar_over_zmq(first_token: bool) {
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Grammar {
-        /// The table's structural tag for a required tool call.
         RequiredCall,
-        /// The table wraps the response schema for the worker's reported grammar start.
         JsonAnswer,
-        /// No grammar at all.
         None,
     }
     let chat = |stream: bool, grammar: Grammar| -> openai_protocol::chat::ChatCompletionRequest {
@@ -761,7 +665,6 @@ async fn grammar_over_zmq(first_token: bool) {
             (first_token && grammar != Grammar::None).then_some(true),
             "stream {stream}, {grammar:?} (first_token={first_token}): only a first-token grammar marks reasoning ended"
         );
-        // The engine answers, and the request completes as any other.
         output
             .send_outputs(&answer(&sent.request_id))
             .await
@@ -793,11 +696,6 @@ async fn grammar_over_zmq(first_token: bool) {
     }
 }
 
-/// A completion budget the window could never hold is refused at the gateway
-/// on the direct ZMQ lane too, where no engine frontend sits behind the
-/// gateway to refuse it: `400 context_length_exceeded` naming the window,
-/// the budget and the field, before the engine is asked; a budget that fits
-/// is served.
 #[tokio::test]
 #[serial]
 async fn a_budget_beyond_the_window_is_refused_before_the_engine_over_zmq() {
@@ -866,12 +764,6 @@ async fn a_budget_beyond_the_window_is_refused_before_the_engine_over_zmq() {
     assert_eq!(response.status(), http::StatusCode::OK);
 }
 
-/// Usage over the direct ZMQ lane, on every route: the prompt count is the
-/// number of ids the gateway sent when the engine's first output carries no
-/// prefill stats (an engine's silence is not a zero), and the engine's own
-/// count once it reports one. The engine is a raw mock EngineCore answering
-/// each request with one token and a stop, with the stats or without, and
-/// the ids it was sent are read off its inbound add.
 #[tokio::test]
 #[serial]
 async fn usage_prompt_count_over_zmq_is_the_gateways_until_the_engine_reports_one() {
@@ -941,8 +833,6 @@ async fn usage_prompt_count_over_zmq_is_the_gateways_until_the_engine_reports_on
         },
     );
     let (mut input, mut output) = engine.expect("the mock engine connects").split();
-    // The engine's whole answer to a request: one token and the stop, the
-    // prefill stats as the case says.
     let answer = |request_id: &str, reported: Option<u32>| {
         EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index: 0,
@@ -1027,8 +917,6 @@ async fn usage_prompt_count_over_zmq_is_the_gateways_until_the_engine_reports_on
                 }
                 other => panic!("no such route: {other}"),
             };
-            // A streamed answer's response goes out once the request is at
-            // the engine, before the engine answers; a plain one only after.
             let (inbound, early) = if stream {
                 let response = (&mut request).await;
                 (input.recv().await, Some(response))
@@ -1069,7 +957,6 @@ async fn usage_prompt_count_over_zmq_is_the_gateways_until_the_engine_reports_on
                 .expect("response body");
             let text = String::from_utf8_lossy(&body);
             let usage: serde_json::Value = if stream {
-                // The usage rides the last data chunk before `[DONE]`.
                 text.lines()
                     .filter_map(|line| line.strip_prefix("data: "))
                     .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
@@ -1098,8 +985,6 @@ async fn usage_prompt_count_over_zmq_is_the_gateways_until_the_engine_reports_on
     }
 }
 
-/// What the gateway's connector is handed for a worker of `worker_type` on
-/// `fixture`'s sockets, as the worker's handshake driver fills it in.
 fn zmq_link(fixture: &ZmqFixture, worker_type: WorkerType, engines: Option<usize>) -> ZmqLink {
     ZmqLink {
         pinned_by_rank: false,
@@ -1114,7 +999,6 @@ fn zmq_link(fixture: &ZmqFixture, worker_type: WorkerType, engines: Option<usize
     }
 }
 
-/// Each case needs a fresh process because the gateway reads its settings once.
 #[tokio::test]
 async fn tokenspeed_checks_session_settings_before_the_zmq_handshake() {
     const EXPECTED: &str = "SMG_TEST_CACHE_SESSION_REGISTRATION_ERROR";
@@ -1149,9 +1033,6 @@ async fn tokenspeed_checks_session_settings_before_the_zmq_handshake() {
     }
 }
 
-/// The gateway's connector checks the role each engine declared against the
-/// worker's once the handshake has landed: an engine that takes whole
-/// requests is refused behind a worker registered as a decode worker.
 #[tokio::test]
 #[serial]
 async fn the_gateways_connector_refuses_an_engine_of_another_role() {
@@ -1169,9 +1050,6 @@ async fn the_gateways_connector_refuses_an_engine_of_another_role() {
     );
 }
 
-/// The gateway's connector hands the worker's engine count to the handshake:
-/// a link told two engines connects both, where two engines that declare no
-/// group would each be taken alone.
 #[tokio::test]
 #[serial]
 async fn the_gateways_connector_hands_the_engine_count_to_the_handshake() {
@@ -1188,10 +1066,6 @@ async fn the_gateways_connector_hands_the_engine_count_to_the_handshake() {
     assert_eq!(client.connected_engines(), Some(2));
 }
 
-/// Rank workers pin each request to their rank, and vLLM matches a pin
-/// against the engine's ZMQ index. A group indexed from 2 has no engine a
-/// pin to rank 0 or 1 reaches, so the connector refuses it for rank workers
-/// and still connects it for a grouped worker.
 #[tokio::test]
 #[serial]
 async fn the_gateways_connector_refuses_rank_workers_a_group_their_pins_do_not_reach() {

@@ -48,10 +48,10 @@ pub(crate) struct OracleStore {
 impl OracleStore {
     /// Call [`Self::contact`] before [`Self::bootstrap`] and reuse the startup connection.
     pub fn new(config: &OracleConfig) -> Result<Self, String> {
-        // Match quoted names to existing unquoted identifiers, which Oracle folds to uppercase.
         let mut schema = config.schema.clone().unwrap_or_default();
-        schema.uppercase_for_oracle();
         schema.validate()?;
+        // Match quoted names to existing unquoted identifiers, which Oracle folds to uppercase.
+        schema.uppercase_for_oracle();
         let schema = Arc::new(schema);
 
         configure_oracle_env(config)?;
@@ -202,8 +202,8 @@ pub(crate) fn map_oracle_error(err: oracle::Error) -> Failure {
     }
 }
 
-/// Set `TNS_ADMIN` once during [`OracleStore::new`], before pool creation and worker threads;
-/// `set_var` is unsafe with concurrent environment access.
+/// Call once during [`OracleStore::new`], before pool creation and worker threads: setting
+/// `TNS_ADMIN` is unsafe with concurrent environment access.
 pub(crate) fn configure_oracle_env(config: &OracleConfig) -> Result<(), String> {
     if let Some(wallet_path) = &config.wallet_path {
         let path = Path::new(wallet_path);

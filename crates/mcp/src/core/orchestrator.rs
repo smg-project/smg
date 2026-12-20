@@ -493,6 +493,8 @@ struct ServerEntry {
     list_error: Option<String>,
 }
 
+/// A connected dynamic server: its URL, the key it is pooled under, and why listing its tools
+/// failed (`None` when it did not).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectedServer {
     pub server_key: String,
@@ -559,12 +561,14 @@ impl ToolExecutionOutput {
     }
 }
 
+/// Result from resolved tool execution that preserves interactive approval state.
 #[derive(Debug, Clone)]
 pub enum ToolExecutionResult {
     Executed(ToolExecutionOutput),
     PendingApproval(PendingToolExecution),
 }
 
+/// A tool call held for the user's approval, with the approval request to send them.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PendingToolExecution {
@@ -578,6 +582,7 @@ pub struct PendingToolExecution {
 }
 
 impl ToolExecutionResult {
+    /// Flattens the result into an output, turning a pending approval into an error output.
     #[must_use]
     pub fn into_output(self) -> ToolExecutionOutput {
         match self {
@@ -601,6 +606,7 @@ impl ToolExecutionResult {
     }
 }
 
+/// Main orchestrator for MCP operations.
 pub struct McpOrchestrator {
     static_servers: Arc<DashMap<String, ServerEntry>>,
     /// The first server registered for a type keeps it; written where an entry goes into
@@ -616,7 +622,6 @@ pub struct McpOrchestrator {
     reconnection_locks: Arc<DashMap<String, Arc<ReconnectionLock>>>,
     reconnection: ReconnectionManager,
     reconnect_attempt_bound: Duration,
-    /// Original config for reference.
     config: McpConfig,
 }
 
@@ -672,7 +677,6 @@ impl McpOrchestrator {
             config: config.clone(),
         };
 
-        // Connect to static servers
         for server_config in &config.servers {
             if let Err(e) = orchestrator.connect_static_server(server_config).await {
                 if server_config.required {
@@ -730,19 +734,6 @@ impl McpOrchestrator {
         }
     }
 
-    // ========================================================================
-    // Server Connection
-    // ========================================================================
-
-    /// Connect to a static server from config.
-    ///
-    /// This method:
-    /// 1. Establishes a connection to the MCP server
-    /// 2. Loads tools, prompts, and resources from the server
-    /// 3. Applies tool configurations (aliases, response formats)
-    /// 4. Registers the server as a static server
-    ///
-    /// Static servers are never evicted from the connection pool.
     pub async fn connect_static_server(&self, config: &McpServerConfig) -> McpResult<()> {
         // Skip if already connected (handles duplicate registrations from workflow)
         if self.static_servers.contains_key(&config.name) {
@@ -990,6 +981,7 @@ impl McpOrchestrator {
         });
     }
 
+    /// Finds the server and tool name configured for a built-in tool type, connected first.
     pub fn find_builtin_server(&self, builtin_type: BuiltinToolType) -> Option<(String, String)> {
         let extract_builtin = |server_config: &McpServerConfig| {
             if let (Some(cfg_type), Some(tool_name)) = (
@@ -1022,6 +1014,7 @@ impl McpOrchestrator {
         None
     }
 
+    /// Returns the set of server names that have `builtin_type` configured.
     pub fn builtin_server_names(&self) -> HashSet<String> {
         let mut names = HashSet::new();
 
@@ -1088,6 +1081,7 @@ impl McpOrchestrator {
         self.connection_pool.listed_tools(key)
     }
 
+    /// Runs one tool on a server already chosen, reporting a call that needs approval as an error.
     pub async fn execute_tool_resolved(
         &self,
         input: ToolExecutionInput,
@@ -1100,6 +1094,7 @@ impl McpOrchestrator {
             .into_output()
     }
 
+    /// Execute a single resolved tool while preserving pending approval state.
     pub async fn execute_tool_resolved_result(
         &self,
         input: ToolExecutionInput,
@@ -1646,8 +1641,6 @@ impl McpOrchestrator {
 
         Self::coerce_arg_types(&mut arguments, &entry.tool.input_schema);
 
-        // Build request. `CallToolRequestParams` is `#[non_exhaustive]` in rmcp
-        // 1.7 (added `meta`/`task`), so construct via the builder.
         let mut request = CallToolRequestParams::new(Cow::Owned(target_tool.to_string()));
         if let Value::Object(map) = arguments {
             request = request.with_arguments(map);
@@ -1776,6 +1769,7 @@ impl McpOrchestrator {
         Err(McpError::ServerNotFound(server_key.to_string()))
     }
 
+    /// Register a tool alias (e.g., `web_search` → `brave:brave_web_search`).
     pub fn register_alias(
         &self,
         alias_name: &str,
@@ -1792,6 +1786,7 @@ impl McpOrchestrator {
         )
     }
 
+    /// Create a per-request context for tool execution.
     pub fn create_request_context<'a>(
         &'a self,
         request_id: impl Into<String>,
@@ -1806,6 +1801,7 @@ impl McpOrchestrator {
         )
     }
 
+    /// Create a per-request context for tool execution with forwarded headers.
     pub fn create_request_context_with_headers<'a>(
         &'a self,
         request_id: impl Into<String>,
@@ -1822,18 +1818,21 @@ impl McpOrchestrator {
         )
     }
 
+    /// Set request context on all static server handlers.
     pub fn set_handler_contexts(&self, ctx: &HandlerRequestContext) {
         for entry in self.static_servers.iter() {
             entry.handler.set_request_context(ctx.clone());
         }
     }
 
+    /// Clear request context from all static server handlers.
     pub fn clear_handler_contexts(&self) {
         for entry in self.static_servers.iter() {
             entry.handler.clear_request_context();
         }
     }
 
+    /// Returns the key a server is known by: its URL, or its command and arguments for stdio.
     pub fn server_key(config: &McpServerConfig) -> String {
         match &config.transport {
             McpTransport::Streamable { url, .. } | McpTransport::Sse { url, .. } => url.clone(),
@@ -1843,6 +1842,7 @@ impl McpOrchestrator {
         }
     }
 
+    /// Connect to a dynamic server and add it to the connection pool.
     pub async fn connect_dynamic_server(
         &self,
         config: McpServerConfig,
@@ -1965,6 +1965,7 @@ impl McpOrchestrator {
         })
     }
 
+    /// Lists every tool in the inventory; the tenant does not filter them.
     pub fn list_tools(&self, _tenant_ctx: Option<&TenantContext>) -> Vec<ToolEntry> {
         self.tool_inventory
             .list_tools()
@@ -1975,6 +1976,8 @@ impl McpOrchestrator {
             .collect()
     }
 
+    /// Lists the tools of the given servers, in the order given, each server's tools in the order
+    /// the server listed them.
     pub fn list_tools_for_servers(&self, server_keys: &[String]) -> Vec<ToolEntry> {
         let mut ranked = self.tool_inventory.entries_of_servers(server_keys);
         ranked.sort_by(|(rank_a, a), (rank_b, b)| {
@@ -1988,10 +1991,12 @@ impl McpOrchestrator {
         ranked.into_iter().map(|(_, entry)| entry).collect()
     }
 
+    /// Get a tool by qualified name.
     pub fn get_tool(&self, server_key: &str, tool_name: &str) -> Option<ToolEntry> {
         self.tool_inventory.get_entry(server_key, tool_name)
     }
 
+    /// Check if a tool exists.
     pub fn has_tool(&self, server_key: &str, tool_name: &str) -> bool {
         self.tool_inventory
             .has_tool_qualified(server_key, tool_name)
@@ -2013,6 +2018,8 @@ impl McpOrchestrator {
         Arc::clone(&self.tool_inventory)
     }
 
+    /// Why a static server's last tool listing failed, or `None` when it succeeded or the server is
+    /// not static.
     pub fn list_error_for_server(&self, server_key: &str) -> Option<String> {
         self.static_servers
             .get(server_key)
@@ -2033,6 +2040,7 @@ impl McpOrchestrator {
         Arc::clone(&self.metrics)
     }
 
+    /// Resolve a pending approval request.
     pub async fn resolve_approval(
         &self,
         request_id: &str,
@@ -2058,6 +2066,7 @@ impl McpOrchestrator {
         self.approval_manager.pending_count()
     }
 
+    /// Interactive approval when the API supports MCP approval requests, policy-only otherwise.
     pub fn determine_approval_mode(supports_mcp_approval: bool) -> ApprovalMode {
         if supports_mcp_approval {
             ApprovalMode::Interactive
@@ -2066,6 +2075,7 @@ impl McpOrchestrator {
         }
     }
 
+    /// Waits up to 30 seconds for running calls, then cancels approvals and drops all servers.
     pub async fn shutdown(&self) {
         tracing::info!("Starting graceful shutdown of McpOrchestrator");
 
@@ -2103,6 +2113,7 @@ impl McpOrchestrator {
     }
 }
 
+/// Per-request context for MCP operations.
 pub struct McpRequestContext<'a> {
     orchestrator: &'a McpOrchestrator,
     pub request_id: String,
@@ -2134,6 +2145,7 @@ impl<'a> McpRequestContext<'a> {
         }
     }
 
+    /// Get the handler request context for setting on handlers.
     pub fn handler_context(&self) -> HandlerRequestContext {
         HandlerRequestContext::new(
             &self.request_id,
@@ -2143,7 +2155,6 @@ impl<'a> McpRequestContext<'a> {
         )
     }
 
-    /// Add a dynamic server for this request.
     pub async fn add_dynamic_server(&self, config: &McpServerConfig) -> McpResult<()> {
         let handler = SmgClientHandler::new(
             &config.name,
@@ -2154,24 +2165,31 @@ impl<'a> McpRequestContext<'a> {
             .orchestrator
             .connect_server_impl(config, handler)
             .await?;
-        let client = Arc::new(client);
 
-        let entries = tools_of(client.as_ref(), &config.name, ToolCategory::Dynamic)
-            .await
-            .unwrap_or_default();
-        if !entries.is_empty() {
-            let mut tools = self.dynamic_tools.write();
-            for entry in entries {
-                tools.insert(entry.qualified_name.clone(), entry);
+        let entries = match tools_of(&client, &config.name, ToolCategory::Dynamic).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                if let Err(close_err) = client.cancel().await {
+                    warn!("Error closing dynamic client: {}", close_err);
+                }
+                return Err(McpError::ConnectionFailed(format!(
+                    "list tools from '{}': {e}",
+                    config.name
+                )));
             }
+        };
+        let mut tools = self.dynamic_tools.write();
+        tools.retain(|name, _| name.server_key() != config.name);
+        for entry in entries {
+            tools.insert(entry.qualified_name.clone(), entry);
         }
-
         self.dynamic_clients
             .write()
-            .insert(config.name.clone(), client);
+            .insert(config.name.clone(), Arc::new(client));
         Ok(())
     }
 
+    /// Lists every tool in the inventory plus the tools of the servers this request added.
     pub fn list_tools(&self) -> Vec<ToolEntry> {
         let mut tools = self.orchestrator.list_tools(Some(&self.tenant_ctx));
 

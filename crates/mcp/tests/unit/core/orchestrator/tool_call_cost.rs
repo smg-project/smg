@@ -1,6 +1,5 @@
-//! A measurement, not a check: what the crate adds to one tool call. Run in release with `--ignored
-//! --nocapture`. Run: `cargo test -p smg-mcp --release --lib tool_call_cost -- --ignored
-//! --nocapture`.
+//! A measurement, not a check: what the crate adds to one tool call. Run:
+//! `cargo test -p smg-mcp --release --lib tool_call_cost -- --ignored --nocapture`.
 
 use rmcp::{
     model::{
@@ -73,17 +72,6 @@ impl Row {
             Self::TurnAtOnce => "turn_at_once",
             Self::TurnOneByOne => "turn_one_by_one",
         }
-    }
-}
-
-fn streamable(name: &str, url: &str) -> McpServerConfig {
-    McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: url.to_string(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server(name, url)
     }
 }
 

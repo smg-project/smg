@@ -1,33 +1,15 @@
-//! A parser for JSON that may stop anywhere.
+//! A parser for JSON that may stop anywhere. In prefix mode (the default) an open object or array
+//! closes where the input ends and a value not yet started is `null`; the byte count returned is
+//! always on a character boundary, so the caller can slice the input by it.
 //!
-//! [`PartialJson::parse`] reads as much of a JSON value as the input contains and returns the value
-//! it determines so far together with the number of bytes it consumed. In prefix mode (the default)
-//! an input cut at any point parses: an open object or array closes where the input ends, a value
-//! that has not started yet is `null`, and an unfinished string is returned as written or, when the
-//! caller asks for complete strings only, left out together with its key. The byte count is always
-//! on a character boundary, so the caller can slice the input by it.
-//!
-//! Ported from the partial JSON reader at SMG commit `897ef9a9`. What
-//! changed in form: an error type of its own, the cursor's literal parsing shared by `true`,
-//! `false` and `null`, names and documentation (the original's `is_complete` has no caller here,
-//! since the prefix judge decides whole arguments itself, `Prefix::whole`). What changed in
-//! behaviour, twice. A word of letters that is no literal never advances the cursor: the
-//! original looked ahead over at most the longest literal of the kind (five bytes for either
-//! boolean, four for `null`), so `truex` was rejected unseen but `false` or `null` followed by
-//! letters passed the look-ahead, was consumed, and was rejected only then (`[1, falsex` consumed
-//! ten bytes there and `[1, nullx` nine, both consume four here). And a surrogate pair written as
-//! two `\u` escapes is one character: the original could not read one and stopped at its first
-//! half, so an object holding such a string came back without it and with the parse ending there;
-//! here the pair decodes, a cut inside it is an unfinished escape, and a surrogate without its
-//! other half is invalid, as before. Everything else behaves as before, since the ported streaming
-//! parser must reproduce the old one until bellwether's fixtures judge otherwise; the choices worth
-//! a second look are named here so that the parity review finds them: an unknown escape keeps the
-//! escaped character, an unfinished `\u` escape becomes U+FFFD, a number that cannot be read
-//! becomes `0`, a prefix of `true`, `false` or `null` counts as the literal, and a trailing comma
-//! before a closing bracket is accepted.
+//! The streaming parser must reproduce the reader this was ported from (SMG `897ef9a9`) until
+//! bellwether's fixtures judge otherwise, so these stay: an unknown escape keeps the escaped
+//! character, a number that cannot be read is `0`, a trailing comma before a close is accepted,
+//! and in prefix mode an unfinished `\u` escape is U+FFFD and a prefix of a literal is the literal.
 
 use serde_json::{Map, Number, Value};
 
+/// Why a parse stopped with an error rather than a value.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PartialJsonError {
     #[error("JSON nests deeper than {0} levels")]
@@ -38,6 +20,7 @@ pub enum PartialJsonError {
 
 type Parsed<T> = Result<T, PartialJsonError>;
 
+/// Parses JSON text, or with `allow_incomplete` any prefix of it, into a value.
 #[derive(Clone, Copy, Debug)]
 pub struct PartialJson {
     max_depth: usize,
@@ -45,8 +28,11 @@ pub struct PartialJson {
 }
 
 impl PartialJson {
+    /// The nesting depth [`PartialJson::default`] allows.
     pub const DEFAULT_MAX_DEPTH: usize = 32;
 
+    /// A parser that rejects values nesting deeper than `max_depth` and, with `allow_incomplete`,
+    /// accepts an input cut at any point; without it an incomplete input is an error.
     pub fn new(max_depth: usize, allow_incomplete: bool) -> Self {
         Self {
             max_depth,

@@ -126,11 +126,14 @@ impl ScopeBucket {
         self.last_touched_ns.load(Ordering::Relaxed)
     }
 
+    /// Time since last touch or creation, clamped to zero for a touch after `now`.
     pub fn idle_at(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.created_at)
             .saturating_sub(Duration::from_nanos(self.last_touched_ns()))
     }
 
+    /// Whether both the token and the request budget are at capacity, refilling first without
+    /// recording a touch.
     pub fn is_full(&self) -> bool {
         let mut state = self.state.lock();
         self.refill(&mut state);
@@ -138,6 +141,8 @@ impl ScopeBucket {
             && state.available_requests >= self.request_capacity
     }
 
+    /// Credits `state` with what the bucket earned since its last refill; call it under the lock
+    /// before `dry_run` or `debit` (see [`Self::lock_and_refill`]).
     pub fn refill(&self, state: &mut BucketState) {
         self.refill_at(state, Instant::now());
     }
@@ -202,6 +207,8 @@ impl ScopeBucket {
         state.available_requests -= requests;
     }
 
+    /// Takes `delta` more tokens from the bucket, or gives them back when negative, up to capacity;
+    /// the request count stays as it is.
     pub fn settle_tokens(&self, state: &mut BucketState, delta: f64) {
         state.available_tokens = (state.available_tokens - delta).min(self.token_capacity);
     }
