@@ -635,6 +635,16 @@ fn a_named_profile_is_kept_when_the_binding_profile_sets_sent_report_delay_ms_un
         ),
         "override shares the base generation's admission"
     );
+    let base_credits = &inspected.engine().sent_credits;
+    let variant_credits = &p2_spec.engine().sent_credits;
+    assert_eq!(variant_credits.len(), base_credits.len());
+    assert!(
+        variant_credits
+            .iter()
+            .zip(base_credits)
+            .all(|(variant, base)| Arc::ptr_eq(variant, base)),
+        "override shares the base generation's dispatch counters"
+    );
 
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
     let engine = hosted(InProcess::new(applied));

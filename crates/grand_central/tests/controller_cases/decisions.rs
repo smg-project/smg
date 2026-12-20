@@ -1298,10 +1298,25 @@ async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_s
         req.named_profile = b"p2".to_vec();
         asks.send(req).await.expect("decide request sent");
 
-        let (picked, _) = named(&mut answers)
-            .await
-            .expect("override p2 picks instead of shedding");
-        assert_eq!(picked, Ok(vec![worker.0]));
+        let decision = loop {
+            let answer = timeout(Duration::from_secs(20), answers.message())
+                .await
+                .expect("decision within timeout")
+                .expect("decision status")
+                .expect("decision frame");
+            match answer.answer {
+                Some(decide_answer::Answer::Credit(_)) => {}
+                Some(decide_answer::Answer::Decision(decision)) => break decision,
+                other => panic!("unexpected answer: {other:?}"),
+            }
+        };
+        let Some(decision::Outcome::Pick(pick)) = &decision.outcome else {
+            panic!("override p2 picks instead of shedding: {decision:?}");
+        };
+        let targets: Vec<u64> = pick.targets.iter().map(|target| target.id).collect();
+        assert_eq!(targets, vec![worker.0]);
+        let trace = decision.trace.as_ref().expect("a decision's trace");
+        assert_eq!(trace.profile, 1, "override p2 runs profile 1: {decision:?}");
 
         stop.send(()).expect("the serve is listening for the stop");
     };
