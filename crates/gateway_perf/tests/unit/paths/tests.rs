@@ -80,9 +80,8 @@ fn answers_are_one_per_request_served_one_token_a_frame() {
 
 #[test]
 fn the_text_wire_gets_the_answer_as_one_piece_per_word() {
-    // The HTTP wire streams and cuts by text pieces, so a 128-token stream frames
-    // 128 times there only when the text arrives as 128 pieces; the pieces
-    // concatenate back to the text the token wire encodes.
+    // The HTTP wire streams and cuts by text pieces, so a 128-token stream frames 128 times only
+    // when the text arrives as 128 pieces.
     let stream = path_named("stream").unwrap();
     let http = answers(stream, 2, "http");
     assert_eq!(http.len(), 2);
@@ -93,8 +92,6 @@ fn the_text_wire_gets_the_answer_as_one_piece_per_word() {
     let joined: String = pieces.iter().map(|p| p.as_str().unwrap()).collect();
     assert_eq!(joined, stream.answer);
     assert_eq!(http[0]["chunk_tokens"], json!(1));
-    // A path that asks for logprobs gets one scripted value per piece on the text
-    // wire (that wire makes up none) and the worker's sampled ones on a token wire.
     let logprobs = path_named("stream_logprobs").unwrap();
     let http = answers(logprobs, 1, "http");
     assert_eq!(
@@ -178,9 +175,8 @@ fn the_spaced_streams_pace_their_frames_and_the_burst_paths_do_not() {
 
 #[test]
 fn the_long_spaced_generate_stream_passes_the_frame_bound_on_its_last_thousand_frames() {
-    // The gateway flushes a streamed frame at 16 KiB, and the generate wire
-    // carries the whole text so far in every event: once the text passes
-    // the bound, every event is a full frame of its own.
+    // The gateway flushes a streamed frame at 16 KiB, and the generate wire carries the whole text
+    // so far in every event, so past the bound every event is a full frame.
     const FRAME_BOUND: usize = 16 * 1024;
     let spec = path_named("generate_stream_spaced_long").unwrap();
     let tokens = spec.answer.split_whitespace().count();

@@ -197,7 +197,6 @@ fn control_groups<'a>(
     if moved.is_empty() {
         return groups;
     }
-    // Controls reached from fixed roots are required whichever comparisons survive.
     let fixed = reached(&BTreeSet::new());
     for &name in moved {
         let mut group = &reached(&BTreeSet::from([name])) - &fixed;
@@ -219,7 +218,6 @@ fn required_on_head<'a>(
     moved: &CellNames<'a>,
     needed: impl Fn(&CellNames<'a>, &CellNames<'a>) -> CellNames<'a>,
 ) -> Result<CellNames<'a>> {
-    // Each root must take one path, so their common controls are certain before branching.
     let none = BTreeSet::new();
     let mut forced = BTreeSet::new();
     let mut paths = Vec::new();
@@ -252,7 +250,6 @@ fn required_on_head<'a>(
         required.extend(&supported);
         let reachable = needed(&possible, &(moved - &required));
         possible.retain(|name| reachable.contains(*name));
-        // An excluded control rules out every comparison that needs it on the head.
         for (name, shared, alone) in &paths {
             if !shared.is_subset(&possible) {
                 possible.remove(*name);
@@ -266,7 +263,6 @@ fn required_on_head<'a>(
             continue;
         }
         if before == (required.len(), possible.len()) {
-            // Keep the rest on the base unless a control is added or loses its last consumer.
             let unsupported = &required - &supported;
             let mut undecided = paths
                 .iter()
@@ -367,7 +363,6 @@ impl Table {
                 }
             }
         }
-        // Switching a root to its head control can remove its entire base chain.
         let follow = |shared: &CellNames<'a>, alone: &CellNames<'a>| {
             let mut read = roots.clone();
             let mut pending: Vec<_> = roots

@@ -409,8 +409,6 @@ impl Bed {
         let info = match info {
             Ok(info) => info,
             Err(err) => {
-                // The script said up, but the bed cannot be read: a start that is not usable
-                // is a failed start, and it is taken down like one.
                 self.down();
                 return Err(err);
             }
