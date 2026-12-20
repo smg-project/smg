@@ -4941,50 +4941,86 @@ mod tests {
         assert_eq!(cn32.f32_planes, 0, "{cn32:?}");
         assert_eq!(cn32.next_table, 5, "{cn32:?}");
 
-        // LLaVA-NeXT samples below each pixel floor keep the cache empty and take the table road.
-        for (side, dtype) in [(3u32, EncoderDtype::Float16), (11, EncoderDtype::Float32)] {
-            let tiny_cfg = PreProcessorConfig {
+        // LLaVA-NeXT samples pin both sides of each pixel floor (15/16 for f16, 127/128 for f32).
+        for (h, w, dtype, at_floor, want_patches) in [
+            (3u32, 5u32, EncoderDtype::Float16, false, 3usize),
+            (4, 4, EncoderDtype::Float16, true, 2),
+            (1, 127, EncoderDtype::Float32, false, 128),
+            (8, 16, EncoderDtype::Float32, true, 3),
+        ] {
+            let edge_cfg = PreProcessorConfig {
                 size: Some(std::collections::HashMap::from([(
                     "shortest_edge".to_string(),
-                    side,
+                    h.min(w),
                 )])),
                 crop_size: Some(std::collections::HashMap::from([
-                    ("height".to_string(), side),
-                    ("width".to_string(), side),
+                    ("height".to_string(), h),
+                    ("width".to_string(), w),
                 ])),
                 ..Default::default()
             };
-            let mut tiny_next = LlavaNextProcessor::new().with_preprocessor_config(&tiny_cfg);
-            tiny_next.base.patch_size = 1;
-            tiny_next.image_grid_pinpoints = vec![(side, side)];
-            let tiny_img = lcg_rgb_image(side, side, 88 + side);
-            let want_tiny = tiny_next
-                .preprocess(&[&tiny_img])
+            let mut edge_next = LlavaNextProcessor::new().with_preprocessor_config(&edge_cfg);
+            edge_next.base.patch_size = 1;
+            edge_next.image_grid_pinpoints = vec![(w, h)];
+            assert_eq!(edge_next.sample_size(), (h, w));
+            let edge_img = lcg_rgb_image(w, h, 88 + w + h);
+            let want_edge = edge_next
+                .preprocess(&[&edge_img])
                 .unwrap()
                 .encoder_input
                 .into_bytes_as(dtype)
                 .unwrap();
             let _ = take_wire_road_counts();
-            let got_tiny = tiny_next
-                .preprocess_wire(&[&tiny_img], dtype)
+            let got_edge = edge_next
+                .preprocess_wire(&[&edge_img], dtype)
                 .unwrap()
                 .unwrap()
                 .encoder_input
                 .into_bytes_as(dtype)
                 .unwrap();
             let ct = take_wire_road_counts();
-            assert!(
-                got_tiny == want_tiny,
-                "tiny llava_next {side}x{side} {dtype}"
-            );
-            assert_eq!((ct.f16_verdicts, ct.f32_inits), (0, 0), "{ct:?}");
-            assert_eq!((ct.f16_planes, ct.f32_planes), (0, 0), "{ct:?}");
-            assert!(
-                ct.next_table > 0,
-                "tiny llava_next must use table road: {ct:?}"
-            );
-            assert!(tiny_next.base.transforms.float_wires.f16.get().is_none());
-            assert!(tiny_next.base.transforms.float_wires.f32.get().is_none());
+            assert!(got_edge == want_edge, "llava_next {h}x{w} {dtype}");
+            if !at_floor {
+                assert_eq!((ct.f16_verdicts, ct.f32_inits), (0, 0), "{h}x{w} {ct:?}");
+                assert_eq!((ct.f16_planes, ct.f32_planes), (0, 0), "{h}x{w} {ct:?}");
+                assert_eq!(ct.next_table, want_patches, "{h}x{w} {ct:?}");
+                assert!(edge_next.base.transforms.float_wires.f16.get().is_none());
+                assert!(edge_next.base.transforms.float_wires.f32.get().is_none());
+            } else if dtype == EncoderDtype::Float16 {
+                assert_eq!((ct.f16_verdicts, ct.f32_inits), (1, 0), "{h}x{w} {ct:?}");
+                assert!(edge_next.base.transforms.float_wires.f16.get().is_some());
+                assert!(edge_next.base.transforms.float_wires.f32.get().is_none());
+                if host_f16_formula_runs() {
+                    assert_eq!(
+                        (ct.f16_planes, ct.next_table),
+                        (want_patches, 0),
+                        "{h}x{w} {ct:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        (ct.f16_planes, ct.next_table),
+                        (0, want_patches),
+                        "{h}x{w} {ct:?}"
+                    );
+                }
+            } else {
+                assert_eq!((ct.f16_verdicts, ct.f32_inits), (0, 1), "{h}x{w} {ct:?}");
+                assert!(edge_next.base.transforms.float_wires.f16.get().is_none());
+                assert!(edge_next.base.transforms.float_wires.f32.get().is_some());
+                if host_f32_formula_runs() {
+                    assert_eq!(
+                        (ct.f32_planes, ct.next_table),
+                        (want_patches, 0),
+                        "{h}x{w} {ct:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        (ct.f32_planes, ct.next_table),
+                        (0, want_patches),
+                        "{h}x{w} {ct:?}"
+                    );
+                }
+            }
         }
 
         // Zero-divisor config keeps the base float32 direct/table road.
