@@ -174,20 +174,72 @@ pub fn parse_requests_csv(text: &str, label: &str) -> Result<Rows, String> {
     Ok(rows)
 }
 
+fn check_alignment(a: &Rows, b: &Rows, la: &str, lb: &str) -> Result<(), String> {
+    for (&row, ra) in a {
+        let Some(rb) = b.get(&row) else {
+            continue;
+        };
+        if let (Some(x), Some(y)) = (ra.trace_row, rb.trace_row) {
+            if x != y {
+                return Err(format!(
+                    "row {row}: trace_row {x} vs {y} ({la} vs {lb}); inputs replayed different trace windows (same --skip?)"
+                ));
+            }
+        }
+        if let (Some(x), Some(y)) = (ra.trace_ts_ms, rb.trace_ts_ms) {
+            if x != y {
+                return Err(format!(
+                    "row {row}: trace_ts_ms {x} vs {y} ({la} vs {lb}); inputs replayed different trace rows (same --trace and --skip?)"
+                ));
+            }
+        }
+        if let (Some(x), Some(y)) = (ra.trace_input_length, rb.trace_input_length) {
+            if x != y {
+                return Err(format!(
+                    "row {row}: trace_input_length {x} vs {y} ({la} vs {lb}); inputs replayed different trace rows (same --trace and --skip?)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct PairResult {
+    report: Report,
+    keys: Vec<usize>,
+    contrib: Vec<HashSet<usize>>,
+}
+
 pub fn compare(
     reference: &Rows,
     candidate: &Rows,
     repeat: Option<&Rows>,
 ) -> Result<Report, String> {
-    let (mut main, matched_keys) = compare_pair(reference, candidate, "candidate", true)?;
+    check_alignment(reference, candidate, "reference", "candidate")?;
+    let PairResult {
+        report: mut main,
+        keys: matched_keys,
+        contrib,
+    } = compare_pair(reference, candidate, "candidate", true, None)?;
     if let Some(rep) = repeat {
+        check_alignment(reference, rep, "reference", "reference-repeat")?;
+        check_alignment(candidate, rep, "candidate", "reference-repeat")?;
         let matched_ref: Rows = matched_keys
             .into_iter()
             .filter_map(|k| Some((k, reference.get(&k)?.clone())))
             .collect();
-        let (noise, _) = compare_pair(&matched_ref, rep, "reference-repeat", false)?;
-        if noise.counts.joined_rows == matched_ref.len() {
-            for (m, n) in main.measures.iter_mut().zip(&noise.measures) {
+        let PairResult {
+            report: noise,
+            contrib: rep_contrib,
+            ..
+        } = compare_pair(&matched_ref, rep, "reference-repeat", false, Some(&contrib))?;
+        for ((m, n), (need, got)) in main
+            .measures
+            .iter_mut()
+            .zip(&noise.measures)
+            .zip(contrib.iter().zip(&rep_contrib))
+        {
+            if !need.is_empty() && got.len() == need.len() {
                 m.noise = n.value.map(f64::abs);
             }
         }
@@ -201,7 +253,8 @@ fn compare_pair(
     candidate: &Rows,
     other: &str,
     require_non_empty: bool,
-) -> Result<(Report, Vec<usize>), String> {
+    scopes: Option<&[HashSet<usize>]>,
+) -> Result<PairResult, String> {
     let (rl, cl) = (reference.len(), candidate.len());
     let joined: Vec<_> = reference
         .iter()
@@ -212,37 +265,16 @@ fn compare_pair(
             "no joined rows between reference ({rl}) and {other} ({cl}); check that both folders contain requests.csv rows"
         ));
     }
-    let (mut st_pairs, mut st_diff, mut st_miss, mut prompt_mismatch) = (0, 0, 0, 0);
+    let (mut st_miss, mut prompt_mismatch) = (0, 0);
     let (mut u_miss, mut f_miss, mut zero_ref) = ([0usize; 3], [0usize; 3], [0usize; 3]);
+    let mut status_rows = Vec::new();
     let mut both_ok = Vec::new();
     for &(row, r, c) in &joined {
-        if let (Some(a), Some(b)) = (r.trace_row, c.trace_row) {
-            if a != b {
-                return Err(format!(
-                    "row {row}: trace_row {a} vs {b} (reference vs {other}); inputs replayed different trace windows (same --skip?)"
-                ));
-            }
-        }
-        if let (Some(a), Some(b)) = (r.trace_ts_ms, c.trace_ts_ms) {
-            if a != b {
-                return Err(format!(
-                    "row {row}: trace_ts_ms {a} vs {b} (reference vs {other}); inputs replayed different trace rows (same --trace and --skip?)"
-                ));
-            }
-        }
-        if let (Some(a), Some(b)) = (r.trace_input_length, c.trace_input_length) {
-            if a != b {
-                return Err(format!(
-                    "row {row}: trace_input_length {a} vs {b} (reference vs {other}); inputs replayed different trace rows (same --trace and --skip?)"
-                ));
-            }
-        }
         let (Some(rok), Some(cok)) = (r.ok, c.ok) else {
             st_miss += 1;
             continue;
         };
-        st_pairs += 1;
-        st_diff += usize::from(rok != cok);
+        status_rows.push((row, rok, cok));
         if rok && cok {
             prompt_mismatch +=
                 usize::from(matches!((r.u32s[0], c.u32s[0]), (Some(a), Some(b)) if a != b));
@@ -253,7 +285,7 @@ fn compare_pair(
                     matches!((r.f64s[k], c.f64s[k]), (Some(a), Some(b)) if a == 0.0 && b != 0.0),
                 );
             }
-            both_ok.push((r, c));
+            both_ok.push((row, r, c));
         }
     }
     let missing_cells = std::iter::once(("status", st_miss))
@@ -266,16 +298,19 @@ fn compare_pair(
         .zip(zero_ref)
         .filter(|&(_, n)| n > 0)
         .collect();
-    let status = (st_pairs > 0).then(|| st_diff as f64 / st_pairs as f64);
-    let measures = SPECS
-        .iter()
-        .map(|&(metric, unit, kind)| Measure {
+    let mut measures = Vec::with_capacity(SPECS.len());
+    let mut contrib = Vec::with_capacity(SPECS.len());
+    for (idx, &(metric, unit, kind)) in SPECS.iter().enumerate() {
+        let scope = scopes.map(|s| &s[idx]);
+        let (value, used) = eval(kind, &both_ok, &status_rows, scope);
+        measures.push(Measure {
             metric,
-            value: eval(kind, &both_ok, status),
+            value,
             unit,
             noise: None,
-        })
-        .collect();
+        });
+        contrib.push(used);
+    }
     let counts = RowCounts {
         reference_rows: rl,
         candidate_rows: cl,
@@ -286,42 +321,75 @@ fn compare_pair(
         zero_ref_timing,
     };
     let keys = joined.iter().map(|&(k, _, _)| k).collect();
-    Ok((
-        Report {
-            counts,
-            repeat_counts: None,
-            measures,
-        },
+    let report = Report {
+        counts,
+        repeat_counts: None,
+        measures,
+    };
+    Ok(PairResult {
+        report,
         keys,
-    ))
+        contrib,
+    })
 }
 
-fn eval(kind: Kind, both_ok: &[(&RequestRow, &RequestRow)], status: Option<f64>) -> Option<f64> {
-    let f64s = |k: usize| {
-        both_ok
-            .iter()
-            .filter_map(move |&(r, c)| r.f64s[k].zip(c.f64s[k]))
-    };
-    match kind {
+fn eval(
+    kind: Kind,
+    both_ok: &[(usize, &RequestRow, &RequestRow)],
+    status_rows: &[(usize, bool, bool)],
+    scope: Option<&HashSet<usize>>,
+) -> (Option<f64>, HashSet<usize>) {
+    let keep = |row: usize| scope.is_none_or(|s| s.contains(&row));
+    let mut used = HashSet::new();
+    let val = match kind {
         Pct(k, p) => {
-            let (mut rv, mut cv): (Vec<_>, Vec<_>) = f64s(k).unzip();
-            rel_err_pct(percentile(&mut rv, p)?, percentile(&mut cv, p)?)
+            let (mut rv, mut cv) = (Vec::new(), Vec::new());
+            for &(row, r, c) in both_ok {
+                if let (true, Some(a), Some(b)) = (keep(row), r.f64s[k], c.f64s[k]) {
+                    used.insert(row);
+                    rv.push(a);
+                    cv.push(b);
+                }
+            }
+            percentile(&mut rv, p)
+                .zip(percentile(&mut cv, p))
+                .and_then(|(a, b)| rel_err_pct(a, b))
         }
-        Mape(k) => f64s(k)
-            .try_fold((0.0, 0usize), |(s, n), (a, b)| {
-                rel_err_pct(a, b).map(|e| (s + e.abs(), n + 1))
-            })
-            .and_then(|(s, n)| (n > 0).then(|| s / n as f64)),
-        CachedMae => mean_of(both_ok.iter().filter_map(|&(r, c)| {
+        Mape(k) => {
+            let mut pairs = Vec::new();
+            for &(row, r, c) in both_ok {
+                if let (true, Some(a), Some(b)) = (keep(row), r.f64s[k], c.f64s[k]) {
+                    used.insert(row);
+                    pairs.push((a, b));
+                }
+            }
+            pairs
+                .into_iter()
+                .try_fold((0.0, 0usize), |(s, n), (a, b)| {
+                    rel_err_pct(a, b).map(|e| (s + e.abs(), n + 1))
+                })
+                .and_then(|(s, n)| (n > 0).then(|| s / n as f64))
+        }
+        CachedMae => mean_of(both_ok.iter().filter_map(|&(row, r, c)| {
+            if !keep(row) {
+                return None;
+            }
             let (rc, cc, rp, _cp) = (r.u32s[2]?, c.u32s[2]?, r.u32s[0]?, c.u32s[0]?);
-            (rp > 0).then(|| (f64::from(cc) - f64::from(rc)).abs() / f64::from(rp))
+            (rp > 0).then(|| {
+                used.insert(row);
+                (f64::from(cc) - f64::from(rc)).abs() / f64::from(rp)
+            })
         })),
         ReuseDiff => {
             let mut s = [0u64; 4];
-            for &(r, c) in both_ok {
+            for &(row, r, c) in both_ok {
+                if !keep(row) {
+                    continue;
+                }
                 if let (Some(a), Some(b), Some(x), Some(y)) =
                     (r.u32s[2], r.u32s[0], c.u32s[2], c.u32s[0])
                 {
+                    used.insert(row);
                     for (acc, v) in s.iter_mut().zip([a, b, x, y]) {
                         *acc += u64::from(v);
                     }
@@ -330,14 +398,23 @@ fn eval(kind: Kind, both_ok: &[(&RequestRow, &RequestRow)], status: Option<f64>)
             (s[1] > 0 && s[3] > 0)
                 .then(|| (s[2] as f64 / s[3] as f64 - s[0] as f64 / s[1] as f64).abs())
         }
-        Ne(k) => mean_of(
-            both_ok
-                .iter()
-                .filter_map(|&(r, c)| r.u32s[k].zip(c.u32s[k]))
-                .map(|(a, b)| f64::from(u8::from(a != b))),
-        ),
-        Status => status,
-    }
+        Ne(k) => mean_of(both_ok.iter().filter_map(|&(row, r, c)| {
+            if !keep(row) {
+                return None;
+            }
+            let (a, b) = r.u32s[k].zip(c.u32s[k])?;
+            used.insert(row);
+            Some(f64::from(u8::from(a != b)))
+        })),
+        Status => mean_of(status_rows.iter().filter_map(|&(row, a, b)| {
+            if !keep(row) {
+                return None;
+            }
+            used.insert(row);
+            Some(f64::from(u8::from(a != b)))
+        })),
+    };
+    (val, used)
 }
 
 fn mean_of(iter: impl Iterator<Item = f64>) -> Option<f64> {
@@ -556,16 +633,16 @@ mod tests {
             .expect_err("overlap offset")
             .contains("row 0: trace_row 1723 vs 1724"));
 
-        // Same `--skip` with shorter `--limit` joins cleanly; repeat noise uses only the matched rows, or `na` if incomplete.
+        // Same `--skip` with shorter `--limit` keeps row 0; repeat noise uses only matched rows, or `na` if incomplete.
         let short_cand = parse_requests_csv(
-            &format!("{trh}\n61285,3584,1,ok,100,10,0,40.0,200.0,8.0,1724\n"),
+            &format!("{trh}\n60000,512,0,ok,100,10,0,20.0,100.0,4.0,1723\n"),
             "short.csv",
         )
         .expect("short");
         let noisy_unmatched_rep = parse_requests_csv(
             &format!(
-                "{trh}\n60000,512,0,ok,100,10,0,50.0,50.0,2.0,1723\n\
-                 61285,3584,1,ok,100,10,0,20.0,100.0,4.0,1724\n"
+                "{trh}\n60000,512,0,ok,100,10,0,10.0,50.0,2.0,1723\n\
+                 61285,3584,1,ok,100,10,0,50.0,100.0,4.0,1724\n"
             ),
             "rep.csv",
         )
@@ -589,6 +666,53 @@ mod tests {
         let uncovered = compare(&ov_a, &ov_a, Some(&partial_rep)).expect("uncovered");
         assert_eq!(uncovered.measures[0].noise, None);
         assert_eq!(uncovered.repeat_counts.expect("rc").joined_rows, 1);
+
+        // Mixed-version 3-way check: legacy reference without `trace_row` still rejects shifted repeat.
+        let leg_ref = parse_requests_csv(
+            &format!(
+                "{th}\n10,512,0,ok,100,10,0,10.0,50.0,2.0\n10,512,1,ok,100,10,0,10.0,50.0,2.0\n"
+            ),
+            "leg.csv",
+        )
+        .expect("leg");
+        let new_cand = parse_requests_csv(
+            &format!("{trh}\n10,512,0,ok,100,10,0,10.0,50.0,2.0,0\n"),
+            "nc.csv",
+        )
+        .expect("nc");
+        let shifted_rep = parse_requests_csv(
+            &format!(
+                "{trh}\n10,512,0,ok,100,10,0,30.0,50.0,2.0,1\n20,512,1,ok,100,10,0,10.0,50.0,2.0,2\n"
+            ),
+            "sr.csv",
+        )
+        .expect("sr");
+        assert!(compare(&leg_ref, &new_cand, Some(&shifted_rep)).is_err());
+        let shifted_rep_same_ts = parse_requests_csv(
+            &format!("{trh}\n10,512,0,ok,100,10,0,30.0,50.0,2.0,1\n"),
+            "sr2.csv",
+        )
+        .expect("sr2");
+        assert!(compare(&leg_ref, &new_cand, Some(&shifted_rep_same_ts))
+            .expect_err("cand vs repeat trace_row")
+            .contains("trace_row 0 vs 1 (candidate vs reference-repeat)"));
+
+        // Per-metric disjoint missing observations: candidate ITL on row 0, repeat ITL only on row 1 -> noise `na`.
+        let r_itl = parse(
+            "0,ok,100,10,0,10.0,50.0,10.0\n1,ok,100,10,0,10.0,50.0,10.0\n2,ok,100,10,0,10.0,50.0,10.0\n",
+        );
+        let c_itl = parse("0,ok,100,10,0,10.0,50.0,20.0\n1,ok,100,10,0,10.0,50.0,\n");
+        let rep_itl = parse(
+            "0,ok,100,10,0,10.0,50.0,\n1,ok,100,10,0,10.0,50.0,20.0\n2,ok,100,10,0,10.0,50.0,10.0\n",
+        );
+        let disjoint = compare(&r_itl, &c_itl, Some(&rep_itl)).expect("disjoint itl");
+        let itl_m = disjoint
+            .measures
+            .iter()
+            .find(|m| m.metric == "itl_mean_mape")
+            .expect("itl_mean_mape");
+        approx(itl_m.value, 100.0);
+        assert_eq!(itl_m.noise, None);
 
         // One side with `trace_row` and an older side without it still joins on `row`.
         let mixed = compare(&off_a, &parse("0,ok,100,10,0,10.0,50.0,2.0\n"), None).expect("mixed");

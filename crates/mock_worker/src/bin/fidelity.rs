@@ -36,9 +36,9 @@ fn load(dir: &Path) -> Result<Rows, String> {
     fidelity::parse_requests_csv(&text, &pd.to_string())
 }
 
-fn log_counts(label: &str, n: &RowCounts) {
+fn log_counts(label: &str, ref_label: &str, n: &RowCounts) {
     eprintln!(
-        "{label} rows: reference={} {label}={} joined={} both_ok={} dropped(ref_only={} other_only={} failed_either={})",
+        "{label} rows: {ref_label}={} {label}={} joined={} both_ok={} dropped({ref_label}_only={} other_only={} failed_either={})",
         n.reference_rows, n.candidate_rows, n.joined_rows, n.both_ok_rows,
         n.reference_rows - n.joined_rows, n.candidate_rows - n.joined_rows, n.joined_rows - n.both_ok_rows
     );
@@ -78,9 +78,9 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     let (r, c) = (load(&args.reference)?, load(&args.candidate)?);
     let rep = args.reference_repeat.as_deref().map(load).transpose()?;
     let report = fidelity::compare(&r, &c, rep.as_ref())?;
-    log_counts("candidate", &report.counts);
+    log_counts("candidate", "reference", &report.counts);
     if let Some(rc) = &report.repeat_counts {
-        log_counts("reference-repeat", rc);
+        log_counts("reference-repeat", "matched", rc);
         if rc.joined_rows < rc.reference_rows {
             eprintln!(
                 "warning (reference-repeat): covered only {} of {} candidate-matched rows; noise reported as na",
