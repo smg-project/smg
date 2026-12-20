@@ -102,6 +102,7 @@ pub(crate) const ENGINE_TOKEN_USAGE: &str = "smg_engine_token_usage";
 pub(crate) const ENGINE_CACHE_HIT_RATE: &str = "smg_engine_cache_hit_rate";
 pub(crate) const ENGINE_KV_CAPACITY_TOKENS: &str = "smg_engine_kv_capacity_tokens";
 pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
+pub(crate) const WORKER_STALLED: &str = "smg_worker_stalled";
 pub(crate) const CIRCUIT_BREAKERS_OPEN: &str = "smg_grand_central_circuit_breakers_open";
 pub(crate) const KV_INDEX_BLOCKS: &str = "smg_kv_index_blocks";
 pub(crate) const KV_INDEX_ENTRIES: &str = "smg_kv_index_entries";
@@ -182,6 +183,10 @@ impl HeldLoads {
                 "Workers currently flagged overloaded and excluded from routing, by model",
             ),
             (
+                WORKER_STALLED,
+                "Liveness veto on a worker: 1 while routing skips it, by worker and reason",
+            ),
+            (
                 CIRCUIT_BREAKERS_OPEN,
                 "Workers whose circuit breaker on this controller is open and inside its timeout: a filter that reads the breaker, such as healthy, keeps them out of a decision",
             ),
@@ -212,10 +217,27 @@ impl HeldLoads {
             for model in &models {
                 *overloaded.entry(model.clone()).or_default() += flagged;
             }
-            let Some(report) = loads.report_or_kept_for(&worker) else {
+            let stall = worker.stall_reason();
+            let report = loads.report_or_kept_for(&worker);
+            if stall.is_none() && report.is_none() {
+                continue;
+            }
+            let address = worker_label(&id, worker.as_ref());
+            if let Some(reason) = stall {
+                sample(
+                    Key::from_parts(
+                        WORKER_STALLED,
+                        vec![
+                            address.clone(),
+                            Label::from_static_parts("reason", reason.as_str()),
+                        ],
+                    ),
+                    1.0,
+                );
+            }
+            let Some(report) = report else {
                 continue;
             };
-            let address = worker_label(&id, worker.as_ref());
             let role =
                 Label::from_static_parts("role", registered_engine_role(*worker.worker_type()));
             for (rank, agg) in report.rank_load_metrics() {

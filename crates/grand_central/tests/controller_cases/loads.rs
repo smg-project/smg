@@ -26,7 +26,10 @@ use smg_grand_central::{
     worker_host::{Members, Objects},
 };
 use smg_grpc_client::{vllm_proto, VllmEngineClient};
-use smg_worker::health::overload::OverloadThresholds;
+use smg_worker::{
+    health::{liveness, overload::OverloadThresholds},
+    runtime::StallReason,
+};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -967,6 +970,81 @@ async fn the_serve_renders_kv_index_and_event_series() {
         page_showing(admin, &unavail, PATIENCE)
             .await
             .expect("unavailable KV events gauge for polled engine");
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn the_serve_renders_worker_stalled_when_liveness_vetoes_a_dead_engine() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (addr, stop_engine) = polled_engine(1).await.expect("a polled mock engine");
+    let url = format!("http://{addr}");
+
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    let admin = controller.addresses().admin;
+    let (store, loads, holder) = (controller.store(), controller.loads(), controller.workers());
+    ready_row(&holder, &store, &url, WireModes::GRPC, None).expect("polled row");
+    let worker = holder
+        .registry()
+        .get_by_url(&url)
+        .expect("registered worker");
+
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let started = Instant::now();
+        while loads.borrow().report(&url).is_none() {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "timed out waiting for first load report"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (status, before) = http_get(admin, "/metrics").await.expect("the metrics page");
+        assert_eq!(status, 200);
+        assert!(
+            !before.contains("smg_worker_stalled"),
+            "healthy engine exports no stall series:\n{before}"
+        );
+
+        let _ = stop_engine.send(());
+        let stopped_at = Instant::now();
+        while worker.stall_reason() != Some(StallReason::Unreachable) {
+            assert!(
+                stopped_at.elapsed() < PATIENCE,
+                "liveness did not veto stopped engine within {PATIENCE:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let (status, stalled) = http_get(admin, "/metrics").await.expect("the metrics page");
+        assert_eq!(status, 200);
+        let expected = format!(r#"smg_worker_stalled{{worker="{url}",reason="unreachable"}} 1"#);
+        assert!(
+            stalled.lines().any(|line| line == expected),
+            "missing `{expected}` on controller /metrics:\n{stalled}"
+        );
+
+        liveness::on_contact(&worker);
+        assert!(worker.stall_reason().is_none());
+        let (status, recovered) = http_get(admin, "/metrics").await.expect("the metrics page");
+        assert_eq!(status, 200);
+        assert!(
+            !recovered.contains("smg_worker_stalled"),
+            "recovered worker still shows stall series:\n{recovered}"
+        );
+
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);
