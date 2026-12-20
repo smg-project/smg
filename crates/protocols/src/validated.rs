@@ -28,15 +28,12 @@ use axum::{
 #[cfg(feature = "axum")]
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 #[cfg(feature = "axum")]
-use serde_json::{json, Value};
+use serde_json::{json, map::Entry, Map, Value};
 #[cfg(feature = "axum")]
 use validator::{Validate, ValidationError, ValidationErrors, ValidationErrorsKind};
 
 #[cfg(feature = "axum")]
-use crate::{
-    common::FIELD_PARAM,
-    strict_value::{entries_with, StrictValue},
-};
+use crate::{common::FIELD_PARAM, strict_value::StrictValue};
 
 /// A JSON extractor that automatically validates and normalizes the request body
 ///
@@ -63,6 +60,7 @@ pub struct ValueBody(pub Value);
 
 #[cfg(feature = "axum")]
 impl<'de> serde::Deserialize<'de> for ValueBody {
+    #[inline]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(BodyVisitor).map(ValueBody)
     }
@@ -72,50 +70,122 @@ impl<'de> serde::Deserialize<'de> for ValueBody {
 struct BodyVisitor;
 
 #[cfg(feature = "axum")]
+struct BodyKeySeed;
+
+#[cfg(feature = "axum")]
+impl<'de> serde::de::DeserializeSeed<'de> for BodyKeySeed {
+    type Value = String;
+
+    #[inline(never)]
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer)
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn duplicate_body_field<E: serde::de::Error>(key: &str) -> E {
+    E::custom(format_args!("duplicate field `{key}`"))
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn read_metadata_value<'de, A: MapAccess<'de>>(entries: &mut A) -> Result<Value, A::Error> {
+    entries.next_value()
+}
+
+#[cfg(feature = "axum")]
+#[inline]
+fn read_body_entry<'de, A: MapAccess<'de>>(key: &str, entries: &mut A) -> Result<Value, A::Error> {
+    if key == "metadata" {
+        read_metadata_value(entries)
+    } else {
+        entries.next_value_seed(StrictValue)
+    }
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn read_nonempty_body_map<'de, A: MapAccess<'de>>(
+    first_key: String,
+    entries: &mut A,
+) -> Result<Map<String, Value>, A::Error> {
+    let first_value = read_body_entry(&first_key, entries)?;
+    let mut fields = Map::new();
+    fields.insert(first_key, first_value);
+    while let Some(key) = entries.next_key::<String>()? {
+        let slot = match fields.entry(key) {
+            Entry::Occupied(slot) => return Err(duplicate_body_field(slot.key())),
+            Entry::Vacant(slot) => slot,
+        };
+        let value = read_body_entry(slot.key().as_str(), entries)?;
+        slot.insert(value);
+    }
+    Ok(fields)
+}
+
+#[cfg(feature = "axum")]
 impl<'de> Visitor<'de> for BodyVisitor {
     type Value = Value;
 
+    #[cold]
+    #[inline(never)]
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         StrictValue.expecting(formatter)
     }
 
+    #[inline]
     fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Value, E> {
         StrictValue.visit_bool(value)
     }
 
+    #[inline]
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
         StrictValue.visit_i64(value)
     }
 
+    #[inline]
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
         StrictValue.visit_u64(value)
     }
 
+    #[inline]
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
         StrictValue.visit_f64(value)
     }
 
+    #[inline]
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
         StrictValue.visit_str(value)
     }
 
+    #[inline]
+    fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Value, E> {
+        StrictValue.visit_str(value)
+    }
+
+    #[inline]
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Value, E> {
+        StrictValue.visit_string(value)
+    }
+
+    #[inline]
     fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
         StrictValue.visit_unit()
     }
 
+    #[inline]
     fn visit_seq<A: SeqAccess<'de>>(self, elements: A) -> Result<Value, A::Error> {
         StrictValue.visit_seq(elements)
     }
 
+    #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
-        entries_with(&mut entries, |key, entries| {
-            if key == "metadata" {
-                entries.next_value()
-            } else {
-                entries.next_value_seed(StrictValue)
-            }
-        })
-        .map(Value::Object)
+        let Some(first_key) = entries.next_key_seed(BodyKeySeed)? else {
+            return Ok(Value::Object(Map::new()));
+        };
+        read_nonempty_body_map(first_key, &mut entries).map(Value::Object)
     }
 }
 
@@ -2873,6 +2943,119 @@ mod tests {
             assert!(
                 matches!(&accepted, Ok(ValidatedJson(ValueBody(value))) if *value == read),
                 "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn value_body_reads_empty_populated_metadata_scalars_and_refusals() {
+        for (body, expected) in [
+            ("{}", json!({})),
+            ("  { \n\t } ", json!({})),
+            (r#"{"z":1,"a":2,"m":3}"#, json!({"z": 1, "a": 2, "m": 3})),
+            (
+                r#"{"x":1,"metadata":{"a":"1","a":"2","b":{"c":1,"c":2}}}"#,
+                json!({"x": 1, "metadata": {"a": "2", "b": {"c": 2}}}),
+            ),
+            (
+                r#"{"metadata":{"a":"1","a":"2"},"items":[{"k":"v"}]}"#,
+                json!({"metadata": {"a": "2"}, "items": [{"k": "v"}]}),
+            ),
+            (
+                r#"[1,"two",true,false,null,-5,3.5,{"k":"v"}]"#,
+                json!([1, "two", true, false, null, -5, 3.5, {"k": "v"}]),
+            ),
+            (r#""borrowed""#, json!("borrowed")),
+            (r#""escaped\n\t\"""#, json!("escaped\n\t\"")),
+            ("-42", json!(-42)),
+            ("18446744073709551615", json!(18_446_744_073_709_551_615u64)),
+            ("3.5", json!(3.5)),
+            ("true", json!(true)),
+            ("false", json!(false)),
+            ("null", Value::Null),
+        ] {
+            for content_type in ["application/json", "application/vnd.api+json"] {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap_or_default();
+                let accepted = ValidatedJson::<ValueBody>::from_request(request, &()).await;
+                let Ok(ValidatedJson(ValueBody(actual))) = accepted else {
+                    panic!("expected acceptance for {content_type} {body}");
+                };
+                assert_eq!(actual, expected, "{content_type} {body}");
+                assert_eq!(
+                    actual.to_string(),
+                    expected.to_string(),
+                    "key order mismatch for {content_type} {body}"
+                );
+            }
+        }
+
+        for val in [
+            json!({}),
+            json!({"a": 1, "metadata": {"k": "v"}}),
+            Value::String("owned".to_string()),
+            json!([1, true, null, -2, 1.5]),
+            Value::Bool(true),
+            Value::Null,
+        ] {
+            let parsed = serde_json::from_value::<ValueBody>(val.clone());
+            assert!(
+                matches!(&parsed, Ok(ValueBody(v)) if *v == val),
+                "from_value failed for {val}"
+            );
+        }
+
+        for (body, expected_code, expected_param, needle) in [
+            (
+                r#"{"a":1,"a":1e400}"#,
+                "json_parse_error",
+                Value::Null,
+                "duplicate field `a`",
+            ),
+            (
+                r#"{"outer":{"metadata":{"a":"1","a":"2"}}}"#,
+                "json_parse_error",
+                json!("outer.metadata"),
+                "outer.metadata: duplicate field `a`",
+            ),
+            (
+                r#"[{"a":1,"a":2}]"#,
+                "json_parse_error",
+                json!("[0]"),
+                "[0]: duplicate field `a`",
+            ),
+            (
+                r#"{"a":1e400}"#,
+                "invalid_json",
+                Value::Null,
+                "number out of range",
+            ),
+            (
+                r#"{"\udc00":1}"#,
+                "invalid_json",
+                Value::Null,
+                "lone leading surrogate",
+            ),
+            (
+                r#""\udc00""#,
+                "invalid_json",
+                Value::Null,
+                "lone leading surrogate",
+            ),
+        ] {
+            let (status, json) = rejected::<ValueBody>(body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {json}");
+            assert_eq!(json["error"]["code"], expected_code, "{body}: {json}");
+            assert_eq!(json["error"]["param"], expected_param, "{body}: {json}");
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(needle)),
+                "{body}: {json}"
             );
         }
     }
