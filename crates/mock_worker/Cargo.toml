@@ -24,6 +24,10 @@ path = "src/bin/replay.rs"
 name = "stress_load"
 path = "src/bin/stress_load.rs"
 
+[[bin]]
+name = "calibrate"
+path = "src/bin/calibrate.rs"
+
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true

@@ -140,7 +140,7 @@ impl<'a> Made<'_, 'a> {
             let hashes = self.hashes_of_call(spec, placed);
             hashes.write_to(&mut facts);
             if spec.engine().matches_by_estimate() {
-                facts.held_blocks = self.held_blocks(spec, hashes);
+                facts.held_tokens = self.held_tokens(spec, hashes);
             }
         }
         let later = request.asks_decode_again()

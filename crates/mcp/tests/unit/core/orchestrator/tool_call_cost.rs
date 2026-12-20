@@ -75,17 +75,6 @@ impl Row {
     }
 }
 
-fn streamable(name: &str, url: &str) -> McpServerConfig {
-    McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: url.to_string(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server(name, url)
-    }
-}
-
 fn input(call_id: &str) -> ToolExecutionInput {
     ToolExecutionInput {
         call_id: call_id.to_string(),
