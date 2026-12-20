@@ -6,6 +6,7 @@ use std::{
     net::{IpAddr, Ipv6Addr},
 };
 
+/// Transports a worker endpoint can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scheme {
     Http,
@@ -17,6 +18,7 @@ pub enum Scheme {
 }
 
 impl Scheme {
+    /// The prefix as written, including `://`.
     pub fn as_prefix(self) -> &'static str {
         match self {
             Scheme::Http => "http://",
@@ -28,6 +30,7 @@ impl Scheme {
         }
     }
 
+    /// Match a scheme prefix case-insensitively, returning it and the rest.
     pub fn split_from(input: &str) -> Option<(Scheme, &str)> {
         const SCHEMES: [Scheme; 6] = [
             Scheme::Http,
@@ -51,6 +54,7 @@ impl Scheme {
     }
 }
 
+/// The host of an endpoint: an IP address, a name or an `ipc://` socket path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Host {
     Ip(IpAddr),
@@ -58,6 +62,7 @@ pub enum Host {
     IpcPath(String),
 }
 
+/// Why a spelling could not be parsed as a worker endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointError {
     Empty,
@@ -86,6 +91,7 @@ impl fmt::Display for EndpointError {
 
 impl std::error::Error for EndpointError {}
 
+/// A worker address, parsed once.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Endpoint {
     scheme: Option<Scheme>,
@@ -99,6 +105,7 @@ pub struct Endpoint {
     path: Option<String>,
 }
 
+/// Canonical identity of a backend: scheme- and rank-stripped.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EndpointKey(String);
 
@@ -123,6 +130,7 @@ impl EndpointKey {
 }
 
 impl Endpoint {
+    /// Parse a base endpoint, rejecting a `@rank` suffix.
     pub fn parse(input: &str) -> Result<Self, EndpointError> {
         match Self::parse_with_rank(input)? {
             (_, Some(rank)) => Err(EndpointError::UnexpectedRank { rank }),
@@ -195,14 +203,18 @@ impl Endpoint {
         self.port
     }
 
+    /// What follows the authority (a path prefix, query or fragment), if the address carries
+    /// anything.
     pub fn path(&self) -> Option<&str> {
         self.path.as_deref()
     }
 
+    /// Whether this endpoint names an `ipc://` socket.
     pub fn is_ipc(&self) -> bool {
         matches!(self.host, Host::IpcPath(_))
     }
 
+    /// The canonical identity: no scheme, no rank, IPv6 in its shortest form.
     pub fn key(&self) -> EndpointKey {
         let path = self.path.as_deref().unwrap_or("");
         let user = self
@@ -226,6 +238,7 @@ impl Endpoint {
         }
     }
 
+    /// Render the endpoint as an address with its scheme and any userinfo, IPv6 in brackets.
     pub fn render(&self) -> String {
         let prefix = self.scheme.map(Scheme::as_prefix).unwrap_or("");
         let path = self.path.as_deref().unwrap_or("");
@@ -257,6 +270,8 @@ impl Endpoint {
         .render()
     }
 
+    /// `redacted` for an address string, keeping any `@rank` suffix; an address the parser refuses
+    /// is written as a marker, never raw.
     pub fn redacted_str(input: &str) -> String {
         match Self::parse_with_rank(input) {
             Ok((endpoint, Some(rank))) => format!("{}@{rank}", endpoint.redacted()),
@@ -292,16 +307,20 @@ impl Endpoint {
         self.userinfo.is_none() && !input.contains(['?', '#'])
     }
 
+    /// Whether the address carries userinfo: a username, a password or a token.
     pub fn has_credentials(&self) -> bool {
         self.userinfo.is_some()
     }
 
+    /// Whether the userinfo holds a character for which `ends` returns true.
     pub fn userinfo_holds(&self, ends: impl Fn(char) -> bool) -> bool {
         self.userinfo
             .as_deref()
             .is_some_and(|userinfo| userinfo.contains(ends))
     }
 
+    /// The address without its userinfo: what is written where an address must be read back and may
+    /// not carry a credential (the manifest export).
     pub fn without_credentials(&self) -> Self {
         Self {
             userinfo: None,
@@ -322,6 +341,7 @@ impl fmt::Display for Endpoint {
     }
 }
 
+/// The canonical key of an address, any `@rank` suffix dropped.
 pub fn endpoint_key(input: &str) -> Result<EndpointKey, EndpointError> {
     Endpoint::parse_with_rank(input).map(|(endpoint, _)| endpoint.key())
 }
@@ -443,12 +463,14 @@ fn parse_host(host: &str) -> Result<Host, EndpointError> {
     Ok(Host::Name(host.to_ascii_lowercase()))
 }
 
+/// `url` without `scheme` when it starts with it, in any letter case.
 pub fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
     url.get(..scheme.len())
         .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
         .map(|_| &url[scheme.len()..])
 }
 
+/// `url` without a leading `http://`, `https://`, `grpc://` or `grpcs://` in any letter case.
 pub fn strip_protocol(url: &str) -> String {
     for scheme in ["http://", "https://", "grpc://", "grpcs://"] {
         if let Some(rest) = strip_scheme(url, scheme) {

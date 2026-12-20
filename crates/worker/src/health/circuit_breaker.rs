@@ -27,6 +27,7 @@ pub struct CircuitBreakerConfig {
 }
 
 impl CircuitBreakerConfig {
+    /// The default circuit breaker settings, the ones `CircuitBreakerConfig::default()` returns.
     pub const DEFAULT: Self = Self {
         failure_threshold: DEFAULT_CB_FAILURE_THRESHOLD,
         success_threshold: DEFAULT_CB_SUCCESS_THRESHOLD,
@@ -199,6 +200,7 @@ pub struct CircuitBreaker {
 }
 
 impl CircuitBreaker {
+    /// Create a new circuit breaker with default configuration.
     pub fn new() -> Self {
         Self::with_config_and_label(CircuitBreakerConfig::default(), String::new())
     }
@@ -222,10 +224,12 @@ impl CircuitBreaker {
         self.metrics.url()
     }
 
+    /// The configuration this circuit breaker was built with.
     pub fn config(&self) -> &CircuitBreakerConfig {
         &self.config
     }
 
+    /// Whether the circuit lets a request through: `true` when it is closed or half-open.
     #[inline]
     pub fn can_execute(&self) -> bool {
         let state = self.state();
@@ -281,6 +285,7 @@ impl CircuitBreaker {
         self.publish_counts(Some(success));
     }
 
+    /// Record a successful request.
     pub fn record_success(&self) {
         self.total_successes.fetch_add(1, Ordering::Relaxed);
         let (read, _) = self.change(None, |circuit| {
@@ -296,6 +301,7 @@ impl CircuitBreaker {
         }
     }
 
+    /// Record a failed request.
     pub fn record_failure(&self) {
         self.total_failures.fetch_add(1, Ordering::Relaxed);
         self.change(None, |circuit| {
@@ -324,7 +330,8 @@ impl CircuitBreaker {
         true
     }
 
-    /// Returns the circuit before and after the step.
+    /// Returns the circuit before and after the step. The routing word is stored under the circuit
+    /// lock so stores follow the order of moves; `entered` runs after, as it takes the lock again.
     fn change(
         &self,
         cause: Option<&'static str>,
@@ -386,6 +393,7 @@ impl CircuitBreaker {
         elapsed(entered_ms, now_ms())
     }
 
+    /// Reset the circuit breaker to closed state.
     pub fn reset(&self) {
         self.change(None, |circuit| {
             if circuit.state == CircuitState::Closed {
@@ -395,6 +403,7 @@ impl CircuitBreaker {
                 circuit.enter(CircuitState::Closed, now_ms());
             }
         });
+        // A closed circuit makes no move, so `entered` publishes nothing: the counts go out here.
         self.publish_counts(None);
     }
 
@@ -408,6 +417,8 @@ impl CircuitBreaker {
         read.state == CircuitState::Open
     }
 
+    /// Forget the failure streak of a closed circuit, so the next failure starts a new one; a
+    /// circuit that is not closed is left alone.
     pub fn clear_failure_streak(&self) {
         let (read, _) = self.change(None, |circuit| {
             if circuit.state == CircuitState::Closed {
@@ -432,6 +443,7 @@ impl CircuitBreaker {
         left.state
     }
 
+    /// The circuit's state, failure and success counts, and times since its last failure and move.
     pub fn stats(&self) -> CircuitBreakerStats {
         CircuitBreakerStats {
             state: self.state(),
@@ -444,7 +456,7 @@ impl CircuitBreaker {
         }
     }
     /// Publish at zero every counter this breaker can move, so the families are on the first scrape
-    /// and `increase()` sees the first trip.
+    /// and `increase()` sees the first trip. A counter that has moved keeps its count.
     pub fn publish_zero_counters(&self) {
         for (from, to) in [
             (CircuitState::Closed, CircuitState::Open),
@@ -458,6 +470,7 @@ impl CircuitBreaker {
         Metrics::init_worker_cb_health_readmissions(self.metric_label());
     }
 
+    /// Publish this breaker's state and counts to the per-worker gauges.
     pub fn publish_metrics(&self) {
         self.publish_state_gauge();
         self.publish_counts(None);
@@ -469,6 +482,7 @@ impl CircuitBreaker {
         Metrics::set_worker_cb_state(self.metric_label(), self.peek_state().as_int());
     }
 
+    /// Writes under the circuit lock, so the last write carries the counts of its last change.
     fn publish_counts(&self, outcome: Option<bool>) {
         let circuit = self.circuit.lock();
         let Some(success) = outcome else {

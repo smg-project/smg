@@ -35,8 +35,12 @@ use crate::{
     },
 };
 
+/// The SGLang engine protocol: drives [`SglangRequest`]s (generation and embedding) and control
+/// calls over the shared ZMQ transport and decodes the plugin's tagged slim outputs back.
 pub struct SglangProtocol;
 
+/// What this wire reads off a scheduler's handshake for its requests: whether the plugin resolves
+/// tensors sent as auxiliary frames, and the generate request's field order in its release.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SglangLayout {
     /// A tensor of [`crate::codec::tensor::TENSOR_AUX_MIN_BYTES`] or more leaves the payload as an
@@ -72,7 +76,7 @@ impl EngineProtocol for SglangProtocol {
 
     fn reported_every_step(request: &Self::Request) -> bool {
         match request {
-            // The scheduler streams a non-streaming request every 50 tokens and a streaming one
+            // The scheduler reports a non-streaming request every 50 tokens and a streaming one
             // every `stream_interval` (else the server's, default 1); only interval one reports
             // every step.
             SglangRequest::Generate(request) => {
@@ -174,7 +178,7 @@ impl EngineProtocol for SglangProtocol {
             (encode(request)?, Vec::new())
         };
         // The metadata frame rides LAST; the plugin reads it whenever more than the payload follows
-        // the type byte, so it is written empty when tensor frames follow.
+        // the type byte, so with tensor frames it is written even when it has nothing to carry.
         let meta = match request {
             SglangRequest::Generate(request) => RequestMeta::for_request(request),
             SglangRequest::Embed(_) => None,

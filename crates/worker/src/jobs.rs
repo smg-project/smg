@@ -27,6 +27,7 @@ pub enum WorkerJobAsker {
     Health,
 }
 
+/// Semantics of the final worker registry write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerRegistrationMode {
     CreateOnly,
@@ -47,8 +48,11 @@ pub enum WorkerRegistrationMode {
     },
 }
 
+/// What the worker stack asks of its host's job queue for a worker.
 #[async_trait]
 pub trait WorkerJobs: Send + Sync {
+    /// Queue the removal of workers at `url`: each one a guard names by its id, and only at the
+    /// revision the guard holds.
     async fn remove_workers_at(
         &self,
         url: String,
@@ -56,6 +60,8 @@ pub trait WorkerJobs: Send + Sync {
         asker: WorkerJobAsker,
     ) -> Result<(), String>;
 
+    /// Queue the removal of the one worker `worker_id` at `url`, as it stood at `revision`:
+    /// [`Self::remove_workers_at`] with that one guard.
     async fn remove_worker(
         &self,
         url: String,
@@ -84,6 +90,8 @@ pub trait WorkerJobs: Send + Sync {
         asker: WorkerJobAsker,
     ) -> Result<bool, String>;
 
+    /// [`Self::add_worker`] carrying the expected `BackendTlsPolicyConfig` digest of an `https://`
+    /// `InferencePool` worker, so the registration never probes or commits with another policy.
     async fn add_worker_with_pool_tls_digest(
         &self,
         spec: WorkerSpec,
@@ -99,6 +107,7 @@ pub trait WorkerJobs: Send + Sync {
     fn job_in_flight(&self, url: &str) -> bool;
 }
 
+/// A job the worker stack asks of a host's queue.
 #[derive(Debug, Clone)]
 pub enum WorkerJob {
     Add {
@@ -126,6 +135,7 @@ pub enum WorkerJob {
 }
 
 impl WorkerJob {
+    /// The job type under which the queue files the status of an update.
     pub const UPDATE_TYPE: &'static str = "UpdateWorker";
     pub const REFRESH_LABELS_TYPE: &'static str = "RefreshWorkerLabels";
     pub const REMOVAL_TYPE: &'static str = "RemoveWorker";

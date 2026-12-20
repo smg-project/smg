@@ -65,6 +65,7 @@ impl DiscoveryKind {
     }
 }
 
+/// The worker types a routing mode accepts, for a provider whose records name their own type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Roles {
     Regular,
@@ -179,6 +180,7 @@ impl DiscoveredWorker {
     }
 }
 
+/// The length prefix stops a value from forging the boundary to the next field.
 fn hash_field(hasher: &mut blake3::Hasher, value: Option<&str>) {
     match value {
         None => {

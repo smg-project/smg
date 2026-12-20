@@ -12,6 +12,7 @@ const EC_CONNECTOR_LABEL: &str = "ec_connector";
 
 const EC_BOTH: &str = "ec_both";
 
+/// How an encode worker's output reaches the prefill side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeHandoff {
     PreparedInput,
@@ -34,11 +35,15 @@ pub const fn encode_handoff(runtime: RuntimeType) -> Option<EncodeHandoff> {
 }
 
 impl RuntimeType {
+    /// Whether a decode worker of this runtime is held to its `supports_vision` label by a request
+    /// that forwards an image to its decode.
     pub const fn decode_held_to_vision(self) -> bool {
         matches!(encode_handoff(self), Some(EncodeHandoff::Push))
     }
 }
 
+/// Whether `labels` state EC transfer over a named connector in `role` (`ec_producer` or
+/// `ec_consumer`), a worker in `ec_both` taking either.
 pub fn ec_role(labels: &HashMap<String, String>, role: &str) -> bool {
     let says = |name: &str| labels.get(name);
     says(EC_TRANSFER_LABEL).is_some_and(|value| value == "true")

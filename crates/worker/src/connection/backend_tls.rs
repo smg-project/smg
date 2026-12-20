@@ -29,6 +29,7 @@ const SAN_OID_BYTES: &[u8] = &[0x55, 0x1D, 0x11];
 const DNS_NAME: u8 = 0x82;
 const URI: u8 = 0x86;
 
+/// One Gateway API `BackendTLSPolicy` `SubjectAltName` requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BackendSan {
     Hostname(String),
@@ -37,6 +38,7 @@ pub enum BackendSan {
     Uri(String),
 }
 
+/// Per-backend TLS and mTLS policy.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct BackendTlsPolicyConfig {
     pub ca_certificates: Vec<Vec<u8>>,
@@ -70,12 +72,15 @@ impl fmt::Debug for BackendTlsPolicyConfig {
 }
 
 impl BackendTlsPolicyConfig {
+    /// The `https://<sni_hostname>:<port>` origin, or `None` without an SNI name; it lets
+    /// `get_or_build_with_tls_for_addrs` send that name as SNI to an IP-addressed endpoint.
     pub fn sni_origin(&self, port: u16) -> Option<String> {
         self.sni_hostname
             .as_deref()
             .map(|host| format!("https://{host}:{port}"))
     }
 
+    /// A deterministic, collision-resistant BLAKE3 digest of the full policy.
     pub fn digest(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"smg-backend-tls-policy/v1");
@@ -164,10 +169,12 @@ impl fmt::Debug for PoolBackendTlsRegistry {
 }
 
 impl PoolBackendTlsRegistry {
+    /// Create an empty registry.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Return the active TLS policy for `key`, if any.
     pub fn get(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
         match self.entries.load().get(key) {
             Some(PoolTlsEntry::Configured { policy, .. }) => Some(Arc::clone(policy)),
@@ -175,6 +182,7 @@ impl PoolBackendTlsRegistry {
         }
     }
 
+    /// The active TLS policy and its precomputed BLAKE3 digest for `key`, if any.
     pub fn get_with_digest(
         &self,
         key: &InferencePoolKey,
@@ -187,6 +195,7 @@ impl PoolBackendTlsRegistry {
         }
     }
 
+    /// The precomputed BLAKE3 digest of the active TLS policy for `key`, if any.
     pub fn get_digest(&self, key: &InferencePoolKey) -> Option<[u8; 32]> {
         match self.entries.load().get(key) {
             Some(PoolTlsEntry::Configured { digest, .. }) => Some(*digest),
@@ -194,10 +203,13 @@ impl PoolBackendTlsRegistry {
         }
     }
 
+    /// Whether the latest snapshot explicitly permits plaintext for `key` (fail-closed for missing,
+    /// blocked, invalid, or TLS-configured pools).
     pub fn is_plaintext(&self, key: &InferencePoolKey) -> bool {
         matches!(self.entries.load().get(key), Some(PoolTlsEntry::Plaintext))
     }
 
+    /// Atomically replace the entire policy map with `policies` (no explicitly plaintext pools).
     pub fn replace(&self, policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>) {
         self.replace_snapshot(policies, HashSet::new());
     }
@@ -221,6 +233,8 @@ impl PoolBackendTlsRegistry {
     }
 }
 
+/// Live policy-freshness guard on a discovery-owned `InferencePool` worker (HTTP or gRPC)
+/// registered against [`PoolBackendTlsRegistry`].
 #[derive(Clone, Debug)]
 pub struct PoolTlsPolicyGuard {
     registry: Arc<PoolBackendTlsRegistry>,
@@ -229,6 +243,7 @@ pub struct PoolTlsPolicyGuard {
 }
 
 impl PoolTlsPolicyGuard {
+    /// A TLS guard: `pool_key` in `registry` must still resolve to `expected_digest`.
     pub fn new(
         registry: Arc<PoolBackendTlsRegistry>,
         pool_key: InferencePoolKey,
@@ -241,6 +256,7 @@ impl PoolTlsPolicyGuard {
         }
     }
 
+    /// A plaintext guard: `pool_key` in `registry` must be explicitly permitted plaintext.
     pub fn plaintext(registry: Arc<PoolBackendTlsRegistry>, pool_key: InferencePoolKey) -> Self {
         Self {
             registry,
@@ -249,6 +265,8 @@ impl PoolTlsPolicyGuard {
         }
     }
 
+    /// Whether `registry` still matches the transport/policy state this worker's client was built
+    /// against (O(1) snapshot lookup).
     pub fn is_current(&self) -> bool {
         let snapshot = self.registry.entries.load();
         match (self.expected_digest, snapshot.get(&self.pool_key)) {
@@ -258,15 +276,18 @@ impl PoolTlsPolicyGuard {
         }
     }
 
+    /// The `InferencePool` guarded by this instance.
     pub fn pool_key(&self) -> &InferencePoolKey {
         &self.pool_key
     }
 
+    /// The digest this worker's client was built with; `None` for a plaintext guard.
     pub fn expected_digest(&self) -> Option<[u8; 32]> {
         self.expected_digest
     }
 }
 
+/// Why a [`BackendTlsPolicyConfig`] failed validation or could not build a `rustls::ClientConfig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendTlsError {
     EmptyRootStore,
@@ -783,6 +804,8 @@ impl ServerCertVerifier for BackendServerCertVerifier {
     }
 }
 
+/// Whether `cert` carries `name` byte-for-byte as a `dNSName` subject alternative name; a
+/// certificate that does not parse gives `false`.
 pub fn has_exact_dns_name(cert: &CertificateDer<'_>, name: &str) -> bool {
     text_sans(cert, DNS_NAME).is_ok_and(|names| names.contains(&name))
 }
