@@ -1,6 +1,3 @@
-//! When a binding matches by caller, regular selection uses the request's input. After the
-//! build drops the body, retries use the retained tenant and headers under the current spec.
-
 use axum::http::StatusCode;
 use openai_protocol::model_card::ModelCard;
 use smg_grand_central::document::PolicySpec;
@@ -49,8 +46,7 @@ fn workers_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (regular_stage(Arc::clone(&registry)), registry)
 }
 
-/// Only the leased spec requires events for each request it decides. In that case the first
-/// answer keeps the engine's side.
+/// Only the leased spec requires events for each request it decides.
 fn stage(leased: bool) -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let (stage, registry) = workers_stage();
     let said = if leased {
@@ -69,7 +65,6 @@ fn said_since(said: &Said) -> Vec<&'static str> {
     std::mem::take(&mut *said.lock().expect("the profiles said"))
 }
 
-/// The tenant match wins. Other requests above `default` match `high` even without tenant metadata.
 #[tokio::test]
 async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = stage(false);
@@ -124,7 +119,6 @@ async fn a_leased_retry_is_decided_by_the_binding_its_caller_names() {
     each_retry_is_decided_by_the_binding_its_caller_names(true).await;
 }
 
-/// The first attempt neither reads nor states the caller. The pushed spec needs it on retry.
 #[tokio::test]
 async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry) = workers_stage();
@@ -172,7 +166,6 @@ fn ring_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     )
 }
 
-/// Validate against the gateway's own stage table, as at startup.
 fn hosting(text: &str) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let (stage, registry) = workers_stage();
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
@@ -231,7 +224,6 @@ async fn a_long_prompts_key_keeps_one_worker_on_the_lent_ring() {
     assert_ne!(first, second, "a short prompt takes the workers in turn");
 }
 
-/// The gateway accepts two ring profiles here when both use the same rule for this model.
 fn two_rings_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     hosting(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -264,7 +256,6 @@ async fn a_keys_long_and_short_prompts_keep_one_worker_under_two_ring_profiles()
 
 const GOLD: &str = "grpc://127.0.0.1:8842";
 
-/// The labelled binding has a rate limit but no load limit.
 fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
@@ -282,7 +273,6 @@ fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// Both workers are free, so only the label restricts placement to `GOLD`.
 #[tokio::test]
 async fn a_labelled_places_requests_take_its_worker_until_the_limit_refuses_one() {
     let limited = gold_limited_stage();
@@ -381,14 +371,8 @@ fn chargeable_ctx(registry: Arc<WorkerRegistry>, ids: &[u32]) -> RequestContext 
     ctx
 }
 
-/// Regular retries with `tried` populated (as the pipeline records failed engines)
-/// skip a second admission charge and state the retained plan's total input tokens
-/// so lease settlement charges prompt usage beyond the stated size.
 #[tokio::test]
 async fn a_retry_states_its_bodys_tokens_under_a_token_limit() {
-    // Single plan: budget 5, first attempt spends 3 (2 left). Retry with `tried`
-    // populated is admitted past the budget (charge-once), then reporting 6 prompt
-    // tokens debits the excess (6 - 3 = 3) so a fresh 2-token request is refused.
     let (stage, registry) = token_limited_stage(5);
     let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3]);
     stage
@@ -412,9 +396,6 @@ async fn a_retry_states_its_bodys_tokens_under_a_token_limit() {
     assert_rate_limited(&refused);
     assert!(refused.headers().contains_key(RETRY_AFTER));
 
-    // Batched completion/decisions plans sum every prompt (2 + 3 = 5):
-    // budget 8, first attempt spends 5 (3 left), retry settles with 7 prompt tokens
-    // (delta = 7 - 5 = 2 -> total 7/8, leaving 1 token).
     let (stage, registry) = token_limited_stage(8);
     let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3, 4, 5]);
     stage
@@ -445,7 +426,6 @@ async fn a_retry_states_its_bodys_tokens_under_a_token_limit() {
     };
     assert_rate_limited(&refused);
 
-    // Batched embedding plans sum every input (2 + 3 = 5) the same way.
     let (stage, registry) = token_limited_stage(8);
     let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3, 4, 5]);
     stage
@@ -475,8 +455,6 @@ async fn a_retry_states_its_bodys_tokens_under_a_token_limit() {
     };
     assert_rate_limited(&refused);
 
-    // Uncharged routes (no rate_limit_cell or no caller) state 0 tokens (`Again::Unsized`),
-    // so reported prompt usage on retry does not debit the admission budget.
     for (has_cell, has_caller) in [(false, true), (true, false)] {
         let (stage, registry) = token_limited_stage(5);
         let mut first = prepared_ctx(Arc::clone(&registry), None);
@@ -503,8 +481,6 @@ async fn a_retry_states_its_bodys_tokens_under_a_token_limit() {
     }
 }
 
-/// First attempt runs under a spec without a token limit; retry with `tried` populated
-/// runs behind a pushed token limit and settles excess prompt usage against it.
 #[tokio::test]
 async fn a_retry_behind_a_pushed_token_limit_spec_states_its_bodys_tokens() {
     let text = serde_json::to_string(&token_limit_document(1, None)).expect("spec json");
