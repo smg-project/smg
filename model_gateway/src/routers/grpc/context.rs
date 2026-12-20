@@ -48,6 +48,7 @@ use super::{
     },
     spec::{MessagesTools, ResponseSpec},
     utils::{Names, ParserResolver, WorkerDecoding},
+    wire::Wire,
 };
 use crate::{
     middleware::{RequestStarted, TenantRequestMeta},
@@ -84,6 +85,8 @@ pub(crate) struct RequestInput {
     pub streaming: bool,
     pub tenant_request_meta: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
+    /// Maps each `chat_request.messages` index to its caller `input` index (same length when set).
+    pub message_index_map: Option<Arc<Vec<Option<usize>>>>,
 }
 
 pub(crate) enum RequestType {
@@ -215,6 +218,8 @@ pub(crate) struct ProcessingState {
     /// derivation of their own (the constraint's tool-call reading, request building, the
     /// response spec). `None` on the other endpoints; a read then derives it itself.
     pub provider: Option<ProviderProfile>,
+    /// MiniMax aliases can name a different stream contract from the served model.
+    pub alias_wire: Option<Wire>,
     /// The table's replay of the rendered prompt, as preparation read it for the forced call's
     /// tag (`reading::prepare`): request building's reasoning decision takes it in place of a
     /// second replay of the same prompt (`reading::reasoning_decision`). `None` where the
@@ -1062,6 +1067,7 @@ impl RequestContext {
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
+                message_index_map: None,
             },
             components,
             state: ProcessingState::default(),
@@ -1083,6 +1089,7 @@ impl RequestContext {
             streaming,
             tenant_request_meta,
             rate_limit_cell,
+            message_index_map: _,
         } = self.input;
         // Native `/generate` callers may leave the model field empty, so the resolved id is
         // preferred there.
@@ -1171,21 +1178,32 @@ impl RequestContext {
         Self::new(RequestType::Chat(request), headers, model_id, components)
     }
 
-    /// Create context for a chat request whose `model_id` was already resolved
-    /// once by the caller.
+    /// Keep the alias's wire, then put the resolved `model_id` in the body for parser
+    /// selection and response metadata. Matching names avoid copying a shared request.
     pub(crate) fn for_resolved_chat(
-        request: Arc<ChatCompletionRequest>,
+        mut request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
         model_id: String,
         components: Arc<SharedComponents>,
     ) -> Self {
-        Self::new_inner(
+        let mut alias_wire = None;
+        if request.model != model_id {
+            if request.stream
+                && ProviderProfile::for_model(&request.model) == ProviderProfile::Minimax
+            {
+                alias_wire = Some(Wire::of(ProviderProfile::Minimax, &request.model));
+            }
+            Arc::make_mut(&mut request).model.clone_from(&model_id);
+        }
+        let mut ctx = Self::new_inner(
             RequestType::Chat(request),
             headers,
             model_id,
             components,
             true,
-        )
+        );
+        ctx.state.alias_wire = alias_wire;
+        ctx
     }
 
     pub fn for_transcription(
