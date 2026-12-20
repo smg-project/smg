@@ -5931,7 +5931,11 @@ fn torch_aa_weights(
                 *wx /= total;
             }
         }
-        values.resize(row_start + max_taps, 0.0);
+        let mut tail = max_taps - count;
+        while tail > 0 {
+            values.push(0.0);
+            tail -= 1;
+        }
         bounds.push((start, count));
     }
     let weights = TorchAaWeights {
