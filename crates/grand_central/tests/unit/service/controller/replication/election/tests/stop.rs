@@ -493,7 +493,7 @@ fn two_candidates_hand_over_at_a_stop() {
     assert_eq!(second_store.term(), 0, "a follower holds no term");
 
     first_running.stop();
-    // Set the store term before stamping the fence so the log rejects the old leader's events.
+    // The take raises the store term before stamping the fence, so both read 2 once it opens.
     wait_for("the hand-over", fences, || {
         second_fence.leader_term(Instant::now()) == Some(2) && second_store.term() == 2
     });

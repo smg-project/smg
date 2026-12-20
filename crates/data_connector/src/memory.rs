@@ -320,6 +320,22 @@ struct ConversationItemInner {
 }
 
 impl ConversationItemInner {
+    fn insert_or_get(
+        &mut self,
+        id: ConversationItemId,
+        item: &Arc<ConversationItem>,
+        bounds: &Bounds,
+    ) -> Arc<ConversationItem> {
+        if let Some(stored) = self.items.get(&id) {
+            Arc::clone(stored)
+        } else {
+            self.items.insert(id.clone(), Arc::clone(item));
+            self.order.push(item.created_at, id);
+            self.evict(bounds, item.created_at);
+            Arc::clone(item)
+        }
+    }
+
     /// Remove the previous key when the stamp changes, or a list would show the item twice
     /// and a delete would remove just one entry.
     fn link(
@@ -403,6 +419,84 @@ impl ConversationItemInner {
         }
         evicted
     }
+
+    /// `None` when the conversation has no links.
+    fn page(
+        &self,
+        conversation_id: &ConversationId,
+        params: &ListParams,
+    ) -> Option<Vec<Arc<ConversationItem>>> {
+        let links = self.links.get(conversation_id)?;
+        let map = &links.by_key;
+
+        let after_key: Option<LinkKey> = if let Some(after_id) = &params.after {
+            links.by_item.get(after_id).cloned()
+        } else {
+            None
+        };
+
+        let take = params.limit;
+        let mut shared: Vec<Arc<ConversationItem>> = Vec::with_capacity(take.min(map.len()));
+
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let mut push_item = |key: &ConversationItemId| -> bool {
+            if let Some(it) = self.items.get(key) {
+                shared.push(Arc::clone(it));
+                if shared.len() == take {
+                    return true;
+                }
+            }
+            false
+        };
+
+        match (params.order, after_key) {
+            (SortOrder::Desc, Some(k)) => {
+                for ((_ts, _id), item_key) in map.range(..k).rev() {
+                    if push_item(item_key) {
+                        break;
+                    }
+                }
+            }
+            (SortOrder::Desc, None) => {
+                for ((_ts, _id), item_key) in map.iter().rev() {
+                    if push_item(item_key) {
+                        break;
+                    }
+                }
+            }
+            (SortOrder::Asc, Some(k)) => {
+                for ((_ts, _id), item_key) in map.range((Excluded(k), Unbounded)) {
+                    if push_item(item_key) {
+                        break;
+                    }
+                }
+            }
+            (SortOrder::Asc, None) => {
+                for ((_ts, _id), item_key) in map {
+                    if push_item(item_key) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Some(shared)
+    }
+
+    fn item(&self, item_id: &ConversationItemId) -> Option<Arc<ConversationItem>> {
+        self.items.get(item_id).cloned()
+    }
+
+    fn is_linked(&self, conversation_id: &ConversationId, item_id: &ConversationItemId) -> bool {
+        self.links
+            .get(conversation_id)
+            .is_some_and(|links| links.by_item.contains_key(&item_id.0))
+    }
+
+    fn item_count(&self) -> usize {
+        self.items.len()
+    }
 }
 
 /// Items follow the count and age limits in [`MemoryConfig`].
@@ -458,20 +552,14 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             created_at,
             tenant: new_item.tenant,
         });
-        // Keep lookup, insertion and eviction under one lock. Copy the item afterward.
-        let stored = {
-            let mut store = self.inner.write();
-            if let Some(stored) = store.items.get(&id) {
-                Arc::clone(stored)
-            } else {
-                store.items.insert(id.clone(), Arc::clone(&item));
-                store.order.push(created_at, id);
-                store.evict(&self.bounds, created_at);
-                item
-            }
-        };
+        #[cfg(test)]
+        let built = Arc::downgrade(&item);
+        // Keep lookup, insertion and eviction under one lock. Copy or free the item afterward.
+        let stored = self.inner.write().insert_or_get(id, &item, &self.bounds);
         #[cfg(test)]
         LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
+        #[cfg(test)]
+        BUILT_ITEM_OUTLIVES_LOCK.with(|alive| alive.set(Some(built.strong_count() > 0)));
         Ok(Arc::unwrap_or_clone(stored))
     }
 
@@ -507,65 +595,9 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             return Ok(Vec::new());
         }
 
-        let store = self.inner.read();
-        let Some(links) = store.links.get(conversation_id) else {
+        let Some(shared) = self.inner.read().page(conversation_id, &params) else {
             return Ok(Vec::new());
         };
-        let map = &links.by_key;
-
-        let after_key: Option<LinkKey> = if let Some(after_id) = &params.after {
-            links.by_item.get(after_id).cloned()
-        } else {
-            None
-        };
-
-        let take = params.limit;
-        let mut shared: Vec<Arc<ConversationItem>> = Vec::with_capacity(take.min(map.len()));
-
-        use std::ops::Bound::{Excluded, Unbounded};
-
-        let mut push_item = |key: &ConversationItemId| -> bool {
-            if let Some(it) = store.items.get(key) {
-                shared.push(Arc::clone(it));
-                if shared.len() == take {
-                    return true;
-                }
-            }
-            false
-        };
-
-        match (params.order, after_key) {
-            (SortOrder::Desc, Some(k)) => {
-                for ((_ts, _id), item_key) in map.range(..k).rev() {
-                    if push_item(item_key) {
-                        break;
-                    }
-                }
-            }
-            (SortOrder::Desc, None) => {
-                for ((_ts, _id), item_key) in map.iter().rev() {
-                    if push_item(item_key) {
-                        break;
-                    }
-                }
-            }
-            (SortOrder::Asc, Some(k)) => {
-                for ((_ts, _id), item_key) in map.range((Excluded(k), Unbounded)) {
-                    if push_item(item_key) {
-                        break;
-                    }
-                }
-            }
-            (SortOrder::Asc, None) => {
-                for ((_ts, _id), item_key) in map {
-                    if push_item(item_key) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        drop(store);
         #[cfg(test)]
         LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
         Ok(shared.into_iter().map(Arc::unwrap_or_clone).collect())
@@ -575,7 +607,7 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         &self,
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<Option<ConversationItem>> {
-        let shared = self.inner.read().items.get(item_id).cloned();
+        let shared = self.inner.read().item(item_id);
         #[cfg(test)]
         LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
         Ok(shared.map(Arc::unwrap_or_clone))
@@ -586,11 +618,7 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         conversation_id: &ConversationId,
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<bool> {
-        let store = self.inner.read();
-        Ok(store
-            .links
-            .get(conversation_id)
-            .is_some_and(|links| links.by_item.contains_key(&item_id.0)))
+        Ok(self.inner.read().is_linked(conversation_id, item_id))
     }
 
     async fn delete_item(
@@ -603,7 +631,7 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
     }
 
     fn stored_record_count(&self) -> Option<usize> {
-        Some(self.inner.read().items.len())
+        Some(self.inner.read().item_count())
     }
 }
 
@@ -749,6 +777,8 @@ fn listed_ids_read() -> u64 {
 thread_local! {
     /// Was the write lock free when this thread last copied a record or item?
     static LOCK_FREE_AT_COPY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Did the item this thread's last create built still live after the write lock was released?
+    static BUILT_ITEM_OUTLIVES_LOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// See [`MemoryConfig::max_responses`] for the count exception for `queued` and

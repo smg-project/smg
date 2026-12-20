@@ -1,25 +1,10 @@
-//! Reference exactness harness for `StringTree` and `TokenTree`.
-//!
-//! The reference keeps flat entries (text -> tenants) with no nodes, page keys, clocks, or locks.
-//! `TokenTree` cuts inserts and matches to whole pages and ignores inserts under one page.
-//!
-//! Seeded sequences run on a fresh tree per seed: inserts, matches (plus `prefix_match_tenant` on
-//! `StringTree`), fused `match_and_insert` and `match_and_insert_with_hash` (given, matched, or no
-//! tenant), per-tenant and global evictions, and `remove_tenant_all` with reinsertion. String
-//! texts use 1- to 4-byte UTF-8 (two chars per multi-byte width sharing a first byte), cut at any
-//! char including empty; token texts mix whole pages and loose tokens at default page size and
-//! page size 4. Every match answer is held to the reference, and a selector passed to the fused
-//! walk must see that answer; entries and sizes are compared before and after every eviction,
-//! after every removal, every 32 calls, and at sequence end.
-//!
-//! Eviction choice follows the trees' clocks, which the reference does not keep. Above budget,
-//! three things are held: size falls, the tree's listing adds no entry or tenant, and per-tenant
-//! eviction removes no other tenant; the reference then continues from that listing. Ending size
-//! against `max_size` and which entries leave are not held.
-//!
-//! One test per tree: each tree's clock is process-wide, so parallel tests of one tree would
-//! shift timestamps. Env vars: `KV_INDEX_TREE_CALLS` (default 1000), `KV_INDEX_TREE_SEEDS`
-//! (default 3), `KV_INDEX_EXACTNESS_SEED` (base seed; rerun with the same vars to replay).
+//! Reference exactness tests for `StringTree` and `TokenTree` (flat model: no nodes, page keys,
+//! clocks, or locks).
+//! Above-budget eviction asserts size falls, no entry or tenant is added, and per-tenant eviction
+//! removes no other tenant, then adopts the tree's listing; eviction choice (clock-driven) and
+//! ending size against `max_size` are not asserted.
+//! One test per tree (process-wide clocks). Env: `KV_INDEX_TREE_CALLS` (1000),
+//! `KV_INDEX_TREE_SEEDS` (3), `KV_INDEX_EXACTNESS_SEED` (base seed).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -120,7 +105,6 @@ impl Reference {
             .unwrap_or(0)
     }
 
-    /// Adds `tenant` along aligned `text` prefixes, creating split and endpoint entries as needed.
     fn insert(&mut self, text: &[u32], tenant: &str) {
         let text = &text[..text.len() / self.unit * self.unit];
         for cut in [self.reach(text), text.len()] {
@@ -170,7 +154,6 @@ impl Reference {
         sizes
     }
 
-    /// Adopts post-eviction entries after asserting nothing was added and no other tenant left.
     fn take(&mut self, listed: Entries, of: Option<&str>, at: &str) {
         for (path, tenants) in &listed {
             assert!(
@@ -421,7 +404,6 @@ impl Production {
     }
 }
 
-/// Corpus-coverage counters asserted at the end of `run_seeds`.
 #[derive(Default)]
 struct Met {
     matches_above_zero: usize,
