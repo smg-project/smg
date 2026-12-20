@@ -24,7 +24,7 @@ use crate::{
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
     stages::{
-        filters::{HasCapacity, NotOverloaded},
+        filters::{HasCapacity, Healthy, NotOverloaded},
         pickers::target_of,
     },
 };
@@ -161,9 +161,13 @@ impl Engine {
         );
         // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
         // the prefill picker truncates to its targets, so a pair that exists is found.
+        let prefill_healthy =
+            self.session_needs_healthy(binding, prefill_index, false, &prefill_facts);
+        let decode_healthy = self.session_needs_healthy(binding, decode_index, true, &decode_facts);
         let mut open = places::rows(decodes, decode_cx)
             .filter(|d| {
                 d.pair_class != 0
+                    && (!decode_healthy || Healthy.keep(&decode_facts, d, decode_cx))
                     && decode_profile
                         .hard_filters()
                         .all(|f| f.keep(&decode_facts, d, decode_cx))
@@ -179,7 +183,9 @@ impl Engine {
             open.for_each(drop);
         }
         if scratch.classes.is_empty() {
-            let whole = Set::side(decodes, None, None).ruled(vetoed);
+            let whole = Set::side(decodes, None, None)
+                .ruled(vetoed)
+                .with_healthy(decode_healthy);
             let buf = &mut scratch.decode;
             let emptied = filter(decode_profile, &decode_facts, decode_cx, buf, whole);
             let lifted = !buf.is_empty() && buf.lifted == LiftedVeto::Overload;
@@ -194,7 +200,11 @@ impl Engine {
                 };
                 let hard = || decode_profile.hard_filters();
                 let mut kept = places::rows(decodes, decode_cx)
-                    .filter(|d| d.pair_class != 0 && hard().all(|f| f.keep(&all, d, &pass)))
+                    .filter(|d| {
+                        d.pair_class != 0
+                            && (!decode_healthy || Healthy.keep(&all, d, &pass))
+                            && hard().all(|f| f.keep(&all, d, &pass))
+                    })
                     .map(|d| d.pair_class);
                 pools
                     .table
@@ -263,7 +273,8 @@ impl Engine {
                         &prefill_facts,
                         prefills,
                         run_cx,
-                    );
+                    )
+                    .with_healthy(prefill_healthy);
                     if takes.waits_among(&scratch.firsts) {
                         let limit = HasCapacity.name();
                         *room =
@@ -323,16 +334,19 @@ impl Engine {
                 decode_cx,
             )
             .placed_by_rule(decode_placed)
+            .with_healthy(decode_healthy)
         };
         if let Decision::Shed(prefill_shed) = &prefill {
             if prefill_shed.reason != ShedReason::PolicyDeclined {
                 let first = prefill_index;
                 let sides = [
                     Half::new(prefill_profile, first, &prefill_facts, prefills, cx)
-                        .placed_by_rule(placed),
+                        .placed_by_rule(placed)
+                        .with_healthy(prefill_healthy),
                     decode_half(),
                 ];
-                let takes = Half::new(prefill_profile, first, &prefill_facts, prefills, run_cx);
+                let takes = Half::new(prefill_profile, first, &prefill_facts, prefills, run_cx)
+                    .with_healthy(prefill_healthy);
                 if takes.waits_among(&scratch.classes) {
                     let limit = HasCapacity.name();
                     *room = shed(reason_of(limit), limit, prefill_shed.trace)
@@ -396,7 +410,8 @@ impl Engine {
                         Some(PARTNERED)
                     } else {
                         pools.table.listed(&mut scratch.classes, &mut scratch.marks);
-                        let partners = Set::side(decodes, None, Some(&scratch.classes));
+                        let partners = Set::side(decodes, None, Some(&scratch.classes))
+                            .with_healthy(decode_healthy);
                         let buf = &mut scratch.decode;
                         filter(decode_profile, &decode_facts, decode_cx, buf, partners)
                             .filter(|&stage| stage != NO_STAGE)
@@ -876,10 +891,14 @@ impl Engine {
         );
         let class = prefill.pair_class;
         let first = pools.first.of(class);
+        let decode_healthy = self.session_needs_healthy(binding, index, true, &decode_facts);
         let firsts = !first.is_empty() && {
             let hard = || profile.hard_filters();
             let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
-                let kept = |d: &Candidate| hard().all(|f| f.keep(facts, d, cx));
+                let kept = |d: &Candidate| {
+                    (!decode_healthy || Healthy.keep(facts, d, cx))
+                        && hard().all(|f| f.keep(facts, d, cx))
+                };
                 places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
             };
             let all = RequestFacts {

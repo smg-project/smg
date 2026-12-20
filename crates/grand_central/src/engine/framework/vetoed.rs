@@ -25,10 +25,10 @@
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
-    classed, engines::run_owned, filter, fold_survivors, leads, places, reason_of, run_single,
-    score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers,
-    ClassBits, Engine, Filter, PairSide, PairTable, Picker, Plan, Planned, Profile, Scratch,
-    SessionRule, Set, PARTNERED,
+    classed, engines::run_owned, filter, fold_survivors, leads, open_healthy, places, reason_of,
+    run_single, score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment,
+    Binding, Buffers, ClassBits, Engine, Filter, PairSide, PairTable, Picker, Plan, Planned,
+    Profile, Scratch, SessionRule, Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -556,6 +556,7 @@ pub(super) struct Half<'a> {
     rows: &'a [Candidate],
     cx: &'a Constraints<'a>,
     placed: bool,
+    healthy: bool,
     limit_aside: bool,
 }
 
@@ -574,6 +575,7 @@ impl<'a> Half<'a> {
             rows,
             cx,
             placed: false,
+            healthy: false,
             limit_aside: false,
         }
     }
@@ -582,8 +584,13 @@ impl<'a> Half<'a> {
         Self { placed, ..self }
     }
 
+    pub(super) const fn with_healthy(self, healthy: bool) -> Self {
+        Self { healthy, ..self }
+    }
+
     fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
-        self.hard().all(|f| f.keep(self.facts, row, cx))
+        (!self.healthy || Healthy.keep(self.facts, row, cx))
+            && self.hard().all(|f| f.keep(self.facts, row, cx))
     }
 
     fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> + '_ {
@@ -653,7 +660,11 @@ impl<'a> Half<'a> {
         };
         let pass = lifted_cx(self.cx, true, false);
         let judged = self.limit_aside();
-        let refused = |row| judged.hard().find(|f| !f.keep(self.facts, row, &pass));
+        let refused = |row| {
+            (self.healthy && !Healthy.keep(self.facts, row, &pass))
+                .then_some(&Healthy as &dyn Filter)
+                .or_else(|| judged.hard().find(|f| !f.keep(self.facts, row, &pass)))
+        };
         row.and_then(refused)
             .map_or(PARTNERED, |stage| stage.name())
     }
@@ -662,9 +673,19 @@ impl<'a> Half<'a> {
     #[inline(never)]
     pub(super) fn emptied_limit_aside(&self, buf: &mut Buffers) -> Option<&'static str> {
         buf.keep_none();
-        buf.open(self.rows.len(), self.cx);
-        if buf.is_empty() {
-            return None;
+        if self.healthy {
+            let (any, _) = open_healthy(buf, self.rows, self.cx, |_| true);
+            if !any {
+                return None;
+            }
+            if buf.is_empty() {
+                return Some(Healthy.name());
+            }
+        } else {
+            buf.open(self.rows.len(), self.cx);
+            if buf.is_empty() {
+                return None;
+            }
         }
         let aside = self.limit_aside();
         for hard in aside.hard() {

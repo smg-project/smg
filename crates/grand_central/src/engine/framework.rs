@@ -2384,6 +2384,73 @@ fn only(classes: &[u32]) -> Option<u32> {
     }
 }
 
+fn open_healthy(
+    buf: &mut Buffers,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    mut allow: impl FnMut(&Candidate) -> bool,
+) -> (bool, bool) {
+    let (mut any, mut ok, stalled) = (false, false, !cx.stalled.is_empty());
+    let mut mask = AscendingMask::new(cx.stalled);
+    let mut visit = |at: u32, row: &Candidate| {
+        any = true;
+        if allow(row) {
+            ok = true;
+            if row.health.routable_ignoring_overload() && !(stalled && mask.contains(at)) {
+                buf.kept.push(at);
+            }
+        }
+    };
+    if places::stated(cx) {
+        places::held(candidates, cx).for_each(|(at, r)| visit(at, r));
+    } else {
+        candidates
+            .iter()
+            .enumerate()
+            .for_each(|(i, r)| visit(i as u32, r));
+    }
+    (any, ok)
+}
+
+fn open_set_healthy(
+    profile: Planned<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    set: Set<'_>,
+) -> Option<Option<&'static str>> {
+    let candidates = set.candidates;
+    let empty = match (set.class, set.partnered) {
+        (Some(classes), _) => {
+            (!open_healthy(buf, candidates, cx, |c| classed(classes, c.pair_class)).1)
+                .then_some(PARTNERS)
+        }
+        (None, Some(p)) => match open_healthy(buf, candidates, cx, |c| classed(p, c.pair_class)) {
+            (false, _) => Some(NO_STAGE),
+            (true, false) => Some(PARTNERED),
+            (true, true) => None,
+        },
+        (None, None) => {
+            if places::stated(cx)
+                && set.fold.is_some_and(|t| {
+                    set.plain() && buf.keep_held(t.asked(facts, cx), facts, candidates, cx)
+                })
+            {
+                return Some(None);
+            }
+            (!open_healthy(buf, candidates, cx, |_| true).0).then_some(NO_STAGE)
+        }
+    };
+    if let Some(stage) = empty {
+        return Some(Some(stage));
+    }
+    if buf.is_empty() {
+        let by = Healthy.name();
+        return Some(Some(vetoed::emptied(by, profile, facts, cx, buf, set)));
+    }
+    None
+}
+
 fn filter(
     profile: Planned<'_>,
     facts: &RequestFacts<'_>,
@@ -2401,6 +2468,15 @@ fn filter(
     buf.reserve(candidates.len());
     buf.reserve_exclusions(set.fold, facts.tried, cx.excluded);
     buf.keep_none();
+    if set.healthy
+        && !encode
+        && !(class.is_some() && places::stated(cx) && cx.target_worker.is_some())
+    {
+        return match open_set_healthy(profile, facts, cx, buf, set) {
+            Some(done) => done,
+            None => filter_stages(profile, facts, cx, buf, set, false),
+        };
+    }
     let mut intact = false;
     match class {
         Some(classes) if places::stated(cx) => {
@@ -2413,6 +2489,11 @@ fn filter(
                 let counted = cx.counted.then_some((candidates, classes));
                 if !buf.name_row(number, counted) {
                     return Some(TARGET_WORKER);
+                }
+                if set.healthy && !Healthy.keep(facts, &candidates[buf.kept[0] as usize], cx) {
+                    buf.kept.clear();
+                    let by = Healthy.name();
+                    return Some(vetoed::emptied(by, profile, facts, cx, buf, set));
                 }
             }
         }
@@ -2464,14 +2545,19 @@ fn filter(
             return Some(VISION);
         }
     }
-    if set.healthy {
-        intact = false;
-        buf.retain_by(&Healthy, facts, candidates, cx);
-        if buf.is_empty() {
-            let by = Healthy.name();
-            return Some(vetoed::emptied(by, profile, facts, cx, buf, set));
-        }
-    }
+    filter_stages(profile, facts, cx, buf, set, intact)
+}
+
+#[inline(always)]
+fn filter_stages(
+    profile: Planned<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    set: Set<'_>,
+    mut intact: bool,
+) -> Option<&'static str> {
+    let candidates = set.candidates;
     let (hard, soft) = match profile.filter_parts() {
         FilterParts::InOrder(hard, soft) => (hard, soft),
         FilterParts::Reordered(h, s) => {
@@ -2797,6 +2883,10 @@ impl<'a> Set<'a> {
 
     const fn folded(self, fold: Option<RowTests>) -> Self {
         Self { fold, ..self }
+    }
+
+    const fn with_healthy(self, healthy: bool) -> Self {
+        Self { healthy, ..self }
     }
 }
 
@@ -3619,7 +3709,8 @@ fn whole_pass(
     by_rank: bool,
 ) -> Decision {
     let at = usize::from(index);
-    let (profile, rows) = (|| engine.planned_at(index), engine.row_tests[at]);
+    let profile = || engine.planned_at(index);
+    let rows = engine.row_tests[at].map(|t| if set.healthy { t.with_healthy() } else { t });
     set.fold = rows;
     let candidates = set.candidates;
     let led = match rows {
@@ -4466,7 +4557,7 @@ thread_local! {
     reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
 )]
 #[inline(never)]
-fn run_drawn_written<const AGAIN: bool>(
+fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     engine: &Engine,
     index: u16,
     vetoed: AllVetoed,
@@ -4479,9 +4570,16 @@ fn run_drawn_written<const AGAIN: bool>(
     buf: &mut Buffers,
 ) -> Decision {
     let at = usize::from(index);
-    let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
+    let (profile, raw_tests) = (&engine.profiles[at], engine.row_tests[at]);
+    let tests = raw_tests.map(|t| {
+        if IMPLICIT_HEALTHY {
+            t.with_healthy()
+        } else {
+            t
+        }
+    });
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
-    if draws_four_alike(engine, at, profile, facts, fixed.len()) {
+    if !IMPLICIT_HEALTHY && draws_four_alike(engine, at, profile, facts, fixed.len()) {
         debug_assert!(
             !places::stated(cx),
             "a request held to places is asked no draw over rows written when asked"
@@ -4725,7 +4823,7 @@ fn run_drawn_written<const AGAIN: bool>(
         partnered: None,
         fold: None,
         encode: false,
-        healthy: false,
+        healthy: IMPLICIT_HEALTHY && raw_tests.is_none_or(|t| !t.has_healthy()),
         vetoed,
     };
     let mut decision = run_whole_behind_draw(engine, index, after, pool, set, cx, buf);
@@ -8806,7 +8904,12 @@ impl Engine {
             scratch.kept_last = false;
         }
         scratch.single.reset_exclusions();
-        run_drawn_written::<AGAIN>(
+        let run = if drawn.claims {
+            run_drawn_written::<AGAIN, true>
+        } else {
+            run_drawn_written::<AGAIN, false>
+        };
+        run(
             self,
             drawn.index,
             drawn.vetoed,
@@ -8895,10 +8998,10 @@ impl Engine {
     ) -> Option<Decision> {
         use std::sync::atomic::Ordering;
 
-        let (word, tests) = (pool.word?, self.row_tests[usize::from(drawn.index)]?);
-        if !tests.has_healthy() {
-            return None;
-        }
+        let (word, tests) = (
+            pool.word?,
+            self.row_tests[usize::from(drawn.index)]?.with_healthy(),
+        );
         if facts.attempt != 0 || !facts.tried.is_empty() || places::stated(cx) {
             return None;
         }
@@ -9116,7 +9219,7 @@ impl Engine {
         };
         #[cfg(debug_assertions)]
         KEEP_DRAWN_ROWS.with(|keep| keep.set(true));
-        run_drawn_written::<false>(
+        run_drawn_written::<false, false>(
             self,
             drawn.shadow.index,
             drawn.shadow.vetoed,
@@ -9751,6 +9854,34 @@ impl Engine {
         )
     }
 
+    fn has_healthy(&self, index: u16) -> bool {
+        let at = usize::from(index);
+        self.row_tests[at].map_or_else(
+            || {
+                self.profiles[at]
+                    .filters
+                    .iter()
+                    .any(|f| (f.as_ref() as &dyn Any).is::<Healthy>())
+            },
+            RowTests::has_healthy,
+        )
+    }
+
+    pub(super) fn session_needs_healthy(
+        &self,
+        binding: &Binding,
+        index: u16,
+        decode: bool,
+        facts: &RequestFacts<'_>,
+    ) -> bool {
+        !facts.session_key.is_none()
+            && binding
+                .sessions
+                .as_ref()
+                .is_some_and(|rule| rule.sides.covers(decode))
+            && !self.has_healthy(index)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the profile run's inputs, as run_profile takes them"
@@ -9776,15 +9907,7 @@ impl Engine {
     ) -> Decision {
         let candidates = set.candidates;
         let folded = self.row_tests[usize::from(index)];
-        let healthy = !folded.map_or_else(
-            || {
-                profile
-                    .filters
-                    .iter()
-                    .any(|f| (f.as_ref() as &dyn Any).is::<Healthy>())
-            },
-            RowTests::has_healthy,
-        );
+        let healthy = !self.has_healthy(index);
         let set = Set {
             fold: folded.map(RowTests::with_healthy),
             healthy,
