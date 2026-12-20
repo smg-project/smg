@@ -171,6 +171,32 @@ impl std::fmt::Display for InvalidToolMessagesDisplay<'_> {
     }
 }
 
+/// Maximum field count scanned linearly before falling back to hashed lookup.
+pub(super) const SMALL_OBJECT_MAX: usize = 6;
+
+#[cfg(test)]
+thread_local! {
+    static SMALL_SCAN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reads `key` from a JSON object, scanning linearly up to [`SMALL_OBJECT_MAX`] keys
+/// and falling back to `Map::get` on wider objects.
+#[inline]
+pub(super) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
+    let obj = msg.as_object()?;
+    if obj.len() <= SMALL_OBJECT_MAX {
+        #[cfg(test)]
+        SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
+        for (k, v) in obj {
+            if k == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    obj.get(key)
+}
+
 /// Mirrors V4's `find_last_user_index`: returns `None` if no user/developer
 /// message exists (Python returns -1).
 ///
@@ -179,7 +205,7 @@ impl std::fmt::Display for InvalidToolMessagesDisplay<'_> {
 /// the last user turn" predicate below is shared.
 pub(super) fn find_last_user_index(messages: &[Value]) -> Option<usize> {
     for idx in (0..messages.len()).rev() {
-        let role = messages[idx].get("role").and_then(|v| v.as_str());
+        let role = field(&messages[idx], "role").and_then(Value::as_str);
         if matches!(role, Some("user") | Some("developer")) {
             return Some(idx);
         }
@@ -263,7 +289,7 @@ pub(super) fn merge_tool_messages_would_change(
             {
                 return true;
             }
-            prev_user_mergeable = msg.get("task").is_none_or(Value::is_null);
+            prev_user_mergeable = field(msg, "task").is_none_or(Value::is_null);
         } else {
             prev_user_mergeable = false;
         }
@@ -376,8 +402,7 @@ fn taken_or_empty(msg: &mut Value, key: &str) -> Value {
 pub(super) fn tool_results_need_sorting(messages: &[Value]) -> bool {
     messages.iter().any(|msg| {
         text(msg, "role") == "user"
-            && msg
-                .get("content_blocks")
+            && field(msg, "content_blocks")
                 .and_then(Value::as_array)
                 .is_some_and(|blocks| {
                     blocks
@@ -470,7 +495,7 @@ enum Dropped {
 }
 
 fn dropped(at: usize, msg: &Value, last_user_idx: Option<usize>, kept_roles: &[&str]) -> Dropped {
-    let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    let role = text(msg, "role");
     if kept_roles.contains(&role) || at_or_after_last_user(at, last_user_idx) {
         Dropped::Kept
     } else if role == "assistant" {
@@ -579,9 +604,7 @@ pub(super) fn drop_thinking_would_change_keeping(
     messages.iter().enumerate().any(
         |(at, msg)| match dropped(at, msg, last_user_idx, kept_roles) {
             Dropped::Kept => false,
-            Dropped::Stripped => msg
-                .as_object()
-                .is_some_and(|obj| obj.contains_key("reasoning_content")),
+            Dropped::Stripped => field(msg, "reasoning_content").is_some(),
             Dropped::Gone => !keep(msg),
         },
     )
@@ -671,7 +694,7 @@ pub(super) fn to_json(value: &Value) -> String {
 pub(super) fn tools_from_openai_format(tools: &[Value]) -> Vec<&Value> {
     tools
         .iter()
-        .filter_map(|tool| tool.get("function"))
+        .filter_map(|tool| field(tool, "function"))
         .collect()
 }
 
@@ -680,10 +703,10 @@ pub(super) fn tool_calls_from_openai_format(tool_calls: &[Value]) -> Vec<Value> 
     tool_calls
         .iter()
         .filter_map(|tool_call| {
-            let function = tool_call.get("function")?;
+            let function = field(tool_call, "function")?;
             Some(json!({
-                "name": function.get("name").cloned().unwrap_or(Value::Null),
-                "arguments": function.get("arguments").cloned().unwrap_or(Value::Null),
+                "name": field(function, "name").cloned().unwrap_or(Value::Null),
+                "arguments": field(function, "arguments").cloned().unwrap_or(Value::Null),
             }))
         })
         .collect()
@@ -722,25 +745,50 @@ impl<'m> Turn<'m> {
                 len: messages.len(),
             });
         };
-        let tools = msg
-            .get("tools")
-            .and_then(|v| v.as_array())
+        let (mut role, mut content, mut reasoning_content) = ("", "", "");
+        let (mut tools_raw, mut tool_calls_raw, mut response_format) = (None, None, None);
+        if let Some(obj) = msg.as_object() {
+            if obj.len() <= SMALL_OBJECT_MAX {
+                #[cfg(test)]
+                SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
+                for (k, v) in obj {
+                    match k.as_str() {
+                        "role" => role = v.as_str().unwrap_or(""),
+                        "content" => content = v.as_str().unwrap_or(""),
+                        "reasoning_content" => reasoning_content = v.as_str().unwrap_or(""),
+                        "tools" => tools_raw = v.as_array(),
+                        "tool_calls" => tool_calls_raw = v.as_array(),
+                        "response_format" => response_format = Some(v).filter(|v| truthy(v)),
+                        _ => {}
+                    }
+                }
+            } else {
+                role = obj.get("role").and_then(Value::as_str).unwrap_or("");
+                content = obj.get("content").and_then(Value::as_str).unwrap_or("");
+                reasoning_content = obj
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                tools_raw = obj.get("tools").and_then(Value::as_array);
+                tool_calls_raw = obj.get("tool_calls").and_then(Value::as_array);
+                response_format = obj.get("response_format").filter(|v| truthy(v));
+            }
+        }
+        let tools = tools_raw
             .map(|tools| tools_from_openai_format(tools))
             .filter(|tools| !tools.is_empty());
-        let tool_calls = msg
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
+        let tool_calls = tool_calls_raw
             .map(|tool_calls| tool_calls_from_openai_format(tool_calls))
             .filter(|tool_calls| !tool_calls.is_empty());
         Ok(Self {
             index,
             msg,
-            role: text(msg, "role"),
-            content: text(msg, "content"),
+            role,
+            content,
             tools,
-            response_format: msg.get("response_format").filter(|v| truthy(v)),
+            response_format,
             tool_calls,
-            reasoning_content: text(msg, "reasoning_content"),
+            reasoning_content,
         })
     }
 
@@ -758,8 +806,7 @@ impl<'m> Turn<'m> {
     /// `wo_eos`: the message ends without the EOS token (read on demand by
     /// the assistant arms of V4 and V4.1; V3.2 never asks).
     pub(super) fn wo_eos(&self) -> bool {
-        self.msg
-            .get("wo_eos")
+        field(self.msg, "wo_eos")
             .and_then(Value::as_bool)
             .unwrap_or(false)
     }
@@ -767,8 +814,9 @@ impl<'m> Turn<'m> {
 
 /// A string field of a message, empty when absent or not a string, as the
 /// references' `msg.get(key, "")` reads it.
+#[inline]
 pub(super) fn text<'m>(msg: &'m Value, key: &str) -> &'m str {
-    msg.get(key).and_then(|v| v.as_str()).unwrap_or("")
+    field(msg, key).and_then(Value::as_str).unwrap_or("")
 }
 
 /// The tool schemas as the tools templates take them: each tool's JSON, one
@@ -780,8 +828,8 @@ pub(super) fn tool_schemas(tools: &[&Value]) -> String {
 
 /// Python's `if msg.get("tools"):` — absent, null and `[]` are all falsy.
 pub(super) fn has_tools(msg: &Value) -> bool {
-    msg.get("tools")
-        .and_then(|v| v.as_array())
+    field(msg, "tools")
+        .and_then(Value::as_array)
         .is_some_and(|tools| !tools.is_empty())
 }
 
