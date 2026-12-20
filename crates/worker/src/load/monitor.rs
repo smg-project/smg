@@ -682,6 +682,7 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 struct MergedPoll {
     pushed: usize,
     dropped_from_verdict: bool,
+    replayed_push: bool,
 }
 
 /// What one poll says of a worker's DP rank width.
@@ -1676,6 +1677,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut replayed_push = true;
         let mut excluded = false;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -1719,6 +1721,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     return !leaving;
                 }
             }
+            replayed_push &= sample.received.is_some() && !sample.unpublished;
             sample.unpublished = false;
             row.verdict_excluded = sample.verdict_excluded;
             if let Some(i) = slot {
@@ -1781,9 +1784,12 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
+        let dropped_from_verdict = excluded || departed;
+        replayed_push &= pushed > 0 && pushed == load.loads.len() && !dropped_from_verdict;
         MergedPoll {
             pushed,
-            dropped_from_verdict: excluded || departed,
+            dropped_from_verdict,
+            replayed_push,
         }
     }
 
@@ -1898,9 +1904,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 true
             });
             let times = (answer.asked, answer.received);
-            let capacity =
+            let merged =
                 self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
-            for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
+            for ((worker, response), (cap, replayed)) in engine.into_iter().zip(merged) {
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
@@ -1915,9 +1921,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 let mut report = LoadOutcome::report(Arc::clone(&load));
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
+                } else if replayed {
+                    report = report.replayed();
                 }
                 outcomes.push((Arc::clone(&worker), report));
-                group_loads.push((worker, load, carries_capacity));
+                group_loads.push((worker, load, cap));
             }
         }
         debug!(
@@ -1953,6 +1961,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let times = (polled_at, Instant::now());
         let mut reports = self.pushed_reports.lock();
         self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
+            .into_iter()
+            .map(|(capacity, _)| capacity)
+            .collect()
     }
 
     // A host can reenter here. The gateway applies failures under the reports lock.
@@ -1977,9 +1988,9 @@ impl<G: Generation> WorkerMonitor<G> {
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
         retired: &FxHashMap<usize, u64>,
-    ) -> Vec<bool> {
+    ) -> Vec<(bool, bool)> {
         if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
-            return vec![false; engine.len()];
+            return vec![(false, false); engine.len()];
         }
         for (worker, response) in &mut *engine {
             if let Some(load) = response.as_mut() {
@@ -2019,10 +2030,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 .get_mut(worker.url())
                 .filter(|file| file.pushed_by(worker));
             let mut merged = MergedPoll::default();
+            let mut carries_capacity = false;
             if let Some(load) = response {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
-                capacity.push(ranks && load.has_absolute_token_data());
+                carries_capacity = ranks && load.has_absolute_token_data();
                 let sampled_at = *load.sampled_at.get_or_insert(received);
                 if ranks {
                     let polled_rows = load.loads.len();
@@ -2052,9 +2064,8 @@ impl<G: Generation> WorkerMonitor<G> {
                         }
                     }
                 }
-            } else {
-                capacity.push(false);
             }
+            capacity.push((carries_capacity, merged.replayed_push));
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
                     let member = PolledMember {

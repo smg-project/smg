@@ -85,9 +85,17 @@ impl LoadOutcome {
         Self::Report(Reading::new(load, sampled_at, SampleState::Live))
     }
 
+    pub(super) fn replayed(mut self) -> Self {
+        if let Self::Report(sample) = &mut self {
+            sample.replayed = true;
+        }
+        self
+    }
+
     /// A failure can reach the publisher ahead of a buffered report.
     pub(super) fn retired(mut self) -> Self {
         if let Self::Report(sample) = &mut self {
+            sample.replayed = false;
             sample.retain(Some(Instant::now()));
         }
         self
@@ -113,6 +121,7 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
+    replayed: bool,
     decode_slot: Option<NonZeroU32>,
     unmeasured_decode: bool,
 }
@@ -130,6 +139,7 @@ impl Reading {
             local_at_sample: None,
             state,
             busy,
+            replayed: false,
             decode_slot: None,
             unmeasured_decode: false,
         }
@@ -553,6 +563,19 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
+    /// The report available for scoring ([`Self::decode_report`]) with its
+    /// publication number, which a report retained after a failed fetch keeps.
+    #[inline]
+    pub fn scored_for(&self, worker: &dyn Worker) -> Option<(LoadSample<'_>, Option<NonZeroU32>)> {
+        let entry = self.entries.get(worker.url())?;
+        let scored = entry.sample.as_ref().filter(|s| s.scored())?;
+        let sample = entry
+            .update()
+            .sample()
+            .filter(|_| entry.matches_worker(worker))?;
+        Some((sample, scored.decode_slot))
+    }
+
     /// [`Self::report_for`] with the report's publication number and whether
     /// it is a starting record.
     pub fn sample_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadSample<'_>> {
@@ -968,13 +991,18 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
-                    report.measure_decode(worker.as_ref(), &mut snapshot.counts);
-                    worker.record_running_window(&report.load);
                     let earlier = snapshot
                         .entries
                         .get(url)
                         .filter(|old| old.came_from(&worker))
                         .and_then(|old| old.sample.as_ref());
+                    if report.replayed
+                        && earlier.is_some_and(|old| same_published_push(old, &report))
+                    {
+                        continue;
+                    }
+                    report.measure_decode(worker.as_ref(), &mut snapshot.counts);
+                    worker.record_running_window(&report.load);
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
@@ -1237,6 +1265,27 @@ fn collect_gauge_updates(
     }
 }
 
+/// Whether a poll's replayed push matches the live report already on file.
+fn same_published_push(old: &Reading, new: &Reading) -> bool {
+    let (ol, nl) = (&old.load, &new.load);
+    old.state == SampleState::Live
+        && new.state == SampleState::Live
+        && old.sampled_at == new.sampled_at
+        && ol.source == nl.source
+        && ol.dp_rank_count == nl.dp_rank_count
+        && ol.dp_rank_count_unverified == nl.dp_rank_count_unverified
+        && ol.loads.len() == nl.loads.len()
+        && ol.loads.iter().zip(&nl.loads).all(|(o, n)| {
+            o.dp_rank == n.dp_rank
+                && o.sampled_at == n.sampled_at
+                && o.verdict_excluded == n.verdict_excluded
+                && o.is_placeholder == n.is_placeholder
+                && o.num_running_reqs == n.num_running_reqs
+                && o.num_waiting_reqs == n.num_waiting_reqs
+                && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens
+        })
+}
+
 fn row_is_busy(row: &SchedulerLoadSnapshot) -> bool {
     !row.verdict_excluded
         && (row.num_running_reqs > 0
@@ -1407,6 +1456,110 @@ mod tests {
             }
             state.publish(vec![(Arc::clone(&worker), Empty)]);
             assert!(state.snapshot().report_for(&worker).is_none());
+        }
+    }
+
+    #[test]
+    fn scored_for_preserves_publication_and_decode_slot_across_retained_failures() {
+        let (registry, state) = setup();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://d1:8080")
+                .worker_type(WorkerType::Decode)
+                .model(crate::model_card::ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("registered");
+
+        // Starting and withdrawn entries are not eligible for scoring.
+        start_idle(&state, &worker);
+        assert!(state.snapshot().scored_for(worker.as_ref()).is_none());
+
+        let report = |running, active| {
+            let mut load = one_rank_load_reqs_only(0, 0.5, 10.0);
+            load.loads[0].num_running_reqs = running;
+            load.loads[0].active_token_usage = active;
+            load.loads[0].max_total_num_tokens = 128_000;
+            LoadOutcome::report(Arc::new(load))
+        };
+        let read = |snapshot: &LoadSnapshot| {
+            let (sample, slot) = snapshot.scored_for(worker.as_ref())?;
+            assert!(!sample.starting);
+            Some((sample.publication, sample.sampled_at, slot))
+        };
+
+        state.publish(vec![(Arc::clone(&worker), report(1, Some(0.5)))]);
+        let live = read(&state.snapshot()).expect("live decode report");
+        assert!(live.2.is_some(), "measured decode carries a slot");
+
+        // A failed fetch retains a busy report under the same publication and slot.
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let kept = state.snapshot();
+        assert!(kept.report(worker.url()).is_none(), "no live report");
+        assert_eq!(read(&kept), Some(live));
+        let replacement = ready_worker(worker.url(), "m");
+        assert!(kept.scored_for(replacement.as_ref()).is_none());
+
+        // A new idle report advances publication; a failed fetch drops it from scoring.
+        state.publish(vec![(Arc::clone(&worker), report(0, None))]);
+        let idle = read(&state.snapshot()).expect("live idle report");
+        assert!(idle.0 > live.0, "fresh report advances publication");
+        assert_eq!(idle.2, None);
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert_eq!(read(&state.snapshot()), None);
+
+        // An empty answer withdraws the entry from scoring.
+        state.publish(vec![(Arc::clone(&worker), report(1, None))]);
+        assert!(read(&state.snapshot()).is_some());
+        state.publish(vec![(Arc::clone(&worker), Empty)]);
+        assert_eq!(read(&state.snapshot()), None);
+    }
+
+    #[test]
+    fn replayed_outcome_skips_exact_live_duplicate_and_publishes_any_change() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let at = Instant::now();
+        let make = |running, waiting, ranks, unverified| {
+            let mut load = one_rank_load_reqs_only(waiting, 0.2, 10.0);
+            load.source = LoadReportSource::Events;
+            load.dp_rank_count = ranks;
+            load.dp_rank_count_unverified = unverified;
+            load.sampled_at = Some(at);
+            load.loads[0].sampled_at = Some(at);
+            load.loads[0].num_running_reqs = running;
+            Arc::new(load)
+        };
+        let pub_of =
+            |s: &LoadSnapshot| s.scored_for(worker.as_ref()).expect("scored").0.publication;
+
+        let base = make(2, 1, 1, false);
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::clone(&base)),
+        )]);
+        let p1 = pub_of(&state.snapshot());
+        let count1 = state.publish_count();
+
+        // Exact replay leaves publication and snapshot publish_count unchanged.
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::clone(&base)).replayed(),
+        )]);
+        assert_eq!(pub_of(&state.snapshot()), p1);
+        assert_eq!(state.publish_count(), count1);
+
+        // Changing verification metadata, waiting count, or retiring advances publication.
+        for changed in [
+            LoadOutcome::report(make(2, 1, 1, true)).replayed(),
+            LoadOutcome::report(make(2, 2, 1, false)).replayed(),
+            LoadOutcome::report(Arc::clone(&base)).replayed().retired(),
+        ] {
+            let before = pub_of(&state.snapshot());
+            state.publish(vec![(Arc::clone(&worker), changed)]);
+            assert!(pub_of(&state.snapshot()) > before);
         }
     }
 
