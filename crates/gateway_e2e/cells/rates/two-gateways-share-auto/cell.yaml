@@ -11,7 +11,9 @@ workers:
 
 script:
   # Ten at once to each gateway: more than the whole budget.
+  - mark: burst-g1-start
   - send: { as: burst-g1, via: g1, count: 10, at_once: true }
+  - mark: burst-g2-start
   - send: { as: burst-g2, via: g2, count: 10, at_once: true }
 
 expect:
@@ -26,7 +28,7 @@ expect:
       code: policy_rate_limit_exceeded
       headers:
         # Eight a minute frees one request each 7.5 seconds.
-        retry-after: { min: 7, max: 8 }
+        retry-after: { min: 8, max: 8, less_seconds_since: burst-g1-start }
   - answers:
       of: burst-g2
       status: { 200: 8, 429: 2 }
@@ -37,7 +39,7 @@ expect:
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 7, max: 8 }
+        retry-after: { min: 8, max: 8, less_seconds_since: burst-g2-start }
   # Twice the budget: neither gateway counts the other.
   - received: { a: 16 }
   # Neither states a count of hosts.

@@ -11,7 +11,9 @@ workers:
 
 script:
   # Ten at once to each gateway: more than the whole budget.
+  - mark: burst-g1-start
   - send: { as: burst-g1, via: g1, count: 10, at_once: true }
+  - mark: burst-g2-start
   - send: { as: burst-g2, via: g2, count: 10, at_once: true }
 
 expect:
@@ -26,7 +28,7 @@ expect:
       code: policy_rate_limit_exceeded
       headers:
         # Half of eight a minute frees one request each 15 seconds.
-        retry-after: { min: 14, max: 15 }
+        retry-after: { min: 15, max: 15, less_seconds_since: burst-g1-start }
   - answers:
       of: burst-g2
       status: { 200: 4, 429: 6 }
@@ -37,7 +39,7 @@ expect:
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 14, max: 15 }
+        retry-after: { min: 15, max: 15, less_seconds_since: burst-g2-start }
   # The budget and no more: the two halves add up to it.
   - received: { a: 8 }
   - metric:
