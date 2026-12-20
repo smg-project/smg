@@ -449,6 +449,24 @@ impl MoonVitF16Road {
     }
 }
 
+#[inline(always)]
+fn write_f16_image_wire<W: PatchPlanesWriter>(
+    cells: &mut [u8],
+    rgb: &[u8],
+    layout: &PatchGrid,
+    writer: &W,
+    pad: [[u8; 2]; 3],
+    use_planes: bool,
+    fallback: impl FnOnce(&mut [u8], &[u8], &PatchGrid),
+) {
+    let by_planes = use_planes
+        && layout.image.1 >= layout.patch
+        && write_patch_planes(cells, rgb, layout, writer, pad);
+    if !by_planes {
+        fallback(cells, rgb, layout);
+    }
+}
+
 /// Out-of-line `float16` wire writer using a verified [`F16Formula`].
 #[inline(never)]
 fn preprocess_float16_wire(
@@ -475,11 +493,9 @@ fn preprocess_float16_wire(
                 grid,
                 patch,
             };
-            if use_planes && size.1 >= patch {
-                write_patch_planes(cells, rgb, &layout, &formula, pad);
-            } else {
-                formula.write_patches(cells, rgb, &layout, pad);
-            }
+            write_f16_image_wire(cells, rgb, &layout, &formula, pad, use_planes, |c, r, l| {
+                formula.write_patches(c, r, l, pad);
+            });
             written.set(written.get() + elements);
         },
         |wire, total_patches| {
@@ -2062,6 +2078,46 @@ mod tests {
                         pad,
                     ));
                     assert_eq!(got_planes, want, "planes patch={patch} {w}x{h}");
+
+                    struct FalseBelow(F16Formula);
+                    impl StripWriter for FalseBelow {
+                        fn element_size(&self) -> usize {
+                            self.0.element_size()
+                        }
+                        fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+                            self.0.write_run(dst, src, channel);
+                        }
+                    }
+                    impl PatchPlanesWriter for FalseBelow {
+                        fn write_below(
+                            &self,
+                            _: &mut [u8],
+                            _: &[u8],
+                            _: &PatchGrid,
+                            _: [[u8; 2]; 3],
+                        ) -> bool {
+                            false
+                        }
+                    }
+                    let mut got_fb = vec![0xA5u8; bytes];
+                    let mut fb_hits = 0usize;
+                    write_f16_image_wire(
+                        &mut got_fb,
+                        &rgb,
+                        &layout,
+                        &FalseBelow(formula),
+                        pad,
+                        true,
+                        |c, r, l| {
+                            fb_hits += 1;
+                            formula.write_patches(c, r, l, pad);
+                        },
+                    );
+                    assert_eq!(fb_hits, 1, "false write_below must trigger write_patches");
+                    assert_eq!(
+                        got_fb, want,
+                        "false write_below dirty buffer patch={patch} {w}x{h}"
+                    );
                 }
             }
         }
