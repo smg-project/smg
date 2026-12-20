@@ -597,21 +597,22 @@ impl ZmqEngineClient {
             .all(|engine| takes_dispatch_notices(&engine.ready_response));
         let tokenspeed = match dialect {
             ZmqDialect::TokenSpeed => {
-                if let Some(engine) = transport
-                    .engines
-                    .iter()
-                    .find(|engine| engine.engine_id.engine_index().is_none())
-                {
-                    return Err(engine_zmq_client::Error::UnexpectedHandshakeMessage {
-                        message: format!(
+                let handshakes = TokenSpeedHandshakes::declared(&transport.engines);
+                if handshakes.takes_generate {
+                    if let Some(engine) = transport
+                        .engines
+                        .iter()
+                        .find(|engine| engine.engine_id.engine_index().is_none())
+                    {
+                        return Err(format!(
                             "TokenSpeed engine connected with non-indexed ZMQ identity {:?}; \
                              every TokenSpeed peer must use a two-byte engine index",
                             engine.engine_id
-                        ),
+                        )
+                        .into());
                     }
-                    .into());
                 }
-                TokenSpeedHandshakes::declared(&transport.engines)
+                handshakes
             }
             ZmqDialect::Vllm | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
                 TokenSpeedHandshakes::declared(&[])
@@ -3384,6 +3385,165 @@ mod tests {
         assert!(
             error.to_string().contains("no engine implementation"),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_connect_rejects_opaque_generation_identities() {
+        use engine_zmq_client::{
+            mock_engine::{connect_to_frontend, default_ready_response},
+            EngineId,
+        };
+
+        for (pair, named) in [
+            (
+                [
+                    (EngineId::from_engine_index(4), 0_u32),
+                    (EngineId::from(b"opaque-r1"), 1),
+                ],
+                EngineId::from(b"opaque-r1"),
+            ),
+            (
+                [
+                    (EngineId::from_engine_index(1), 1_u32),
+                    (EngineId::from(b"opaque-r0"), 0),
+                ],
+                EngineId::from(b"opaque-r0"),
+            ),
+            (
+                [
+                    (EngineId::from(b"opaque-a"), 0_u32),
+                    (EngineId::from(b"opaque-b"), 1),
+                ],
+                EngineId::from(b"opaque-a"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let peers = futures::future::join_all(pair.into_iter().map(|(id, rank)| {
+                connect_to_frontend(
+                    &hs,
+                    id,
+                    EngineCoreReadyResponse {
+                        data_parallel_size: 2,
+                        data_parallel_rank: rank,
+                        ..default_ready_response()
+                    },
+                )
+            }));
+            tokio::pin!(peers);
+            let connect = ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                2,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            );
+            tokio::pin!(connect);
+            let result = tokio::select! {
+                result = &mut connect => result,
+                _ = &mut peers => connect.await,
+            };
+            let Err(err) = result else {
+                panic!("opaque TokenSpeed generation peer must be rejected at connect");
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("non-indexed ZMQ identity"), "{msg}");
+            assert!(
+                !msg.contains("unexpected startup handshake message"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&format!("{named:?}")) || msg.contains("opaque-"),
+                "{msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_connect_accepts_and_dispatches_to_opaque_encode_only_peer() {
+        use engine_zmq_client::{
+            mock_engine::{connect_to_frontend, default_ready_response},
+            EngineId,
+        };
+        use smg_grpc_client::{
+            common_proto as common, tokenspeed_encoder_proto as enc, tokenspeed_proto as ts,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ready = EngineCoreReadyResponse {
+            num_gpu_blocks: 0,
+            request_types: vec!["encode".to_string()],
+            ..default_ready_response()
+        };
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                1,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&hs, EngineId::from(b"opaque-enc"), ready),
+        );
+        let client = client.expect("opaque encode-only TokenSpeed peer connects");
+        let (mut engine_in, _engine_out) = engine.expect("mock encode peer").split();
+
+        let req = enc::EncodeRequest {
+            request_id: "enc-1".to_string(),
+            mm_inputs: Some(ts::MultimodalInputs {
+                items: vec![ts::MultimodalItem {
+                    modality: common::Modality::Image as i32,
+                    content_hash: 7u64.to_le_bytes().to_vec(),
+                    encoder_input: Some(ts::TensorData {
+                        dtype: "bfloat16".to_string(),
+                        shape: vec![3, 2],
+                        payload: Some(ts::tensor_data::Payload::Inline(
+                            (0u8..12).collect::<Vec<_>>().into(),
+                        )),
+                    }),
+                    model_specific_tensors: [(
+                        "vit_grid".to_string(),
+                        ts::TensorData {
+                            dtype: "uint32".to_string(),
+                            shape: vec![1, 3],
+                            payload: Some(ts::tensor_data::Payload::Inline(
+                                vec![1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0].into(),
+                            )),
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    placeholders: vec![ts::PlaceholderRange {
+                        offset: 1,
+                        length: 3,
+                    }],
+                    placeholder_token_id: Some(9),
+                }],
+            }),
+            items: vec![enc::EncodeItemAssignment { bootstrap_room: 41 }],
+        };
+        let rendezvous = EncodeRendezvous {
+            bootstrap_host: "127.0.0.1".to_string(),
+            bootstrap_port: 9000,
+        };
+        client
+            .encode_tokenspeed(req, &rendezvous)
+            .await
+            .expect("encode dispatches to opaque peer");
+        let frames = engine_in.recv_frames().await.expect("encode frame arrives");
+        assert_eq!(
+            TokenSpeedRequestType::from_frame(frames[0].as_ref()),
+            Some(TokenSpeedRequestType::Encode)
         );
     }
 

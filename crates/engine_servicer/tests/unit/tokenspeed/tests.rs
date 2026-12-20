@@ -4258,6 +4258,11 @@ async fn tokenspeed_load_mask_uses_logical_dp_ranks_not_zmq_engine_indices() {
     let _first = _first.expect("identity 4 handshake");
     let _second = _second.expect("identity 3 handshake");
     wait_until(|| server.engine_ready()).await;
+    let engine = server.state.shared.engine().expect("connected client");
+    assert_eq!(
+        (engine.rank_of_engine(4), engine.rank_of_engine(3)),
+        (Some(0), Some(1))
+    );
 
     let mut client = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
     let mut stream = client
