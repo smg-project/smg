@@ -25,10 +25,10 @@
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
-    classed, engines::run_owned, filter, fold_survivors, leads, open_healthy, places, reason_of,
-    run_single, score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment,
-    Binding, Buffers, ClassBits, Engine, Filter, PairSide, PairTable, Picker, Plan, Planned,
-    Profile, Scratch, SessionRule, Set, PARTNERED,
+    classed, engines::run_owned, filter, fold_survivors, leads, places, reason_of, run_single,
+    score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers,
+    ClassBits, Engine, Filter, PairSide, PairTable, Picker, Plan, Planned, Profile, Scratch,
+    SessionRule, Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -673,18 +673,14 @@ impl<'a> Half<'a> {
     #[inline(never)]
     pub(super) fn emptied_limit_aside(&self, buf: &mut Buffers) -> Option<&'static str> {
         buf.keep_none();
+        buf.open(self.rows.len(), self.cx);
+        if buf.is_empty() {
+            return None;
+        }
         if self.healthy {
-            let (any, _) = open_healthy(buf, self.rows, self.cx, |_| true);
-            if !any {
-                return None;
-            }
+            buf.retain_by(&Healthy, self.facts, self.rows, self.cx);
             if buf.is_empty() {
                 return Some(Healthy.name());
-            }
-        } else {
-            buf.open(self.rows.len(), self.cx);
-            if buf.is_empty() {
-                return None;
             }
         }
         let aside = self.limit_aside();

@@ -733,6 +733,36 @@ fn an_unhealthy_decode_does_not_strand_a_pinned_pair_without_a_healthy_filter() 
             .map(|p| p.decode_position),
         Some(1)
     );
+    // Standing veto mask on D1 behaves identically through the AscendingMask cursor.
+    decodes[0].health.healthy = true;
+    let masked = Constraints {
+        stalled: &[0],
+        held: &[0],
+        ..Constraints::default()
+    };
+    let replay_pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: fallback_table,
+        first: prefer_class1,
+        ..PairPools::default()
+    };
+    let masked_replay = engine.decide_decode(
+        &facts,
+        &pool,
+        replay_pools,
+        held,
+        None,
+        &masked,
+        &mut scratch,
+    );
+    assert_eq!(
+        masked_replay
+            .pick()
+            .and_then(|p| p.targets.first().and_then(|t| t.pair))
+            .map(|p| p.decode_position),
+        Some(1)
+    );
 }
 
 #[test]
@@ -797,4 +827,110 @@ fn a_dead_prefill_without_a_healthy_filter_is_not_reported_as_prefills_full_and_
         ),
         (1, 1)
     );
+}
+
+#[test]
+fn a_weighing_prefill_profile_without_healthy_marks_overload_lift_when_only_dead_prefill_is_unloaded(
+) {
+    use crate::{
+        document::spec::PrefixAffinityParams,
+        policies::cache_aware::{Gates, PrefixAffinity},
+        stages::{filters::NotOverloaded, pickers::Best},
+    };
+    let params = PrefixAffinityParams::default();
+    let prefill = Profile {
+        name: "weighing".into(),
+        filters: vec![Box::new(NotOverloaded)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(PrefixAffinity::new(
+                &params,
+                Gates::of(Some(&params), None, None),
+            )),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let decode = Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let mut engine = pair_session_engine(vec![prefill, decode], Assignment::Delegate);
+    engine.set_overload_refusal(0, false, false);
+    let mut prefills = classed_rows(&[1, 1]);
+    prefills[0].health.healthy = false;
+    prefills[1].health.overloaded = true;
+    let mut decodes = classed_rows(&[1]);
+    decodes[0].id = WorkerId(200);
+    let table = PairTable::new(&[1], &[1]);
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let facts = pair_request(Some(7));
+    let mut scratch = Scratch::new();
+    let decision = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    let pick = decision.pick().expect("live overloaded prefill is picked");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(
+        pick.trace.lifted,
+        LiftedVeto::Overload,
+        "dead non-overloaded prefill must not suppress LiftedVeto::Overload"
+    );
+}
+
+#[test]
+fn decode_replay_under_shed_reaches_doubted_fallback_when_preferred_decode_is_overloaded() {
+    use crate::stages::filters::NotOverloaded;
+    let prefill = Profile {
+        name: "rr-p".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let decode = Profile {
+        name: "rr-d".into(),
+        filters: vec![Box::new(NotOverloaded)],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let mut engine = pair_session_engine(vec![prefill, decode], Assignment::Delegate);
+    engine.shed_when_all_vetoed(0);
+    let prefills = classed_rows(&[1]);
+    let mut decodes = classed_rows(&[1, 2]);
+    for row in &mut decodes {
+        row.id = WorkerId(200 + u64::from(row.position));
+    }
+    decodes[0].health.overloaded = true;
+    decodes[1].health.stalled = true;
+    let table = PairTable::new(&[2, 3], &[1, 2, 2]);
+    let first = FirstPartners::new(&[1, 1], &[1]);
+    assert_eq!(first.within(&table), Ok(()));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        first,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let facts = pair_request(Some(7));
+    let held = (prefills[0].id, prefills[0].position);
+    let mut scratch = Scratch::new();
+    let replayed = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
+    let pick = replayed
+        .pick()
+        .expect("Shed decode replay must reach doubted non-overloaded fallback D2");
+    assert_eq!(
+        pick.targets
+            .first()
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_position),
+        Some(1)
+    );
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
 }

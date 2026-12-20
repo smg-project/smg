@@ -4,8 +4,8 @@ use super::{
     binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
-    run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Count, Engine, Filter,
-    Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, AscendingMask, Count,
+    Engine, Filter, Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -24,7 +24,7 @@ use crate::{
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
     stages::{
-        filters::{HasCapacity, Healthy, NotOverloaded},
+        filters::{HasCapacity, NotOverloaded},
         pickers::target_of,
     },
 };
@@ -57,6 +57,12 @@ pub(crate) enum FollowsBy {
     Pair(bool),
     Seed(u64),
     Request,
+}
+
+fn healthy_cursor<'a>(cx: &Constraints<'a>) -> impl FnMut(&Candidate) -> bool + 'a {
+    let mut mask = AscendingMask::new(cx.stalled);
+    let stalled = !cx.stalled.is_empty();
+    move |row| row.health.routable_ignoring_overload() && !(stalled && mask.contains(row.position))
 }
 
 impl Engine {
@@ -164,10 +170,11 @@ impl Engine {
         let prefill_healthy =
             self.session_needs_healthy(binding, prefill_index, false, &prefill_facts);
         let decode_healthy = self.session_needs_healthy(binding, decode_index, true, &decode_facts);
+        let mut healthy = healthy_cursor(decode_cx);
         let mut open = places::rows(decodes, decode_cx)
             .filter(|d| {
                 d.pair_class != 0
-                    && (!decode_healthy || Healthy.keep(&decode_facts, d, decode_cx))
+                    && (!decode_healthy || healthy(d))
                     && decode_profile
                         .hard_filters()
                         .all(|f| f.keep(&decode_facts, d, decode_cx))
@@ -199,10 +206,11 @@ impl Engine {
                     ..*decode_cx
                 };
                 let hard = || decode_profile.hard_filters();
+                let mut healthy = healthy_cursor(&pass);
                 let mut kept = places::rows(decodes, decode_cx)
                     .filter(|d| {
                         d.pair_class != 0
-                            && (!decode_healthy || Healthy.keep(&all, d, &pass))
+                            && (!decode_healthy || healthy(d))
                             && hard().all(|f| f.keep(&all, d, &pass))
                     })
                     .map(|d| d.pair_class);
@@ -455,7 +463,8 @@ impl Engine {
         };
         let defaulted = scratch.single.lifted != LiftedVeto::None;
         let lift_placed = !defaulted && lifted_run.is_some() && {
-            let shown = Set::side(prefills, None, Some(&scratch.classes));
+            let shown =
+                Set::side(prefills, None, Some(&scratch.classes)).with_healthy(prefill_healthy);
             let buf = &mut scratch.single;
             vetoed::all_vetoed(prefill_profile, &prefill_facts, shown, cx, buf)
         };
@@ -895,9 +904,9 @@ impl Engine {
         let firsts = !first.is_empty() && {
             let hard = || profile.hard_filters();
             let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
-                let kept = |d: &Candidate| {
-                    (!decode_healthy || Healthy.keep(facts, d, cx))
-                        && hard().all(|f| f.keep(facts, d, cx))
+                let mut healthy = healthy_cursor(cx);
+                let mut kept = |d: &Candidate| {
+                    (!decode_healthy || healthy(d)) && hard().all(|f| f.keep(facts, d, cx))
                 };
                 places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
             };
@@ -910,7 +919,8 @@ impl Engine {
                 ..*decode_cx
             };
             open(first, &decode_facts, decode_cx)
-                || (!open(pools.table.of(&class), &decode_facts, decode_cx)
+                || (entry.vetoed == AllVetoed::Steer
+                    && !open(pools.table.of(&class), &decode_facts, decode_cx)
                     && open(first, &all, &pass))
         };
         scratch.among_first = firsts;

@@ -1581,25 +1581,31 @@ fn a_dead_pin_on_the_kept_branch_refuses_the_dead_worker_and_matches_healthy_fil
 }
 
 #[test]
-fn staged_pass_without_healthy_filter_opens_only_healthy_rows_for_unfolded_filters() {
+fn staged_pass_without_healthy_filter_fuses_health_into_first_row_wise_filter() {
     #[derive(Debug)]
-    struct SeesHealthy(Arc<Mutex<Vec<u32>>>);
+    struct SeesHealthy {
+        seen: Arc<Mutex<Vec<u32>>>,
+        soft: bool,
+    }
     impl Filter for SeesHealthy {
         fn name(&self) -> &'static str {
             "sees-healthy"
         }
         fn soft(&self) -> bool {
-            true
+            self.soft
         }
         fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-            self.0.lock().unwrap().push(c.position);
+            self.seen.lock().unwrap().push(c.position);
             c.in_flight < 5
         }
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let profile = Profile {
-        name: "unfolded".into(),
-        filters: vec![Box::new(SeesHealthy(Arc::clone(&seen)))],
+        name: "unfolded-soft".into(),
+        filters: vec![Box::new(SeesHealthy {
+            seen: Arc::clone(&seen),
+            soft: true,
+        })],
         scorers: Vec::new(),
         picker: Box::new(RoundRobin::new()),
     };
@@ -1612,9 +1618,43 @@ fn staged_pass_without_healthy_filter_opens_only_healthy_rows_for_unfolded_filte
     let next = decide_keyed(&engine, &pool, 7, 20);
     let pick = next.pick().expect("a live worker");
     assert_eq!(pick.targets.first().map(|t| t.position), Some(live));
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![live, 2],
-        "unfolded filter must receive only healthy rows from single opening pass"
-    );
+    assert_eq!(*seen.lock().unwrap(), vec![live, 2]);
+    // Soft-filter fallback restores only healthy rows when every healthy row fails the soft filter.
+    pool[live as usize].in_flight = 9;
+    seen.lock().unwrap().clear();
+    let stepped = decide_keyed(&engine, &pool, 8, 25);
+    let pick = stepped.pick().expect("soft fallback keeps healthy rows");
+    assert!(pick.targets.iter().all(|t| t.position != pinned));
+    assert_eq!(*seen.lock().unwrap(), vec![live, 2]);
+    // All unhealthy sheds `healthy` without calling the fused filter.
+    for row in &mut pool {
+        row.health.healthy = false;
+    }
+    seen.lock().unwrap().clear();
+    let shed = decide_keyed(&engine, &pool, 9, 30);
+    assert!(matches!(
+        shed,
+        Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+    // Hard row-wise filter fusion attributes empties to the hard filter when healthy rows exist.
+    let hard_seen = Arc::new(Mutex::new(Vec::new()));
+    let hard_profile = Profile {
+        name: "unfolded-hard".into(),
+        filters: vec![Box::new(SeesHealthy {
+            seen: Arc::clone(&hard_seen),
+            soft: false,
+        })],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let hard_engine = session_engine_of(hard_profile, SESSIONS);
+    let mut pool = [candidate(0, 0), candidate(1, 9)];
+    pool[0].health.healthy = false;
+    let hard_shed = decide_keyed(&hard_engine, &pool, 10, 40);
+    assert!(matches!(
+        hard_shed,
+        Decision::Shed(ref s) if s.emptied_by == "sees-healthy"
+    ));
+    assert_eq!(*hard_seen.lock().unwrap(), vec![1]);
 }
