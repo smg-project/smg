@@ -1,30 +1,5 @@
-//! Allocation pins of the media pipeline, per image class and stage: what the decode,
-//! a copy of the decoded frame (the gateway borrows its frames and makes none; the pin
-//! holds what one costs a caller that makes it), the one-pass preprocess into
-//! the wire's dtype and the move of the wire bytes allocate today, counted by a global
-//! allocator. A pin holds the count where it stands, so a copy that comes back (or a new
-//! one) fails the test; it is lowered on purpose when a copy goes.
-//!
-//! The counts are exact for the stages the crate owns outright (the copy, the preprocess
-//! and the move). Every task runs inline on the test thread, because a window counts
-//! what its own thread allocates: work handed to a pool thread would allocate there
-//! and the pin would read low. The decode's own calls depend on which decoder is loaded
-//! (TurboJPEG and libwebp are runtime bindings; their C allocations never reach this
-//! allocator), so the decode pin counts the large buffers only, per decoder: the TurboJPEG
-//! binding decodes a frame of 256 KiB or more into a buffer from the pool, and the fallback
-//! decoder's eight-bit frame comes from it too. A PNG of an eight-bit layout decodes into a
-//! pool buffer under either, and an alpha channel composited over white is written into one.
-//! The warm pass returns its buffers the way a request does (the frame dropped, the wire
-//! payload sent), so the pins hold the steady state of the buffer pool: a decoded frame or a
-//! wire the pool serves counts no large buffer.
-//! A separate executable, so it can declare the counting allocator.
-//!
-//! `MM_PINS_RECORD=1 cargo test -p llm-multimodal --test alloc_pins -- --nocapture`
-//! prints the table instead of asserting, for re-pinning after a change that moves a
-//! count on purpose. The preprocess calls are pinned per resize row path (the torch module's
-//! plain loops or NEON rows on the targets that run them, the Pillow-exact passes' portable
-//! rows, AVX2 arm or AVX-512 arm on x86-64): a re-pin records each count on its own path
-//! (`row_path` names this host's), and a failing run prints its table with the failure.
+//! `MM_PINS_RECORD=1 cargo test -p llm-multimodal --test alloc_pins -- --nocapture` prints the
+//! table instead of asserting, to pin again after a count moved on purpose.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
 mod common;
@@ -62,9 +37,8 @@ use llm_multimodal::{
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// A window counts its own thread alone, but what a path allocates depends on what the
-/// process holds (its buffer pool, its parallelism mode) and libtest runs tests on
-/// parallel threads: every measured window holds this lock.
+/// A window counts only its own thread, but the pool and parallelism mode are process-wide and
+/// libtest runs tests in parallel, so every measured window holds this lock.
 static WINDOW: Mutex<()> = Mutex::new(());
 
 fn window() -> MutexGuard<'static, ()> {
@@ -92,8 +66,6 @@ fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
     (value, count)
 }
 
-/// A window reads what its own thread allocates: a thread that allocates beside it, as
-/// the test harness and a test that starts or ends do, adds nothing to it.
 #[test]
 fn a_counted_window_reads_its_own_thread_alone() {
     let _window = window();
@@ -122,7 +94,6 @@ fn a_counted_window_reads_its_own_thread_alone() {
     });
 }
 
-/// A slice of a 1-D value allocates its copy of the rows and nothing beside it.
 #[test]
 fn a_one_dim_slice_allocates_its_copy_alone() {
     let _window = window();
@@ -139,15 +110,11 @@ fn a_one_dim_slice_allocates_its_copy_alone() {
     }
 }
 
-/// The Qwen3-VL family's image preprocessing settings (its checkpoint's
-/// `preprocessor_config.json`): 16-pixel patches merged two by two, 65,536 to 16,777,216
-/// pixels, bicubic.
 const CONFIG: &str = r#"{"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true,
  "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "merge_size": 2, "patch_size": 16,
  "resample": 3, "rescale_factor": 0.00392156862745098, "size": {"longest_edge": 16777216, "shortest_edge": 65536},
  "temporal_patch_size": 2}"#;
 
-/// The encoded bytes of one class.
 struct Class {
     name: &'static str,
     bytes: Vec<u8>,
@@ -162,7 +129,6 @@ fn fixture(name: &str) -> Vec<u8> {
     .expect("fixture")
 }
 
-/// A 640x480 RGBA PNG with a soft alpha ramp, made here: the fixtures carry no RGBA image.
 fn rgba_png() -> Vec<u8> {
     let image = RgbaImage::from_fn(640, 480, |x, y| {
         Rgba([
@@ -179,9 +145,6 @@ fn rgba_png() -> Vec<u8> {
     out
 }
 
-/// A 640x480 GIF of one frame over the whole screen, of 256 colours, the first index
-/// transparent, made here: the decode reads it by its palette indices. Its size is the RGBA
-/// PNG's, so the processor is handed the same RGB8 frame.
 fn gif() -> Vec<u8> {
     let image = RgbaImage::from_fn(640, 480, |x, y| {
         let index = ((x / 40) + 16 * (y / 30)) as u8;
@@ -232,8 +195,6 @@ fn classes() -> Vec<Class> {
     ]
 }
 
-/// The frame as the gateway builds it from fetched bytes: the header read for the size,
-/// the pixels still encoded.
 fn frame(bytes: &[u8]) -> Arc<ImageFrame> {
     let (width, height) = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -253,7 +214,6 @@ fn frame(bytes: &[u8]) -> Arc<ImageFrame> {
     )
 }
 
-/// What one class allocates at every stage.
 struct Measured {
     decode: Count,
     copy: Count,
@@ -264,9 +224,6 @@ struct Measured {
 }
 
 fn measure(processor: &dyn VisionPreProcessor, class: &Class) -> Measured {
-    // Warm: the first pass pays for the decoder binding, the thread-local scratch and the
-    // processor's one-time tables, the second keeps the resize kernels of the sizes it
-    // meets again; the pins hold the steady state.
     for _ in 0..2 {
         let warm = frame(&class.bytes);
         ImageFrame::decode_all(std::slice::from_ref(&warm)).expect("decode");
@@ -275,8 +232,7 @@ fn measure(processor: &dyn VisionPreProcessor, class: &Class) -> Measured {
             .preprocess_wire(&[&image], EncoderDtype::BFloat16)
             .expect("one-pass")
             .expect("preprocess");
-        // The wire payload returns its buffer once sent, as in the gateway; the
-        // warm frame returns its pixels when it drops at the end of this block.
+        // The wire payload returns its buffer once sent, as in the gateway.
         drop(recycled_bytes(
             inputs
                 .encoder_input
@@ -311,25 +267,6 @@ fn measure(processor: &dyn VisionPreProcessor, class: &Class) -> Measured {
     }
 }
 
-/// The pins: per class, the decode's large buffers, the copy's calls and large buffers,
-/// the preprocess's calls and large buffers, the move's calls. Today's values, with the
-/// copy that each large buffer is.
-///
-/// - decode: the large buffers of the decode (the decoded frame, the decoder's own planes,
-///   a copy of a large encoded file; a small input decodes under the threshold), per
-///   decoder (`Frames`): each takes an eight-bit frame of 256 KiB or more from the buffer
-///   pool, where the warm pass left one. The calls are not pinned: they differ between the
-///   two decoders in their bookkeeping.
-/// - copy: one call, one large buffer: a clone of the decoded frame, made by this test.
-///   The gateway borrows the frame's own pixels and makes no such copy; the pin holds
-///   what one costs a caller that makes it.
-/// - preprocess: the calls of the resize, the layout and the wire write of one image, one
-///   count per resize row path (`Calls`), and the large buffers among them (the same
-///   under either decoder and on either path: both hand the processor RGB8 pixels). The
-///   Pillow-exact passes, which run these resizes on x86-64, keep the kernels of the
-///   resizes the process met again, so the counted pass builds none behind the warm ones:
-///   four calls fewer an axis that changes, and the width taps of the AVX2 or AVX-512 arm.
-/// - serialize: zero: the wire bytes move.
 struct Pin {
     class: &'static str,
     decode_large: Frames,
@@ -339,8 +276,6 @@ struct Pin {
     serialize_calls: usize,
 }
 
-/// A large-buffer count per decoder: the TurboJPEG binding when it is loaded, the fallback
-/// decoder otherwise.
 struct Frames {
     fallback: usize,
     turbo: usize,
@@ -356,16 +291,6 @@ impl Frames {
     }
 }
 
-/// A call count per resize row path. On the targets that run `vision/torch_resample.rs`
-/// the rows are its plain loops (`scalar`) or its NEON rows (`neon`: the vector width pass
-/// collects wide taps and a scratch row of its own, and its height pass skips the scalar
-/// path's sums buffer); on x86-64 they are the Pillow-exact passes of
-/// `vision/transforms.rs` (`portable`, or the `avx2` and `avx512` arms with a scratch row
-/// per band; on the `avx2` arm taps that fit 16 bits allocate no high halves, and a width
-/// pass over them holds two tables more: a second layout of the taps and where every four
-/// outputs start), so a class counts a few calls more or fewer per path. Every count is
-/// recorded on its own path (the other arms forced off on a host that has them); CI runs
-/// this test on each architecture.
 struct Calls {
     scalar: usize,
     neon: usize,
@@ -386,9 +311,6 @@ impl Calls {
     }
 }
 
-/// A large-buffer count of the preprocess per architecture: on x86-64 the banded passes take
-/// a resized photo's bytes from the pool, which serves them in the steady state; the torch
-/// module's rows elsewhere allocate their own.
 struct Large {
     x86_64: usize,
     other: usize,
@@ -404,9 +326,6 @@ impl Large {
     }
 }
 
-/// The rows this host resizes through, the way the crate decides them: on x86-64 the
-/// AVX-512 arm needs the five features `transforms::avx512::detected` reads, else AVX2, else
-/// the portable rows; on AArch64 the NEON rows or the plain loops; the plain loops elsewhere.
 fn row_path() -> &'static str {
     #[cfg(target_arch = "aarch64")]
     {
@@ -440,9 +359,6 @@ fn row_path() -> &'static str {
 const PINS: &[Pin] = &[
     Pin {
         class: "jpeg-large",
-        // With TurboJPEG loaded this stage makes no large buffer: the one it
-        // made belonged to the decoder the header read built, and the header
-        // walk builds none.
         decode_large: Frames {
             fallback: 1,
             turbo: 0,
@@ -561,8 +477,6 @@ const PINS: &[Pin] = &[
         },
         serialize_calls: 0,
     },
-    // The GIF's palette indices and its pixels both come from the pool, where the warm pass
-    // left them.
     Pin {
         class: "gif",
         decode_large: Frames {
@@ -662,10 +576,6 @@ fn every_stage_allocates_what_it_allocates_today() {
     );
 }
 
-/// A GIF of an 11,000 by 11,000 screen (484 MB of RGBA, under the allocation limit) whose
-/// first frame has no columns: the decode refuses it before it takes a buffer of the
-/// screen's size, where the `image` crate's decoder takes one, zeroed, before refusing it.
-/// The pool is trimmed first, so a buffer it keeps idle cannot serve the take unseen.
 #[test]
 fn a_gif_frame_of_no_pixels_is_refused_before_a_large_buffer_is_taken() {
     let _window = window();
@@ -681,11 +591,6 @@ fn a_gif_frame_of_no_pixels_is_refused_before_a_large_buffer_is_taken() {
     assert_eq!(decode.large, 0, "no large buffer before the refusal");
 }
 
-/// A refusal of a GIF frame of no pixels allocates what a refusal made at the same point
-/// of the same file for another reason does (no colour table): the decoder's own reads of
-/// the request's file, and nothing for the refusal itself, which is made once a process
-/// and shared (a refusal made anew takes a decoder of its 32-byte file and its 8 KiB
-/// reader).
 #[test]
 fn a_gif_refusal_of_a_frame_of_no_pixels_does_not_make_its_refusal_again() {
     let _window = window();
@@ -706,8 +611,6 @@ fn a_gif_refusal_of_a_frame_of_no_pixels_does_not_make_its_refusal_again() {
         counted(|| ImageFrame::decode_all(std::slice::from_ref(&frame)))
     };
     let (empty, no_table) = (gif(true), gif(false));
-    // Warm both: the first refusal of a frame of no pixels in the process makes the
-    // shared refusal.
     assert!(
         refuse(&empty).0.is_err() && refuse(&no_table).0.is_err(),
         "both refused"
@@ -722,8 +625,6 @@ fn a_gif_refusal_of_a_frame_of_no_pixels_does_not_make_its_refusal_again() {
     );
 }
 
-/// Every transparency policy. The `match` stops compiling when a policy is added, so the
-/// list beside it cannot be left short.
 fn every_policy() -> [TransparencyPolicy; 3] {
     let policies = [
         TransparencyPolicy::KeepAlpha,
@@ -740,8 +641,6 @@ fn every_policy() -> [TransparencyPolicy; 3] {
     policies
 }
 
-/// A 1024x768 GIF of one frame at (`left`, `top`), `width` by `height`, of 16 colours,
-/// index 0 transparent, interlaced or not.
 fn placed_gif(left: u16, top: u16, width: u16, height: u16, interlaced: bool) -> Vec<u8> {
     let palette: Vec<u8> = (0..16_u8)
         .flat_map(|index| [index * 16, !index, index ^ 0x5A])
@@ -764,8 +663,6 @@ fn placed_gif(left: u16, top: u16, width: u16, height: u16, interlaced: bool) ->
     out
 }
 
-/// The most bytes of buffers of [`LARGE`] bytes or more the calling thread holds at once
-/// while `work` runs, over what it held before, with the pool trimmed first.
 fn peak_large_bytes(work: impl FnOnce()) -> usize {
     use common::counting_alloc::HELD_BYTES;
     let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -776,16 +673,6 @@ fn peak_large_bytes(work: impl FnOnce()) -> usize {
     most - held
 }
 
-/// A GIF's decode holds, at its peak, no more bytes of large buffers than the `image`
-/// crate's decoder and the policy after it hold for the same file, and no more than that
-/// decoder reserves against the allocation limit, under each policy, for a whole frame, a
-/// frame of whole rows between blank rows and a frame apart from the screen, each
-/// interlaced and not. The `image` crate's decoder holds the RGBA screen (a buffer of the
-/// pool's class), the frame's own RGBA buffer where it reads the frame apart, the `gif`
-/// crate's index scratch (all of a frame's indices where the frame is not interlaced: a
-/// byte a pixel beyond its reservation) and the flattened copy where the policy drops
-/// alpha; its reservation is the screen's RGBA image, as the pool holds it, and the
-/// frame's where it is read apart.
 #[test]
 fn a_gif_decode_holds_no_more_than_the_image_decoder_and_its_reservation() {
     let _window = window();
@@ -806,8 +693,6 @@ fn a_gif_decode_holds_no_more_than_the_image_decoder_and_its_reservation() {
         let file = placed_gif(left, top, width, height, interlaced);
         let frame_pixels = usize::from(width) * usize::from(height);
         let apart = name.starts_with("apart");
-        // What the decoder reserves, as the pool holds the screen's share (a buffer of its
-        // class).
         let reserved = buffer_pool::allocation_capacity(4 * screen_pixels)
             + if apart { 4 * frame_pixels } else { 0 };
         for policy in every_policy() {
@@ -826,10 +711,6 @@ fn a_gif_decode_holds_no_more_than_the_image_decoder_and_its_reservation() {
                 ImageFrame::decode_all(std::slice::from_ref(&decoded)).expect("decodes");
             });
             drop(decoded);
-            // The general arm's road through the `image` crate's decoder, with the buffers it
-            // takes: the RGBA screen from the pool (a buffer of the pool's class), the
-            // decoder's own, and the flattened copy (from the pool for the composite, a plain
-            // vector for alpha dropped).
             let theirs = peak_large_bytes(|| {
                 use image::ImageDecoder as _;
                 let decoder = ImageReader::new(Cursor::new(&file))
@@ -858,7 +739,6 @@ fn a_gif_decode_holds_no_more_than_the_image_decoder_and_its_reservation() {
     }
 }
 
-/// The clip's output returns its buffer to the pool, as a sent request's does.
 fn returned(inputs: PreprocessedEncoderInputs) {
     match inputs.encoder_input {
         EncoderInput::U8 { patches, .. } => {
@@ -870,14 +750,12 @@ fn returned(inputs: PreprocessedEncoderInputs) {
     }
 }
 
-/// The 64-bit FNV-1a hash of `bytes`: the clip's output, read across two trees.
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
-/// Frame `index` of a synthetic 1920 x 1080 clip: a gradient that moves with the index.
 fn clip_frame(index: usize) -> DynamicImage {
     let shift = (index * 7) as u32;
     DynamicImage::ImageRgb8(RgbImage::from_fn(1920, 1080, |x, y| {
@@ -886,14 +764,6 @@ fn clip_frame(index: usize) -> DynamicImage {
     }))
 }
 
-/// Frames of a 1080p clip through the video path: every frame resized to the grid
-/// (1080 rows round to 1088) and the frames patchified two by two into one pooled
-/// buffer. The allocation calls and the large buffers are pinned for a four-frame
-/// clip; a copy of a frame that comes back raises the large count by one per frame.
-/// The calls are pinned per resize row path, as the image classes' are: the height
-/// pass's scalar rows allocate a sums row the vector rows do not.
-/// `MM_VIDEO_FRAMES=<n>` reads a clip of `n` frames instead (printed, not pinned).
-/// The output's fingerprint prints with the counts, for a reading across two trees.
 #[test]
 fn a_clip_s_frames_allocate_what_they_allocate_today() {
     let _window = window();
@@ -913,7 +783,6 @@ fn a_clip_s_frames_allocate_what_they_allocate_today() {
     let frames: Vec<DynamicImage> = (0..frame_count.unwrap_or(VIDEO_FRAMES))
         .map(clip_frame)
         .collect();
-    // Warm: the first clip pays for the thread-local scratch and the pool's buffer.
     returned(
         processor
             .preprocess_video(&frames, &clip)
@@ -944,12 +813,6 @@ fn a_clip_s_frames_allocate_what_they_allocate_today() {
     );
 }
 
-/// The four-frame clip's pins: the calls per resize row path and the large buffers
-/// of its preprocess. A path's count is recorded with the other rows forced off (a
-/// host without the vector unit records the plain loops' count as it stands). On
-/// x86-64 the clip takes the kernels of the resize from the process's kept sets, which
-/// the warm clip filled, so it builds none and a frame behind the first adds a handful
-/// of calls; on the other targets every frame builds its own kernel, four calls.
 const VIDEO_FRAMES: usize = 4;
 const VIDEO_CALLS: Calls = Calls {
     scalar: 41,
@@ -1013,7 +876,6 @@ fn an_inkling_rescale_copies_no_resized_image() {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
     let resized = resize_lanczos_pil(&small, 640, 480);
-    // Warm: the first pass pays for whatever the thread keeps.
     drop(rescaled.preprocess(&[&small]).expect("warm"));
     drop(plain.preprocess(&[&resized]).expect("warm"));
     let whole = counted(|| rescaled.preprocess(&[&small]).expect("preprocess")).1;
@@ -1029,8 +891,6 @@ fn an_inkling_rescale_copies_no_resized_image() {
     );
 }
 
-/// A Pillow-style resize builds the taps of an axis at once, not an output row or column at a
-/// time: it takes fewer allocations than its output has rows.
 #[test]
 fn a_pillow_resize_takes_fewer_allocations_than_its_output_has_rows() {
     let _window = window();
@@ -1042,7 +902,6 @@ fn a_pillow_resize_takes_fewer_allocations_than_its_output_has_rows() {
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1000, 600, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
-    // The first call fills what the thread keeps; the second is counted.
     drop(resize_bicubic_pil(&image, 640, 480));
     let resize = counted(|| resize_bicubic_pil(&image, 640, 480)).1;
     assert!(
@@ -1053,9 +912,6 @@ fn a_pillow_resize_takes_fewer_allocations_than_its_output_has_rows() {
     );
 }
 
-/// A processor that composites the alpha channel itself reads an RGBA8 image where it
-/// stands: against the same pixels given as RGB8, its preprocess allocates the composited
-/// bytes and nothing else, one call of three bytes a pixel.
 #[test]
 fn an_alpha_composite_allocates_its_output_alone() {
     let _window = window();
@@ -1065,8 +921,6 @@ fn an_alpha_composite_allocates_its_output_alone() {
         "the pins count the calling thread alone: this test must own the process's mode"
     );
     let processor = NemotronOmniProcessor::new();
-    // Opaque everywhere, so the composite is the image's own RGB and the two inputs give
-    // the processor the same pixels.
     let rgba = RgbaImage::from_fn(640, 480, |x, y| {
         Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
     });
@@ -1074,7 +928,6 @@ fn an_alpha_composite_allocates_its_output_alone() {
     let rgba = DynamicImage::ImageRgba8(rgba);
     let mut counts = Vec::new();
     for image in [&rgb, &rgba] {
-        // Warm: the first pass pays for the thread-local scratch and the pool's buffers.
         returned(processor.preprocess(&[image]).expect("warm"));
         let (inputs, count) = counted(|| processor.preprocess(&[image]).expect("preprocess"));
         returned(inputs);
@@ -1093,7 +946,6 @@ fn an_alpha_composite_allocates_its_output_alone() {
 #[cfg(target_endian = "little")]
 #[test]
 fn one_llava_image_is_its_own_batch() {
-    // Only this pin uses the processor: its import is gated with the pin.
     use llm_multimodal::vision::processors::LlavaProcessor;
 
     let _window = window();
@@ -1103,11 +955,9 @@ fn one_llava_image_is_its_own_batch() {
         "the pins count the calling thread alone: this test must own the process's mode"
     );
     let processor = LlavaProcessor::new();
-    // The size the processor takes as it stands: no resize, one tensor of 1.3 MiB.
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(336, 336, |x, y| {
         image::Rgb([x as u8, y as u8, (x ^ y) as u8])
     }));
-    // Warm: the first pass pays for the thread-local scratch.
     drop(processor.preprocess(&[&image]).expect("warm"));
     empty_the_float_shelf();
     let (inputs, count) = counted(|| processor.preprocess(&[&image]).expect("preprocess"));
@@ -1118,8 +968,6 @@ fn one_llava_image_is_its_own_batch() {
     );
 }
 
-/// The tensor goes out as a sent request's does: its storage returns to the scratch pool
-/// of the thread that preprocessed it.
 fn sent(inputs: PreprocessedEncoderInputs) {
     drop(recycled_bytes(
         inputs
@@ -1137,13 +985,6 @@ fn floats(inputs: &PreprocessedEncoderInputs) -> &[f32] {
     .expect("a float tensor in its own layout")
 }
 
-/// A call takes the storage of the tensor a sent request returned: against a call that
-/// finds none it allocates one buffer less, the tensor's own, and it writes the same
-/// values into the storage it took. Every road of a processor that appends its tensor,
-/// and one view, a batch of several views written back to back and a batch whose wide
-/// images add crops beside their views, and one image of each processor that reserves its
-/// tensor whole before it writes it. The batch of views alone allocates less than two
-/// tensors beside the storage it took, so no view is copied into it.
 #[test]
 fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let _window = window();
@@ -1152,8 +993,7 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
-    // Nothing on the float pool's shelf for a call to take: the call a host makes on a
-    // period, twice in a row.
+    // Nothing on the float pool's shelf for a call to take: trim twice in a row.
     let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
     let geometry = |vision: serde_json::Value| {
         NemotronGeometry::from_model_config(&serde_json::json!({
@@ -1178,7 +1018,6 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
-    // Wide enough that each image adds crops beside its view.
     let wide = DynamicImage::ImageRgb8(RgbImage::from_fn(1000, 600, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
@@ -1255,8 +1094,6 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let mut failures = Vec::new();
     println!("road | tensor bytes | calls, bytes with the storage | calls, bytes without it");
     for (road, run) in &roads {
-        // The process keeps the resize kernels of the sizes it meets a second time: a
-        // call ahead of the first keeps them, so both counted calls run over them.
         drop(run());
         let first = run();
         let values = floats(&first).to_vec();
@@ -1264,7 +1101,6 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         sent(first);
         let (second, with) = counted(run);
         let same = floats(&second) == values.as_slice();
-        // `second` holds the storage until it drops: the third call finds none.
         let (third, without) = counted(run);
         drop((second, third));
         println!(
@@ -1281,8 +1117,6 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
                 with.calls, with.bytes, without.calls, without.bytes
             ));
         }
-        // Written once: a batch filled by a copy out of buffers of its own allocates its
-        // tensor a second time beside the storage it took.
         if *road == "two views in one batch" && with.bytes >= 2 * tensor {
             failures.push(format!(
                 "{road}: {} bytes with the returned storage, two tensors of {tensor} or more: \
@@ -1298,9 +1132,6 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     );
 }
 
-/// A torch-style resize allocates the weights of an axis at once, not an output
-/// row or column at a time: a step3 view, which that resize writes, takes fewer
-/// allocations than the view has rows.
 #[test]
 fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
     let _window = window();
@@ -1313,7 +1144,6 @@ fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
-    // The first call fills what the thread keeps; the second is counted.
     drop(step3.preprocess(&[&image]).expect("preprocess"));
     let (view, count) = counted(|| step3.preprocess(&[&image]).expect("preprocess"));
     let EncoderInput::F32(array) = &view.encoder_input else {
@@ -1328,15 +1158,6 @@ fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
     );
 }
 
-/// The Pillow-exact resize keeps the kernels of a size from the second time it meets it.
-/// The first call of a size builds its kernels for itself alone and makes the calls `main`
-/// makes for the resize (`FIRST_CALLS`, recorded on `main` per row path); the second builds
-/// the same kernels and keeps them, one call more, the block they are shared through; from
-/// the third on a call builds no kernel, fewer calls than the first. The counted calls
-/// follow a warm call of the transposed size, so the output's room and the pool are warm
-/// and the kernels are new to the process.
-/// The calls of the first resize of a size, per row path, as `main` makes them; a path
-/// this repository has no host to record on reads `None`.
 const FIRST_CALLS: FirstCalls = FirstCalls {
     portable: Some(11),
     avx2: Some(15),
@@ -1344,7 +1165,6 @@ const FIRST_CALLS: FirstCalls = FirstCalls {
     other: None,
 };
 
-/// A count per row path that may be unrecorded: the x86-64 arms, and every other path.
 struct FirstCalls {
     portable: Option<usize>,
     avx2: Option<usize>,
@@ -1376,7 +1196,6 @@ fn a_size_keeps_its_kernels_on_its_second_call_and_builds_none_from_its_third() 
             image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x * y) % 239) as u8])
         }))
     };
-    // Sizes no other test resizes.
     let (width, height, out_w, out_h) = (613, 419, 287, 203);
     drop(resize_bicubic_pil(&image(height, width), out_h, out_w));
     let source = image(width, height);
@@ -1404,9 +1223,6 @@ fn a_size_keeps_its_kernels_on_its_second_call_and_builds_none_from_its_third() 
     assert_eq!(fourth, third, "calls {calls:?}");
 }
 
-/// A batch whose crops outweigh its views, behind a sent batch whose returned storage holds
-/// either buffer, gives that storage to its crops: against a call that finds none it
-/// allocates one buffer less, the crops' own, so the buffer it allocates is the smaller.
 #[test]
 fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
     let _window = window();
@@ -1422,23 +1238,16 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
         }))
     };
     let small = pixels(640, 480);
-    // The views of the small images sent first return storage that holds the crops of
-    // the next image, four or eight crops of 504 x 504 beside its one view.
     for (sent_images, width, height, crops) in [(2, 1024, 768, 4), (4, 1920, 1080, 8)] {
         let next = pixels(width, height);
-        // The process keeps the resize kernels of the sizes it meets a second time: two
-        // calls ahead of the two counted ones keep them, so both counted calls run over
-        // them.
         for _ in 0..2 {
             drop(step3.preprocess(&[&next]).expect("preprocess"));
         }
-        // Nothing on the float pool's shelf ahead of the sent batch.
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let crops_bytes = crops * 3 * 504 * 504 * size_of::<f32>();
         let batch = vec![&small; sent_images];
         sent(step3.preprocess(&batch).expect("preprocess"));
         let (with_storage, with) = counted(|| step3.preprocess(&[&next]).expect("preprocess"));
-        // `with_storage` holds the storage until it drops: the next call finds none.
         let (without_storage, without) =
             counted(|| step3.preprocess(&[&next]).expect("preprocess"));
         let views_bytes = size_of_val(floats(&with_storage));
@@ -1456,8 +1265,6 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
     }
 }
 
-/// The Inkling2 processor reads an RGBA8 image where it stands: against the same pixels
-/// given as RGB8, its preprocess allocates nothing more.
 #[test]
 fn an_inkling2_rgba_image_is_read_where_it_stands() {
     use llm_multimodal::vision::processors::Inkling2ImageProcessor;
@@ -1469,7 +1276,6 @@ fn an_inkling2_rgba_image_is_read_where_it_stands() {
         "the pins count the calling thread alone: this test must own the process's mode"
     );
     let processor = Inkling2ImageProcessor::new();
-    // Opaque everywhere, so the two inputs give the processor the same pixels.
     let rgba = RgbaImage::from_fn(640, 480, |x, y| {
         Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
     });
@@ -1477,7 +1283,6 @@ fn an_inkling2_rgba_image_is_read_where_it_stands() {
     let rgba = DynamicImage::ImageRgba8(rgba);
     let mut counts = Vec::new();
     for image in [&rgb, &rgba] {
-        // Warm: the first pass pays for whatever the thread and the pool keep.
         returned(processor.preprocess(&[image]).expect("warm"));
         let (inputs, count) = counted(|| processor.preprocess(&[image]).expect("preprocess"));
         returned(inputs);
@@ -1490,9 +1295,6 @@ fn an_inkling2_rgba_image_is_read_where_it_stands() {
     );
 }
 
-/// The Pillow-exact resizes of a decoded image read an RGB8 image where it stands: against
-/// the same pixels given as RGBA8, a resize saves the copy to RGB8, one call of three bytes
-/// a pixel.
 #[test]
 fn a_pillow_resize_copies_no_rgb8_image() {
     let _window = window();
@@ -1509,8 +1311,6 @@ fn a_pillow_resize_copies_no_rgb8_image() {
     for resize in [resize_bicubic_pil, resize_lanczos_pil, resize_bilinear_pil] {
         let mut counts = Vec::new();
         for image in [&rgb, &rgba] {
-            // Warm: the first pass pays for the thread-local scratch, the second keeps
-            // the resize kernels.
             for _ in 0..2 {
                 drop(resize(image, 320, 240));
             }
@@ -1527,10 +1327,6 @@ fn a_pillow_resize_copies_no_rgb8_image() {
     }
 }
 
-/// A clip of RGB8 frames through the frame entry of the processor that resizes a clip
-/// by its own rule: the frames are read where they stand, so the entry allocates no
-/// large buffer the borrowed entry does not, and both entries write the same bytes. A
-/// copy of every frame that comes back raises the large count by one per frame.
 #[test]
 fn a_resized_clip_reads_its_rgb8_frames_where_they_stand() {
     let _window = window();
@@ -1559,7 +1355,6 @@ fn a_resized_clip_reads_its_rgb8_frames_where_they_stand() {
         .collect();
     let by_frames = || processor.preprocess_video(&frames, &clip).expect("frames");
     let by_refs = || processor.preprocess_video_rgb(&refs, &clip).expect("refs");
-    // Warm: the first clip of each entry pays for the scratch and the pool's buffer.
     returned(by_frames());
     returned(by_refs());
     let (borrowed, borrowed_count) = counted(by_refs);
@@ -1586,7 +1381,6 @@ fn a_resized_clip_reads_its_rgb8_frames_where_they_stand() {
         owned_count.large, borrowed_count.large,
         "the frame entry allocates a large buffer the borrowed entry does not: {owned_count:?} against {borrowed_count:?}"
     );
-    // A grey clip is converted once, to the bytes of the image library's conversion.
     let grey: Vec<DynamicImage> = frames
         .iter()
         .map(|frame| DynamicImage::ImageLuma8(frame.to_luma8()))
@@ -1614,8 +1408,6 @@ fn a_resized_clip_reads_its_rgb8_frames_where_they_stand() {
     returned(of_spread);
 }
 
-/// The frame the gateway plans from a picture's bytes: its hash, its size and its
-/// orientation tag from the header, the pixels still encoded.
 fn planned(bytes: Bytes) -> Arc<ImageFrame> {
     MediaConnector::decode_image(
         bytes,
@@ -1627,16 +1419,9 @@ fn planned(bytes: Bytes) -> Arc<ImageFrame> {
     .expect("a frame")
 }
 
-/// Planning a JPEG picture (its hash, its size, its orientation tag) copies
-/// nothing of the file's size: the header is read from the part before the
-/// first scan. The `image` crate's JPEG decoder copies all it is handed before
-/// it reads the header, which was one large buffer for every file of 256 KiB
-/// or more, and the whole file's bytes for every smaller one.
 #[test]
 fn a_jpeg_s_header_read_copies_no_file() {
     let _window = window();
-    // Every task on this thread: a window counts its own thread alone, so work handed to a
-    // pool thread would go uncounted and the pin would read low.
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Ok(()),
@@ -1644,7 +1429,6 @@ fn a_jpeg_s_header_read_copies_no_file() {
     );
     let file = Bytes::from(fixture("large.jpg"));
     assert!(file.len() >= LARGE, "a large buffer: {} bytes", file.len());
-    // Warm: the first read pays for what the process keeps.
     drop(planned(file.clone()));
     let (frame, count) = counted(|| planned(file.clone()));
     assert_eq!(frame.raw_bytes().len(), file.len());
@@ -1659,20 +1443,11 @@ fn a_jpeg_s_header_read_copies_no_file() {
     );
 }
 
-/// The allocation calls of one planned JPEG whose header the walk reads: the
-/// same for every such file, where a built decoder adds its own.
 const JPEG_PLAN_CALLS: usize = 3;
 
-/// Planning a JPEG picture whose header keeps the rules of the `image` crate's
-/// decoder builds no decoder: the walk of the header states the size and the
-/// orientation tag, so the plan allocates for the frame alone, the same for a
-/// header of any length. That decoder, built for the same two answers, copies
-/// the header it is handed and allocates for the tables it parses.
 #[test]
 fn a_jpeg_s_header_read_builds_no_decoder() {
     let _window = window();
-    // Every task on this thread: a window counts its own thread alone, so work handed to a
-    // pool thread would go uncounted and the pin would read low.
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Ok(()),
@@ -1680,7 +1455,6 @@ fn a_jpeg_s_header_read_builds_no_decoder() {
     );
     let calls = ["small.jpg", "odd_dims.jpg", "large.jpg"].map(|name| {
         let file = Bytes::from(fixture(name));
-        // Warm: the first read pays for what the process keeps.
         drop(planned(file.clone()));
         let (frame, count) = counted(|| planned(file.clone()));
         assert_eq!(frame.raw_bytes().len(), file.len());
@@ -1692,21 +1466,15 @@ fn a_jpeg_s_header_read_builds_no_decoder() {
     );
 }
 
-/// A float tensor asked as `float32` is its own wire: the consuming write hands the
-/// tensor's storage out and allocates nothing, where a copy takes a buffer of the wire's
-/// size; the payload over it costs its owner record alone, and holds the bytes a write
-/// copies out. Pinned on a little-endian target alone: elsewhere the write copies.
 #[cfg(target_endian = "little")]
 #[test]
 fn a_float_tensor_s_float32_wire_is_the_tensor_s_own_storage() {
     let _window = window();
-    // Every task on this thread: no pool thread allocates into a measured window.
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
-    // Five tiles of 336 by 336 in three channels: the float batch of a tiled processor.
     let tensor = ndarray::Array4::from_shape_fn((5, 3, 336, 336), |(n, c, y, x)| {
         (n * 7 + c * 5 + y * 3 + x) as f32 * 0.125 - 40.0
     });
@@ -1736,8 +1504,6 @@ fn a_float_tensor_s_float32_wire_is_the_tensor_s_own_storage() {
         "the payload differs from the written bytes"
     );
     buffer_pool::recycle(written);
-    // This thread keeps no float buffer: the payload's drop lays the storage on the float
-    // pool's shelf, which is emptied here so that a later pin finds nothing on it.
     drop(payload);
     empty_the_float_shelf();
 }
@@ -1749,20 +1515,12 @@ fn empty_the_float_shelf() -> usize {
     buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet()
 }
 
-/// A tiled float batch that is preprocessed on one thread and sent from another comes
-/// round: the sending thread keeps no float buffer, so its drop of the payload lays the
-/// batch's storage on the float pool's shelf, and the next batch of the preprocessing
-/// thread is written into that storage where it allocated its own. The call a host
-/// makes on a period empties the shelf: two of them in a row free the shelved batch.
-/// Pinned on a little-endian target alone: elsewhere the batch is copied into its wire.
 #[cfg(target_endian = "little")]
 #[test]
 fn a_float_batch_sent_from_another_thread_is_the_storage_of_the_next() {
-    // Only this pin uses the processor: its import is gated with the pin.
     use llm_multimodal::vision::processors::LlavaNextProcessor;
 
     let _window = window();
-    // Every task on this thread: no pool thread allocates into a measured window.
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Ok(()),
@@ -1770,7 +1528,6 @@ fn a_float_batch_sent_from_another_thread_is_the_storage_of_the_next() {
     );
     empty_the_float_shelf();
     let processor = LlavaNextProcessor::default();
-    // Five tiles of 336 by 336 in three channels: a float batch of 6.5 MiB.
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1080, 1080, |x, y| {
         image::Rgb([x as u8, y as u8, (x ^ y) as u8])
     }));
@@ -1780,8 +1537,6 @@ fn a_float_batch_sent_from_another_thread_is_the_storage_of_the_next() {
             .expect("preprocess")
             .encoder_input
     };
-    // The batch leaves as its own wire and ends as a sent request's does: its payload is
-    // dropped on a thread that never preprocesses. Returns where its storage stood.
     let sent = |input: EncoderInput| {
         let payload = input
             .into_wire_bytes_as(EncoderDtype::Float32)
@@ -1793,8 +1548,6 @@ fn a_float_batch_sent_from_another_thread_is_the_storage_of_the_next() {
             .expect("the sending thread");
         (storage, len)
     };
-    // The warm pass ends by a plain drop, so the counted pass behind it finds no float
-    // buffer kept anywhere and allocates its batch.
     drop(batch());
     let (first, alone) = counted(batch);
     let (storage, len) = sent(first);
@@ -1831,11 +1584,6 @@ fn pixel_bytes(inputs: &PreprocessedEncoderInputs) -> &[u8] {
     .expect("a byte tensor in its own layout")
 }
 
-/// A batch of same-size images that stays bytes takes the storage of the tensor a sent
-/// request returned: against a call that finds none it allocates one buffer less, the
-/// tensor's own at the capacity its pool keeps, and it writes every byte of the storage
-/// it took, which held another image. Two images and three, and two whose batch is
-/// shorter than the pool's smallest class, which that class serves and keeps.
 #[test]
 fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
     use llm_multimodal::vision::processors::PixtralProcessor;
@@ -1859,7 +1607,6 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
         let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
         }));
-        // The same size with another value at every byte.
         let other = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
             image::Rgb([
                 255 - (x % 256) as u8,
@@ -1870,10 +1617,7 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
         let list = vec![&image; images];
         let others = vec![&other; images];
         let run = || processor.preprocess(&list).expect("preprocess");
-        // Nothing idle in the byte pool for a call to take: the call a host makes on a
-        // period, twice in a row.
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        // The bytes a call writes, out of storage of its own that is freed here.
         let values = pixel_bytes(&run()).to_vec();
         let tensor = values.len();
         // The storage the next call takes held the other image: a byte that call leaves
@@ -1881,7 +1625,6 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
         sent(processor.preprocess(&others).expect("preprocess"));
         let (second, with) = counted(run);
         let same = pixel_bytes(&second) == values.as_slice();
-        // `second` holds the storage until it drops: the third call finds none.
         let (third, without) = counted(run);
         drop((second, third));
         println!(
@@ -1899,7 +1642,6 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
                 "{width}x{height}, {images}: the bytes differ on the storage it took"
             ));
         }
-        // A batch shorter than the smallest class is kept at that class's capacity.
         let kept = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
         if (without.calls, without.bytes) != (with.calls + 1, with.bytes + kept) {
             failures.push(format!(
@@ -1924,7 +1666,6 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
 fn a_single_image_byte_tensor_holds_its_exact_length() {
     use llm_multimodal::vision::processors::PixtralProcessor;
 
-    /// More than a call allocates beside its tensor, less than a class adds to a length.
     const BESIDE: usize = 4096;
 
     let _window = window();
@@ -1943,12 +1684,10 @@ fn a_single_image_byte_tensor_holds_its_exact_length() {
         let one = vec![&image; 1];
         let run = || processor.preprocess(&one).expect("preprocess");
         let tensor = pixel_bytes(&run()).len();
-        // Storage of the class a pooled take of the tensor is served from, idle in the pool.
         let class = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
         buffer_pool::recycle(Vec::with_capacity(class));
         let (first, with) = counted(run);
         drop(first);
-        // Nothing idle in the byte pool: the call a host makes on a period, twice in a row.
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let (second, without) = counted(run);
         drop(second);
@@ -1977,9 +1716,6 @@ fn a_single_image_byte_tensor_holds_its_exact_length() {
     );
 }
 
-/// A clip resizes its frames into one buffer: behind a sent request a call of eight
-/// frames allocates less than the floats of two frames, where a buffer a frame would
-/// allocate eight.
 #[test]
 fn a_clip_resizes_its_frames_into_one_buffer() {
     let _window = window();
@@ -2048,12 +1784,6 @@ impl Tokenizer for NoTokenizer {
     }
 }
 
-/// An image whose planned whole target or thumbnail holds more patches than a
-/// tile is refused before the patch reservation and the resize allocate
-/// anything large: on the float path, and on the one-pass wire path in each
-/// float dtype, which answers with the refusal before its pooled wire is
-/// taken. Each call is counted with nothing idle in the pool, so a take ahead
-/// of the refusal would be an allocation the count sees.
 #[test]
 fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
     let _window = window();
@@ -2069,11 +1799,8 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
         .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
         .expect("the lfm2_vl processor");
     let narrow = DynamicImage::ImageRgb8(RgbImage::new(1, 10_000));
-    // Split in 1 x 10 tiles, with a thumbnail of 14,308 patches.
     let long = DynamicImage::ImageRgb8(RgbImage::new(2, 100_000));
     for image in [&narrow, &long] {
-        // Nothing idle in the byte pool or on the float shelf: a buffer another
-        // test left there would serve a take without an allocation to count.
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let (result, count) = counted(|| processor.preprocess(&[image]).map(drop));
         assert!(result.is_err());
@@ -2098,16 +1825,6 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
     }
 }
 
-/// A Nemotron-H Omni image takes its one-pass wire as the one large buffer, in `bfloat16`
-/// and in `float32`, the dtypes it writes in one pass: no float tensor of the patches is
-/// made beside it, for an image on its patch grid (640x480, read from its bytes) and for
-/// one a row shorter, which the resize walk feeds to the wire a strip at a time (a
-/// resize into a whole-image buffer would be a second large one). An image too thin for a patch
-/// grid is refused on the float path and on the one-pass wire path before anything large
-/// is allocated. Each call is counted with nothing idle in the pool, so the wire's take
-/// is an allocation the count sees, as a take ahead of the refusal would be; each image is
-/// measured on a thread of its own, unwarmed, so no float scratch a two-pass writer gave
-/// back to its thread could serve the tensor it takes.
 #[test]
 fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
     use common::counting_alloc::{record, recorded};
@@ -2124,10 +1841,7 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
         }))
     };
-    // On its grid, and a row shorter: the plan takes both to 30x40 patches.
     let images = [rgb(640, 480), rgb(640, 479)];
-    // Too thin for a grid: its rows round to more patches than an image may hold, its
-    // columns then to none.
     let thin = DynamicImage::ImageRgb8(RgbImage::new(1, 300_000));
     let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
     let (result, count) = counted(|| processor.preprocess(&[&thin]).map(drop));
@@ -2135,9 +1849,6 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
     assert_eq!(count.large, 0, "{count:?}");
     for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
         for image in &images {
-            // Nothing idle in the byte pool or on the float shelf: a buffer another test
-            // or the image before left there would serve a take without an allocation
-            // to count.
             let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
             // A thread of its own holds no float scratch, so a float tensor taken beside
             // the wire is an allocation the count sees, not storage an earlier call kept.
@@ -2184,16 +1895,6 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
     }
 }
 
-/// A Nemotron-H Omni image whose planned grid is its own size (640x480, 30x40 patches)
-/// builds no resize weights: on the float path, on the one-pass wire in `bfloat16` and
-/// `float32`, and as the frames of a clip (576x448, 28x36 patches), its call makes fewer
-/// allocations than the same call on an image one row shorter, which the plan takes to the
-/// same grid by a resize that keeps the width. A caller that resized the kept image would
-/// make at least as many (the one-pass wire makes one more). The kept call also asks for
-/// no more than the tensor or wire it hands back and `KEPT_SLACK` bytes: weights built
-/// and dropped, a row window or a strip would each be more. Both calls make one large
-/// buffer, so the resize walk still feeds the tensor or the wire a strip at a time.
-/// Each call runs on a thread of its own with nothing idle in the pool, as the pins above.
 #[test]
 fn a_nemotron_omni_image_on_its_grid_builds_no_resize_weights() {
     let _window = window();
@@ -2208,10 +1909,7 @@ fn a_nemotron_omni_image_on_its_grid_builds_no_resize_weights() {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
         })
     };
-    // What a kept call may ask for beside what it hands back: its shapes and sizes, a
-    // few hundred bytes; the weights of these resizes alone are several times this.
     const KEPT_SLACK: usize = 4 * 1024;
-    // The bytes of the tensor or the wire a call hands back, as the allocator gave them.
     let held = |inputs: &PreprocessedEncoderInputs| match &inputs.encoder_input {
         EncoderInput::F32(patches) => size_of_val(
             patches
@@ -2221,7 +1919,6 @@ fn a_nemotron_omni_image_on_its_grid_builds_no_resize_weights() {
         EncoderInput::Wire { bytes, .. } => bytes.capacity(),
         _ => 0,
     };
-    // A call's count and the bytes it handed back.
     let alone = |work: &(dyn Fn() -> usize + Sync)| {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         std::thread::scope(|scope| {
@@ -2302,13 +1999,6 @@ fn a_nemotron_omni_image_on_its_grid_builds_no_resize_weights() {
     check("clip", alone(&|| clip(&kept)), alone(&|| clip(&shorter)));
 }
 
-/// A Nemotron-H Omni image whose float tensor (the float path) or one-pass wire (in
-/// `bfloat16` and `float32`) the allocator refuses is the request's `ReserveRefused`, as
-/// the error it returns: a reserve taken by an infallible allocation would meet the refusal
-/// in the allocation error handler, which aborts this test binary. The image is 640x480,
-/// 1,200 patches. Each call runs on a thread of its own, with nothing idle in the pool, so
-/// the reserve is an allocation and not a buffer an earlier call kept; the unrefused call
-/// shows the refused size is the call's one request of it.
 #[test]
 fn a_refused_nemotron_omni_tensor_or_wire_is_reserve_refused() {
     use common::counting_alloc::{record, recorded, refuse};
@@ -2360,7 +2050,6 @@ fn a_refused_nemotron_omni_tensor_or_wire_is_reserve_refused() {
             assert_eq!(shape, [1200, 768], "{dtype:?}");
             let (sizes, seen) = recorded();
             assert!(seen <= sizes.len(), "{dtype:?}: {seen} large requests");
-            // The pool serves a wire from the class that holds its bytes.
             let reserve: Vec<_> = sizes
                 .iter()
                 .filter(|&&size| (bytes..2 * bytes).contains(&size))
@@ -2382,9 +2071,6 @@ fn a_refused_nemotron_omni_tensor_or_wire_is_reserve_refused() {
     }
 }
 
-/// One image's planes are taken behind its resize, so the resize's own buffers (its
-/// band rows among them) are gone by then: the thread holds at most two buffers of the
-/// image's scale at once, the resized image and the planes.
 #[test]
 fn one_pixtral_image_takes_its_planes_behind_its_resize() {
     use common::counting_alloc::HELD;
@@ -2410,9 +2096,6 @@ fn one_pixtral_image_takes_its_planes_behind_its_resize() {
     );
 }
 
-/// A glm53_flash plan past the image decoder's limit is refused before any buffer
-/// of the image's scale is taken, by `preprocess` and by the one-pass wire in each
-/// float dtype.
 #[test]
 fn a_glm53_flash_plan_past_the_decoder_limit_is_refused_before_a_buffer_is_taken() {
     let _window = window();
@@ -2429,7 +2112,6 @@ fn a_glm53_flash_plan_past_the_decoder_limit_is_refused_before_a_buffer_is_taken
     };
     let registry = ModelRegistry::new();
     let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
-    // A pixel floor this large plans an ordinary image far past the decoder's limit.
     let budget =
         PreProcessorConfig::from_json(r#"{"min_image_tokens":1000000,"max_image_tokens":2000000}"#)
             .unwrap();
@@ -2460,15 +2142,6 @@ fn a_glm53_flash_plan_past_the_decoder_limit_is_refused_before_a_buffer_is_taken
     }
 }
 
-/// With the glm53_flash band scratch refused (three planes of a 512 x 512 patch, a size
-/// no other request of the call has), the one-pass wire answers `ReserveRefused` naming
-/// the planes, in each float dtype; with the refusal lifted the same call gives the
-/// two-pass bytes. The test owns the process's mode as `Inline`, under which the writer
-/// takes one band on the calling thread, where the refusal applies, whatever the patch
-/// count; the path of several bands reserves its scratch on that thread too, before
-/// dispatch, through the same closure, and is not run here. A scratch taken by an
-/// infallible allocation again would meet the refusal in the allocation error handler,
-/// which aborts this test binary: that is how such a return shows.
 #[test]
 fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
     use common::counting_alloc::{record, recorded, refuse};
@@ -2550,7 +2223,6 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
 /// planes split out before they are converted, raises the count and fails here.
 #[test]
 fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
-    // Only this pin uses the processor: its import is kept inside it.
     use llm_multimodal::vision::processors::LlavaNextProcessor;
 
     let _window = window();
@@ -2592,20 +2264,11 @@ fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
     }
 }
 
-/// The large buffers of [`a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype`]:
-/// the torch rows off x86-64 take one buffer fewer than the banded passes there.
 const LLAVA_NEXT_WIRE_LARGE: Large = Large {
     x86_64: 11,
     other: 10,
 };
 
-/// LLaVA-NeXT's one-pass wire is reserved after the first patch is prepared, on the
-/// `bfloat16` road (the patch formula on x86-64 with AVX2) as on the `float32` one (the
-/// table walk), so that a wire the allocator cannot give is a `ReserveRefused` and not an
-/// aborting allocation of the patch behind it. Samples of 1024 squared resized to 336 and
-/// filled back to 1024 make each patch's buffers large; the two roads' large requests,
-/// counted on a thread of their own with nothing idle in the pool, come in the same order
-/// and differ only in the wire's own size.
 #[test]
 fn a_llava_next_wire_is_reserved_after_its_first_patch_on_each_road() {
     use common::counting_alloc::{record, recorded};
@@ -2683,10 +2346,6 @@ fn a_llava_next_wire_is_reserved_after_its_first_patch_on_each_road() {
     );
 }
 
-/// LLaVA 1.5's one-pass wire of a 640 x 480 image (cropped on the bicubic fast path to
-/// 336 x 336) takes the same large buffers in each float dtype, with no intermediate
-/// 1.3 MiB (`3 * 336 * 336 * 4`) float tensor among them, counted on a thread of its own
-/// with nothing idle in the pool.
 #[test]
 fn a_llava_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
     use common::counting_alloc::{record, recorded};
@@ -2742,17 +2401,11 @@ fn a_llava_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
     }
 }
 
-/// The large buffers of [`a_llava_one_pass_wire_takes_the_same_large_buffers_in_each_dtype`]:
-/// the bicubic crop fast path on x86-64 takes one buffer fewer than the portable resize-then-crop
-/// path off x86-64.
 const LLAVA_WIRE_LARGE: Large = Large {
     x86_64: 3,
     other: 4,
 };
 
-/// LLaVA 1.5's one-pass wire is reserved after the first image is prepared, on both the
-/// `bfloat16` formula road and the `float32` table road, so that a wire the allocator
-/// cannot give is a `ReserveRefused` rather than an abort inside the resize buffers.
 #[test]
 fn a_llava_wire_is_reserved_after_its_first_image_on_each_road() {
     use common::counting_alloc::{record, recorded};
@@ -2811,14 +2464,6 @@ fn a_llava_wire_is_reserved_after_its_first_image_on_each_road() {
     );
 }
 
-/// Mismatched LLaVA 1.5 batches refused before wire reservation take neither the wire
-/// buffer nor any padded trailing image buffer on a cold pool. Passthrough
-/// `[2048 x 2048, 336 x 336]` returns `InvalidShape` with zero large allocations in every
-/// float dtype (no 64 MiB or 128 MiB wire, whereas `preprocess` allocates 48 MiB and
-/// 1.3 MiB tensors). Pad with resize off `[336 x 336, 1 x 6688]` returns `InvalidShape`
-/// and `[336 x 336, 1 x 6700]` returns the decoder-limit `ShapeError`, each with zero
-/// large allocations and total allocated bytes below the strip's own bytes (no 128 MiB
-/// padded square and no 2 MiB or 4 MiB wire).
 #[test]
 fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
     use common::counting_alloc::{record, recorded};
@@ -2866,9 +2511,6 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
     );
 
     let pad_no_resize = LlavaProcessor::new_with_pad().with_preprocessor_config(&config);
-    // Straddle the 512 MiB limit (6688 under, 6700 over) without building a
-    // 640 MiB float tensor for the expected error; keep float-path parity on a
-    // smaller 1x1000 strip.
     let strip_under = DynamicImage::ImageRgb8(RgbImage::new(1, 6688));
     let strip_small = DynamicImage::ImageRgb8(RgbImage::new(1, 1000));
     let strip_over = DynamicImage::ImageRgb8(RgbImage::new(1, 6700));
@@ -2972,12 +2614,6 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
     }
 }
 
-/// When a trailing LLaVA 1.5 image has the same emitted size as the first image but fails
-/// the decoder limit inside the write loop, the reserved wire buffer is freed rather than
-/// leaked or returned to the pool: on a cold pool, `HELD_BYTES` rises by at least the wire
-/// buffer during the call and returns to its baseline afterward on every road the wire
-/// takes: the patch formula (square `bfloat16`), the plane formula or the table
-/// (rectangular `bfloat16`), the packed table (`float16`) and the direct road (`float32`).
 #[test]
 fn a_trailing_llava_refusal_frees_its_reserved_wire() {
     use std::collections::HashMap;
@@ -3068,11 +2704,6 @@ fn a_trailing_llava_refusal_frees_its_reserved_wire() {
     }
 }
 
-/// Small and non-formula LLaVA 1.5 passthrough batches (`8 x 8`, `17 x 17`, and `18 x 18` RGB in
-/// every float dtype, where `18 x 18 = 324` px exceeds `DIRECT_F16_MAX_PIXELS` so `float16`
-/// exercises `fill_u16_table` + `write_u16_planes`) allocate no per-batch 1,536-byte or
-/// 3,072-byte heap wire table: total allocated bytes on a cold pool stay strictly below
-/// `wire_bytes + 1_536`.
 #[test]
 fn small_llava_wires_allocate_no_heap_table() {
     use llm_multimodal::vision::processors::LlavaProcessor;
@@ -3127,10 +2758,6 @@ fn small_llava_wires_allocate_no_heap_table() {
     }
 }
 
-/// Llama 4's gathered `bfloat16` wire on x86-64 AVX2 writes a 336x336 RGB
-/// passthrough tile directly into the output wire buffer without taking a
-/// 338,688-byte `tile_blocks` planar buffer: only 1 large allocation (`wire`)
-/// on a cold pool for `bfloat16` and `float32`, compared to 2 for `float16`.
 #[test]
 fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
     use llm_multimodal::vision::processors::Llama4VisionProcessor;
@@ -3176,9 +2803,6 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
     }
 }
 
-/// Pixtral's one-pass wire writes a 1024x768 RGB image directly into its output
-/// wire buffer without allocating or zero-filling an intermediate 2.36 MB
-/// planar byte buffer: only one large allocation (`wire`) on a cold pool.
 #[test]
 fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
     use llm_multimodal::vision::processors::PixtralProcessor;
@@ -3221,9 +2845,6 @@ fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
     }
 }
 
-/// Small and stack-table Pixtral wires (`8x8` and `17x17` with `patch_size=1`,
-/// plus `32x32` with `patch_size=16`) allocate no 1,536-byte or 3,072-byte heap
-/// wire table in any float dtype.
 #[test]
 fn small_pixtral_wires_allocate_no_heap_table() {
     use llm_multimodal::vision::{preprocessor_config::PatchSize, processors::PixtralProcessor};
@@ -3287,9 +2908,6 @@ fn small_pixtral_wires_allocate_no_heap_table() {
     }
 }
 
-/// Refusing an empty image in the middle or at the end of a same-size Pixtral
-/// batch allocates no large buffer, leaks no bytes, and recycles nothing to
-/// the pool (`after == baseline`).
 #[test]
 fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
     use common::counting_alloc::HELD_BYTES;
@@ -3356,10 +2974,6 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
     }
 }
 
-/// On a single large grayscale image that requires RGB conversion and resizing,
-/// Pixtral's one-pass wire finishes converting and resizing the image before
-/// reserving the output wire buffer, so the RGB copy and the wire are never
-/// live together (`peak < rgb_bytes + wire_bytes`).
 #[test]
 fn pixtral_one_pass_wire_resizes_first_image_before_taking_wire() {
     use common::counting_alloc::HELD_BYTES;
@@ -3372,7 +2986,6 @@ fn pixtral_one_pass_wire_resizes_first_image_before_taking_wire() {
         "the pins count the calling thread alone: this test must own the process's mode"
     );
     let processor = PixtralProcessor::new();
-    // 2048x1536 Luma8 -> 9 MiB RGB copy -> resizes to 1024x768 (4.5 MiB bf16 / 9 MiB f32 wire).
     let gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 1536));
     let rgb_bytes = 2048 * 1536 * 3;
     for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
@@ -3402,11 +3015,6 @@ fn pixtral_one_pass_wire_resizes_first_image_before_taking_wire() {
     }
 }
 
-/// Images below the 256 KiB append threshold whose plane exceeds
-/// `WIRE_STRIP_PIXELS` (8,192 px: e.g. `160x128` in `bfloat16`/`float32` and
-/// `256x160` in `bfloat16`) route through the bounded writer so a cold thread
-/// never allocates more than `3 * 8,192` (24 KiB) of strip scratch alongside
-/// the output wire.
 #[test]
 fn pixtral_append_wire_keeps_thread_scratch_within_24_kib() {
     use llm_multimodal::vision::processors::PixtralProcessor;
@@ -3449,11 +3057,6 @@ fn pixtral_append_wire_keeps_thread_scratch_within_24_kib() {
     }
 }
 
-/// Multi-image batches that convert or resize large sources (`2 x 2048x2048`
-/// grayscale, grayscale behind RGB8, and `2 x 3840x2160` RGB8) never exceed
-/// `main`'s two-pass peak on any target (measuring the two-pass road on the
-/// same target so both x86-64 banded and portable unbanded resize scratch are
-/// covered).
 #[test]
 fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
     use common::counting_alloc::HELD_BYTES;
@@ -3521,8 +3124,6 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
     }
 }
 
-/// Ragged Muse Spark clips must refuse before building shared Lanczos kernels or
-/// resizing frame 0, allocating at most the pooled output buffer on this thread.
 #[test]
 fn muse_spark_ragged_video_refuses_without_building_kernels() {
     let _window = window();
@@ -3551,9 +3152,6 @@ fn muse_spark_ragged_video_refuses_without_building_kernels() {
     ];
     let dyn_frames = [dyn_a, dyn_b];
 
-    // 640x360 resizes under the default video token cap to 448x252
-    // (576 patches x 1,176 B = 677,376 B -> 1 MiB pool class, plus tiny metadata).
-    // Building ClipBicubic::torch_aa_lanczos and resizing frame 0 adds ~980 KiB and ~20+ calls.
     let bound_bytes = buffer_pool::allocation_capacity(576 * 1_176) + 1_024;
 
     let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -3597,7 +3195,6 @@ fn muse_spark_ragged_video_refuses_without_building_kernels() {
     );
 }
 
-/// Default Muse Spark clips reuse at most two frame buffers and picture batches one.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
@@ -3664,7 +3261,6 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
         "4-image batch allocated {batch_allocs} frame-sized buffers, expected at most 1"
     );
 
-    // Confirm resized-frame reservation failure names the resized frame, not patch output.
     let _refuse = common::counting_alloc::refuse(frame_bytes);
     let clip_err = processor
         .preprocess_video_rgb(&rgb_frames, &clip)

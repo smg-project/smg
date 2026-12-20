@@ -1,12 +1,3 @@
-//! Shared encoder-input types for all encoder-backed modalities.
-//!
-//! The primary encoder input is `f32` (normalized) for most processors. Processors that patchify
-//! pixels (the Qwen-VL family) produce the image's own bytes in the model's patch layout plus the
-//! normalization a float destination applies ([`EncoderInput::U8`]). The destination's dtype, or
-//! no normalization for an engine that normalizes on device, is then one pass at serialization
-//! ([`EncoderInput::write_as`]), and a cache of preprocessed inputs holds bytes, a quarter of the
-//! floats, valid for every destination.
-
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -26,14 +17,12 @@ use crate::{
     WireBytes,
 };
 
-/// The dtypes an encoder input is written in for the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderDtype {
     Float32,
     BFloat16,
     Float16,
-    /// The image's own bytes, for an engine that rescales and normalizes on
-    /// device. Only an [`EncoderInput::U8`] can be written this way exactly.
+    /// Only an [`EncoderInput::U8`] can be written this way exactly.
     Uint8,
 }
 
@@ -65,8 +54,6 @@ impl fmt::Display for EncoderDtype {
 impl FromStr for EncoderDtype {
     type Err = String;
 
-    /// The wire names and their common spellings (`fp32`, `bf16`, `half`, ...),
-    /// matched without regard to case and without copying the name.
     fn from_str(dtype: &str) -> Result<Self, Self::Err> {
         const SPELLINGS: [(&str, EncoderDtype); 11] = [
             ("float32", EncoderDtype::Float32),
@@ -90,7 +77,6 @@ impl FromStr for EncoderDtype {
     }
 }
 
-/// Round an `f32` to the nearest `bfloat16` (ties to even), as the bits.
 #[inline]
 pub fn f32_to_bf16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -99,7 +85,6 @@ pub fn f32_to_bf16_bits(value: f32) -> u16 {
     (bits.wrapping_add(rounding_bias) >> 16) as u16
 }
 
-/// Round an `f32` to the nearest `float16` (ties to even), as the bits.
 #[inline]
 pub fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -108,7 +93,6 @@ pub fn f32_to_f16_bits(value: f32) -> u16 {
     let mant = bits & 0x7fffff;
 
     if exp == 0xff {
-        // Infinity or NaN; keep a NaN a NaN.
         return sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 };
     }
     let unbiased = exp - 127;
@@ -119,7 +103,6 @@ pub fn f32_to_f16_bits(value: f32) -> u16 {
         return sign;
     }
     if unbiased < -14 {
-        // Subnormal: shift the implicit one into the mantissa.
         let full = mant | 0x800000;
         let shift = (-14 - unbiased) as u32;
         let shifted = full >> (13 + shift);
@@ -142,27 +125,17 @@ pub fn f32_to_f16_bits(value: f32) -> u16 {
     sign | result as u16
 }
 
-/// The per-channel map from a pixel byte to the normalized value a float destination takes:
-/// `(value * scale - offset[c]) / divisor[c]` in `f32`, the arithmetic of the reference image
-/// processors (the torchvision-backed ones the serving engines run), which fuse rescale and
-/// normalize by scaling the mean and std into byte units, then subtract once and divide once: a
-/// byte maps to the same `f32` as there, and to the same narrower float when the engine casts it.
+/// Maps a pixel byte to `(value * scale - offset[c]) / divisor[c]` in `f32`, the reference image
+/// processors' arithmetic, so a byte maps to the same `f32` as there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PixelNorm {
-    /// Multiplies the byte first: the rescale factor when the bytes are
-    /// rescaled but not normalized, else 1.
     pub scale: f32,
-    /// Subtracted next, per channel: the mean, in byte units when the bytes
-    /// are rescaled as well (`f32(mean) * f32(1 / rescale_factor)`, the
-    /// reference's own rounding, as `pixel_norm` in the Qwen base builds it);
-    /// 0 without normalization.
+    /// The mean, in byte units when the bytes are rescaled as well (`f32(mean) * f32(1 /
+    /// rescale_factor)`, the reference's own rounding); 0 without normalization.
     pub offset: [f32; 3],
-    /// Divides last, per channel: the std in the same units and the same
-    /// rounding as `offset`; 1 without normalization.
     pub divisor: [f32; 3],
-    /// Consecutive elements of one channel within a row of the encoder input: for a patch layout
-    /// `[C, temporal, patch_h, patch_w]` the temporal × patch_h × patch_w product. Channel `c` owns
-    /// elements `[c * channel_block, (c + 1) * channel_block)` of every row.
+    /// Consecutive elements of one channel within a row; channel `c` owns elements `[c *
+    /// channel_block, (c + 1) * channel_block)` of every row.
     pub channel_block: usize,
 }
 
@@ -181,29 +154,21 @@ impl PixelNorm {
     }
 }
 
-/// The primary encoder input, in the form its processor produced it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EncoderInput {
-    /// Normalized floats, the form of most processors.
     F32(ArrayD<f32>),
-    /// The image's own bytes in the model's patch layout (rows of `channel_block × 3` elements per
-    /// channel block), with the normalization a float destination applies.
     U8 {
         patches: ArrayD<u8>,
         norm: PixelNorm,
     },
-    /// The encoder input already in a wire dtype: `shape`'s elements as little-endian `dtype`
-    /// values, written in one pass (patch layout and normalization together) from pixel bytes with
-    /// `norm`, or by a processor's own arithmetic that `norm` approximates, for a destination whose
-    /// dtype was known before preprocessing. A destination of that dtype reads it as it is; a
-    /// narrower float dtype is derived exactly from a `float32` wire; nothing else is.
+    /// A destination of that dtype reads it as it is; a narrower float dtype is derived exactly
+    /// from a `float32` wire; nothing else is.
     Wire {
         bytes: Vec<u8>,
         dtype: EncoderDtype,
         shape: Vec<usize>,
         norm: PixelNorm,
     },
-    /// An immutable view of a cacheable wire allocation.
     SharedWire {
         bytes: Box<WireBytes>,
         dtype: EncoderDtype,
@@ -246,8 +211,6 @@ impl EncoderInput {
         self.len() == 0
     }
 
-    /// A [`Wire`](Self::Wire) whose byte count is checked against its shape
-    /// and dtype, the invariant every reader of the variant relies on.
     pub fn wire(
         bytes: Vec<u8>,
         dtype: EncoderDtype,
@@ -281,7 +244,6 @@ impl EncoderInput {
         self.len() * self.element_size()
     }
 
-    /// The normalization bytes carry; `None` for floats, already normalized.
     pub fn pixel_norm(&self) -> Option<PixelNorm> {
         match self {
             Self::F32(_) => None,
@@ -291,10 +253,6 @@ impl EncoderInput {
         }
     }
 
-    /// The input as normalized `f32`: borrowed when it is one, materialized through the
-    /// normalization table when it is bytes (the values the processors produced when they
-    /// normalized while patchifying), and the wire's own values widened when it is a wire (exact
-    /// for a `float32` wire; a narrower wire holds its rounded values).
     pub fn as_f32(&self) -> Cow<'_, ArrayD<f32>> {
         match self {
             Self::F32(array) => Cow::Borrowed(array),
@@ -344,10 +302,6 @@ impl EncoderInput {
         }
     }
 
-    /// The input as little-endian bytes of `dtype`, consuming it: bytes already in `dtype` move
-    /// out; anything else is written as [`EncoderInputView::try_write_as`] writes it, with its
-    /// errors, and the written-out bytes or patches go back to the buffer pool, a written-out
-    /// float tensor's storage to the thread's scratch pool.
     pub fn into_bytes_as(self, dtype: EncoderDtype) -> Result<Vec<u8>, String> {
         match self {
             Self::Wire {
@@ -372,11 +326,8 @@ impl EncoderInput {
                     Self::U8 { patches, .. } => {
                         buffer_pool::recycle(patches.into_raw_vec_and_offset().0);
                     }
-                    // The processors take float tensors from the thread's scratch pool and give
-                    // back what they consume; the tensor they hand out comes back here, so the next
-                    // image's take on this thread is warm, not a fresh allocation faulted in page
-                    // by page. On a thread that never takes, the pool keeps nothing, so the give
-                    // costs it no residency.
+                    // The tensor goes back to the thread's scratch pool so the next image's take on
+                    // this thread is warm; on a thread that never takes, the pool keeps nothing.
                     Self::F32(array) => scratch::give_f32(array.into_raw_vec_and_offset().0),
                     Self::SharedWire { .. } => {}
                 }
@@ -385,10 +336,6 @@ impl EncoderInput {
         }
     }
 
-    /// Consume this input as wire bytes, preserving immutable cache storage. A float tensor in
-    /// row-major order asked as `float32` leaves as the wire itself on a little-endian target: its
-    /// storage is the payload, where [`into_bytes_as`](Self::into_bytes_as) writes a copy into a
-    /// pooled buffer.
     pub fn into_wire_bytes_as(self, dtype: EncoderDtype) -> Result<WireBytes, String> {
         match self {
             Self::F32(array)
@@ -419,7 +366,6 @@ impl EncoderInput {
         }
     }
 
-    /// Share the wire allocation so independent cache entries can view its rows.
     pub fn share_wire(&mut self, max_capacity: usize) -> bool {
         match self {
             Self::Wire {
@@ -463,7 +409,6 @@ impl EncoderInput {
         }
     }
 
-    /// This input, borrowed: what the per-destination writers take.
     pub fn view(&self) -> EncoderInputView<'_> {
         match self {
             Self::F32(array) => EncoderInputView::F32(array.view()),
@@ -496,18 +441,15 @@ impl EncoderInput {
         }
     }
 
-    /// [`EncoderInputView::write_as`] for the whole input.
     pub fn write_as(&self, dtype: EncoderDtype) -> Vec<u8> {
         self.view().write_as(dtype)
     }
 
-    /// Rows `[start, start + len)` along the first axis, as an owned input.
     #[cfg(test)]
     pub(crate) fn slice_axis0(&self, start: usize, len: usize) -> AnyhowResult<Self> {
         Ok(self.view().slice_axis0(start, len)?.to_owned())
     }
 
-    /// Split a batch along axis zero in order. Shared wires retain their backing.
     pub fn split_axis0(&self, lengths: &[usize]) -> AnyhowResult<Vec<Self>> {
         let input = self.view();
         let mut start = 0;
@@ -575,8 +517,6 @@ impl EncoderInput {
             .context("missing encoder slice")
     }
 
-    /// Stack inputs along the first axis. Bytes stack with bytes of the same
-    /// normalization, floats with floats; the two forms do not mix.
     pub(crate) fn concat(parts: &[&Self]) -> AnyhowResult<Self> {
         let first = parts.first().context("cannot join zero encoder inputs")?;
         match first {
@@ -676,7 +616,6 @@ impl EncoderInput {
         }
     }
 
-    /// The wire representation, borrowed without cloning its shape or storage.
     fn wire_fields(&self) -> Option<(&[u8], EncoderDtype, &[usize], PixelNorm)> {
         match self {
             Self::Wire {
@@ -696,7 +635,6 @@ impl EncoderInput {
     }
 }
 
-/// Copy large byte batches into disjoint output bands on the shared pool.
 fn concat_byte_slices(slices: &[&[u8]], len: usize) -> AnyhowResult<Vec<u8>> {
     let tasks = execution::task_count(len, slices.len(), 1);
     if tasks == 1 {
@@ -728,9 +666,6 @@ fn concat_byte_slices(slices: &[&[u8]], len: usize) -> AnyhowResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// A borrowed [`EncoderInput`]: the whole, or rows of it. Per-destination
-/// materialization lives here so an item sliced out of a batch is written
-/// without first being copied.
 #[derive(Debug, Clone)]
 pub enum EncoderInputView<'a> {
     F32(ArrayViewD<'a, f32>),
@@ -738,7 +673,6 @@ pub enum EncoderInputView<'a> {
         patches: ArrayViewD<'a, u8>,
         norm: PixelNorm,
     },
-    /// Rows of a [`EncoderInput::Wire`]: `shape`'s elements as `dtype` bytes.
     Wire {
         bytes: &'a [u8],
         dtype: EncoderDtype,
@@ -785,7 +719,6 @@ impl<'a> EncoderInputView<'a> {
         }
     }
 
-    /// Rows `[start, start + len)` along the first axis, still borrowed.
     pub fn slice_axis0(&self, start: usize, len: usize) -> AnyhowResult<Self> {
         let rows = self.shape().first().copied().unwrap_or(0);
         anyhow::ensure!(
@@ -806,8 +739,6 @@ impl<'a> EncoderInputView<'a> {
                 shape,
                 norm,
             } => {
-                // A row's bytes are those of the axes after the first: one element for a one-axis
-                // wire, which `row_len` reads as one row. The wire must hold exactly its rows.
                 let row_bytes = shape
                     .iter()
                     .skip(1)
@@ -836,25 +767,15 @@ impl<'a> EncoderInputView<'a> {
         })
     }
 
-    /// The input as little-endian bytes of `dtype`, in row-major order.
-    ///
-    /// Bytes to a float dtype go through the normalization table once;
-    /// floats to a narrower dtype are rounded to nearest even. `Uint8` from
-    /// bytes is the bytes themselves; from floats it is the rounded, clamped
-    /// value, for a caller that knows its floats are whole numbers.
     pub fn write_as(&self, dtype: EncoderDtype) -> Vec<u8> {
         // A wire that cannot be written in the dtype asked for leaves an empty tensor the
-        // destination rejects, not values the reference does not write; request-building paths use
-        // `try_write_as`.
+        // destination rejects; request-building paths use `try_write_as`.
         self.try_write_as(dtype).unwrap_or_else(|message| {
             tracing::error!(%message, "encoder input not written");
             Vec::new()
         })
     }
 
-    /// [`write_as`](Self::write_as) with its error: a wire written in another dtype than its own (a
-    /// `float32` wire narrows to the half widths; no other conversion is exact), or a wire whose
-    /// bytes do not match its shape.
     pub fn try_write_as(&self, dtype: EncoderDtype) -> Result<Vec<u8>, String> {
         // A pooled buffer: `write_into` covers it or writes nothing.
         let mut out = buffer_pool::take(self.len() * dtype.element_size());
@@ -865,9 +786,6 @@ impl<'a> EncoderInputView<'a> {
         Ok(out)
     }
 
-    /// Whether [`write_into`](Self::write_into) can write this input in
-    /// `dtype`, decided before a destination (a shared-memory segment) is
-    /// prepared for it.
     pub fn writable_as(&self, dtype: EncoderDtype) -> Result<(), String> {
         match self {
             Self::Wire { dtype: own, .. }
@@ -883,9 +801,6 @@ impl<'a> EncoderInputView<'a> {
         }
     }
 
-    /// [`write_as`](Self::write_as) into a buffer the caller owns (a
-    /// shared-memory mapping), which must hold exactly `len() *
-    /// dtype.element_size()` bytes.
     pub fn write_into(&self, dtype: EncoderDtype, out: &mut [u8]) -> Result<(), String> {
         let expected = self.len() * dtype.element_size();
         if out.len() != expected {
@@ -911,9 +826,6 @@ impl<'a> EncoderInputView<'a> {
     }
 }
 
-/// A wire's bytes written as `asked`: copied in its own dtype, rounded to a
-/// narrower float from a `float32` wire (the normalized values exactly, so
-/// the halves round as the float path rounds), nothing else.
 fn write_wire(
     bytes: &[u8],
     own: EncoderDtype,
@@ -942,8 +854,6 @@ fn write_wire(
     }
 }
 
-/// A `float32` wire narrowed to a half width, `convert` fixed at compile time
-/// so the conversion inlines into the loop whichever half it is.
 fn narrow_wire(bytes: &[u8], out: &mut [u8], convert: impl Fn(f32) -> u16) -> Result<(), String> {
     if bytes.len() != 2 * out.len() {
         return Err(format!(
@@ -963,9 +873,6 @@ fn narrow_wire(bytes: &[u8], out: &mut [u8], convert: impl Fn(f32) -> u16) -> Re
     Ok(())
 }
 
-/// Pixel bytes in their patch layout (rows of `row` elements) written as
-/// `dtype`: the bytes themselves for `Uint8`, the normalization table's
-/// values for a float dtype.
 fn write_u8(
     patches: &ArrayViewD<'_, u8>,
     norm: &PixelNorm,
@@ -999,8 +906,6 @@ fn write_u8(
     }
 }
 
-/// Normalized floats (rows of `row` elements) written as `dtype` through
-/// [`write_floats`], in bands of rows for the float widths.
 fn write_f32(array: &ArrayViewD<'_, f32>, row: usize, dtype: EncoderDtype, out: &mut [u8]) {
     let standard = array.as_standard_layout();
     let src = standard.as_slice().unwrap_or(&[]);
@@ -1012,11 +917,7 @@ fn write_f32(array: &ArrayViewD<'_, f32>, row: usize, dtype: EncoderDtype, out: 
     }
 }
 
-/// Floats written as `dtype`: raw bytes for `Float32`, nearest-even for half widths, rounded
-/// and clamped for `Uint8`. The dtype matches once outside the loop so the conversion inlines,
-/// except for `BFloat16` runs of [`BF16_WORDS_OUT_OF_LINE`] or more ([`write_bf16_words`]) and
-/// every `Float16` run, which goes to the cold [`write_f16_floats`]. Direct-to-wire processors
-/// call this too so every value matches the two-pass wire encoding.
+/// Direct-to-wire processors call this too so every value matches the two-pass wire encoding.
 pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
     match dtype {
@@ -1035,8 +936,6 @@ thread_local! {
     static F16_SCALAR_TAIL_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Out-of-line cold `float16` float writer: owns the threshold, AVX2+F16C chunk
-/// dispatch, and scalar tail so callers keep their hot `f32`/`bf16` layout.
 #[cold]
 #[inline(never)]
 fn write_f16_floats(dst: &mut [u8], src: &[f32]) {
@@ -1053,20 +952,12 @@ fn write_f16_floats(dst: &mut [u8], src: &[f32]) {
     }
 }
 
-/// The shortest `bfloat16` run [`write_floats`] sends to [`write_bf16_words`]; a shorter run takes
-/// the inline loop, paying no call through the dispatch pointer. From here the out-of-line
-/// function costs no more than the inline loop, by count.
 const BF16_WORDS_OUT_OF_LINE: usize = 32;
 
-/// Shortest `float16` run [`write_f16_floats`] sends through [`write_f16_words`]; every `float16`
-/// run is already out of line there, and shorter runs skip the dispatch call for its scalar loop.
 const F16_WORDS_DISPATCH_MIN: usize = 8;
 
-/// [`f32_to_bf16_bits`] of every float of `src`, in turn, as the two-byte words of `dst`. The
-/// rounding is integer steps on each value alone, which the compiler runs on several values at
-/// once where the target has 256-bit integer vectors: `multiversion` compiles it with and without
-/// AVX2 and selects the clone at the first call. Every call goes through the pointer that choice
-/// sets, so [`write_floats`] hands it only runs of [`BF16_WORDS_OUT_OF_LINE`] values or more.
+/// `multiversion` selects the clone at the first call and every call goes through that pointer, so
+/// [`write_floats`] hands it only runs of [`BF16_WORDS_OUT_OF_LINE`] values or more.
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
@@ -1077,9 +968,8 @@ fn write_bf16_words(dst: &mut [u8], src: &[f32]) {
     }
 }
 
-/// Writes whole 8-float chunks of the floats of `src` that fit in `dst` as `float16` bytes and
-/// returns how many it wrote, never more than `src.len().min(dst.len() / 2)`. Returns `0` when
-/// `avx2` and `f16c` are globally enabled so the caller's scalar loop runs safely.
+/// Returns how many floats it wrote, never more than `src.len().min(dst.len() / 2)`; the caller's
+/// scalar loop writes the rest.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx2",
@@ -1089,10 +979,8 @@ fn write_f16_words(_dst: &mut [u8], _src: &[f32]) -> usize {
     0
 }
 
-/// Writes whole 8-float chunks of the floats of `src` that fit in `dst` as `float16` bytes and
-/// returns how many it wrote, never more than `src.len().min(dst.len() / 2)`. Uses F16C
-/// round-to-nearest-even (`_MM_FROUND_TO_NEAREST_INT`, ignoring MXCSR) and clears NaN payload
-/// bits so every `f32` bit pattern matches [`f32_to_f16_bits`]; returns `0` without F16C.
+/// F16C rounds to nearest even (`_MM_FROUND_TO_NEAREST_INT`, ignoring MXCSR) and NaN payload bits
+/// are cleared so every `f32` bit pattern matches [`f32_to_f16_bits`].
 #[cfg(all(
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
@@ -1108,14 +996,11 @@ fn write_f16_words(dst: &mut [u8], src: &[f32]) -> usize {
     }
 }
 
-/// Returns `0` off x86-64 so the caller's scalar loop converts `src` through [`f32_to_f16_bits`].
 #[cfg(not(target_arch = "x86_64"))]
 fn write_f16_words(_dst: &mut [u8], _src: &[f32]) -> usize {
     0
 }
 
-/// Whether [`write_floats`] runs its runtime AVX2+F16C `float16` kernel on this
-/// target and CPU (`false` when `avx2,f16c` are globally enabled or off x86-64).
 pub(crate) fn f16c_kernel_runs() -> bool {
     #[cfg(all(
         target_arch = "x86_64",
@@ -1143,7 +1028,6 @@ thread_local! {
     static F16C_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Number of `float16` values converted by `write_f16_words_f16c` on this thread.
 #[cfg(test)]
 pub(crate) fn f16c_kernel_values() -> usize {
     #[cfg(all(
@@ -1162,9 +1046,6 @@ pub(crate) fn f16c_kernel_values() -> usize {
     }
 }
 
-/// Vectorized `f32` to `float16` chunk writer matching [`f32_to_f16_bits`] on every `f32`.
-/// Clamps to `src.len().min(dst.len() / 2)` so the returned count never exceeds `dst`, and
-/// masks NaN payload bits `[8:0]` after `vcvtps2ph` so NaNs canonicalize to `sign | 0x7e00`.
 #[cfg(all(
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
@@ -1213,15 +1094,12 @@ fn write_f16_words_f16c(dst: &mut [u8], src: &[f32]) -> usize {
     written
 }
 
-/// `word` of every float of `src`, in turn, as the `N`-byte words of `dst`.
 fn write_words<const N: usize>(dst: &mut [u8], src: &[f32], word: impl Fn(f32) -> [u8; N]) {
     for (d, &v) in dst.as_chunks_mut::<N>().0.iter_mut().zip(src) {
         *d = word(v);
     }
 }
 
-/// A wire's values as `f32`: exact from a `float32` wire, the rounded values
-/// widened from the narrower floats, the normalization applied to bytes.
 fn wire_to_f32(bytes: &[u8], dtype: EncoderDtype, norm: &PixelNorm) -> Vec<f32> {
     match dtype {
         EncoderDtype::Float32 => bytes
@@ -1254,7 +1132,6 @@ fn wire_to_f32(bytes: &[u8], dtype: EncoderDtype, norm: &PixelNorm) -> Vec<f32> 
     }
 }
 
-/// The `f32` a `float16` bit pattern denotes (exact).
 fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits >> 15) << 31;
     let exp = u32::from((bits >> 10) & 0x1f);
@@ -1264,7 +1141,6 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
             if mant == 0 {
                 0
             } else {
-                // Subnormal: normalize the mantissa.
                 let shift = mant.leading_zeros() - 21;
                 let mant = (mant << shift) & 0x3ff;
                 ((113 - shift) << 23) | (mant << 13)
@@ -1276,8 +1152,6 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | value)
 }
 
-/// Elements per row: everything but the first axis (the whole input when it
-/// has one axis).
 fn row_len(shape: &[usize]) -> usize {
     match shape {
         [] => 0,
@@ -1286,9 +1160,6 @@ fn row_len(shape: &[usize]) -> usize {
     }
 }
 
-/// Run `fill(dst_rows, src_rows)` over row bands, concurrently when the
-/// executor allows it: each band is a whole number of rows so a channel
-/// block never straddles two bands.
 fn fill_rows<T: Copy + Send + Sync, S: Copy + Send + Sync>(
     out: &mut [T],
     src: &[S],
@@ -1316,7 +1187,6 @@ fn fill_rows<T: Copy + Send + Sync, S: Copy + Send + Sync>(
     });
 }
 
-/// [`fill_rows`] for a byte output of `width` bytes per element.
 fn fill_rows_bytes<S: Copy + Send + Sync>(
     out: &mut [u8],
     src: &[S],
@@ -1345,37 +1215,26 @@ fn fill_rows_bytes<S: Copy + Send + Sync>(
     });
 }
 
-/// Model-specific auxiliary output values.
 #[derive(Debug, Clone)]
 pub enum ModelSpecificValue {
-    /// A tensor with shape information (data as flat vec, shape as dims)
     Tensor { data: Vec<f32>, shape: Vec<usize> },
 
-    /// A tensor of integers (e.g., aspect_ratio_ids)
     IntTensor { data: Vec<i64>, shape: Vec<usize> },
 
-    /// A tensor of unsigned integers (e.g., image_grid_thw)
     UintTensor { data: Vec<u32>, shape: Vec<usize> },
 
-    /// Simple integer value
     Int(i64),
 
-    /// Simple float value
     Float(f64),
 
-    /// List of integers
     IntVec(Vec<i64>),
 
-    /// List of unsigned integers
     UintVec(Vec<u32>),
 
-    /// List of floats
     FloatVec(Vec<f32>),
 
-    /// List of tuples (e.g., media item sizes)
     TupleVec(Vec<(u32, u32)>),
 
-    /// Boolean flag
     Bool(bool),
 }
 
@@ -1395,7 +1254,6 @@ impl ModelSpecificValue {
         }
     }
 
-    /// Interpret this value as per-item flat sizes.
     pub fn as_flat_sizes(&self) -> AnyhowResult<Vec<usize>> {
         match self {
             Self::IntTensor { data, .. } => data
@@ -1412,7 +1270,6 @@ impl ModelSpecificValue {
         }
     }
 
-    /// Slice item-batched metadata along the first dimension.
     pub fn slice_first_dim(&self, start: usize, len: usize) -> AnyhowResult<Self> {
         match self {
             Self::Tensor { data, shape } => {
@@ -1435,10 +1292,6 @@ impl ModelSpecificValue {
         }
     }
 
-    /// Where the rows `start..start + len` along the first dimension stand in
-    /// the data, with the shape they make: what [`Self::slice_first_dim`]
-    /// copies, read in place, under the same checks. `None` for a value with
-    /// no first dimension, which a slice keeps whole.
     pub fn first_dim_span(&self, start: usize, len: usize) -> AnyhowResult<Option<FirstDimSpan>> {
         let span = match self {
             Self::Tensor { data, shape } => tensor_first_dim_span(data.len(), shape, start, len)?,
@@ -1457,8 +1310,6 @@ impl ModelSpecificValue {
         Ok(Some(span))
     }
 
-    /// Stack per-item values along their first dimension. A scalar has no
-    /// item dimension: it must be the same in every part and is kept once.
     pub(crate) fn concat_first_dim(parts: &[&Self]) -> AnyhowResult<Self> {
         let first = parts.first().context("cannot join zero values")?;
         match first {
@@ -1518,8 +1369,6 @@ impl ModelSpecificValue {
         }
     }
 
-    /// Whether two values carry the same thing. Floats compare by bits so that
-    /// two values that were written from the same source always match.
     fn same_value(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -1562,13 +1411,11 @@ impl ModelSpecificValue {
     }
 }
 
-/// Compare float sequences by bits, so two values written the same way match
-/// and neither NaN nor a signed zero makes them differ by accident.
+/// Compare by bits, so neither NaN nor a signed zero makes two values differ by accident.
 fn same_floats(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
-/// Concatenate tensors along the first dimension; the other dimensions must agree.
 fn concat_tensors<'a, T: Clone + 'a>(
     parts: &[&'a ModelSpecificValue],
     view: impl Fn(&'a ModelSpecificValue) -> Option<(&'a [T], &'a [usize])>,
@@ -1609,14 +1456,9 @@ fn concat_vecs<'a, T: Clone + 'a>(
     Ok(joined)
 }
 
-/// The rows of a value along its first dimension: the range of its data they
-/// hold and the shape they make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirstDimSpan {
-    /// The positions of the rows in the value's flat data.
     pub elements: Range<usize>,
-    /// The shape of the rows: the value's own, with the first dimension cut
-    /// to the rows asked.
     pub shape: Vec<usize>,
 }
 
@@ -1693,27 +1535,18 @@ fn range_1d(values_len: usize, start: usize, len: usize) -> AnyhowResult<Range<u
     Ok(start..end)
 }
 
-/// Preprocessed encoder inputs ready for model consumption.
 #[derive(Debug, Clone)]
 pub struct PreprocessedEncoderInputs {
-    /// Primary encoder input: normalized floats, or pixel bytes with their
-    /// normalization (see [`EncoderInput`]).
     pub encoder_input: EncoderInput,
 
-    /// Number of encoder feature tokens per media item in the batch.
     pub feature_token_counts: Vec<usize>,
 
-    /// Modality-specific item size metadata before preprocessing. The tuple order follows each
-    /// processor/model contract; auxiliary shape tensors that need a fixed order go in
-    /// `model_specific`.
     pub item_sizes: Vec<(u32, u32)>,
 
-    /// Model-specific auxiliary outputs.
     pub model_specific: HashMap<String, ModelSpecificValue>,
 }
 
 impl PreprocessedEncoderInputs {
-    /// Create encoder inputs backed by a tensor of any dimensionality.
     pub fn new(
         encoder_input: impl Into<EncoderInput>,
         feature_token_counts: Vec<usize>,
@@ -1732,17 +1565,14 @@ impl PreprocessedEncoderInputs {
         self
     }
 
-    /// Get the number of media items represented by this preprocessed batch.
     pub fn batch_size(&self) -> usize {
         self.item_sizes.len()
     }
 
-    /// Get total number of encoder feature tokens across all media items.
     pub fn total_feature_tokens(&self) -> usize {
         self.feature_token_counts.iter().sum()
     }
 
-    /// Get the primary encoder input as a flat f32 slice without copying if possible.
     pub fn encoder_input_flat(&self) -> Cow<'_, [f32]> {
         self.encoder_input.flat_f32()
     }
@@ -1751,11 +1581,8 @@ impl PreprocessedEncoderInputs {
         self.encoder_input.shape().to_vec()
     }
 
-    /// Join batches processed one item at a time into the batch a processor would have produced
-    /// from all items at once. The encoder input stacks along its first dimension. For other values
-    /// `layouts` decides: a value the model reads per item is stacked the same way; a value with no
-    /// layout is shared across the whole batch by the backend, so it is kept once and every part
-    /// has to agree on it (stacking it would hand the joined sequence to each item).
+    /// A value with no layout is shared across the batch by the backend, so it is kept once and
+    /// every part has to agree on it.
     pub fn concat(parts: Vec<Self>, layouts: &HashMap<String, FieldLayout>) -> AnyhowResult<Self> {
         anyhow::ensure!(!parts.is_empty(), "cannot join zero batches");
         if parts.len() == 1 {
@@ -1764,9 +1591,6 @@ impl PreprocessedEncoderInputs {
         Self::concat_refs(&parts.iter().collect::<Vec<_>>(), layouts)
     }
 
-    /// Join shared cache outputs directly into the final batch without cloning
-    /// each input first. A single input is cloned once; layouts and validation
-    /// are the same as for the owned batch join.
     pub fn concat_refs(
         parts: &[&Self],
         layouts: &HashMap<String, FieldLayout>,
@@ -1843,7 +1667,6 @@ impl PreprocessedEncoderInputs {
         })
     }
 
-    /// Extract batched tensor keys from explicit field layout declarations.
     pub fn batched_keys(layouts: &HashMap<String, FieldLayout>) -> Vec<String> {
         layouts
             .iter()
@@ -1852,9 +1675,6 @@ impl PreprocessedEncoderInputs {
             .collect()
     }
 
-    /// Extract flat-slicing tensor keys from explicit field layout declarations.
-    ///
-    /// Returns a map of tensor name to sizes tensor name.
     pub fn flat_keys(layouts: &HashMap<String, FieldLayout>) -> HashMap<String, String> {
         layouts
             .iter()
@@ -1872,9 +1692,6 @@ mod tests {
 
     use super::*;
 
-    /// Every `bfloat16` wire value, edge patterns and random bits, at every length up to twice
-    /// `BF16_WORDS_OUT_OF_LINE` and at odd starts, is `f32_to_bf16_bits` of it, as on the inline
-    /// loop.
     #[test]
     fn floats_on_the_bfloat16_wire_take_the_word_of_each_value_alone() {
         let mut values = Vec::new();
@@ -1922,13 +1739,10 @@ mod tests {
         }
     }
 
-    /// Pin `write_floats` on `Float16` against `f32_to_f16_bits` across zeros, subnormals,
-    /// ties-to-even, overflows, infinities, NaN payloads, seeded floats, and every chunk length.
     #[test]
     fn floats_on_the_float16_wire_take_the_word_of_each_value_alone() {
         let mut values = Vec::new();
         for sign in [0_u32, 1 << 31] {
-            // Zeros, subnormal boundaries (2^-25, 2^-24, 3*2^-25), max half, overflow, infs, NaNs.
             for bits in [
                 0x0000_0000_u32,
                 0x32ff_ffff,
@@ -1996,9 +1810,6 @@ mod tests {
                 );
             }
         }
-        // Distinct values at every position across chunk and tail boundaries into dirty `0xA5`
-        // destinations, pinning `write_f16_words`'s returned count and the exact scalar tail
-        // length.
         let distinct: Vec<f32> = (0..40usize)
             .map(|i| (i as f32) * 0.375 - 6.125 + (i as f32) * 0.001953125)
             .collect();
@@ -2035,7 +1846,6 @@ mod tests {
             let want_tail = if has_f16c && len >= 8 { len % 8 } else { len };
             assert_eq!(tail_used, want_tail, "scalar tail count at len={len}");
         }
-        // Zero-row and zero-column tensors stay empty into a dirty destination.
         for shape in [vec![1, 3, 0, 16], vec![1, 3, 16, 0], vec![0, 3, 16, 16]] {
             let input = EncoderInput::F32(ArrayD::zeros(IxDyn(&shape)));
             assert!(input.write_as(EncoderDtype::Float16).is_empty());
@@ -2058,7 +1868,6 @@ mod tests {
         }
     }
 
-    /// Padded and short destinations write every counted value and leave bytes past them untouched.
     #[test]
     fn a_padded_or_short_destination_takes_the_words_that_fit_and_nothing_past_them() {
         let src: Vec<f32> = (0..33usize)
@@ -2069,8 +1878,6 @@ mod tests {
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect();
         let has_f16c = f16c_kernel_runs();
-        // Padded `dst`: 24 values into 64 bytes (and other padded lengths) must write the 8-wide
-        // tail as well as 16-wide chunks and leave every padding byte untouched.
         for (src_len, dst_len) in [
             (8usize, 32usize),
             (16, 48),
@@ -2106,7 +1913,6 @@ mod tests {
                 "{case}: write_f16_floats untouched past src_len"
             );
         }
-        // Short `dst`: never over-report written count or panic; bytes past `done * 2` stay 0xA5.
         for dst_len in [0usize, 1, 14, 15, 16, 17, 20, 31, 32, 33, 47] {
             let src_len = 24usize;
             let usable = src_len.min(dst_len / 2);
@@ -2140,8 +1946,6 @@ mod tests {
         }
     }
 
-    /// A span names the rows a slice copies, with the shape and the error a
-    /// slice has, and none for a value with no first dimension.
     #[test]
     fn a_span_names_the_rows_a_slice_copies() {
         let values = [
@@ -2218,8 +2022,6 @@ mod tests {
         );
     }
 
-    /// Each wire name and common spelling parses in canonical, upper and mixed case and with
-    /// surrounding whitespace; a name outside the table is refused with its trimmed spelling.
     #[test]
     fn an_encoder_dtype_parses_from_each_of_its_spellings_in_any_case() {
         let spellings = [
@@ -2259,9 +2061,6 @@ mod tests {
         );
     }
 
-    /// A float tensor written out as wire bytes returns its storage to the thread's scratch pool,
-    /// so the next float take of that size is the same allocation; the bytes written are the
-    /// view's.
     #[test]
     fn a_float_tensor_written_out_returns_its_storage_to_the_scratch_pool() {
         let len = 3 * 4 * 4;
@@ -2382,7 +2181,6 @@ mod tests {
                 .unwrap();
 
         assert_eq!(joined.encoder_input_shape(), vec![48, 3]);
-        // Rows of the first clip come first, then the second clip's.
         assert_eq!(joined.encoder_input_flat()[16 * 3 - 1], 16.0);
         assert_eq!(joined.encoder_input_flat()[16 * 3], 32.0);
         assert_eq!(joined.feature_token_counts, vec![4, 8]);
@@ -2406,8 +2204,6 @@ mod tests {
         ));
     }
 
-    /// A value the backend shares across the batch is not stacked, or the joined sequence would
-    /// stand for every item; parts that disagree on such a value cannot be joined.
     #[test]
     fn a_value_without_a_layout_is_kept_once_and_must_agree() {
         let mut layouts = video_layouts();
@@ -2428,7 +2224,6 @@ mod tests {
         .is_err());
     }
 
-    /// Repeated borrowed cache entries retain request order and independent output storage.
     #[test]
     fn borrowed_concat_preserves_repeated_entries_and_input_storage() {
         let first = clip(16, 1, 1.0);
@@ -2456,8 +2251,6 @@ mod tests {
         assert!(PreprocessedEncoderInputs::concat_refs(&[], &HashMap::new()).is_err());
     }
 
-    /// A tensor's values in row-major order as little-endian bytes, by no
-    /// writer of the crate.
     fn row_major_le(tensor: &ArrayD<f32>) -> Vec<u8> {
         tensor
             .iter()
@@ -2471,12 +2264,8 @@ mod tests {
         })
     }
 
-    /// Row-major floats asked as `float32` leave as the wire on little-endian targets, starting at
-    /// the tensor's first value even inside larger storage; every target's wire holds a write's
-    /// bytes.
     #[test]
     fn a_row_major_float_tensor_leaves_as_its_float32_wire() {
-        // The tensor's storage is the wire only where its bytes are the wire's.
         let own_wire = cfg!(target_endian = "little");
         let whole = float_tensor((3, 2, 4, 5));
         let tail = whole.clone().slice_move(ndarray::s![1.., .., .., ..]);
@@ -2498,8 +2287,6 @@ mod tests {
         }
     }
 
-    /// What is not its own `float32` wire is written into one: a tensor out of row-major order, and
-    /// a tensor asked in a narrower dtype.
     #[test]
     fn a_float_tensor_that_is_not_its_wire_is_written_into_one() {
         let permuted = float_tensor((2, 3, 4, 5)).permuted_axes([0, 2, 3, 1]);
@@ -2523,7 +2310,6 @@ mod tests {
         wire.recycle();
     }
 
-    /// Adjacent wire slices can rejoin their original allocation, including transport.
     #[test]
     fn adjacent_wire_parts_reuse_the_backing_and_preserve_reordering() {
         let dtype = EncoderDtype::BFloat16;
@@ -2581,20 +2367,16 @@ mod tests {
         );
     }
 
-    /// Every pixel byte of every channel, written to each float wire dtype, equals the reference's
-    /// `(byte * scale - offset[c]) / divisor[c]` in `f32`, rounded like the scalar conversions.
     #[test]
     fn pixel_bytes_write_the_per_element_normalization_for_every_byte_and_channel() {
         let into_bytes = (1.0_f64 / (1.0 / 255.0)) as f32;
         let norms = [
-            // mean 0.5 / std 0.5 with rescale, in byte units
             PixelNorm {
                 scale: 1.0,
                 offset: [0.5_f64 as f32 * into_bytes; 3],
                 divisor: [0.5_f64 as f32 * into_bytes; 3],
                 channel_block: 512,
             },
-            // the CLIP mean / std with rescale, in byte units
             PixelNorm {
                 scale: 1.0,
                 offset: [
@@ -2609,14 +2391,12 @@ mod tests {
                 ],
                 channel_block: 392,
             },
-            // rescale only
             PixelNorm {
                 scale: (1.0_f64 / 255.0) as f32,
                 offset: [0.0; 3],
                 divisor: [1.0; 3],
                 channel_block: 17,
             },
-            // normalize only, blocks shorter than a vector
             PixelNorm {
                 scale: 1.0,
                 offset: [0.5, 0.4, 0.3],
@@ -2626,8 +2406,6 @@ mod tests {
         ];
         for norm in norms {
             let block = norm.channel_block;
-            // 256 rows of three channel blocks: row r holds the byte
-            // (r + 85 c) % 256 in channel c, so each channel sees every byte.
             let bytes: Vec<u8> = (0..256)
                 .flat_map(|r| {
                     (0..3).flat_map(move |c| std::iter::repeat_n(((r + 85 * c) % 256) as u8, block))
@@ -2679,8 +2457,6 @@ mod tests {
         }
     }
 
-    /// Every `float16` bit pattern decodes to its IEEE value: subnormals as `mantissa * 2^-24`,
-    /// normals as `(1024 + mantissa) * 2^(exponent - 25)`, the top exponent as infinities and NaNs.
     #[test]
     fn every_half_float_pattern_decodes_exactly() {
         for bits in 0..=u16::MAX {
@@ -2706,7 +2482,6 @@ mod tests {
         }
     }
 
-    /// Splitting and rejoining byte tensors preserves order and repeats.
     #[test]
     fn byte_batch_slices_join_in_the_requested_order() {
         let norm = PixelNorm {
@@ -2749,8 +2524,6 @@ mod tests {
         }
     }
 
-    /// The constructor checks a wire's bytes against its shape and dtype; a malformed one built by
-    /// hand is refused at the write, not a panic or a silent truncation.
     #[test]
     fn a_wire_is_checked_against_its_shape_and_dtype() {
         let norm = PixelNorm {
@@ -2789,8 +2562,6 @@ mod tests {
         assert!(half.into_bytes_as(EncoderDtype::Float32).is_err());
     }
 
-    /// A wire built from a byte input's own write has its rows sliced and stacked by byte ranges
-    /// and is written as itself without a conversion, or as a narrower float only from `float32`.
     #[test]
     fn a_wire_input_carries_its_bytes_and_slices_by_rows() {
         let norm = PixelNorm {
@@ -2821,7 +2592,6 @@ mod tests {
             assert_eq!(wire.nbytes(), written.len());
             assert_eq!(wire.pixel_norm(), Some(norm));
             assert_eq!(wire.write_as(dtype), written);
-            // rows 2..4 of the wire are the bytes of rows 2..4 of the patches
             let rows = wire.slice_axis0(2, 2).unwrap();
             assert_eq!(rows.shape(), &[2, 12]);
             assert_eq!(
@@ -2832,7 +2602,6 @@ mod tests {
             assert_eq!(stacked.shape(), &[3, 12]);
             assert_eq!(stacked.nbytes(), 3 * 12 * dtype.element_size());
             if dtype == EncoderDtype::Float16 {
-                // the wire's own rounded values, decoded exactly
                 let rounded: Vec<f32> = patches
                     .as_f32()
                     .iter()
@@ -2841,7 +2610,6 @@ mod tests {
                 assert_eq!(wire.as_f32().as_slice().unwrap(), &rounded[..]);
             }
             if dtype == EncoderDtype::Float32 {
-                // the normalized values themselves, so the narrower floats derive exactly
                 assert_eq!(
                     wire.as_f32().as_slice().unwrap(),
                     patches.as_f32().as_slice().unwrap()
@@ -2855,7 +2623,6 @@ mod tests {
                     patches.write_as(EncoderDtype::Float16)
                 );
             } else {
-                // a narrower wire cannot be widened into the reference's float32: nothing is written
                 assert!(wire
                     .view()
                     .write_into(EncoderDtype::Float32, &mut vec![0u8; 72 * 4])
@@ -2882,11 +2649,8 @@ mod tests {
         let second = two.slice_axis0(1, 1).unwrap();
         assert_eq!(second.shape(), &[1]);
         assert_eq!(second.write_as(EncoderDtype::BFloat16), [0x00, 0x40]);
-        // A trailing axis of zero: a row holds no byte.
         let empty = wire(Vec::new(), EncoderDtype::BFloat16, &[2, 0]);
         assert_eq!(empty.slice_axis0(1, 1).unwrap().shape(), &[1, 0]);
-        // Refused: bytes that do not match the shape, and one element of a
-        // byte wire of one axis, whose channel is its place in the buffer.
         let long = wire(vec![0; 9], EncoderDtype::BFloat16, &[2, 2]);
         assert!(long.slice_axis0(0, 1).is_err());
         let pixels = wire(vec![10; 3], EncoderDtype::Uint8, &[3]);
@@ -2911,8 +2675,6 @@ mod buffer_pool_tests {
         }
     }
 
-    /// Patches written out in a float dtype return their buffer to the pool;
-    /// the written bytes are a pooled buffer of their own.
     #[test]
     fn patches_written_out_in_another_dtype_return_their_buffer() {
         static MINE: BufferPool = BufferPool::new();
@@ -2938,7 +2700,6 @@ mod buffer_pool_tests {
         });
     }
 
-    /// A `float32` wire narrowed to a half width returns its buffer to the pool.
     #[test]
     fn a_wire_written_in_a_narrower_dtype_returns_its_buffer() {
         static MINE: BufferPool = BufferPool::new();
@@ -2959,8 +2720,6 @@ mod buffer_pool_tests {
         });
     }
 
-    /// A join that runs as one task takes its buffer from the pool, as the
-    /// banded join does.
     #[test]
     fn a_join_of_one_task_takes_its_buffer_from_the_pool() {
         static MINE: BufferPool = BufferPool::new();

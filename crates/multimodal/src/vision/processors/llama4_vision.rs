@@ -1,25 +1,5 @@
-//! LLaMA 4 Vision (Llama-4-Scout, Llama-4-Maverick) image processor: tile-based, with a canvas
-//! of tiles picked per image.
-//!
-//! | Feature | Default |
-//! |---------|---------|
-//! | Tile size | 336x336 |
-//! | `max_patches` | 16 |
-//! | Normalization | mean and std of 0.5 |
-//! | Interpolation | Bilinear, whatever the config's `resample` |
-//!
-//! # Processing Pipeline
-//!
-//! 1. Pick the best-fit canvas from the supported tile grids.
-//! 2. Resize into it, keeping the aspect ratio, and pad with black (0).
-//! 3. Normalize and split into `(tiles, 3, tile, tile)`.
-//! 4. Behind more than one tile, append a global view of the whole image.
-//!
-//! # Token Count
-//!
-//! For LLaMA 4, tokens = num_tiles * (tile_size / patch_size)² / 4: the
-//! pixel shuffle packs four of a tile's 576 patches into one embedding, so a
-//! tile takes 144 positions in the prompt (the global tile counts as one).
+//! LLaMA 4 Vision image processor: tile-based, with a canvas of tiles picked per image; behind more
+//! than one tile, a global view of the whole image follows the canvas.
 
 use std::{
     borrow::Cow,
@@ -47,35 +27,24 @@ pub(crate) const LLAMA4_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
 
 pub(crate) const LLAMA4_STD: [f64; 3] = [0.5, 0.5, 0.5];
 
-/// Default tile side, in pixels.
 pub(crate) const TILE_SIZE: u32 = 336;
 
-/// Default most tiles in a canvas.
 pub(crate) const DEFAULT_MAX_PATCHES: usize = 16;
 
-/// Patch side of the vision encoder, in pixels.
 pub(crate) const PATCH_SIZE: usize = 14;
 
-/// Embedding positions of one tile at the default tile size, patch size and
-/// pixel shuffle ratio of 0.5: a quarter of the tile's 576 patches.
 pub(crate) const DEFAULT_TOKENS_PER_TILE: usize = (TILE_SIZE as usize / PATCH_SIZE).pow(2) / 4;
 
-/// LLaMA 4 Vision image processor.
 #[derive(Debug, Clone)]
 pub struct Llama4VisionProcessor {
-    /// Tile side in pixels, for height and width.
     tile_size: u32,
-    /// Most tiles in a canvas; the global view is extra.
     max_patches: usize,
-    /// Whether an upscale fills the largest canvas it reaches.
     resize_to_max_canvas: bool,
     /// Embedding positions one tile takes in the prompt: its patches behind
     /// the pixel shuffle. The feature count is counted in them.
     tokens_per_tile: usize,
     mean: [f64; 3],
     std: [f64; 3],
-    /// What `validate` says of a `max_patches` of zero: the config key it
-    /// was read from and, where the value there is no count, that value.
     max_patches_refusal: Cow<'static, str>,
 }
 
@@ -98,13 +67,10 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// The processor of `config`: its typed keys, then the canvas keys it carries in `extra`.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
         Self::from_typed_keys(config).with_canvas_keys(config)
     }
 
-    /// The processor of the keys the config type holds: the tile size, the
-    /// normalization and `max_image_tiles`.
     fn from_typed_keys(config: &PreProcessorConfig) -> Self {
         Self {
             tile_size: config
@@ -136,8 +102,6 @@ impl Llama4VisionProcessor {
         self
     }
 
-    /// Refuse a tile size of zero, which the canvas divides by, and a tile
-    /// count of zero, which leaves no canvas to pick.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         let refusal = if self.tile_size == 0 {
             "size.height must be positive"
@@ -149,8 +113,6 @@ impl Llama4VisionProcessor {
         Err(TransformError::ShapeError(format!("Llama 4 {refusal}")))
     }
 
-    /// Reads the canvas keys of the model's processor where the config sets them: `max_patches`
-    /// (ahead of `max_image_tiles`) and `resize_to_max_canvas`, tested for truth whatever its type.
     /// A `max_patches` that is no count is kept as zero for [`validate`](Self::validate) to refuse
     /// by key and value: a silent default would lay out another canvas than the model's processor.
     fn with_canvas_keys(mut self, config: &PreProcessorConfig) -> Self {
@@ -183,7 +145,6 @@ impl Llama4VisionProcessor {
         factors
     }
 
-    /// Every canvas of 1 to `max_patches` tiles, as (height, width) in pixels.
     fn find_supported_resolutions(&self) -> Vec<(u32, u32)> {
         let mut resolutions = Vec::new();
         let tile = self.tile_size;
@@ -200,7 +161,6 @@ impl Llama4VisionProcessor {
         resolutions
     }
 
-    /// The largest size within `target_size` that keeps the image's aspect ratio.
     fn get_max_res_without_distortion(
         image_size: (u32, u32),
         target_size: (u32, u32),
@@ -222,10 +182,6 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// The supported canvas that needs:
-    /// - the smallest scale of 1 or more if any has one (the largest if `resize_to_max_canvas`),
-    /// - else the smallest downscale,
-    /// - and, among ties, the least area (the least padding).
     fn get_best_fit(&self, image_size: (u32, u32)) -> (u32, u32) {
         let resolutions = self.find_supported_resolutions();
         let (orig_h, orig_w) = image_size;
@@ -280,8 +236,6 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// Where an image of `(width, height)` lands: the size it is resized to
-    /// and its canvas in tiles.
     fn plan(&self, (orig_w, orig_h): (u32, u32)) -> Plan {
         let image_size = (orig_h, orig_w);
         let tile = self.tile_size;
@@ -311,10 +265,8 @@ impl Llama4VisionProcessor {
             .collect()
     }
 
-    /// The reference processor's arithmetic: it rescales by `1 / 255` and
-    /// normalizes in `bfloat16`, one rounded step after another, whatever
-    /// dtype the engine then casts to. Every float this processor emits is
-    /// that table's.
+    /// The reference processor rescales by `1 / 255` and normalizes in `bfloat16`, one rounded step
+    /// after another, whatever dtype the engine then casts to.
     fn steps(&self) -> Bf16Steps {
         Bf16Steps {
             factor: 1.0 / 255.0,
@@ -323,11 +275,8 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// `(byte - 255 * mean) / (255 * std)` in `f32`, the fused order of
-    /// [`transforms::to_tensor_and_normalize`], in the form a wire carries:
-    /// the nearest a `PixelNorm` comes to [`Self::steps`], whose values the
-    /// wire holds (at the default mean and std the two are within half a
-    /// byte step of each other).
+    /// The nearest a `PixelNorm` comes to [`Self::steps`], whose values the wire holds; at the
+    /// default mean and std the two are within half a byte step.
     fn norm(&self) -> PixelNorm {
         let tile = self.tile_size as usize;
         PixelNorm {
@@ -338,9 +287,6 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// The image's RGB bytes at `plan.resized`, its own bytes where it already
-    /// has that size, and the `tile x tile` global view behind more than one
-    /// tile.
     #[inline(always)]
     fn resized_views<'a>(
         &self,
@@ -350,8 +296,6 @@ impl Llama4VisionProcessor {
         let (width, height) = plan.resized;
         let global = (self.tile_size, self.tile_size);
         if image.dimensions() == plan.resized {
-            // An image already at its size is its own bytes, and it has no
-            // empty side: a planned size has none.
             let (_, _, rgb) = transforms::rgb_bytes(image);
             let view = plan.has_global().then(|| {
                 execution::on_caller(|| {
@@ -370,16 +314,12 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// One image's tiles in output order, each channel of a tile handed to
-    /// `run` once as bytes: the canvas tiles, then the global view behind
-    /// more than one tile.
     fn write_image(&self, image: &DynamicImage, plan: &Plan, mut run: impl FnMut(usize, &[u8])) {
         let tile = self.tile_size as usize;
         let (width, height) = plan.resized;
         let (resized, view) = self.resized_views(image, plan);
         let size = (width as usize, height as usize);
         tile_blocks(&resized, size, plan.grid, tile, &mut run);
-        // Owned resized bytes are the pool's: recycle them once tiled.
         if let Cow::Owned(resized) = resized {
             buffer_pool::recycle(resized);
         }
@@ -389,9 +329,7 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// Writes one image's canvas tiles (and global view behind more than one tile) from
-    /// interleaved RGB into `wire` through `write`. `wire` must be exactly
-    /// `plan.tiles() * 3 * block_bytes` bytes long.
+    /// `wire` must be exactly `plan.tiles() * 3 * block_bytes` bytes long.
     #[inline(never)]
     fn write_image_patches(
         &self,
@@ -427,7 +365,6 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// Writes every planned image's tiles into `wire` via [`Self::write_image_patches`].
     #[inline]
     fn write_batch_patches(
         &self,
@@ -452,8 +389,6 @@ impl Llama4VisionProcessor {
         written
     }
 
-    /// The batch's outputs around its tiles, the same for both forms of the
-    /// encoder input.
     fn outputs(
         &self,
         images: &[&DynamicImage],
@@ -488,16 +423,12 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// The feature tokens of an image on a canvas of `aspect_ratio` tiles:
-    /// the embedding positions its prompt expansion takes, the unit of the
-    /// engine's encoder budget.
     pub(crate) fn calculate_num_tokens_for_aspect_ratio(
         &self,
         aspect_ratio: (usize, usize),
     ) -> usize {
         let (h_tiles, w_tiles) = aspect_ratio;
         let num_tiles = h_tiles * w_tiles;
-        // Plus the global view behind more than one tile.
         let total_tiles = if num_tiles > 1 {
             num_tiles + 1
         } else {
@@ -507,32 +438,25 @@ impl Llama4VisionProcessor {
     }
 }
 
-/// Where one image lands in the output.
 #[derive(Debug, Clone, Copy)]
 struct Plan {
     /// Width and height the image is resized to, inside its canvas.
     resized: (u32, u32),
-    /// Rows and columns of tiles of the canvas.
     grid: (usize, usize),
 }
 
 impl Plan {
-    /// Whether the global view follows the canvas: behind more than one tile.
     fn has_global(&self) -> bool {
         self.grid.0 * self.grid.1 > 1
     }
 
-    /// Tiles the image writes: its canvas and the global view.
     fn tiles(&self) -> usize {
         self.grid.0 * self.grid.1 + usize::from(self.has_global())
     }
 }
 
-/// `image`'s RGB bytes resized to each of `targets` as the reference does (torchvision's `uint8`
-/// BILINEAR). The generic resizer is kept for an empty side (no pixel to resample) and for a colour
-/// image of over four megapixels where the width pass runs AVX2 rows and the exact kernel trails it
-/// ([`transforms::bilinear_torch_aa_trails_generic`]); there the bytes are not the reference's.
-/// Runs on the caller's thread: bands on the pool would save wall time but cost CPU time.
+/// Matches torchvision's `uint8` BILINEAR, except for an empty side and a colour image of over four
+/// megapixels where AVX2 rows trail ([`transforms::bilinear_torch_aa_trails_generic`]).
 fn resized_rgb<const N: usize>(image: &DynamicImage, targets: [(u32, u32); N]) -> [Vec<u8>; N] {
     let empty = image.width() == 0 || image.height() == 0;
     if empty || transforms::bilinear_torch_aa_trails_generic(image) {
@@ -546,9 +470,6 @@ fn resized_rgb<const N: usize>(image: &DynamicImage, targets: [(u32, u32); N]) -
     execution::on_caller(|| transforms::resize_bilinear_torch_aa_image(image, targets))
 }
 
-/// The tiles of a `rows` x `columns` canvas in output order, `rgb` at its
-/// top left and black (0) beyond it: `run` takes a tile's channel and that
-/// channel's bytes.
 fn tile_blocks(
     rgb: &[u8],
     (width, height): (usize, usize),
@@ -605,10 +526,8 @@ fn clear_tile_margin(bytes: &mut [u8], tile: usize, inside: usize, filled: usize
     }
 }
 
-/// Whether Python reads a JSON value as true: null, `false`, zero and an
-/// empty string, list or map are not, every other value is. The model's
-/// processor tests `resize_to_max_canvas` so, and a string or a number there
-/// fills the canvas as `true` does.
+/// The model's processor tests `resize_to_max_canvas` by Python truth, so a string or a number
+/// there fills the canvas as `true` does.
 fn python_truth(value: &serde_json::Value) -> bool {
     use serde_json::Value;
     match value {
@@ -621,13 +540,10 @@ fn python_truth(value: &serde_json::Value) -> bool {
     }
 }
 
-/// The request's error for a patch output that cannot be reserved.
 fn refused(reason: impl std::fmt::Display) -> TransformError {
     TransformError::ReserveRefused(format!("cannot reserve Llama 4 patch output: {reason}"))
 }
 
-/// The product of `factors`, the size of a patch output, or the request's
-/// error when `usize` cannot count it.
 fn output_len(factors: &[usize]) -> Result<usize, TransformError> {
     factors
         .iter()
@@ -670,9 +586,6 @@ impl VisionPreProcessor for Llama4VisionProcessor {
         Ok(self.outputs(images, &plans, encoder_input.into()))
     }
 
-    /// The batch written once in `dtype`: the wire's tables are
-    /// [`preprocess`](Self::preprocess)'s own table narrowed, so every float
-    /// dtype is served.
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
@@ -751,7 +664,6 @@ impl VisionPreProcessor for Llama4VisionProcessor {
     }
 
     fn get_processed_size(&self) -> Option<(u32, u32)> {
-        // The size depends on the image.
         None
     }
 }
@@ -935,8 +847,6 @@ mod tests {
         ));
     }
 
-    /// The one-pass wire against the two-pass bytes (`preprocess`, then the write in the wire's
-    /// dtype) in every float dtype, on a canvas with margins, an exact fit and a single tile.
     #[test]
     fn the_wire_equals_the_two_pass_bytes() {
         let processor = Llama4VisionProcessor::new();
@@ -969,12 +879,10 @@ mod tests {
         }
     }
 
-    /// The tile bytes `write_image` hands on for `image` at a tile of 8.
     fn tile_bytes(image: &DynamicImage) -> Vec<u8> {
         tile_bytes_within(image, DEFAULT_MAX_PATCHES)
     }
 
-    /// [`tile_bytes`] on a canvas of at most `max_patches` tiles.
     fn tile_bytes_within(image: &DynamicImage, max_patches: usize) -> Vec<u8> {
         let processor = Llama4VisionProcessor {
             tile_size: 8,
@@ -987,12 +895,6 @@ mod tests {
         bytes
     }
 
-    /// A resized image's tiles hold the reference class's bytes (transformers 5.17, torch 2.13,
-    /// torchvision 0.28: `resize` of the `uint8` image, bilinear, antialiased), on generator bytes
-    /// at a tile of 8: a 6x4 image scaled up to 8x5 in its one tile; a 13x7 and a 7x13 image
-    /// filling two tiles as they are, each global view scaled to 8x8. To make them again: build
-    /// the class with `size={"height": 8, "width": 8}`, call it on the image and read the `uint8`
-    /// tensors it hands `rescale_and_normalize`, the canvas and then the global view.
     #[test]
     fn a_resized_image_holds_the_reference_bytes() {
         let scaled_up: [u8; 192] = [
@@ -1052,11 +954,6 @@ mod tests {
         );
     }
 
-    /// An image larger than every canvas (the arm a large photo takes) is scaled down on both axes
-    /// into more than one tile, its global view the image scaled to one tile: a 37x21 image of
-    /// generator bytes at `max_patches=2` becomes 14x8. The bytes are the reference class's (the
-    /// recipe of [`a_resized_image_holds_the_reference_bytes`]): two tiles, then the global view.
-    /// Pillow's bilinear taps give other bytes for this image, on the canvas and the global view.
     #[test]
     fn an_image_scaled_down_into_two_tiles_holds_the_reference_bytes() {
         let tiles_and_global_view: [u8; 576] = [
@@ -1101,8 +998,6 @@ mod tests {
         );
     }
 
-    /// Alpha is dropped, then the RGB bytes are resampled unweighted, as the reference does.
-    /// A 5x3 RGBA image scales up to 8x4 in its one tile; the bytes are the reference class's.
     #[test]
     fn an_image_with_alpha_is_resized_as_its_rgb_bytes() {
         let scaled_up: [u8; 192] = [
@@ -1124,8 +1019,6 @@ mod tests {
         );
     }
 
-    /// A grey image is written as its RGB conversion: a 6x4 image (scaled up in its one tile), a
-    /// 13x7 image (two tiles as is, 8x8 global view), a 700x600 image (resized on both axes).
     #[test]
     fn a_grey_image_is_written_as_its_rgb_conversion() {
         for (width, height) in [(6, 4), (13, 7), (700, 600)] {
@@ -1140,8 +1033,6 @@ mod tests {
         }
     }
 
-    /// An image with an empty side has no pixel to resample: it keeps the
-    /// generic resizer and writes one black tile.
     #[test]
     fn an_image_with_an_empty_side_writes_a_black_tile() {
         for (width, height) in [(0, 5), (5, 0)] {
@@ -1153,8 +1044,6 @@ mod tests {
         }
     }
 
-    /// `tile_blocks` against the canvas read pixel by pixel: the image's byte inside it, black (0)
-    /// beyond it, no stale byte in a partial tile behind a full one (no pixel byte here is 0).
     #[test]
     fn the_tile_blocks_are_the_canvas_pixel_by_pixel() {
         let (width, height, tile, (rows, columns)) = (7, 7, 3, (3, 4));
@@ -1190,8 +1079,6 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// The block buffer of `tile_blocks` is the pool's and goes back to it, and no byte of it
-    /// reaches `run` unwritten: a debug build hands it out filled with the pool's sentinel.
     #[test]
     fn the_tile_blocks_buffer_goes_back_to_the_pool() {
         static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
@@ -1213,8 +1100,6 @@ mod tests {
         assert_eq!(MINE.held(), 512 << 10);
     }
 
-    /// A resized image's bytes, its global view's and the resizes' band buffer go back to the pool,
-    /// which holds them all once the image is written; a grown band buffer fits no class.
     #[test]
     fn the_resized_bytes_go_back_to_the_pool() {
         static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
@@ -1225,10 +1110,8 @@ mod tests {
         buffer_pool::with_pool(&MINE, || processor.write_image(&image, &plan, |_, _| {}));
         let (width, height) = plan.resized;
         let resized = buffer_pool::allocation_capacity(width as usize * height as usize * 3);
-        // The band buffer (512 KiB of rows and a block's rounding: the 1 MiB class, shared by both
-        // resizes), the view and the tile buffer (338,688 bytes each: the 512 KiB class), the
-        // resized bytes. Off x86-64 the resize rows allocate vectors of their exact length, which
-        // the pool does not keep: the tile buffer alone is its own.
+        // Off x86-64 the resize rows allocate vectors of their exact length, which the pool does
+        // not keep: the tile buffer alone is its own.
         let held = if cfg!(target_arch = "x86_64") {
             (1 << 20) + 2 * (512 << 10) + resized
         } else {
@@ -1237,8 +1120,6 @@ mod tests {
         assert_eq!(MINE.held(), held);
     }
 
-    /// A colour image of over four megapixels holds the bytes of the road its processor's rows
-    /// name: the generic resizer's where the width pass runs AVX2 rows, else the exact kernel's.
     #[test]
     fn a_large_colour_image_takes_the_road_of_its_rows() {
         let (width, height) = (2001, 2000);
@@ -1257,8 +1138,6 @@ mod tests {
         }
     }
 
-    /// A tile too large to allocate, and a batch of them too large for `usize` to count, give an
-    /// error in both forms of the output.
     #[test]
     fn a_patch_output_that_cannot_be_reserved_is_an_error() {
         let processor = Llama4VisionProcessor {
@@ -1288,8 +1167,6 @@ mod tests {
         }
     }
 
-    /// The reference processor's words for byte levels 0 to 255 at the default mean and std, the
-    /// three channels alike: its `bfloat16` tensor. A `float32` reads each word widened.
     const REFERENCE_BF16: [u16; 256] = [
         0xbf80, 0xbf7e, 0xbf7c, 0xbf7a, 0xbf78, 0xbf76, 0xbf74, 0xbf72, 0xbf70, 0xbf6e, 0xbf6c,
         0xbf6a, 0xbf68, 0xbf66, 0xbf64, 0xbf62, 0xbf60, 0xbf5e, 0xbf5c, 0xbf5a, 0xbf58, 0xbf56,
@@ -1317,7 +1194,6 @@ mod tests {
         0x3f7c, 0x3f7e, 0x3f80,
     ];
 
-    /// [`REFERENCE_BF16`] cast to `float16`, which holds every value exactly.
     const REFERENCE_F16: [u16; 256] = [
         0xbc00, 0xbbf0, 0xbbe0, 0xbbd0, 0xbbc0, 0xbbb0, 0xbba0, 0xbb90, 0xbb80, 0xbb70, 0xbb60,
         0xbb50, 0xbb40, 0xbb30, 0xbb20, 0xbb10, 0xbb00, 0xbaf0, 0xbae0, 0xbad0, 0xbac0, 0xbab0,
@@ -1345,11 +1221,8 @@ mod tests {
         0x3be0, 0x3bf0, 0x3c00,
     ];
 
-    /// The side of [`every_level`]'s tile.
     const TILE: usize = 336;
 
-    /// One tile with no resize whose pixels hold every byte level in every
-    /// channel.
     fn every_level() -> DynamicImage {
         DynamicImage::ImageRgb8(image::RgbImage::from_fn(
             TILE as u32,
@@ -1358,13 +1231,10 @@ mod tests {
         ))
     }
 
-    /// The byte level behind element `index` of the `[1, 3, 336, 336]`
-    /// output of [`every_level`].
     fn level(index: usize) -> usize {
         (index % TILE + 85 * (index / (TILE * TILE))) % 256
     }
 
-    /// The bytes of [`every_level`]'s wire in `dtype`.
     fn wire_bytes(dtype: EncoderDtype) -> Vec<u8> {
         let wire = Llama4VisionProcessor::new()
             .preprocess_wire(&[&every_level()], dtype)
@@ -1373,8 +1243,6 @@ mod tests {
         wire.encoder_input.write_as(dtype).to_vec()
     }
 
-    /// The float tensor holds the reference processor's value for every
-    /// byte level.
     #[test]
     fn the_float_tensor_holds_the_reference_values() {
         let floats = Llama4VisionProcessor::new()
@@ -1391,8 +1259,6 @@ mod tests {
         }
     }
 
-    /// The wire of a two-byte float `dtype` holds `reference`'s word for
-    /// every byte level.
     fn two_byte_wire_holds(dtype: EncoderDtype, reference: &[u16; 256]) {
         let bytes = wire_bytes(dtype);
         assert_eq!(bytes.len(), 2 * 3 * TILE * TILE);
@@ -1428,8 +1294,6 @@ mod tests {
         }
     }
 
-    /// Byte levels where the fused formula ([`Llama4VisionProcessor::norm`]) differs from the
-    /// reference: half of the 256 as `bfloat16`, 240 as `float16`, 254 as `float32`.
     #[test]
     fn the_fused_formula_differs_from_the_reference_by_form() {
         use crate::encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits};
@@ -1444,14 +1308,11 @@ mod tests {
         assert_eq!((bf16, f16, f32s), (128, 240, 254));
     }
 
-    /// The processor of a config given as JSON.
     fn processor_of(config: serde_json::Value) -> Llama4VisionProcessor {
         let config = PreProcessorConfig::from_value(config).unwrap();
         Llama4VisionProcessor::from_preprocessor_config(&config)
     }
 
-    /// The normalization takes the mean and std of a set config, each channel
-    /// its own value; a config without them keeps the defaults.
     #[test]
     fn the_normalization_follows_the_config_mean_and_std() {
         let set = processor_of(serde_json::json!({
@@ -1465,13 +1326,9 @@ mod tests {
         assert_eq!((unset.mean, unset.std), (LLAMA4_MEAN, LLAMA4_STD));
     }
 
-    /// Canvas keys are read as the model's processor reads them (canvases and tile counts from a
-    /// run of it): `max_patches` bounds the canvas ahead of `max_image_tiles`;
-    /// `resize_to_max_canvas` fills the largest canvas an upscale reaches.
     #[test]
     fn a_set_config_reads_its_canvas_keys() {
         use serde_json::json;
-        // config, (width, height), canvas (rows, columns), tiles with the global one
         let rows = [
             (json!({}), (337, 336), (1, 2), 3),
             (json!({"max_patches": 1}), (337, 336), (1, 1), 1),
@@ -1505,15 +1362,11 @@ mod tests {
                 "{config} {size:?}"
             );
         }
-        // The upscale stops at one tile unless the canvas is to be filled.
         let resized = |config| processor_of(config).plan((64, 64)).resized;
         assert_eq!(resized(json!({})), (336, 336));
         assert_eq!(resized(json!({"resize_to_max_canvas": true})), (1344, 1344));
     }
 
-    /// `resize_to_max_canvas` is read by Python truth, as the model's processor tests it (canvases
-    /// from a run of it over each value): a string (`"false"` too), a non-zero number and a
-    /// non-empty list fill the canvas; null, zero and an empty string, list or map do not.
     #[test]
     fn resize_to_max_canvas_is_read_by_its_truth() {
         use serde_json::json;
@@ -1545,8 +1398,6 @@ mod tests {
         }
     }
 
-    /// A `max_patches` that is no count, null among them, is refused by key and value, a zero
-    /// under its own name, and the key read before it keeps its words.
     #[test]
     fn a_max_patches_that_is_no_count_is_refused_by_name() {
         use serde_json::json;
@@ -1568,8 +1419,6 @@ mod tests {
         );
     }
 
-    /// The gathered `bfloat16` one-pass wire matches `preprocess` + `write_as` bytes across wire
-    /// dtypes (`u8 -> None`), all 10 `DynamicImage` color types, tile sizes, batches and refusals.
     #[test]
     fn llama4_gathered_wire_matches_two_pass_across_sizes_colors_dtypes_batches_and_refusals() {
         use image::{GrayAlphaImage, ImageBuffer, Luma, LumaA, RgbImage, Rgba};
@@ -1711,8 +1560,6 @@ mod tests {
         assert_eq_two_pass(&refs2, "mixed_batch_2");
         assert_eq_two_pass(&refs10, "mixed_batch_10");
 
-        // Empty batch refusal matches preprocess; single-zero-side (0x5, 5x0)
-        // images first/middle/last match preprocess.
         let exp_empty = processor.preprocess(&[]).expect_err("empty batch refuses");
         for dtype in [
             EncoderDtype::BFloat16,
@@ -1733,12 +1580,8 @@ mod tests {
         assert_eq_two_pass(&[&good, &empty_w], "empty_last");
     }
 
-    /// Pins `clear_tile_margin` directly on sentinel-filled buffers and `tile_blocks`
-    /// across small intra-canvas reuse and isolated dirty pooled 336-px canvases.
     #[test]
     fn every_partial_tile_clears_only_its_margin_on_dirty_buffers() {
-        // Direct unit check on sentinel-filled buffers: deterministic in debug and release
-        // for every `(inside, filled)` in `0..=tile` (including empty tiles and 1-px edges).
         let check_margin = |tile: usize, inside: usize, filled: usize| {
             let block = tile * tile;
             let mut buf = vec![0xA5u8; 3 * block];
@@ -1796,7 +1639,6 @@ mod tests {
                             height: usize,
                             seed_pool: bool| {
             if seed_pool {
-                // Seed the isolated test pool with a dirty 0xA5 336-px tile buffer (>=256 KiB).
                 let mut dirty = buffer_pool::take(3 * tile * tile);
                 dirty.fill(0xA5);
                 buffer_pool::recycle(dirty);
@@ -1836,8 +1678,6 @@ mod tests {
             }
         };
 
-        // Small tiles (<256 KiB pool floor) are unpooled; dirt comes from earlier tiles
-        // in the same 3x3 canvas reusing the tile buffer.
         for tile in [3usize, 16] {
             let side = 3 * tile;
             for width in 0..=side {
@@ -1846,8 +1686,7 @@ mod tests {
                 }
             }
         }
-        // 336-px tiles (338,688 B >= 256 KiB) run under an isolated test pool so
-        // parallel tests cannot steal the seeded 0xA5 buffer.
+        // Runs under an isolated test pool so parallel tests cannot steal the seeded 0xA5 buffer.
         static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         buffer_pool::with_pool(&TEST_POOL, || {
             for (grid, w, h) in [

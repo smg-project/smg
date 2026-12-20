@@ -11,7 +11,6 @@ use bytes::Bytes;
 
 use crate::{buffer_pool, vision::scratch};
 
-/// Wire bytes that can be handed to a transport or viewed by a cache entry.
 #[derive(Clone, Debug)]
 pub struct WireBytes(Storage);
 
@@ -22,9 +21,8 @@ enum Storage {
     Floats(Floats),
 }
 
-/// A float tensor's storage read as its `float32` wire. On a little-endian
-/// target the values in row-major order are the wire byte for byte, so the
-/// tensor itself is the payload and no second buffer holds a copy of it.
+/// On a little-endian target the values in row-major order are the `float32` wire byte for byte, so
+/// the tensor itself is the payload.
 #[derive(Clone, Debug)]
 struct Floats {
     values: Vec<f32>,
@@ -37,9 +35,6 @@ impl AsRef<[u8]> for Floats {
     }
 }
 
-/// The storage ends where a written-out tensor's does: kept by the scratch
-/// pool of a thread that preprocesses, laid on that pool's shelf on any
-/// other.
 impl Drop for Floats {
     fn drop(&mut self) {
         scratch::give_f32(mem::take(&mut self.values));
@@ -94,7 +89,6 @@ impl Deref for WireBytes {
 }
 
 impl WireBytes {
-    /// View the logical bytes, without unused allocation capacity.
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
             Storage::Owned(bytes) => bytes,
@@ -103,7 +97,6 @@ impl WireBytes {
         }
     }
 
-    /// Hand the bytes to an inline transport without copying any form.
     pub fn into_payload(self) -> Bytes {
         match self.0 {
             Storage::Owned(bytes) => buffer_pool::recycled_bytes(bytes),
@@ -112,16 +105,13 @@ impl WireBytes {
         }
     }
 
-    /// Return an owned buffer immediately, or release the shared view or
-    /// the float storage (which ends as its drop ends it).
     pub fn recycle(self) {
         if let Storage::Owned(bytes) = self.0 {
             buffer_pool::recycle(bytes);
         }
     }
 
-    /// Identity and capacity of the full allocation a shared view retains.
-    /// The identity stays valid while at least one view is alive.
+    /// The identity stays valid only while at least one view is alive.
     pub(crate) fn shared_allocation(&self) -> Option<(usize, usize)> {
         let Storage::Shared(bytes) = &self.0 else {
             return None;
@@ -132,8 +122,6 @@ impl WireBytes {
         ))
     }
 
-    /// A float tensor's storage as its `float32` wire: `len` values from
-    /// `start`, in the order the wire carries them.
     pub(crate) fn floats(values: Vec<f32>, start: usize, len: usize) -> Self {
         Self(Storage::Floats(Floats {
             values,

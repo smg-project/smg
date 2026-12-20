@@ -1,6 +1,3 @@
-//! Native Nemotron-3.5-Transcribe waveform inputs. The model owns the mel
-//! frontend; the host only resamples, minimally pads and counts embeddings.
-
 use std::sync::Arc;
 
 use ndarray::Array2;
@@ -17,13 +14,10 @@ use crate::{
 
 pub const NEMOTRON_AUDIO_LENGTH_KEY: &str = "audio_signal_length";
 
-/// Maximum bytes in the dense, right-padded f32 waveform batch (256 MiB).
-/// Checked before resampling or allocating the output tensor. This is a
-/// processor output limit, independent of the decoder's per-clip byte limit;
-/// decoded inputs and one clip's resampling scratch are additional memory.
+/// Limit on the padded output batch (256 MiB), independent of the decoder's per-clip byte limit;
+/// decoded inputs and resampling scratch are additional memory.
 pub const NEMOTRON_MAX_PADDED_AUDIO_BYTES: usize = 256 * 1024 * 1024;
 
-/// A required geometry field is absent, or a supplied value is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NemotronTranscribeConfigError {
     #[error("missing {field}")]
@@ -32,8 +26,6 @@ pub enum NemotronTranscribeConfigError {
     Invalid { field: String, reason: String },
 }
 
-/// Geometry consumed by vLLM's native audio tower, resolved from either its
-/// normalized config or the published NeMo checkpoint's perception config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NemotronTranscribeAudioParams {
     pub sample_rate: usize,
@@ -141,8 +133,7 @@ impl NemotronTranscribeAudioParams {
                 )?,
             )
         };
-        // The published native family consumes 16 kHz mono. Refuse other
-        // towers instead of silently treating an unrelated SpeechLM as this model.
+        // Refuse other rates instead of silently treating an unrelated SpeechLM as this model.
         if sample_rate != 16_000 {
             return Err(invalid(
                 "sample_rate",
@@ -160,8 +151,7 @@ impl NemotronTranscribeAudioParams {
         })
     }
 
-    /// Native `_num_audio_embeddings`: STFT frame floor followed by the
-    /// feature-stacking ceiling. Minimal padding supplies at least one frame.
+    /// Native `_num_audio_embeddings`: STFT frame floor followed by the feature-stacking ceiling.
     pub fn token_count(&self, samples: usize) -> usize {
         (samples.max(self.hop_length) / self.hop_length).div_ceil(self.subsampling_factor)
     }
@@ -183,10 +173,6 @@ impl NemotronTranscribeAudioProcessor {
         &self.params
     }
 
-    /// Batched waveforms right-padded to a common width. The native tower
-    /// slices each row to its true post-minimum-pad `audio_signal_length`.
-    /// Rejects batches exceeding [`NEMOTRON_MAX_PADDED_AUDIO_BYTES`] before
-    /// resampling or allocating their output tensor.
     pub fn preprocess_decoded(
         &self,
         clips: &[DecodedAudio],
@@ -210,9 +196,8 @@ impl NemotronTranscribeAudioProcessor {
         if batch_size == 0 {
             return Err(TransformError::EmptyBatch);
         }
-        // Match the resampler's ceil(input_samples * target_rate / source_rate).
-        // Inspect the entire batch before allocating or resampling any clip:
-        // a short clip beside a long one still consumes a full padded row.
+        // Inspect the entire batch before allocating or resampling: a short clip beside a long one
+        // still consumes a full padded row.
         let mut width = 0;
         for (index, clip) in clips.clone().enumerate() {
             if clip.sample_rate == 0
@@ -239,7 +224,6 @@ impl NemotronTranscribeAudioProcessor {
         let mut counts = reserved_vec(batch_size, "audio token counts")?;
         let mut sizes = reserved_vec(batch_size, "audio item sizes")?;
         for clip in clips {
-            // Borrow native-rate clips; keep at most one resampled clip alive.
             let resampled;
             let waveform = if clip.sample_rate == self.params.sample_rate {
                 &clip.samples
@@ -368,7 +352,6 @@ mod tests {
         ] {
             assert_eq!(params.token_count(samples), expected, "samples={samples}");
         }
-        // Even non-power-of-two FFTs cancel in the native center-pad arithmetic.
         let mut varied = config();
         varied["audio_config"]["preprocessor"]["n_fft"] = json!(400);
         assert_eq!(
