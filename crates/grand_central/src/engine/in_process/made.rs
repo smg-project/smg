@@ -74,7 +74,9 @@ pub(super) struct Made<'r, 'a> {
     pub(super) named_decode: Option<u32>,
 }
 
-/// Packed per-ask flags: bit 0 is `passed`, bit 1 is prefill turnless, bit 2 is decode turnless.
+/// Per-ask admission and turnless flags carried on [`Made`] so nested decisions
+/// (such as a placement started from inside a `HeaderRead` callback) install their
+/// own flags on whichever scratch they borrow instead of inheriting the outer ask's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AskFlags(u8);
 
