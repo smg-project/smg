@@ -5199,9 +5199,9 @@ const OWNED_MAP_LINEAR_MAX: usize = 16;
 
 /// How owned messages wider than [`OWNED_MAP_LINEAR_MAX`] reach the template: [`OwnedMessage`]
 /// skips unread fields but scans keys linearly, while `Value::from_serialize` hashes every field.
-/// Pass `Lazy` for `HuggingFaceTokenizer` and marked `TiktokenTokenizer` `_and_controls`, and
-/// `Hashed` for other `TiktokenTokenizer` entries; message rewrites in `render_with_continuation`
-/// (and `TemplateInputs` on `Renderer::Jinja`, not `Renderer::KimiK25Tools`) switch to `Lazy`.
+/// `HuggingFaceTokenizer` and marked `TiktokenTokenizer` `_and_controls` pass `Lazy`, other
+/// Tiktoken entries `Hashed`, and `Renderer::KimiK25Tools` takes `Hashed` whatever it is passed;
+/// rewrites in `render_with_continuation` (and `TemplateInputs` on `Renderer::Jinja`) set `Lazy`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WideOwnedMessage {
     /// Wrap the message lazily in [`OwnedMessage`].

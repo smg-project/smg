@@ -1221,7 +1221,7 @@ impl TiktokenTokenizer {
                 &self.chat_template,
                 messages,
                 params,
-                // Keep borrowed-equivalent hashed lookup even when marks were stripped.
+                // Kimi K2.5 hashes wide messages regardless of caller `wide` or mark stripping.
                 WideOwnedMessage::Hashed,
             ),
             // This is the layer the checkpoint's own `apply_chat_template` sits
