@@ -1,6 +1,8 @@
 //! The holder of a replica's worker objects: every writer of a row writes through it, and it writes
 //! the registry.
 
+#[cfg(feature = "in-process")]
+use std::any::TypeId;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -36,7 +38,9 @@ use tracing::warn;
 #[cfg(feature = "in-process")]
 use super::found::{left_to_object, lends_images};
 #[cfg(feature = "in-process")]
-use super::members::{EncodeColumns, Members, MembersRing, Stated};
+use super::members::{
+    enter_staged, EncodeColumns, Members, MembersRing, Staged, StagedGuard, Stated,
+};
 #[cfg(feature = "controller")]
 use super::object::KV_ENGINE_ID_LABEL;
 #[cfg(feature = "in-process")]
@@ -112,6 +116,8 @@ struct Laid {
         expect(dead_code, reason = "read by a following gateway's placement")
     )]
     replaced: Option<Weak<dyn Worker>>,
+    #[cfg(feature = "in-process")]
+    stated: Stated,
 }
 
 #[cfg(all(feature = "in-process", feature = "follower"))]
@@ -200,22 +206,23 @@ impl Held {
     }
 
     /// The trees are not notified here: `Self::end` and `Self::tell_a_list_left` do.
-    fn leave(&mut self, id: WorkerId) {
+    fn leave(&mut self, id: WorkerId) -> Option<Laid> {
         // The rank first: it is found by the row's object.
         self.unrank(id);
-        self.replace(id, None);
+        let stood = self.replace(id, None);
         if let Some(tables) = &self.tables {
             tables.forget(id);
         }
+        stood
     }
 
-    fn end(&mut self, id: WorkerId) {
+    fn end(&mut self, id: WorkerId) -> Option<Laid> {
         // The trees first: the address is the standing object's.
         #[cfg(feature = "controller")]
         if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
             sent.left(laid.object.url());
         }
-        self.leave(id);
+        self.leave(id)
     }
 
     #[cfg(feature = "controller")]
@@ -262,7 +269,7 @@ impl Held {
     }
 }
 
-fn place_of(object: &Arc<dyn Worker>) -> usize {
+pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
 }
 
@@ -300,6 +307,10 @@ pub struct Objects<G> {
     reconcile: RwLock<Reconcile>,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
+    /// Held across the registry's write (`StagedGuard`): take it with no `held` or registry lock
+    /// held, and never again on a thread whose guard is alive.
+    #[cfg(feature = "in-process")]
+    staged: Mutex<Staged>,
     /// Behind a lock that is a leaf of the holder's order: held for a read or a write of this list
     /// alone, and under it nothing is taken.
     #[cfg(feature = "in-process")]
@@ -370,6 +381,8 @@ impl<G: Generation> Objects<G> {
             reconcile: RwLock::new(Reconcile::default()),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            staged: Mutex::new(Staged::default()),
             #[cfg(feature = "in-process")]
             rings: Mutex::new(Vec::new()),
         }
@@ -911,7 +924,7 @@ impl<G: Generation> Objects<G> {
             return;
         };
         // The registry first: the entry stands while its event is sent.
-        if self.registry.remove(&held).is_none() {
+        if self.remove_staged(&held).is_none() {
             // The URL is copied out: nothing is taken under the entries' lock.
             let url = {
                 let entries = self.held.read();
@@ -926,7 +939,8 @@ impl<G: Generation> Objects<G> {
                 self.registry.release_reservation(&url);
             }
         }
-        self.held.write().end(id);
+        let stood = self.held.write().end(id);
+        self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
     }
 
     fn restate(&self, row: &WorkerRow) {
@@ -936,9 +950,9 @@ impl<G: Generation> Objects<G> {
         let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
             return;
         };
-        let remainder = Arc::new(RowRemainder::of(row));
+        // Only a row that stands is restated: `..standing` keeps the `stated` its facts gave.
         let laid = Laid {
-            remainder,
+            remainder: Arc::new(RowRemainder::of(row)),
             ..standing
         };
         held.replace(row.id, Some((id, laid)));
@@ -1064,10 +1078,13 @@ impl<G: Generation> Objects<G> {
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
                 handed = true;
-                let mut held = self.held.write();
-                #[cfg(feature = "controller")]
-                held.tell_a_list_left(other.row, &object, &row.facts);
-                held.leave(other.row);
+                let stood = {
+                    let mut held = self.held.write();
+                    #[cfg(feature = "controller")]
+                    held.tell_a_list_left(other.row, &object, &row.facts);
+                    held.leave(other.row)
+                };
+                self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
             }
         }
         if !self.dials_row(row.facts.reachable_from) {
@@ -1086,15 +1103,19 @@ impl<G: Generation> Objects<G> {
                 .cloned()
         };
         let since = since.unwrap_or_else(|| Arc::new(Since::new(object.status(), Instant::now())));
+        let remainder = Arc::new(beside);
+        #[cfg(feature = "in-process")]
+        let stated = self.stated_of(&remainder, object.as_ref());
         let laid = Laid {
-            remainder: Arc::new(beside),
+            remainder,
             object: Arc::clone(&object),
             count: host_count::of(&object),
             since,
             replaced: replaced.clone(),
+            #[cfg(feature = "in-process")]
+            stated,
         };
-        // An object another writer left under the id has no entry: the registry is asked for it
-        // ahead of the entries' lock.
+        // The registry is asked for it ahead of the entries' lock.
         let left = if self.standing(&id).is_some() {
             None
         } else {
@@ -1113,6 +1134,8 @@ impl<G: Generation> Objects<G> {
                 count: Arc::clone(count.or(left.as_ref()).unwrap_or(&laid.count)),
                 since: Arc::clone(&laid.since),
                 replaced,
+                #[cfg(feature = "in-process")]
+                stated: laid.stated,
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
@@ -1135,6 +1158,11 @@ impl<G: Generation> Objects<G> {
             self.registry
                 .apply_if_revision(&id, previous.revision(), carry);
         }
+        #[cfg(feature = "in-process")]
+        let _staged = self.enter_staged(
+            standing.as_ref().map(|old| place_of(&old.object)),
+            Some((&object, stated)),
+        );
         let laid_over = Arc::clone(&object);
         if old == OldLife::HandsOnAnew {
             self.registry
@@ -1144,6 +1172,8 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.register_or_replace(laid_over);
         }
+        #[cfg(feature = "in-process")]
+        drop(_staged);
         self.date_status(&id, object.revision(), Since::follow);
         if standing.is_some() || left.is_some() {
             self.held.write().replace(row.id, Some((id, laid)));
@@ -1153,15 +1183,20 @@ impl<G: Generation> Objects<G> {
     fn put_alone(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {
         self.end(row.id);
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
-        if self.registry.remove(&id).is_some() {
+        if self.remove_staged(&id).is_some() {
             id = self.registry.reserve_id_for_url(&row.facts.key);
         }
+        let remainder = Arc::new(beside);
+        #[cfg(feature = "in-process")]
+        let stated = self.stated_of(&remainder, object.as_ref());
         let laid = Laid {
-            remainder: Arc::new(beside),
+            remainder,
             count: host_count::of(&object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
             replaced: None,
+            #[cfg(feature = "in-process")]
+            stated,
         };
         self.held.write().replace(row.id, Some((id, laid)));
     }
@@ -1281,6 +1316,30 @@ impl Objects<Members> {
     pub fn unstated(&self) -> u64 {
         self.unstated.load(Relaxed)
     }
+}
+
+#[cfg(feature = "in-process")]
+impl<G: Generation> Objects<G> {
+    pub(super) fn stated_of(&self, row: &RowRemainder, worker: &dyn Worker) -> Stated {
+        let reach = Reach::of(row);
+        if TypeId::of::<G>() != TypeId::of::<Members>() {
+            return Stated {
+                facts: FixedFacts::default(),
+                reach,
+            };
+        }
+        let vision = lends_images(
+            *worker.worker_type(),
+            worker.metadata().spec.runtime_type,
+            row.vision,
+        );
+        let facts = FixedFacts {
+            vision,
+            id: Some(row.standing.row),
+            demands: self.demands_of(row, worker),
+        };
+        Stated { facts, reach }
+    }
 
     fn demands_of(&self, row: &RowRemainder, worker: &dyn Worker) -> DemandFacts {
         let stated = row.demand_facts;
@@ -1309,30 +1368,55 @@ impl Objects<Members> {
     }
 
     fn fixed_facts(&self, members: &[Arc<dyn Worker>]) -> Box<[Option<Stated>]> {
-        // The registry's ids first: the entry's lock is not held across a read of the registry.
-        let id_of = |member: &Arc<dyn Worker>| self.registry.get_id_by_url(member.url());
-        let ids: Vec<Option<ObjectId>> = members.iter().map(id_of).collect();
+        #[cfg(test)]
+        FIXED_FACTS_CALLS.with(|calls| calls.set(calls.get() + 1));
         let held = self.held.read();
-        let stated = members.iter().zip(ids).map(|(member, id)| {
-            let laid = id.and_then(|id| held.rows.get(&id));
-            let laid = laid.filter(|laid| Arc::ptr_eq(&laid.object, member));
-            if laid.is_none() {
-                self.unstated.fetch_add(1, Relaxed);
-            }
-            laid.map(|laid| Stated {
-                facts: FixedFacts {
-                    vision: lends_images(
-                        *member.worker_type(),
-                        member.metadata().spec.runtime_type,
-                        laid.remainder.vision,
-                    ),
-                    id: Some(laid.remainder.standing.row),
-                    demands: self.demands_of(&laid.remainder, member.as_ref()),
-                },
-                reach: Reach::of(&laid.remainder),
+        members
+            .iter()
+            .map(|member| {
+                let stated = held
+                    .by_object
+                    .get(&place_of(member))
+                    .and_then(|row| held.objects.get(row))
+                    .filter(|(_, laid)| Arc::ptr_eq(&laid.object, member))
+                    .map(|(_, laid)| laid.stated);
+                if stated.is_none() {
+                    self.unstated.fetch_add(1, Relaxed);
+                }
+                stated
             })
-        });
-        stated.collect()
+            .collect()
+    }
+}
+
+impl<G: Generation> Objects<G> {
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(clippy::unused_self, reason = "staged map requires in-process")
+    )]
+    pub(super) fn unstage(&self, ptr: Option<usize>) {
+        #[cfg(feature = "in-process")]
+        if let Some(ptr) = ptr.filter(|_| TypeId::of::<G>() == TypeId::of::<Members>()) {
+            self.staged.lock().by_object.remove(&ptr);
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = ptr;
+    }
+
+    fn remove_staged(&self, id: &ObjectId) -> Option<Arc<dyn Worker>> {
+        #[cfg(feature = "in-process")]
+        let _staged = self.enter_staged(None, None);
+        self.registry.remove(id)
+    }
+
+    #[cfg(feature = "in-process")]
+    fn enter_staged(
+        &self,
+        remove: Option<usize>,
+        insert: Option<(&Arc<dyn Worker>, Stated)>,
+    ) -> Option<StagedGuard<'_>> {
+        (TypeId::of::<G>() == TypeId::of::<Members>())
+            .then(|| enter_staged(&self.staged, &self.unstated, remove, insert))
     }
 }
 
@@ -1452,6 +1536,25 @@ pub(crate) fn take_row_lent_reads() -> usize {
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn take_remainders_calls() -> usize {
     REMAINDERS_CALLS.with(|calls| calls.replace(0))
+}
+
+#[cfg(all(test, feature = "in-process"))]
+thread_local! {
+    static FIXED_FACTS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(all(test, feature = "in-process"))]
+pub(super) fn take_fixed_facts_calls() -> usize {
+    FIXED_FACTS_CALLS.with(|calls| calls.replace(0))
+}
+#[cfg(all(test, feature = "in-process"))]
+impl<G> Objects<G> {
+    pub(super) fn lock_held_for_test(&self) -> impl Drop + '_ {
+        self.held.write()
+    }
+
+    pub(super) fn staged_len(&self) -> usize {
+        self.staged.lock().by_object.len()
+    }
 }
 
 #[cfg(test)]

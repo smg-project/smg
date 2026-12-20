@@ -18,6 +18,10 @@ path = "src/main.rs"
 name = "replay"
 path = "src/bin/replay.rs"
 
+[[bin]]
+name = "fidelity"
+path = "src/bin/fidelity.rs"
+
 # The stress client of scripts/bench/grpc_stress (chat, tools, responses,
 # image traffic against the gateway, at a fixed rate or in a closed loop).
 [[bin]]

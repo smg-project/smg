@@ -1,5 +1,5 @@
-//! MiniMax's stream-QoS contract bounds each SSE event's delta (almost none under five or over two
-//! hundred characters), so a chat stream is re-sliced on its way out.
+//! M3 limits the proportion of tiny packets. M3.1-Flash allows any number alongside at least
+//! one 5–200 character packet and no larger ones in each measured distribution.
 
 use std::time::Duration;
 
