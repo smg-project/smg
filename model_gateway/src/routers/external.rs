@@ -36,8 +36,20 @@ use crate::{
     middleware::TenantRequestMeta,
     observability::metrics::{bool_to_static_str, metrics_labels, Metrics},
     rate_limit::RateLimitManager,
-    routers::common::snapshot::WorkerRegistry,
+    routers::common::snapshot::{ModelWorkerSnapshot, WorkerRegistry},
 };
+
+tokio::task_local! {
+    static PINNED_FLEET: (usize, Arc<ModelWorkerSnapshot>);
+}
+
+fn pinned_fleet_for(registry: &Arc<WorkerRegistry>) -> Option<Arc<ModelWorkerSnapshot>> {
+    let addr = Arc::as_ptr(registry).addr();
+    PINNED_FLEET
+        .try_with(|(reg, snap)| (*reg == addr).then(|| Arc::clone(snap)))
+        .ok()
+        .flatten()
+}
 
 /// A gateway worker as an external router sees it.
 pub struct GatewayWorker(Arc<dyn Worker>);
@@ -189,6 +201,7 @@ impl WorkerSource for GatewayWorkers {
         req: &SelectWorkerRequest<'_>,
     ) -> Result<Arc<dyn ExternalWorker>, Response> {
         WorkerSelector::new(&self.registry)
+            .with_fleet(pinned_fleet_for(&self.registry))
             .select_worker(req)
             .await
             .map(GatewayWorker::handle)
@@ -284,9 +297,9 @@ impl ExternalRouterAdapter {
         // Resolve once here so the reservation is keyed by the canonical model ID, which the
         // limiter's per-model rules match; the provider router and a refusal's count get the
         // requested name.
+        let fleet = self.worker_registry.fleet_snapshot();
         let requested_model = model_id;
-        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
-        let model_id = canonical_model.as_deref().unwrap_or(model_id);
+        let model_id = fleet.resolve_model_alias(model_id).unwrap_or(model_id);
         let (reservation, denial) = tenant_rate_limit::reserve(
             tenant_rate_limit::estimate(
                 self.rate_limit_manager.as_deref(),
@@ -302,7 +315,14 @@ impl ExternalRouterAdapter {
                 self.record_denied(requested_model, route, is_stream, &denied);
                 denied
             }
-            None => dispatch(request).await,
+            None => {
+                let pinned = (
+                    Arc::as_ptr(&self.worker_registry).addr(),
+                    Arc::clone(fleet.generation()),
+                );
+                drop(fleet);
+                PINNED_FLEET.scope(pinned, dispatch(request)).await
+            }
         };
         // A buffered answer is the provider's body, held whole already (the
         // router read it without a bound), so the re-read is unbounded.

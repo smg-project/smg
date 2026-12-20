@@ -2112,3 +2112,230 @@ fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flig
     let g_after = registry.external_readiness_generation(scope);
     assert!(g_after > g0);
 }
+
+#[test]
+fn non_batch_register_and_replace_publish_fleet_and_alias_atomically() {
+    use std::{thread, time::Duration};
+
+    type FleetPause = (usize, mpsc::Sender<()>, mpsc::Receiver<()>);
+    thread_local! {
+        static PAUSE_FLEET: RefCell<Option<FleetPause>> = const { RefCell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PausingFleet(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PausingFleet {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            let pause = PAUSE_FLEET.with_borrow_mut(|slot| {
+                slot.take_if(|(expected_len, _, _)| members.len() == *expected_len)
+            });
+            if let Some((_, reached, resume)) = pause {
+                let _ = reached.send(());
+                let _ = resume.recv_timeout(Duration::from_secs(10));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make_ext = |url: &str, model: &str, alias: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            crate::test_support::BasicWorkerBuilder::new(url)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new(model).with_alias(alias))
+                .build(),
+        )
+    };
+
+    let registry = WorkerRegistry::<PausingFleet>::new();
+    registry
+        .register(ready_worker("http://anchor:8000", "anchor"))
+        .expect("register anchor");
+
+    let registry_ref = &registry;
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let (ext_id, during_register) = thread::scope(|scope| {
+        let observer = scope.spawn(move || {
+            reached_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("register reaches fleet G::of");
+            let observed = (
+                registry_ref.global_generation().members().len(),
+                registry_ref.resolve_model_alias("x"),
+            );
+            resume_tx.send(()).expect("resume register");
+            observed
+        });
+        PAUSE_FLEET.set(Some((2, reached_tx, resume_rx)));
+        let id = registry
+            .register(make_ext("https://ext-a.example.com", "A", "x"))
+            .expect("register ext_a");
+        (id, observer.join().expect("observer finished"))
+    });
+
+    assert_eq!(during_register.0, 1);
+    assert_eq!(
+        during_register.1, None,
+        "alias x must not be visible before its worker swaps into the fleet"
+    );
+    assert_eq!(registry.global_generation().members().len(), 2);
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("A"));
+
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let during_replace = thread::scope(|scope| {
+        let observer = scope.spawn(move || {
+            reached_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("replace reaches fleet G::of");
+            let snap = registry_ref.fleet_snapshot();
+            let observed = (
+                snap.resolve_model_alias("x").map(str::to_owned),
+                snap.resolve_model_alias("y").map(str::to_owned),
+                registry_ref.resolve_model_alias("y"),
+            );
+            resume_tx.send(()).expect("resume replace");
+            observed
+        });
+        PAUSE_FLEET.set(Some((2, reached_tx, resume_rx)));
+        assert!(registry.replace(&ext_id, make_ext("https://ext-a.example.com", "B", "y")));
+        observer.join().expect("observer finished")
+    });
+
+    assert_eq!(
+        during_replace.0.as_deref(),
+        Some("A"),
+        "fleet snapshot must keep old alias x until the replacement swaps into the fleet"
+    );
+    assert_eq!(
+        during_replace.1, None,
+        "fleet snapshot must not expose new alias y before the replacement swaps"
+    );
+    assert_eq!(
+        during_replace.2, None,
+        "new alias y must not be visible before the replacement swaps into the fleet"
+    );
+    let after_replace = registry.fleet_snapshot();
+    assert_eq!(after_replace.resolve_model_alias("x"), None);
+    assert_eq!(after_replace.resolve_model_alias("y"), Some("B"));
+    assert_eq!(registry.resolve_model_alias("x"), None);
+    assert_eq!(registry.resolve_model_alias("y").as_deref(), Some("B"));
+}
+
+#[test]
+fn batch_publish_never_exposes_worker_before_its_aliases() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+    };
+
+    use crate::test_support::Members;
+
+    const ROUNDS: usize = 64;
+    const ALIASES_PER_WORKER: usize = 64;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let anchor_id = registry
+        .register(ready_worker("http://anchor:8000", "anchor"))
+        .expect("register anchor");
+    let done = AtomicBool::new(false);
+
+    let torn = thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut seen = [false; ROUNDS];
+            while !done.load(Ordering::Acquire) {
+                let fleet = registry.global_generation();
+                for member in fleet.members().iter() {
+                    let Some(idx_str) = member.url().strip_prefix("https://ext-") else {
+                        continue;
+                    };
+                    let Ok(idx) = idx_str.parse::<usize>() else {
+                        continue;
+                    };
+                    if seen[idx] {
+                        continue;
+                    }
+                    seen[idx] = true;
+                    let last_alias = format!("x-{idx}-{}", ALIASES_PER_WORKER - 1);
+                    if registry.resolve_model_alias(&last_alias).as_deref()
+                        != Some(format!("A-{idx}").as_str())
+                    {
+                        return Some((idx, last_alias));
+                    }
+                }
+            }
+            None
+        });
+
+        for round in 0..ROUNDS {
+            let mut card = ModelCard::new(format!("A-{round}"));
+            for a in 0..ALIASES_PER_WORKER {
+                card = card.with_alias(format!("x-{round}-{a}"));
+            }
+            let worker: Arc<dyn Worker> = Arc::new(
+                crate::test_support::BasicWorkerBuilder::new(format!("https://ext-{round}"))
+                    .runtime_type(RuntimeType::External)
+                    .model(card)
+                    .build(),
+            );
+            registry.batch_membership(2, || {
+                registry.register(worker).expect("register batched ext");
+                if round % 2 == 1 {
+                    assert!(
+                        registry.replace(&anchor_id, ready_worker("http://anchor:8000", "anchor"))
+                    );
+                }
+            });
+        }
+        done.store(true, Ordering::Release);
+        reader.join().expect("reader finished")
+    });
+
+    assert_eq!(
+        torn, None,
+        "fleet snapshot exposed a batched external worker before its aliases were visible"
+    );
+}
+
+#[test]
+fn fleet_snapshot_keeps_members_and_aliases_consistent_across_mid_batch_shadowing() {
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    registry.register(ext_a).expect("register ext_a");
+
+    let before = registry.fleet_snapshot();
+    assert_eq!(before.generation().members().len(), 1);
+    assert_eq!(before.resolve_model_alias("x"), Some("A"));
+
+    registry.batch_membership(2, || {
+        let canonical_x: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("https://ext-x.example.com")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("x"))
+                .build(),
+        );
+        registry.register(canonical_x).expect("register x");
+
+        let mid = registry.fleet_snapshot();
+        assert_eq!(mid.generation().members().len(), 1);
+        assert_eq!(mid.resolve_model_alias("x"), Some("A"));
+        assert_eq!(registry.resolve_model_alias("x"), None);
+    });
+
+    let after = registry.fleet_snapshot();
+    assert_eq!(after.generation().members().len(), 2);
+    assert_eq!(after.resolve_model_alias("x"), None);
+    assert_eq!(before.resolve_model_alias("x"), Some("A"));
+}
