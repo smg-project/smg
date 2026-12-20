@@ -63,7 +63,7 @@ impl Admitted {
         if due(self.valid_through.load(Acquire)) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
-                return self.restated(&mut kept, Update::Refresh, clock, now);
+                return self.restated(&mut kept, Update::Refresh, None, clock, now);
             }
         }
         false
