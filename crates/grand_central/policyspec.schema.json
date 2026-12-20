@@ -1767,7 +1767,7 @@
           "$ref": "#/$defs/AdmissionMode"
         },
         "tenants": {
-          "description": "Named tenants' own amounts, by tenant id: an entry's amount where it\nstates one, and the limit's own where it states none. Each id is\nlisted under the document's `tenants`. None under `shared: true`.",
+          "description": "Named tenants' own amounts, by tenant id: an entry's amount where it\nstates one, and the limit's own where it states none. An entry states\nonly amounts that the limit states. Each id is listed under the\ndocument's `tenants`. None under `shared: true`.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/TenantRateLimit"
@@ -1837,7 +1837,7 @@
       ]
     },
     "TenantRateLimit": {
-      "description": "One entry of a rate limit's `tenants`: a named tenant's own amounts for\na minute, each as the limit's amount of that name, from 1 to 4294967295.\nThe limit's amount stands where the entry states none.",
+      "description": "One entry of a rate limit's `tenants`: a named tenant's own amounts for\na minute, each as the limit's amount of that name, from 1 to 4294967295.\nAn entry states only amounts that the limit states; the limit's amount\nstands where the entry states none.",
       "type": "object",
       "properties": {
         "requests_per_minute": {

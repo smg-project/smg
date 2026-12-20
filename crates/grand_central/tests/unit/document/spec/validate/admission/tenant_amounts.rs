@@ -6,11 +6,8 @@ use serde_json::json;
 use super::*;
 use crate::document::{TenantRateLimit, TenantSpec};
 
-/// The path of the map under the one rate limit that [`naming`] writes.
 const OF_LIMIT: &str = "admissions.held.rate_limits[0].tenants";
 
-/// A document whose one binding names the admission `held`, written as `admission`, and whose
-/// `tenants` lists each id of `listed`.
 fn listed_under(admission: Value, listed: &[&str]) -> PolicySpec {
     let mut document = holding(admission);
     let entries = listed
@@ -20,12 +17,10 @@ fn listed_under(admission: Value, listed: &[&str]) -> PolicySpec {
     document
 }
 
-/// [`listed_under`] an admission of the one rate limit `limit`.
 fn naming(limit: Value, listed: &[&str]) -> PolicySpec {
     listed_under(json!({ "rate_limits": [limit] }), listed)
 }
 
-/// A limit of 60 requests a minute for each tenant, with `tenants` written as `entries`.
 fn of_sixty(entries: Value) -> Value {
     json!({ "requests_per_minute": 60, "tenants": entries })
 }
@@ -34,8 +29,6 @@ fn stating() -> StageRegistry {
     StageRegistry::builtin().stating_tenants()
 }
 
-/// A limit is written back as it was written, each of an entry's six amounts too. A map with no
-/// entry reads as one left out, down to the document's bytes and digest.
 #[test]
 fn a_limit_reads_its_tenants_amounts_and_writes_them_back() {
     let example = json!({
@@ -72,8 +65,6 @@ fn a_limit_reads_its_tenants_amounts_and_writes_them_back() {
     assert_eq!(digest(&empty), digest(&plain));
 }
 
-/// A word that an entry does not take, an id written twice and a number that is no amount are
-/// refused where the document is read. An entry takes the six amounts and nothing else.
 #[test]
 fn an_entry_takes_the_six_amounts_alone_where_the_document_is_read() {
     let read = |entries: &str| {
@@ -102,8 +93,6 @@ fn an_entry_takes_the_six_amounts_alone_where_the_document_is_read() {
     }
 }
 
-/// An entry reads from a map alone, in JSON and in YAML. A list in its place, which a reader by
-/// position takes as the entry's first amounts, is refused whatever it holds.
 #[test]
 fn an_entry_reads_from_a_map_alone_in_json_and_in_yaml() {
     const NO_LIST: &str = "invalid type: sequence, expected a map";
@@ -153,8 +142,6 @@ fn an_entry_reads_from_a_map_alone_in_json_and_in_yaml() {
     }
 }
 
-/// A document that writes an entry as a list is refused at the entry where it is read, in YAML
-/// and in JSON: a list read by position would raise a listed tenant's amounts.
 #[cfg(feature = "operator")]
 mod as_a_list {
     use super::*;
@@ -189,8 +176,6 @@ bindings:
 }"#;
     const LISTS: [&str; 3] = ["[600]", "[]", "[600, null, null, null, null, null]"];
 
-    /// The entry of `auth:vip` as `document` reads it with `written` in the entry's place, or the
-    /// path and the words of the document's refusal.
     fn entry(
         format: Format,
         document: &str,
@@ -203,7 +188,6 @@ bindings:
         }
     }
 
-    /// A map of amounts reads, and each of `lists` in its place is refused at the entry.
     fn refused_each(format: Format, document: &str, lists: &[&str]) {
         let map = entry(format, document, r#"{ "requests_per_minute": 600 }"#);
         assert_eq!(map.map(|entry| entry.requests_per_minute), Ok(Some(600)));
@@ -252,8 +236,6 @@ bindings:
     }
 }
 
-/// An entry may only state amounts that its limit itself states: stating an amount the limit
-/// leaves out is refused at that field with a message naming the entry, the amount and the cure.
 #[test]
 fn an_entry_cannot_state_an_amount_that_its_limit_leaves_out() {
     const AMOUNTS: [&str; 6] = [
@@ -305,8 +287,6 @@ fn an_entry_cannot_state_an_amount_that_its_limit_leaves_out() {
     }
 }
 
-/// The validator holds an entry to its form, each refused by its own path: none under a limit
-/// with `shared: true`, none under `"*"`, one amount at least, and each amount from 1.
 #[test]
 fn an_entry_is_held_to_its_form_at_its_path() {
     let team_a = json!({ "team-a": { "requests_per_minute": 300 } });
@@ -341,8 +321,6 @@ fn an_entry_is_held_to_its_form_at_its_path() {
     }
 }
 
-/// A tenant that a rate limit names is listed under the document's `tenants` by its own id, as
-/// one that a binding or a canary names is: `"*"` lists nobody.
 #[test]
 fn a_tenant_that_a_limit_names_is_listed_under_tenants() {
     let limit = of_sixty(json!({ "team-a": { "requests_per_minute": 300 } }));
@@ -363,8 +341,6 @@ fn a_tenant_that_a_limit_names_is_listed_under_tenants() {
     assert!(taken_where_built(&naming(limit, &["team-a"]), &stating()));
 }
 
-/// A limit names 65,536 tenants at the most: as many as the document's `tenants` lists, and as
-/// one limit counts.
 #[test]
 fn a_limit_names_65536_tenants_at_the_most() {
     let entries = |count: usize| {
@@ -379,8 +355,6 @@ fn a_limit_names_65536_tenants_at_the_most() {
     assert!(most.validate().is_ok());
 }
 
-/// A limit in `enforce` whose amount times a `share` written as a number is under 1 is refused
-/// at its `mode`: an entry's amount counts as the limit's own does.
 #[test]
 fn an_entrys_amount_under_one_request_a_host_is_refused_as_the_limits_is() {
     let limited = |team_a: u32| {
@@ -399,8 +373,6 @@ fn an_entrys_amount_under_one_request_a_host_is_refused_as_the_limits_is() {
     refused_where_built(&limited(9), &stating(), &told);
 }
 
-/// The standalone controller, a host whose requests are made of frames, refuses a limit that
-/// names tenants in an admission that is on: it copies spending by the limit's own amounts.
 #[cfg(feature = "controller")]
 #[test]
 fn a_host_of_frames_refuses_a_limit_that_names_tenants() {
@@ -442,7 +414,6 @@ mod judged {
         admitted.limits_of(0)
     }
 
-    /// What the engine's limits answer one request of `tokens` tokens of the tenant `id` at `now`.
     fn asked(engine: &Engine, id: &str, tokens: u32, now: u64) -> Option<NoRoom> {
         let limits = limits(engine);
         let enforces = limits.iter().any(Limit::enforces);
@@ -456,19 +427,16 @@ mod judged {
         )
     }
 
-    /// How many of `asks` requests with no token the engine's limits pass for the tenant `id`.
     fn passed(engine: &Engine, id: &str, asks: usize, now: u64) -> usize {
         let passes = |_: &usize| asked(engine, id, 0, now).is_none();
         (0..asks).filter(passes).count()
     }
 
-    /// The amount with no room that such a request's refusal names: `None` where it passes.
     fn lacked(engine: &Engine, id: &str, tokens: u32, now: u64) -> Option<LimitAmount> {
         let refused = asked(engine, id, tokens, now)?;
         Some(refused.amount.expect("a refusal names its amount"))
     }
 
-    /// The target's example: each tenant may send 2 requests a minute, and `team-a` 5.
     #[test]
     fn a_named_tenant_spends_its_own_amount_and_another_tenant_the_limits() {
         let limit = json!({
@@ -489,8 +457,6 @@ mod judged {
         assert_eq!(counts.counters, 3, "one counter a tenant, named or not");
     }
 
-    /// A tenant's bucket and its refill follow its own amount: under `burst_s: 10` a bucket of
-    /// 600 a minute holds 100 and fills by 10 a second, and one of 60 holds 10 and fills by 1.
     #[test]
     fn a_named_tenants_bucket_and_refill_follow_its_own_amount() {
         let limit = json!({
@@ -523,8 +489,6 @@ mod judged {
         }
     }
 
-    /// It goes amount by amount: the entry's amount where it states one, and the limit's own
-    /// where it states none.
     #[test]
     fn a_named_tenant_keeps_the_limits_amount_where_its_entry_states_none() {
         let limit = json!({
@@ -555,8 +519,6 @@ mod judged {
         );
     }
 
-    /// A limit that states requests alone counts no tokens even when it names tenants, and an
-    /// entry overriding a token amount that its limit states bounds that tenant alone.
     #[test]
     fn a_named_tenants_token_amount_overrides_the_limits_and_requests_alone_counts_no_tokens() {
         let requests = engine(
@@ -597,8 +559,6 @@ mod judged {
         );
     }
 
-    /// A limit that only counts judges a named tenant by its own amount too: what it would
-    /// refuse is counted against the entry's amount.
     #[test]
     fn a_limit_that_only_counts_judges_a_named_tenant_by_its_own_amount() {
         let limit = json!({
@@ -616,9 +576,6 @@ mod judged {
         );
     }
 
-    /// A limit that only counts looks at a request that another limit refused by its tenant's
-    /// budget: it counts the request as one it would refuse where the tenant's own amount has
-    /// no room, and not where the limit's amount alone has none.
     #[test]
     fn a_limit_that_only_counts_looks_at_a_refused_request_by_its_tenants_budget() {
         let enforced = json!({ "shared": true, "requests_per_minute": 5, "mode": "enforce" });
@@ -647,8 +604,6 @@ mod judged {
         assert_eq!(would_refuse("team-c"), 2, "two of the limit's two");
     }
 
-    /// A good end trues a named tenant's counter up by the tenant's own budget, not the limit's
-    /// larger refill: what the tenant spent stays spent from charge to end, and can leave debt.
     #[test]
     fn a_named_tenants_end_trues_its_own_budget_up() {
         let limit = json!({
@@ -680,9 +635,6 @@ mod judged {
         assert_eq!(charge(1, ended + 5 * SECOND), Ok(1), "118 stand spent");
     }
 
-    /// The look ahead of the estimate reads a named tenant's own budget: it refuses a request
-    /// that the tenant's own amount keeps out, and not one that the limit's amount alone would.
-    /// So it does beside a second limit, where it first asks whether a limit can refuse.
     #[test]
     fn a_named_tenant_is_refused_ahead_of_the_estimate_by_its_own_budget() {
         let named = json!({
@@ -727,8 +679,6 @@ mod judged {
         }
     }
 
-    /// The sweep drops a counter once its tenant's own amounts have filled it again: a named
-    /// tenant's by its entry, and another tenant's by the limit's.
     #[test]
     fn a_named_tenants_counter_is_swept_by_its_own_refill() {
         let limit = json!({
@@ -757,8 +707,6 @@ mod judged {
         assert_eq!(counters(MINUTE + 11 * SECOND), 0);
     }
 
-    /// A named tenant's budgets of the input's two parts are charged by the estimate of its
-    /// request, holding it to its own amounts while another tenant keeps the limit's.
     #[test]
     fn a_named_tenants_budget_of_a_part_of_the_input_is_charged_by_the_estimate() {
         let limit = json!({
@@ -792,8 +740,6 @@ mod judged {
         assert_eq!(charge("team-b", 500, 200), Ok(1), "within the limit's own");
     }
 
-    /// A pushed spec that changes a named tenant's amounts takes force at once, and the tenant
-    /// keeps what it spent: a counter holds what was spent, never what is left.
     #[test]
     fn a_pushed_amount_of_a_named_tenant_applies_at_once_and_keeps_its_spending() {
         let of = |entries: Value| {
@@ -834,8 +780,6 @@ mod judged {
         assert_eq!(passed(&back, "team-a", 9, 3 * MINUTE + 30 * SECOND), 4);
     }
 
-    /// Under `share: auto` a named tenant's amounts follow the count of hosts as the limit's do:
-    /// nothing passes until a first count, and then each host hands out its part.
     #[test]
     fn a_named_tenants_amounts_follow_the_count_of_hosts() {
         let limit = json!({

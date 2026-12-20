@@ -946,10 +946,9 @@ impl Limit {
         self
     }
 
-    /// The limit with a budget of its own for each tenant of `named`, by
-    /// fingerprint: the six amounts that judge it, in the order of
-    /// [`AMOUNTS`]. Called behind [`Self::bursting`] and [`Self::following`],
-    /// whose burst and count of hosts each budget takes.
+    /// Gives each tenant of `named` (by fingerprint, six amounts in [`AMOUNTS`] order) its own
+    /// budget; call behind [`Self::bursting`] and [`Self::following`]. Each tenant may state only
+    /// amounts that the limit states, since counter width and token settlement follow the limit.
     #[must_use]
     pub(crate) fn naming(
         mut self,
@@ -959,6 +958,13 @@ impl Limit {
         let (mut placed, mut budgets) = (Vec::new(), Vec::new());
         let mut stated = FxHashMap::default();
         for (tenant, amounts) in named {
+            debug_assert!(
+                amounts
+                    .iter()
+                    .zip(self.budget.states())
+                    .all(|(amount, states)| amount.is_none() || states),
+                "a named tenant states only amounts its limit states: `check_named` refuses the rest",
+            );
             let place = *stated.entry(amounts).or_insert_with(|| {
                 let budget = Budget::of(amounts, share).bursting(self.burst_s);
                 let awaits = self.follows;

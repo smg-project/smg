@@ -2032,8 +2032,9 @@ pub struct AdmissionRateLimit {
     #[serde(default, skip_serializing_if = "is_default")]
     pub mode: AdmissionMode,
     /// Named tenants' own amounts, by tenant id: an entry's amount where it
-    /// states one, and the limit's own where it states none. Each id is
-    /// listed under the document's `tenants`. None under `shared: true`.
+    /// states one, and the limit's own where it states none. An entry states
+    /// only amounts that the limit states. Each id is listed under the
+    /// document's `tenants`. None under `shared: true`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend(
         "maxProperties" = MAX_TENANTS,

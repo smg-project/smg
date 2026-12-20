@@ -7,8 +7,6 @@ use crate::{
     engine::{view::fingerprint, RefusalBlock},
 };
 
-/// The document `number`: each tenant has two requests a minute in `enforce`, refused with 529,
-/// and `auth:vip` the amounts of `vip` where it states one.
 fn naming_vip(number: u64, vip: Value) -> AppliedSpec {
     let limits = json!([{
         "requests_per_minute": 2,
@@ -26,8 +24,6 @@ fn naming_vip(number: u64, vip: Value) -> AppliedSpec {
     applied.expect("the document validates")
 }
 
-/// Whether the engine places one first decision of four body tokens for the tenant, stated by
-/// name or by fingerprint, and the status of the block a refusal reads.
 fn placer(engine: &'static InProcess) -> impl Fn(Option<&str>, u64) -> (bool, Option<u16>) {
     let members = PublishedList::new(pool(2));
     move |tenant, tenant_hash| {
@@ -68,8 +64,6 @@ fn a_named_tenant_is_judged_by_its_own_amount_by_name_or_by_fingerprint() {
     );
 }
 
-/// The limit states tokens and its named tenant overrides them with a smaller budget: that
-/// tenant alone is refused for its tokens, and the refusal reads the limit's own block.
 #[test]
 fn a_named_tenants_own_amount_refuses_with_its_limits_block() {
     let limits = json!([{
@@ -111,8 +105,6 @@ fn a_named_tenants_own_amount_refuses_with_its_limits_block() {
     assert!(page.lines().any(|line| line == refused), "{page}");
 }
 
-/// A document that changes a named tenant's amount takes force at once, and the tenant keeps
-/// what it spent under the document before.
 #[test]
 fn an_applied_amount_of_a_named_tenant_keeps_what_the_tenant_spent() {
     let vip = |amount: u32| json!({ "auth:vip": { "requests_per_minute": amount } });

@@ -469,7 +469,6 @@ fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Resu
 /// is refused by its path ([`SpecError::TenantNotListed`]). The key `"*"` lists nobody: it
 /// stands for the requests that no id of the section names. An empty id is left to the field's
 /// own check.
-/// Each id of a rate limit's `tenants` is held to the section too, by the map's path.
 fn check_tenants_listed(spec: &PolicySpec) -> Result<(), SpecError> {
     let listed = |id: &str| id != super::EVERY_OTHER_TENANT && spec.tenants.contains_key(id);
     for (index, binding) in spec.bindings.iter().enumerate() {

@@ -17,7 +17,8 @@ pub(super) struct RateLimitAmount;
 
 /// One entry of a rate limit's `tenants`: a named tenant's own amounts for
 /// a minute, each as the limit's amount of that name, from 1 to 4294967295.
-/// The limit's amount stands where the entry states none.
+/// An entry states only amounts that the limit states; the limit's amount
+/// stands where the entry states none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("minProperties" = 1))]
