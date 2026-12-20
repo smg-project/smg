@@ -105,7 +105,7 @@ def _validate_rolling_window(
                 prefix_index = len(window)
         window.append(token_id)
         decoded: str = tokenizer.decode(window, skip_special_tokens=False)
-        if "\ufffd" in decoded or not decoded.startswith(prefix):
+        if decoded.endswith("\ufffd") or not decoded.startswith(prefix):
             raise ValueError(
                 f"{text!r}: streaming window decode at id {step} ({decoded!r}) diverges from "
                 f"prefix {prefix!r}; {advice}"

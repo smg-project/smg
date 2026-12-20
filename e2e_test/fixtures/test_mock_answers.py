@@ -150,6 +150,23 @@ def anchored_tail_replace_model_dir(tmp_path):
 
 
 @pytest.fixture
+def retained_prefix_replacement_model_dir(tmp_path):
+    """A model directory whose decoder rewrites ``^b`` to ``\ufffdb``: full
+    prefixes of ``abc`` hold no U+FFFD, while the rolled window ``[b, c]``
+    decodes to ``\ufffdbc`` over retained prefix ``\ufffdb`` and still emits
+    ``c``."""
+    model = _bpe({"a": 0, "b": 1, "c": 2})
+    decoder = {
+        "type": "Sequence",
+        "decoders": [
+            {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"Regex": "^b"}, "content": "\ufffdb"},
+        ],
+    }
+    return _model_dir(tmp_path, model, None, decoder)
+
+
+@pytest.fixture
 def harmony_model_dir(tmp_path):
     """A model directory whose byte-level ``tokenizer.json`` holds the Harmony
     channel markers as special added tokens."""
@@ -366,6 +383,12 @@ def test_an_answer_holding_a_replacement_character_is_refused(monkeypatch, byte_
             {(1,): "af", (1, 2): "a", (1, 2, 3): "afc"},
             "decodes its first 2 ids to 'a', shorter than the 2 characters already decoded",
         ),
+        # Every prefix decode holds, but the rolled window [2, 3] drops the X [2] decodes to.
+        (
+            "abc",
+            {(1,): "a", (1, 2): "ab", (1, 2, 3): "abc", (2,): "X", (2, 3): "bc"},
+            "streaming window decode at id 3 ('bc') diverges from prefix 'X'",
+        ),
     ],
 )
 def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(
@@ -424,37 +447,12 @@ def test_an_answer_whose_rolling_window_decode_diverges_from_prefix_decode_is_re
     assert answers.enqueued == 0
 
 
-def test_an_answer_whose_rolling_window_rewrites_its_prefix_is_refused(monkeypatch):
-    decodes = {
-        (1,): "a",
-        (1, 2): "ab",
-        (1, 2, 3): "abc",
-        (2,): "X",
-        (2, 3): "bc",
-    }
-
-    class WindowRewriting:
-        """Full prefixes match 'abc', but the rolled window [2, 3] drops prefix 'X'."""
-
-        def encode(self, text, add_special_tokens):
-            return SimpleNamespace(ids=[1, 2, 3])
-
-        def decode(self, ids, skip_special_tokens):
-            return decodes[tuple(ids)]
-
-    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
-    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": "unused"})
-    monkeypatch.setattr(answers_module, "_tokenizer", lambda model_dir: WindowRewriting())
-    worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
-    answers = MockAnswers(workers=[worker])
-
-    with pytest.raises(
-        ValueError,
-        match=re.escape("streaming window decode at id 3 ('bc') diverges from prefix 'X'"),
-    ):
-        answers.enqueue_with_logprobs("abc")
-
-    assert answers.enqueued == 0
+def test_a_replacement_character_only_in_the_retained_window_prefix_is_accepted(
+    monkeypatch, retained_prefix_replacement_model_dir
+):
+    pieces, ids = _posted_pieces(monkeypatch, retained_prefix_replacement_model_dir, "abc")
+    assert pieces == ["a", "b", "c"]
+    assert ids == [0, 1, 2]
 
 
 @pytest.mark.parametrize(
