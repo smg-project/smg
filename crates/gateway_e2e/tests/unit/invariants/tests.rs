@@ -3401,3 +3401,81 @@ fn implicit_harness_request_id_is_resolved_for_rate_limit_tenants() {
         "{findings:?}"
     );
 }
+
+#[tokio::test]
+async fn malformed_at_rest_metrics_page_fails_gateway_and_controller_checks() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{bed_of, idle_admin, metrics_of, with_admin, with_controller, writing};
+
+    let http_page = |body: &'static str| {
+        writing(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+    };
+    let clean_gw = concat!(
+        "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n",
+        "smg_admission_inflight 0\n",
+        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n",
+    );
+    let cell = Loaded {
+        name: "rest/malformed".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(
+            "shows: Malformed at-rest metrics fail.\nworkers: [{ name: a }]\n\
+             script: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n\
+                     bindings: [{ match: { model: \"*\" }, profile: default }]\n"
+            .to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([("one".to_string(), vec![timed_answer(Some("a"), 10, 20)])]),
+        metrics: metrics::parse(clean_gw),
+        gateways: vec!["gateway".to_string()],
+        ..Seen::default()
+    };
+    let client = http::client().unwrap();
+
+    // Malformed gateway at-rest page must fail instead of dropping the nonzero gauge.
+    let mut gw_bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut gw_bed, "a", &idle_admin("http:7001", 1), "http:7001");
+    let bad_gw = "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+                  smg_admission_inflight 1 bad-ts\n\
+                  smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n";
+    *metrics_of(&mut gw_bed) = format!("{}/metrics", http_page(bad_gw));
+    let (gw_findings, _) = check_with_page(&cell, &seen, &gw_bed, &client).await;
+    assert!(
+        gw_findings
+            .iter()
+            .any(|f| f.contains("malformed metrics sample") && f.contains("GET http://")),
+        "{gw_findings:?}"
+    );
+
+    // Malformed controller at-rest page must also fail.
+    let mut ctl_bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut ctl_bed, "a", &idle_admin("http:7001", 1), "http:7001");
+    *metrics_of(&mut ctl_bed) = format!("{}/metrics", http_page(clean_gw));
+    with_controller(
+        &mut ctl_bed,
+        "lead",
+        "127.0.0.1:1",
+        &format!(
+            "{}/metrics",
+            http_page("smg_policy_admission_held 1 bad-ts\n")
+        ),
+    );
+    let (ctl_findings, _) = check_with_page(&cell, &seen, &ctl_bed, &client).await;
+    assert!(
+        ctl_findings
+            .iter()
+            .any(|f| f.contains("malformed metrics sample") && f.contains("GET http://")),
+        "{ctl_findings:?}"
+    );
+}

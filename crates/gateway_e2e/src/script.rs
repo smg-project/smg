@@ -474,8 +474,9 @@ async fn page_beside(
     bed: &Bed,
     of: Option<&str>,
 ) -> Result<Vec<Sample>> {
-    let page = beside_open(open, http::get_text(client, bed.metrics_page(of)?)).await??;
-    metrics::parse_strict(&page)
+    let url = bed.metrics_page(of)?;
+    let page = beside_open(open, http::get_text(client, url)).await??;
+    metrics::parse_strict(&page).with_context(|| format!("GET {url}"))
 }
 
 #[cfg(test)]

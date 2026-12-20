@@ -978,3 +978,101 @@ async fn windowed_metric_expectation_does_not_exempt_fallbacks_outside_its_inter
         "{extra:?}"
     );
 }
+
+#[tokio::test]
+async fn positive_rose_keeps_ambiguous_explain_hits_and_outside_window_local_decisions() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{bed_of, gateway_of};
+
+    let explain_200 = || {
+        writing(|_| {
+            let body = r#"{"outcome":"pick"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+    };
+    let text = format!(
+        "shows: Windowed positive rose keeps ambiguous and outside-window explain hits.\n\
+         controller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script:\n  - send: {{ as: before }}\n  - mark: m1\n  - send: {{ as: inside }}\n  \
+         - mark: m2\n  - send: {{ as: after }}\n\
+         expect:\n  - answers: {{ of: before, status: 200 }}\n  - answers: {{ of: inside, status: 200 }}\n  \
+         - answers: {{ of: after, status: 200 }}\n  \
+         - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, labels: {{ reason: late }}, since: m1, until: m2, rose: 1 }}\n"
+    );
+    let loaded = Loaded {
+        name: "controller/windowed-explain".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let m1_page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 0\n"
+    ));
+    let m2_page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 1\n"
+    ));
+    let marks = BTreeMap::from([
+        (
+            "m1".to_string(),
+            BTreeMap::from([("gateway".to_string(), m1_page)]),
+        ),
+        (
+            "m2".to_string(),
+            BTreeMap::from([("gateway".to_string(), m2_page.clone())]),
+        ),
+    ]);
+    let client = http::client().unwrap();
+
+    // Shared ID across `inside` and `after` stays ambiguous and must fail even with positive rose.
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = explain_200();
+    let mut shared = Receipts::default();
+    shared.issue("inside", 0, None, false, None, None);
+    shared.rebind("inside", 0, "shared");
+    shared.issue("after", 0, None, false, None, None);
+    shared.rebind("after", 0, "shared");
+    let (_, amb_findings) = check(
+        &loaded,
+        &shared,
+        &bed,
+        &client,
+        &[("gateway", m2_page.as_slice())],
+        &marks,
+    )
+    .await;
+    assert!(
+        amb_findings
+            .iter()
+            .any(|f| f.contains("shared lookup key(s)") && f.contains("`shared`")),
+        "{amb_findings:?}"
+    );
+
+    // Distinct IDs: `inside` is exempted by [m1, m2], while `after` (outside) must still fail.
+    let mut bed2 = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed2) = explain_200();
+    let mut distinct = Receipts::default();
+    let inside_id = distinct.issue("inside", 0, None, false, None, None);
+    let after_id = distinct.issue("after", 0, None, false, None, None);
+    let (_, out_findings) = check(
+        &loaded,
+        &distinct,
+        &bed2,
+        &client,
+        &[("gateway", m2_page.as_slice())],
+        &marks,
+    )
+    .await;
+    assert_eq!(out_findings.len(), 1, "{out_findings:?}");
+    assert!(
+        out_findings[0].contains("1 local decision(s)")
+            && out_findings[0].contains(&after_id)
+            && !out_findings[0].contains(&inside_id),
+        "{out_findings:?}"
+    );
+}

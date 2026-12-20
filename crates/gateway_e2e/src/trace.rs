@@ -131,16 +131,40 @@ fn read_on<'a>(
     })
 }
 
+fn positive_rose(m: &Metric) -> bool {
+    matches!(m.rose, Some(Some(Rise::Exactly(v) | Rise::Between { min: Some(v), .. })) if v > 0.0)
+}
+
 pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: bool) -> bool {
     read_on(expected, gateway, is_first).any(|metric| {
         metric.name == PLACED_WITHOUT_CONTROLLER
             && (metric.is.is_some_and(|value| value > 0.0)
                 || metric.min.is_some_and(|value| value > 0.0)
-                || matches!(
-                    metric.rose,
-                    Some(Some(Rise::Exactly(v) | Rise::Between { min: Some(v), .. })) if v > 0.0
-                ))
+                || positive_rose(metric))
     })
+}
+
+fn step_pos(script: &[Step], pred: impl Fn(&Step) -> bool) -> Option<usize> {
+    Some(script.iter().position(pred)? + 1)
+}
+
+fn metric_span(script: &[Step], m: &Metric, positive: bool) -> Option<(usize, usize)> {
+    let [since, until] = m.marks();
+    let mark = |mk| step_pos(script, |st| matches!(st, Step::Mark(n) if n == mk));
+    let abs = if positive {
+        m.is > Some(0.0) || m.min > Some(0.0)
+    } else {
+        m.is.is_some() || m.min.is_some() || m.max.is_some()
+    };
+    let lo = if abs || (!positive && since.is_none()) {
+        0
+    } else if !positive || positive_rose(m) {
+        mark(since?)?
+    } else {
+        return None;
+    };
+    let hi = until.map_or(Some(script.len() + 1), mark)?;
+    (lo < hi).then_some((lo, hi))
 }
 
 fn unstated_sample(
@@ -150,14 +174,6 @@ fn unstated_sample(
     is_first: bool,
     sample: &Sample,
 ) -> Option<Sample> {
-    let pos = |m: &str| {
-        Some(
-            cell.script
-                .iter()
-                .position(|s| matches!(s, Step::Mark(n) if n == m))?
-                + 1,
-        )
-    };
     let end = cell.script.len() + 1;
     let mut spans = Vec::new();
     for m in read_on(&cell.expect, gw, is_first) {
@@ -165,13 +181,12 @@ fn unstated_sample(
         if m.name != sample.name || !labels.all(|(k, v)| sample.labels.get(k) == Some(v)) {
             continue;
         }
-        let [since, until] = m.marks();
-        let has_val = m.is.is_some() || m.min.is_some() || m.max.is_some();
-        if until.is_none() && (since.is_none() || has_val) {
-            return None;
+        if let Some(span) = metric_span(&cell.script, m, false) {
+            if span == (0, end) {
+                return None;
+            }
+            spans.push(span);
         }
-        let lo = has_val.then_some(0).or_else(|| since.and_then(pos));
-        spans.extend(lo.zip(until.map_or(Some(end), pos)).filter(|(a, b)| a < b));
     }
     if spans.is_empty() || !sample.value.is_finite() {
         return Some(sample.clone());
@@ -401,11 +416,20 @@ pub async fn check(
                 .filter_map(|s| unstated_sample(&cell.cell, mark_metrics, name, is_first, s))
                 .collect();
             let mut rest = Trace::from_metrics(&unstated);
-            if !expects_local_placement_for(expected, name, is_first) {
-                rest.explained_locally
-                    .clone_from(&gw_trace.explained_locally);
-                rest.explained_ambiguous
-                    .clone_from(&gw_trace.explained_ambiguous);
+            rest.explained_ambiguous
+                .clone_from(&gw_trace.explained_ambiguous);
+            let script = &cell.cell.script;
+            let spans: Vec<_> = read_on(expected, name, is_first)
+                .filter(|m| m.name == PLACED_WITHOUT_CONTROLLER)
+                .filter_map(|m| metric_span(script, m, true))
+                .collect();
+            for id in &gw_trace.explained_locally {
+                let pos = receipts.sent.iter().find(|s| s.id == *id).and_then(|s| {
+                    step_pos(script, |st| matches!(st, Step::Send(x) if x.name == s.send))
+                });
+                if !pos.is_some_and(|p| spans.iter().any(|&(lo, hi)| lo < p && p < hi)) {
+                    rest.explained_locally.insert(id.clone());
+                }
             }
             for finding in check_controller(&rest) {
                 findings.push(label(name, finding));

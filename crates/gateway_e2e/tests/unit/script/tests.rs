@@ -573,7 +573,9 @@ expect:
     let client = http::client().unwrap();
     let err = format!("{:#}", run(&cell, &mut bed, &client).await.unwrap_err());
     assert!(
-        err.contains("malformed metrics sample") && err.contains("jobs broken"),
+        err.contains("GET http://")
+            && err.contains("malformed metrics sample")
+            && err.contains("jobs broken"),
         "{err}"
     );
 }
@@ -623,11 +625,11 @@ async fn marks_map_each_program_page_across_two_gateways_and_controller_kill_res
     with_admin(&mut bed, "a", &idle_admin("http:7001", 0), "http:7001");
     *metrics_of(&mut bed) = format!(
         "{}/metrics",
-        writing(|read| http_page(&format!("smg_g1 {}\n", (read + 1) * 10)))
+        writing(|read| http_page(&format!("smg_gw {}\n", (read + 1) * 10)))
     );
     let g2_metrics = format!(
         "{}/metrics",
-        writing(|read| http_page(&format!("smg_g2 {}\n", (read + 1) * 100)))
+        writing(|read| http_page(&format!("smg_gw {}\n", (read + 1) * 100)))
     );
     add_gateway(&mut bed, "g2", "http://127.0.0.1:3", &g2_metrics);
     with_standing_controller(&mut bed, root.path(), &ctl_server).await;
@@ -645,9 +647,11 @@ script:
   - restart: lead
   - mark: after
 expect:
-  - metric: { of: each, name: smg_g1, until: m, min: 0 }
+  - metric: { of: each, name: smg_gw, until: m, min: 10, max: 100 }
+  - metric: { of: gateway, name: smg_gw, until: m, is: 10 }
+  - metric: { of: g2, name: smg_gw, until: m, is: 100 }
   - metric: { of: lead, name: smg_ctl, until: m, min: 1 }
-  - metric: { of: each, name: smg_g1, until: k, min: 0 }
+  - metric: { of: each, name: smg_gw, until: k, min: 20, max: 200 }
   - metric: { of: lead, name: smg_ctl, since: after, rose: 1 }
 ",
     )
@@ -657,13 +661,13 @@ expect:
     assert_eq!(
         metrics::sum(
             &seen.mark_metrics["m"]["gateway"],
-            "smg_g1",
+            "smg_gw",
             &BTreeMap::new()
         ),
         Some(10.0)
     );
     assert_eq!(
-        metrics::sum(&seen.mark_metrics["m"]["g2"], "smg_g2", &BTreeMap::new()),
+        metrics::sum(&seen.mark_metrics["m"]["g2"], "smg_gw", &BTreeMap::new()),
         Some(100.0)
     );
     assert!(metrics::sum(&seen.mark_metrics["m"]["lead"], "smg_ctl", &BTreeMap::new()).is_some());
@@ -672,29 +676,7 @@ expect:
     assert!(!seen.mark_metrics["k"].contains_key("lead"));
     assert!(seen.mark_metrics["after"].contains_key("lead"));
     assert_eq!(
-        crate::expect::check(
-            &crate::cell::parse(
-                "
-shows: Check each gateway's own page at m.
-controller: { replicas: [lead] }
-gateways: [gateway, g2]
-workers: [{ name: a }]
-script:
-  - mark: m
-  - kill: lead
-  - mark: k
-  - restart: lead
-  - mark: after
-expect:
-  - metric: { of: gateway, name: smg_g1, until: m, is: 10 }
-  - metric: { of: g2, name: smg_g2, until: m, is: 100 }
-  - metric: { of: lead, name: smg_ctl, since: after, rose: 1 }
-",
-            )
-            .unwrap(),
-            &seen,
-            &str::to_string,
-        ),
+        crate::expect::check(&cell, &seen, &str::to_string),
         Vec::<String>::new()
     );
     bed.stop().await;
