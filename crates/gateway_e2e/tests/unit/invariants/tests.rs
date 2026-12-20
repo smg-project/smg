@@ -3427,3 +3427,146 @@ fn a_restarted_or_replaced_gateway_counts_only_sends_after_its_last_start() {
     assert_eq!(counts.get("g1"), Some(&1));
     assert_eq!(counts.get("g2"), Some(&3));
 }
+
+#[tokio::test]
+async fn killing_one_gateway_keeps_surviving_gateways_worker_booking_required() {
+    use crate::bed::tests::{add_gateway, idle_admin, with_admin, with_standing_gateway};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    add_gateway(
+        &mut bed,
+        "g2",
+        "http://127.0.0.1:3",
+        "http://127.0.0.1:4/metrics",
+    );
+    let admin = idle_admin("http:7001", 1);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    bed.kill_gateway("gateway").await.unwrap();
+    let seen = Seen::default();
+    assert!(
+        placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+        "killing gateway must not erase g2's booking requirement on worker a"
+    );
+
+    // If the stopped gateway itself booked worker a (and showed its active gauge), its share is credited.
+    let booked_by_stopped = Seen {
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "gateway".to_string(),
+            step: 1,
+            page: vec![
+                sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0),
+                sample(
+                    "smg_worker_requests_total",
+                    &[("worker", "http://127.0.0.1:7001")],
+                    1.0,
+                ),
+            ],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(!placed_since_registration(
+        &booked_by_stopped,
+        bed.worker("a").unwrap(),
+        1
+    ));
+    // A second request placed by g2 (total = 2) must still be required on a surviving gateway.
+    assert!(placed_since_registration(
+        &booked_by_stopped,
+        bed.worker("a").unwrap(),
+        2
+    ));
+    bed.stop().await;
+}
+
+#[test]
+fn a_restarted_gateway_partitions_gateway_rate_limit_windows_and_counters() {
+    let cell = cell::parse(
+        "shows: Gateway rate-limit windows split across restart.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"1\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: before, via: g1 }\n\
+           - restart: g1\n\
+           - send: { as: after, via: g1 }\n\
+         expect:\n\
+           - answers: { of: before, status: 200 }\n\
+           - answers: { of: after, status: 200 }\n",
+    )
+    .unwrap();
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    });
+    let mut seen = Seen::default();
+    seen.answers.insert(
+        "before".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(10),
+            ended_at: Duration::from_millis(20),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "after".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(50),
+            ended_at: Duration::from_millis(60),
+            ..script::Answer::default()
+        }],
+    );
+    let page = [sample(
+        "smg_http_rate_limit_total",
+        &[("result", "allowed")],
+        1.0,
+    )];
+    let fill = |text: &str, _: u32| text.to_string();
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &page)],
+        Duration::from_secs(1),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+
+    let no_after = cell::parse(
+        "shows: Restarted gateway with no post-restart traffic needs no allowed row.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"1\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: before, via: g1 }\n\
+           - restart: g1\n\
+         expect:\n\
+           - answers: { of: before, status: 200 }\n",
+    )
+    .unwrap();
+    let mut seen_before_only = Seen::default();
+    seen_before_only.received.insert("a".to_string(), 1);
+    seen_before_only
+        .answers
+        .insert("before".to_string(), seen.answers["before"].clone());
+    let findings = rate_limit::check(
+        &no_after,
+        &spec,
+        &seen_before_only,
+        &[("g1", &[])],
+        Duration::from_secs(1),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}

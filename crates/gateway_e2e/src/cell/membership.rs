@@ -240,19 +240,20 @@ impl<'a> Tracker<'a> {
             // Under a controller the gateways hear of a worker from the controller alone.
             Step::Join(_) | Step::Leave(_) | Step::Replace(_) | Step::Restart(_) => {
                 let gw = matches!(step, Step::Restart(n) | Step::Replace(n) if self.is_gateway(n));
-                let msg = if gw {
+                let why = if gw {
                     "a gateway cannot learn its workers"
                 } else {
                     "no gateway learns of a worker's change"
                 };
                 ensure!(
                     self.replica == Replica::Running,
-                    "the controller replica is not running: {msg} until it runs"
+                    "the controller replica is not running: {why} until it runs"
                 );
-                let is_ctl = matches!(step, Step::Restart(n) if self.leader == Some(n.as_str()));
-                if !gw && !is_ctl {
-                    let why = ": it cannot report a worker's change until it runs";
-                    self.require_gateways(Some(EACH_GATEWAY), why)?;
+                if !gw && !matches!(step, Step::Restart(n) if self.leader == Some(n.as_str())) {
+                    self.require_gateways(
+                        Some(EACH_GATEWAY),
+                        ": it cannot report a worker's change until it runs",
+                    )?;
                 }
             }
             _ => {}

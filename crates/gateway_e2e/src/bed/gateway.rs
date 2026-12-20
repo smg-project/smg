@@ -172,20 +172,14 @@ impl Bed {
     pub(crate) fn gateway_alive(&self, name: &str) -> Option<bool> {
         self.gateways
             .iter()
-            .find(|g| g.name == name)
-            .map(|g| g.alive)
+            .find_map(|g| (g.name == name).then_some(g.alive))
     }
 
     pub async fn kill_gateway(&mut self, name: &str) -> Result<()> {
         let idx = self.gateway_index(name)?;
         let (at, running) = self.signal_program(name)?;
         self.gateways[idx].alive = false;
-        self.reap_program(at, running).await?;
-        for i in 0..self.workers.len() {
-            let count = self.received(&self.client, &self.workers[i]).await?;
-            self.workers[i].prior_received_at_replace = count;
-        }
-        Ok(())
+        self.reap_program(at, running).await
     }
 
     pub(crate) async fn start_gateway(&mut self, name: &str, new_ports: bool) -> Result<()> {
@@ -201,36 +195,34 @@ impl Bed {
             .filter(|w| w.listed && w.alive)
             .map(|w| w.url.clone())
             .collect();
-        let tokenizes = cell.workers.iter().any(cell::Worker::speaks_grpc);
-        let dir = self.dir.clone();
-        let client = self.client.clone();
-        let deadline = Instant::now() + START_TIMEOUT;
+        let grpc = urls.iter().any(|u| u.starts_with("grpc:"));
+        let (dir, client) = (self.dir.clone(), self.client.clone());
+        let end = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
         loop {
             let ports = if new_ports {
-                let picked = self.ports.pick_more(2)?;
-                (picked[0], picked[1])
+                let p = self.ports.pick_more(2)?;
+                (p[0], p[1])
             } else {
                 self.gateways[idx].ports
             };
             let cmd = self.launch(&self.paths.gateway, &cell, &dir, ports);
             let url = format!("http://{HOST}:{}", ports.0);
             self.spawn(name.to_string(), cmd, &dir).await?;
-            let up = self
-                .until_serves(&client, &url, &urls, tokenizes, None, deadline)
-                .await;
-            match up.and_then(|()| self.standing()) {
+            match self
+                .until_serves(&client, &url, &urls, grpc, None, end)
+                .await
+                .and_then(|()| self.standing())
+            {
                 Ok(()) => {
                     let g = &mut self.gateways[idx];
-                    (g.ports, g.url, g.metrics, g.alive) = (
-                        ports,
-                        url,
-                        format!("http://{HOST}:{}/metrics", ports.1),
-                        true,
-                    );
+                    g.ports = ports;
+                    g.url = url;
+                    g.metrics = format!("http://{HOST}:{}/metrics", ports.1);
+                    g.alive = true;
                     return Ok(());
                 }
-                Err(err) if try_again(&err, tries, deadline) => {
+                Err(err) if try_again(&err, tries, end) => {
                     self.stop_program(name).await?;
                     sleep(POLL).await;
                     tries += 1;
@@ -453,9 +445,10 @@ pub(crate) fn owned_flags() -> Vec<(&'static str, &'static [&'static str])> {
 
 pub(super) fn all_healthy(list: &str, urls: &[String]) -> bool {
     serde_json::from_str::<Value>(list).is_ok_and(|list| {
-        urls.iter().all(|url| {
-            rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)
-        })
+        list["workers"].is_array()
+            && urls.iter().all(|url| {
+                rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)
+            })
     })
 }
 

@@ -378,7 +378,23 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
         .copied()
         .unwrap_or(0)
         .saturating_sub(own_before);
-    since > own_since
+    let after = seen.replaced_at.get(&worker.name).copied().unwrap_or(0);
+    let url = worker.url.as_str();
+    let has = |s: &Sample, metric| {
+        s.name == metric
+            && s.labels
+                .get("worker")
+                .is_some_and(|w| w.trim_end_matches('/') == url)
+    };
+    let stopped: u64 = seen
+        .stopped_gateways
+        .iter()
+        .filter(|sg| sg.step >= after && sg.page.iter().any(|s| has(s, BOOKED)))
+        .flat_map(|sg| &sg.page)
+        .filter(|s| has(s, "smg_worker_requests_total"))
+        .map(|s| s.value.max(0.0).floor() as u64)
+        .sum();
+    since > own_since.saturating_add(stopped)
 }
 
 fn holding(spec: &Value) -> impl Iterator<Item = Series> + '_ {

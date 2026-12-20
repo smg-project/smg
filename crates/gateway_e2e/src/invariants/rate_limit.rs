@@ -259,12 +259,12 @@ fn check_with_specs(
         }
         if let Some(gw) = gw_limit {
             check_gateway_limits(
+                (cell, seen),
                 gw,
                 gateways,
                 window,
-                seen,
-                &traffic,
-                &by_gateway,
+                &tenant_cfg,
+                fill,
                 &mut findings,
             );
         }
@@ -285,16 +285,13 @@ fn check_with_specs(
         &mut findings,
     );
     if let Some(gw) = gw_limit {
-        let all_steps = 0..cell.script.len();
-        let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
-        let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
         check_gateway_limits(
+            (cell, seen),
             gw,
             gateways,
             window,
-            seen,
-            &traffic,
-            &by_gateway,
+            &tenant_cfg,
+            fill,
             &mut findings,
         );
     }
@@ -302,12 +299,12 @@ fn check_with_specs(
 }
 
 fn check_gateway_limits(
+    (cell, seen): (&Cell, &Seen),
     gw: GatewayRateLimit,
     gateways: &[(&str, &[Sample])],
     window: Duration,
-    seen: &Seen,
-    traffic: &ScriptTraffic,
-    by_gateway: &BTreeMap<String, Routed>,
+    tenant_cfg: &TenantConfig<'_>,
+    fill: &dyn Fn(&str, u32) -> String,
     findings: &mut Vec<String>,
 ) {
     let many = gateways.len() > 1;
@@ -318,12 +315,40 @@ fn check_gateway_limits(
         } else {
             String::new()
         };
-        let routed = by_gateway
-            .get(gw_name)
-            .map_or(&[][..], |entry| entry.all.as_slice());
-        let placed_here =
-            !routed.is_empty() || traffic.open_placed.contains(gw_name) || (!many && any_placed);
-        check_gateway_limit(gw, gw_page, window, placed_here, routed, &prefix, findings);
+        let (mut ranges, mut start) = (Vec::new(), 0);
+        for (i, step) in cell.script.iter().enumerate() {
+            if matches!(step, Step::Kill(Kill::Process(n)) | Step::Restart(n) | Step::Replace(n) if n == gw_name)
+            {
+                if start < i {
+                    ranges.push(start..i);
+                }
+                start = i + 1;
+            }
+        }
+        ranges.push(start..cell.script.len());
+        let last = ranges.len() - 1;
+        for (idx, range) in ranges.into_iter().enumerate() {
+            let (_, life) = routed_intervals(cell, range.clone(), seen, tenant_cfg, fill);
+            let routed = life.get(gw_name).map_or(&[][..], |e| e.all.as_slice());
+            let page = if idx == last {
+                gw_page
+            } else {
+                seen.stopped_gateways
+                    .iter()
+                    .find(|sg| sg.name == gw_name && sg.step == range.end)
+                    .map_or(&[][..], |sg| sg.page.as_slice())
+            };
+            let active = !routed.is_empty()
+                || script_traffic(cell, range, tenant_cfg, fill)
+                    .open_placed
+                    .contains(gw_name);
+            let placed = if idx == last {
+                active || (!many && last == 0 && any_placed)
+            } else {
+                !page.is_empty() && active
+            };
+            check_gateway_limit(gw, page, window, placed, routed, &prefix, findings);
+        }
     }
 }
 

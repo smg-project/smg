@@ -1379,3 +1379,198 @@ expect: [{ answers: { of: one, status: 200 } }]
         .collect();
     assert_eq!(entries, vec![".gateway-e2e-run"]);
 }
+
+#[tokio::test]
+async fn a_restarted_gateway_preserves_prior_local_decision_evidence() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::bed::tests::{
+        bed_of, gateway_of, idle_admin, metrics_of, with_admin, with_controller,
+        with_standing_gateway, writing,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = idle_admin("http:7001", 0);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let gw_http = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()
+    });
+    let restarted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&restarted);
+    let gw_metrics = writing(move |_| {
+        let body = if flag.load(Ordering::SeqCst) {
+            "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 0\n"
+        } else {
+            "smg_policy_placed_without_controller_total{reason=\"late\"} 1\n"
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let ctl_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    *gateway_of(&mut bed) = gw_http;
+    *metrics_of(&mut bed) = format!("{gw_metrics}/metrics");
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:7200",
+        &format!("{ctl_metrics}/metrics"),
+    );
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let loaded = Loaded {
+        name: "controller/local-fallback-before-restart".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: Local fallback before gateway restart is still caught.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - kill: gateway\n\
+               - restart: gateway\n\
+               - send: { as: after }\n\
+             expect:\n\
+               - answers: { of: after, status: 200 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+    let client = http::client().unwrap();
+    let kill_only = cell::Cell {
+        script: loaded.cell.script[0..1].to_vec(),
+        ..loaded.cell.clone()
+    };
+    let (mut seen, ran) = script::run_to_end(&kill_only, &mut bed, &client).await;
+    ran.unwrap();
+    restarted.store(true, Ordering::SeqCst);
+    let clean_page = vec![];
+    let (_, trace_findings) = trace::check_with_stopped(
+        &loaded,
+        &seen.receipts,
+        &seen.stopped_gateways,
+        &bed,
+        &client,
+        &[("gateway", &clean_page)],
+    )
+    .await;
+    seen.trace = None;
+    assert!(
+        trace_findings
+            .iter()
+            .any(|f| f.contains("decision origin: the gateway placed 1 request(s)")),
+        "expected prior local fallback finding, got: {trace_findings:?}"
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn a_restarted_gateway_preserves_prior_explain_records() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use crate::bed::tests::{
+        bed_of, gateway_of, idle_admin, metrics_of, with_admin, with_controller,
+        with_standing_gateway, writing,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = idle_admin("http:7001", 0);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let restarted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&restarted);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or_default();
+            let reply = if first.starts_with("GET /policy/explain/") && !flag.load(Ordering::SeqCst)
+            {
+                let body = r#"{"outcome":"pick"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else if first.starts_with("GET /policy/explain/") {
+                let body = r#"{"error":"missing","code":"DECISION_NOT_KEPT"}"#;
+                format!(
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    let gw_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let ctl_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    *gateway_of(&mut bed) = gw_addr;
+    *metrics_of(&mut bed) = format!("{gw_metrics}/metrics");
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:7200",
+        &format!("{ctl_metrics}/metrics"),
+    );
+    bed.explain_sample = true;
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let loaded = Loaded {
+        name: "controller/local-explain-before-restart".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: Explain records before gateway restart are preserved.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - send: { as: before }\n\
+               - kill: gateway\n\
+               - restart: gateway\n\
+             expect:\n\
+               - answers: { of: before, status: 200 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: Default::default(),
+    };
+    let client = http::client().unwrap();
+    let before_and_kill = cell::Cell {
+        script: loaded.cell.script[0..2].to_vec(),
+        ..loaded.cell.clone()
+    };
+    let (seen, ran) = script::run_to_end(&before_and_kill, &mut bed, &client).await;
+    ran.unwrap();
+    restarted.store(true, Ordering::SeqCst);
+    let (_, trace_findings) = trace::check_with_stopped(
+        &loaded,
+        &seen.receipts,
+        &seen.stopped_gateways,
+        &bed,
+        &client,
+        &[("gateway", &[])],
+    )
+    .await;
+    assert!(
+        trace_findings
+            .iter()
+            .any(|f| f.contains("explain ring holds 1 local decision(s)")),
+        "expected prior explain finding, got: {trace_findings:?}"
+    );
+    bed.stop().await;
+}

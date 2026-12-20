@@ -43,6 +43,12 @@ script:
       as: during-grace-g2
       via: g2
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Wait past half the 10 s grace period and probe again to prove the old lease does not expire early.
+  - wait: { ms: 6000 }
+  - send:
+      as: late-in-grace
+      via: g1
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   # After the 10 s grace period (at most 20 s), the old name's lease drops and g2's 1 in-flight request remains.
   - until:
       metric:
@@ -89,6 +95,11 @@ expect:
       code: worker_overload_protection_shed
       headers: { retry-after: { min: 1 } }
   - answers:
+      of: late-in-grace
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - answers:
       of: after-grace
       status: 200
       worker: { a: 1 }
@@ -112,7 +123,7 @@ expect:
       of: g1
       name: smg_worker_overload_shed_total
       labels: { stage: selection }
-      is: 2
+      is: 3
   - metric:
       of: g2
       name: smg_worker_overload_shed_total
@@ -122,4 +133,4 @@ expect:
       of: lead
       name: smg_policy_sheds_total
       labels: { reason: saturated, name: not-overloaded }
-      is: 3
+      is: 4

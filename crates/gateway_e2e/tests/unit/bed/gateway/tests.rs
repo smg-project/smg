@@ -601,7 +601,7 @@ async fn kill_restart_and_replace_gateway_keep_or_change_ports_and_hostname() {
     assert_eq!(bed.gateway_alive("g1"), Some(false));
     assert!(bed.programs.is_empty());
     assert!(!root.path().join("g1.pid").exists());
-    assert_eq!(bed.workers[0].prior_before_registration(), 2);
+    assert_eq!(bed.workers[0].prior_before_registration(), 0);
 
     // Same-port restart keeps URL/ports and exports HOSTNAME=gateway-e2e.
     bed.start_gateway("g1", false).await.unwrap();
@@ -729,5 +729,70 @@ async fn start_gateway_retries_same_port_on_restart_and_new_port_on_replace() {
     bed.ports = ports::preset([1, 2, p_next, p_next + 1]).pick(0).unwrap();
     bed.start_gateway("g1", true).await.unwrap();
     assert_eq!(bed.gateway(Some("g1")).unwrap(), gw_next);
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn start_gateway_over_grpc_with_no_live_listed_workers_skips_readiness() {
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        thread,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let stand_in = root.path().join("gw");
+    fs::write(&stand_in, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = TcpListener::bind((HOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0_u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let reply = if head.starts_with("GET /readiness ") {
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\ncontent-length: 14\r\nconnection: close\r\n\r\n{\"workers\":[]}"
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let mut bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    bed.workers[0].listed = false;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.gateway = stand_in;
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
+    bed.cell = Some(
+        cell::parse(
+            "shows: Empty gRPC restart.\ncontroller: { replicas: [lead] }\ngateways: [g1]\n\
+             workers: [{ name: a, wire: grpc }, { name: b, wire: grpc, joins: later }]\n\
+             script: [{ leave: a }, { restart: g1 }, { join: b }, { send: { as: s } }]\n\
+             expect: [{ answers: { of: s, status: 200 } }]",
+        )
+        .unwrap(),
+    );
+    bed.gateways = vec![Gateway {
+        name: "g1".to_string(),
+        url: format!("http://{HOST}:{port}"),
+        metrics: format!("http://{HOST}:{}/metrics", port + 1),
+        ports: (port, port + 1),
+        alive: false,
+    }];
+
+    tokio::time::timeout(Duration::from_secs(2), bed.start_gateway("g1", false))
+        .await
+        .expect("start_gateway hung waiting on /readiness with zero live workers")
+        .unwrap();
     bed.stop().await;
 }

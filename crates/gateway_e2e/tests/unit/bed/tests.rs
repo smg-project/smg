@@ -20,6 +20,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             alive: true,
         }],
         cell: None,
+        explain_sample: false,
         controller: None,
         controller_place: None,
         workers: workers
@@ -123,6 +124,28 @@ pub(crate) async fn with_standing_gateway(bed: &mut Bed, dir: &Path) {
     bed.spawn("gateway".to_string(), Command::new(&program), dir)
         .await
         .unwrap();
+}
+
+pub(crate) fn setup_gateway_restart_bed(
+    bed: &mut Bed,
+    dir: &Path,
+    cell: cell::Cell,
+    gw_one: &str,
+    gw_two: &str,
+    metrics_port: u16,
+) {
+    let port_of = |url: &str| -> u16 { url.rsplit(':').next().unwrap().parse().unwrap() };
+    let (p1, p2) = (port_of(gw_one), port_of(gw_two));
+    bed.dir = dir.to_path_buf();
+    bed.cell = Some(cell);
+    bed.gateways[0].url = gw_one.to_string();
+    bed.gateways[0].metrics = format!("http://{HOST}:{metrics_port}/metrics");
+    bed.gateways[0].ports = (p1, metrics_port);
+    bed.ports = ports::preset([p2, metrics_port]).pick(0).unwrap();
+}
+
+pub(crate) fn set_before_reap(bed: &mut Bed, notify: Arc<tokio::sync::Notify>) {
+    bed.before_reap = Some(notify);
 }
 
 pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str) {

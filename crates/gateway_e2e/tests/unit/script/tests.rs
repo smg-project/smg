@@ -436,38 +436,133 @@ expect: [{ answers: { of: one, status: 200 } }]
 
 #[tokio::test]
 async fn the_steps_of_a_gateways_name_kill_restart_and_replace_its_process() {
-    let cell: Cell = serde_yaml::from_str(
+    use crate::bed::tests::{setup_gateway_restart_bed, with_controller, with_standing_gateway};
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_url = "http://127.0.0.1:7001";
+    let ok_workers = json!({ "workers": [{ "url": worker_url, "is_healthy": true }] }).to_string();
+    let ok_resp = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ok_workers}",
+        ok_workers.len()
+    );
+    let r1 = ok_resp.clone();
+    let gw_one = writing(move |_| r1.clone());
+    let gw_two = writing(move |_| ok_resp.clone());
+    let gw_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let metrics_port: u16 = gw_metrics.rsplit(':').next().unwrap().parse().unwrap();
+
+    let cell = crate::cell::parse(
         "shows: A cell.\n\
          controller: { replicas: [lead] }\n\
          workers: [{ name: idle }]\n\
          script:\n\
            - kill: gateway\n\
            - restart: gateway\n\
+           - restart: gateway\n\
            - replace: gateway\n\
            - send: { as: one }\n\
          expect: [{ answers: { of: one, status: 200 } }]\n",
     )
     .unwrap();
-    let mut bed = bed_of(&[("idle", "http://127.0.0.1:7001")]);
-    let err = run_some(&cell, 0..1, &mut bed).await.unwrap_err();
-    let text = format!("{err:#}");
-    assert!(
-        text.contains("no running program `gateway`"),
-        "expected gateway kill path, got: {text}"
+    let mut bed = bed_of(&[("idle", worker_url)]);
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:7200",
+        "http://127.0.0.1:7203/metrics",
     );
+    with_standing_gateway(&mut bed, root.path()).await;
+    setup_gateway_restart_bed(
+        &mut bed,
+        root.path(),
+        cell.clone(),
+        &gw_one,
+        &gw_two,
+        metrics_port,
+    );
+
+    let pid_file = root.path().join("gateway.pid");
+    let pid = || std::fs::read_to_string(&pid_file).ok();
+    let first = pid().unwrap();
+
+    run_some(&cell, 0..1, &mut bed).await.unwrap();
+    assert_eq!(pid(), None);
+
+    // Restart after kill keeps the same URL and starts a new process.
+    run_some(&cell, 1..2, &mut bed).await.unwrap();
+    let second = pid().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(bed.gateway(Some("gateway")).unwrap(), gw_one);
+
+    // Restart while running ends the running process and keeps the same URL.
+    run_some(&cell, 2..3, &mut bed).await.unwrap();
+    let third = pid().unwrap();
+    assert_ne!(third, second);
+    assert_eq!(bed.gateway(Some("gateway")).unwrap(), gw_one);
+
+    // Replace while running moves the gateway to the new preset port/URL.
+    run_some(&cell, 3..4, &mut bed).await.unwrap();
+    let fourth = pid().unwrap();
+    assert_ne!(fourth, third);
+    assert_eq!(bed.gateway(Some("gateway")).unwrap(), gw_two);
+    bed.stop().await;
 }
 
 #[tokio::test]
 async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failures() {
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, Notify};
 
-    use crate::bed::tests::with_standing_gateway;
+    use crate::bed::tests::{set_before_reap, with_standing_gateway};
 
     let root = tempfile::tempdir().unwrap();
-    let mut bed = bed_of(&[]);
-    with_standing_gateway(&mut bed, root.path()).await;
+    let client = http::client().unwrap();
+    let ok_page = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let open_ended: OpenEnded = Arc::default();
 
-    // 1. A live open task on `gateway` is discarded cleanly on kill while `other` stays alive.
+    // 1. Live open task stays connected while paused inside reap_program, then is discarded.
+    let mut bed = bed_of(&[]);
+    *metrics_of(&mut bed) = format!("{ok_page}/metrics");
+    with_standing_gateway(&mut bed, root.path()).await;
+    let reap_entered = Arc::new(Notify::new());
+    set_before_reap(&mut bed, Arc::clone(&reap_entered));
+    let mut open = JoinSet::new();
+    let mut gw_open = GatewayOpen::new();
+    let mut g1_set = JoinSet::new();
+    let (dropped_tx, mut dropped_rx) = oneshot::channel::<()>();
+    g1_set.spawn(async move {
+        let _guard = dropped_tx;
+        std::future::pending::<Result<()>>().await
+    });
+    watch_open(
+        "gateway".to_string(),
+        "g1".to_string(),
+        g1_set,
+        &mut open,
+        &mut gw_open,
+    );
+    let mut seen = Seen::default();
+    let started = Instant::now();
+    tokio::select! {
+        res = gateway_step(("gateway", 0, None), &mut bed, &client, started, &mut open, (&mut gw_open, &open_ended, &mut seen)) => {
+            panic!("gateway_step finished before reap pause: {res:?}");
+        }
+        () = reap_entered.notified() => {
+            assert!(
+                matches!(dropped_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+                "open task was dropped before SIGKILL/reap completed"
+            );
+        }
+    }
+    bed.stop().await;
+
+    // 2. Completing kill discards gateway's open task while other gateway's failure still surfaces.
+    let mut bed = bed_of(&[]);
+    *metrics_of(&mut bed) = format!("{ok_page}/metrics");
+    with_standing_gateway(&mut bed, root.path()).await;
     let mut open = JoinSet::new();
     let mut gw_open = GatewayOpen::new();
     let mut g1_set = JoinSet::new();
@@ -476,7 +571,13 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
         let _guard = dropped_tx;
         std::future::pending::<Result<()>>().await
     });
-    watch_open("gateway".to_string(), g1_set, &mut open, &mut gw_open);
+    watch_open(
+        "gateway".to_string(),
+        "g1".to_string(),
+        g1_set,
+        &mut open,
+        &mut gw_open,
+    );
 
     let mut g2_set = JoinSet::new();
     let (fail_tx, fail_rx) = oneshot::channel::<()>();
@@ -484,16 +585,22 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
         let _ = fail_rx.await;
         Err(anyhow!("`other`: open request 1 ended with status 500"))
     });
-    watch_open("g2".to_string(), g2_set, &mut open, &mut gw_open);
-
-    let (own, mut seen) = (BTreeMap::new(), Seen::default());
-    gateway_step(
-        "gateway",
-        None,
-        &mut bed,
+    watch_open(
+        "g2".to_string(),
+        "other".to_string(),
+        g2_set,
         &mut open,
         &mut gw_open,
-        (&own, &mut seen),
+    );
+
+    let mut seen = Seen::default();
+    gateway_step(
+        ("gateway", 0, None),
+        &mut bed,
+        &client,
+        Instant::now(),
+        &mut open,
+        (&mut gw_open, &open_ended, &mut seen),
     )
     .await
     .unwrap();
@@ -502,25 +609,164 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
     let _ = fail_tx.send(());
     let err = open::end_open(&mut open).await.unwrap_err();
     assert!(format!("{err:#}").contains("`other`: open request 1 ended with status 500"));
+    bed.stop().await;
 
-    // 2. An open request on `gateway` that already failed before kill must fail the kill step.
-    with_standing_gateway(&mut bed, root.path()).await;
+    // 3. Dropping gw_open without signalling must not discard open request failures.
     let mut open = JoinSet::new();
     let mut gw_open = GatewayOpen::new();
-    let mut failed_set = JoinSet::new();
-    failed_set.spawn(async { Err(anyhow!("`prior`: open request 1 ended with status 503")) });
-    watch_open("gateway".to_string(), failed_set, &mut open, &mut gw_open);
-    sleep(Duration::from_millis(20)).await;
-    let err = gateway_step(
-        "gateway",
-        None,
-        &mut bed,
+    let mut set = JoinSet::new();
+    let (tx, rx) = oneshot::channel::<()>();
+    set.spawn(async move {
+        let _ = rx.await;
+        Err(anyhow!("`kept`: open request 1 ended with status 502"))
+    });
+    watch_open(
+        "gateway".to_string(),
+        "kept".to_string(),
+        set,
         &mut open,
         &mut gw_open,
-        (&own, &mut seen),
+    );
+    gw_open.clear();
+    let _ = tx.send(());
+    let err = open::end_open(&mut open).await.unwrap_err();
+    assert!(format!("{err:#}").contains("status 502"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_kill_catches_open_failure_that_finished_just_before_kill() {
+    use tokio::sync::oneshot;
+
+    use crate::bed::tests::with_standing_gateway;
+
+    let root = tempfile::tempdir().unwrap();
+    let client = http::client().unwrap();
+    let ok_page = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let open_ended: OpenEnded = Arc::default();
+
+    for round in 0..50 {
+        let mut bed = bed_of(&[]);
+        *metrics_of(&mut bed) = format!("{ok_page}/metrics");
+        with_standing_gateway(&mut bed, root.path()).await;
+        let mut open = JoinSet::new();
+        let mut gw_open = GatewayOpen::new();
+        let (tx, rx) = oneshot::channel::<()>();
+        let mut set = JoinSet::new();
+        set.spawn(async move {
+            let _ = rx.await;
+            Err(anyhow!("`race`: open request 1 ended with status 503"))
+        });
+        watch_open(
+            "gateway".to_string(),
+            "race".to_string(),
+            set,
+            &mut open,
+            &mut gw_open,
+        );
+        let _ = tx.send(());
+        let mut seen = Seen::default();
+        let step_res = gateway_step(
+            ("gateway", 0, None),
+            &mut bed,
+            &client,
+            Instant::now(),
+            &mut open,
+            (&mut gw_open, &open_ended, &mut seen),
+        )
+        .await;
+        let err = step_res
+            .and(open::end_open(&mut open).await)
+            .expect_err(&format!(
+                "round {round}: prior failure was silently discarded"
+            ));
+        assert!(format!("{err:#}").contains("status 503"), "{err:#}");
+        bed.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn gateway_kill_records_interruption_time_in_open_ended() {
+    use crate::{bed::tests::with_standing_gateway, expect};
+
+    let root = tempfile::tempdir().unwrap();
+    let client = http::client().unwrap();
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = idle_admin("http:7001", 1);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let gw_server = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()
+    });
+    let gw_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    *gateway_of(&mut bed) = gw_server;
+    *metrics_of(&mut bed) = format!("{gw_metrics}/metrics");
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let cell = crate::cell::parse(
+        "shows: Interrupted open request records end time.\n\
+         controller: { replicas: [lead] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: gone, open: true }\n\
+           - kill: gateway\n\
+           - restart: gateway\n\
+           - send: { as: after }\n\
+         expect:\n\
+           - answers: { of: after, status: 200, ended_before: gone }\n",
+    )
+    .unwrap();
+    let started = Instant::now();
+    let mut open = JoinSet::new();
+    let mut gw_open = GatewayOpen::new();
+    let open_ended: OpenEnded = Arc::new(Mutex::new(BTreeMap::from([(
+        "gone".to_string(),
+        vec![None],
+    )])));
+    let mut set = JoinSet::new();
+    set.spawn(std::future::pending::<Result<()>>());
+    watch_open(
+        "gateway".to_string(),
+        "gone".to_string(),
+        set,
+        &mut open,
+        &mut gw_open,
+    );
+    sleep(Duration::from_millis(5)).await;
+    let mut seen = Seen::default();
+    gateway_step(
+        ("gateway", 1, None),
+        &mut bed,
+        &client,
+        started,
+        &mut open,
+        (&mut gw_open, &open_ended, &mut seen),
     )
     .await
-    .unwrap_err();
-    assert!(format!("{err:#}").contains("`prior`: open request 1 ended with status 503"));
+    .unwrap();
+    let _ = open::end_open(&mut open).await;
+    seen.open_ended = std::mem::take(&mut *open_ended.lock().unwrap());
+    let killed_at = seen.open_ended["gone"][0];
+    assert!(
+        killed_at.is_some(),
+        "killed request stayed None in open_ended"
+    );
+    seen.answers.insert(
+        "after".to_string(),
+        vec![Answer {
+            status: 200,
+            ended_at: killed_at.unwrap() + Duration::from_millis(50),
+            ..Answer::default()
+        }],
+    );
+    let findings = expect::check(&cell, &seen, &|t| t.to_string());
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("did not end before `gone`")),
+        "{findings:?}"
+    );
     bed.stop().await;
 }

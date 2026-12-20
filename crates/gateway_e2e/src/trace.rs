@@ -11,6 +11,7 @@ use crate::{
     http,
     metrics::{Metric, Sample, EACH_GATEWAY},
     receipts::{Receipts, Sent},
+    script::StoppedGateway,
 };
 
 pub const PLACED_WITHOUT_CONTROLLER: &str = "smg_policy_placed_without_controller_total";
@@ -281,6 +282,17 @@ pub async fn check(
     client: &Client,
     at_rest: &[(&str, &[Sample])],
 ) -> (Option<Trace>, Vec<String>) {
+    check_with_stopped(cell, receipts, &[], bed, client, at_rest).await
+}
+
+pub(crate) async fn check_with_stopped(
+    cell: &Loaded,
+    receipts: &Receipts,
+    stopped: &[StoppedGateway],
+    bed: &Bed,
+    client: &Client,
+    at_rest: &[(&str, &[Sample])],
+) -> (Option<Trace>, Vec<String>) {
     let under_controller = cell.cell.states_controller();
     let sample = cell.final_spec().and_then(spec_explain_sample);
     if !under_controller && sample.is_none() {
@@ -299,7 +311,17 @@ pub async fn check(
     let bed_names = bed.gateway_names();
     for (index, &(name, page)) in at_rest.iter().enumerate() {
         let is_first = index == 0;
-        let mut gw_trace = Trace::from_metrics(page);
+        let prior: Vec<_> = stopped.iter().filter(|sg| sg.name == name).collect();
+        let all = prior.iter().flat_map(|sg| &sg.page).chain(page);
+        let mut gw_trace = Trace::from_metrics(all);
+        for sg in &prior {
+            gw_trace
+                .explained_locally
+                .extend(sg.explained.locally.iter().cloned());
+            gw_trace
+                .explained_ambiguous
+                .extend(sg.explained.ambiguous.iter().cloned());
+        }
         if sample.is_some() {
             let target = if bed_names.is_empty() {
                 bed.gateway(None)
@@ -310,8 +332,8 @@ pub async fn check(
                 Ok(url) => {
                     match explain_requests_via(url, name, is_first, client, receipts).await {
                         Ok(explained) => {
-                            gw_trace.explained_locally = explained.locally;
-                            gw_trace.explained_ambiguous = explained.ambiguous;
+                            gw_trace.explained_locally.extend(explained.locally);
+                            gw_trace.explained_ambiguous.extend(explained.ambiguous);
                         }
                         Err(error) => {
                             findings.push(label(
@@ -335,7 +357,11 @@ pub async fn check(
         }
         if under_controller {
             let expected = &cell.cell.expect;
-            let unstated = (page.iter()).filter(|sample| !states(expected, name, is_first, sample));
+            let unstated = prior
+                .iter()
+                .flat_map(|sg| &sg.page)
+                .chain(page)
+                .filter(|sample| !states(expected, name, is_first, sample));
             let mut rest = Trace::from_metrics(unstated);
             if !expects_local_placement_for(expected, name, is_first) {
                 rest.explained_locally
