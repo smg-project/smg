@@ -185,6 +185,17 @@ mod kept {
 
     #[cold]
     #[inline(never)]
+    pub(in crate::engine::framework) fn kept_decode(
+        index: u16,
+        profile: Planned<'_>,
+        cx: &Constraints<'_>,
+        partners_id: u32,
+    ) -> Option<u32> {
+        kept_turn(false, index, profile, cx, partners_id)
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(in crate::engine::framework) fn side_asked_again<const TOP: bool>(
         (profile, index): (Planned<'_>, u16),
         (facts, pool, cx): (&RequestFacts<'_>, &PoolFacts<'_>, &Constraints<'_>),
@@ -213,9 +224,8 @@ mod kept {
             .then(|| filter(profile, facts, cx, buf, set))
             .flatten();
         let lifted = emptied.map_or(LiftedVeto::None, |_| buf.lifted);
-        let top = TOP.then_some((index, pool));
         let pick = (lifted != LiftedVeto::Liveness)
-            .then(|| buf.keep_place(profile, facts, rows, kept, lifted, top))
+            .then(|| buf.keep_place::<TOP>(profile, index, facts, pool, rows, kept, lifted))
             .flatten();
         *room = match (pick, emptied) {
             (Some(pick), _) => pick,
@@ -228,7 +238,9 @@ mod kept {
 #[cfg(all(test, feature = "in-process"))]
 pub(crate) use kept::DecodeTurn;
 #[cfg(feature = "in-process")]
-pub(super) use kept::{kept_turn, prefill_classes_key, prefill_set_key, side_asked_again};
+pub(super) use kept::{
+    kept_decode, kept_turn, prefill_classes_key, prefill_set_key, side_asked_again,
+};
 #[cfg(feature = "in-process")]
 pub(crate) use kept::{DecodeOrigin, KeptTurn, LeftTurn, Lent, PairTurns, PrefillOrigin};
 #[derive(Clone, Copy, Debug)]
@@ -664,7 +676,7 @@ impl Engine {
                     .flatten();
                 #[cfg(not(feature = "in-process"))]
                 let kept = None;
-                *room = vetoed::paired_decode_with(
+                *room = vetoed::paired_decode_with::<false>(
                     &decode_half(),
                     classes,
                     pool,
@@ -1171,7 +1183,7 @@ impl Engine {
             pick.targets.pair_under(
                 &target_of(prefill),
                 decode,
-                Placing::Stages,
+                Placing::Stages as u8,
                 canary.is_some(),
             );
             return decision;

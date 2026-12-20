@@ -45,6 +45,19 @@ pub enum KvEventOpen<S: KvEventSink> {
     Skip,
 }
 
+/// Outcome of [`KvEventHost::enroll_member_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberEnroll {
+    /// Attached cleanly, or queued on a pending open (dropped if carrier open fails; re-enroll on reopen).
+    Attached,
+    /// Attached, but earlier batches for this rank already passed: restart to resync.
+    Resync,
+    /// Refused because the model's index is at worker capacity: retry when a place frees.
+    Full,
+    /// Not attached (no open shared engine row, or missing/invalid DP rank): do not retry on freed places.
+    Unavailable,
+}
+
 /// What the collector asks of the side its events subscriptions feed.
 pub trait KvEventHost: Send + Sync + 'static {
     /// The sink a worker's events subscription feeds.
@@ -91,8 +104,36 @@ pub trait KvEventHost: Send + Sync + 'static {
         false
     }
 
+    /// Like [`Self::enroll_member`], also reporting [`MemberEnroll::Full`] and
+    /// [`MemberEnroll::Unavailable`]. Default calls `enroll_member`; override this if delegating back.
+    fn enroll_member_checked(
+        &self,
+        engine: &str,
+        worker: &Arc<dyn Worker>,
+        model: &str,
+    ) -> MemberEnroll {
+        if self.enroll_member(engine, worker, model) {
+            MemberEnroll::Resync
+        } else {
+            MemberEnroll::Attached
+        }
+    }
+
+    /// Drains member URLs refused for capacity when `engine`'s carrier opened; a failed carrier
+    /// open drops queued members so the caller must re-enroll them after reopen.
+    fn take_refused_members(&self, _engine: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Runs on the blocking pool under the sink removal concurrency bound.
     fn remove_member(&self, _engine: &str, _worker_url: &str) {}
+
+    /// Like [`Self::remove_member`], returning freed index worker IDs. Default calls `remove_member`
+    /// and returns `0`; hosts freeing IDs must override this, and must not delegate back without doing so.
+    fn remove_member_count(&self, engine: &str, worker_url: &str) -> usize {
+        self.remove_member(engine, worker_url);
+        0
+    }
     /// Called under the slot lock by whoever frees the last slot of the model: it must not wait or
     /// call the collector. Neither a stop nor a dropped collector calls it.
     fn model_left(&self, _model: &str) {}
@@ -514,8 +555,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 let mut next_ticket = ticket;
                 let mut feed = None;
                 let mut backoff = Backoff::new();
-                let say_freed =
-                    || drop(task_freed.send((Arc::from(loop_model_id.as_str()), Arc::default())));
+                let say_freed = |count: usize| {
+                    let model: Arc<str> = Arc::from(loop_model_id.as_str());
+                    for _ in 0..count {
+                        let _ = task_freed.send((Arc::clone(&model), Arc::default()));
+                    }
+                };
                 loop {
                     // A refused task listens from ahead of its open: a place
                     // that frees behind the host's answer is not missed.
@@ -663,7 +708,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
     #[expect(clippy::too_many_arguments, reason = "what the task's loop holds")]
     async fn open_at_a_freed_place(
         freed: &mut broadcast::Receiver<(Arc<str>, Arc<AtomicBool>)>,
-        say_freed: impl FnOnce(),
+        say_freed: impl FnOnce(usize),
         slots: &Weak<Mutex<Slots<Slot>>>,
         key: &str,
         stopped: &AtomicBool,
@@ -701,7 +746,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 KvEventOpen::Feed(feed) => return Some(feed),
                 KvEventOpen::LoadsOnly => {}
                 KvEventOpen::Skip => {
-                    say_freed();
+                    say_freed(1);
                     return None;
                 }
             }

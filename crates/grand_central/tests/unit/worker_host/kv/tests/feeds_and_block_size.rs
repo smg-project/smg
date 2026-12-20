@@ -818,3 +818,16 @@ fn a_learning_says_its_log_line_behind_its_hold() {
     assert_eq!(*free.lock(), [true], "one line, said with the lock free");
     assert_eq!(f.tables.block_size(MODEL), Some(16));
 }
+
+#[test]
+fn removed_count_clears_the_stream_and_reports_zero_freed_ids() {
+    let f = Fixture::single(None);
+    let (_host, sink) = opened(&f);
+    assert_eq!(
+        sink.admit(f.row, 0, facts(1), &wide(1, 16)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.removed_count(f.row), 0);
+    assert_eq!(f.tables.indexed_blocks(f.row, 0), 0);
+    assert_eq!(sink.cursor(f.row, 0), None);
+}

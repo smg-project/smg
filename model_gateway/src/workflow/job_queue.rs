@@ -520,7 +520,7 @@ impl JobHost for AppContext {
         }
     }
 
-    fn failed(&self, job: &Job) {
+    fn failed_with_id(&self, job: &Job, own_id: Option<&WorkerId>) {
         if let Job::AddWorker {
             config,
             registration_mode: WorkerRegistrationMode::CreateOnly,
@@ -528,7 +528,10 @@ impl JobHost for AppContext {
         } = job
         {
             // Release before the failed status lets a retry reserve the address.
-            self.worker_registry.release_reservation(&config.url);
+            if let Some(id) = own_id {
+                self.worker_registry
+                    .release_reservation_if_id(&config.url, id);
+            }
         }
     }
 

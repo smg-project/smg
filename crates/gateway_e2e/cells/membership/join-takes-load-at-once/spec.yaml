@@ -3,8 +3,6 @@
 # for the warm-up request. A joined worker starts with an idle record, so the
 # pool has room immediately without a warm-up request.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     filter: [healthy]

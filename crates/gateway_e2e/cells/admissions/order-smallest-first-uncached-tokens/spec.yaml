@@ -5,8 +5,6 @@
 # profile's least-load, 16. prefix-affinity names the worker that holds a
 # prompt, from the prompts sent. That second load limit is never full here.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     filter: [healthy]

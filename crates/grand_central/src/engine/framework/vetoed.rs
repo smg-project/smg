@@ -759,12 +759,17 @@ impl<'a> Half<'a> {
         let kept = (key != 0 && !self.cx.excluded.is_empty())
             .then(|| pair::kept_turn(true, self.index, p, self.cx, key))
             .flatten();
-        let top = Some((self.index, pool));
         let step = kept
             .and_then(|at| {
-                scratch
-                    .single
-                    .keep_place(p, f, r, at, LiftedVeto::Overload, top)
+                scratch.single.keep_place::<true>(
+                    p,
+                    self.index,
+                    f,
+                    pool,
+                    r,
+                    at,
+                    LiftedVeto::Overload,
+                )
             })
             .unwrap_or_else(|| self.steered(pool, &mut scratch.single));
         (step, key)
@@ -1009,6 +1014,7 @@ pub(super) fn shadow_prefill(
     paired::<true>(sides, table, words.0, pool, &mut *back.scratch)
 }
 
+#[cfg(test)]
 pub(super) fn paired_decode(
     decode: &Half<'_>,
     classes: &[u32],
@@ -1016,10 +1022,10 @@ pub(super) fn paired_decode(
     buf: &mut Buffers,
     retry: bool,
 ) -> Decision {
-    paired_decode_with(decode, classes, pool, buf, retry, None)
+    paired_decode_with::<false>(decode, classes, pool, buf, retry, None)
 }
 
-pub(super) fn paired_decode_with(
+pub(super) fn paired_decode_with<const TRACED: bool>(
     decode: &Half<'_>,
     classes: &[u32],
     pool: &PoolFacts<'_>,
@@ -1032,14 +1038,21 @@ pub(super) fn paired_decode_with(
     if let Some(pick) = kept
         .filter(|_| buf.lifted == LiftedVeto::Overload && !decode.placed)
         .and_then(|at| {
-            let (p, f, r) = (decode.profile, decode.facts, decode.rows);
-            buf.keep_place(p, f, r, at, buf.lifted, None)
+            buf.keep_place::<TRACED>(
+                decode.profile,
+                decode.index,
+                decode.facts,
+                pool,
+                decode.rows,
+                at,
+                buf.lifted,
+            )
         })
     {
         return pick;
     }
     #[cfg(not(feature = "in-process"))]
-    let _ = kept;
+    let _ = (kept, TRACED);
     if buf.is_empty() {
         let trace = trace_of(decode.index, decode.facts, pool, decode.rows, &[], &[]);
         return shed(reason_of(PARTNERS), PARTNERS, trace).of_side(PairSide::Decode);
