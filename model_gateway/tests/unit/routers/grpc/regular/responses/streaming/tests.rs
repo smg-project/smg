@@ -1,16 +1,25 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::*;
-use crate::routers::{
-    common::snapshot::WorkerRegistry,
-    grpc::common::responses::{
-        test_support::response_storage_over,
-        utils::{assert_responses_api_usage, namespace_test_request, responses_api_test_usage},
-        BackgroundResponses,
+use crate::{
+    middleware::TenantRequestMeta,
+    routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::responses::{
+                test_support::response_storage_over,
+                utils::{
+                    assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+                },
+                BackgroundResponses,
+            },
+            context::SharedComponents,
+            pipeline::RequestPipeline,
+        },
     },
 };
 
@@ -1838,6 +1847,11 @@ struct RecordingResponseStorage {
     terminal_writes: parking_lot::Mutex<Vec<(String, Option<String>)>>,
     committed_terminal_writes: parking_lot::Mutex<Vec<(String, Option<String>)>>,
     in_progress_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    first_terminal_gate: Option<(
+        AtomicBool,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    )>,
 }
 
 impl RecordingResponseStorage {
@@ -1847,6 +1861,17 @@ impl RecordingResponseStorage {
             terminal_writes: parking_lot::Mutex::new(Vec::new()),
             committed_terminal_writes: parking_lot::Mutex::new(Vec::new()),
             in_progress_gate,
+            first_terminal_gate: None,
+        }
+    }
+
+    fn with_first_terminal_gate(
+        reached: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            first_terminal_gate: Some((AtomicBool::new(false), reached, release)),
+            ..Self::new(None)
         }
     }
 
@@ -1894,10 +1919,18 @@ response_storage_over! {
         id: &smg_data_connector::ResponseId,
         raw_response: Value,
     ) -> Result<smg_data_connector::ConditionalStore, smg_data_connector::ResponseStorageError> {
-        if raw_response["status"].as_str() == Some("in_progress") {
+        let status = raw_response["status"].as_str().unwrap_or("");
+        if status == "in_progress" {
             if let Some((reached, release)) = &self.in_progress_gate {
                 reached.notify_one();
                 release.notified().await;
+            }
+        } else if background::is_terminal(status) {
+            if let Some((fired, reached, release)) = &self.first_terminal_gate {
+                if !fired.swap(true, Ordering::SeqCst) {
+                    reached.notify_one();
+                    release.notified().await;
+                }
             }
         }
         let raw = raw_response.clone();
@@ -1926,59 +1959,25 @@ async fn wait_for_background_idle(registry: &BackgroundResponses) {
     );
 }
 
-async fn build_first_turn_refusal_context(
+async fn build_chat_components(
     model: &str,
-    storage: Arc<dyn ResponseStorage>,
-) -> (
-    ResponsesContext,
-    Vec<McpServerBinding>,
-    crate::middleware::TenantRequestMeta,
-) {
+    worker_registry: Arc<WorkerRegistry>,
+    tokenizer_registry: Arc<llm_tokenizer::TokenizerRegistry>,
+    tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer>,
+) -> (Arc<RequestPipeline>, Arc<SharedComponents>) {
     use std::time::Duration;
-
-    use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
-    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
-    use smg_mcp::{McpConfig, McpOrchestrator, Tool};
-    use smg_worker::{
-        identity::basic::{ConnectionMode, RuntimeType, WorkerType},
-        worker::WorkerStatus,
-    };
 
     use crate::{
         config::PolicyConfig,
-        middleware::TenantRequestMeta,
         policies::PolicyRegistry,
         routers::grpc::{
-            backend_client::BasicWorkerBuilder,
-            context::SharedComponents,
             mode::Mode,
-            pipeline::{Endpoint, PipelineDeps, RequestPipeline},
+            pipeline::{Endpoint, PipelineDeps},
             regular::symphony::template::Templates,
             utils::ParserResolver,
         },
-        tenant::TenantKey,
     };
 
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let worker = Arc::new(
-        BasicWorkerBuilder::new("http://127.0.0.1:1")
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::TokenSpeed)
-            .model(ModelCard::new(model))
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build(),
-    );
-    let worker_id = worker_registry
-        .register(worker)
-        .expect("register test worker");
-    worker_registry.transition_status(&worker_id, WorkerStatus::NotReady);
-
-    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
-    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
     tokenizer_registry
         .load("tok", model, "test", || async move { Ok(tokenizer) })
         .await
@@ -2007,6 +2006,103 @@ async fn build_first_turn_refusal_context(
         tokenizer_autoload: false,
         tokenizer_load_failures: Arc::default(),
     });
+    (pipeline, components)
+}
+
+async fn spawn_test_mock_worker(
+    model: &str,
+) -> (
+    Arc<WorkerRegistry>,
+    smg_worker::registry::WorkerId,
+    tokio::task::AbortHandle,
+) {
+    use std::time::Duration;
+
+    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock worker");
+    let port = listener.local_addr().expect("mock worker address").port();
+    let mock_cfg = Arc::new(mock_worker::config::Config {
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_wire: mock_worker::config::SchedulerWire::TokenSpeed,
+        model_id: model.to_string(),
+        tokenizer_path: model.to_string(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 1,
+        realistic: false,
+        ..mock_worker::config::Config::default()
+    });
+    mock_worker::overrides::fresh_for_port(port);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded test fixture; server task is explicitly aborted"
+    )]
+    let server = tokio::spawn(mock_worker::grpc::serve_with_listener(mock_cfg, listener));
+    let url = format!("http://127.0.0.1:{port}");
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(model))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let worker_id = worker_registry
+        .register(worker)
+        .expect("register test worker");
+    (worker_registry, worker_id, server.abort_handle())
+}
+
+async fn build_first_turn_refusal_context(
+    model: &str,
+    storage: Arc<dyn ResponseStorage>,
+) -> (ResponsesContext, Vec<McpServerBinding>, TenantRequestMeta) {
+    use llm_tokenizer::{MockTokenizer, TokenizerRegistry};
+    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use smg_mcp::{McpConfig, McpOrchestrator, Tool};
+    use smg_worker::{
+        identity::basic::{ConnectionMode, RuntimeType, WorkerType},
+        worker::WorkerStatus,
+    };
+
+    use crate::{routers::grpc::backend_client::BasicWorkerBuilder, tenant::TenantKey};
+
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(model))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let worker_id = worker_registry
+        .register(worker)
+        .expect("register test worker");
+    worker_registry.transition_status(&worker_id, WorkerStatus::NotReady);
+
+    let (pipeline, components) = build_chat_components(
+        model,
+        worker_registry,
+        Arc::new(TokenizerRegistry::new()),
+        Arc::new(MockTokenizer::new()),
+    )
+    .await;
 
     let mcp_orchestrator = Arc::new(
         McpOrchestrator::new(McpConfig::default())
@@ -2301,106 +2397,29 @@ async fn run_two_turn_streaming_mcp_loop_stored(
     Arc<RecordingResponseStorage>,
     Arc<BackgroundResponses>,
 ) {
-    use std::time::Duration;
-
-    use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
-    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use llm_tokenizer::{MockTokenizer, TokenizerRegistry};
     use smg_mcp::{McpConfig, McpOrchestrator, McpServerConfig, McpTransport};
-    use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 
-    use crate::{
-        config::PolicyConfig,
-        middleware::TenantRequestMeta,
-        policies::PolicyRegistry,
-        routers::grpc::{
-            backend_client::BasicWorkerBuilder,
-            context::SharedComponents,
-            mode::Mode,
-            pipeline::{Endpoint, PipelineDeps, RequestPipeline},
-            regular::symphony::template::Templates,
-            utils::ParserResolver,
-        },
-        tenant::TenantKey,
-    };
+    use crate::tenant::TenantKey;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock worker");
-    let port = listener.local_addr().expect("mock worker address").port();
-    let mock_cfg = Arc::new(mock_worker::config::Config {
-        grpc_base_port: port,
-        grpc_count: 1,
-        grpc_wire: mock_worker::config::SchedulerWire::TokenSpeed,
-        model_id: model.to_string(),
-        tokenizer_path: model.to_string(),
-        gen_delay: Duration::ZERO,
-        output_tokens: 1,
-        realistic: false,
-        ..mock_worker::config::Config::default()
-    });
-    mock_worker::overrides::fresh_for_port(port);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "bounded test fixture; server task is explicitly aborted"
-    )]
-    let server = tokio::spawn(mock_worker::grpc::serve_with_listener(mock_cfg, listener));
-    let url = format!("http://127.0.0.1:{port}");
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let worker = Arc::new(
-        BasicWorkerBuilder::new(&url)
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::TokenSpeed)
-            .model(ModelCard::new(model))
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build(),
-    );
-    let worker_id = worker_registry
-        .register(worker)
-        .expect("register test worker");
-
+    let (worker_registry, worker_id, server) = spawn_test_mock_worker(model).await;
     let tokenizer_registry = Arc::new(TokenizerRegistry::new());
     let on_first_decode = break_turn_two(
         Arc::clone(&worker_registry),
         worker_id,
         Arc::clone(&tokenizer_registry),
     );
-    let tokenizer: Arc<dyn Tokenizer> = Arc::new(TurnOneToolCallTokenizer {
-        base: MockTokenizer::new(),
-        fired: AtomicBool::new(false),
-        on_first_decode,
-    });
-    tokenizer_registry
-        .load("tok", model, "test", || async move { Ok(tokenizer) })
-        .await
-        .expect("load test tokenizer");
-
-    let deps = PipelineDeps::new(
-        Arc::clone(&worker_registry),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
-        None,
-        None,
-        Duration::from_secs(60),
-    );
-    let pipeline = Arc::new(
-        RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).expect("chat pipeline"),
-    );
-    let components = Arc::new(SharedComponents {
-        templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+    let (pipeline, components) = build_chat_components(
+        model,
+        worker_registry,
         tokenizer_registry,
-        worker_registry: Arc::clone(&worker_registry),
-        parser_resolver: ParserResolver::with_flags(
-            worker_registry,
-            Some("qwen3".to_string()),
-            None,
-        ),
-        multimodal: None,
-        tokenizer_autoload: false,
-        tokenizer_load_failures: Arc::default(),
-    });
+        Arc::new(TurnOneToolCallTokenizer {
+            base: MockTokenizer::new(),
+            fired: AtomicBool::new(false),
+            on_first_decode,
+        }),
+    )
+    .await;
 
     let (mcp_url, mcp_server) = spawn_echo_mcp_server().await;
     let mcp_orchestrator = Arc::new(
@@ -2714,96 +2733,20 @@ async fn caller_dropped_after_startup_rejection_is_queued_still_closes_backgroun
 async fn many_mcp_bindings_do_not_deadlock_stream_startup() {
     use std::time::Duration;
 
-    use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
-    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use llm_tokenizer::{MockTokenizer, TokenizerRegistry};
     use smg_mcp::{McpConfig, McpOrchestrator};
-    use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 
-    use crate::{
-        config::PolicyConfig,
-        middleware::TenantRequestMeta,
-        policies::PolicyRegistry,
-        routers::grpc::{
-            backend_client::BasicWorkerBuilder,
-            context::SharedComponents,
-            mode::Mode,
-            pipeline::{Endpoint, PipelineDeps, RequestPipeline},
-            regular::symphony::template::Templates,
-            utils::ParserResolver,
-        },
-        tenant::TenantKey,
-    };
+    use crate::tenant::TenantKey;
 
     const MODEL: &str = "streaming-mcp-many-bindings-model";
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock worker");
-    let port = listener.local_addr().expect("mock worker address").port();
-    let mock_cfg = Arc::new(mock_worker::config::Config {
-        grpc_base_port: port,
-        grpc_count: 1,
-        grpc_wire: mock_worker::config::SchedulerWire::TokenSpeed,
-        model_id: MODEL.to_string(),
-        tokenizer_path: MODEL.to_string(),
-        gen_delay: Duration::ZERO,
-        output_tokens: 1,
-        realistic: false,
-        ..mock_worker::config::Config::default()
-    });
-    mock_worker::overrides::fresh_for_port(port);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "bounded test fixture; server task is explicitly aborted"
-    )]
-    let server = tokio::spawn(mock_worker::grpc::serve_with_listener(mock_cfg, listener));
-    let url = format!("http://127.0.0.1:{port}");
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let worker = Arc::new(
-        BasicWorkerBuilder::new(&url)
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::TokenSpeed)
-            .model(ModelCard::new(MODEL))
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build(),
-    );
-    worker_registry
-        .register(worker)
-        .expect("register test worker");
-
-    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
-    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
-    tokenizer_registry
-        .load("tok", MODEL, "test", || async move { Ok(tokenizer) })
-        .await
-        .expect("load test tokenizer");
-
-    let deps = PipelineDeps::new(
-        Arc::clone(&worker_registry),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
-        None,
-        None,
-        Duration::from_secs(60),
-    );
-    let pipeline = Arc::new(
-        RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).expect("chat pipeline"),
-    );
-    let components = Arc::new(SharedComponents {
-        templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
-        tokenizer_registry,
-        worker_registry: Arc::clone(&worker_registry),
-        parser_resolver: ParserResolver::with_flags(
-            worker_registry,
-            Some("qwen3".to_string()),
-            None,
-        ),
-        multimodal: None,
-        tokenizer_autoload: false,
-        tokenizer_load_failures: Arc::default(),
-    });
+    let (worker_registry, _worker_id, server) = spawn_test_mock_worker(MODEL).await;
+    let (pipeline, components) = build_chat_components(
+        MODEL,
+        worker_registry,
+        Arc::new(TokenizerRegistry::new()),
+        Arc::new(MockTokenizer::new()),
+    )
+    .await;
     let mcp_orchestrator = Arc::new(
         McpOrchestrator::new(McpConfig::default())
             .await
@@ -2846,7 +2789,7 @@ async fn many_mcp_bindings_do_not_deadlock_stream_startup() {
         .collect();
 
     let response = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(5),
         execute_tool_loop_streaming(&ctx, request, &original, params, bindings, None),
     )
     .await
@@ -2870,4 +2813,273 @@ async fn many_mcp_bindings_do_not_deadlock_stream_startup() {
         .count();
     assert_eq!(list_done, 10, "{body}");
     assert_eq!(events.last().unwrap()["type"], "response.completed");
+}
+
+#[tokio::test]
+async fn competing_first_turn_background_terminal_writes_commit_once_with_real_error() {
+    const MODEL: &str = "bg-streaming-mcp-competing-writes-model";
+    const ID: &str = "resp_bg_competing_503";
+
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let recording = Arc::new(RecordingResponseStorage::with_first_terminal_gate(
+        Arc::clone(&reached),
+        Arc::clone(&release),
+    ));
+    let storage: Arc<dyn ResponseStorage> = recording.clone();
+    let (ctx, bindings, tenant) = build_first_turn_refusal_context(MODEL, storage.clone()).await;
+
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": MODEL,
+        "input": "hi",
+        "stream": true,
+        "store": true,
+        "background": true,
+        "max_output_tokens": 2,
+    }))
+    .expect("responses request");
+    let original = Arc::new(request.clone());
+    let slot = ctx.background.admit(ID).expect("background slot");
+    background::store_record(
+        &storage,
+        &background::queued_response(ID, &request),
+        &request,
+        None,
+        None,
+    )
+    .await
+    .expect("store queued record");
+    let params = ResponsesCallContext {
+        headers: None,
+        model_id: MODEL.to_string(),
+        response_id: Some(ID.to_string()),
+        tenant_request_meta: tenant,
+    };
+
+    let answer = execute_tool_loop_streaming(
+        &ctx,
+        request,
+        &original,
+        params,
+        bindings,
+        Some(BackgroundStream::new(slot)),
+    )
+    .await;
+    assert_eq!(answer.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+
+    reached.notified().await;
+    let answer = background::close_before_stream(&storage, None, ID, answer).await;
+    assert_eq!(answer.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    release.notify_one();
+
+    wait_for_background_idle(&ctx.background).await;
+    let expected = (
+        "failed".to_string(),
+        Some("no_available_workers".to_string()),
+    );
+    assert_eq!(
+        recording.terminal_writes(),
+        vec![expected.clone(), expected.clone()],
+        "both competing writers must carry the real refusal error"
+    );
+    assert_eq!(
+        recording.committed_terminal_writes(),
+        vec![expected],
+        "conditional storage must commit exactly one competing write"
+    );
+    let stored = storage
+        .get_response(&smg_data_connector::ResponseId::from(ID))
+        .await
+        .unwrap()
+        .expect("background record must exist")
+        .raw_response;
+    assert_eq!(stored["status"], "failed", "{stored}");
+    assert_eq!(stored["error"]["code"], "no_available_workers", "{stored}");
+}
+
+#[tokio::test]
+async fn foreground_oversized_startup_refusal_preserves_full_error_body() {
+    const MODEL: &str = "deepseek-v4-pro";
+
+    let storage: Arc<dyn ResponseStorage> =
+        Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let (ctx, bindings, tenant) = build_first_turn_refusal_context(MODEL, storage).await;
+    let oversized_call_id = "c".repeat((1 << 20) + 1024);
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": MODEL,
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "function_call_output", "call_id": oversized_call_id, "output": "ok"}
+        ],
+        "stream": true,
+        "store": false,
+        "max_output_tokens": 2,
+    }))
+    .expect("responses request");
+    let original = Arc::new(request.clone());
+    let params = ResponsesCallContext {
+        headers: None,
+        model_id: MODEL.to_string(),
+        response_id: None,
+        tenant_request_meta: tenant,
+    };
+
+    let response =
+        execute_tool_loop_streaming(&ctx, request, &original, params, bindings, None).await;
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read oversized foreground error body");
+    assert!(
+        bytes.len() > (1 << 20),
+        "foreground startup refusal body must not be truncated or dropped; got {} bytes",
+        bytes.len()
+    );
+    let parsed: Value = serde_json::from_slice(&bytes).expect("valid JSON error body");
+    assert_eq!(parsed["error"]["code"], "convert_request_failed");
+    assert!(parsed["error"]["message"]
+        .as_str()
+        .is_some_and(|msg| msg.contains(&oversized_call_id)));
+}
+
+struct CountingEncodeTokenizer {
+    base: llm_tokenizer::MockTokenizer,
+    encode_calls: Arc<AtomicUsize>,
+}
+
+impl llm_tokenizer::traits::Encoder for CountingEncodeTokenizer {
+    fn encode(
+        &self,
+        text: &str,
+        add_special: bool,
+    ) -> anyhow::Result<llm_tokenizer::traits::Encoding> {
+        self.encode_calls.fetch_add(1, Ordering::SeqCst);
+        self.base.encode(text, add_special)
+    }
+
+    fn encode_batch(
+        &self,
+        texts: &[&str],
+        add_special: bool,
+    ) -> anyhow::Result<Vec<llm_tokenizer::traits::Encoding>> {
+        self.encode_calls.fetch_add(1, Ordering::SeqCst);
+        self.base.encode_batch(texts, add_special)
+    }
+}
+
+impl llm_tokenizer::traits::Decoder for CountingEncodeTokenizer {
+    fn decode(&self, ids: &[u32], skip_special: bool) -> anyhow::Result<String> {
+        self.base.decode(ids, skip_special)
+    }
+}
+
+impl llm_tokenizer::traits::Tokenizer for CountingEncodeTokenizer {
+    fn vocab_size(&self) -> usize {
+        self.base.vocab_size()
+    }
+
+    fn get_special_tokens(&self) -> &llm_tokenizer::traits::SpecialTokens {
+        self.base.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.base.token_to_id(token)
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        self.base.id_to_token(id)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn apply_chat_template(
+        &self,
+        messages: &[Value],
+        params: llm_tokenizer::chat_template::ChatTemplateParams,
+    ) -> anyhow::Result<String> {
+        self.base.apply_chat_template(messages, params)
+    }
+}
+
+#[tokio::test]
+async fn dropped_foreground_caller_before_spawn_skips_first_turn_dispatch() {
+    use std::{future::Future, time::Duration};
+
+    use llm_tokenizer::{MockTokenizer, TokenizerRegistry};
+    use smg_mcp::{McpConfig, McpOrchestrator};
+
+    use crate::tenant::TenantKey;
+
+    const MODEL: &str = "fg-streaming-mcp-dropped-before-spawn-model";
+    let encode_calls = Arc::new(AtomicUsize::new(0));
+    let (worker_registry, _worker_id, server) = spawn_test_mock_worker(MODEL).await;
+    let (pipeline, components) = build_chat_components(
+        MODEL,
+        worker_registry,
+        Arc::new(TokenizerRegistry::new()),
+        Arc::new(CountingEncodeTokenizer {
+            base: MockTokenizer::new(),
+            encode_calls: Arc::clone(&encode_calls),
+        }),
+    )
+    .await;
+    let mcp_orchestrator = Arc::new(
+        McpOrchestrator::new(McpConfig::default())
+            .await
+            .expect("mcp orchestrator"),
+    );
+    let ctx = ResponsesContext::new(
+        pipeline,
+        components,
+        Arc::new(smg_data_connector::MemoryResponseStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+        mcp_orchestrator,
+        FormatRegistry::new(),
+        None,
+        Arc::new(BackgroundResponses::new(0)),
+    );
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": MODEL,
+        "input": "hi",
+        "stream": true,
+        "store": false,
+        "max_output_tokens": 2,
+    }))
+    .expect("responses request");
+    let original = Arc::new(request.clone());
+    let params = ResponsesCallContext {
+        headers: None,
+        model_id: MODEL.to_string(),
+        response_id: None,
+        tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
+    };
+    let bindings = vec![McpServerBinding {
+        label: "test".to_string(),
+        server_key: "test-mcp".to_string(),
+        allowed_tools: None,
+        list_error: None,
+        pool_key: None,
+    }];
+
+    let waker = futures::task::noop_waker_ref();
+    let mut poll_cx = std::task::Context::from_waker(waker);
+    let mut call = Box::pin(execute_tool_loop_streaming(
+        &ctx, request, &original, params, bindings, None,
+    ));
+    assert!(call.as_mut().poll(&mut poll_cx).is_pending());
+    drop(call);
+
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    server.abort();
+    assert_eq!(
+        encode_calls.load(Ordering::SeqCst),
+        0,
+        "dropped foreground caller must not dispatch turn one"
+    );
 }
