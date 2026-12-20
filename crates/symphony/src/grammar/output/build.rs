@@ -1,10 +1,12 @@
 //! What an output grammar is built into: the grammar itself ([`Tree`]), or the length of the text
-//! [`Grammar::payload_text`] writes for it ([`Length`]), counted without building it. One builder
-//! makes both, so a turn over a size bound is refused before anything of it is built: the
-//! lengths of the pieces a grammar repeats (a value in each list that holds it, a call in each
-//! place one is written) are added up, not copied.
+//! [`Grammar::payload_text`] writes for it ([`Length`]), counted without building it.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{hash_map::Entry, HashMap},
+    rc::Rc,
+    sync::Arc,
+};
 
 use serde_json::{json, Map, Value};
 
@@ -14,12 +16,8 @@ use crate::{
     grammar::{json_len, schema::without_annotations, Bound, Grammar, Tag},
 };
 
-/// The two groups of definitions a tool's schema may carry, which each JSON value of it takes
-/// along so its `$ref`s resolve.
 const DEFINITIONS: [&str; 2] = ["$defs", "definitions"];
 
-/// One JSON value of a parameter, before it is written: the values of a type under a part of the
-/// tool's schema, a constant, or every value of a type.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Json<'a> {
     Schema(&'a Map<String, Value>, Kind),
@@ -28,7 +26,6 @@ pub(super) enum Json<'a> {
 }
 
 impl Json<'_> {
-    /// The schema of the value, without the tool's definitions.
     fn own(self) -> Value {
         match self {
             Self::Schema(schema, kind) => {
@@ -38,41 +35,40 @@ impl Json<'_> {
             Self::Any(kind) => kind.any_schema(),
         }
     }
+
+    fn source(self) -> (*const (), Option<Kind>) {
+        match self {
+            Self::Schema(schema, kind) => (std::ptr::from_ref(schema).cast(), Some(kind)),
+            Self::Literal(value) => (std::ptr::from_ref(value).cast(), None),
+            Self::Any(kind) => (std::ptr::null(), Some(kind)),
+        }
+    }
 }
 
-/// What an output grammar is built into, node by node.
+type ValueKey = (*const Value, (*const (), Option<Kind>));
+
 pub(super) trait Build {
     type Node: Clone;
 
-    /// A leaf, as it is.
     fn leaf(&self, grammar: Grammar) -> Self::Node;
     fn sequence(&self, elements: Vec<Self::Node>) -> Self::Node;
     fn or(&self, elements: Vec<Self::Node>) -> Self::Node;
     fn optional(&self, content: Self::Node) -> Self::Node;
     fn star(&self, content: Self::Node) -> Self::Node;
     fn tag(&self, begin: String, content: Self::Node, end: Bound) -> Self::Node;
-    /// JSON of `schema`, the request's answer format, its `whitespace` between tokens as the
-    /// table has it.
     fn schema(&self, schema: &Value, whitespace: Whitespace) -> Self::Node;
-    /// JSON of one value of a call, which carries the definitions of `root`, the tool's schema,
-    /// so its `$ref`s resolve, without the patterns xgrammar does not compile, its strings
-    /// holding none of `excludes`.
     fn value(&self, json: Json<'_>, root: Root<'_>, excludes: &[String]) -> Self::Node;
 }
 
-/// The parts of a turn's JSON values, each read once: a value's own schema, and each definition
-/// of a tool's schema.
 #[derive(Default)]
 struct Parts {
     own: RefCell<HashMap<OwnKey, Rc<Part>>>,
     definitions: RefCell<HashMap<*const Value, Rc<Definitions>>>,
 }
 
-/// A value's own schema: the schema it is typed under, and its type.
 type OwnKey = (*const Map<String, Value>, Kind);
 
 impl Parts {
-    /// The value's own schema, without the tool's definitions.
     fn own(&self, json: Json<'_>) -> Rc<Part> {
         let key = match json {
             Json::Schema(schema, kind) => Some((std::ptr::from_ref(schema), kind)),
@@ -88,7 +84,6 @@ impl Parts {
         part
     }
 
-    /// The definitions of `root`, a tool's schema.
     fn definitions(&self, root: Root<'_>) -> Rc<Definitions> {
         let key = std::ptr::from_ref(root.0);
         if let Some(definitions) = self.definitions.borrow().get(&key) {
@@ -102,8 +97,6 @@ impl Parts {
     }
 }
 
-/// A part of a value's schema as it is written: without its annotations and the patterns
-/// xgrammar does not compile; its length; and the definitions it refers to.
 struct Part {
     schema: Value,
     len: usize,
@@ -123,8 +116,6 @@ impl Part {
     }
 }
 
-/// The definitions a part refers to: each `$ref` to `#/$defs/NAME` or `#/definitions/NAME`, or
-/// below one, names one; any other reference may reach any of them.
 #[derive(Default)]
 struct Refs {
     to: Vec<(usize, String)>,
@@ -158,8 +149,6 @@ impl Refs {
     }
 }
 
-/// The group and name of the definition `pointer` points at or below, or `None` for any other
-/// pointer and for a name with an escape.
 fn definition(pointer: &str) -> Option<(usize, String)> {
     let mut segments = pointer.strip_prefix("#/")?.split('/');
     let group = segments.next()?;
@@ -170,15 +159,30 @@ fn definition(pointer: &str) -> Option<(usize, String)> {
     Some((at, name.to_string()))
 }
 
-/// A tool's groups of definitions, in [`DEFINITIONS`]' order: each definition of a group that
-/// maps names to schemas is a part; any other group is written whole.
 struct Definitions {
     groups: Vec<(usize, Group)>,
 }
 
 enum Group {
-    Named(Vec<(String, Part)>),
+    Named(Vec<(String, Part)>, Box<[usize]>),
     Whole(Part),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The harness runs each test on a thread of its own, so this count is per test.
+    static NAMES_READ: Cell<usize> = const { Cell::new(0) };
+    static VALUES_MEASURED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn names_read() -> usize {
+    NAMES_READ.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn values_measured() -> usize {
+    VALUES_MEASURED.with(Cell::get)
 }
 
 impl Definitions {
@@ -188,12 +192,15 @@ impl Definitions {
             .enumerate()
             .filter_map(|(at, key)| {
                 let group = match root.as_object()?.get(*key)? {
-                    Value::Object(named) => Group::Named(
-                        named
+                    Value::Object(named) => {
+                        let named: Vec<(String, Part)> = named
                             .iter()
                             .map(|(name, schema)| (name.clone(), Part::of(schema.clone())))
-                            .collect(),
-                    ),
+                            .collect();
+                        let mut by_name: Box<[usize]> = (0..named.len()).collect();
+                        by_name.sort_unstable_by(|&a, &b| named[a].0.cmp(&named[b].0));
+                        Group::Named(named, by_name)
+                    }
                     whole => Group::Whole(Part::of(whole.clone())),
                 };
                 Some((at, group))
@@ -202,14 +209,12 @@ impl Definitions {
         Self { groups }
     }
 
-    /// The definitions `own` reaches, directly or through others, per group: the indices of
-    /// the named ones in the group's order (all of them where a reference may reach any).
     fn reached(&self, own: &Part) -> Vec<Vec<usize>> {
         let mut seen: Vec<Vec<bool>> = self
             .groups
             .iter()
             .map(|(_, group)| match group {
-                Group::Named(named) => vec![false; named.len()],
+                Group::Named(named, _) => vec![false; named.len()],
                 Group::Whole(_) => Vec::new(),
             })
             .collect();
@@ -220,11 +225,19 @@ impl Definitions {
                 break;
             }
             for ((group_at, group), seen) in self.groups.iter().zip(&mut seen) {
-                let Group::Named(named) = group else { continue };
+                let Group::Named(named, by_name) = group else {
+                    continue;
+                };
                 if group_at != at {
                     continue;
                 }
-                if let Some(index) = named.iter().position(|(known, _)| known == name) {
+                let found = by_name.binary_search_by(|&index| {
+                    #[cfg(test)]
+                    NAMES_READ.with(|read| read.set(read.get() + 1));
+                    named[index].0.cmp(name)
+                });
+                if let Ok(found) = found {
+                    let index = by_name[found];
                     if !seen[index] {
                         seen[index] = true;
                         any |= named[index].1.refs.any;
@@ -243,8 +256,6 @@ impl Definitions {
     }
 }
 
-/// One JSON value's schema: its own part, and each group of definitions it carries (one its own
-/// schema holds itself is not carried), whole or with the named definitions it reaches.
 struct Document<'a> {
     own: &'a Part,
     carried: Vec<(&'static str, Carried<'a>)>,
@@ -270,8 +281,8 @@ impl<'a> Document<'a> {
             .filter_map(|((at, group), reached)| {
                 let carried = match group {
                     Group::Whole(part) => Carried::Whole(part),
-                    Group::Named(_) if reached.is_empty() => return None,
-                    Group::Named(named) => {
+                    Group::Named(..) if reached.is_empty() => return None,
+                    Group::Named(named, _) => {
                         Carried::Named(reached.iter().map(|&index| &named[index]).collect())
                     }
                 };
@@ -324,7 +335,6 @@ impl<'a> Document<'a> {
     }
 }
 
-/// The grammar itself.
 #[derive(Default)]
 pub(super) struct Tree {
     parts: Parts,
@@ -378,12 +388,12 @@ impl Build for Tree {
     }
 }
 
-/// The length of the text each node is written as. The fixed pieces are worked out once, each
-/// the length of a node around placeholders less the placeholders'; a value's schema and each
-/// tool's definitions are measured once, and every copy of them is a sum.
 pub(super) struct Length {
     pieces: Pieces,
     parts: Parts,
+    documents: RefCell<HashMap<ValueKey, usize>>,
+    measured: Cell<usize>,
+    stop: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -395,12 +405,17 @@ struct Pieces {
     tag: usize,
     json_schema: usize,
     excludes: usize,
-    /// The whitespace bound's key around its number.
     whitespace: usize,
 }
 
 impl Length {
     pub(super) fn new() -> Self {
+        Self::up_to(usize::MAX)
+    }
+
+    /// Once the values measured pass `stop`, the values left are not measured and each is taken as
+    /// `usize::MAX` long; the result is then past `stop` but not always the whole.
+    pub(super) fn up_to(stop: usize) -> Self {
         let empty = Grammar::ConstString(String::new());
         let empty_len = json_len(&empty);
         let wrapped = |grammar: Grammar| json_len(&grammar) - empty_len;
@@ -432,10 +447,12 @@ impl Length {
         Self {
             pieces,
             parts: Parts::default(),
+            documents: RefCell::default(),
+            measured: Cell::default(),
+            stop,
         }
     }
 
-    /// `count` elements of `total` length in a list `empty` long without them.
     fn listed(empty: usize, count: usize, total: usize) -> usize {
         empty
             .saturating_add(total)
@@ -502,8 +519,20 @@ impl Build for Length {
     }
 
     fn value(&self, json: Json<'_>, root: Root<'_>, excludes: &[String]) -> usize {
-        let own = self.parts.own(json);
-        let definitions = self.parts.definitions(root);
-        self.json_schema(Document::of(&own, &definitions).len(), excludes)
+        let key = (std::ptr::from_ref(root.0), json.source());
+        let document = match self.documents.borrow_mut().entry(key) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(_) if self.measured.get() > self.stop => usize::MAX,
+            Entry::Vacant(place) => {
+                #[cfg(test)]
+                VALUES_MEASURED.with(|measured| measured.set(measured.get() + 1));
+                let own = self.parts.own(json);
+                let definitions = self.parts.definitions(root);
+                let len = Document::of(&own, &definitions).len();
+                self.measured.set(self.measured.get().saturating_add(len));
+                *place.insert(len)
+            }
+        };
+        self.json_schema(document, excludes)
     }
 }

@@ -1,0 +1,28 @@
+[package]
+name = "grand-central-perf"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Grand Central's cost per decision, base against head, by cells that are each a part of a decision's road: the driver of the crate's own bench programs"
+
+[lib]
+name = "grand_central_perf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "grand-central-perf"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+gateway-perf = { path = "../gateway_perf" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+toml = "1.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

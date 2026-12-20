@@ -136,7 +136,7 @@ jobs:
             Do NOT open pull requests. Do NOT edit repository files.
             One issue per engine, nothing else.
           claude_args: |
-            --model claude-opus-4-6
+            --model claude-opus-5-5
             --max-turns 40
             --allowedTools "Read,Glob,Grep,Bash,WebFetch,WebSearch,TaskCreate,TaskUpdate,TaskGet"
         env:

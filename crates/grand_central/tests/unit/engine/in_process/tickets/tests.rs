@@ -1,0 +1,1154 @@
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::atomic::AtomicU64,
+    time::{Duration, Instant},
+};
+
+use super::*;
+use crate::{
+    document::spec::{AppliedSpec, PolicySpec},
+    engine::{
+        framework::admission::edges::tests::logged,
+        in_process::{request::Ticket, WorkerLists},
+        PlaceRequest,
+    },
+    store::GatewayId,
+    tracking::lease::{LeaseId, ReleaseReason},
+};
+
+mod aged;
+mod bands;
+mod best_fit;
+mod earlier_lead;
+mod estimate;
+mod exits;
+mod gateways;
+mod host_calls;
+mod leader_terms;
+mod new_leader_full;
+mod order;
+mod pass;
+mod put_out;
+mod queues;
+mod smallest_first;
+mod tenants;
+mod ticket_ends;
+mod turned;
+
+const ADMISSION: &str = "batch";
+const MODEL: &str = "model-a";
+
+const TERMS: Terms = Terms {
+    queue_timeout: Duration::from_secs(10),
+    queue_size: 3,
+    retry_after: (2, 5),
+};
+
+const PART: Part = Part {
+    tokens: 8,
+    uncached: 0,
+};
+
+impl Turned {
+    #[cfg(feature = "controller")]
+    pub(crate) fn tell(&self, id: u64) {
+        self.list((Instant::now(), Reverse(0), id));
+    }
+
+    pub(crate) fn take(&self) -> Vec<u64> {
+        self.take_unless(|| false).unwrap_or_default()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn tell_named(&self, lease: u64) -> bool {
+        self.name(lease)
+    }
+}
+
+fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: Instant) {
+    let mut file = tickets.file.lock();
+    let lent = file.under;
+    let ages = room.entries().ages();
+    file.wake(admission, model, room, ages, lent, now);
+}
+
+thread_local! {
+    /// A case's step, run once where this thread's request reaches the file's lock.
+    static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// A case's step, run once at entry to `LeftCleanup::drop`'s `room.unbook`.
+    static AT_THE_LEFT_CLEANUP_UNBOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Runs once when `Tickets::seek_with` enters `PutOut::Deferred`, before acquiring `self.file`.
+    static AT_THE_SEEK_DEFERRED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Runs once on entry to `Tickets::wake_one`, before acquiring `self.file`.
+    static AT_THE_WAKE_ONE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_at_the_file() {
+    if let Some(step) = AT_THE_FILE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(in crate::engine::in_process) fn at_the_file(step: impl FnOnce() + 'static) {
+    AT_THE_FILE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_at_the_left_cleanup_unbook() {
+    if let Some(step) = AT_THE_LEFT_CLEANUP_UNBOOK.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(in crate::engine::in_process) fn at_the_left_cleanup_unbook(step: impl FnOnce() + 'static) {
+    AT_THE_LEFT_CLEANUP_UNBOOK.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_at_the_seek_deferred() {
+    if let Some(step) = AT_THE_SEEK_DEFERRED.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(in crate::engine::in_process) fn at_the_seek_deferred(step: impl FnOnce() + 'static) {
+    AT_THE_SEEK_DEFERRED.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_at_the_wake_one() {
+    if let Some(step) = AT_THE_WAKE_ONE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(in crate::engine::in_process) fn at_the_wake_one(step: impl FnOnce() + 'static) {
+    AT_THE_WAKE_ONE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+static ROOMS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+struct Pool {
+    free: Cell<u32>,
+    booked: Cell<u32>,
+    by_tokens: Cell<bool>,
+    largest: Cell<u32>,
+    looks: Cell<u32>,
+    blind: Cell<bool>,
+    loses: Cell<u32>,
+    unstaffed: Cell<bool>,
+    unlisted: Cell<bool>,
+    waits: Cell<bool>,
+    floor: i32,
+    top: i32,
+    terms: Terms,
+    entries: BandEntries,
+    number: u64,
+    ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
+    seekers: RefCell<Vec<i32>>,
+    turns: RefCell<Vec<i32>>,
+    sought: Cell<(bool, bool)>,
+    /// Whether an unbook hold or stale refresh is active on this mock room.
+    unbooking: Cell<bool>,
+}
+
+impl Pool {
+    fn with_room(free: u32) -> Self {
+        Self {
+            seekers: RefCell::default(),
+            turns: RefCell::default(),
+            sought: Cell::new((true, true)),
+            unbooking: Cell::new(false),
+            free: Cell::new(free),
+            booked: Cell::new(0),
+            by_tokens: Cell::new(false),
+            largest: Cell::new(u32::MAX),
+            looks: Cell::new(0),
+            blind: Cell::new(false),
+            loses: Cell::new(0),
+            unstaffed: Cell::new(false),
+            unlisted: Cell::new(false),
+            waits: Cell::new(false),
+            floor: i32::MIN,
+            top: -1,
+            terms: TERMS,
+            entries: BandEntries::NONE,
+            number: ROOMS.fetch_add(1, Ordering::Relaxed) + 1,
+            ended: RefCell::default(),
+        }
+    }
+
+    fn asks(&self, part: Part) -> u32 {
+        if self.by_tokens.get() {
+            part.tokens
+        } else {
+            1
+        }
+    }
+
+    fn fits(&self, part: Part, band: Option<i32>) -> bool {
+        let level = band.map_or(0, |band| self.entries.level_of(band));
+        let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
+        let room = if self.by_tokens.get() {
+            f64::from(self.booked.get() + part.tokens) <= ceiling
+        } else {
+            f64::from(self.booked.get()) < ceiling
+        };
+        room && part.tokens <= self.largest.get()
+    }
+}
+
+impl Room for Pool {
+    fn holds(&self, band: i32) -> bool {
+        (self.floor..=self.top).contains(&band)
+    }
+
+    fn book(&self, part: Part, _: u8, band: Option<i32>) -> bool {
+        if self.loses.get() != 0 {
+            self.loses.set(self.loses.get() - 1);
+            return false;
+        }
+        let fits = self.fits(part, band);
+        if fits {
+            self.booked.set(self.booked.get() + self.asks(part));
+        }
+        fits
+    }
+
+    fn candidate(&self, part: Part, _: u8, band: i32) -> bool {
+        if self.blind.get() {
+            return false;
+        }
+        self.looks.set(self.looks.get() + 1);
+        self.fits(part, Some(band))
+    }
+
+    /// An arrival that passes puts its part on its worker at its pick; the room's one load limit
+    /// holds the part from here, as it holds a turn's.
+    fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.book(part, pools, Some(band))
+    }
+
+    /// The room's one load limit: its ceiling for the band less what is
+    /// booked, in requests or in tokens, as the load limit counts.
+    fn measure(&self, band: i32) -> Measure {
+        let level = self.entries.level_of(band);
+        let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
+        let by_tokens = self.by_tokens.get();
+        Measure {
+            room: ceiling - f64::from(self.booked.get()),
+            whole: ceiling,
+            request: if by_tokens { 0.0 } else { 1.0 },
+            token: if by_tokens { 1.0 } else { 0.0 },
+            uncached: 0.0,
+            pool: 1,
+        }
+    }
+
+    fn unbook(&self, part: Part, _: u8) {
+        self.booked.set(self.booked.get() - self.asks(part));
+    }
+
+    fn unbooking_closed(&self) -> bool {
+        self.unbooking.get()
+    }
+
+    fn unstaffed(&self) -> bool {
+        self.unstaffed.get()
+    }
+
+    fn unlisted(&self) -> bool {
+        self.unlisted.replace(false)
+    }
+
+    fn number(&self) -> u64 {
+        self.number
+    }
+
+    fn waits(&self, any: bool) {
+        self.waits.set(any);
+    }
+
+    fn terms(&self) -> Terms {
+        self.terms
+    }
+
+    fn entries(&self) -> &BandEntries {
+        &self.entries
+    }
+
+    fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+        self.ended.borrow_mut().push((band, end, waited));
+    }
+
+    fn put_out(&self, _: Part, _: u8, band: i32) -> bool {
+        self.seekers.borrow_mut().push(band);
+        false
+    }
+
+    fn put_out_checked(&self, _: Part, _: u8, band: i32) -> PutOut {
+        if self.unbooking.get() {
+            return PutOut::Deferred;
+        }
+        self.seekers.borrow_mut().push(band);
+        PutOut::None
+    }
+
+    fn sought(&self, _: i32) -> (bool, bool) {
+        self.sought.get()
+    }
+
+    fn took_turn(&self, _: Part, _: u8, band: i32, _: Carried) {
+        self.turns.borrow_mut().push(band);
+    }
+
+    fn owing(&self) -> Option<&LoadLimits> {
+        None
+    }
+}
+
+fn ended(pool: &Pool) -> Vec<(i32, TicketEnd, Duration)> {
+    pool.ended.borrow().clone()
+}
+
+type ByName = Vec<(String, i32, TicketEnd, Duration)>;
+
+#[derive(Debug, Default)]
+struct Spec(
+    HashMap<(&'static str, &'static str), Pool>,
+    u64,
+    RefCell<ByName>,
+);
+
+impl Spec {
+    fn of(free: u32) -> Self {
+        Self::default().with(ADMISSION, MODEL, Pool::with_room(free))
+    }
+
+    fn later(mut self) -> Self {
+        self.1 += 1;
+        self
+    }
+
+    fn under(mut self, engine: &InProcess) -> Self {
+        self.1 = engine.tickets.file.lock().under;
+        self
+    }
+
+    fn with(mut self, admission: &'static str, model: &'static str, pool: Pool) -> Self {
+        self.0.insert((admission, model), pool);
+        self
+    }
+
+    fn pool(&self) -> &Pool {
+        &self.0[&(ADMISSION, MODEL)]
+    }
+}
+
+impl Rooms for Spec {
+    type Room<'a> = &'a Pool;
+
+    fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<&'a Pool> {
+        let found = self
+            .0
+            .iter()
+            .find(|((a, m), _)| *a == admission && *m == model);
+        found.map(|(_, pool)| pool)
+    }
+
+    fn number(&self) -> u64 {
+        self.1
+    }
+
+    fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+        let told = (admission.to_owned(), band, end, waited);
+        self.2.borrow_mut().push(told);
+    }
+}
+
+fn by_name(spec: &Spec) -> ByName {
+    let mut told = spec.2.borrow().clone();
+    told.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    told
+}
+
+fn asked(band: i32, seed: u64) -> Asked<'static> {
+    Asked {
+        admission: ADMISSION,
+        model: MODEL,
+        band,
+        part: PART,
+        pools: 1,
+        seed,
+        tenant: 0,
+        ticket: None,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        held_tokens: 0,
+    }
+}
+
+fn held(admitted: Admitted) -> u64 {
+    match admitted {
+        Admitted::Held { id, .. } => id,
+        other => panic!("no ticket: {other:?}"),
+    }
+}
+
+/// How the wait of `id` stands, with no timer run.
+fn stands(tickets: &Tickets, id: u64) -> Option<Wait> {
+    tickets.waiter(id).and_then(|waiter| waiter.read())
+}
+
+#[test]
+fn a_request_passes_where_it_fits_and_takes_a_ticket_where_it_does_not() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(1), Instant::now());
+    let passed = tickets.admit(&asked(-100, 1), spec.pool(), &spec, now);
+    assert_eq!(
+        passed,
+        Admitted::Arrived {
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
+        }
+    );
+    assert_eq!(spec.pool().booked.get(), 1);
+    assert!(!spec.pool().waits.get());
+
+    let second = tickets.admit(&asked(-100, 2), spec.pool(), &spec, now);
+    let Admitted::Held {
+        id,
+        max_wait_micros,
+        filed: true,
+    } = second
+    else {
+        panic!("{second:?}");
+    };
+    assert_eq!(max_wait_micros, 10_000_000);
+    assert_ne!(id & LeaseId::OWN, 0);
+    assert!(spec.pool().waits.get());
+    assert_eq!(
+        spec.pool().booked.get(),
+        1,
+        "a waiting ticket books nothing"
+    );
+    assert_eq!(stands(&tickets, id), None);
+}
+
+#[test]
+fn the_higher_band_goes_first_then_the_earlier_arrival() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let high = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+    let later = held(tickets.admit(&asked(-10, 3), spec.pool(), &spec, now));
+
+    for (turn, first) in [high, later, low].into_iter().enumerate() {
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        assert_eq!(stands(&tickets, first), None, "turn {turn}: no room yet");
+        spec.pool().free.set(spec.pool().free.get() + 1);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        assert_eq!(stands(&tickets, first), Some(Wait::Now), "turn {turn}");
+        let booked = u32::try_from(turn).expect("small") + 1;
+        assert_eq!(spec.pool().booked.get(), booked, "a turn books at once");
+    }
+    assert!(!spec.pool().waits.get(), "the order is empty");
+}
+
+#[test]
+fn a_new_arrival_passes_no_ticket_ahead_of_it() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let waiting = held(tickets.admit(&asked(-50, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+
+    let same = tickets.admit(&asked(-50, 2), spec.pool(), &spec, now);
+    assert!(matches!(same, Admitted::Held { .. }), "{same:?}");
+    let lower = tickets.admit(&asked(-100, 3), spec.pool(), &spec, now);
+    assert!(matches!(lower, Admitted::Held { .. }), "{lower:?}");
+    let higher = tickets.admit(&asked(-10, 4), spec.pool(), &spec, now);
+    assert_eq!(
+        higher,
+        Admitted::Arrived {
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
+        }
+    );
+    assert!(spec.pool().waits.get(), "tickets still wait");
+    assert_eq!(stands(&tickets, waiting), None);
+}
+
+#[test]
+fn a_full_hold_refuses_a_new_ticket_and_puts_none_out() {
+    let other = "model-b";
+    let spec = Spec::of(0).with(ADMISSION, other, Pool::with_room(0));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let elsewhere = Asked {
+        model: other,
+        ..asked(-100, 3)
+    };
+    let room = spec
+        .room(ADMISSION, other, 1)
+        .expect("the other model's room");
+    held(tickets.admit(&elsewhere, room, &spec, now));
+
+    for seed in 0..8 {
+        let full = tickets.admit(&asked(-1, seed), spec.pool(), &spec, now);
+        let hint = 2 + u16::try_from(seed % 4).expect("small");
+        assert_eq!(
+            full,
+            Admitted::Full {
+                retry_after_secs: hint,
+                band_alone: false,
+                returned: false,
+            }
+        );
+    }
+    assert_eq!(stands(&tickets, first), None, "no ticket was put out");
+}
+
+#[test]
+fn a_ticket_that_still_waits_is_answered_again_with_the_wait_it_has_left() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let later = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let again = |ticket, at| {
+        let stated = Asked {
+            ticket: Some(ticket),
+            ..asked(-100, 1)
+        };
+        tickets.admit(&stated, spec.pool(), &spec, at)
+    };
+
+    let answered = again(first, now + Duration::from_secs(4));
+    let waits = Admitted::Held {
+        id: first,
+        max_wait_micros: 6_000_000,
+        filed: false,
+    };
+    assert_eq!(answered, waits, "the same ticket, six seconds on");
+    let third = tickets.admit(&asked(-100, 3), spec.pool(), &spec, now);
+    assert!(
+        matches!(third, Admitted::Held { .. }),
+        "two tickets under a cap of three: {third:?}"
+    );
+    let spent = Admitted::Held {
+        id: later,
+        max_wait_micros: 0,
+        filed: false,
+    };
+    assert_eq!(again(later, now + Duration::from_secs(11)), spent);
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "its place");
+    assert_eq!(stands(&tickets, later), None);
+}
+
+#[test]
+fn a_waiting_ticket_stated_under_another_model_is_given_up() {
+    let other = "model-b";
+    let spec = Spec::of(0).with(ADMISSION, other, Pool::with_room(0));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let elsewhere = Asked {
+        model: other,
+        ticket: Some(first),
+        ..asked(-100, 1)
+    };
+    let room = spec
+        .room(ADMISSION, other, 1)
+        .expect("the other model's room");
+    let anew = held(tickets.admit(&elsewhere, room, &spec, now));
+    assert_ne!(anew, first, "a ticket of its own model");
+    assert!(tickets.waiter(first).is_none(), "the ticket left the file");
+
+    spec.pool().free.set(1);
+    let fits = tickets.admit(&asked(-100, 2), spec.pool(), &spec, now);
+    let passes = Admitted::Arrived {
+        booked: Some((PART, 1)),
+        returned: false,
+        listable: true,
+    };
+    assert_eq!(fits, passes, "no ticket stands ahead in its order");
+}
+
+#[test]
+fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(1), Instant::now());
+    let unheld = |seed| Asked {
+        holds: false,
+        ..asked(-100, seed)
+    };
+    let fits = tickets.admit(&unheld(1), spec.pool(), &spec, now);
+    assert_eq!(
+        fits,
+        Admitted::Arrived {
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
+        }
+    );
+    let refused = tickets.admit(&unheld(2), spec.pool(), &spec, now);
+    assert_eq!(
+        refused,
+        Admitted::Full {
+            retry_after_secs: 4,
+            band_alone: false,
+            returned: false,
+        }
+    );
+    assert!(!spec.pool().waits.get(), "no ticket waits");
+    assert!(tickets.file.lock().tickets.is_empty());
+
+    let waiting = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    let behind = tickets.admit(&unheld(5), spec.pool(), &spec, now);
+    assert_eq!(
+        behind,
+        Admitted::Full {
+            retry_after_secs: 3,
+            band_alone: false,
+            returned: false,
+        }
+    );
+    assert!(spec.pool().waits.get(), "the one ticket still waits");
+    assert_eq!(tickets.file.lock().tickets.len(), 1);
+    assert_eq!(stands(&tickets, waiting), None);
+}
+
+#[test]
+fn a_request_at_its_turn_passes_on_the_turns_booking() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let early = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    let again = tickets.admit(&early, spec.pool(), &spec, now);
+    assert!(matches!(again, Admitted::Held { .. }), "{again:?}");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(spec.pool().booked.get(), 1);
+    let larger = Asked {
+        part: Part {
+            tokens: 800,
+            uncached: 0,
+        },
+        ..early
+    };
+    let turned = tickets.admit(&larger, spec.pool(), &spec, now);
+    assert_eq!(
+        turned,
+        Admitted::Passed {
+            booked: Some((PART, 1))
+        }
+    );
+    assert_eq!(
+        spec.pool().booked.get(),
+        1,
+        "the turn's booking, not a second"
+    );
+    assert!(tickets.waiter(id).is_none(), "the ticket left the file");
+}
+
+#[test]
+fn a_second_ticket_waits_no_longer_than_the_wait_its_request_has_left() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let again = |left| Asked {
+        ticket: Some(7),
+        wait_left: Some(left),
+        ..asked(-100, 1)
+    };
+    let waits = |left| match tickets.admit(&again(left), spec.pool(), &spec, now) {
+        Admitted::Held {
+            id,
+            max_wait_micros,
+            ..
+        } => (id, max_wait_micros),
+        other => panic!("no ticket: {other:?}"),
+    };
+    assert_eq!(waits(Duration::from_secs(4)).1, 4_000_000);
+    assert_eq!(
+        waits(Duration::from_secs(60)).1,
+        10_000_000,
+        "the admission's"
+    );
+    let (spent, none_left) = waits(Duration::ZERO);
+    assert_eq!(none_left, 0);
+    tickets.sweep(&spec, now + DISPATCH_TTL);
+    assert!(tickets.waiter(spent).is_none());
+}
+
+#[test]
+fn a_turn_nobody_takes_up_ends_at_the_dispatch_deadline() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let next = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+
+    tickets.sweep(&spec, now + DISPATCH_TTL - Duration::from_millis(1));
+    assert!(tickets.waiter(first).is_some(), "inside the deadline");
+    assert_eq!(stands(&tickets, next), None);
+
+    tickets.sweep(&spec, now + DISPATCH_TTL);
+    assert!(tickets.waiter(first).is_none(), "abandoned");
+    assert_eq!(stands(&tickets, next), Some(Wait::Now));
+    assert_eq!(
+        spec.pool().booked.get(),
+        1,
+        "one booking: the next ticket's"
+    );
+}
+
+#[test]
+fn a_ticket_given_up_leaves_the_file_and_wakes_its_order() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let second = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let third = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+
+    tickets.give_up(second, &spec, now);
+    assert!(tickets.waiter(second).is_none());
+    let fourth = tickets.admit(&asked(-100, 4), spec.pool(), &spec, now);
+    assert!(
+        matches!(fourth, Admitted::Held { .. }),
+        "under the cap again"
+    );
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(stands(&tickets, third), None);
+    tickets.give_up(first, &spec, now);
+    assert_eq!(stands(&tickets, third), Some(Wait::Now), "the freed room");
+    assert_eq!(spec.pool().booked.get(), 1);
+
+    tickets.give_up(first, &spec, now);
+    tickets.give_up(7, &spec, now);
+    assert_eq!(spec.pool().booked.get(), 1);
+}
+
+#[test]
+fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(1), Instant::now());
+    assert_eq!(
+        tickets.admit(&asked(-100, 0), spec.pool(), &spec, now),
+        Admitted::Arrived {
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
+        }
+    );
+    let turned = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let waiting = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let last = held(tickets.admit(&asked(-100, 7), spec.pool(), &spec, now));
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+
+    assert_eq!(tickets.close(&spec, now), Some(2));
+    assert_eq!(stands(&tickets, turned), Some(Wait::Now));
+    let closed = |retry_after_secs| Some(Wait::Closed { retry_after_secs });
+    assert_eq!(stands(&tickets, waiting), closed(4));
+    assert_eq!(stands(&tickets, last), closed(5));
+    assert!(!spec.pool().waits.get());
+
+    let refused = tickets.admit(&asked(-100, 9), spec.pool(), &spec, now);
+    assert_eq!(
+        refused,
+        Admitted::Closed {
+            retry_after_secs: 3,
+            returned: false,
+        }
+    );
+    spec.pool().free.set(3);
+    let fits = tickets.admit(&asked(-100, 9), spec.pool(), &spec, now);
+    assert_eq!(
+        fits,
+        Admitted::Arrived {
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
+        }
+    );
+    assert_eq!(tickets.close(&spec, now), None);
+}
+
+#[test]
+fn a_pool_with_no_worker_gives_every_ticket_its_turn() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let second = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+    spec.pool().unstaffed.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(stands(&tickets, second), Some(Wait::Now));
+    assert_eq!(spec.pool().booked.get(), 0);
+    let arrival = tickets.admit(&asked(-100, 3), spec.pool(), &spec, now);
+    assert_eq!(
+        arrival,
+        Admitted::Arrived {
+            booked: None,
+            returned: false,
+            listable: true,
+        }
+    );
+}
+
+#[test]
+fn one_models_tickets_stop_no_other_models() {
+    let other = "model-b";
+    let spec = Spec::of(0).with(ADMISSION, other, Pool::with_room(1));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let pressed = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let elsewhere = Asked {
+        model: other,
+        ..asked(-100, 2)
+    };
+    let room = spec
+        .room(ADMISSION, other, 1)
+        .expect("the other model's room");
+    assert_eq!(
+        tickets.admit(&elsewhere, room, &spec, now),
+        Admitted::Arrived {
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
+        }
+    );
+    wake(&tickets, ADMISSION, other, room, now);
+    assert_eq!(stands(&tickets, pressed), None);
+}
+
+#[test]
+fn a_ticket_handed_back_under_another_model_is_given_up() {
+    let other = "model-b";
+    let spec = Spec::of(0).with(ADMISSION, other, Pool::with_room(0));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let next = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(
+        (stands(&tickets, next), spec.pool().booked.get()),
+        (None, 1)
+    );
+
+    let elsewhere = Asked {
+        model: other,
+        ticket: Some(first),
+        ..asked(-100, 1)
+    };
+    let room = spec
+        .room(ADMISSION, other, 1)
+        .expect("the other model's room");
+    let answer = tickets.admit(&elsewhere, room, &spec, now);
+    assert!(matches!(answer, Admitted::Held { .. }), "{answer:?}");
+    assert!(tickets.waiter(first).is_none(), "the ticket left the file");
+    assert_eq!(
+        stands(&tickets, next),
+        Some(Wait::Now),
+        "the room the ticket gave back is the next one's"
+    );
+    assert_eq!((spec.pool().booked.get(), room.booked.get()), (1, 0));
+}
+
+#[test]
+fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
+    let gone = "nightly";
+    let before = Spec::of(1).with(gone, MODEL, Pool::with_room(0));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    assert_eq!(
+        tickets.admit(&asked(-100, 0), before.pool(), &before, now),
+        Admitted::Arrived {
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
+        }
+    );
+    let turned = held(tickets.admit(&asked(-10, 1), before.pool(), &before, now));
+    let kept = held(tickets.admit(&asked(-20, 2), before.pool(), &before, now));
+    let unheld = held(tickets.admit(&asked(-100, 3), before.pool(), &before, now));
+    let left = Asked {
+        admission: gone,
+        ..asked(-100, 4)
+    };
+    let room = before
+        .room(gone, MODEL, 1)
+        .expect("the admission that leaves");
+    let left = held(tickets.admit(&left, room, &before, now));
+    before.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, before.pool(), now);
+    assert_eq!(stands(&tickets, turned), Some(Wait::Now));
+
+    let after = Spec::default().later().with(
+        ADMISSION,
+        MODEL,
+        Pool {
+            floor: -50,
+            ..Pool::with_room(0)
+        },
+    );
+    tickets.pushing().applied(&after, now);
+    assert_eq!(stands(&tickets, kept), None, "its band is still held");
+    assert_eq!(stands(&tickets, unheld), Some(Wait::Now));
+    assert_eq!(stands(&tickets, left), Some(Wait::Now));
+    assert!(
+        after.pool().waits.get(),
+        "the later room hears of the ticket kept"
+    );
+    assert_eq!(after.pool().booked.get(), 0);
+
+    tickets.give_up(turned, &after, now);
+    tickets.give_up(unheld, &after, now);
+    assert_eq!(after.pool().booked.get(), 0);
+
+    after.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, after.pool(), now);
+    assert_eq!(
+        stands(&tickets, kept),
+        Some(Wait::Now),
+        "by the later load limits"
+    );
+    assert_eq!(after.pool().booked.get(), 1);
+}
+
+#[test]
+fn a_turns_booking_is_its_own_documents() {
+    let before = Spec::of(0);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let taken = held(tickets.admit(&asked(-100, 1), before.pool(), &before, now));
+    let given = held(tickets.admit(&asked(-100, 2), before.pool(), &before, now));
+    let waits = held(tickets.admit(&asked(-100, 3), before.pool(), &before, now));
+    before.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, before.pool(), now);
+    assert_eq!(before.pool().booked.get(), 2, "two turns, booked there");
+
+    let after = Spec::of(0).later();
+    tickets.pushing().applied(&after, now);
+    let again = Asked {
+        ticket: Some(taken),
+        ..asked(-100, 1)
+    };
+    let answer = tickets.admit(&again, after.pool(), &after, now);
+    assert_eq!(answer, Admitted::Passed { booked: None });
+    tickets.give_up(given, &after, now);
+    assert_eq!(
+        after.pool().booked.get(),
+        0,
+        "nothing ends on the next load limits"
+    );
+    assert_eq!(
+        before.pool().booked.get(),
+        2,
+        "the load limits that went keep it"
+    );
+
+    before.pool().free.set(3);
+    tickets.reported(&before, now);
+    tickets.sweep(&before, now + TERMS.queue_timeout + DISPATCH_TTL);
+    assert_eq!(
+        stands(&tickets, waits),
+        None,
+        "no turn on load limits that went"
+    );
+    tickets.give_up(waits, &before, now);
+    assert!(tickets.waiter(waits).is_some(), "left to the upkeep");
+    let late = tickets.admit(&asked(-100, 4), before.pool(), &before, now);
+    assert_eq!(late, Admitted::Passed { booked: None });
+    assert_eq!(before.pool().booked.get(), 2, "and no part booked");
+
+    tickets.sweep(&after, now + TERMS.queue_timeout + DISPATCH_TTL);
+    assert!(tickets.waiter(waits).is_none());
+}
+
+#[test]
+fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let second = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let third = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    tickets.sweep(&spec, now);
+    assert_eq!(stands(&tickets, first), None, "the tickets still wait");
+
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(stands(&tickets, second), None, "one turn a word");
+    assert_eq!(spec.pool().booked.get(), 0);
+    assert!(spec.pool().waits.get(), "two wait still");
+    tickets.reported(&spec, now);
+    assert_eq!(stands(&tickets, second), None, "the word was taken");
+    let again = Asked {
+        ticket: Some(first),
+        ..asked(-100, 1)
+    };
+    let answer = tickets.admit(&again, spec.pool(), &spec, now);
+    assert_eq!(answer, Admitted::Passed { booked: None });
+
+    spec.pool().unlisted.set(true);
+    tickets.reported(&spec, now);
+    assert_eq!(stands(&tickets, second), Some(Wait::Now));
+    assert_eq!(stands(&tickets, third), None);
+}
+
+#[test]
+fn a_ticket_past_its_longest_wait_leaves_with_a_hint_of_the_range_in_force() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let late = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let turned = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let unwatched = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+
+    let later = Spec::default().with(
+        ADMISSION,
+        MODEL,
+        Pool {
+            terms: Terms {
+                retry_after: (30, 30),
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        },
+    );
+    assert_eq!(tickets.waited(late, &later, now), Some(30));
+    assert_eq!(tickets.waited(late, &later, now), None, "it left the file");
+
+    later.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, later.pool(), now);
+    assert_eq!(
+        tickets.waited(turned, &later, now),
+        None,
+        "its turn came first"
+    );
+    later.pool().free.set(0);
+
+    let behind = now + TERMS.queue_timeout + DISPATCH_TTL;
+    tickets.sweep(&later, behind - Duration::from_millis(1));
+    assert!(tickets.waiter(unwatched).is_some());
+    tickets.sweep(&later, behind);
+    assert!(tickets.waiter(unwatched).is_none());
+    assert!(!later.pool().waits.get());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_ends_at_its_turn_at_the_close_and_at_its_longest_wait() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let turned = held(tickets.admit(&asked(-10, 1), spec.pool(), &spec, now));
+    let closed = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let waiter = |id| tickets.waiter(id).expect("on file");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(waiter(turned).ended().await, Wait::Now);
+
+    let waiting = waiter(closed);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let wait = tokio::spawn(async move { waiting.ended().await });
+    tokio::task::yield_now().await;
+    assert!(!wait.is_finished(), "nothing ended the wait yet");
+    assert_eq!(tickets.close(&spec, now), Some(1));
+    let ended = wait.await.expect("the wait's task");
+    assert_eq!(
+        ended,
+        Wait::Closed {
+            retry_after_secs: 4
+        }
+    );
+
+    let fresh = Tickets::default();
+    let late = held(fresh.admit(&asked(-100, 3), spec.pool(), &spec, Instant::now()));
+    let started = tokio::time::Instant::now();
+    let waiter = fresh.waiter(late).expect("on file");
+    assert_eq!(waiter.ended().await, Wait::Late);
+    let waited = started.elapsed();
+    assert!(waited >= TERMS.queue_timeout, "{waited:?}");
+    assert!(
+        waited < TERMS.queue_timeout + Duration::from_secs(1),
+        "{waited:?}"
+    );
+    assert_eq!(waiter.hint(), 5, "by the terms it was issued under");
+}
+
+fn ticket(id: u64) -> Ticket {
+    Ticket {
+        id,
+        max_wait_micros: 0,
+    }
+}
+
+#[test]
+fn a_turned_ticket_is_not_held_again_under_another_admission() {
+    let (gone, next) = ("nightly", "daily");
+    let before = Spec::default().with(gone, MODEL, Pool::with_room(0));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let waits = Asked {
+        admission: gone,
+        ..asked(-100, 1)
+    };
+    let room = before.room(gone, MODEL, 1).expect("the one that leaves");
+    let ticket = held(tickets.admit(&waits, room, &before, now));
+
+    let after = Spec::default()
+        .later()
+        .with(next, MODEL, Pool::with_room(0));
+    tickets.pushing().applied(&after, now);
+    assert_eq!(stands(&tickets, ticket), Some(Wait::Now));
+    let again = Asked {
+        admission: next,
+        ticket: Some(ticket),
+        ..asked(-100, 1)
+    };
+    let room = after.room(next, MODEL, 1).expect("the later admission");
+    assert_eq!(
+        tickets.admit(&again, room, &after, now),
+        Admitted::Passed { booked: None },
+        "its load limit is full, and the request had its turn"
+    );
+    assert!(tickets.waiter(ticket).is_none(), "the ticket left the file");
+    assert_eq!(room.booked.get(), 0);
+    assert_eq!(
+        by_name(&after),
+        [(gone.to_owned(), -100, TicketEnd::Turn, Duration::ZERO)]
+    );
+    assert!(ended(room).is_empty());
+
+    let spec = Spec::of(0).with(next, MODEL, Pool::with_room(0));
+    let tickets = Tickets::default();
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let second = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(
+        (stands(&tickets, first), spec.pool().booked.get()),
+        (Some(Wait::Now), 1)
+    );
+    let moved = Asked {
+        admission: next,
+        ticket: Some(first),
+        ..asked(-100, 1)
+    };
+    let other = spec.room(next, MODEL, 1).expect("the other admission");
+    assert_eq!(
+        tickets.admit(&moved, other, &spec, now),
+        Admitted::Passed { booked: None }
+    );
+    assert_eq!(
+        stands(&tickets, second),
+        Some(Wait::Now),
+        "the room the turn gave back is the next ticket's"
+    );
+    assert_eq!((spec.pool().booked.get(), other.booked.get()), (1, 0));
+    assert_eq!(
+        ended(spec.pool()),
+        [(-100, TicketEnd::Turn, Duration::ZERO)]
+    );
+    assert!(ended(other).is_empty());
+}

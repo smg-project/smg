@@ -1,0 +1,83 @@
+//! Included by path beside `common/net.rs`; the including binary must name that module `net`.
+
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use mock_worker::{config::Config, grpc};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
+
+use crate::net::loopback;
+
+pub fn engine_config(port: u16, ranks: u16) -> Config {
+    Config {
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_dp_size: ranks,
+        grpc_wire: mock_worker::config::SchedulerWire::Vllm,
+        loads_like: mock_worker::engine::LoadsLike::Vllm,
+        realistic: true,
+        ..Config::default()
+    }
+}
+
+pub async fn mock_engine(ranks: u16) -> Result<(SocketAddr, oneshot::Sender<()>), std::io::Error> {
+    serve(ranks, true).await
+}
+
+pub async fn polled_engine(
+    ranks: u16,
+) -> Result<(SocketAddr, oneshot::Sender<()>), std::io::Error> {
+    serve(ranks, false).await
+}
+
+async fn serve(
+    ranks: u16,
+    streams_load: bool,
+) -> Result<(SocketAddr, oneshot::Sender<()>), std::io::Error> {
+    let listener = TcpListener::bind(loopback()).await?;
+    let addr = listener.local_addr()?;
+    // A port handed out again keeps a finished engine's overrides, its
+    // count of load polls among them.
+    mock_worker::overrides::fresh_for_port(addr.port());
+    let cfg = Arc::new(engine_config(addr.port(), ranks));
+    let (stop, stopped) = oneshot::channel();
+    let mut served = JoinSet::new();
+    let shutdown = async move {
+        let _ = stopped.await;
+    };
+    if streams_load {
+        served.spawn(grpc::serve_with_listener_until(cfg, listener, shutdown));
+    } else {
+        served.spawn(grpc::serve_polled_until(cfg, listener, shutdown));
+    }
+    served.detach_all();
+    Ok((addr, stop))
+}
+
+pub async fn eventually(within: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    check()
+}
+
+pub fn cpu_seconds() -> f64 {
+    let ticks = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|stat| {
+            let after = stat.rsplit_once(')')?.1;
+            let fields: Vec<&str> = after.split_whitespace().collect();
+            let utime: f64 = fields.get(11)?.parse().ok()?;
+            let stime: f64 = fields.get(12)?.parse().ok()?;
+            Some(utime + stime)
+        })
+        .unwrap_or(0.0);
+    ticks / 100.0
+}

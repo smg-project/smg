@@ -1,0 +1,950 @@
+//! The stages a build knows by name, built-in, host-added and plugin, in one namespace; the
+//! validator resolves every name here, and no decision reads the registry.
+
+use std::{
+    convert::Infallible,
+    fmt,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+
+#[cfg(feature = "controller")]
+use crate::plugins::shared::Shown;
+#[cfg(any(feature = "wasm", feature = "controller"))]
+use crate::plugins::shared::{BuildHold, Loaded};
+use crate::{
+    document::{
+        spec::{Needs, PluginFailure, PolicySpec, SpecError, SCORERS},
+        MapStructs,
+    },
+    engine::{
+        decision::KEPT,
+        framework::{Filter, Picker, Scorer},
+    },
+    load::{
+        load_report_reader::LoadReportReader,
+        signals::{column_named, SignalColumn},
+    },
+    policies::{
+        manual::Manual,
+        passthrough::Passthrough,
+        power_of_two::{PowerOfTwo, PowerOfTwoCountFirst},
+        random::Random,
+        round_robin::RoundRobin,
+    },
+    stages::{
+        filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+        pickers::{Best, CountFirst},
+    },
+    tracking::dispatch_credit::{DispatchCredit, SentSettings},
+};
+
+type Factory<T> = Box<dyn Fn() -> Box<T> + Send + Sync>;
+
+type ScorerFactory =
+    dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Scorer>, StageError> + Send + Sync;
+type ScorerBuild = Build<dyn Scorer, Box<ScorerFactory>>;
+pub(crate) type FilterFactory =
+    dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Filter>, StageError> + Send + Sync;
+type FilterBuild = Build<dyn Filter, Box<FilterFactory>>;
+pub(crate) type PickerFactory =
+    dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync;
+type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
+
+pub(crate) trait PluginHold {
+    fn listens(&self) -> bool;
+    fn serves(&self, kind: StageKind) -> bool;
+    fn filter(&self, failure: PluginFailure) -> Box<dyn Filter>;
+    fn scorer(&self) -> Box<dyn Scorer>;
+    fn picker(&self, failure: PluginFailure) -> Box<dyn Picker>;
+}
+
+type PluginHolder = Box<dyn Fn() -> Box<dyn PluginHold> + Send + Sync>;
+
+enum Build<T: ?Sized, F = Infallible> {
+    Typed,
+    Factory(Factory<T>),
+    With(F),
+}
+
+pub(crate) enum Found<T: ?Sized, F = Infallible> {
+    Typed,
+    Built(Box<T>),
+    With(F),
+    Kept,
+    Misnamed(&'static str),
+}
+
+/// The parameters and profile state available to a stage's factory.
+pub struct StageBuild<'a> {
+    // No field holds the view's header list, so no factory reads it; the keep of a profile's
+    // stages across a new header list rests on that (`AppliedSpec::keep_from`).
+    written: &'a Map<String, Value>,
+    sent_settings: SentSettings,
+    sent: &'a mut SentSlot,
+    reports: LoadReportReader,
+    signals: &'a [SignalColumn],
+    resolved_signal: bool,
+}
+
+impl<'a> StageBuild<'a> {
+    pub(crate) fn built<S: ?Sized>(
+        written: &'a Map<String, Value>,
+        sent_settings: SentSettings,
+        sent: &'a mut SentSlot,
+        reports: LoadReportReader,
+        signals: &'a [SignalColumn],
+        build: impl FnOnce(&mut Self) -> Result<Box<S>, StageError>,
+        needs: impl FnOnce(&S) -> Needs,
+    ) -> Result<Box<S>, StageError> {
+        let mut context = Self {
+            written,
+            sent_settings,
+            sent,
+            reports,
+            signals,
+            resolved_signal: false,
+        };
+        let stage = build(&mut context)?;
+        Self::held_to_cells(
+            context.resolved_signal,
+            needs(&stage),
+            "resolve one or leave the need unset",
+        )?;
+        Ok(stage)
+    }
+
+    pub(crate) fn held_to_cells(
+        resolved: bool,
+        needs: Needs,
+        remedy: &'static str,
+    ) -> Result<(), StageError> {
+        match (resolved, needs.signal_cells) {
+            (true, false) => Err(StageError::other(
+                "the stage keeps a signal's column: its needs must set signal_cells",
+            )),
+            (false, true) => Err(StageError::other(format!(
+                "the stage's needs set signal_cells and its build resolved no signal: {remedy}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl StageBuild<'_> {
+    /// The validator removes a scorer's `weight` from the map. Put `#[serde(deny_unknown_fields)]`
+    /// on `T`, or a misspelled parameter is ignored. A struct in `T` reads from a map alone (lists
+    /// are refused; tuples still read lists). Types buffered through serde's `Content`
+    /// (`#[serde(untagged)]`, `flatten`, internally tagged enums) bypass this rule unless they
+    /// implement a map-only `Deserialize` visitor.
+    pub fn params<T: DeserializeOwned>(&self) -> Result<T, StageError> {
+        T::deserialize(MapStructs(Value::Object(self.written.clone()))).map_err(StageError::from)
+    }
+
+    /// The document's parameter map, with a scorer's `weight` removed and every map's keys in
+    /// canonical order, whatever order the document wrote them in.
+    pub fn written(&self) -> &Map<String, Value> {
+        self.written
+    }
+
+    /// The profile's count of sends, under its `sent_ttl_ms` and its `sent_report_delay_ms`.
+    pub fn dispatch_credit(&mut self) -> Arc<DispatchCredit> {
+        profile_sent(self.sent, self.sent_settings)
+    }
+
+    /// A report older than `view.max_report_age_ms` reads as none; a stage that reads `row.load`
+    /// itself sees the report at any age.
+    pub fn load_report_reader(&self) -> LoadReportReader {
+        self.reports
+    }
+
+    /// A stage that keeps a column must set `signal_cells` in its needs, and one that keeps none
+    /// must not; the validator refuses either mismatch.
+    pub fn signal_column(&mut self, name: &str) -> Result<SignalColumn, StageError> {
+        let column = column_named(self.signals, name).ok_or_else(|| {
+            StageError::other(format!("{name} is not a signal the document declares"))
+        })?;
+        self.resolved_signal = true;
+        Ok(column.clone())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SentSlot {
+    pub(crate) asked: Option<Arc<DispatchCredit>>,
+    pub(crate) shared: Option<Arc<DispatchCredit>>,
+}
+
+/// Profiles under one pair of settings share one count: the engine tells every count each send it
+/// counts, so two would be told the same sends.
+pub(crate) fn profile_sent(slot: &mut SentSlot, settings: SentSettings) -> Arc<DispatchCredit> {
+    let SentSlot { asked, shared } = slot;
+    Arc::clone(asked.get_or_insert_with(|| {
+        shared
+            .clone()
+            .unwrap_or_else(|| Arc::new(DispatchCredit::new(settings)))
+    }))
+}
+
+/// Why a factory refuses what the document wrote.
+#[derive(Debug)]
+pub struct StageError(StageRefusal);
+
+#[derive(Debug)]
+enum StageRefusal {
+    Field {
+        field: String,
+        value: String,
+        reason: &'static str,
+    },
+    Other(String),
+}
+
+impl StageError {
+    /// Refuses `value` in `field`, with `reason` describing what it must be.
+    pub fn bad(field: &str, value: impl fmt::Display, reason: &'static str) -> Self {
+        Self(StageRefusal::Field {
+            field: field.to_owned(),
+            value: value.to_string(),
+            reason,
+        })
+    }
+
+    /// Refuses the stage's parameters in the factory's own words.
+    pub fn other(reason: impl Into<String>) -> Self {
+        Self(StageRefusal::Other(reason.into()))
+    }
+
+    pub(crate) fn at(self, path: &str) -> SpecError {
+        match self.0 {
+            StageRefusal::Field {
+                field,
+                value,
+                reason,
+            } => SpecError::BadField {
+                path: format!("{path}.{field}"),
+                value,
+                reason,
+            },
+            StageRefusal::Other(reason) => SpecError::BadStage {
+                path: path.to_owned(),
+                reason,
+            },
+        }
+    }
+}
+
+impl From<serde_json::Error> for StageError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::other(error.to_string())
+    }
+}
+
+impl fmt::Display for StageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            StageRefusal::Field {
+                field,
+                value,
+                reason,
+            } => write!(f, "{field} = {value} is not {reason}"),
+            StageRefusal::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for StageError {}
+
+/// What a stage is in a profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StageKind {
+    Filter,
+    Scorer,
+    Picker,
+}
+
+impl fmt::Display for StageKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Filter => "filter",
+            Self::Scorer => "scorer",
+            Self::Picker => "picker",
+        })
+    }
+}
+
+/// A registration the registry refuses.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StageRegistryError {
+    #[error("stage name {name:?} is already a {held}'s")]
+    Held { name: &'static str, held: StageKind },
+    #[error("the {kind} registered as {name:?} answers the name {answers:?}")]
+    Misnamed {
+        kind: StageKind,
+        name: &'static str,
+        answers: &'static str,
+    },
+    #[error("stage name {name:?} is already a plugin's")]
+    HeldByPlugin { name: &'static str },
+}
+
+/// The stages a build knows by name: [`Self::builtin`] is the stock set; a host adds its own and
+/// hands the registry to [`PolicySpec::validate_in`].
+pub struct StageRegistry {
+    filters: Vec<(&'static str, FilterBuild)>,
+    scorers: Vec<(&'static str, ScorerBuild)>,
+    pickers: Vec<(&'static str, PickerBuild)>,
+    plugins: Vec<(&'static str, PluginHolder)>,
+    #[cfg(feature = "controller")]
+    loaded: Vec<(&'static str, Arc<dyn std::any::Any + Send + Sync>)>,
+    states_tenants: bool,
+    states_hosts: bool,
+    lends_rings: bool,
+    keys_by_binding: bool,
+    names_profiles: bool,
+    issues_session_ids: bool,
+    holds_labels: bool,
+    holds_requests: bool,
+    answers_refusal_blocks: bool,
+    counts_worker_load: bool,
+    asks_controller: bool,
+    follows_first_decisions: bool,
+    reads_holders_by_profile: bool,
+    states_deciding_places: bool,
+    estimates_uncached_tokens: bool,
+    states_places_by_frames: bool,
+    reads_share: bool,
+    judge: Option<Judge>,
+    callers: Option<Box<dyn Callers>>,
+    /// 0 for the stock stages alone, else a number unique in the process,
+    /// renewed at each added stage (`Engine::keep_from`).
+    pub(crate) own: u64,
+}
+
+type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
+
+/// A question the host does not write answers `None`, so one added later asks nothing of a host
+/// written before it.
+pub trait Callers: Send + Sync {
+    /// Why no request of this host can be of the tenant `id`, or `None` where the host does not
+    /// rule it out.
+    fn tenant(&self, _id: &str) -> Option<&'static str> {
+        None
+    }
+}
+
+static OWN_TABLES: AtomicU64 = AtomicU64::new(1);
+
+fn of<T: ?Sized + 'static, F>(build: fn() -> Box<T>) -> Build<T, F> {
+    Build::Factory(Box::new(build))
+}
+
+impl StageRegistry {
+    /// The stock build's stages, in the order the spec lists them ([`crate::document::FILTERS`],
+    /// [`crate::document::SCORERS`], [`crate::document::PICKERS`]).
+    pub fn builtin() -> Self {
+        Self {
+            filters: vec![
+                ("healthy", of(|| Box::new(Healthy))),
+                ("not-overloaded", of(|| Box::new(NotOverloaded))),
+                ("has-capacity", of(|| Box::new(HasCapacity))),
+                ("has-room", of(|| Box::new(HasRoom))),
+                ("not-tried", of(|| Box::new(NotTried))),
+            ],
+            scorers: SCORERS.iter().map(|&name| (name, Build::Typed)).collect(),
+            pickers: vec![
+                ("best", of(|| Box::new(Best))),
+                ("round-robin", of(|| Box::new(RoundRobin::new()))),
+                ("random", of(|| Box::new(Random))),
+                ("power-of-two", of(|| Box::new(PowerOfTwo))),
+                ("count-first", of(|| Box::new(CountFirst))),
+                (
+                    "power-of-two-count-first",
+                    of(|| Box::new(PowerOfTwoCountFirst)),
+                ),
+                ("passthrough", of(|| Box::new(Passthrough))),
+                ("manual", of(|| Box::new(Manual))),
+                ("best-with-temperature", Build::Typed),
+            ],
+            plugins: Vec::new(),
+            #[cfg(feature = "controller")]
+            loaded: Vec::new(),
+            states_tenants: false,
+            states_hosts: false,
+            lends_rings: false,
+            keys_by_binding: false,
+            names_profiles: false,
+            issues_session_ids: false,
+            holds_labels: false,
+            holds_requests: false,
+            answers_refusal_blocks: false,
+            counts_worker_load: false,
+            asks_controller: false,
+            follows_first_decisions: false,
+            reads_holders_by_profile: false,
+            states_deciding_places: false,
+            estimates_uncached_tokens: false,
+            states_places_by_frames: false,
+            reads_share: true,
+            judge: None,
+            callers: None,
+            own: 0,
+        }
+    }
+
+    /// The host owes each request's tenant, for every plan: `PlaceRequest::tenant` or
+    /// `tenant_hash`, or `RequestFacts::tenant` where it makes the facts itself.
+    #[must_use]
+    pub fn stating_tenants(mut self) -> Self {
+        self.states_tenants = true;
+        self
+    }
+
+    pub(crate) fn states_tenants(&self) -> bool {
+        self.states_tenants
+    }
+
+    /// The host tells its engine the count of hosts deciding alone (`InProcess::set_hosts`) before
+    /// its first request and at each change; until the first count, `share: auto` takes nothing.
+    #[must_use]
+    pub fn stating_hosts(mut self) -> Self {
+        self.states_hosts = true;
+        self
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn states_hosts(&self) -> bool {
+        self.states_hosts
+    }
+
+    /// Each request a ring places carries the host's ring and its place on it
+    /// (`PlaceRequest::ring`, or `RequestFacts::ring` where the host makes the facts itself).
+    #[must_use]
+    pub fn lending_rings(mut self) -> Self {
+        self.lends_rings = true;
+        self
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn lending_no_rings(mut self) -> Self {
+        self.lends_rings = false;
+        self
+    }
+
+    pub(crate) fn lends_rings(&self) -> bool {
+        self.lends_rings
+    }
+
+    /// The judge is asked on any thread and more than once a spec; it waits for nothing, takes no
+    /// lock a request holds, and a panic is held as the spec's fault.
+    #[must_use]
+    pub fn judged_by(
+        mut self,
+        judge: impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static,
+    ) -> Self {
+        self.judge = Some(Box::new(judge));
+        self
+    }
+
+    /// [`Self::judged_by`] for a host handed a catalog another may have judged: the catalog's judge
+    /// stays and is asked first, and `judge` only of a document that judge took.
+    #[must_use]
+    pub fn judged_also_by(
+        mut self,
+        judge: impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static,
+    ) -> Self {
+        let earlier = self.judge.take().unwrap_or_else(|| Box::new(|_| Ok(())));
+        self.judged_by(move |document| earlier(document).and_then(|()| judge(document)))
+    }
+
+    pub(crate) fn judged(&self, document: &PolicySpec) -> Result<(), SpecError> {
+        self.judge.as_ref().map_or(Ok(()), |judge| judge(document))
+    }
+
+    /// The registry of a host that says what a caller of its requests can be ([`Callers`]).
+    #[must_use]
+    pub fn resolving_callers(mut self, callers: impl Callers + 'static) -> Self {
+        self.callers = Some(Box::new(callers));
+        self
+    }
+
+    pub(crate) fn callers(&self) -> Option<&dyn Callers> {
+        self.callers.as_deref()
+    }
+
+    fn added(&mut self) -> &mut Self {
+        self.own = OWN_TABLES.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+
+    /// The registry of a host whose request key is read by the sources of the binding the request's
+    /// facts resolve to, as the placing calls read it.
+    #[must_use]
+    pub fn keying_by_binding(mut self) -> Self {
+        self.keys_by_binding = true;
+        self
+    }
+
+    pub(crate) fn keys_by_binding(&self) -> bool {
+        self.keys_by_binding
+    }
+
+    /// The host owes one thing for the word: it hands the profile name to the call that places the
+    /// request (`InProcess::place_overriding` or `place_asked_overriding`).
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn naming_profiles(mut self) -> Self {
+        self.names_profiles = true;
+        self
+    }
+
+    pub(crate) fn names_profiles(&self) -> bool {
+        self.names_profiles
+    }
+
+    /// The registry of a host that issues session ids.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn issuing_session_ids(mut self) -> Self {
+        self.issues_session_ids = true;
+        self
+    }
+
+    pub(crate) fn issues_session_ids(&self) -> bool {
+        self.issues_session_ids
+    }
+
+    /// The registry of a host that holds a labelled binding's requests to the workers carrying its
+    /// labels, deciding every request through the engine over worker lists (`InProcess`).
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn holding_labels(mut self) -> Self {
+        self.holds_labels = true;
+        self
+    }
+
+    pub(crate) fn holds_labels(&self) -> bool {
+        self.holds_labels
+    }
+
+    /// The catalog of a host that holds requests: it keeps a request an admission holds, with its
+    /// connection, until the request's turn, and asks the engine again with its ticket.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn holding_requests(mut self) -> Self {
+        self.holds_requests = true;
+        self
+    }
+
+    pub(crate) fn holds_requests(&self) -> bool {
+        self.holds_requests
+    }
+
+    /// The host lends each placing call an empty `PlaceRequest::refusal_block_kept`, answers a
+    /// refusal with its block's status and headers, and keeps the cell across a `Turn::Waited`.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn answering_refusal_blocks(mut self) -> Self {
+        self.answers_refusal_blocks = true;
+        self
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn answering_no_refusal_blocks(mut self) -> Self {
+        self.answers_refusal_blocks = false;
+        self
+    }
+
+    pub(crate) fn answers_refusal_blocks(&self) -> bool {
+        self.answers_refusal_blocks
+    }
+
+    /// The host tracks each in-flight request on its worker object (`Worker::load`, via
+    /// `WorkerLoadGuard`), from dispatch until completion, for every route sharing the worker pool.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn counting_worker_load(mut self) -> Self {
+        self.counts_worker_load = true;
+        self
+    }
+
+    /// The registry without [`Self::counting_worker_load`], whatever it was handed, as for the
+    /// standalone controller and a controller-backed gateway.
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn counting_no_worker_load(mut self) -> Self {
+        self.counts_worker_load = false;
+        self
+    }
+
+    pub(crate) fn counts_worker_load(&self) -> bool {
+        self.counts_worker_load
+    }
+
+    /// The catalog of a host that forwards decisions to a standalone controller.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn asking_controller(mut self) -> Self {
+        self.asks_controller = true;
+        self
+    }
+
+    /// The registry without [`Self::asking_controller`], whatever it was handed, as for a local
+    /// gateway and the standalone controller.
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn asking_no_controller(mut self) -> Self {
+        self.asks_controller = false;
+        self
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn asks_controller(&self) -> bool {
+        self.asks_controller
+    }
+
+    /// The registry of a host that asks the engine only through `InProcess`'s placing calls and
+    /// what their answers hand on, never through a `RequestMaker` of its own.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn asking_by_placing_calls(self) -> Self {
+        self.keying_by_binding()
+            .following_first_decisions()
+            .reading_holders_by_profile()
+            .stating_deciding_places()
+            .estimating_uncached_tokens()
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn estimating_uncached_tokens(mut self) -> Self {
+        self.estimates_uncached_tokens = true;
+        self
+    }
+
+    pub(crate) fn estimates_uncached_tokens(&self) -> bool {
+        self.estimates_uncached_tokens
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn reading_holders_by_profile(mut self) -> Self {
+        self.reads_holders_by_profile = true;
+        self
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn reading_no_holders_by_profile(mut self) -> Self {
+        self.reads_holders_by_profile = false;
+        self
+    }
+
+    pub(crate) fn reads_holders_by_profile(&self) -> bool {
+        self.reads_holders_by_profile
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn stating_deciding_places(mut self) -> Self {
+        self.states_deciding_places = true;
+        self
+    }
+
+    pub(crate) fn states_deciding_places(&self) -> bool {
+        self.states_deciding_places
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn stating_places_by_frames(mut self) -> Self {
+        self.states_places_by_frames = true;
+        self.states_deciding_places = false;
+        self.estimates_uncached_tokens = true;
+        self.counts_worker_load = false;
+        self
+    }
+
+    pub(crate) fn states_places_by_frames(&self) -> bool {
+        self.states_places_by_frames
+    }
+
+    /// The registry of a host that asks a pair's decode, decided again, with what the pair's first
+    /// decision held.
+    #[must_use]
+    pub fn following_first_decisions(mut self) -> Self {
+        self.follows_first_decisions = true;
+        self
+    }
+
+    pub(crate) fn follows_first_decisions(&self) -> bool {
+        self.follows_first_decisions
+    }
+
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn reading_no_share(mut self) -> Self {
+        self.reads_share = false;
+        self
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reads_share(&self) -> bool {
+        self.reads_share
+    }
+
+    /// Adds a filter under `name`, named by a document as a built-in is.
+    pub fn filter<F>(
+        &mut self,
+        name: &'static str,
+        factory: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn() -> Box<dyn Filter> + Send + Sync + 'static,
+    {
+        self.admit(StageKind::Filter, name, || factory().name())?;
+        self.filters.push((name, Build::Factory(Box::new(factory))));
+        Ok(self.added())
+    }
+
+    /// The factory runs for each place the document names the filter at every validation, dry runs
+    /// included; it must have no effect outside the filter it returns.
+    pub fn filter_with<F>(
+        &mut self,
+        name: &'static str,
+        build: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn(&mut StageBuild<'_>) -> Result<Box<dyn Filter>, StageError> + Send + Sync + 'static,
+    {
+        self.free(name)?;
+        self.filters.push((name, Build::With(Box::new(build))));
+        Ok(self.added())
+    }
+
+    /// Adds a scorer under `name`; a document gives it a weight, `{ name: { weight } }`, or names
+    /// it bare at weight one.
+    pub fn scorer<F>(
+        &mut self,
+        name: &'static str,
+        factory: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn() -> Box<dyn Scorer> + Send + Sync + 'static,
+    {
+        self.admit(StageKind::Scorer, name, || factory().name())?;
+        self.scorers.push((name, Build::Factory(Box::new(factory))));
+        Ok(self.added())
+    }
+
+    /// The factory runs for each place the document names the scorer at every validation, dry runs
+    /// included; it must have no effect outside the scorer it returns.
+    pub fn scorer_with<F>(
+        &mut self,
+        name: &'static str,
+        build: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn(&mut StageBuild<'_>) -> Result<Box<dyn Scorer>, StageError> + Send + Sync + 'static,
+    {
+        self.free(name)?;
+        self.scorers.push((name, Build::With(Box::new(build))));
+        Ok(self.added())
+    }
+
+    /// Adds a picker under `name`; refused when a stage or a plugin holds the name.
+    pub fn picker<F>(
+        &mut self,
+        name: &'static str,
+        factory: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn() -> Box<dyn Picker> + Send + Sync + 'static,
+    {
+        self.admit(StageKind::Picker, name, || factory().name())?;
+        self.pickers.push((name, Build::Factory(Box::new(factory))));
+        Ok(self.added())
+    }
+
+    /// The factory runs for each profile naming the picker at every validation, dry runs included;
+    /// it must have no effect outside the picker it returns.
+    pub fn picker_with<F>(
+        &mut self,
+        name: &'static str,
+        build: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync + 'static,
+    {
+        self.free(name)?;
+        self.pickers.push((name, Build::With(Box::new(build))));
+        Ok(self.added())
+    }
+
+    /// Adds a loaded plugin under the name it was loaded under; refused when a stage or a plugin
+    /// holds the name.
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub fn plugin<P: Loaded>(&mut self, plugin: &Arc<P>) -> Result<&mut Self, StageRegistryError> {
+        let name = plugin.name();
+        self.free(name)?;
+        #[cfg(feature = "controller")]
+        self.loaded.push((name, Arc::<P>::clone(plugin)));
+        let plugin = Arc::clone(plugin);
+        let hold = move || -> Box<dyn PluginHold> {
+            let asked = Arc::clone(&plugin);
+            let serves = Box::new(move |kind| asked.serves(kind));
+            Box::new(BuildHold(
+                plugin.hold(),
+                !plugin.observes().is_empty(),
+                serves,
+            ))
+        };
+        self.plugins.push((name, Box::new(hold)));
+        Ok(self.added())
+    }
+
+    /// The filters' names: the built-ins in the spec's order, then the added ones in theirs.
+    pub fn filters(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.filters.iter().map(|(name, _)| *name)
+    }
+
+    /// The scorers' names, ordered as [`Self::filters`] is.
+    pub fn scorers(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.scorers.iter().map(|(name, _)| *name)
+    }
+
+    /// The pickers' names, ordered as [`Self::filters`] is.
+    pub fn pickers(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.pickers.iter().map(|(name, _)| *name)
+    }
+
+    /// The plugins' names, in the order the host handed them over.
+    pub fn plugins(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.plugins.iter().map(|(name, _)| *name)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn plugins_shown(&self) -> impl Iterator<Item = (&'static str, Option<Shown>)> + '_ {
+        self.loaded
+            .iter()
+            .map(|(name, plugin)| (*name, crate::plugins::shown(&**plugin)))
+    }
+
+    pub(crate) fn plugin_hold(&self, name: &str) -> Option<Box<dyn PluginHold>> {
+        let (_, hold) = self.plugins.iter().find(|(held, _)| *held == name)?;
+        Some(hold())
+    }
+
+    fn free(&self, name: &'static str) -> Result<(), StageRegistryError> {
+        if self.plugins().any(|held| held == name) {
+            return Err(StageRegistryError::HeldByPlugin { name });
+        }
+        match self.held(name) {
+            Some(held) => Err(StageRegistryError::Held { name, held }),
+            None => Ok(()),
+        }
+    }
+
+    fn held(&self, name: &str) -> Option<StageKind> {
+        if self.filters().any(|held| held == name) {
+            Some(StageKind::Filter)
+        } else if self.scorers().any(|held| held == name) {
+            Some(StageKind::Scorer)
+        } else if self.pickers().any(|held| held == name) {
+            Some(StageKind::Picker)
+        } else {
+            None
+        }
+    }
+
+    /// The name is checked free before the stage is asked its name, so a held name builds no stage.
+    fn admit(
+        &self,
+        kind: StageKind,
+        name: &'static str,
+        answers: impl FnOnce() -> &'static str,
+    ) -> Result<(), StageRegistryError> {
+        self.free(name)?;
+        let answers = answers();
+        if answers != name {
+            return Err(StageRegistryError::Misnamed {
+                kind,
+                name,
+                answers,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn find_filter(&self, name: &str) -> Option<Found<dyn Filter, &FilterFactory>> {
+        find(&self.filters, name, Filter::name, Box::as_ref)
+    }
+
+    pub(crate) fn find_scorer(&self, name: &str) -> Option<Found<dyn Scorer, &ScorerFactory>> {
+        find(&self.scorers, name, Scorer::name, Box::as_ref)
+    }
+
+    pub(crate) fn find_picker(&self, name: &str) -> Option<Found<dyn Picker, &PickerFactory>> {
+        find(&self.pickers, name, Picker::name, Box::as_ref)
+    }
+}
+
+/// A held name in [`KEPT`] answers [`Found::Kept`] before any build.
+fn find<'a, T: ?Sized, B, F>(
+    held: &'a [(&'static str, Build<T, B>)],
+    name: &str,
+    answers: impl FnOnce(&T) -> &'static str,
+    factory_ref: impl FnOnce(&'a B) -> F,
+) -> Option<Found<T, F>> {
+    let (under, build) = held.iter().find(|(held, _)| *held == name)?;
+    if KEPT.contains(&name) {
+        return Some(Found::Kept);
+    }
+    Some(match build {
+        Build::Typed => Found::Typed,
+        Build::Factory(factory) => {
+            let stage = factory();
+            match answers(&stage) {
+                said if said == *under => Found::Built(stage),
+                said => Found::Misnamed(said),
+            }
+        }
+        Build::With(factory) => Found::With(factory_ref(factory)),
+    })
+}
+
+impl fmt::Debug for StageRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StageRegistry")
+            .field("filters", &self.filters().collect::<Vec<_>>())
+            .field("scorers", &self.scorers().collect::<Vec<_>>())
+            .field("pickers", &self.pickers().collect::<Vec<_>>())
+            .field("plugins", &self.plugins().collect::<Vec<_>>())
+            .field("states_tenants", &self.states_tenants)
+            .field("states_hosts", &self.states_hosts)
+            .field("lends_rings", &self.lends_rings)
+            .field("keys_by_binding", &self.keys_by_binding)
+            .field("names_profiles", &self.names_profiles)
+            .field("issues_session_ids", &self.issues_session_ids)
+            .field("holds_labels", &self.holds_labels)
+            .field("holds_requests", &self.holds_requests)
+            .field("answers_refusal_blocks", &self.answers_refusal_blocks)
+            .field("counts_worker_load", &self.counts_worker_load)
+            .field("asks_controller", &self.asks_controller)
+            .field("follows_first_decisions", &self.follows_first_decisions)
+            .field("reads_holders_by_profile", &self.reads_holders_by_profile)
+            .field("states_deciding_places", &self.states_deciding_places)
+            .field("estimates_uncached_tokens", &self.estimates_uncached_tokens)
+            .field("states_places_by_frames", &self.states_places_by_frames)
+            .field("reads_share", &self.reads_share)
+            .field("judged", &self.judge.is_some())
+            .field("resolves_callers", &self.callers.is_some())
+            .field("own", &self.own)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/stages/registry/tests.rs"]
+mod tests;

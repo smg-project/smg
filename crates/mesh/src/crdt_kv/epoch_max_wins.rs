@@ -1,20 +1,5 @@
-//! Rate-limit shard merge for epoch-aware counters.
-//!
-//! Gateway code writes the simple application payload `(epoch, count)` as
-//! 16 bytes: `u64` big-endian epoch followed by `i64` big-endian count.
-//! Inside the CRDT, `rl:` values are normalized into a rate-limit shard
-//! state that also carries a normalized frontier of live points plus the
-//! newest tombstone boundary. That extra metadata is what lets operation-log
-//! compaction keep deletes meaningful: a delayed insert from before a
-//! tombstone cannot be resurrected just because the log compacted to one live
-//! value.
-//!
-//! Stored and gossiped `rl:` values are always serialized [`RateLimitShard`]
-//! states. Raw epoch/count payloads are accepted at the insert boundary and by
-//! the public decoder because local namespace subscribers can observe the
-//! pre-normalized write payload. Malformed stored input: if one side decodes,
-//! it wins. If both fail, keep `local` per the `MergeStrategy::EpochMaxWins`
-//! contract in `kv.rs` - a no-op on the store.
+//! Rate-limit shard merge: `rl:` values are stored as shard states carrying a live-point frontier
+//! and the newest tombstone boundary, so compaction cannot resurrect a pre-tombstone insert.
 
 use std::cmp::Ordering;
 
@@ -25,15 +10,13 @@ use super::{operation::Operation, replica::ReplicaId};
 /// Fixed application payload size: 8-byte epoch + 8-byte count.
 pub const EPOCH_MAX_WINS_ENCODED_LEN: usize = 16;
 
-/// Parsed value returned owned so callers don't need to keep the source slice
-/// alive across the merge.
+/// The epoch and count decoded from an epoch-max-wins payload, owned apart from the source bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochCount {
     pub epoch: u64,
     pub count: i64,
 }
 
-/// Lamport version for a rate-limit shard state component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct RateLimitVersion {
     pub timestamp: u64,
@@ -74,9 +57,8 @@ pub(super) enum ValueWinner {
     Equal,
 }
 
-/// Encode `(epoch, count)` to the 16-byte application payload. `rl:` CRDT
-/// inserts normalize this payload into a `RateLimitShard` state before
-/// storing it.
+/// Payload is a big-endian u64 epoch followed by a big-endian i64 count; `rl:` inserts normalize it
+/// into a `RateLimitShard` before storing.
 #[must_use]
 pub fn encode(epoch: u64, count: i64) -> [u8; EPOCH_MAX_WINS_ENCODED_LEN] {
     let mut buf = [0u8; EPOCH_MAX_WINS_ENCODED_LEN];
@@ -85,8 +67,7 @@ pub fn encode(epoch: u64, count: i64) -> [u8; EPOCH_MAX_WINS_ENCODED_LEN] {
     buf
 }
 
-/// Decode a normalized CRDT shard state or raw application payload.
-/// `None` means malformed.
+/// Accepts a normalized shard state or a raw payload; `None` means malformed.
 #[must_use]
 pub fn decode(bytes: &[u8]) -> Option<EpochCount> {
     decode_shard(bytes)
@@ -103,11 +84,8 @@ fn decode_raw_epoch_count(bytes: &[u8]) -> Option<EpochCount> {
     Some(EpochCount { epoch, count })
 }
 
-/// Hard cap on a bincode-decoded shard. Real `rl:` shards are dozens of
-/// bytes (per-node sharded keys yield at most one live point plus an
-/// optional tombstone). 64 KiB is far above any legitimate shard but
-/// keeps a malformed/hostile peer from triggering a multi-MB allocation
-/// via a forged `live_points` length prefix.
+/// Caps a decoded shard so a hostile peer cannot force a multi-MB allocation via a forged
+/// `live_points` length prefix.
 const MAX_SHARD_BYTES: u64 = 64 * 1024;
 
 fn encode_shard(shard: &RateLimitShard) -> Option<Vec<u8>> {
@@ -237,9 +215,6 @@ impl RateLimitState {
         }
     }
 
-    /// Encode this state as the bytes a peer would see for a live insert.
-    /// `None` for tombstone-only states (no live bytes to gossip beyond the
-    /// remove op the log already carries).
     pub(super) fn encode_live(&self) -> Option<Vec<u8>> {
         match self {
             Self::Live(shard) => encode_shard(shard),
@@ -318,8 +293,6 @@ pub(super) fn compact_operations<'a>(
     state.and_then(|state| state.into_operation(key?))
 }
 
-/// Byte-only shard merge used by the unit tests below. Production merges go
-/// through `RateLimitEngine`, which keeps shards typed end-to-end.
 #[cfg(test)]
 #[must_use]
 fn merge(local: &[u8], remote: &[u8]) -> Vec<u8> {
@@ -338,238 +311,5 @@ fn merge(local: &[u8], remote: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rate_limit_version(timestamp: u64) -> RateLimitVersion {
-        RateLimitVersion::new(timestamp, ReplicaId::new())
-    }
-
-    fn stored(epoch: u64, count: i64, timestamp: u64) -> Vec<u8> {
-        state_from_insert_value(&encode(epoch, count), rate_limit_version(timestamp))
-            .expect("raw epoch/count insert normalizes")
-            .encode_live()
-            .expect("live state has encoded bytes")
-    }
-
-    #[test]
-    fn raw_epoch_count_payload_round_trip() {
-        for (epoch, count) in [
-            (0_u64, 0_i64),
-            (1, 1),
-            (5, 30),
-            (u64::MAX, i64::MAX),
-            (u64::MAX, i64::MIN),
-            (42, -1),
-        ] {
-            let buf = encode(epoch, count);
-            assert_eq!(buf.len(), EPOCH_MAX_WINS_ENCODED_LEN);
-            let decoded = decode_raw_epoch_count(&buf).expect("encoded buffer is 16 bytes");
-            assert_eq!(decoded, EpochCount { epoch, count });
-        }
-    }
-
-    #[test]
-    fn public_decode_accepts_raw_epoch_count_payload() {
-        assert_eq!(
-            decode(&encode(1, 2)),
-            Some(EpochCount { epoch: 1, count: 2 })
-        );
-    }
-
-    #[test]
-    fn raw_epoch_count_decode_rejects_wrong_lengths() {
-        assert_eq!(decode_raw_epoch_count(&[]), None);
-        assert_eq!(decode_raw_epoch_count(&[0u8; 15]), None);
-        assert_eq!(decode_raw_epoch_count(&[0u8; 17]), None);
-        assert!(decode_raw_epoch_count(&[0u8; 16]).is_some());
-    }
-
-    #[test]
-    fn normalized_shard_decodes_to_epoch_count() {
-        let encoded = state_from_insert_value(&encode(7, 42), rate_limit_version(10))
-            .expect("raw epoch/count insert normalizes to shard state")
-            .encode_live()
-            .expect("live shard encodes");
-        assert_ne!(encoded.len(), EPOCH_MAX_WINS_ENCODED_LEN);
-        assert_eq!(
-            decode(&encoded),
-            Some(EpochCount {
-                epoch: 7,
-                count: 42
-            })
-        );
-    }
-
-    #[test]
-    fn same_epoch_max_count_wins() {
-        let local = stored(5, 30, 1);
-        let remote = stored(5, 42, 2);
-        let merged = merge(&local, &remote);
-        assert_eq!(
-            decode(&merged).unwrap(),
-            EpochCount {
-                epoch: 5,
-                count: 42
-            }
-        );
-        assert_eq!(merge(&remote, &local), merged);
-    }
-
-    #[test]
-    fn higher_epoch_wins_even_with_lower_count() {
-        let merged = merge(&stored(5, 30, 1), &stored(6, 0, 2));
-        assert_eq!(decode(&merged).unwrap(), EpochCount { epoch: 6, count: 0 });
-    }
-
-    #[test]
-    fn lower_epoch_loses_to_local_newer_window() {
-        let merged = merge(&stored(6, 10, 1), &stored(5, 100, 2));
-        assert_eq!(
-            decode(&merged).unwrap(),
-            EpochCount {
-                epoch: 6,
-                count: 10
-            }
-        );
-    }
-
-    #[test]
-    fn near_simultaneous_reset_both_at_zero() {
-        let merged = merge(&stored(5, 0, 1), &stored(5, 0, 2));
-        assert_eq!(decode(&merged).unwrap(), EpochCount { epoch: 5, count: 0 });
-    }
-
-    #[test]
-    fn malformed_remote_keeps_local() {
-        let local = stored(5, 30, 1);
-        let merged = merge(&local, &[0xFFu8; 15]);
-        assert_eq!(merged, local);
-    }
-
-    #[test]
-    fn malformed_local_is_replaced_by_remote() {
-        let remote = stored(5, 30, 1);
-        let merged = merge(&[], &remote);
-        assert_eq!(merged, remote);
-    }
-
-    #[test]
-    fn both_malformed_keeps_local_no_panic() {
-        let corrupt_local = vec![1u8, 2, 3];
-        let merged = merge(&corrupt_local, &[0xFFu8; 17]);
-        assert_eq!(merged, corrupt_local);
-    }
-
-    #[test]
-    fn signed_count_preserves_sign() {
-        let merged = merge(&stored(5, -10, 1), &stored(5, -5, 2));
-        assert_eq!(
-            decode(&merged).unwrap(),
-            EpochCount {
-                epoch: 5,
-                count: -5
-            }
-        );
-    }
-
-    #[test]
-    fn merge_is_idempotent() {
-        let value = stored(42, 7, 1);
-        assert_eq!(merge(&value, &value), value);
-    }
-
-    #[test]
-    fn merge_is_associative_on_three_values() {
-        let a = stored(5, 10, 1);
-        let b = stored(6, 3, 2);
-        let c = stored(6, 9, 3);
-        let ab_then_c = merge(&merge(&a, &b), &c);
-        let a_then_bc = merge(&a, &merge(&b, &c));
-        assert_eq!(ab_then_c, a_then_bc);
-        assert_eq!(
-            decode(&ab_then_c).unwrap(),
-            EpochCount { epoch: 6, count: 9 }
-        );
-    }
-
-    #[test]
-    fn compacted_live_state_remembers_tombstone_boundary() {
-        let key = "rl:global:node-a".to_string();
-        let ops = [
-            Operation::insert(key.clone(), encode(9, 99).to_vec(), 10, ReplicaId::new()),
-            Operation::remove(key.clone(), 20, ReplicaId::new()),
-            Operation::insert(key.clone(), encode(1, 1).to_vec(), 30, ReplicaId::new()),
-        ];
-
-        let compacted =
-            compact_operations(ops.iter()).expect("post-tombstone live insert remains live");
-        assert!(matches!(compacted, Operation::Insert { .. }));
-
-        let delayed = Operation::insert(key.clone(), encode(9, 99).to_vec(), 10, ReplicaId::new());
-        let compacted_again = compact_operations([compacted, delayed].iter())
-            .expect("compacted live shard remains live");
-        let Operation::Insert { value, .. } = compacted_again else {
-            panic!("expected live compacted shard");
-        };
-        assert_eq!(
-            decode(&value),
-            Some(EpochCount { epoch: 1, count: 1 }),
-            "pre-tombstone high-epoch insert must stay suppressed after compaction",
-        );
-    }
-
-    #[test]
-    fn compacted_live_state_uses_newest_live_version() {
-        let key = "rl:global:node-a".to_string();
-        let ops = [
-            Operation::remove(key.clone(), 50, ReplicaId::new()),
-            Operation::insert(key.clone(), encode(7, 100).to_vec(), 60, ReplicaId::new()),
-            Operation::insert(key.clone(), encode(6, 1).to_vec(), 70, ReplicaId::new()),
-        ];
-
-        let compacted = compact_operations(ops.iter()).expect("live state wins");
-        let Operation::Insert {
-            value, timestamp, ..
-        } = compacted
-        else {
-            panic!("expected live compacted shard");
-        };
-        assert_eq!(timestamp, 70);
-        assert_eq!(
-            decode(&value),
-            Some(EpochCount {
-                epoch: 7,
-                count: 100
-            })
-        );
-    }
-
-    #[test]
-    fn compact_operations_skips_malformed_inserts() {
-        let key = "rl:global:node-a".to_string();
-        let malformed = Operation::insert(key.clone(), vec![1, 2, 3], 100, ReplicaId::new());
-        let valid = Operation::insert(key.clone(), encode(5, 42).to_vec(), 10, ReplicaId::new());
-        let compacted =
-            compact_operations([malformed.clone(), valid].iter()).expect("valid insert survives");
-
-        let Operation::Insert { value, .. } = compacted else {
-            panic!("valid insert should remain after skipping malformed insert");
-        };
-        assert_eq!(
-            decode(&value),
-            Some(EpochCount {
-                epoch: 5,
-                count: 42
-            })
-        );
-
-        let tombstone = Operation::remove(key.clone(), 110, ReplicaId::new());
-        let compacted =
-            compact_operations([malformed, tombstone].iter()).expect("tombstone survives");
-        let Operation::Remove { timestamp, .. } = compacted else {
-            panic!("tombstone should remain after skipping malformed insert");
-        };
-        assert_eq!(timestamp, 110);
-    }
-}
+#[path = "../../tests/unit/crdt_kv/epoch_max_wins/tests.rs"]
+mod tests;

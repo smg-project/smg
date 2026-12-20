@@ -1,16 +1,10 @@
-//! The tokenizer caches on the request path: what one request costs with the
-//! caches off, on an L0 hit, on an L1 prefix hit (the next turn of a
-//! conversation whose earlier turns were seen), on an L1 miss and under
-//! pressure (a working set twice the L1 budget, requested with a skew), next
-//! to the steps a lookup is made of, per vocabulary and prompt size.
+//! Benchmarks the request-path tokenizer caches (L0, L1 and the steps of a lookup) per vocabulary
+//! and prompt size.
 //!
-//! `PREFIX_BENCH_TOKENIZERS=name=dir[,name=dir...]` (directories holding a
-//! `tokenizer.json`), `PREFIX_BENCH_TOKENS=2048,8192,32768,81920` (the prompt
-//! sizes, default as shown), `PREFIX_BENCH_VARIANTS=40` (distinct requests
-//! prepared per scenario), `PREFIX_BENCH_SCENARIOS=encode,l0,l1,both,pressure,components`
-//! (the scenario groups to run, default all; a group left out constructs no
-//! cached tokenizer, so the inner tokenizer sees only that group's encodes).
-//! One JSON line per measurement and a table at the end.
+//! Variables: `PREFIX_BENCH_TOKENIZERS=name=dir[,name=dir...]`, `PREFIX_BENCH_TOKENS`,
+//! `PREFIX_BENCH_VARIANTS`, `PREFIX_BENCH_CORPUS=varied` and `PREFIX_BENCH_SCENARIOS`
+//! (`encode,l0,l1,both,pressure,components`, default all; `agent` runs only when named and reads
+//! the `PREFIX_BENCH_AGENT_*` variables).
 #![expect(
     clippy::expect_used,
     clippy::print_stdout,
@@ -31,6 +25,9 @@ use llm_tokenizer::{
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer,
 };
 use serde_json::json;
+
+#[path = "corpora/conversations.rs"]
+mod conversations;
 
 const PROSE: &[&str] = &[
     "The harbour wakes before the town does. Fishing boats slip out past the breakwater while the \
@@ -70,9 +67,6 @@ const CODE: &[&str] = &[
      GROUP BY region\nORDER BY revenue DESC;\n",
 ];
 
-/// How a vocabulary's chat markers wrap a turn: enough structure for the
-/// boundaries a real conversation has (two special tokens per turn), without
-/// depending on a template file.
 enum Family {
     ChatMl,
     Llama3,
@@ -128,9 +122,7 @@ impl Family {
     }
 }
 
-/// The special-token strings the cache scans for, gathered as the cache
-/// gathers them (bos, eos, unk, sep, pad, cls, mask, then the additional
-/// ones; duplicates included).
+/// Must gather the special tokens in the cache's order, duplicates included.
 fn cache_specials(tokenizer: &dyn Tokenizer) -> Vec<String> {
     let s = tokenizer.get_special_tokens();
     let mut out = Vec::new();
@@ -157,9 +149,6 @@ const SYLLABLES: &[&str] = &[
     "for", "bli", "ost", "ure", "chi", "wen",
 ];
 
-/// A body of about `bytes` bytes of pseudo-words (two to four syllables),
-/// digits and short CJK runs: a vocabulary wide enough that the encoders'
-/// word and piece caches rarely hit, unlike [`body`]'s repeated paragraphs.
 fn body_varied(seed: u64, bytes: usize) -> String {
     let mut text = String::with_capacity(bytes + 64);
     let mut k = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -199,9 +188,6 @@ fn body_varied(seed: u64, bytes: usize) -> String {
     text
 }
 
-/// A body of about `bytes` bytes of mixed prose, CJK text and code, with a
-/// nonce woven in so two seeds never produce the same text; or, with
-/// `PREFIX_BENCH_CORPUS=varied`, pseudo-words that defeat the word caches.
 fn body(seed: u64, bytes: usize) -> String {
     if std::env::var("PREFIX_BENCH_CORPUS").is_ok_and(|v| v == "varied") {
         return body_varied(seed, bytes);
@@ -238,14 +224,22 @@ struct Stat {
     n: usize,
 }
 
-/// Runs `f(i)` for `i` in `0..count` (each at most once) until the budget is
-/// spent, at least five times; the median and the minimum of the samples.
 fn timed(count: usize, budget: Duration, mut f: impl FnMut(usize)) -> Stat {
+    timed_with(count, budget, |i| i, |&i| f(i))
+}
+
+fn timed_with<T>(
+    count: usize,
+    budget: Duration,
+    mut input: impl FnMut(usize) -> T,
+    mut f: impl FnMut(&T),
+) -> Stat {
     let mut samples = Vec::new();
     let started = Instant::now();
     for i in 0..count {
+        let value = input(i);
         let t0 = Instant::now();
-        f(i);
+        f(&value);
         samples.push(t0.elapsed().as_secs_f64() * 1e3);
         if samples.len() >= 5 && started.elapsed() > budget {
             break;
@@ -283,8 +277,44 @@ fn counters(t: &CachedTokenizer) -> [u64; 4] {
     ]
 }
 
-/// A conversation of `turns` user/assistant exchanges after a system prompt,
-/// plus distinct last user messages: `head + turn(user, tail[v]) + generation`.
+/// `None` where the fill evicted nothing, so the row is not timed.
+fn at_budget(
+    inner: &Arc<dyn Tokenizer>,
+    tokens: usize,
+    filler: impl Fn(usize) -> String,
+    model: &str,
+    scenario: &str,
+) -> Option<CachedTokenizer> {
+    let budget = CacheConfig::default().l1_max_memory;
+    let t = l1_only(inner, budget);
+    let evicted = l1_evictions();
+    // A text with a special-token boundary stores nearly all its ids, so this many texts go over
+    // the budget.
+    for v in 0..=budget / (tokens * size_of::<u32>()) {
+        t.encode(&filler(v), false).expect("fill");
+    }
+    if l1_evictions() > evicted {
+        return Some(t);
+    }
+    println!(
+        "{}",
+        json!({"kind":"l1_not_at_budget","model":model,"tokens":tokens,"scenario":scenario,
+            "budget_bytes":budget,
+            "charged_bytes":t.l1_cache_stats().map_or(0, |s| s.memory_bytes)})
+    );
+    None
+}
+
+fn at_budget_line(model: &str, scenario: &str, tokens: usize, t: &CachedTokenizer, evicted: u64) {
+    println!(
+        "{}",
+        json!({"kind":"l1_at_budget","model":model,"tokens":tokens,"scenario":scenario,
+            "budget_bytes":CacheConfig::default().l1_max_memory,
+            "charged_bytes":t.l1_cache_stats().map_or(0, |s| s.memory_bytes),
+            "evictions":l1_evictions() - evicted})
+    );
+}
+
 struct Shape {
     head: String,
     tails: Vec<String>,
@@ -300,8 +330,6 @@ impl Shape {
         text
     }
 
-    /// The bytes past the boundary before the last user turn: what an L1 hit
-    /// at that boundary still encodes.
     fn suffix(&self, v: usize) -> String {
         let mut text = self.family.turn("user", &self.tails[v]);
         text.push_str(self.generation);
@@ -320,7 +348,6 @@ fn shape(
     let total = tokens as f64 * bytes_per_token;
     let tail_bytes = (total * tail_fraction) as usize;
     let head_bytes = total as usize - tail_bytes;
-    // Fixed per-turn overhead of the markers is small against the bodies.
     let turns = 4usize;
     let per_turn = head_bytes / (turns * 2 + 1);
     let mut head = String::from(family.prelude());
@@ -359,6 +386,7 @@ fn main() {
     let wanted = |group: &str| groups.is_empty() || groups.iter().any(|g| g == group);
     let budget = Duration::from_millis(300);
     let mut table: Vec<(String, String, usize, String, f64)> = Vec::new();
+    let mut agent_table: Vec<String> = Vec::new();
 
     for spec in specs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let (name, dir) = spec.split_once('=').expect("name=dir");
@@ -426,7 +454,6 @@ fn main() {
             let reference = ids(inner.as_ref(), &text0);
             let measured_tokens = reference.len();
 
-            // The encode itself, the baseline every cache row is read against.
             if wanted("encode") {
                 let stat = timed(usize::MAX, budget, |_| {
                     black_box(inner.encode(&text0, false).expect("encode"));
@@ -434,7 +461,6 @@ fn main() {
                 rows.push(("encode".into(), stat, [0; 4]));
             }
 
-            // L0 alone: a repeat (hit) and distinct inputs (miss + insert).
             if wanted("l0") {
                 let t = cached(&inner, true, false);
                 assert_eq!(ids(&t, &text0), reference);
@@ -451,10 +477,6 @@ fn main() {
                 rows.push(("l0_miss".into(), stat, delta(before, counters(&t))));
             }
 
-            // L1 alone: the same text again (a hit at the deepest boundary), the
-            // next turn of a seen conversation (10 % and 1 % new text), and
-            // distinct conversations (a miss that seeds geometric checkpoints
-            // plus the deepest boundary).
             if wanted("l1") {
                 let t = cached(&inner, false, true);
                 assert_eq!(ids(&t, &text0), reference);
@@ -463,34 +485,56 @@ fn main() {
                     black_box(t.encode(&text0, false).expect("encode"));
                 });
                 rows.push(("l1_repeat".into(), stat, delta(before, counters(&t))));
+                // Fillers share no prefix with the row or each other: the text ahead of the first
+                // special token differs.
+                let filler = |v: usize| {
+                    let family = Family::detect(&specials);
+                    let seed = 1_000_000 + v as u64;
+                    let conversation = shape(family, seed, bytes_per_token, tokens, 0.10, 1);
+                    format!("{v} {}", conversation.request(0))
+                };
                 for (label, sh) in [("l1_next_turn_10", &tail10), ("l1_next_turn_1", &tail1)] {
-                    let t = cached(&inner, false, true);
+                    let Some(t) = at_budget(&inner, measured_tokens, filler, name, label) else {
+                        continue;
+                    };
                     let first = sh.request(0);
                     t.encode(&first, false).expect("warm");
                     let second = sh.request(1);
                     assert_eq!(ids(&t, &second), ids(inner.as_ref(), &second), "{label}");
-                    let before = counters(&t);
-                    let stat = timed(variants - 2, budget, |v| {
-                        black_box(t.encode(&sh.request(v + 2), false).expect("encode"));
-                    });
+                    let (before, evicted) = (counters(&t), l1_evictions());
+                    let stat = timed_with(
+                        variants - 2,
+                        budget,
+                        |v| sh.request(v + 2),
+                        |request| {
+                            black_box(t.encode(request, false).expect("encode"));
+                        },
+                    );
                     rows.push((label.into(), stat, delta(before, counters(&t))));
+                    at_budget_line(name, label, measured_tokens, &t, evicted);
                 }
-                let t = cached(&inner, false, true);
-                let before = counters(&t);
-                let stat = timed(variants, budget, |v| {
-                    black_box(t.encode(&unique[v], false).expect("encode"));
-                });
-                rows.push(("l1_unique".into(), stat, delta(before, counters(&t))));
+                if let Some(t) = at_budget(&inner, measured_tokens, filler, name, "l1_unique") {
+                    let (before, evicted) = (counters(&t), l1_evictions());
+                    let stat = timed(variants, budget, |v| {
+                        black_box(t.encode(&unique[v], false).expect("encode"));
+                    });
+                    rows.push(("l1_unique".into(), stat, delta(before, counters(&t))));
+                    at_budget_line(name, "l1_unique", measured_tokens, &t, evicted);
+                }
             }
 
-            // Both caches, the gateway's shape when L1 is switched on.
             if wanted("both") {
                 let t = cached(&inner, true, true);
                 t.encode(&tail10.request(0), false).expect("warm");
                 let before = counters(&t);
-                let stat = timed(variants - 1, budget, |v| {
-                    black_box(t.encode(&tail10.request(v + 1), false).expect("encode"));
-                });
+                let stat = timed_with(
+                    variants - 1,
+                    budget,
+                    |v| tail10.request(v + 1),
+                    |request| {
+                        black_box(t.encode(request, false).expect("encode"));
+                    },
+                );
                 rows.push((
                     "both_next_turn_10".into(),
                     stat,
@@ -504,11 +548,6 @@ fn main() {
                 rows.push(("both_unique".into(), stat, delta(before, counters(&t))));
             }
 
-            // L1 under pressure: four times the variants' conversations at a
-            // budget that holds half of what they retain, requested with a
-            // skew (the hottest quarter of them gets half of the requests).
-            // The hit rate reads the sampler's choice of victim; the time per
-            // request, its cost. The same binary reads the same sequence.
             if wanted("pressure") {
                 let set: Vec<String> = (0..4 * variants)
                     .map(|v| {
@@ -565,7 +604,6 @@ fn main() {
                 rows.push(("l1_pressure".into(), stat, counts));
             }
 
-            // The steps a lookup is made of, on the same text.
             if wanted("components") {
                 let text_bytes = text0.as_bytes();
                 let stat = timed(usize::MAX, budget, |_| {
@@ -578,16 +616,7 @@ fn main() {
                 rows.push(("scan_one_pass".into(), stat, [0; 4]));
                 let boundaries = boundaries_one_pass(&text0, &automaton);
                 let stat = timed(usize::MAX, budget, |_| {
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update(&[0u8]);
-                    let mut last = 0;
-                    let mut digests = Vec::with_capacity(boundaries.len());
-                    for &b in &boundaries {
-                        hasher.update(&text_bytes[last..b]);
-                        digests.push(*hasher.finalize().as_bytes());
-                        last = b;
-                    }
-                    black_box(digests);
+                    black_box(prefix_digests(text_bytes, &boundaries));
                 });
                 rows.push(("hash_blake3_prefixes".into(), stat, [0; 4]));
                 let stat = timed(usize::MAX, budget, |_| {
@@ -643,6 +672,18 @@ fn main() {
                 ));
             }
         }
+
+        if groups.iter().any(|g| g == "agent") {
+            let agent = Agent {
+                model: name,
+                path,
+                dir,
+                inner: &inner,
+                family: Family::detect(&specials),
+                automaton: &automaton,
+            };
+            agent.run(&mut agent_table);
+        }
     }
 
     println!(
@@ -652,9 +693,17 @@ fn main() {
     for (model, path, tokens, scenario, ms) in &table {
         println!("{model:<24} {path:<8} {tokens:>8} {scenario:<26} {ms:>10.3}");
     }
+    if !agent_table.is_empty() {
+        println!(
+            "\n{:<16} {:>2} {:<44} {:>7} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}",
+            "model", "th", "row", "tokens", "n", "off p50", "off p99", "on p50", "on p99", "reused"
+        );
+        for line in &agent_table {
+            println!("{line}");
+        }
+    }
 }
 
-/// The process-wide count of L1 evictions so far.
 fn l1_evictions() -> u64 {
     llm_tokenizer::cache::cache_activity_stats()
         .iter()
@@ -671,8 +720,6 @@ fn delta(before: [u64; 4], after: [u64; 4]) -> [u64; 4] {
     ]
 }
 
-/// The boundary scan the cache did before the one-pass matcher: every special
-/// string searched over the whole text on its own.
 fn boundaries_per_string(text: &str, specials: &[String]) -> Vec<usize> {
     let mut boundaries = Vec::new();
     for token in specials {
@@ -690,12 +737,408 @@ fn boundaries_per_string(text: &str, specials: &[String]) -> Vec<usize> {
     boundaries
 }
 
-/// One pass over the text with every special string in one automaton,
-/// leftmost-longest as the tokenizer's own added-token extraction matches.
+/// Leftmost-longest, as the tokenizer's added-token extraction matches.
 fn boundaries_one_pass(text: &str, automaton: &AhoCorasick) -> Vec<usize> {
     automaton
         .find_iter(text)
         .map(|m| m.end())
         .filter(|&end| end < text.len())
         .collect()
+}
+
+struct Agent<'a> {
+    model: &'a str,
+    path: &'a str,
+    dir: &'a str,
+    inner: &'a Arc<dyn Tokenizer>,
+    family: Family,
+    automaton: &'a AhoCorasick,
+}
+
+struct Rendered {
+    text: String,
+    ends: Vec<usize>,
+    generation: &'static str,
+}
+
+impl Rendered {
+    fn new(family: &Family, messages: &[conversations::Message]) -> Self {
+        let mut text = String::from(family.prelude());
+        let mut ends = Vec::new();
+        for message in messages {
+            text.push_str(&family.turn(message.role, &message.text));
+            if message.role == "user" || message.role == "tool" {
+                ends.push(text.len());
+            }
+        }
+        Self {
+            text,
+            ends,
+            generation: family.generation(),
+        }
+    }
+
+    fn request(&self, step: usize) -> String {
+        let mut text = String::with_capacity(self.ends[step] + self.generation.len());
+        text.push_str(&self.text[..self.ends[step]]);
+        text.push_str(self.generation);
+        text
+    }
+}
+
+fn env_list<T: std::str::FromStr>(name: &str, default: &str) -> Vec<T> {
+    std::env::var(name)
+        .unwrap_or_else(|_| default.into())
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.parse().ok().expect("a comma-separated list"))
+        .collect()
+}
+
+fn resident_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map_or(0, |pages| pages * 4096)
+}
+
+fn l1_activity() -> [u64; 3] {
+    llm_tokenizer::cache::cache_activity_stats()
+        .iter()
+        .find(|stats| stats.layer == "l1")
+        .map_or([0; 3], |stats| {
+            [stats.hits, stats.evictions, stats.reused_bytes]
+        })
+}
+
+fn l1_only(inner: &Arc<dyn Tokenizer>, budget: usize) -> CachedTokenizer {
+    CachedTokenizer::new(
+        Arc::clone(inner),
+        CacheConfig {
+            enable_l0: false,
+            enable_l1: true,
+            l1_max_memory: budget,
+            ..CacheConfig::default()
+        },
+    )
+}
+
+fn timed_encode(tokenizer: &dyn Tokenizer, text: &str) -> (f64, Encoding) {
+    let t0 = Instant::now();
+    let encoding = tokenizer.encode(text, false).expect("encode");
+    (t0.elapsed().as_secs_f64() * 1e3, encoding)
+}
+
+fn p50_p99(samples: &mut [f64]) -> (f64, f64) {
+    if samples.is_empty() {
+        return (f64::NAN, f64::NAN);
+    }
+    samples.sort_by(f64::total_cmp);
+    let at = |q: f64| samples[((samples.len() - 1) as f64 * q).ceil() as usize];
+    (at(0.5), at(0.99))
+}
+
+fn prefix_digests(bytes: &[u8], boundaries: &[usize]) -> Vec<[u8; 32]> {
+    let mut key = *blake3::hash(&[0u8]).as_bytes();
+    let mut last = 0;
+    let mut keys = Vec::with_capacity(boundaries.len());
+    for &boundary in boundaries {
+        key = *blake3::keyed_hash(&key, &bytes[last..boundary]).as_bytes();
+        keys.push(key);
+        last = boundary;
+    }
+    keys
+}
+
+impl Agent<'_> {
+    fn run(&self, table: &mut Vec<String>) {
+        let sizes: Vec<usize> = env_list("PREFIX_BENCH_AGENT_TOKENS", "50000,100000,200000,300000");
+        let threads: Vec<usize> = env_list("PREFIX_BENCH_AGENT_THREADS", "1,8");
+        let parts: Vec<String> = env_list("PREFIX_BENCH_AGENT_PARTS", "steps,replay");
+        let sample = Rendered::new(&self.family, &conversations::conversation(0, 96 << 10));
+        let bytes_per_token =
+            sample.text.len() as f64 / ids(self.inner.as_ref(), &sample.text).len() as f64;
+        println!(
+            "{}",
+            json!({"kind":"agent_corpus","model":self.model,"bytes_per_token":bytes_per_token})
+        );
+        let largest = sizes.iter().copied().max().unwrap_or(300_000);
+        for &threads in &threads {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("thread pool");
+            pool.install(|| {
+                if parts.iter().any(|part| part == "steps") {
+                    for &tokens in &sizes {
+                        self.steps(table, threads, (tokens as f64 * bytes_per_token) as usize);
+                    }
+                }
+                if parts.iter().any(|part| part == "replay") {
+                    self.replay(table, threads, (largest as f64 * bytes_per_token) as usize);
+                }
+            });
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one table line")]
+    fn row(
+        &self,
+        table: &mut Vec<String>,
+        threads: usize,
+        row: &str,
+        tokens: usize,
+        off: &mut [f64],
+        on: &mut [f64],
+        reused: f64,
+    ) {
+        let (off50, off99) = p50_p99(off);
+        let (on50, on99) = p50_p99(on);
+        let n = on.len().max(off.len());
+        println!(
+            "{}",
+            json!({"kind":"agent","model":self.model,"path":self.path,"threads":threads,"row":row,
+                "tokens":tokens,"n":n,"off_p50_ms":off50,"off_p99_ms":off99,"on_p50_ms":on50,
+                "on_p99_ms":on99,"reused_fraction":reused})
+        );
+        table.push(format!(
+            "{:<16} {threads:>2} {row:<44} {tokens:>7} {n:>5} {off50:>9.3} {off99:>9.3} {on50:>9.3} {on99:>9.3} {reused:>7.3}",
+            self.model
+        ));
+    }
+
+    fn steps(&self, table: &mut Vec<String>, threads: usize, bytes: usize) {
+        let samples = env_list("PREFIX_BENCH_AGENT_SAMPLES", "9")
+            .first()
+            .copied()
+            .unwrap_or(9usize);
+        let own = Rendered::new(&self.family, &conversations::conversation(1, bytes));
+        let other = Rendered::new(&self.family, &conversations::conversation(2, bytes));
+        let last = own.ends.len() - 1;
+        let request = own.request(last);
+        let reference = ids(self.inner.as_ref(), &request);
+        let tokens = reference.len();
+        let fresh = || create_tokenizer(self.dir).expect("tokenizer loads");
+        let plain = |tokenizer: &Arc<dyn Tokenizer>| {
+            let (ms, encoding) = timed_encode(tokenizer.as_ref(), &request);
+            assert_eq!(encoding.token_ids(), reference, "plain encode");
+            ms
+        };
+        let mut warm: Vec<f64> = (0..samples).map(|_| plain(self.inner)).collect();
+        let mut cold: Vec<f64> = (0..samples).map(|_| plain(&fresh())).collect();
+        self.row(
+            table,
+            threads,
+            "steps encode, piece cache cold",
+            tokens,
+            &mut cold,
+            &mut [],
+            f64::NAN,
+        );
+
+        let mut cached_row = |row: &str, cold_pieces: bool, seen: Option<&str>| {
+            let mut on = Vec::with_capacity(samples);
+            let before = l1_activity();
+            for _ in 0..samples {
+                let inner = if cold_pieces {
+                    fresh()
+                } else {
+                    Arc::clone(self.inner)
+                };
+                let cache = l1_only(&inner, 1 << 30);
+                if let Some(seen) = seen {
+                    cache.encode(seen, false).expect("encode");
+                }
+                let (ms, encoding) = timed_encode(&cache, &request);
+                assert_eq!(encoding.token_ids(), reference, "{row}");
+                on.push(ms);
+            }
+            let reused = (l1_activity()[2] - before[2]) as f64 / (samples * request.len()) as f64;
+            let off = if cold_pieces { &mut cold } else { &mut warm };
+            self.row(table, threads, row, tokens, off, &mut on, reused);
+        };
+        cached_row(
+            "steps next turn, previous turn cached",
+            false,
+            Some(&own.request(last - 1)),
+        );
+        cached_row(
+            "steps next turn, previous turn missing",
+            false,
+            Some(&own.request(last - 2)),
+        );
+        cached_row(
+            "steps next turn, shared system prompt alone",
+            false,
+            Some(&other.request(other.ends.len() - 1)),
+        );
+        cached_row("steps miss", false, None);
+        cached_row("steps miss, piece cache cold", true, None);
+
+        let clock = |f: &dyn Fn()| -> Vec<f64> {
+            (0..samples)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    f();
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .collect()
+        };
+        let boundaries = boundaries_one_pass(&request, self.automaton);
+        let mut scan = clock(&|| {
+            black_box(boundaries_one_pass(&request, self.automaton));
+        });
+        let mut hash = clock(&|| {
+            black_box(prefix_digests(request.as_bytes(), &boundaries));
+        });
+        self.row(
+            table,
+            threads,
+            "steps lookup: boundary scan",
+            tokens,
+            &mut warm,
+            &mut scan,
+            f64::NAN,
+        );
+        let row = format!("steps lookup: prefix hash, {} boundaries", boundaries.len());
+        self.row(table, threads, &row, tokens, &mut warm, &mut hash, f64::NAN);
+    }
+
+    fn replay(&self, table: &mut Vec<String>, threads: usize, bytes: usize) {
+        let count = env_list("PREFIX_BENCH_AGENT_CONVERSATIONS", "16")
+            .first()
+            .copied()
+            .unwrap_or(16usize);
+        let budgets: Vec<usize> = env_list("PREFIX_BENCH_AGENT_BUDGETS_MIB", "50,1024,4096");
+        let arms: Vec<String> = env_list("PREFIX_BENCH_AGENT_ARMS", "one,alternate,random");
+        let set: Vec<Rendered> = (0..count)
+            .map(|c| {
+                Rendered::new(
+                    &self.family,
+                    &conversations::conversation(1000 + c as u64, bytes),
+                )
+            })
+            .collect();
+
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut draw = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let steps = set.iter().map(|c| c.ends.len()).max().unwrap_or(0);
+        let mut order: Vec<(usize, usize, usize)> = Vec::new();
+        for step in 0..steps {
+            let mut round: Vec<usize> = (0..count).filter(|&c| step < set[c].ends.len()).collect();
+            for i in (1..round.len()).rev() {
+                round.swap(i, (draw() % (i as u64 + 1)) as usize);
+            }
+            for c in round {
+                order.push((c, step, (draw() >> 7) as usize % 2));
+            }
+        }
+
+        // One untimed pass brings the piece cache to its steady state before the timed pass.
+        let keys = foldhash::fast::RandomState::default();
+        let mut off: Vec<(usize, usize, f64, u64)> = Vec::with_capacity(order.len());
+        for timed in [false, true] {
+            for &(c, step, _) in &order {
+                let request = set[c].request(step);
+                let (ms, encoding) = timed_encode(self.inner.as_ref(), &request);
+                if timed {
+                    let ids = encoding.token_ids();
+                    off.push((ids.len(), request.len(), ms, keys.hash_one(ids)));
+                }
+            }
+        }
+
+        for arm in &arms {
+            for &budget in &budgets {
+                let label = format!("replay {arm} {budget} MiB");
+                let resident_before = resident_bytes();
+                let caches: Vec<CachedTokenizer> = (0..if arm == "one" { 1 } else { 2 })
+                    .map(|_| l1_only(self.inner, budget << 20))
+                    .collect();
+                let start = l1_activity();
+                let mut on: Vec<(f64, u64)> = Vec::with_capacity(order.len());
+                for (at, &(c, step, drawn)) in order.iter().enumerate() {
+                    let request = set[c].request(step);
+                    let replica = match arm.as_str() {
+                        "one" => 0,
+                        "alternate" => (step + c) % 2,
+                        _ => drawn,
+                    };
+                    let reused_before = l1_activity()[2];
+                    let (ms, encoding) = timed_encode(&caches[replica], &request);
+                    assert_eq!(
+                        keys.hash_one(encoding.token_ids()),
+                        off[at].3,
+                        "{label}: the cached ids of request {at} are not the uncached ones"
+                    );
+                    on.push((ms, l1_activity()[2] - reused_before));
+                }
+                let end = l1_activity();
+                let (entries, charged) = caches
+                    .iter()
+                    .filter_map(CachedTokenizer::l1_cache_stats)
+                    .fold((0, 0), |(entries, charged), stats| {
+                        (entries + stats.entries, charged + stats.memory_bytes)
+                    });
+                let resident_after = resident_bytes();
+                drop(caches);
+                let held = resident_after.saturating_sub(resident_bytes());
+                let lookups = order.len() as f64;
+                let input: usize = off.iter().map(|request| request.1).sum();
+                let hit_rate = (end[0] - start[0]) as f64 / lookups;
+                let evictions = (end[1] - start[1]) as f64 / lookups;
+                let reused = (end[2] - start[2]) as f64 / input as f64;
+                println!(
+                    "{}",
+                    json!({"kind":"agent_replay","model":self.model,"path":self.path,"threads":threads,
+                        "arm":arm,"budget_mib":budget,"conversations":count,"requests":order.len(),
+                        "hit_rate":hit_rate,"evictions_per_lookup":evictions,"reused_fraction":reused,
+                        "entries":entries,"charged_bytes":charged,"resident_held_bytes":held,
+                        "resident_growth_bytes":resident_after.saturating_sub(resident_before)})
+                );
+                table.push(format!(
+                    "{:<16} {threads:>2} {label}: {} requests, hit rate {hit_rate:.3}, reused {reused:.3}, evictions a lookup {evictions:.2}, entries {entries}, charged {:.1} MiB, resident held {:.1} MiB",
+                    self.model,
+                    order.len(),
+                    charged as f64 / 1048576.0,
+                    held as f64 / 1048576.0,
+                ));
+                for (name, low, high) in [
+                    ("under 50k", 0, 50_000),
+                    ("50k to 100k", 50_000, 100_000),
+                    ("100k to 200k", 100_000, 200_000),
+                    ("200k and up", 200_000, usize::MAX),
+                    ("all", 0, usize::MAX),
+                ] {
+                    let picked: Vec<usize> = (0..order.len())
+                        .filter(|&at| (low..high).contains(&off[at].0))
+                        .collect();
+                    if picked.is_empty() {
+                        continue;
+                    }
+                    let mut tokens: Vec<usize> = picked.iter().map(|&at| off[at].0).collect();
+                    tokens.sort_unstable();
+                    let mut off_ms: Vec<f64> = picked.iter().map(|&at| off[at].2).collect();
+                    let mut on_ms: Vec<f64> = picked.iter().map(|&at| on[at].0).collect();
+                    let reused = picked.iter().map(|&at| on[at].1).sum::<u64>() as f64
+                        / picked.iter().map(|&at| off[at].1).sum::<usize>() as f64;
+                    self.row(
+                        table,
+                        threads,
+                        &format!("{label}, {name}"),
+                        tokens[tokens.len() / 2],
+                        &mut off_ms,
+                        &mut on_ms,
+                        reused,
+                    );
+                }
+            }
+        }
+    }
 }

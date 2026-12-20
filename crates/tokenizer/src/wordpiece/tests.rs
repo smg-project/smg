@@ -1,22 +1,44 @@
-//! The direct WordPiece encoder against `tokenizers` itself, on a small
-//! tokenizer built in the test: every flag set of the normalizer over texts
-//! that reach each of its rules, every code point, the frame, the added
-//! tokens, the bound on a word, and the configurations the encoder declines.
+//! The direct WordPiece encoder against `tokenizers` itself, on a small tokenizer built in the
+//! test.
+
+use std::cmp::Ordering;
 
 use serde_json::{json, Map, Value};
 use tokenizers::{
     normalizers::bert::BertNormalizer, pre_tokenizers::bert::BertPreTokenizer, NormalizedString,
     Normalizer, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, Tokenizer,
 };
+use unicode_normalization_alignments::char::{canonical_combining_class, decompose_canonical};
 
-use super::{WordPieceEncoder, MAX_ADDED};
+use super::{
+    classes, is_cjk, known, unicode_matches, WordPieceEncoder, Work, BUILT_UNICODE, ENDED_WORDS,
+    HANGUL, MAX_ADDED, WORK,
+};
 use crate::{
     encode_path::EncodePath,
     huggingface::HuggingFaceTokenizer,
     traits::{Encoder, Encoding},
 };
 
-/// The flags of the normalizer.
+fn in_class(class: &[(u32, u32)], c: char) -> bool {
+    let c = u32::from(c);
+    class
+        .binary_search_by(|&(first, last)| {
+            if last < c {
+                Ordering::Less
+            } else if first > c {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+fn removed(c: char) -> bool {
+    in_class(classes::REMOVED, c)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Flags {
     clean_text: bool,
@@ -25,7 +47,6 @@ struct Flags {
     lowercase: bool,
 }
 
-/// The flags of an uncased tokenizer: marks go with the lowercase.
 const UNCASED: Flags = Flags {
     clean_text: true,
     handle_chinese_chars: true,
@@ -33,7 +54,6 @@ const UNCASED: Flags = Flags {
     lowercase: true,
 };
 
-/// The flags of a cased tokenizer.
 const CASED: Flags = Flags {
     clean_text: true,
     handle_chinese_chars: true,
@@ -41,11 +61,8 @@ const CASED: Flags = Flags {
     lowercase: false,
 };
 
-/// The added tokens, at the ids 0 to 4.
 const SPECIAL: &[&str] = &["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"];
 
-/// Pieces beyond the single letters: whole words, continuations,
-/// punctuation, and what the rules leave of the characters in `TEXTS`.
 const WORDS: &[&str] = &[
     "hello",
     "world",
@@ -78,12 +95,13 @@ const WORDS: &[&str] = &[
     "\u{1f600}",
     "\u{1100}",
     "##\u{1161}",
+    "##\u{302e}",
+    "##\u{1d165}",
+    "##\u{1d16d}",
 ];
 
-/// Each of these is a piece both as the start of a word and inside one.
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-/// Texts that reach every rule of the normalizer and of the cut.
 const TEXTS: &[&str] = &[
     "",
     " ",
@@ -101,47 +119,36 @@ const TEXTS: &[&str] = &[
     "[ CLS ]",
     "#hello ##llo ###",
     "a\tb\nc\r\nd",
-    // Spaces beyond ASCII.
     "a\u{a0}b\u{2003}c\u{3000}d",
-    // Control characters, two of them whitespace to other readers.
     "a\u{85}b\u{1c}c\u{7f}d\u{1}e",
     "\0a\0",
     "a\u{fffd}b",
-    // Format characters.
     "a\u{200b}b\u{200d}c\u{ad}d\u{feff}e",
-    // A letter with its mark in one character, then in two.
     "h\u{e9}llo he\u{301}llo",
-    // Two marks in both orders.
     "e\u{301}\u{327} e\u{327}\u{301}",
-    // A removed character between two marks, then a kept one.
     "e\u{301}\0\u{327} e\u{301}a\u{327}",
-    // A mark with no letter.
     "\u{301}",
-    // A capital that lowercases to two characters; a titlecase digraph.
     "\u{130}stanbul \u{1c5}",
     "stra\u{df}e STRASSE",
-    // A sign that decomposes to a letter and a mark.
     "\u{212b}",
-    // Ideographs, alone and inside words, in three of their blocks.
     "\u{4e2d}\u{6587}\u{5b57}",
     "hello\u{4e2d}world\u{6587}",
     "\u{3400}\u{20000}\u{f900}",
-    // A syllable that decomposes to two pieces of the vocabulary.
     "\u{ac00}",
-    // Spacing and nonspacing marks of one script.
+    "x\u{1d16d}\u{1d165} x\u{1d165}\u{1d16d}",
+    "x\u{302e}\u{302a}\u{1d165} x\u{1d165}\u{302e}",
+    "x\u{e9}\u{1d16d}\u{301}\u{1d165}",
+    "\u{1d15f}\u{1d16d}\u{e9} \u{e9}\u{1d16d}\u{1d15f}",
     "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}",
     "\u{bf}qu\u{e9}?",
     "a\u{2014}b\u{2026}",
-    // Fullwidth letters and punctuation.
     "\u{ff48}\u{ff45}\u{ff4c}\u{ff4c}\u{ff4f}\u{ff01}",
     "$5 ^ ` ~ + = < > |",
     "\u{1f600} a\u{1f600}b",
     "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
-    // Unassigned, private use, the last code point.
     "x\u{e0000}y\u{f0000}z\u{10ffff}",
 ];
 
-/// The vocabulary: each piece once, its id the count of those before it.
 fn vocabulary() -> Map<String, Value> {
     let mut vocabulary = Map::new();
     let pieces = SPECIAL
@@ -162,7 +169,6 @@ fn vocabulary() -> Map<String, Value> {
     vocabulary
 }
 
-/// A tokenizer file of the shape the encoder takes, under `flags`.
 fn definition(flags: Flags) -> Value {
     let added: Vec<Value> = SPECIAL
         .iter()
@@ -222,8 +228,6 @@ fn definition(flags: Flags) -> Value {
     })
 }
 
-/// `definition(flags)` with more added tokens behind the special ones, at
-/// the ids that follow the vocabulary.
 fn with_added(flags: Flags, contents: &[&str]) -> Value {
     let mut definition = definition(flags);
     let first = vocabulary().len();
@@ -244,7 +248,6 @@ fn with_added(flags: Flags, contents: &[&str]) -> Value {
     definition
 }
 
-/// The library's tokenizer of `definition`.
 fn library(definition: &Value) -> Tokenizer {
     definition
         .to_string()
@@ -252,7 +255,6 @@ fn library(definition: &Value) -> Tokenizer {
         .expect("the definition is a tokenizer")
 }
 
-/// The library's tokenizer of `definition` and the crate's over the same.
 fn pair(definition: &Value) -> (Tokenizer, HuggingFaceTokenizer) {
     let library = library(definition);
     let ours = HuggingFaceTokenizer::from_tokenizer(library.clone());
@@ -267,7 +269,6 @@ fn library_ids(library: &Tokenizer, text: &str, special: bool) -> Vec<u32> {
         .to_vec()
 }
 
-/// The crate's ids of `text`, which must come from the direct encoder.
 fn direct_ids(ours: &HuggingFaceTokenizer, text: &str, special: bool) -> Vec<u32> {
     match ours.encode(text, special).expect("the crate encodes") {
         Encoding::Plain(ids) => ids,
@@ -275,7 +276,6 @@ fn direct_ids(ours: &HuggingFaceTokenizer, text: &str, special: bool) -> Vec<u32
     }
 }
 
-/// The reason the encoder declines `definition`, if it does.
 fn declined(definition: &Value) -> Option<String> {
     WordPieceEncoder::from_tokenizer(&*library(definition))
         .err()
@@ -284,67 +284,596 @@ fn declined(definition: &Value) -> Option<String> {
 
 #[test]
 fn every_flag_set_encodes_as_the_library_does() {
-    // A word at the model's bound, one past it, and one past it in
-    // characters that take two bytes each.
     let long = [
         "x".repeat(100),
         "x".repeat(101),
         format!("{} hello", "\u{e9}".repeat(101)),
     ];
-    for clean_text in [false, true] {
-        for handle_chinese_chars in [false, true] {
-            for strip_accents in [None, Some(false), Some(true)] {
-                for lowercase in [false, true] {
-                    let flags = Flags {
-                        clean_text,
-                        handle_chinese_chars,
-                        strip_accents,
-                        lowercase,
-                    };
-                    let (library, ours) = pair(&definition(flags));
-                    assert_eq!(ours.encode_path(), EncodePath::Native, "{flags:?}");
-                    let texts = TEXTS.iter().copied().chain(long.iter().map(String::as_str));
-                    for text in texts {
-                        for special in [false, true] {
-                            assert_eq!(
-                                direct_ids(&ours, text, special),
-                                library_ids(&library, text, special),
-                                "{text:?} under {flags:?}, special tokens {special}"
-                            );
-                        }
-                    }
-                }
+    for flags in every_flag_set() {
+        let (library, ours) = pair(&definition(flags));
+        assert_eq!(ours.encode_path(), EncodePath::Native, "{flags:?}");
+        let texts = TEXTS.iter().copied().chain(long.iter().map(String::as_str));
+        for text in texts {
+            for special in [false, true] {
+                assert_eq!(
+                    direct_ids(&ours, text, special),
+                    library_ids(&library, text, special),
+                    "{text:?} under {flags:?}, special tokens {special}"
+                );
             }
         }
     }
 }
 
-/// Every code point between two letters: the three class tables, the
-/// whitespace and ideograph tests, the decomposition and the lowercase of
-/// each character. A table that moved away from the library's fails here
-/// with the code point.
 #[test]
 fn every_code_point_encodes_as_the_library_does() {
+    every_code_point_under(UNCASED);
+    every_code_point_under(CASED);
+}
+
+#[test]
+#[ignore = "walks every code point under all 16 rule sets, about 45 s in a debug build; run with --ignored"]
+fn every_code_point_encodes_as_the_library_does_under_every_rule_set() {
+    every_rule_set().for_each(every_code_point_under);
+}
+
+fn every_code_point_under(flags: Flags) {
     const CHUNK: u32 = 256;
-    for flags in [UNCASED, CASED] {
-        let (library, ours) = pair(&definition(flags));
-        for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
-            let chunk: Vec<char> = (first..first + CHUNK).filter_map(char::from_u32).collect();
-            let text: String = chunk.iter().flat_map(|&c| ['x', c, 'y', ' ']).collect();
-            if direct_ids(&ours, &text, false) == library_ids(&library, &text, false) {
-                continue;
-            }
-            for &c in &chunk {
-                let one = format!("x{c}y");
-                assert_eq!(
-                    direct_ids(&ours, &one, false),
-                    library_ids(&library, &one, false),
-                    "U+{:04X} under {flags:?}",
-                    u32::from(c)
-                );
-            }
-            panic!("the code points from U+{first:04X} differ only together under {flags:?}");
+    let (library, ours) = pair(&definition(flags));
+    for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
+        let chunk: Vec<char> = (first..first + CHUNK).filter_map(char::from_u32).collect();
+        let text: String = chunk.iter().flat_map(|&c| ['x', c, 'y', ' ']).collect();
+        if direct_ids(&ours, &text, false) == library_ids(&library, &text, false) {
+            continue;
         }
+        for &c in &chunk {
+            let one = format!("x{c}y");
+            assert_eq!(
+                direct_ids(&ours, &one, false),
+                library_ids(&library, &one, false),
+                "U+{:04X} under {flags:?}",
+                u32::from(c)
+            );
+        }
+        panic!("the code points from U+{first:04X} differ only together under {flags:?}");
+    }
+}
+
+fn every_rule_set() -> impl Iterator<Item = Flags> {
+    every_flag_set().filter(|flags| flags.strip_accents.is_some())
+}
+
+fn every_flag_set() -> impl Iterator<Item = Flags> {
+    (0..24u8).map(|bits| Flags {
+        clean_text: bits & 1 != 0,
+        handle_chinese_chars: bits & 2 != 0,
+        lowercase: bits & 4 != 0,
+        strip_accents: [None, Some(false), Some(true)][usize::from(bits >> 3)],
+    })
+}
+
+fn direct_words(ours: &HuggingFaceTokenizer, text: &str, words: &mut String) {
+    words.clear();
+    ENDED_WORDS.set(Some(std::mem::take(words)));
+    direct_ids(ours, text, false);
+    *words = ENDED_WORDS.take().expect("the words were collected");
+}
+
+fn punctuation_of_every_code_point() -> Vec<bool> {
+    (0..=0x10_FFFF)
+        .map(|code| char::from_u32(code).is_some_and(punctuation))
+        .collect()
+}
+
+fn library_words(normalizer: BertNormalizer, punctuation: &[bool], text: &str, words: &mut String) {
+    words.clear();
+    let mut normalized = NormalizedString::from(text);
+    normalizer
+        .normalize(&mut normalized)
+        .expect("the normalizer runs");
+    let mut in_word = false;
+    for c in normalized.get().chars() {
+        if c.is_whitespace() {
+            in_word = false;
+        } else if punctuation[u32::from(c) as usize] {
+            words.push('\n');
+            words.push(c);
+            in_word = false;
+        } else {
+            if !in_word {
+                words.push('\n');
+            }
+            words.push(c);
+            in_word = true;
+        }
+    }
+}
+
+fn pre_tokenized_words(text: &str, words: &mut String) {
+    words.clear();
+    let mut split = PreTokenizedString::from(text);
+    BertPreTokenizer
+        .pre_tokenize(&mut split)
+        .expect("the pre-tokenizer runs");
+    for (word, _, _) in split.get_splits(OffsetReferential::Original, OffsetType::Byte) {
+        words.push('\n');
+        words.push_str(word);
+    }
+}
+
+fn between_letters(c: char, text: &mut String) {
+    text.push('x');
+    text.push(c);
+    text.push('y');
+    text.push(' ');
+}
+
+/// A code point after a letter and before U+1D165, a mark the strip keeps of a high class (216);
+/// the decomposition sorts U+1D165 before any mark of a higher class the code point leaves.
+fn before_a_high_mark(c: char, text: &mut String) {
+    text.push('x');
+    text.push(c);
+    text.push('\u{1d165}');
+    text.push('y');
+    text.push(' ');
+}
+
+/// U+11446, a mark the strip keeps, of class 7, the lowest of any mark it keeps.
+const LOW_MARK: char = '\u{11446}';
+
+fn before_a_low_mark(c: char, text: &mut String) {
+    text.push('x');
+    text.push(c);
+    text.push(LOW_MARK);
+    text.push('y');
+    text.push(' ');
+}
+
+type Form = fn(char, &mut String);
+
+const FORMS: [Form; 3] = [between_letters, before_a_high_mark, before_a_low_mark];
+
+fn chunk_text(first: u32, count: u32, form: Form, text: &mut String) {
+    text.clear();
+    for c in (first..first + count).filter_map(char::from_u32) {
+        form(c, text);
+    }
+}
+
+fn every_code_point_leaves_the_words_of_the_library_under(
+    flags: Flags,
+    form: Form,
+    punctuation: &[bool],
+) {
+    const CHUNK: u32 = 0x1000;
+    let normalizer = BertNormalizer::new(
+        flags.clean_text,
+        flags.handle_chinese_chars,
+        flags.strip_accents,
+        flags.lowercase,
+    );
+    let (_, encoder) = pair(&definition(flags));
+    let (mut text, mut ours, mut theirs) = (String::new(), String::new(), String::new());
+    for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
+        chunk_text(first, CHUNK, form, &mut text);
+        direct_words(&encoder, &text, &mut ours);
+        library_words(normalizer, punctuation, &text, &mut theirs);
+        if ours == theirs {
+            continue;
+        }
+        for code in first..first + CHUNK {
+            chunk_text(code, 1, form, &mut text);
+            direct_words(&encoder, &text, &mut ours);
+            library_words(normalizer, punctuation, &text, &mut theirs);
+            assert_eq!(ours, theirs, "U+{code:04X} in {text:?} under {flags:?}");
+        }
+        panic!("the code points from U+{first:04X} differ only together under {flags:?}");
+    }
+}
+
+/// `LOW_MARK` is a mark the strip keeps and none it keeps is of a lower class: a mark of class 1 to
+/// 6 after a code point could move before a class-7 mark the code point leaves.
+#[test]
+fn no_kept_mark_is_of_a_lower_class_than_the_low_mark() {
+    let kept = |c: char| !in_class(classes::NONSPACING_MARK, c);
+    let low = canonical_combining_class(LOW_MARK);
+    assert_eq!(low, 7);
+    assert!(kept(LOW_MARK));
+    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        let class = canonical_combining_class(c);
+        assert!(
+            class == 0 || class >= low || !kept(c),
+            "U+{:04X} is kept and of class {class}",
+            u32::from(c)
+        );
+    }
+}
+
+#[test]
+fn every_code_point_leaves_the_words_of_the_library_under_every_rule_set() {
+    let punctuation = punctuation_of_every_code_point();
+    let jobs: Vec<Option<(Flags, Form)>> = std::iter::once(None)
+        .chain(
+            every_rule_set().flat_map(|flags| FORMS.iter().map(move |&form| Some((flags, form)))),
+        )
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(jobs.len()));
+    std::thread::scope(|scope| {
+        for thread in 0..threads {
+            let (jobs, punctuation) = (&jobs, &punctuation);
+            scope.spawn(move || {
+                for job in jobs.iter().skip(thread).step_by(threads) {
+                    match *job {
+                        None => the_pre_tokenizer_cuts_as_the_class_says(punctuation),
+                        Some((flags, form)) => {
+                            every_code_point_leaves_the_words_of_the_library_under(
+                                flags,
+                                form,
+                                punctuation,
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn the_pre_tokenizer_cuts_as_the_class_says(punctuation: &[bool]) {
+    const CHUNK: u32 = 0x1000;
+    let (mut text, mut ours, mut theirs) = (String::new(), String::new(), String::new());
+    let none = BertNormalizer::new(false, false, Some(false), false);
+    for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
+        chunk_text(first, CHUNK, between_letters, &mut text);
+        library_words(none, punctuation, &text, &mut ours);
+        pre_tokenized_words(&text, &mut theirs);
+        if ours == theirs {
+            continue;
+        }
+        for code in first..first + CHUNK {
+            chunk_text(code, 1, between_letters, &mut text);
+            library_words(none, punctuation, &text, &mut ours);
+            pre_tokenized_words(&text, &mut theirs);
+            assert_eq!(
+                ours, theirs,
+                "U+{code:04X}: the pre-tokenizer against the class"
+            );
+        }
+        panic!("the code points from U+{first:04X} differ only together");
+    }
+}
+
+#[test]
+fn every_flag_set_encodes_the_scripts_of_the_table_as_the_library_does() {
+    let mut text = TEXTS.join(" ");
+    text.extend(
+        (0x80..0x3100)
+            .filter_map(char::from_u32)
+            .flat_map(|c| [c, 'x', c, ' ']),
+    );
+    for flags in every_flag_set() {
+        let (library, ours) = pair(&definition(flags));
+        assert_eq!(
+            direct_ids(&ours, &text, false),
+            library_ids(&library, &text, false),
+            "under {flags:?}"
+        );
+    }
+}
+
+fn known_entry_of(c: char) -> u32 {
+    if removed(c) {
+        return known::REMOVED;
+    }
+    if c.is_whitespace() {
+        return known::SPACE;
+    }
+    let mut in_place = true;
+    let mut parts = Vec::new();
+    decompose_canonical(c, |part| {
+        in_place &=
+            canonical_combining_class(part) == 0 || in_class(classes::NONSPACING_MARK, part);
+        parts.push(part);
+    });
+    let uncased = BertNormalizer::new(false, false, Some(true), true);
+    let left: Vec<char> = normalized(uncased, c.encode_utf8(&mut [0; 4]))
+        .chars()
+        .collect();
+    let general = match left[..] {
+        [one] if in_place && one.is_whitespace() => known::GENERAL,
+        [one] if in_place && punctuation(one) => return known::ALONE | u32::from(one),
+        [one] if in_place => return known::JOINS | u32::from(one),
+        [] if in_place => return known::JOINS,
+        _ => known::GENERAL,
+    };
+    let starters = canonical_combining_class(c) == 0
+        && parts
+            .iter()
+            .all(|&part| canonical_combining_class(part) == 0);
+    let joins = |part: &char| !part.is_whitespace() && !punctuation(*part);
+    if starters {
+        known::STARTERS
+    } else if left == parts && left.iter().all(joins) && joins(&c) && c.to_lowercase().eq([c]) {
+        known::ALONE_IN_RUN
+    } else {
+        general
+    }
+}
+
+fn plain(c: char) -> bool {
+    let mut parts = Vec::new();
+    decompose_canonical(c, |part| parts.push(part));
+    !removed(c)
+        && !c.is_whitespace()
+        && !punctuation(c)
+        && !in_class(classes::NONSPACING_MARK, c)
+        && canonical_combining_class(c) == 0
+        && parts == [c]
+        && c.to_lowercase().eq([c])
+}
+
+fn by_rule(c: char) -> bool {
+    is_cjk(c) || HANGUL.contains(&u32::from(c))
+}
+
+fn punctuation(c: char) -> bool {
+    in_class(classes::PUNCTUATION, c)
+}
+
+fn known_default_of(c: char) -> u32 {
+    if removed(c) {
+        known::REMOVED
+    } else if c.is_whitespace() {
+        known::SPACE
+    } else if in_class(classes::NONSPACING_MARK, c) {
+        known::JOINS
+    } else if punctuation(c) {
+        known::ALONE | u32::from(c)
+    } else {
+        known::JOINS | u32::from(c)
+    }
+}
+
+fn held() -> impl Iterator<Item = char> {
+    (0x80..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|&c| known::entry(c).is_some())
+}
+
+#[test]
+fn the_known_table_is_what_the_library_makes() {
+    for c in held() {
+        let mut classes = 0;
+        if in_class(classes::NONSPACING_MARK, c) {
+            classes |= known::MARK;
+        }
+        if punctuation(c) {
+            classes |= known::PUNCTUATION;
+        }
+        assert_eq!(
+            known::classes_of(c),
+            Some(classes),
+            "U+{:04X}",
+            u32::from(c)
+        );
+        assert_eq!(
+            known::entry(c),
+            Some(known_entry_of(c)),
+            "U+{:04X}",
+            u32::from(c)
+        );
+    }
+}
+
+#[test]
+fn every_entry_goes_to_one_place_in_the_pass() {
+    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        let Some(entry) = known::entry(c) else {
+            continue;
+        };
+        let removed = known::is_removed(entry);
+        let named = [known::GENERAL, known::ALONE_IN_RUN, known::STARTERS].contains(&entry);
+        let left = matches!(entry & !known::CHAR_MASK, known::JOINS | known::ALONE);
+        let places = [removed, named, left]
+            .into_iter()
+            .filter(|&place| place)
+            .count();
+        assert_eq!(places, 1, "U+{:04X}, entry {entry:#X}", u32::from(c));
+    }
+}
+
+#[test]
+fn the_table_holds_every_removed_character_and_whitespace() {
+    let normalizers: Vec<BertNormalizer> =
+        [(false, false), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .map(|(strip, lowercase)| BertNormalizer::new(false, false, Some(strip), lowercase))
+            .collect();
+    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        if removed(c) || c.is_whitespace() {
+            assert!(known::entry(c).is_some(), "U+{:04X}", u32::from(c));
+            assert_eq!(canonical_combining_class(c), 0, "U+{:04X}", u32::from(c));
+            for &normalizer in &normalizers {
+                let left = normalized(normalizer, c.encode_utf8(&mut [0; 4]));
+                if c.is_whitespace() {
+                    assert!(
+                        !left.is_empty() && left.chars().all(char::is_whitespace),
+                        "U+{:04X}",
+                        u32::from(c)
+                    );
+                } else {
+                    assert_eq!(left, c.to_string(), "U+{:04X}", u32::from(c));
+                    assert!(!punctuation(c), "U+{:04X}", u32::from(c));
+                }
+            }
+        }
+        if is_cjk(c) {
+            assert!(known::entry(c).is_none(), "U+{:04X}", u32::from(c));
+        }
+    }
+}
+
+#[test]
+fn a_character_the_table_does_not_hold_is_itself() {
+    for c in (0x80..=0x10_FFFF).filter_map(char::from_u32) {
+        if known::entry(c).is_none() && !by_rule(c) {
+            assert!(plain(c), "U+{:04X}", u32::from(c));
+        }
+    }
+}
+
+#[test]
+fn ideographs_and_syllables_are_what_the_rules_make_of_them() {
+    for c in (0..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|&c| is_cjk(c))
+    {
+        if matches!(u32::from(c), 0xF900..=0xFAFF | 0x2F800..=0x2FA1F) {
+            let mut parts = Vec::new();
+            decompose_canonical(c, |part| parts.push(part));
+            assert!(
+                parts.len() == 1 && (parts[0] == c || is_cjk(parts[0])),
+                "U+{:04X}",
+                u32::from(c)
+            );
+            continue;
+        }
+        let mut parts = Vec::new();
+        decompose_canonical(c, |part| parts.push(part));
+        assert_eq!(parts, [c]);
+        assert!(c.to_lowercase().eq([c]) && !punctuation(c) && !c.is_whitespace());
+    }
+    let uncased = BertNormalizer::new(false, false, Some(true), true);
+    let cased = BertNormalizer::new(false, false, Some(false), false);
+    for c in HANGUL.filter_map(char::from_u32) {
+        let index = u32::from(c) - HANGUL.start();
+        let mut jamo: String = [0x1100 + index / 588, 0x1161 + index % 588 / 28]
+            .into_iter()
+            .filter_map(char::from_u32)
+            .collect();
+        if !index.is_multiple_of(28) {
+            jamo.extend(char::from_u32(0x11A7 + index % 28));
+        }
+        let mut utf8 = [0; 4];
+        assert_eq!(normalized(uncased, c.encode_utf8(&mut utf8)), jamo);
+        assert_eq!(normalized(cased, c.encode_utf8(&mut utf8)), c.to_string());
+    }
+}
+
+fn words_are_the_library_s(text: &str) {
+    let punctuation = punctuation_of_every_code_point();
+    let (mut ours, mut theirs) = (String::new(), String::new());
+    for flags in every_rule_set() {
+        let normalizer = BertNormalizer::new(
+            flags.clean_text,
+            flags.handle_chinese_chars,
+            flags.strip_accents,
+            flags.lowercase,
+        );
+        let (_, encoder) = pair(&definition(flags));
+        direct_words(&encoder, text, &mut ours);
+        library_words(normalizer, &punctuation, text, &mut theirs);
+        assert_eq!(ours, theirs, "{text:?} under {flags:?}");
+    }
+}
+
+#[test]
+fn kept_marks_are_sorted_as_the_library_sorts_them() {
+    let across_removed = "x\u{1d16d}\u{200b}\u{1d165}";
+    let after_decomposition = "\u{1d15f}\u{1b44}";
+    for text in [after_decomposition, across_removed] {
+        words_are_the_library_s(text);
+    }
+    let (_, uncased) = pair(&definition(UNCASED));
+    let mut words = String::new();
+    direct_words(&uncased, across_removed, &mut words);
+    assert_eq!(words, "\nx\u{1d165}\u{1d16d}");
+    direct_words(&uncased, after_decomposition, &mut words);
+    assert_eq!(words, "\n\u{1d158}\u{1b44}\u{1d165}");
+}
+
+fn work_of(ours: &HuggingFaceTokenizer, text: &str) -> Work {
+    WORK.with(|work| work.set(Work::default()));
+    direct_ids(ours, text, false);
+    WORK.with(|work| work.get())
+}
+
+#[test]
+fn the_counted_work_is_what_each_kind_of_character_needs() {
+    let (_, uncased) = pair(&definition(UNCASED));
+    let (_, cased) = pair(&definition(CASED));
+    let (_, kept) = pair(&definition(Flags {
+        clean_text: false,
+        ..UNCASED
+    }));
+    let english = "The quick brown fox, it said, jumps over 13 lazy dogs!\n";
+    for text in ["", "a", "sixteen bytes ab", english] {
+        assert_eq!(work_of(&kept, text), Work::default(), "{text:?}");
+    }
+    for text in ["\u{85}", "\u{a0}", "\u{200b}", "\u{3000}", "x\u{ad}y"] {
+        assert_eq!(work_of(&kept, text).general_runs, 0, "{text:?}");
+    }
+    for ours in [&uncased, &cased] {
+        for text in ["", "a", "sixteen bytes ab", english] {
+            assert_eq!(work_of(ours, text), Work::default(), "{text:?}");
+        }
+        for (text, chars) in [
+            ("\u{200b}".repeat(65), 65),
+            ("\u{ad}".to_owned(), 1),
+            ("\u{85}".to_owned(), 1),
+            ("\u{a0}".to_owned(), 1),
+            ("\u{3000}\u{2003}\u{feff}".to_owned(), 3),
+            ("ab\u{200b}cd\u{a0}ef\u{ad}gh".to_owned(), 3),
+        ] {
+            let work = work_of(ours, &text);
+            assert_eq!(
+                work,
+                Work {
+                    table_reads: chars,
+                    general_runs: 0,
+                },
+                "{text:?}"
+            );
+        }
+    }
+    for c in held().filter(|&c| known::entry(c) != Some(known::GENERAL)) {
+        let work = work_of(&uncased, &format!("x{c}y"));
+        assert_eq!(work.general_runs, 0, "U+{:04X}", u32::from(c));
+    }
+    for text in ["\u{d55c}\u{ad6d}\u{c5b4}", "\u{4e2d}\u{6587}", "x\u{ac00}y"] {
+        assert_eq!(work_of(&uncased, text).general_runs, 0, "{text:?}");
+    }
+    for ours in [&uncased, &cased, &kept] {
+        for text in [
+            "\u{1230}\u{120b}\u{121d}",
+            "\u{1230}\u{200b}\u{120b}\u{ad}\u{121d}",
+        ] {
+            assert_eq!(work_of(ours, text).general_runs, 0, "{text:?}");
+        }
+    }
+    for text in ["\u{212b}a", "x\u{9cb}\u{9cb}y"] {
+        assert_eq!(work_of(&uncased, text).general_runs, 0, "{text:?}");
+    }
+    let work = work_of(&uncased, "\u{1d15e}\u{200b}\u{e9}\u{301}");
+    assert_eq!(work.general_runs, 1);
+    let reads = [
+        (&uncased, "\u{e9}", 1),
+        (&uncased, "\u{e9}\u{e9}\u{e9}\u{e9}", 4),
+        (&uncased, "\u{2014}", 1),
+        (&uncased, "\u{1230}", 1),
+        (&uncased, "\u{4e2d}", 1),
+        (&uncased, "\u{ac00}", 1),
+        (&uncased, "x\u{9cb}y", 5),
+        (&uncased, "\u{1d15e}\u{200b}\u{e9}\u{301}", 12),
+        (&kept, "\u{1d15e}\u{200b}\u{e9}\u{301}", 11),
+        (&cased, "\u{e9}", 2),
+        (&cased, "\u{e9}\u{e9}\u{e9}\u{e9}", 8),
+        (&cased, "\u{2014}", 2),
+        (&cased, "\u{1230}", 1),
+        (&cased, "\u{1d15e}\u{200b}\u{e9}\u{301}", 7),
+    ];
+    for (ours, text, table_reads) in reads {
+        assert_eq!(work_of(ours, text).table_reads, table_reads, "{text:?}");
     }
 }
 
@@ -372,12 +901,68 @@ fn a_word_is_cut_longest_piece_first_and_framed_on_request() {
             id("[SEP]")
         ]
     );
-    // No piece continues the word with this letter: the word is unknown
-    // whole, the piece that started it included.
     assert_eq!(
         direct_ids(&ours, "hello\u{3b1} hello", false),
         [id("[UNK]"), id("hello")]
     );
+}
+
+#[test]
+fn words_past_the_longest_piece_of_each_kind_are_cut_as_the_library_cuts_them() {
+    const LONG: [&str; 5] = [
+        "abcdefghijklmnop",
+        "abcdefghijklmnopq",
+        "abcdefghijklmnopqrstu",
+        "##qrstuvwxyzabcdefg",
+        "##\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}",
+    ];
+    let mut definition = definition(UNCASED);
+    let vocab = definition["model"]["vocab"]
+        .as_object_mut()
+        .expect("the vocabulary is a map");
+    for piece in LONG.iter().copied().chain(["\u{3b1}", "##\u{3b1}"]) {
+        let id = vocab.len();
+        vocab.insert(piece.to_owned(), json!(id));
+    }
+    let (library, ours) = pair(&definition);
+    let mut words = Vec::new();
+    for start in [
+        "",
+        "abcdefghijklmnop",
+        "abcdefghijklmnopq",
+        "abcdefghijklmnopqrstu",
+        "x",
+    ] {
+        for rest in [
+            "",
+            "qrstuvwxyzabcdefg",
+            "qrstuvwxyzabcdefgh",
+            "rstuvwxyzabcdefghij",
+            "\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}",
+            "\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}\u{3b8}",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            words.push(format!("{start}{rest}"));
+        }
+    }
+    for len in 1..=40 {
+        words.push("abcdefghijklmnopqrstuvwxyz0123456789abcd"[..len].to_owned());
+    }
+    let text = words.join(" ");
+    let ids = library_ids(&library, &text, false);
+    assert!(
+        LONG.iter()
+            .all(|piece| ids.contains(&library.token_to_id(piece).expect("a piece"))),
+        "every long piece is met"
+    );
+    assert_eq!(direct_ids(&ours, &text, false), ids);
+    for word in &words {
+        assert_eq!(
+            direct_ids(&ours, word, false),
+            library_ids(&library, word, false),
+            "{word:?}"
+        );
+    }
 }
 
 #[test]
@@ -406,15 +991,11 @@ fn an_added_token_is_cut_from_the_raw_text_as_it_stands() {
         direct_ids(&ours, "hello[MASK]world", false),
         [id("hello"), id("[MASK]"), id("world")]
     );
-    // The token is matched before the text is lowercased, so its lowercase
-    // spelling is three words.
+    // The token is matched before the text is lowercased, so its lowercase spelling is three words.
     assert_eq!(
         direct_ids(&ours, "[mask]", false),
         [id("["), id("m"), id("##a"), id("##s"), id("##k"), id("]")]
     );
-    // A token at each end of the text, two in a row, a start that no token
-    // finishes, and a token behind a run beyond ASCII, between two marks
-    // and between two removed characters.
     let texts = [
         "[CLS]",
         "[CLS][SEP]",
@@ -447,9 +1028,6 @@ fn an_added_token_is_cut_from_the_raw_text_as_it_stands() {
 
 #[test]
 fn added_tokens_are_cut_leftmost_first_and_longest_first() {
-    // Two tokens that start alike, one of them the start of the other; one
-    // that starts inside them; one that starts with a letter and is a piece
-    // too; one that starts with a space.
     let (library, ours) = pair(&with_added(UNCASED, &["<a", "<ab", "b>", "hello", " ."]));
     assert_eq!(ours.encode_path(), EncodePath::Native);
     let id = |token: &str| {
@@ -457,14 +1035,9 @@ fn added_tokens_are_cut_leftmost_first_and_longest_first() {
             .token_to_id(token)
             .expect("a token of the tokenizer")
     };
-    // The longest of the tokens that stand at one place.
     assert_eq!(direct_ids(&ours, "<abc", false), [id("<ab"), id("c")]);
-    // The leftmost token: the one that starts inside it is text.
     assert_eq!(direct_ids(&ours, "<ab>", false), [id("<ab"), id("[UNK]")]);
-    // A start no token finishes is a character of its class, and the next
-    // byte is asked in its turn.
     assert_eq!(direct_ids(&ours, "<b>", false), [id("[UNK]"), id("b>")]);
-    // A token is cut inside a word.
     assert_eq!(direct_ids(&ours, "ahello", false), [id("a"), id("hello")]);
     assert_eq!(
         direct_ids(&ours, "hellohello", false),
@@ -507,8 +1080,6 @@ fn added_tokens_are_cut_leftmost_first_and_longest_first() {
 
 #[test]
 fn a_set_of_added_tokens_the_pass_does_not_cut_is_declined() {
-    // A token that starts beyond ASCII, one that starts with a byte the
-    // normalizer removes, and one token more than the encoder tries.
     let many: Vec<String> = (SPECIAL.len()..=MAX_ADDED)
         .map(|n| format!("<{n}>"))
         .collect();
@@ -526,7 +1097,6 @@ fn a_set_of_added_tokens_the_pass_does_not_cut_is_declined() {
             "the added tokens {contents:?}: {declined:?}"
         );
     }
-    // As many tokens as the encoder tries are taken.
     let (library, ours) = pair(&with_added(UNCASED, &many[1..]));
     assert_eq!(ours.encode_path(), EncodePath::Native);
     for text in ["<5><32>x<6", "<31><32", "a<10>b<6>"] {
@@ -536,8 +1106,6 @@ fn a_set_of_added_tokens_the_pass_does_not_cut_is_declined() {
             "{text:?}"
         );
     }
-    // Where the normalizer keeps the control characters, a token that
-    // starts with one is taken.
     let kept = Flags {
         clean_text: false,
         ..UNCASED
@@ -638,8 +1206,6 @@ fn a_configuration_the_encoder_does_not_reproduce_is_declined_with_its_reason() 
             "a {block} block: {declined:?}"
         );
     }
-    // A token the library matches after normalization is not cut from the
-    // raw text as it stands.
     let mut definition = definition(UNCASED);
     definition["added_tokens"][4]["normalized"] = json!(true);
     let declined = declined(&definition);
@@ -667,7 +1233,59 @@ fn a_declined_tokenizer_encodes_in_the_library_as_before() {
     );
 }
 
-/// The code points `accepts` holds, as inclusive ranges.
+#[test]
+fn the_table_serves_only_the_unicode_versions_it_was_read_under() {
+    assert_eq!(
+        known::BUILT,
+        known::UNICODE,
+        "print the lists of known.rs again"
+    );
+    assert!(unicode_matches(known::BUILT, known::UNICODE).is_ok());
+    let (major, minor, update) = known::UNICODE.std;
+    let other_std = known::Unicode {
+        std: (major, minor + 1, update),
+        ..known::UNICODE
+    };
+    let (major, minor, update) = known::UNICODE.normalization;
+    let other_normalization = known::Unicode {
+        normalization: (major + 1, minor, update),
+        ..known::UNICODE
+    };
+    for built in [other_std, other_normalization] {
+        let declined = unicode_matches(built, known::UNICODE).expect_err("another version");
+        assert!(declined.to_string().contains("Unicode"), "{declined}");
+    }
+    let (_, ours) = pair(&definition(UNCASED));
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+}
+
+#[test]
+fn a_load_under_other_unicode_versions_encodes_in_the_library() {
+    let (major, minor, update) = known::UNICODE.std;
+    BUILT_UNICODE.set(Some(known::Unicode {
+        std: (major + 1, minor, update),
+        ..known::UNICODE
+    }));
+    let pairs: Vec<_> = every_flag_set()
+        .map(|flags| (flags, pair(&definition(flags))))
+        .collect();
+    BUILT_UNICODE.set(None);
+    for (flags, (library, ours)) in pairs {
+        assert_eq!(ours.encode_path(), EncodePath::Tokenizers, "{flags:?}");
+        for text in TEXTS {
+            for special in [false, true] {
+                let encoding = ours.encode(text, special).expect("the crate encodes");
+                assert!(matches!(encoding, Encoding::Hf(_)), "{flags:?}");
+                assert_eq!(
+                    encoding.token_ids(),
+                    library_ids(&library, text, special),
+                    "{text:?} under {flags:?}, special tokens {special}"
+                );
+            }
+        }
+    }
+}
+
 fn ranges_where(mut accepts: impl FnMut(char) -> bool) -> Vec<(u32, u32)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
@@ -683,7 +1301,6 @@ fn ranges_where(mut accepts: impl FnMut(char) -> bool) -> Vec<(u32, u32)> {
     ranges
 }
 
-/// What the library's normalizer leaves of `text`.
 fn normalized(normalizer: BertNormalizer, text: &str) -> String {
     let mut normalized = NormalizedString::from(text);
     normalizer
@@ -692,13 +1309,8 @@ fn normalized(normalizer: BertNormalizer, text: &str) -> String {
     normalized.get().to_owned()
 }
 
-/// Prints the tables of `classes.rs`, each class read off the library
-/// itself one character at a time: what its normalizer removes under
-/// `clean_text`, what it drops under `strip_accents`, and what its
-/// pre-tokenizer sets apart.
-///
-/// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_class_tables -- --ignored --nocapture`
-/// and replace the tables of the file with the output between the markers.
+/// Run `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_class_tables -- --ignored
+/// --nocapture` and replace the tables of the file with the output between the markers.
 #[test]
 #[ignore = "prints the tables of wordpiece/classes.rs"]
 #[expect(clippy::print_stdout)]
@@ -744,4 +1356,433 @@ fn print_the_class_tables() {
         println!();
     }
     println!("// END");
+}
+
+fn known_lists() -> String {
+    let mut more_blocks: Vec<u32> = (0x80..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|&c| !removed(c) && !c.is_whitespace() && !by_rule(c) && !plain(c))
+        .map(|c| u32::from(c) >> 8)
+        .collect();
+    more_blocks.dedup();
+    let mut held_blocks = vec![false; 0x1100];
+    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        if removed(c) || c.is_whitespace() {
+            held_blocks[(u32::from(c) >> 8) as usize] = true;
+        }
+    }
+    for &block in &more_blocks {
+        held_blocks[block as usize] = true;
+    }
+    let (mut joins, mut alone) = (Vec::new(), Vec::new());
+    let (mut general, mut alone_in_run, mut starters) = (Vec::new(), Vec::new(), Vec::new());
+    let held = (0x80..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|&c| held_blocks[(u32::from(c) >> 8) as usize]);
+    for c in held {
+        let entry = known_entry_of(c);
+        if entry == known_default_of(c) {
+            continue;
+        }
+        let (kind, to) = (entry & !known::CHAR_MASK, entry & known::CHAR_MASK);
+        let code = u32::from(c);
+        match kind {
+            known::JOINS => joins.push(format!("(0x{code:04X}, 0x{to:04X}),")),
+            known::ALONE => alone.push(format!("(0x{code:04X}, 0x{to:04X}),")),
+            known::ALONE_IN_RUN => alone_in_run.push(format!("0x{code:04X},")),
+            known::STARTERS => starters.push(format!("0x{code:04X},")),
+            _ => general.push(format!("0x{code:04X},")),
+        }
+    }
+    let more_blocks: Vec<String> = more_blocks
+        .iter()
+        .map(|block| format!("0x{block:02X},"))
+        .collect();
+    let lists = [
+        (
+            "JOINS_AS: &[(u32, u32)]",
+            "The characters that leave one other character, which joins the word.",
+            joins,
+            5,
+        ),
+        (
+            "ALONE_AS: &[(u32, u32)]",
+            "The characters that leave one other character, a word of its own.",
+            alone,
+            5,
+        ),
+        (
+            "TO_GENERAL: &[u32]",
+            "The characters that take the general path.",
+            general,
+            10,
+        ),
+        (
+            "ALONE_IN_RUN_AS: &[u32]",
+            "The characters of the entry `ALONE_IN_RUN`.",
+            alone_in_run,
+            10,
+        ),
+        (
+            "STARTERS_AS: &[u32]",
+            "The characters of the entry `STARTERS`.",
+            starters,
+            10,
+        ),
+        (
+            "MORE_BLOCKS: &[u32]",
+            "The blocks with a character beyond ASCII the library does not leave as\n/// itself under some rule set (the ideographs and the syllables apart).",
+            more_blocks,
+            12,
+        ),
+    ];
+    let mut text = String::new();
+    for (name, doc, items, per_line) in lists {
+        text.push_str(&format!(
+            "\n/// {doc}\n#[rustfmt::skip]\nconst {name} = &[\n"
+        ));
+        for line in items.chunks(per_line) {
+            text.push_str(&format!("    {}\n", line.join(" ")));
+        }
+        text.push_str("];\n");
+    }
+    let built = known::BUILT;
+    text.push_str(&format!(
+        "\n/// The Unicode versions the lists were read under.\n#[rustfmt::skip]\n\
+         pub(super) const UNICODE: Unicode = Unicode {{ std: {:?}, normalization: {:?} }};\n",
+        built.std, built.normalization
+    ));
+    text
+}
+
+const KNOWN_MARKER: &str = "// GENERATED: everything below this line.";
+
+fn holds_the_lists(file: &str, lists: &str) -> bool {
+    let mut lines = file.lines();
+    if !lines.any(|line| line == KNOWN_MARKER) {
+        return false;
+    }
+    let trim = |lines: &[&str]| -> (usize, usize) {
+        let first = lines
+            .iter()
+            .position(|line| !line.is_empty())
+            .unwrap_or(lines.len());
+        let last = lines
+            .iter()
+            .rposition(|line| !line.is_empty())
+            .map_or(first, |at| at + 1);
+        (first, last)
+    };
+    let ours: Vec<&str> = lines.collect();
+    let theirs: Vec<&str> = lists.lines().collect();
+    let ((a, b), (c, d)) = (trim(&ours), trim(&theirs));
+    ours[a..b] == theirs[c..d]
+}
+
+#[test]
+fn the_lists_of_known_are_what_the_library_makes() {
+    assert!(
+        holds_the_lists(include_str!("known.rs"), &known_lists()),
+        "known.rs below its marker is not what the library makes; print it again with\n\
+         cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture"
+    );
+}
+
+#[test]
+fn the_lists_of_known_compare_line_for_line() {
+    let file = include_str!("known.rs").replace("\r\n", "\n");
+    let lists = known_lists();
+    let marker_line = format!("\n{KNOWN_MARKER}\n");
+    let (head, below) = file
+        .split_once(&marker_line)
+        .expect("known.rs has its marker line");
+    let below = below.trim_start_matches('\n');
+    for blank_lines in ["", "\n", "\n\n"] {
+        let laid_out = format!("{head}{marker_line}{blank_lines}{below}");
+        assert!(holds_the_lists(&laid_out, &lists), "LF, {blank_lines:?}");
+        let crlf = laid_out.replace('\n', "\r\n");
+        assert!(holds_the_lists(&crlf, &lists), "CRLF, {blank_lines:?}");
+    }
+    let changed = file.replacen("(0x0410, 0x0430)", "(0x0410, 0x0431)", 1);
+    assert_ne!(changed, file, "known.rs maps U+0410 to U+0430");
+    assert!(!holds_the_lists(&changed, &lists));
+    assert!(!holds_the_lists(&changed.replace('\n', "\r\n"), &lists));
+    assert!(!holds_the_lists(
+        &file.replace(KNOWN_MARKER, "// moved"),
+        &lists
+    ));
+}
+
+#[test]
+fn direct_ascii_punctuation_and_ideograph_roads_match_the_library() {
+    let mut all_ascii_punct = String::new();
+    for byte in 0x21u8..=0x7E {
+        let ch = char::from(byte);
+        if ch.is_ascii_punctuation() {
+            all_ascii_punct.push(ch);
+        }
+    }
+    let borders: Vec<String> = vec![
+        String::new(),
+        " ".into(),
+        "a".into(),
+        "A".into(),
+        "hello world".into(),
+        "Hello, World!".into(),
+        "HELLO WORLD".into(),
+        "hellO worlD".into(),
+        "heLLo".into(),
+        "hello,world".into(),
+        "Hello,World!".into(),
+        "a.b,c!d?e-f'g\"h:i;j/k(l)m[n]o{p}q".into(),
+        all_ascii_punct.clone(),
+        format!("prefix{all_ascii_punct}suffix"),
+        "hello\u{00e9} world".into(),
+        "Hello\u{00e9} World".into(),
+        "a\u{0301} A\u{0301} cafe\u{0301} CAFE\u{0301}".into(),
+        "hello\0world Hello\x01World foo\x1fbar\x7fbaz".into(),
+        "a\tb\nc\rd\x0be\x0cf g".into(),
+        "hello[MASK]world Hello[world [CLS]hello[SEP]".into(),
+        "hello\u{4e2d}\u{6587}world Hello\u{f900}World".into(),
+        "unaffable Unaffable UNAFFABLE unaffables".into(),
+        "a".repeat(31),
+        "a".repeat(32),
+        "a".repeat(33),
+        "A".repeat(31),
+        "A".repeat(32),
+        "A".repeat(33),
+        format!("{}A", "a".repeat(30)),
+        format!("{}A", "a".repeat(31)),
+        format!("{}A", "a".repeat(32)),
+        format!("{},{}", "A".repeat(31), "A".repeat(32)),
+        format!("{} {}", "A".repeat(32), "A".repeat(33)),
+        format!("{}\u{00e9}", "A".repeat(31)),
+        format!("{}\0x", "A".repeat(31)),
+        "x".repeat(99),
+        "x".repeat(100),
+        "x".repeat(101),
+        "X".repeat(99),
+        "X".repeat(100),
+        "X".repeat(101),
+        "a".repeat(2048),
+    ];
+
+    for flags in every_flag_set() {
+        let mut def = definition(flags);
+        let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+        let next = vocab.len() as u64;
+        vocab.insert("Hello".into(), json!(next));
+        vocab.insert("HELLO".into(), json!(next + 1));
+        vocab.insert("World".into(), json!(next + 2));
+        vocab.insert("hellO".into(), json!(next + 3));
+        let (lib, ours) = pair(&def);
+        assert_eq!(ours.encode_path(), EncodePath::Native, "{flags:?}");
+        for text in &borders {
+            for special in [false, true] {
+                assert_eq!(
+                    direct_ids(&ours, text, special),
+                    library_ids(&lib, text, special),
+                    "{text:?} under {flags:?}, special {special}"
+                );
+            }
+        }
+    }
+
+    for bound in [0usize, 1, 5, 31, 32, 33] {
+        for (flags, prefix, unk) in [
+            (UNCASED, "##", "[UNK]"),
+            (CASED, "@@", "<unk>"),
+            (
+                Flags {
+                    clean_text: false,
+                    handle_chinese_chars: false,
+                    strip_accents: Some(false),
+                    lowercase: true,
+                },
+                "",
+                "[UNK]",
+            ),
+        ] {
+            let mut def = definition(flags);
+            def["model"]["max_input_chars_per_word"] = json!(bound);
+            def["model"]["continuing_subword_prefix"] = json!(prefix);
+            def["model"]["unk_token"] = json!(unk);
+            let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+            let mut next = vocab.len() as u64;
+            if !vocab.contains_key(unk) {
+                vocab.insert(unk.into(), json!(next));
+                next += 1;
+            }
+            if !prefix.is_empty() && prefix != "##" {
+                for ch in ['a', 'b', 'x', 'o'] {
+                    vocab.insert(format!("{prefix}{ch}"), json!(next));
+                    next += 1;
+                }
+            }
+            let (lib, ours) = pair(&def);
+            assert_eq!(ours.encode_path(), EncodePath::Native);
+            let mut cases = vec![
+                String::new(),
+                ".".into(),
+                "a.b".into(),
+                "\u{4e2d}".into(),
+                "\u{f900}".into(),
+            ];
+            for len in [bound.saturating_sub(1), bound, bound + 1] {
+                if len > 0 {
+                    cases.push("a".repeat(len));
+                    cases.push("A".repeat(len));
+                    cases.push(format!("{}.", "a".repeat(len)));
+                    cases.push(format!("{}.", "A".repeat(len)));
+                    cases.push("\u{00e9}".repeat(len));
+                    cases.push(format!("{}\0", "a".repeat(len)));
+                }
+            }
+            for text in &cases {
+                assert_eq!(
+                    direct_ids(&ours, text, false),
+                    library_ids(&lib, text, false),
+                    "bound={bound} prefix={prefix:?} unk={unk:?} text={text:?}"
+                );
+            }
+        }
+    }
+
+    let (lib, ours) = pair(&definition(UNCASED));
+    let expected: Vec<Vec<u32>> = borders.iter().map(|t| library_ids(&lib, t, true)).collect();
+    let batch = ours
+        .encode_batch(
+            &borders.iter().map(String::as_str).collect::<Vec<_>>(),
+            true,
+        )
+        .expect("batch");
+    let batch_ids: Vec<Vec<u32>> = batch.into_iter().map(Encoding::into_token_ids).collect();
+    assert_eq!(batch_ids, expected);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for (text, want) in borders.iter().zip(&expected) {
+                    assert_eq!(&direct_ids(&ours, text, true), want);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library() {
+    let mut def = definition(UNCASED);
+    let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+    let mut next = vocab.len() as u64;
+    let mut punct_chars = Vec::new();
+    for byte in 0x21u8..=0x7E {
+        let ch = char::from(byte);
+        if ch.is_ascii_punctuation() {
+            punct_chars.push(ch);
+            let s = ch.to_string();
+            if !vocab.contains_key(&s) {
+                vocab.insert(s, json!(next));
+                next += 1;
+            }
+        }
+    }
+    assert_eq!(punct_chars.len(), 32, "expected 32 ASCII punctuation marks");
+    for len in [32usize, 33, 34] {
+        let word = "a".repeat(len);
+        if !vocab.contains_key(&word) {
+            vocab.insert(word, json!(next));
+            next += 1;
+        }
+    }
+    let (lib, ours) = pair(&def);
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+    let unk = lib.token_to_id("[UNK]").expect("unk id");
+
+    for &ch in &punct_chars {
+        let single = ch.to_string();
+        let want = library_ids(&lib, &single, false);
+        assert_ne!(want, vec![unk], "punctuation {ch:?} must be in vocab");
+        assert_eq!(direct_ids(&ours, &single, false), want, "single {ch:?}");
+        for sample in [
+            format!("hello{ch}world"),
+            format!("Hello{ch}World"),
+            format!(" {ch} "),
+            format!("{ch}{ch}"),
+        ] {
+            assert_eq!(
+                direct_ids(&ours, &sample, false),
+                library_ids(&lib, &sample, false),
+                "punct sample {sample:?}"
+            );
+        }
+    }
+
+    let upper_cases = [
+        "A".repeat(32),
+        "A".repeat(33),
+        "A".repeat(34),
+        format!("{}A", "a".repeat(31)),
+        format!("{}A", "a".repeat(32)),
+        format!("{}A", "a".repeat(33)),
+        format!("{}Ab", "a".repeat(32)),
+        format!("{}Ab", "a".repeat(33)),
+        format!("{} {}", "A".repeat(33), "A".repeat(34)),
+        format!("{}~{}", "a".repeat(33), "A".repeat(33)),
+    ];
+    for text in &upper_cases {
+        for special in [false, true] {
+            assert_eq!(
+                direct_ids(&ours, text, special),
+                library_ids(&lib, text, special),
+                "upper border {text:?} special={special}"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_byte_word_missing_from_the_vocabulary_is_the_unknown_token() {
+    let def = definition(Flags {
+        clean_text: false,
+        ..UNCASED
+    });
+    let (lib, ours) = pair(&def);
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+    let unk = lib.token_to_id("[UNK]").expect("unk id");
+    assert_eq!(library_ids(&lib, "\u{1}", false), vec![unk]);
+    for text in ["\u{1}", "a \u{1}.", "\u{1} \u{1}", "\u{1}.", "b\u{1}"] {
+        assert_eq!(
+            direct_ids(&ours, text, false),
+            library_ids(&lib, text, false),
+            "{text:?}"
+        );
+    }
+
+    // Without `q` (its id handed to a filler so the ids stay dense), `Q` is
+    // lowered in the stack buffer, misses whole and has no shorter prefix.
+    let mut def = definition(UNCASED);
+    let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+    let id = vocab.remove("q").expect("the fixture holds q");
+    vocab.insert("qfiller".to_owned(), id);
+    let (lib, ours) = pair(&def);
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+    let unk = lib.token_to_id("[UNK]").expect("unk id");
+    assert_eq!(library_ids(&lib, "Q", false), vec![unk]);
+    for text in ["Q", "Q.", "q", "a Q b", "Q Q", "Qa"] {
+        assert_eq!(
+            direct_ids(&ours, text, false),
+            library_ids(&lib, text, false),
+            "{text:?}"
+        );
+    }
+}
+
+/// Run `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored
+/// --nocapture` and replace everything below the file's marker line with the lines between `//
+/// BEGIN` and `// END`.
+#[test]
+#[ignore = "prints the lists of wordpiece/known.rs"]
+#[expect(clippy::print_stdout)]
+fn print_the_known_lists() {
+    print!("\n// BEGIN\n{}// END\n", known_lists());
 }

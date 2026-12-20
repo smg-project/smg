@@ -1,8 +1,3 @@
-//! WASM Runtime Configuration
-//!
-//! Defines configuration parameters for the WASM runtime,
-//! including memory limits, execution timeouts, and thread pool settings.
-
 use serde::{Deserialize, Serialize};
 
 /// The host's cpu count; never 0, and 4 when it cannot be read.
@@ -16,15 +11,10 @@ pub(crate) fn available_cpus() -> usize {
 pub struct WasmRuntimeConfig {
     /// Maximum memory size in pages (64KB per page)
     pub max_memory_pages: u32,
-    /// Maximum execution time in milliseconds
     pub max_execution_time_ms: u64,
-    /// Maximum stack size in bytes
     pub max_stack_size: usize,
-    /// Number of worker threads in the pool
     pub thread_pool_size: usize,
-    /// Maximum number of modules to cache per worker
     pub module_cache_size: usize,
-    /// Maximum HTTP body size in bytes for middleware request/response processing
     pub max_body_size: usize,
 }
 
@@ -44,9 +34,8 @@ impl Default for WasmRuntimeConfig {
 }
 
 impl WasmRuntimeConfig {
-    /// Validate the configuration parameters
+    /// Checks each limit against its allowed range; `Err` says which limit is out of range.
     pub fn validate(&self) -> Result<(), String> {
-        // Validate max_memory_pages
         if self.max_memory_pages == 0 {
             return Err("max_memory_pages cannot be 0".to_string());
         }
@@ -54,7 +43,6 @@ impl WasmRuntimeConfig {
             return Err("max_memory_pages cannot exceed 65536 (4GB)".to_string());
         }
 
-        // Validate max_execution_time_ms
         if self.max_execution_time_ms == 0 {
             return Err("max_execution_time_ms cannot be 0".to_string());
         }
@@ -62,7 +50,6 @@ impl WasmRuntimeConfig {
             return Err("max_execution_time_ms cannot exceed 300000ms (5 minutes)".to_string());
         }
 
-        // Validate max_stack_size
         if self.max_stack_size == 0 {
             return Err("max_stack_size cannot be 0".to_string());
         }
@@ -73,7 +60,6 @@ impl WasmRuntimeConfig {
             return Err("max_stack_size cannot exceed 16MB".to_string());
         }
 
-        // Validate thread_pool_size
         if self.thread_pool_size == 0 {
             return Err("thread_pool_size cannot be 0".to_string());
         }
@@ -81,7 +67,6 @@ impl WasmRuntimeConfig {
             return Err("thread_pool_size cannot exceed 128".to_string());
         }
 
-        // Validate module_cache_size
         if self.module_cache_size == 0 {
             return Err("module_cache_size cannot be 0".to_string());
         }
@@ -89,7 +74,6 @@ impl WasmRuntimeConfig {
             return Err("module_cache_size cannot exceed 1000".to_string());
         }
 
-        // Validate max_body_size
         if self.max_body_size == 0 {
             return Err("max_body_size cannot be 0".to_string());
         }
@@ -100,7 +84,6 @@ impl WasmRuntimeConfig {
         Ok(())
     }
 
-    /// Create a new config with validation
     pub fn new(
         max_memory_pages: u32,
         max_execution_time_ms: u64,
@@ -121,185 +104,11 @@ impl WasmRuntimeConfig {
         Ok(config)
     }
 
-    /// Get the total memory size in bytes
     pub fn get_total_memory_bytes(&self) -> u64 {
         self.max_memory_pages as u64 * 64 * 1024 // 64KB per page
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_config_validation() {
-        let config = WasmRuntimeConfig::default();
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_config_new_with_validation() {
-        let config = WasmRuntimeConfig::new(1024, 1000, 1024 * 1024, 2, 10, 10 * 1024 * 1024);
-        assert!(config.is_ok());
-    }
-
-    #[test]
-    fn test_validation_max_memory_pages_zero() {
-        let config = WasmRuntimeConfig {
-            max_memory_pages: 0,
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("max_memory_pages cannot be 0"));
-    }
-
-    #[test]
-    fn test_validation_max_memory_pages_too_large() {
-        let config = WasmRuntimeConfig {
-            max_memory_pages: 65537, // Exceeds 4GB limit
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("max_memory_pages cannot exceed 65536"));
-    }
-
-    #[test]
-    fn test_validation_max_execution_time_zero() {
-        let config = WasmRuntimeConfig {
-            max_execution_time_ms: 0,
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("max_execution_time_ms cannot be 0"));
-    }
-
-    #[test]
-    fn test_validation_max_execution_time_too_large() {
-        let config = WasmRuntimeConfig {
-            max_execution_time_ms: 300001, // Exceeds 5 minutes
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("max_execution_time_ms cannot exceed 300000ms"));
-    }
-
-    #[test]
-    fn test_validation_max_stack_size_too_small() {
-        let config = WasmRuntimeConfig {
-            max_stack_size: 32 * 1024, // Less than 64KB
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("max_stack_size must be at least 64KB"));
-    }
-
-    #[test]
-    fn test_validation_max_stack_size_too_large() {
-        let config = WasmRuntimeConfig {
-            max_stack_size: 17 * 1024 * 1024, // Exceeds 16MB
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("max_stack_size cannot exceed 16MB"));
-    }
-
-    #[test]
-    fn test_validation_thread_pool_size_zero() {
-        let config = WasmRuntimeConfig {
-            thread_pool_size: 0,
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("thread_pool_size cannot be 0"));
-    }
-
-    #[test]
-    fn test_validation_thread_pool_size_too_large() {
-        let config = WasmRuntimeConfig {
-            thread_pool_size: 129, // Exceeds 128
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("thread_pool_size cannot exceed 128"));
-    }
-
-    #[test]
-    fn test_validation_module_cache_size_zero() {
-        let config = WasmRuntimeConfig {
-            module_cache_size: 0,
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("module_cache_size cannot be 0"));
-    }
-
-    #[test]
-    fn test_validation_module_cache_size_too_large() {
-        let config = WasmRuntimeConfig {
-            module_cache_size: 1001, // Exceeds 1000
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("module_cache_size cannot exceed 1000"));
-    }
-
-    #[test]
-    fn test_get_total_memory_bytes() {
-        let config = WasmRuntimeConfig {
-            max_memory_pages: 1024,
-            ..Default::default()
-        };
-        // 1024 pages * 64KB = 64MB
-        assert_eq!(config.get_total_memory_bytes(), 64 * 1024 * 1024);
-    }
-
-    #[test]
-    fn test_validation_max_body_size_zero() {
-        let config = WasmRuntimeConfig {
-            max_body_size: 0,
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("max_body_size cannot be 0"));
-    }
-
-    #[test]
-    fn test_validation_max_body_size_too_large() {
-        let config = WasmRuntimeConfig {
-            max_body_size: 101 * 1024 * 1024, // Exceeds 100MB
-            ..Default::default()
-        };
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("max_body_size cannot exceed 100MB"));
-    }
-}
+#[path = "../tests/unit/config/tests.rs"]
+mod tests;

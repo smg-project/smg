@@ -1,13 +1,10 @@
-//! Per-frame cost of the SSE re-chunk stage with nobody observing it: a
-//! stream of one-token content events (the common shape), one large delta
-//! that is re-sliced, and a tool call's arguments in pieces. Every case
-//! feeds a whole stream through a fresh stage and flushes its tail.
+//! Per-frame cost of the SSE re-chunk stage with nobody observing it.
 
 use std::{hint::black_box, time::Duration};
 
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
-use smg::routers::common::sse_rechunk::{RechunkPolicy, SseRechunker};
+use smg::routers::common::sse_rechunk::{FlushTiming, RechunkPolicy, SseRechunker};
 
 /// MiniMax's contract numbers, the one policy the gateway runs
 /// (`routers::grpc::wire::minimax::RECHUNK`, which a bench cannot reach).
@@ -15,7 +12,7 @@ const POLICY: RechunkPolicy = RechunkPolicy {
     slice_chars: 160,
     emit_threshold: 80,
     min_tail_chars: 5,
-    idle_flush: Duration::from_millis(250),
+    flush: FlushTiming::Idle(Duration::from_millis(250)),
 };
 
 fn content_event(text: &str) -> Bytes {
@@ -32,7 +29,6 @@ fn arguments_event(text: &str) -> Bytes {
     ))
 }
 
-/// Feeds `frames` through a fresh stage; the bytes it produced.
 fn run(frames: &[Bytes]) -> usize {
     let mut stage = SseRechunker::new(POLICY);
     let mut produced = 0;
@@ -57,6 +53,11 @@ fn bench_rechunk(c: &mut Criterion) {
     group.throughput(Throughput::Elements(1));
     group.bench_function("content/one_4000_char_frame", |b| {
         b.iter(|| black_box(run(black_box(&large))));
+    });
+
+    let megabyte = vec![content_event(&"x".repeat(1 << 20))];
+    group.bench_function("content/one_megabyte_frame", |b| {
+        b.iter(|| black_box(run(black_box(&megabyte))));
     });
 
     let arguments: Vec<Bytes> = (0..1000)

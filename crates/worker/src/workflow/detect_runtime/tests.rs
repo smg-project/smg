@@ -1,5 +1,3 @@
-//! The runtime detection's cases.
-
 use std::sync::Arc;
 
 use axum::{
@@ -20,10 +18,6 @@ use crate::{
     workflow::host::testing::{worker_client, ProbingHost},
 };
 
-/// A runtime that answers its health RPC with `healthy: false` (its engine
-/// still loading) is identified all the same, and none is asked behind it.
-/// Where no runtime's service answers, the failure names every runtime's
-/// reason in the order asked, and the address masked.
 #[tokio::test]
 async fn grpc_detection_identifies_a_runtime_that_reports_not_healthy() {
     let runtime = GRPC_DETECTION_ORDER[3];
@@ -34,13 +28,13 @@ async fn grpc_detection_identifies_a_runtime_that_reports_not_healthy() {
     let connector = ScriptedConnector::default().with_engine(runtime, engine);
 
     assert_eq!(
-        detect_grpc_runtime(&connector, "grpc://worker-a:9000", 5).await,
+        detect_grpc_runtime(&connector, "grpc://worker-a:9000", 5, None).await,
         Ok(runtime)
     );
     assert_eq!(connector.connects(), 4);
 
     let nobody = ScriptedConnector::default();
-    let err = detect_grpc_runtime(&nobody, "grpc://user:secret@worker-a:9000", 1)
+    let err = detect_grpc_runtime(&nobody, "grpc://user:secret@worker-a:9000", 1, None)
         .await
         .expect_err("no runtime's service answers");
     let head = format!(
@@ -82,15 +76,13 @@ fn models_route(payload: serde_json::Value) -> Router {
 
 #[tokio::test]
 async fn http_detection_falls_back_to_generic_for_unrecognized_owned_by() {
-    // A gateway that stands in front of an engine reports an owner of its
-    // own and serves no row's path.
     let (url, server) = serve_router(models_route(json!({
         "object": "list",
         "data": [{"id": "kimi-k3-256k", "object": "model", "created": 0, "owned_by": "self_hosted"}]
     })))
     .await;
 
-    let runtime = detect_http_runtime(&url, 5, &worker_client(), None)
+    let runtime = detect_http_runtime(&url, 5, &worker_client(), None, None)
         .await
         .unwrap();
     server.abort();
@@ -106,7 +98,7 @@ async fn http_detection_falls_back_to_generic_when_owned_by_missing() {
     })))
     .await;
 
-    let runtime = detect_http_runtime(&url, 5, &worker_client(), None)
+    let runtime = detect_http_runtime(&url, 5, &worker_client(), None, None)
         .await
         .unwrap();
     server.abort();
@@ -116,31 +108,27 @@ async fn http_detection_falls_back_to_generic_when_owned_by_missing() {
 
 #[tokio::test]
 async fn http_detection_prefers_version_probe_over_generic_fallback() {
-    // Unrecognized owned_by but a live /version endpoint: that row's
-    // runtime, not generic.
     let router = models_route(json!({
         "object": "list",
         "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
     }))
     .route(
         "/version",
-        get(|| async { Json(json!({"version": "0.9.0"})) }),
+        get(|uri: Uri| async move {
+            assert_eq!(uri.query(), Some("token=v"));
+            Json(json!({"version": "0.9.0"}))
+        }),
     );
     let (url, server) = serve_router(router).await;
 
-    let runtime = detect_http_runtime(&url, 5, &worker_client(), None)
+    let runtime = detect_http_runtime(&format!("{url}?token=v"), 5, &worker_client(), None, None)
         .await
-        .unwrap();
+        .expect("the fallback route answers");
     server.abort();
 
     assert_eq!(runtime, RuntimeType::Vllm);
 }
 
-/// A worker registered with credentials at a port nobody listens on: the
-/// detector's error text and every line it wrote name the address masked,
-/// never the secret (the probes' failures end in the step's failure
-/// message, which a log line carries). The capture is the tracing
-/// subscriber itself.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn http_detection_failures_name_the_worker_masked() {
@@ -151,6 +139,7 @@ async fn http_detection_failures_name_the_worker_masked() {
         &format!("http://user:secret@127.0.0.1:{port}"),
         1,
         &worker_client(),
+        None,
         None,
     )
     .await
@@ -168,30 +157,23 @@ async fn http_detection_failures_name_the_worker_masked() {
     )));
 }
 
-/// An address registered with a query, at a port nobody listens on: the
-/// failure does not repeat the query. The HTTP client's own error text
-/// ends with the request URL, the query kept.
+/// The HTTP client's own error text carries the request URL, query included.
 #[tokio::test]
 async fn http_detection_failures_go_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
     let url = format!("{}?token=s3cret", refused.http_url());
 
-    let err = detect_http_runtime(&url, 1, &worker_client(), None)
+    let err = detect_http_runtime(&url, 1, &worker_client(), None, None)
         .await
         .unwrap_err();
 
     assert!(!err.contains("s3cret"), "{err}");
 }
 
-/// An address registered with a query whose `/v1/models` answers a body
-/// that is no JSON: the failure does not repeat the query. The HTTP
-/// client's text of a failed body read ends with the request URL too.
 #[tokio::test]
 async fn an_unparsed_models_answer_goes_without_the_clients_url() {
-    // The query takes in the path each probe appends, so the stub tells
-    // the probes apart by the request's tail.
     let (url, server) = serve_router(Router::new().fallback(|uri: Uri| async move {
-        if uri.to_string().ends_with("/v1/models") {
+        if uri.path() == "/v1/models" && uri.query() == Some("token=s3cret") {
             (StatusCode::OK, "not json")
         } else {
             (StatusCode::NOT_FOUND, "")
@@ -199,8 +181,14 @@ async fn an_unparsed_models_answer_goes_without_the_clients_url() {
     }))
     .await;
 
-    let result =
-        detect_http_runtime(&format!("{url}?token=s3cret"), 1, &worker_client(), None).await;
+    let result = detect_http_runtime(
+        &format!("{url}?token=s3cret"),
+        1,
+        &worker_client(),
+        None,
+        None,
+    )
+    .await;
     server.abort();
 
     let err = result.unwrap_err();
@@ -210,12 +198,11 @@ async fn an_unparsed_models_answer_goes_without_the_clients_url() {
 
 #[tokio::test]
 async fn http_detection_fails_when_models_endpoint_unreachable() {
-    // A port that refuses connections: a backend that is not up must stay
-    // an error so the retryable step keeps polling.
+    // A backend that is not up must stay an error so the retryable step keeps polling.
     let refused = RefusedAddress::reserve();
     let addr = refused.addr();
 
-    let err = detect_http_runtime(&format!("http://{addr}"), 1, &worker_client(), None)
+    let err = detect_http_runtime(&format!("http://{addr}"), 1, &worker_client(), None, None)
         .await
         .unwrap_err();
 
@@ -228,7 +215,7 @@ async fn http_detection_fails_when_models_data_empty() {
     // retries instead of registering a backend with nothing to serve.
     let (url, server) = serve_router(models_route(json!({"object": "list", "data": []}))).await;
 
-    let result = detect_http_runtime(&url, 5, &worker_client(), None).await;
+    let result = detect_http_runtime(&url, 5, &worker_client(), None, None).await;
     server.abort();
 
     result.unwrap_err();
@@ -242,7 +229,7 @@ async fn http_detection_maps_a_second_owner_name_to_its_runtime() {
     })))
     .await;
 
-    let runtime = detect_http_runtime(&url, 5, &worker_client(), None)
+    let runtime = detect_http_runtime(&url, 5, &worker_client(), None, None)
         .await
         .unwrap();
     server.abort();
@@ -270,7 +257,6 @@ fn local_context(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// A runtime the spec declares is taken as it is: nothing is probed.
 #[tokio::test]
 async fn a_declared_runtime_is_taken_without_a_probe() {
     let declared = GRPC_DETECTION_ORDER[4];
@@ -289,8 +275,6 @@ async fn a_declared_runtime_is_taken_without_a_probe() {
     assert_eq!(host.connects(), 0);
 }
 
-/// A gRPC worker's runtime is detected through the host's connector and
-/// written by its id.
 #[tokio::test]
 async fn a_grpc_workers_runtime_is_written_by_its_id() {
     let runtime = GRPC_DETECTION_ORDER[1];
@@ -314,8 +298,6 @@ async fn a_grpc_workers_runtime_is_written_by_its_id() {
     );
 }
 
-/// An HTTP worker's runtime is detected with the host's worker client and
-/// written by its id.
 #[tokio::test]
 async fn an_http_workers_runtime_is_written_by_its_id() {
     let row = &HTTP_RUNTIMES[1];
@@ -340,8 +322,6 @@ async fn an_http_workers_runtime_is_written_by_its_id() {
     );
 }
 
-/// A failed detection fails the step under its own id, with the worker named
-/// masked, and writes no runtime.
 #[tokio::test]
 async fn a_failed_detection_fails_the_step_naming_the_worker_masked() {
     let spec = WorkerSpec::new("grpc://user:secret@worker-a:9000");
@@ -362,8 +342,6 @@ async fn a_failed_detection_fails_the_step_naming_the_worker_masked() {
     assert_eq!(ctx.data.detected_runtime_type, None);
 }
 
-/// A ZMQ link tells no runtime apart: a worker whose spec declares none
-/// keeps none, for its host to settle.
 #[tokio::test]
 async fn a_zmq_worker_that_declares_no_runtime_keeps_none() {
     let mut ctx = local_context(
@@ -378,8 +356,6 @@ async fn a_zmq_worker_that_declares_no_runtime_keeps_none() {
     assert_eq!(ctx.data.detected_runtime_type, None);
 }
 
-/// The step reads the connection mode that the detection before it settled:
-/// with none it fails naming it. A worker that is not local is skipped.
 #[tokio::test]
 async fn the_step_wants_a_local_worker_and_its_connection_mode() {
     let mut ctx = local_context(
@@ -395,5 +371,96 @@ async fn the_step_wants_a_local_worker_and_its_connection_mode() {
     assert_eq!(
         DetectRuntimeStep.execute(&mut ctx).await.unwrap(),
         StepResult::Skip
+    );
+}
+
+#[tokio::test]
+async fn http_detection_aborts_before_fallback_probes_when_policy_guard_goes_stale() {
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::{
+        connection::backend_tls::BackendTlsPolicyConfig,
+        inference_pool::{
+            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
+        },
+        labels::DISCOVERY_PROVIDER_LABEL,
+    };
+
+    let host = no_engine_host();
+    let pool_key = InferencePoolKey::new("ml", "llama").unwrap();
+    host.pool_backend_tls()
+        .replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+    let guard =
+        PoolTlsPolicyGuard::plaintext(Arc::clone(host.pool_backend_tls()), pool_key.clone());
+
+    let registry_for_handler = host.pool_backend_tls().clone();
+    let pool_key_for_handler = pool_key.clone();
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_hits_for_handler = Arc::clone(&fallback_hits);
+    let router = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let registry = registry_for_handler.clone();
+                let key = pool_key_for_handler.clone();
+                async move {
+                    let policy = Arc::new(BackendTlsPolicyConfig {
+                        ca_certificates: vec![b"ca-v1".to_vec()],
+                        sni_hostname: Some("llama.ml.svc".to_string()),
+                        ..BackendTlsPolicyConfig::default()
+                    });
+                    registry.replace(HashMap::from([(key, policy)]));
+                    Json(json!({
+                        "object": "list",
+                        "data": [{"id": "m", "object": "model", "owned_by": "unknown"}]
+                    }))
+                }
+            }),
+        )
+        .fallback(move || {
+            let hits = Arc::clone(&fallback_hits_for_handler);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
+    let (url, server) = serve_router(router).await;
+
+    let mut spec = WorkerSpec::new(url);
+    spec.api_key = Some("secret-token".to_string());
+    spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    spec.labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let mut ctx = local_context(Arc::clone(&host), spec, Some(ConnectionMode::Http));
+    ctx.data.http_client_handle = Some(worker_client());
+    ctx.data.pool_tls_policy_guard = Some(guard);
+
+    let err = DetectRuntimeStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("stale guard must abort before Strategy 2 fallback probes");
+    server.abort();
+
+    assert_eq!(
+        fallback_hits.load(Ordering::SeqCst),
+        0,
+        "Strategy 2 fallback probes must not fire after pool policy became stale"
+    );
+    assert!(
+        err.to_string().contains(POOL_TLS_SUPERSEDED),
+        "stale error must carry POOL_TLS_SUPERSEDED: {err}"
+    );
+    assert!(
+        !<DetectRuntimeStep as StepExecutor<WorkerRegistrationWorkflowData<ProbingHost>>>::is_retryable(
+            &DetectRuntimeStep,
+            &err
+        ),
+        "superseded error in DetectRuntimeStep must be non-retryable"
     );
 }

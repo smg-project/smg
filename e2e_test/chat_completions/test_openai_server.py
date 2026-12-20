@@ -36,8 +36,7 @@ class TestChatCompletion:
     repository, one answer per choice the request samples.
     """
 
-    # Whether the backend trims stop sequences from output.
-    # Harmony (gpt-oss) does not trim because its detokenization is not channel-aware.
+    # Whether the gateway trims a matched stop sequence from the output.
     STOP_SEQUENCE_TRIMMED = True
 
     @pytest.mark.parametrize(
@@ -450,13 +449,12 @@ class TestChatCompletionGptOss(TestChatCompletion):
     """Tests for chat completions API with Harmony model (GPT-OSS).
 
     Inherits from TestChatCompletion and overrides tests that don't work
-    with OSS models. Logprobs are supported via Harmony's built-in tokenizer.
+    with OSS models. A matched stop sequence is trimmed from the output, as
+    for every other model.
     """
 
     # Harmony channel markers add ~10 special tokens
     STREAMING_TOKEN_TOLERANCE = 10
-
-    STOP_SEQUENCE_TRIMMED = False
 
     @pytest.mark.parametrize(
         "logprobs",
@@ -494,7 +492,7 @@ class TestChatCompletionGptOss(TestChatCompletion):
     def test_regex(self, model, api_client):
         pass
 
-    @pytest.mark.skip(reason="gpt-oss Harmony pipeline doesn't implement continue_final_message")
+    @pytest.mark.skip(reason="continue_final_message is not verified for gpt-oss models")
     def test_response_prefill(self, model, api_client):
         pass
 

@@ -1,5 +1,3 @@
-//! Policy engine for MCP tool approval decisions.
-
 use std::{collections::HashMap, sync::Arc};
 
 use regex::Regex;
@@ -143,7 +141,6 @@ impl RulePattern {
     }
 }
 
-/// Condition for policy rules.
 #[derive(Debug, Clone)]
 pub enum RuleCondition {
     Always,
@@ -247,7 +244,7 @@ impl PolicyEngine {
         self
     }
 
-    /// Evaluate a tool execution request and return a decision.
+    /// Decides whether a tool call may run and records the decision in the audit log.
     pub fn evaluate(
         &self,
         server_key: &str,
@@ -258,7 +255,6 @@ impl PolicyEngine {
     ) -> PolicyDecision {
         let qualified = QualifiedToolName::new(server_key, tool_name);
 
-        // 1. Check explicit tool policy
         if let Some(policy) = self.tool_policies.get(&qualified) {
             self.log_decision(
                 &qualified,
@@ -270,7 +266,6 @@ impl PolicyEngine {
             return policy.decision.clone();
         }
 
-        // 2. Check server policy + trust level
         if let Some(server_policy) = self.server_policies.get(server_key) {
             let decision =
                 Self::evaluate_with_trust(server_policy.trust_level, hints, &server_policy.default);
@@ -288,7 +283,6 @@ impl PolicyEngine {
             }
         }
 
-        // 3. Evaluate pattern-based rules in order
         for rule in &self.rules {
             if let Some(decision) = rule.evaluate(server_key, tool_name, hints) {
                 self.log_decision(
@@ -302,7 +296,6 @@ impl PolicyEngine {
             }
         }
 
-        // 4. Apply annotation-based defaults
         let decision = self.annotation_based_decision(hints);
         self.log_decision(
             &qualified,
@@ -396,7 +389,6 @@ impl Default for PolicyEngine {
     }
 }
 
-// Conversions from config types
 use crate::core::config::{
     PolicyConfig, PolicyDecisionConfig, ServerPolicyConfig, TrustLevelConfig,
 };
@@ -434,7 +426,7 @@ impl From<ServerPolicyConfig> for ServerPolicy {
 }
 
 impl PolicyEngine {
-    /// Create a PolicyEngine from YAML configuration.
+    /// Builds an engine from the parsed policy section of the MCP configuration.
     pub fn from_yaml_config(config: &PolicyConfig, audit_log: Arc<AuditLog>) -> Self {
         let mut engine = Self {
             default_policy: config.default.clone().into(),
@@ -448,7 +440,6 @@ impl PolicyEngine {
             audit_log,
         };
 
-        // Add explicit tool policies
         for (qualified_str, decision) in &config.tools {
             if let Some((server, tool)) = qualified_str.split_once(':') {
                 engine.tool_policies.insert(
@@ -470,153 +461,5 @@ impl PolicyEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::inventory::ToolEntry;
-
-    fn test_engine() -> PolicyEngine {
-        PolicyEngine::new(Arc::new(AuditLog::new()))
-    }
-
-    #[test]
-    fn test_default_policy() {
-        let engine = test_engine().with_default_policy(PolicyDecision::Allow);
-        let tenant = TenantContext::new("test");
-        let hints = ToolAnnotations::new();
-
-        let decision = engine.evaluate("server", "tool", &hints, &tenant, "req-1");
-        assert!(decision.is_allowed());
-    }
-
-    #[test]
-    fn a_tool_listed_with_a_title_alone_keeps_the_default_decision() {
-        // The engine reads the entry's approval set, which a listing does not
-        // fill: a tool whose server declared no behaviour hint (a title alone)
-        // gets the default decision, not the refusal the spec's default for an
-        // absent destructive hint would mean. `from_yaml_config` registers no
-        // rule either, so this is the decision without an explicit policy.
-        use rmcp::model::{Tool, ToolAnnotations as RmcpToolAnnotations};
-
-        let mut tool = Tool::new(
-            "create_issue",
-            "Create an issue",
-            Arc::new(serde_json::Map::new()),
-        );
-        tool.annotations = Some(RmcpToolAnnotations::with_title("Create issue"));
-        let entry = ToolEntry::from_server_tool("issues", tool);
-        let decision = test_engine().evaluate(
-            "issues",
-            "create_issue",
-            &entry.annotations,
-            &TenantContext::new("test"),
-            "req-1",
-        );
-        assert!(decision.is_allowed());
-    }
-
-    #[test]
-    fn test_tool_policy() {
-        let engine = test_engine().with_tool_policy(
-            QualifiedToolName::new("server", "dangerous_tool"),
-            ToolPolicy {
-                decision: PolicyDecision::Deny,
-            },
-        );
-
-        let tenant = TenantContext::new("test");
-        let hints = ToolAnnotations::new();
-
-        let decision = engine.evaluate("server", "dangerous_tool", &hints, &tenant, "req-1");
-        assert!(!decision.is_allowed());
-    }
-
-    #[test]
-    fn test_server_trust_level() {
-        let engine = test_engine().with_server_policy(
-            "trusted_server",
-            ServerPolicy {
-                default: PolicyDecision::Allow,
-                trust_level: TrustLevel::Trusted,
-            },
-        );
-
-        let tenant = TenantContext::new("test");
-        let hints = ToolAnnotations::new().with_destructive(true);
-
-        let decision = engine.evaluate("trusted_server", "tool", &hints, &tenant, "req-1");
-        assert!(decision.is_allowed());
-    }
-
-    #[test]
-    fn test_untrusted_server() {
-        let engine = test_engine().with_server_policy(
-            "untrusted",
-            ServerPolicy {
-                default: PolicyDecision::Allow,
-                trust_level: TrustLevel::Untrusted,
-            },
-        );
-
-        let tenant = TenantContext::new("test");
-        let destructive = ToolAnnotations::new().with_destructive(true);
-        let read_only = ToolAnnotations::new().with_read_only(true);
-
-        let decision = engine.evaluate("untrusted", "tool", &destructive, &tenant, "req-1");
-        assert!(!decision.is_allowed());
-
-        let decision = engine.evaluate("untrusted", "tool", &read_only, &tenant, "req-2");
-        assert!(decision.is_allowed());
-    }
-
-    #[test]
-    fn test_sandboxed_server() {
-        let engine = test_engine().with_server_policy(
-            "sandbox",
-            ServerPolicy {
-                default: PolicyDecision::Allow,
-                trust_level: TrustLevel::Sandboxed,
-            },
-        );
-
-        let tenant = TenantContext::new("test");
-        let open_world = ToolAnnotations::new().with_open_world(true);
-        let read_only = ToolAnnotations::new().with_read_only(true);
-
-        let decision = engine.evaluate("sandbox", "tool", &open_world, &tenant, "req-1");
-        assert!(!decision.is_allowed());
-
-        let decision = engine.evaluate("sandbox", "tool", &read_only, &tenant, "req-2");
-        assert!(decision.is_allowed());
-    }
-
-    #[test]
-    fn test_pattern_rule() {
-        let engine = test_engine()
-            .with_default_policy(PolicyDecision::Allow)
-            .with_rule(PolicyRule::new(
-                "block_delete",
-                RulePattern::Tool(Regex::new("^delete_").unwrap()),
-                RuleCondition::Always,
-                PolicyDecision::Deny,
-            ));
-
-        let tenant = TenantContext::new("test");
-        let hints = ToolAnnotations::new();
-
-        let decision = engine.evaluate("server", "delete_user", &hints, &tenant, "req-1");
-        assert!(!decision.is_allowed());
-
-        let decision = engine.evaluate("server", "get_user", &hints, &tenant, "req-2");
-        assert!(decision.is_allowed());
-    }
-
-    #[test]
-    fn test_annotation_based_decision() {
-        let engine = test_engine().with_default_policy(PolicyDecision::Deny);
-        let tenant = TenantContext::new("test");
-
-        let read_only = ToolAnnotations::new().with_read_only(true);
-        let decision = engine.evaluate("server", "tool", &read_only, &tenant, "req-1");
-        assert!(decision.is_allowed());
-    }
-}
+#[path = "../../tests/unit/approval/policy/tests.rs"]
+mod tests;

@@ -1,0 +1,654 @@
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::{one_rank_load, LoadReceiver, LoadSnapshot, TestFeed},
+    test_support::ready_worker,
+    worker::WorkerLoadResponse,
+};
+use tokio::{
+    task::{yield_now, JoinHandle},
+    time::{advance, sleep},
+};
+
+use crate::{
+    document::spec::{AppliedSpec, PolicySpec},
+    engine::{
+        decision_engine::{Decides, DecisionEngine, Request, RequestMaker},
+        in_process::{
+            lists::PublishedList,
+            membership::tests::{handed, id, in_id_order, registry, told},
+            single::tests::hearing,
+            InProcess, LendsLists, WorkerLists,
+        },
+        view::{Constraints, Identity, RequestFacts, WorkerId},
+        PlaceRequest,
+    },
+    load::SignalCells,
+    store::GatewayId,
+    tracking::{
+        lease::{Outcome, Side, TransportClass},
+        DecisionGuard,
+    },
+};
+
+mod publication_order;
+
+pub(in crate::engine::in_process) const MODEL: &str = "model-a";
+
+fn preset(name: &str) -> Arc<InProcess> {
+    Arc::new(InProcess::new(stock(name, 1)))
+}
+
+pub(in crate::engine::in_process) fn stock(name: &str, number: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset(name).expect("a built-in preset");
+    document.generation = number;
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+pub(in crate::engine::in_process) fn url(at: usize) -> String {
+    format!("http://worker-{at}:8000")
+}
+
+fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
+    (0..workers)
+        .map(|at| ready_worker(&url(at), MODEL))
+        .collect()
+}
+
+pub(in crate::engine::in_process) fn reports(
+    workers: usize,
+    short: usize,
+) -> HashMap<String, WorkerLoadResponse> {
+    (0..workers)
+        .map(|at| {
+            let queued = if at == short { 0 } else { 90_000 };
+            (url(at), one_rank_load(queued, 0.1, 1_000.0))
+        })
+        .collect()
+}
+
+pub(in crate::engine::in_process) fn monitor(
+    reports: &HashMap<String, WorkerLoadResponse>,
+) -> (TestFeed, LoadReceiver) {
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish(reports);
+    let mut channel = channel.expect("the feed's channel");
+    // As if subscribed after the publication: the task must read it when it takes the channel.
+    channel.mark_unchanged();
+    (feed, channel)
+}
+
+pub(in crate::engine::in_process) fn publish_reports(
+    engine: &InProcess,
+    reports: &HashMap<String, WorkerLoadResponse>,
+) {
+    let (_feed, mut channel) = monitor(reports);
+    engine.keep_loads(&mut None, &mut SignalCells::default(), Some(&mut channel));
+}
+
+pub(in crate::engine::in_process) struct Asks<'a> {
+    pub(in crate::engine::in_process) request: Request<'a>,
+    members: &'a PublishedList,
+    loads: Option<Arc<LoadSnapshot>>,
+}
+
+impl RequestMaker for Asks<'_> {
+    fn model(&self) -> &str {
+        self.request.facts.model
+    }
+
+    fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+        self.request
+    }
+
+    fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
+        self.loads.as_ref()
+    }
+}
+
+impl LendsLists for Asks<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::Single(self.members.lent())
+    }
+}
+
+pub(in crate::engine::in_process) fn asks(
+    seed: u64,
+    members: &PublishedList,
+    loads: Option<Arc<LoadSnapshot>>,
+) -> Asks<'_> {
+    let facts = RequestFacts {
+        model: MODEL,
+        seed,
+        ..RequestFacts::default()
+    };
+    Asks {
+        request: Request {
+            id: b"request",
+            facts,
+            constraints: Constraints::default(),
+        },
+        members,
+        loads,
+    }
+}
+
+pub(in crate::engine::in_process) fn picked(engine: &InProcess, asks: &Asks<'_>) -> u32 {
+    let decided = engine.decide_under(GatewayId::LOCAL, asks, Instant::now());
+    let whole = decided.expect("an answer").whole();
+    let decision = whole.expect("a whole decision").0.decision;
+    let pick = decision.pick().expect("a pick");
+    pick.targets.first().expect("a target").position
+}
+
+pub(in crate::engine::in_process) async fn settle() {
+    sleep(Duration::from_millis(1)).await;
+}
+
+pub(in crate::engine::in_process) async fn spawned(
+    task: impl Future<Output = ()> + Send + 'static,
+) -> JoinHandle<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(task);
+    settle().await;
+    task
+}
+
+pub(in crate::engine::in_process) async fn running(engine: &Arc<InProcess>) -> JoinHandle<()> {
+    let engine = Arc::clone(engine);
+    spawned(async move { engine.run().await }).await
+}
+
+/// Between millisecond boundaries, even an immediately due tick waits on the timer.
+async fn polled_once(engine: &Arc<InProcess>) -> (JoinHandle<()>, Arc<AtomicU64>) {
+    advance(Duration::from_micros(500)).await;
+    let runs = Arc::new(AtomicU64::new(0));
+    let (step, counted) = (Arc::clone(engine), Arc::clone(&runs));
+    let count = move |_: Instant| {
+        counted.fetch_add(1, Ordering::Relaxed);
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(async move { step.run_with(count).await });
+    yield_now().await;
+    (task, runs)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_task_tells_the_workers_that_stand_at_its_first_poll() {
+    let (engine, heard) = hearing(false);
+    let engine = Arc::new(engine);
+    let registry = registry(2);
+    engine.set_registry(handed(&registry));
+    let (task, runs) = polled_once(&engine).await;
+    assert_eq!(runs.load(Ordering::Relaxed), 1, "the first upkeep");
+    let stand = vec![("joined", id(0)), ("joined", id(1))];
+    assert_eq!(in_id_order(told(&heard)), in_id_order(stand));
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_task_takes_the_load_channel_at_its_first_poll() {
+    let engine = preset("least_load");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (_feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+    let (task, runs) = polled_once(&engine).await;
+    assert_eq!(runs.load(Ordering::Relaxed), 1, "the first upkeep");
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 2, "seed {seed}: the shortest queue handed");
+    }
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_task_keeps_the_newest_snapshot_for_a_request_that_gives_none() {
+    let engine = preset("least_load");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+    let mut unread = [0_u32; 4];
+    for seed in 0..64 {
+        unread[picked(&engine, &asks(seed, &members, None)) as usize] += 1;
+    }
+    assert!(unread.iter().all(|&picks| picks > 0), "{unread:?}");
+
+    let task = running(&engine).await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 2, "seed {seed}: the shortest queue published");
+    }
+    feed.publish(&reports(4, 0));
+    settle().await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 0, "seed {seed}: the shortest queue published last");
+    }
+    drop(feed);
+    sleep(Duration::from_secs(3)).await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 0, "seed {seed}: the monitor's last snapshot stands");
+    }
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_task_finds_a_channel_handed_after_its_start() {
+    let engine = preset("least_load");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let task = running(&engine).await;
+    let (_feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+    sleep(Duration::from_secs(1)).await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 2, "seed {seed}: the shortest queue published");
+    }
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_hand_over_replaces_the_channel() {
+    let engine = preset("least_load");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (first, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert_eq!(picked(&engine, &asks(7, &members, None)), 2);
+    let (_second, channel) = monitor(&reports(4, 3));
+    engine.set_loads(channel);
+    sleep(Duration::from_secs(1)).await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 3, "seed {seed}: the channel handed last");
+    }
+    first.publish(&reports(4, 0));
+    settle().await;
+    let place = picked(&engine, &asks(7, &members, None));
+    assert_eq!(place, 3, "the first monitor is heard no more");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_requests_own_snapshot_is_read_ahead_of_the_engines() {
+    let engine = preset("least_load");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (_feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    let given = LoadSnapshot::from_loads_for_test(reports(4, 1).into_iter().collect());
+    for seed in 0..32 {
+        let own = picked(&engine, &asks(seed, &members, Some(Arc::clone(&given))));
+        assert_eq!(own, 1, "seed {seed}: the request's snapshot");
+        let kept = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(kept, 2, "seed {seed}: the engine's");
+    }
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
+    let engine = preset("random");
+    let list = pool(32);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (_feed, channel) = monitor(&reports(32, 2));
+    let newest = Arc::clone(&channel.borrow());
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert!(engine.loads.feed.lock().1.is_some(), "the channel is kept");
+    let kept = engine.loads.newest.load_full();
+    let kept = kept.expect("and its newest snapshot");
+    assert!(Arc::ptr_eq(&kept, &newest), "the one its host published");
+    for seed in 0..256 {
+        let _ = picked(&engine, &asks(seed, &members, None));
+    }
+    let converted = engine.conversions(members.lent());
+    assert_eq!(converted, 0, "no report was looked up");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
+    let engine = preset("random");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert!(engine.loads.newest().is_some(), "kept under the first");
+
+    feed.publish(&reports(4, 3));
+    settle().await;
+
+    // Do not yield until after the first picks. They must use the last snapshot the task kept.
+    feed.publish(&reports(4, 1));
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 3, "seed {seed}: the snapshot the task kept last");
+    }
+    settle().await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 1, "seed {seed}: the next one, behind its telling");
+    }
+
+    let applied = engine.apply(stock("random", 3));
+    applied.expect("a number above the standing one");
+    sleep(Duration::from_secs(1)).await;
+    assert!(engine.loads.newest().is_some(), "kept under the third");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_engine_with_no_task_reads_no_report_behind_a_document_that_reads_them() {
+    let engine = preset("random");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (_feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    assert!(engine.loads.newest().is_none(), "no snapshot is kept");
+    let mut unread = [0_u32; 4];
+    for seed in 0..64 {
+        unread[picked(&engine, &asks(seed, &members, None)) as usize] += 1;
+    }
+    assert!(unread.iter().all(|&picks| picks > 0), "{unread:?}");
+}
+
+fn by_signals_alone() -> Arc<InProcess> {
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "signals":{"kv_tokens_capacity":{"unit":"tokens"},
+                       "kv_tokens_used":{"unit":"tokens"}},
+            "profiles":{"p":{"filter":["healthy",{"has-room":{
+                "used":{"signal.kv_tokens_used":1},
+                "capacity_per_worker":"signal.kv_tokens_capacity"}}],"pick":"random"}}}"#,
+    )
+    .expect("a well-formed document");
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let needs = spec.needs();
+    assert!(needs.signal_cells && !needs.loads, "signals and no report");
+    Arc::new(InProcess::new(spec))
+}
+
+fn rooms(workers: usize, roomy: usize) -> HashMap<String, WorkerLoadResponse> {
+    (0..workers)
+        .map(|at| {
+            let mut report = one_rank_load(0, 0.1, 1_000.0);
+            for rank in &mut report.loads {
+                rank.num_used_tokens = if at == roomy { 100 } else { 2_000 };
+                rank.max_total_num_tokens = 1_000;
+            }
+            (url(at), report)
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_engine_whose_document_reads_a_signal_keeps_the_channel() {
+    let engine = by_signals_alone();
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&rooms(4, 2));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert!(engine.loads.newest().is_some(), "the channel is kept");
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 2, "seed {seed}: the one worker with room");
+    }
+    feed.publish(&rooms(4, 0));
+    settle().await;
+    let given = LoadSnapshot::from_loads_for_test(rooms(4, 1).into_iter().collect());
+    for seed in 0..32 {
+        let kept = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(kept, 0, "seed {seed}: the one with room published last");
+        let own = picked(&engine, &asks(seed, &members, Some(Arc::clone(&given))));
+        assert_eq!(own, 1, "seed {seed}: the request's snapshot");
+    }
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_placed_with_one_call_reads_the_signals_the_task_keeps() {
+    let engine: &'static Arc<InProcess> = Box::leak(Box::new(by_signals_alone()));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&rooms(4, 2));
+    engine.set_loads(channel);
+    let task = running(engine).await;
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    for turn in 0..32 {
+        let placement = engine.place(&request).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &list[2]), "turn {turn}");
+    }
+    feed.publish(&rooms(4, 0));
+    settle().await;
+    for turn in 0..32 {
+        let placement = engine.place(&request).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &list[0]), "turn {turn}");
+    }
+    task.abort();
+}
+
+fn served(worker: WorkerId) -> Outcome {
+    Outcome {
+        side: Side::Single,
+        served: worker,
+        status: 200,
+        class: TransportClass::Ok,
+        ttft_micros: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        duration_micros: 0,
+        tokens_cached: 0,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_task_runs_the_upkeep_with_no_call_of_its_host() {
+    let engine = preset("manual");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let task = running(&engine).await;
+    let mut keyed = asks(51, &members, None);
+    keyed.request.facts.session_key = Identity::hashed(51);
+    let now = Instant::now();
+    let mut first = DecisionGuard::decide_under(engine.as_ref(), GatewayId::LOCAL, &keyed, now)
+        .expect("a decision");
+    let pinned = first.take(0).expect("the first target");
+    first.dispatched(now);
+    first.completed(&served(pinned.id), now);
+    drop(first);
+    let sessions = engine.standing_spec().engine().sessions();
+    assert_eq!(sessions.len(), 1);
+    sleep(Duration::from_secs(14_000)).await;
+    assert_eq!(sessions.len(), 1, "inside the idle time");
+    sleep(Duration::from_secs(600)).await;
+    assert_eq!(sessions.len(), 0, "past its end");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_in_the_upkeep_is_counted_and_the_task_goes_on() {
+    let engine = preset("least_load");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+    let step = Arc::clone(&engine);
+    let task = spawned(async move { step.run_with(|_| panic!("the upkeep's step")).await }).await;
+    assert_eq!(engine.upkeep_faults(), 1, "the first run");
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(engine.upkeep_faults(), 4, "one run a second");
+    feed.publish(&reports(4, 0));
+    settle().await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 0, "seed {seed}: the shortest queue published last");
+    }
+    assert_eq!(engine.upkeep_faults(), 4, "one run a second and no more");
+    assert_eq!(engine.faults(), 0, "no decision panicked");
+    task.abort();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
+    use std::{hint::black_box, panic::catch_unwind};
+
+    // Profiles or compiler flags can disable overflow checks even with debug assertions.
+    let sum = catch_unwind(|| black_box(u64::MAX) + black_box(1));
+    assert!(
+        sum.is_err(),
+        "this build checks no sum, and the case stands on one"
+    );
+    let engine = preset("least_load");
+    let now = Instant::now();
+    engine.upkeep(now);
+    assert_eq!(engine.upkeep_faults(), 0, "a sweep with no fault");
+    // This relies on the sweep overflowing when it adds two evicted records' counts.
+    // If that sum is fixed, inject a panic into `held` and check `upkeep` by inspection.
+    engine.affinity().lone_records_past_the_bound();
+    engine.upkeep(now);
+    assert_eq!(
+        engine.upkeep_faults(),
+        1,
+        "held and counted: the sweep's sum of two counts overflows, and this build checks a sum"
+    );
+    engine.upkeep(now);
+    assert_eq!(engine.upkeep_faults(), 1, "the fault was one call's");
+    assert_eq!(engine.faults(), 0, "no decision panicked");
+}
+
+#[test]
+fn a_panic_under_the_tasks_catch_is_counted_and_its_caller_goes_on() {
+    let engine = preset("least_load");
+    let (loads, now) = (Arc::new(LoadSnapshot::default()), Instant::now());
+    engine.reported(&loads, now);
+    assert_eq!(engine.upkeep_faults(), 0, "a read with no fault");
+    let answered: Option<()> = engine.held(|| panic!("a step of the case's own"));
+    assert!(answered.is_none(), "the step answered nothing");
+    assert_eq!(engine.upkeep_faults(), 1, "held and counted");
+    engine.reported(&loads, now);
+    assert_eq!(engine.upkeep_faults(), 1, "the fault was one step's");
+    assert_eq!(engine.faults(), 0, "no decision panicked");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_upkeep_runs_once_for_the_seconds_a_stall_missed() {
+    let engine = preset("least_load");
+    let (runs, dated) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let start = tokio::time::Instant::now().into_std();
+    let (step, counted, last) = (Arc::clone(&engine), Arc::clone(&runs), Arc::clone(&dated));
+    let count = move |now: Instant| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        let since = now.saturating_duration_since(start);
+        last.store(since.as_secs(), Ordering::Relaxed);
+    };
+    let task = spawned(async move { step.run_with(count).await }).await;
+    assert_eq!(runs.load(Ordering::Relaxed), 1, "the first run");
+    advance(Duration::from_secs(10)).await;
+    settle().await;
+    assert_eq!(runs.load(Ordering::Relaxed), 2, "one run for ten seconds");
+    assert_eq!(dated.load(Ordering::Relaxed), 10, "dated behind them");
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(runs.load(Ordering::Relaxed), 3, "and one a second later");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_task_outlives_its_monitor_and_reads_the_next_one() {
+    let engine = preset("least_load");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (first, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+    let runs = Arc::new(AtomicU64::new(0));
+    let (step, counted) = (Arc::clone(&engine), Arc::clone(&runs));
+    let count = move |_: Instant| {
+        counted.fetch_add(1, Ordering::Relaxed);
+    };
+    let task = spawned(async move { step.run_with(count).await }).await;
+    assert_eq!(picked(&engine, &asks(7, &members, None)), 2);
+    drop(first);
+    settle().await;
+    let before = runs.load(Ordering::Relaxed);
+    sleep(Duration::from_secs(3)).await;
+    let behind = runs.load(Ordering::Relaxed);
+    assert_eq!(behind, before + 3, "the upkeep runs on behind the monitor");
+    let (_second, channel) = monitor(&reports(4, 3));
+    engine.set_loads(channel);
+    sleep(Duration::from_secs(1)).await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 3, "seed {seed}: the monitor built afterwards");
+    }
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn newest_if_returns_none_before_first_publication_and_when_unread() {
+    let engine = preset("power_of_two");
+    assert!(engine.loads.newest_if(true).is_none());
+    assert!(engine.loads.newest_if(false).is_none());
+    let (_feed, channel) = monitor(&reports(2, 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert!(engine.loads.newest_if(false).is_none());
+    assert!(engine.loads.newest_if(true).is_some());
+    task.abort();
+}
+
+#[test]
+fn newest_if_sees_first_publication_once_newest_does() {
+    let (_feed, mut channel) = monitor(&reports(2, 0));
+    let slots: Vec<super::Loads> = (0..50_000).map(|_| super::Loads::default()).collect();
+    let current = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                let loads = &slots[current.load(Ordering::Acquire)];
+                if loads.newest().is_some() {
+                    assert!(
+                        loads.newest_if(true).is_some_and(|guard| guard.is_some()),
+                        "newest() exposed the first snapshot while newest_if(true) still returned None"
+                    );
+                }
+            }
+        });
+        for (i, loads) in slots.iter().enumerate() {
+            current.store(i, Ordering::Release);
+            loads.keep(Some(&mut channel), |_| {});
+        }
+        done.store(true, Ordering::Release);
+    });
+}

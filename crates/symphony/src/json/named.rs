@@ -1,59 +1,5 @@
-//! A call written as its tool's name, a marker, then JSON: the events of one such call, from the
-//! bytes after the table's opener.
-//!
-//! Two tables write a call this way and differ in what the JSON after the marker is, which the
-//! assembler takes as a parameter ([`After`]):
-//!
-//! - **The call's object** ([`After::Object`]), which names the function again. Inkling writes a
-//!   call on one line, broken here after the marker, as
-//!
-//!   ```text
-//!   <|message_model|>get_weather<|content_invoke_tool_json|>
-//!   {"name":"get_weather","args":{"city":"Paris"}}<|end_message|>
-//!   ```
-//!
-//!   and a thought or an answer as `<|message_model|><|content_thinking|>…<|end_message|>` or
-//!   `<|message_model|><|content_text|>…<|end_message|>`. The engine's table owns the message
-//!   markers ([`formats::inkling`]): it enters this assembler after every `<|message_model|>`,
-//!   since what the message is comes only after it, and leaves at the terminal that says so. For
-//!   a thought or an answer nothing was fed and no call starts. For a call the bytes before the
-//!   marker are the tool's name as the template writes it, which repeats the object's: the
-//!   assembler drops them with the marker as the template's wrapping and reads the object with
-//!   the JSON assembler ([`Assembler`](super::Assembler)), whose arguments member is named `args`
-//!   here.
-//!
-//! - **The arguments object alone** ([`After::Arguments`]). Mistral's templates (Devstral 2,
-//!   Ministral 3, Mistral Medium 3.5, Mistral Small 4) write a call as
-//!
-//!   ```text
-//!   [TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}
-//!   ```
-//!
-//!   and a turn's calls one after another, each from its own `[TOOL_CALLS]`, with nothing between
-//!   or after them. The engine's table owns the opener ([`formats::mistral_v13`]): it enters this
-//!   assembler after every `[TOOL_CALLS]`, and leaves at the next one or at the end of the turn.
-//!   The bytes before the marker are the tool's name, as the template writes it and the only
-//!   place it is written: `ToolCallStart` carries them with the marker as its source once the
-//!   marker has arrived, and the object after the marker is the arguments, read by the
-//!   arguments-object reader (`named_arguments`), every byte of it a fragment for as long as the
-//!   bytes keep it a JSON prefix.
-//!
-//! Either way the header (`Header`) holds the bytes before the marker until it arrives, so a
-//! marker cut across pieces is found when its last byte comes; the object's close is the call's
-//! end, and bytes after it are not taken, so the engine routes what follows the object (the
-//! message's closing terminal is the region's, dropped by the engine as Qwen3's `</tool_call>`
-//! is; the next `[TOOL_CALLS]` is the region's too). A name with no marker after it is reported
-//! at the region's end by the reason its syntax names (a name without a call, a name without
-//! arguments), and as `Malformed { UnterminatedRegion }` when the stream is cut; an empty header
-//! (a thought's or an answer's, two openers in a row) leaves nothing.
-//!
-//! What the syntax does not check: the name before the marker against the object's, where the
-//! object names the function too (the object is what the template writes as the call, and a
-//! mismatch between the two spellings is not reported); and the name is taken as written, spaces
-//! included, since the templates write it without any.
-//!
-//! [`formats::inkling`]: crate::formats::inkling()
-//! [`formats::mistral_v13`]: crate::formats::mistral_v13()
+//! A call written as its tool's name, a marker, then JSON; the object's close ends the call and
+//! bytes after it are not taken.
 
 use super::{
     header::{Found, Header},
@@ -67,15 +13,11 @@ use crate::{
 /// What the marker introduces: the call's object, or its arguments alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
-    /// The call's object, which names the call: the header is the template's wrapping, dropped.
     Object,
-    /// The arguments object alone: the header names the call.
     Arguments,
 }
 
 impl After {
-    /// The marker arrived after `framing`, at `at` in it: the event the header's bytes make, and
-    /// the reader of what follows for the call at `index` with `id`.
     fn open(self, index: u32, id: &str, framing: String, at: usize, out: &mut Events) -> Body {
         match self {
             Self::Object => {
@@ -97,8 +39,6 @@ impl After {
         }
     }
 
-    /// The reason for a name the region ended after with no marker: the call it never came to,
-    /// or the arguments.
     fn without_json(self) -> MalformedReason {
         match self {
             Self::Object => MalformedReason::NameWithoutACall,
@@ -113,29 +53,23 @@ pub struct Assembler {
     index: u32,
     id: String,
     after: After,
-    /// The bytes before the marker, held until it arrives or the region ends.
     header: Header,
-    /// The JSON after the marker, once it has arrived.
     body: Option<Body>,
-    /// Where in the last piece fed the object's bytes began: the piece's length while the
-    /// header still reads, the marker's end in the piece that carried it, zero once the object
-    /// has begun ([`CallAssembler::quote_value`](crate::engine::CallAssembler::quote_value)).
+    /// Where the object's bytes began in the last piece fed: its length while the header reads,
+    /// the marker's end in the piece that carried it, zero once the object began (`quote_value`).
     value_from: usize,
+    at_name: bool,
 }
 
-/// The JSON after the marker, read as it arrives.
 #[derive(Clone, Debug)]
 enum Body {
-    /// The call's object, read by the JSON assembler, which starts the call at the object's name.
     Object(json::Assembler),
-    /// The arguments object alone; the call started with the header.
     Arguments(named_arguments::Object),
 }
 
 impl Assembler {
-    /// An assembler for the call at `index` with the id the format minted for it, positioned just
-    /// after the table's opener; `marker` is the text between the tool's name and the JSON, and
-    /// `after` says what the JSON is.
+    /// An assembler for the call at `index`, just after the table's opener; `marker` is the text
+    /// between the tool's name and the JSON, and `after` says what the JSON is.
     pub fn new(index: u32, id: impl Into<String>, marker: &'static str, after: After) -> Self {
         Self {
             index,
@@ -144,18 +78,17 @@ impl Assembler {
             header: Header::new(marker),
             body: None,
             value_from: 0,
+            at_name: false,
         }
     }
 
-    /// Whether a call has started, that is, whether `ToolCallStart` has been pushed.
     #[cfg(test)]
     pub fn started(&self) -> bool {
         self.body.as_ref().is_some_and(Body::started)
     }
 
-    /// Append the next bytes of the region, push the events they complete, and return how many of
-    /// the bytes the call took: all of them before the object closes, up to its closing brace in
-    /// the piece that carries it, none after it.
+    /// Returns how many bytes the call took: all before the object closes, up to its closing brace
+    /// in the piece that carries it, none after it.
     pub fn feed<'d>(&mut self, bytes: &'d str, out: &mut Events<'d>) -> usize {
         if let Some(body) = &mut self.body {
             self.value_from = 0;
@@ -167,6 +100,9 @@ impl Assembler {
         };
         self.value_from = bytes.len() - after.len();
         let mut body = self.after.open(self.index, &self.id, framing, at, out);
+        if let Body::Object(object) = &mut body {
+            object.start_at_name(self.at_name);
+        }
         // What followed the marker is the header's own text, so the events of this first piece
         // are taken owned; every later piece is the delta's and its fragments borrow it.
         let mut first = Events::new();
@@ -179,23 +115,18 @@ impl Assembler {
     }
 
     /// The region ended at the table's terminal: the message's closing terminal, the next call's
-    /// opener or the turn's end. A name with no marker after it is reported by the reason its
-    /// syntax names; JSON that never closed is finished as its reader finishes it; an empty
-    /// header leaves nothing.
+    /// opener or the turn's end.
     pub fn close(self, out: &mut Events) {
         let why = self.after.without_json();
         self.ended(why, out);
     }
 
-    /// The stream was cut: a name held without its marker comes back as
-    /// `Malformed { UnterminatedRegion }`, and JSON that never closed is finished as its reader
-    /// finishes it.
+    /// The stream was cut: a name held without its marker comes back as `Malformed {
+    /// UnterminatedRegion }`, and JSON that never closed is finished as its reader finishes it.
     pub fn finish(self, out: &mut Events) {
         self.ended(MalformedReason::UnterminatedRegion, out);
     }
 
-    /// No more bytes come: the header's bytes come back as `Malformed` for `why`, or the JSON
-    /// after the marker ends with what arrived.
     fn ended(self, why: MalformedReason, out: &mut Events) {
         match self.body {
             Some(body) => body.finish(out),
@@ -238,9 +169,18 @@ impl crate::engine::CallAssembler for Assembler {
         self.feed(text, out)
     }
 
-    /// The object's bytes alone: the header before the marker is the tool's name, no JSON.
+    fn start_at_name(&mut self) {
+        self.at_name = true;
+    }
+
     fn quote_value(&self, taken: usize, piece: &str, quoted: &mut crate::engine::Quoted) {
         quoted.advance(&piece[self.value_from.min(taken)..taken]);
+    }
+
+    /// Under [`After::Arguments`], a terminal inside one of the object's strings is that string's
+    /// text: it closes nothing and the engine feeds it on as the call's bytes.
+    fn closes(&mut self, _terminal: &str) -> bool {
+        !matches!(&self.body, Some(Body::Arguments(arguments)) if arguments.in_string())
     }
 
     /// The region's terminal (the message's close, the next call's opener) is the region's: the
@@ -263,13 +203,11 @@ mod tests {
         testing::{arguments, bytes},
     };
 
-    /// Inkling's marker between the name and the object, as its table spells it.
     const OBJECT_MARKER: &str = inkling::INVOKE_JSON;
     const OBJECT_CALL: &str = concat!(
         "get_weather<|content_invoke_tool_json|>",
         "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}"
     );
-    /// Mistral v13's marker between the name and the arguments, as its table spells it.
     const ARGUMENTS_MARKER: &str = mistral_v13::ARGS;
     const ARGUMENTS_CALL: &str = "get_weather[ARGS]{\"city\": \"Paris\", \"days\": [1, 2]}";
     const ARGUMENTS: &str = "{\"city\": \"Paris\", \"days\": [1, 2]}";
@@ -294,12 +232,10 @@ mod tests {
         (out.into_owned().drain(), taken)
     }
 
-    /// A call whose object follows the marker (the Inkling spelling).
     fn run_object(pieces: &[&str], cut: bool) -> (Vec<Event<'static>>, usize) {
         run(After::Object, OBJECT_MARKER, pieces, cut)
     }
 
-    /// A call whose arguments alone follow the marker (the Mistral spelling).
     fn run_arguments(pieces: &[&str], cut: bool) -> (Vec<Event<'static>>, usize) {
         run(After::Arguments, ARGUMENTS_MARKER, pieces, cut)
     }
@@ -312,8 +248,6 @@ mod tests {
 
     #[test]
     fn an_object_without_its_arguments_member_is_a_call_with_an_empty_object() {
-        // The object's assembler says `{}` for a call whose object lacks the member, here `args`,
-        // whole and byte by byte.
         let call = "get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\"}";
         for (events, taken) in [
             run_object(&[call], false),
@@ -363,7 +297,7 @@ mod tests {
         assert_eq!(arguments(&events), ARGUMENTS);
         assert!(matches!(
             events.last(),
-            Some(Event::ToolCallEnd { index: 0, source }) if source.text.is_empty()
+            Some(Event::ToolCallEnd { index: 0, source, .. }) if source.text.is_empty()
         ));
     }
 
@@ -408,16 +342,14 @@ mod tests {
 
     #[test]
     fn a_long_header_fed_a_byte_at_a_time_reads_as_it_does_whole() {
-        // The search for the marker covers the new bytes and the marker's length before them, so
-        // a long name costs each piece its own length; the result is the same as fed whole, the
-        // marker found whether it arrives in one piece or split anywhere.
+        // The marker search covers the new bytes and the marker's length before them, so a long
+        // name costs each piece its own length; the marker is found however it is split.
         let name = "n".repeat(4_000);
         let call = format!("{name}{OBJECT_MARKER}{{\"name\":\"n\",\"args\":{{}}}}");
         let (whole, taken_whole) = run_object(&[&call], false);
         let (one_at_a_time, taken) = run_object(&per_char(&call), false);
         assert_eq!(bytes(&one_at_a_time), bytes(&whole));
         assert_eq!(taken, taken_whole);
-        // A multibyte name with the marker split in two: the search never lands inside a character.
         let call = format!("héé{OBJECT_MARKER}{{\"name\":\"h\",\"args\":{{}}}}");
         let split = 3 + OBJECT_MARKER.len() / 2;
         let (events, _) = run_object(&[&call[..split], &call[split..]], false);
@@ -515,5 +447,27 @@ mod tests {
         assert_eq!(bytes(&events), cut);
         assert_eq!(arguments(&events), "{\"city\": \"Par");
         assert!(matches!(events.last(), Some(Event::ToolCallEnd { .. })));
+    }
+
+    #[test]
+    fn the_object_behind_a_marker_starts_at_its_name_under_an_engine_that_starts_calls_there() {
+        use crate::engine::CallAssembler;
+        let started = |at_name: bool| {
+            let mut assembler = Assembler::new(0, "call_0", "<call>", After::Object);
+            if at_name {
+                CallAssembler::start_at_name(&mut assembler);
+            }
+            let mut out = Events::new();
+            let piece = "<call>{\"name\": \"get_weather\"";
+            assembler.feed(piece, &mut out);
+            out.as_slice().iter().any(
+                |event| matches!(event, Event::ToolCallStart { name, .. } if name == "get_weather"),
+            )
+        };
+        assert!(started(true), "the name is whole");
+        assert!(
+            !started(false),
+            "by default the start waits for the arguments"
+        );
     }
 }

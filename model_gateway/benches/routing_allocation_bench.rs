@@ -81,12 +81,24 @@ fn extract_text_for_routing_old(req: &ResponsesRequest) -> String {
                 ResponseInputOutputItem::ItemReference { .. } => None,
                 ResponseInputOutputItem::ApplyPatchCall { .. }
                 | ResponseInputOutputItem::ApplyPatchCallOutput { .. } => None,
-                // T5 schema-only: forced-cascade arm, no behavior.
                 ResponseInputOutputItem::LocalShellCall { .. }
                 | ResponseInputOutputItem::LocalShellCallOutput { .. } => None,
-                // T11 schema-only: forced-cascade arm, no behavior.
+                ResponseInputOutputItem::AdditionalTools { .. } => None,
+                ResponseInputOutputItem::AgentMessage { content, .. } => {
+                    let texts: Vec<&str> = content.iter().filter_map(|p| p.text()).collect();
+                    if texts.is_empty() {
+                        None
+                    } else {
+                        Some(texts.join(" "))
+                    }
+                }
                 ResponseInputOutputItem::McpCall { .. }
-                | ResponseInputOutputItem::McpListTools { .. } => None,
+                | ResponseInputOutputItem::McpListTools { .. }
+                | ResponseInputOutputItem::ToolSearchCall { .. }
+                | ResponseInputOutputItem::ToolSearchOutput { .. }
+                | ResponseInputOutputItem::WebSearchCall { .. }
+                | ResponseInputOutputItem::Program { .. }
+                | ResponseInputOutputItem::ProgramOutput { .. } => None,
             })
             .collect::<Vec<String>>()
             .join(" "),
@@ -100,7 +112,6 @@ fn extract_text_for_routing_new(req: &ResponsesRequest) -> String {
 fn create_bench_request() -> ResponsesRequest {
     let mut items = Vec::new();
 
-    // Create 10 message items, each with 10 inner text chunks
     for i in 0..10 {
         let mut content = Vec::new();
         for j in 0..10 {

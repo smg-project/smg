@@ -1,0 +1,28 @@
+shows: A binding on one priority band takes that band's requests alone; the bands above and below it fall to the next binding.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2, 4 and 8: a range that took a band beside 100 would move
+  # a total.
+  - send: { as: interactive, count: 1, headers: { x-smg-priority: interactive } }
+  - send: { as: system, count: 2, headers: { x-smg-priority: system } }
+  - send: { as: bare, count: 4 }
+  - send: { as: bulk, count: 8, headers: { x-smg-priority: bulk } }
+
+expect:
+  - answers: { of: interactive, status: 200 }
+  - answers: { of: system, status: 200 }
+  - answers: { of: bare, status: 200 }
+  - answers: { of: bulk, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: interactive }
+      is: 1
+  # 2 + 4 + 8: the bands 200, 0 and -100.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 14
+  - received: { a: 15 }

@@ -1,0 +1,17 @@
+# A round-robin profile; the sessions rule pins a key to its first worker
+# and forgets a key idle for a second at its next sweep, one a second.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    ttl_s: 1
+    sweep_s: 1
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky

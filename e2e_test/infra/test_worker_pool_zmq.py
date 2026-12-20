@@ -104,7 +104,7 @@ def test_worker_configuration_changes_evict_pair(pool, change):
     [
         ("policy", "cache_aware"),
         ("timeout", 900),
-        ("extra_args", ["--tool-call-parser", "llama"]),
+        ("extra_args", ["--tool-call-parser", "json"]),
         ("log_level", "debug"),
         ("log_dir", "/gateway-logs"),
     ],

@@ -1,18 +1,3 @@
-//! The event-driven KV index behind cache-aware routing: the chain index
-//! ([`ShardedChainIndex`], one shard here: chains stored as runs), behind the
-//! one surface the monitor and the policy use.
-//!
-//! The index is fed the engines' events and answers one question: how many
-//! leading blocks of a request each worker holds. Every write-path method
-//! takes a caller-owned per-worker reverse map ([`WorkerBlocks`]), created
-//! the first time the worker stores a block. The monitor and the policy see
-//! only [`KvIndex`] and [`WorkerBlocks`].
-//!
-//! Under `cfg(test)` a second variant wraps the crate's single-threaded
-//! [`ReferenceIndexer`](kv_index::ReferenceIndexer), so the exactness tests
-//! feed the production apply path to both and compare answers. Nothing
-//! selects it at runtime: the gateway builds chain indexes only.
-
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use kv_index::{
@@ -20,42 +5,26 @@ use kv_index::{
     GroupViews, OverlapScores, SequenceHash, ShardedChainIndex, StoredBlock, WorkerGroups,
     WorkerIdExhausted,
 };
+use smg_grand_central::engine::{overlap, CacheIndex};
 use smg_worker::kv_events::apply::{BlockIndex, HeldBlocks};
 
-/// Workers one chain index interns at once: the index's own ceiling per shard.
-/// Ids are handed back when a worker is removed, so this bounds the workers
-/// of one model that stream events at the same time, not the churn over a
-/// lifetime. Coverage costs one bit per worker per run, rounded up to 64,
-/// and the lookup ANDs that many words per run on the matched path.
+/// The index's own per-shard ceiling; ids are handed back when a worker is removed, so this bounds
+/// workers streaming at once, not lifetime churn.
 const CHAIN_INDEX_MAX_WORKERS: usize = 1024;
 
-/// Shards of the chain index: one. The sharded type keeps one chain index per
-/// shard and merges lookups across them, so that a gateway whose runtime
-/// spans both sockets can later place each worker's index on the socket its
-/// event lane runs on; until that placement exists, one shard is the plain
-/// chain index with the same ids.
+/// With one shard the sharded type is the plain chain index, with the same ids.
 const CHAIN_INDEX_SHARDS: usize = 1;
 
-/// The gateway's KV index: one per model, shared by the model's workers'
-/// event subscriptions (writers) and the cache-aware policy (readers).
+/// The gateway's KV index: one per model, written by the workers' event subscriptions and read by
+/// the cache-aware policy.
 pub enum KvIndex {
-    /// The chain index: chains as runs with per-run worker coverage;
-    /// lock-free, store-free lookups.
     Chain(ChainBackend),
-    /// The single-threaded reference the chain index is checked against.
     #[cfg(test)]
     Reference(reference::ReferenceBackend),
 }
 
-/// The chain index with what the gateway keeps beside it. Every call the
-/// gateway makes into the chain index goes through this type: a plain
-/// `ChainIndex` and the sharded one share their call surface, so the payload
-/// is the sharded type at one shard, and a per-socket placement later is a
-/// matter of which shard a worker is interned into.
 pub struct ChainBackend {
     index: ShardedChainIndex,
-    /// The cache groups of the model's hybrid workers beside the index
-    /// ([`kv_index::groups`]): empty, and never touched, on a plain fleet.
     groups: GroupViews,
 }
 
@@ -130,9 +99,9 @@ impl ChainBackend {
     }
 }
 
-/// One worker's share of a [`KvIndex`]: the per-worker reverse map the index
-/// needs, created the first time the worker stores a block. A worker's state
-/// only ever meets the one index its subscription writes to.
+/// One worker's share of a [`KvIndex`]: the per-worker reverse map, created the first time
+/// the worker stores a block. It is only ever used with the one index its subscription
+/// writes to.
 #[derive(Default)]
 pub struct WorkerBlocks {
     chain: Option<ChainBlockMap>,
@@ -141,7 +110,6 @@ pub struct WorkerBlocks {
 }
 
 impl WorkerBlocks {
-    /// Whether the worker holds the block the engine named `seq_hash`.
     pub fn contains_key(&self, seq_hash: SequenceHash) -> bool {
         if let Some(map) = &self.chain {
             return map.contains_key(seq_hash);
@@ -153,7 +121,6 @@ impl WorkerBlocks {
         false
     }
 
-    /// Blocks the worker holds.
     pub fn len(&self) -> usize {
         if let Some(map) = &self.chain {
             return map.len();
@@ -165,7 +132,6 @@ impl WorkerBlocks {
         0
     }
 
-    /// Whether the worker holds no block.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -188,7 +154,6 @@ impl WorkerBlocks {
 }
 
 impl KvIndex {
-    /// A chain index: what every model gets.
     pub fn chain() -> Self {
         Self::Chain(ChainBackend::new())
     }
@@ -198,7 +163,6 @@ impl KvIndex {
         Self::Reference(reference::ReferenceBackend::default())
     }
 
-    /// The variant's name, for logs.
     pub fn name(&self) -> &'static str {
         match self {
             Self::Chain(_) => "chain",
@@ -207,8 +171,6 @@ impl KvIndex {
         }
     }
 
-    /// Intern a worker name; the same name maps to the same id until the
-    /// worker is removed.
     pub fn intern_worker(&self, worker: &str) -> Result<u32, WorkerIdExhausted> {
         match self {
             Self::Chain(chain) => chain.intern_worker(worker),
@@ -217,7 +179,6 @@ impl KvIndex {
         }
     }
 
-    /// The id a worker name was interned to, if it is interned now.
     pub fn worker_id(&self, worker: &str) -> Option<u32> {
         match self {
             Self::Chain(chain) => chain.worker_id(worker),
@@ -241,7 +202,6 @@ impl KvIndex {
         }
     }
 
-    /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut WorkerBlocks) {
         match self {
             Self::Chain(chain) => chain.apply_removed(worker, hashes, held),
@@ -259,8 +219,6 @@ impl KvIndex {
         }
     }
 
-    /// Forget every block of `worker` and the worker itself, with its group
-    /// view; proportional to the worker's blocks, not to the index.
     pub fn remove_worker(&self, worker: u32, held: WorkerBlocks) {
         self.groups().remove(worker);
         match self {
@@ -270,9 +228,6 @@ impl KvIndex {
         }
     }
 
-    /// The non-main cache groups of the model's workers, by index id: written
-    /// by the workers' event streams, read by the decision through
-    /// [`Self::cap_by_groups`].
     #[inline]
     pub fn groups(&self) -> &GroupViews {
         match self {
@@ -282,13 +237,7 @@ impl KvIndex {
         }
     }
 
-    /// The engine's reuse rule over a hybrid worker's cache groups, applied
-    /// to the overlap the index scored: every holder with a group view has
-    /// its depth shrunk to what its sliding-window and state groups can serve
-    /// ([`kv_index::WorkerGroups::cap`]), and a holder shrunk to nothing
-    /// leaves the scores. Returns the holders it shrank, for the decision
-    /// trace. One atomic load on a fleet without such workers, one read of
-    /// the views table for every holder on a fleet with them.
+    /// A holder shrunk to nothing leaves the scores; returns the holders it shrank.
     pub fn cap_by_groups(
         &self,
         content_hashes: &[ContentHash],
@@ -325,8 +274,6 @@ impl KvIndex {
     }
 
     /// Score every worker by how many leading blocks of the request it holds.
-    /// With `early_exit`, report the workers holding the first block, each
-    /// scored 1. The request path's one call into the index.
     #[inline]
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
         match self {
@@ -336,7 +283,6 @@ impl KvIndex {
         }
     }
 
-    /// Blocks the index holds for `worker`: one counter read.
     pub fn worker_block_count(&self, worker: u32) -> usize {
         match self {
             Self::Chain(chain) => chain.worker_block_count(worker),
@@ -345,9 +291,7 @@ impl KvIndex {
         }
     }
 
-    /// Whether no worker holds a block. Read once per request before the
-    /// lookup, so it must stay cheap: the chain index reads its root's child
-    /// table under one seqlock.
+    /// Read once per request before the lookup, so it must stay cheap.
     #[inline]
     pub fn is_empty(&self) -> bool {
         match self {
@@ -357,8 +301,7 @@ impl KvIndex {
         }
     }
 
-    /// Blocks held across all workers (a block two workers hold counts
-    /// twice). Not for the request path: see [`is_empty`](Self::is_empty).
+    /// Not for the request path: see [`is_empty`](Self::is_empty).
     pub fn current_size(&self) -> usize {
         match self {
             Self::Chain(chain) => chain.current_size(),
@@ -367,7 +310,6 @@ impl KvIndex {
         }
     }
 
-    /// Distinct index entries: distinct blocks on a chain.
     pub fn entry_count(&self) -> usize {
         match self {
             Self::Chain(chain) => chain.entry_count(),
@@ -376,7 +318,6 @@ impl KvIndex {
         }
     }
 
-    /// The chain index's shape and memory counters; `None` for the reference.
     #[cfg_attr(
         not(test),
         expect(
@@ -392,8 +333,6 @@ impl KvIndex {
         }
     }
 
-    /// Every membership as `(worker, position, content hash, prefix hash)`:
-    /// a full walk, for the exactness tests only.
     #[doc(hidden)]
     pub fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
         match self {
@@ -460,290 +399,89 @@ impl fmt::Debug for KvIndex {
     }
 }
 
+// Grand Central's capped lookup reads the chain index's one shard, whose ids are the index's own.
+const _: () = assert!(CHAIN_INDEX_SHARDS == 1);
+
+impl CacheIndex for KvIndex {
+    fn worker_number(&self, address: &str) -> Option<u32> {
+        self.worker_id(address)
+    }
+
+    fn numbers_reused(&self) -> u64 {
+        match self {
+            Self::Chain(chain) => chain.index.shard(0).ids_reused(),
+            #[cfg(test)]
+            Self::Reference(_) => 0,
+        }
+    }
+
+    fn holds_a_block(&self) -> bool {
+        !self.is_empty()
+    }
+
+    fn worker_blocks(&self, number: u32) -> usize {
+        self.worker_block_count(number)
+    }
+
+    fn deepest_into(
+        &self,
+        block_hashes: &[u64],
+        block_size: u32,
+        within: &[u64],
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) {
+        match self {
+            Self::Chain(chain) => {
+                let (index, groups) = (chain.index.shard(0), &chain.groups);
+                overlap::deepest_within_groups(
+                    index,
+                    groups,
+                    block_hashes,
+                    block_size,
+                    within,
+                    cap,
+                    below,
+                    kept,
+                );
+            }
+            #[cfg(test)]
+            Self::Reference(reference) => {
+                let contents: Vec<ContentHash> =
+                    block_hashes.iter().map(|&hash| ContentHash(hash)).collect();
+                let scores = self.find_matches(&contents, false).scores;
+                overlap::deepest_of_within_groups(
+                    scores,
+                    &reference.groups,
+                    block_hashes,
+                    block_size,
+                    within,
+                    cap,
+                    below,
+                    kept,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
+#[path = "../../../tests/unit/policies/kv_index/index_backend/apply_tests.rs"]
 mod apply_tests;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/policies/kv_index/index_backend/exactness.rs"]
 mod exactness;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/policies/kv_index/index_backend/mock_streams.rs"]
 mod mock_streams;
 
 #[cfg(test)]
-mod reference {
-    //! The reference indexer behind the [`KvIndex`](super::KvIndex) surface:
-    //! interning and the per-worker membership set the chain index keeps in
-    //! its map, over `kv_index`'s single-threaded model.
-
-    use std::collections::{BTreeSet, HashMap, HashSet};
-
-    use kv_index::{
-        ApplyError, ContentHash, OverlapScores, ReferenceIndexer, SequenceHash, StoredBlock,
-    };
-    use parking_lot::Mutex;
-
-    use super::{GroupViews, WorkerBlocks};
-
-    /// The engine hashes a worker holds, mirrored from the reference so the
-    /// monitor's copy counting sees the same `contains_key` answers.
-    #[derive(Default)]
-    pub struct ReferenceBlocks(HashSet<SequenceHash>);
-
-    impl ReferenceBlocks {
-        pub fn hashes(&self) -> Vec<SequenceHash> {
-            self.0.iter().copied().collect()
-        }
-
-        pub fn contains(&self, seq_hash: SequenceHash) -> bool {
-            self.0.contains(&seq_hash)
-        }
-
-        pub fn len(&self) -> usize {
-            self.0.len()
-        }
-    }
-
-    #[derive(Default)]
-    struct Inner {
-        index: ReferenceIndexer,
-        names: HashMap<String, u32>,
-        next: u32,
-    }
-
-    #[derive(Default)]
-    pub struct ReferenceBackend {
-        inner: Mutex<Inner>,
-        pub groups: GroupViews,
-    }
-
-    impl ReferenceBackend {
-        pub fn intern_worker(&self, worker: &str) -> u32 {
-            let mut inner = self.inner.lock();
-            if let Some(&id) = inner.names.get(worker) {
-                return id;
-            }
-            let id = inner.next;
-            inner.next += 1;
-            inner.names.insert(worker.to_string(), id);
-            id
-        }
-
-        pub fn worker_id(&self, worker: &str) -> Option<u32> {
-            self.inner.lock().names.get(worker).copied()
-        }
-
-        pub fn apply_stored(
-            &self,
-            worker: u32,
-            blocks: &[StoredBlock],
-            parent: Option<SequenceHash>,
-            held: &mut WorkerBlocks,
-        ) -> Result<(), ApplyError> {
-            self.inner
-                .lock()
-                .index
-                .apply_stored(worker, blocks, parent)?;
-            let mirror = held.reference.get_or_insert_with(ReferenceBlocks::default);
-            mirror.0.extend(blocks.iter().map(|block| block.seq_hash));
-            Ok(())
-        }
-
-        pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut WorkerBlocks) {
-            self.inner.lock().index.apply_removed(worker, hashes);
-            if let Some(mirror) = held.reference.as_mut() {
-                for hash in hashes {
-                    mirror.0.remove(hash);
-                }
-            }
-        }
-
-        pub fn apply_cleared(&self, worker: u32, held: &mut WorkerBlocks) {
-            self.inner.lock().index.apply_cleared(worker);
-            held.reference = None;
-        }
-
-        pub fn remove_worker(&self, worker: u32) {
-            let mut inner = self.inner.lock();
-            inner.index.remove_worker(worker);
-            inner.names.retain(|_, id| *id != worker);
-        }
-
-        pub fn find_matches(
-            &self,
-            content_hashes: &[ContentHash],
-            early_exit: bool,
-        ) -> OverlapScores {
-            let inner = self.inner.lock();
-            let scored = if early_exit {
-                inner
-                    .index
-                    .find_matches(&content_hashes[..content_hashes.len().min(1)])
-            } else {
-                inner.index.find_matches(content_hashes)
-            };
-            let mut out = OverlapScores::default();
-            for (worker, score) in scored {
-                out.scores.insert(worker, score);
-            }
-            out
-        }
-
-        pub fn worker_block_count(&self, worker: u32) -> usize {
-            self.inner.lock().index.worker_block_count(worker)
-        }
-
-        pub fn is_empty(&self) -> bool {
-            self.inner.lock().index.blocks().is_empty()
-        }
-
-        pub fn current_size(&self) -> usize {
-            self.inner.lock().index.blocks().len()
-        }
-
-        pub fn entry_count(&self) -> usize {
-            let inner = self.inner.lock();
-            inner
-                .index
-                .blocks()
-                .into_iter()
-                .map(|(_, position, content, prefix)| (position, content, prefix))
-                .collect::<BTreeSet<_>>()
-                .len()
-        }
-
-        pub fn blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
-            self.inner.lock().index.blocks()
-        }
-    }
-}
+#[path = "../../../tests/unit/policies/kv_index/index_backend/reference.rs"]
+mod reference;
 
 #[cfg(test)]
-mod tests {
-    use kv_index::compute_content_hash;
-
-    use super::*;
-
-    fn chain(contents: &[&[u32]]) -> Vec<StoredBlock> {
-        let hashes: Vec<ContentHash> = contents.iter().map(|c| compute_content_hash(c)).collect();
-        hashes
-            .iter()
-            .zip(request_prefix_hashes(&hashes))
-            .map(|(&content_hash, seq_hash)| StoredBlock {
-                seq_hash,
-                content_hash,
-            })
-            .collect()
-    }
-
-    fn backends() -> Vec<KvIndex> {
-        vec![KvIndex::chain(), KvIndex::reference()]
-    }
-
-    #[test]
-    fn every_backend_scores_stores_removals_and_clears_the_same_way() {
-        let blocks = chain(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]]);
-        let request: Vec<ContentHash> = blocks.iter().map(|b| b.content_hash).collect();
-        for index in backends() {
-            let name = index.name();
-            assert!(index.is_empty(), "{name}: empty at start");
-            let w1 = index.intern_worker("grpc://w1").unwrap();
-            let w2 = index.intern_worker("grpc://w2").unwrap();
-            assert_eq!(index.worker_id("grpc://w2"), Some(w2), "{name}");
-            let mut held1 = WorkerBlocks::default();
-            let mut held2 = WorkerBlocks::default();
-            index.apply_stored(w1, &blocks, None, &mut held1).unwrap();
-            index
-                .apply_stored(w2, &blocks[..2], None, &mut held2)
-                .unwrap();
-            assert!(!index.is_empty(), "{name}: not empty after stores");
-            assert!(held1.contains_key(blocks[2].seq_hash), "{name}");
-            assert!(!held2.contains_key(blocks[2].seq_hash), "{name}");
-            assert_eq!(held1.len(), 3, "{name}");
-            assert_eq!(index.worker_block_count(w1), 3, "{name}");
-            assert_eq!(index.worker_block_count(w2), 2, "{name}");
-            assert_eq!(index.current_size(), 5, "{name}");
-
-            let scores = index.find_matches(&request, false).scores;
-            assert_eq!(scores.get(&w1), Some(&3), "{name}: w1 holds the chain");
-            assert_eq!(scores.get(&w2), Some(&2), "{name}: w2 holds two blocks");
-            let early = index.find_matches(&request, true).scores;
-            assert_eq!(early.get(&w1), Some(&1), "{name}: early exit scores 1");
-            assert_eq!(early.get(&w2), Some(&1), "{name}: early exit scores 1");
-
-            // A middle removal ends w1's match at the hole; w2 is untouched.
-            index.apply_removed(w1, &[blocks[1].seq_hash], &mut held1);
-            let scores = index.find_matches(&request, false).scores;
-            assert_eq!(scores.get(&w1), Some(&1), "{name}: hole ends the match");
-            assert_eq!(scores.get(&w2), Some(&2), "{name}");
-            assert_eq!(index.worker_block_count(w1), 2, "{name}");
-
-            // A store after the parent heals the hole.
-            index
-                .apply_stored(w1, &blocks[1..2], Some(blocks[0].seq_hash), &mut held1)
-                .unwrap();
-            let scores = index.find_matches(&request, false).scores;
-            assert_eq!(scores.get(&w1), Some(&3), "{name}: healed");
-
-            // An unknown parent is reported, as the monitor's fallback expects.
-            assert!(
-                matches!(
-                    index.apply_stored(w2, &blocks[2..], Some(SequenceHash(0xdead)), &mut held2),
-                    Err(ApplyError::ParentBlockNotFound)
-                ),
-                "{name}"
-            );
-            let mut fresh = WorkerBlocks::default();
-            let w3 = index.intern_worker("grpc://w3").unwrap();
-            assert!(
-                matches!(
-                    index.apply_stored(w3, &blocks[1..], Some(blocks[0].seq_hash), &mut fresh),
-                    Err(ApplyError::WorkerNotTracked)
-                ),
-                "{name}"
-            );
-
-            index.apply_cleared(w1, &mut held1);
-            assert!(held1.is_empty(), "{name}: cleared state is empty");
-            assert_eq!(index.worker_block_count(w1), 0, "{name}");
-            assert!(
-                !index.find_matches(&request, false).scores.contains_key(&w1),
-                "{name}: cleared worker scores nothing"
-            );
-            index.remove_worker(w2, held2);
-            assert_eq!(index.worker_block_count(w2), 0, "{name}");
-            assert!(index.is_empty(), "{name}: empty again");
-            assert_eq!(index.current_size(), 0, "{name}");
-            assert!(index.debug_blocks().is_empty(), "{name}");
-        }
-    }
-
-    #[test]
-    fn the_chain_index_hands_back_removed_worker_ids_and_knows_when_it_is_empty() {
-        let index = KvIndex::chain();
-        let first = index.intern_worker("grpc://a").unwrap();
-        let mut held = WorkerBlocks::default();
-        let blocks = chain(&[&[1, 2, 3, 4]]);
-        index.apply_stored(first, &blocks, None, &mut held).unwrap();
-        index.remove_worker(first, held);
-        assert_eq!(index.worker_id("grpc://a"), None);
-        assert!(index.is_empty());
-        // The freed id is reused; the emptiness check still covers it.
-        let again = index.intern_worker("grpc://b").unwrap();
-        assert_eq!(again, first);
-        let mut held = WorkerBlocks::default();
-        index.apply_stored(again, &blocks, None, &mut held).unwrap();
-        assert!(!index.is_empty());
-        assert_eq!(index.chain_stats().map(|s| s.blocks_live), Some(1));
-    }
-
-    #[test]
-    fn the_index_names_itself() {
-        assert_eq!(KvIndex::chain().name(), "chain");
-        assert!(KvIndex::chain().chain_stats().is_some());
-        assert!(KvIndex::reference().chain_stats().is_none());
-        assert_eq!(
-            format!("{:?}", KvIndex::chain()),
-            "KvIndex { kind: \"chain\", blocks: 0 }"
-        );
-    }
-}
+#[path = "../../../tests/unit/policies/kv_index/index_backend/tests.rs"]
+mod tests;

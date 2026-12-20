@@ -1,0 +1,50 @@
+shows: A tenant over its own budget is refused by that budget while the shared one has room, and another tenant is still served.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  - send: { as: first, count: 3, headers: { x-smg-tenant-id: first } }
+  - send: { as: second, count: 2, headers: { x-smg-tenant-id: second } }
+
+expect:
+  # The shared budget has spent 2 of 5 when the third request of
+  # `first` meets its tenant's 2.
+  - answers:
+      of: first
+      status: { 200: 2, 429: 1 }
+  - answers:
+      of: first
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        # Two a minute frees one request each 30 seconds; the shared
+        # budget would say 12 at the most.
+        retry-after: { min: 25, max: 30 }
+  - answers:
+      of: second
+      status: 200
+      worker: { a: 2 }
+  - received: { a: 4 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, rate_limit: "0", result: refused, amount: requests }
+      is: 1
+  # The refused request charges no limit: the shared one passed four.
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, rate_limit: "1", result: passed }
+      is: 4
+  - metric:
+      name: smg_policy_admission_rate_limit_counters
+      labels: { admission: rpm, rate_limit: "0" }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_counters
+      labels: { admission: rpm, rate_limit: "1" }
+      is: 1

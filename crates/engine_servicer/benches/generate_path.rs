@@ -54,7 +54,8 @@ use engine_servicer::{
 use engine_zmq_client::{
     codec::{decode_msgpack, encode_msgpack},
     mock_engine::{
-        connect_to_frontend, default_ready_response, EngineInbound, MockEngine, MockEngineInput,
+        connect_to_frontend, default_ready_response, sglang_ready_response, EngineInbound,
+        MockEngine, MockEngineInput,
     },
     protocol::{
         handshake::EngineCoreReadyResponse,
@@ -97,8 +98,6 @@ enum Wire {
 }
 
 impl Wire {
-    /// `GENERATE_PATH_WIRE`, vllm by default; an unknown name fails the run
-    /// by name, as every misconfigured piece of this bed does.
     fn from_env() -> Self {
         match std::env::var("GENERATE_PATH_WIRE").as_deref() {
             Err(_) | Ok("vllm") => Self::Vllm,
@@ -122,7 +121,8 @@ impl Wire {
 
     /// The handshake the mock engine answers with: the shim of the
     /// TensorRT-LLM wire declares the field order of the two structs it
-    /// decodes, the others take the default.
+    /// decodes, the SGLang plugin reports its release, the others take the
+    /// default.
     fn ready_response(self) -> EngineCoreReadyResponse {
         match self {
             Self::Trtllm => {
@@ -139,7 +139,13 @@ impl Wire {
                     ..default_ready_response()
                 }
             }
-            _ => default_ready_response(),
+            Self::Sglang => sglang_ready_response(),
+            // A release before the stop-id cap: the shell's `VLLM_MAX_STOP_TOKEN_IDS` is not read.
+            Self::Vllm => EngineCoreReadyResponse {
+                vllm_version: "0.33.0".to_string(),
+                ..default_ready_response()
+            },
+            Self::TokenSpeed => default_ready_response(),
         }
     }
 }
@@ -236,8 +242,6 @@ async fn answer_adds(wire: Wire, engine: MockEngine, tokens: u32) {
     }
 }
 
-/// The request id of the next add on a msgpack wire (`None` on anything
-/// else: an abort, or a frame of another kind).
 async fn next_add_rid(wire: Wire, input: &mut MockEngineInput) -> Option<Option<String>> {
     let frames = input.recv_frames().await.ok()?;
     let type_frame = frames.first()?.as_ref();
@@ -354,7 +358,6 @@ fn step_frames(wire: Wire, running: &[(String, u32)], tokens: u32) -> Vec<Bytes>
     vec![Bytes::from(encoded.expect("a step encodes"))]
 }
 
-/// The wire's running servicer.
 enum Server {
     Vllm(VllmServicerServer),
     Sglang(SglangServicerServer),
@@ -369,6 +372,7 @@ impl Server {
         match wire {
             Wire::Vllm => Self::Vllm(
                 VllmServicerServer::start(VllmServicerConfig {
+                    parallel_config: Default::default(),
                     servicer,
                     model: VllmModelInfo {
                         model_path,
@@ -484,7 +488,6 @@ impl Server {
     }
 }
 
-/// The wire's gRPC client, driving one streamed request at a time.
 #[derive(Clone)]
 enum Client {
     Vllm(VllmEngineClient<Channel>),
@@ -503,8 +506,6 @@ impl Client {
         }
     }
 
-    /// One streamed request of `max_tokens` tokens under `request_id`, read
-    /// to its end; returns the tokens received in chunks.
     async fn request(&mut self, request_id: String, max_tokens: u32) -> u32 {
         let input_ids = vec![1, 2, 3];
         let mut tokens = 0;
@@ -682,9 +683,6 @@ impl Bed {
         }
     }
 
-    /// `streams` streamed requests at once, each read to its end; returns
-    /// the tokens received over all of them, every token every stream was
-    /// due: a step whose outputs did not all reach their streams fails here.
     async fn requests(&self, streams: u64) -> u32 {
         let first = self.sent.fetch_add(streams, Ordering::Relaxed) + 1;
         let received: u32 = join_all((first..first + streams).map(|id| self.request(id)))
@@ -699,8 +697,6 @@ impl Bed {
         received
     }
 
-    /// One streamed request under `id`, read to its end; returns the tokens
-    /// received.
     async fn request(&self, id: u64) -> u32 {
         self.client
             .clone()
@@ -723,18 +719,12 @@ impl Bed {
     }
 }
 
-/// The process's resident set in kB (`VmRSS` of `/proc/self/status`), where
-/// the platform has it.
 fn resident_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// The counter-based run: `GENERATE_PATH_REQUESTS` requests in a closed
-/// loop of rounds of the first `GENERATE_PATH_STREAMS` entry at once, the
-/// wall time, the scrape times and the resident set after the first thousand
-/// requests and at the end printed.
 fn counted_run(runtime: &tokio::runtime::Runtime, requests: u64) {
     let tokens = tokens_per_request();
     let metrics = metrics_on();
@@ -792,10 +782,8 @@ fn counted_run(runtime: &tokio::runtime::Runtime, requests: u64) {
     bed.server.stop(Duration::from_secs(5));
 }
 
-/// A panic anywhere in the bed ends the run with a non-zero exit. The mock
-/// engine answers from a detached task, where Tokio catches a panic and the
-/// client would keep waiting on a stream nobody answers; Cargo ignores
-/// `panic = "abort"` for a bench profile, so the hook does it.
+/// A panic hook exits non-zero because the mock engine answers from a detached task where Tokio
+/// catches panics, and Cargo ignores `panic = "abort"` for a bench profile.
 #[expect(
     clippy::disallowed_methods,
     reason = "a bench whose bed broke ends with a non-zero exit instead of hanging"

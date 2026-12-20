@@ -1,85 +1,74 @@
-//! Large per-request buffers kept between requests.
-//!
-//! An image request builds its pixels in a few buffers of megabytes: the
-//! decoded frame, the patch tensor, the tensor's wire encoding. Allocated
-//! zero-filled per request (`vec![0u8; n]`), each came back from the
-//! allocator as fresh pages (a zeroed allocation of that size is a new
-//! mapping, or pages the allocator had given back), so every request faulted
-//! them in page by page and the kernel zeroed each page right before the
-//! producer overwrote it: about 5,200 minor faults and 20 MB of page zeroing
-//! per 1024x768 request. The producers write every byte they ask for, so
-//! nothing in those buffers has to be zero: this pool keeps them. A producer
-//! takes a buffer of the length it needs and fills it; the buffer comes back
-//! when the request is done with it: the frame dropped
-//! ([`ImageFrame`](crate::types::ImageFrame) returns its pixels), the wire
-//! payload sent ([`recycled_bytes`]), the patches written in another dtype
-//! ([`EncoderInput::into_bytes_as`](crate::encoder_inputs::EncoderInput::into_bytes_as)).
-//!
-//! Geometry: a length between [`SMALLEST`] and [`LARGEST`] is served from the
-//! class of its next power of two (nine classes, 256 KiB to 64 MiB), so one
-//! class serves every length up to its size and the pages past the length
-//! are never touched; a length outside the range is allocated as before. The
-//! pool holds at most [`BOUND`] bytes of capacity in all, process-wide; a
-//! buffer offered beyond that is freed as before. Resident memory grows by
-//! at most the bytes requests wrote into the kept buffers, so by at most the
-//! bound: a 1024x768 request writes 2.4 MB into a 4 MiB-class frame and
-//! 18.9 MB into a 32 MiB-class `float32` wire, and the bound holds seven
-//! such pairs; at eight runtime threads the steady state is the in-flight
-//! count's worth of them.
-//!
-//! One pool for the process rather than one per thread: a buffer is taken on
-//! the thread that decodes or preprocesses and comes back from the thread
-//! that finishes the request, so a per-thread pool would never see its
-//! buffers again. The lock is held for one push or pop per buffer.
-//!
-//! In a debug build a buffer is handed out filled with [`SENTINEL`] rather
-//! than a previous request's bytes, so a producer that left a byte unwritten
-//! shows it in every test that compares its output with a reference.
+//! Process-wide pool of large per-request buffers; a producer that may leave a byte unwritten uses
+//! `take_zeroed`, as any other take may hand back a previous request's bytes.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    collections::TryReserveError,
+    convert::Infallible,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use bytes::Bytes;
 use image::DynamicImage;
 
-/// The shortest buffer the pool serves; a shorter one is allocated as before.
-/// The smallest image wire a processor emits per request, a single 336x336
-/// tile in bfloat16 (677,376 bytes), sits in the 1 MiB class above this floor.
+use crate::vision::scratch;
+
+/// The shortest buffer the pool serves from a class; a shorter one is allocated directly, except
+/// that `take_kept` and `take_kept_plain` round it up to this length.
 pub const SMALLEST: usize = 256 << 10;
-/// The longest buffer the pool serves; a longer one is allocated as before.
-pub const LARGEST: usize = 64 << 20;
-/// The capacity the pool holds in all, the idle buffers of every class
-/// together.
+/// The longest buffer the pool serves; a longer one is allocated directly.
+pub const LARGEST: usize = 128 << 20;
+/// Most idle bytes the pool holds across the classes between the lowest and the top one, plus a
+/// waiting buffer beyond the top class.
 pub const BOUND: usize = 256 << 20;
-/// What a buffer holds when handed out in a debug build.
+/// Fills a plain take in a debug build instead of a previous request's bytes, so an unwritten byte
+/// shows in tests that compare with a reference; a cleared take reads zero in every build.
 pub const SENTINEL: u8 = 0xA5;
 
-/// One class per power of two from [`SMALLEST`] to [`LARGEST`].
 const CLASSES: usize = (LARGEST / SMALLEST).trailing_zeros() as usize + 1;
+const LOWEST_BOUND: usize = 64 << 20;
+// A buffer beyond the top class is longer than half of `BOUND`, so the bound
+// lets at most one of them wait.
+const _: () = assert!(2 * LARGEST >= BOUND);
 
-/// The idle buffers, by class.
+/// Upper bound on idle capacity in the process-wide byte pool and float shelf.
+pub const fn idle_capacity_bytes() -> usize {
+    LOWEST_BOUND + BOUND + LARGEST + scratch::SHELF_BOUND
+}
+
 pub(crate) struct BufferPool {
     inner: Mutex<Idle>,
 }
 
 struct Idle {
-    /// The idle buffers of each class, each with the class's capacity.
     classes: [Vec<Vec<u8>>; CLASSES],
-    /// The capacity of every idle buffer together.
+    aside: [Vec<Vec<u8>>; CLASSES],
     held: usize,
+    over: Option<Vec<u8>>,
+    out_over: usize,
 }
 
-/// The process's pool.
+impl Idle {
+    /// One buffer above the top class fewer out, by a return or a refused take. Where none is out
+    /// then, gives the waiting one for the caller to free once the lock is released.
+    fn back_over(&mut self) -> Option<Vec<u8>> {
+        self.out_over = self.out_over.saturating_sub(1);
+        if self.out_over > 0 {
+            return None;
+        }
+        let gone = self.over.take()?;
+        self.held -= gone.capacity();
+        Some(gone)
+    }
+}
+
 static POOL: BufferPool = BufferPool::new();
 
 #[cfg(test)]
 thread_local! {
-    /// The pool the seams use on this thread under [`with_pool`]: a test's
-    /// own instance, out of reach of the other tests' traffic.
     static TEST_POOL: std::cell::Cell<Option<&'static BufferPool>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// The pool the crate's seams use.
 fn shared() -> &'static BufferPool {
     #[cfg(test)]
     if let Some(pool) = TEST_POOL.with(std::cell::Cell::get) {
@@ -88,7 +77,6 @@ fn shared() -> &'static BufferPool {
     &POOL
 }
 
-/// Run `work` with every seam on this thread using `pool`.
 #[cfg(test)]
 pub(crate) fn with_pool<T>(pool: &'static BufferPool, work: impl FnOnce() -> T) -> T {
     TEST_POOL.with(|cell| cell.set(Some(pool)));
@@ -97,24 +85,40 @@ pub(crate) fn with_pool<T>(pool: &'static BufferPool, work: impl FnOnce() -> T) 
     result
 }
 
-/// The class capacity a length is served with: its next power of two, or
-/// `None` for a length outside the pooled range.
 fn class_capacity(len: usize) -> Option<usize> {
     (SMALLEST..=LARGEST)
         .contains(&len)
         .then(|| len.next_power_of_two())
 }
 
-/// The capacity a buffer of `len` bytes will retain.
+/// The capacity a buffer of `len` bytes will retain. A kept take under [`SMALLEST`] (`take_kept`,
+/// `take_kept_plain`) is the exception: it retains [`SMALLEST`], not the `len` this returns.
 pub fn allocation_capacity(len: usize) -> usize {
     class_capacity(len).unwrap_or(len)
 }
 
-/// The class of a buffer, by its capacity: `None` unless the capacity is a
-/// class's.
 fn class_index(capacity: usize) -> Option<usize> {
     (capacity.is_power_of_two() && (SMALLEST..=LARGEST).contains(&capacity))
         .then(|| (capacity / SMALLEST).trailing_zeros() as usize)
+}
+
+const fn own_count(index: usize) -> Option<usize> {
+    match index {
+        0 => Some(LOWEST_BOUND / SMALLEST),
+        _ if index + 1 == CLASSES => Some(1),
+        _ => None,
+    }
+}
+
+fn zeroed(len: usize) -> Result<Vec<u8>, TryReserveError> {
+    bytemuck::try_zeroed_vec(len).or_else(|()| {
+        // That refusal carries no value: the reserve asks again and gives
+        // the error, or the buffer after all.
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)?;
+        buf.resize(len, 0);
+        Ok(buf)
+    })
 }
 
 impl BufferPool {
@@ -122,7 +126,10 @@ impl BufferPool {
         Self {
             inner: Mutex::new(Idle {
                 classes: [const { Vec::new() }; CLASSES],
+                aside: [const { Vec::new() }; CLASSES],
                 held: 0,
+                over: None,
+                out_over: 0,
             }),
         }
     }
@@ -131,47 +138,152 @@ impl BufferPool {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A buffer of `len` bytes for a producer that writes every one of them.
-    /// Its bytes are a previous request's (the [`SENTINEL`] in a debug
-    /// build), zeros only when it is fresh or outside the pooled range.
+    /// Its bytes are a previous request's (the [`SENTINEL`] in a debug build), zeros only when it
+    /// is fresh or shorter than [`SMALLEST`].
     pub(crate) fn take(&self, len: usize) -> Vec<u8> {
-        let Some(capacity) = class_capacity(len) else {
-            return vec![0u8; len];
-        };
-        let index = (capacity / SMALLEST).trailing_zeros() as usize;
-        let kept = {
-            let mut idle = self.idle();
-            let kept = idle.classes[index].pop();
-            if kept.is_some() {
-                idle.held -= capacity;
-            }
-            kept
-        };
-        // A fresh buffer is a zeroed allocation of the whole class: the pages
-        // past `len` stay untouched, the ones below it are faulted in by the
-        // producer's first write, once in the buffer's life.
-        let mut buf = kept.unwrap_or_else(|| vec![0u8; capacity]);
-        buf.resize(len, 0);
-        #[cfg(debug_assertions)]
-        buf.fill(SENTINEL);
+        self.infallible(len, class_capacity(len), |capacity| vec![0u8; capacity])
+    }
+
+    pub(crate) fn take_kept(&self, len: usize) -> Vec<u8> {
+        let class = class_capacity(len.max(SMALLEST));
+        self.infallible(len, class, |capacity| vec![0u8; capacity])
+    }
+
+    /// A fresh buffer is allocated plain: asked zeroed, an allocator that clears a region it hands
+    /// out again by giving its pages back has the producer fault each of them in anew.
+    pub(crate) fn take_kept_plain(&self, len: usize) -> Vec<u8> {
+        let class = class_capacity(len.max(SMALLEST));
+        self.infallible(len, class, Vec::with_capacity)
+    }
+
+    fn infallible(
+        &self,
+        len: usize,
+        class: Option<usize>,
+        fresh: impl Fn(usize) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let Ok(buf) = self.sized(
+            len,
+            class,
+            |capacity| Ok::<_, Infallible>(fresh(capacity)),
+            |len| Ok(vec![0u8; len]),
+        );
         buf
     }
 
-    /// `buf` back for the next request: kept when it is a class's buffer and
-    /// the bound has room, freed as before otherwise. Any buffer may be
-    /// offered.
+    pub(crate) fn try_take(&self, len: usize) -> Result<Vec<u8>, TryReserveError> {
+        let reserved = |capacity| {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(capacity).map(|()| buf)
+        };
+        self.sized(len, class_capacity(len), reserved, zeroed)
+    }
+
+    pub(crate) fn take_zeroed(&self, len: usize) -> Vec<u8> {
+        let class = class_capacity(len);
+        let Some(mut buf) = self.kept_for(len, class) else {
+            let mut buf = vec![0u8; class.unwrap_or(len)];
+            buf.truncate(len);
+            return buf;
+        };
+        buf.clear();
+        buf.resize(len, 0);
+        buf
+    }
+
+    fn sized<E>(
+        &self,
+        len: usize,
+        class: Option<usize>,
+        fresh: impl Fn(usize) -> Result<Vec<u8>, E>,
+        outside: impl Fn(usize) -> Result<Vec<u8>, E>,
+    ) -> Result<Vec<u8>, E> {
+        let Some(capacity) = class else {
+            if len <= LARGEST {
+                return outside(len);
+            }
+            let buf = match self.take_over(len) {
+                Some(mut buf) => {
+                    buf.resize(len, 0);
+                    #[cfg(debug_assertions)]
+                    buf.fill(SENTINEL);
+                    buf
+                }
+                None => outside(len).inspect_err(|_| self.refused_over())?,
+            };
+            return Ok(buf);
+        };
+        let mut buf = match self.kept(capacity) {
+            Some(buf) => buf,
+            None => fresh(capacity)?,
+        };
+        buf.resize(len, 0);
+        #[cfg(debug_assertions)]
+        buf.fill(SENTINEL);
+        Ok(buf)
+    }
+
+    pub(crate) fn take_empty(&self, len: usize) -> Result<Vec<u8>, TryReserveError> {
+        let class = class_capacity(len);
+        let mut buf = self.kept_for(len, class).unwrap_or_default();
+        buf.clear();
+        if let Err(refused) = buf.try_reserve_exact(class.unwrap_or(len)) {
+            if len > LARGEST {
+                self.refused_over();
+            }
+            return Err(refused);
+        }
+        Ok(buf)
+    }
+
+    fn kept_for(&self, len: usize, class: Option<usize>) -> Option<Vec<u8>> {
+        match class {
+            Some(capacity) => self.kept(capacity),
+            None if len > LARGEST => self.take_over(len),
+            None => None,
+        }
+    }
+
+    fn kept(&self, capacity: usize) -> Option<Vec<u8>> {
+        let index = (capacity / SMALLEST).trailing_zeros() as usize;
+        let in_bound = own_count(index).is_none();
+        let mut idle = self.idle();
+        let mut kept = idle.classes[index].pop();
+        if kept.is_some() {
+            if in_bound {
+                idle.held -= capacity;
+            }
+        } else {
+            kept = idle.aside[index].pop();
+            if kept.is_some() && in_bound {
+                idle.held -= capacity;
+            }
+        }
+        kept
+    }
+
     pub(crate) fn recycle(&self, buf: Vec<u8>) {
         let capacity = buf.capacity();
         let Some(index) = class_index(capacity) else {
+            if capacity > LARGEST {
+                self.recycle_over(buf);
+            }
             return;
         };
-        // A buffer the bound turns away is freed after the lock is released.
+        // A buffer turned away is freed after the lock is released.
         let turned_away = {
             let mut idle = self.idle();
-            if idle.held + capacity > BOUND {
+            let own = own_count(index);
+            let full = match own {
+                Some(most) => idle.classes[index].len() + idle.aside[index].len() >= most,
+                None => idle.held + capacity > BOUND,
+            };
+            if full {
                 Some(buf)
             } else {
-                idle.held += capacity;
+                if own.is_none() {
+                    idle.held += capacity;
+                }
                 idle.classes[index].push(buf);
                 None
             }
@@ -179,26 +291,114 @@ impl BufferPool {
         drop(turned_away);
     }
 
-    /// The capacity held in all.
+    /// A take of `len` bytes above the top class, counted out under the same
+    /// lock that hands it the waiting buffer, when one waits that takes them.
+    fn take_over(&self, len: usize) -> Option<Vec<u8>> {
+        let mut idle = self.idle();
+        idle.out_over += 1;
+        let buf = idle.over.take_if(|buf| buf.capacity() >= len)?;
+        idle.held -= buf.capacity();
+        Some(buf)
+    }
+
+    fn refused_over(&self) {
+        let gone = self.idle().back_over();
+        drop(gone);
+    }
+
+    fn recycle_over(&self, buf: Vec<u8>) {
+        let capacity = buf.capacity();
+        let turned_away = {
+            let mut guard = self.idle();
+            let idle = &mut *guard;
+            let gone = idle.back_over();
+            if idle.out_over > 0 && idle.over.is_none() && idle.held + capacity <= BOUND {
+                idle.held += capacity;
+                idle.over = Some(buf);
+                (gone, None)
+            } else {
+                (gone, Some(buf))
+            }
+        };
+        drop(turned_away);
+    }
+
+    pub(crate) fn trim_if_quiet(&self) -> usize {
+        let stale = {
+            let mut idle = self.idle();
+            let Idle {
+                classes,
+                aside,
+                held,
+                over,
+                out_over,
+            } = &mut *idle;
+            let waiting = over.take();
+            let mut stale = Vec::with_capacity(
+                aside.iter().map(Vec::len).sum::<usize>() + usize::from(waiting.is_some()),
+            );
+            if let Some(buf) = waiting {
+                *held -= buf.capacity();
+                stale.push(buf);
+            }
+            // A buffer counted out that never comes back would keep the
+            // count above zero: it starts again here.
+            *out_over = 0;
+            for (index, (came_back, left)) in classes.iter_mut().zip(aside).enumerate() {
+                if own_count(index).is_none() {
+                    *held -= left.len() * (SMALLEST << index);
+                }
+                stale.append(left);
+                std::mem::swap(came_back, left);
+            }
+            stale
+        };
+        stale.iter().map(Vec::capacity).sum()
+    }
+
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        self.idle().held
+        let idle = self.idle();
+        idle.held + (idle.classes[0].len() + idle.aside[0].len()) * SMALLEST
     }
 }
 
-/// [`BufferPool::take`] on the process's pool.
 pub(crate) fn take(len: usize) -> Vec<u8> {
     shared().take(len)
 }
 
-/// A buffer back to the process's pool: kept for the next request of its
-/// class, or freed when it is outside the classes or the pool is at its bound.
+pub(crate) fn take_kept(len: usize) -> Vec<u8> {
+    shared().take_kept(len)
+}
+
+pub(crate) fn take_kept_plain(len: usize) -> Vec<u8> {
+    shared().take_kept_plain(len)
+}
+
+pub(crate) fn try_take(len: usize) -> Result<Vec<u8>, TryReserveError> {
+    shared().try_take(len)
+}
+
+pub(crate) fn take_zeroed(len: usize) -> Vec<u8> {
+    shared().take_zeroed(len)
+}
+
+pub(crate) fn take_empty(len: usize) -> Result<Vec<u8>, TryReserveError> {
+    shared().take_empty(len)
+}
+
+/// Returns a buffer to the process's pool, which keeps it for a later take of its class (beyond the
+/// top class, only while another such buffer is out) and frees it when it has no room.
 pub fn recycle(buf: Vec<u8>) {
     shared().recycle(buf);
 }
 
-/// The pixel buffer of `image` back to the pool: the eight-bit layouts own a
-/// byte vector, any other layout is freed as before.
+/// Frees the idle buffers the previous call set aside that no take needed since, and sets the idle
+/// ones aside; two calls in a row are read as a period apart, so call this from one place.
+pub fn trim_if_quiet() -> usize {
+    shared().trim_if_quiet() + scratch::trim_shelf_if_quiet()
+}
+
 pub(crate) fn recycle_image(image: DynamicImage) {
     match image {
         DynamicImage::ImageRgb8(pixels) => recycle(pixels.into_raw()),
@@ -209,12 +409,10 @@ pub(crate) fn recycle_image(image: DynamicImage) {
     }
 }
 
-/// `buf` as a payload: a `Bytes` over it whose buffer returns to the pool
-/// when the last reference drops (the request encoded and sent), where
-/// `Bytes::from(buf)` would free it. A buffer that is not a class's is
-/// wrapped as before.
+/// A buffer that is neither a class's nor beyond the top class is wrapped with `Bytes::from` and
+/// not returned to the pool.
 pub fn recycled_bytes(buf: Vec<u8>) -> Bytes {
-    if class_index(buf.capacity()).is_none() {
+    if class_index(buf.capacity()).is_none() && buf.capacity() <= LARGEST {
         return Bytes::from(buf);
     }
     Bytes::from_owner(Recycled {
@@ -223,7 +421,6 @@ pub fn recycled_bytes(buf: Vec<u8>) -> Bytes {
     })
 }
 
-/// A pooled buffer behind a [`Bytes`]: its drop is the buffer's return.
 struct Recycled {
     buf: Vec<u8>,
     pool: &'static BufferPool,
@@ -244,6 +441,12 @@ impl Drop for Recycled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_capacity_includes_the_cross_thread_float_shelf() {
+        let byte_pool = LOWEST_BOUND + BOUND + LARGEST;
+        assert_eq!(idle_capacity_bytes() - byte_pool, scratch::SHELF_BOUND);
+    }
 
     #[test]
     fn a_length_in_range_takes_its_class_and_one_outside_is_allocated_as_before() {
@@ -275,10 +478,17 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_buffer_that_cannot_be_reserved_is_an_error() {
+        let pool = BufferPool::new();
+        assert!(pool.take_empty(usize::MAX).is_err());
+        let outside = pool.take_empty(SMALLEST - 1).unwrap();
+        assert_eq!((outside.len(), outside.capacity()), (0, SMALLEST - 1));
+        let class = pool.take_empty(SMALLEST + 1).unwrap();
+        assert_eq!((class.len(), class.capacity()), (0, 2 * SMALLEST));
+    }
+
+    #[test]
     fn the_smallest_image_wire_is_served_from_the_pool() {
-        // A single 336x336 tile on the bfloat16 wire, the smallest image wire
-        // a processor emits per request; below the former 1 MiB floor it was
-        // allocated zero-filled on every request.
         let wire = 3 * 336 * 336 * 2;
         assert_eq!(class_capacity(wire), Some(1 << 20));
         let pool = BufferPool::new();
@@ -290,22 +500,47 @@ mod tests {
     }
 
     #[test]
+    fn a_buffer_between_64_and_128_mib_is_kept_and_handed_out_again() {
+        let len = (64 << 20) + 1;
+        let pool = BufferPool::new();
+        let first = pool.take(len);
+        let address = first.as_ptr();
+        assert_eq!(first.capacity(), 128 << 20);
+        pool.recycle(first);
+        let again = pool.take(len);
+        assert_eq!(again.as_ptr(), address);
+    }
+
+    #[test]
     fn a_recycled_buffer_serves_the_next_take_of_its_class_at_the_new_length() {
         let pool = BufferPool::new();
         let first = pool.take(3 * SMALLEST / 2);
         let address = first.as_ptr();
         pool.recycle(first);
         assert_eq!(pool.held(), 2 * SMALLEST);
-        // A longer length of the same class: the same buffer, resized.
         let second = pool.take(2 * SMALLEST - 7);
         assert_eq!(second.as_ptr(), address);
         assert_eq!(second.len(), 2 * SMALLEST - 7);
         assert_eq!(pool.held(), 0);
-        // Another class misses it.
         pool.recycle(second);
         let other = pool.take(SMALLEST);
         assert_ne!(other.as_ptr(), address);
         assert_eq!(pool.held(), 2 * SMALLEST);
+    }
+
+    #[test]
+    fn a_zeroed_take_clears_a_kept_buffer() {
+        let pool = BufferPool::new();
+        let mut buf = pool.take(2 * SMALLEST);
+        buf.fill(0x17);
+        let address = buf.as_ptr();
+        pool.recycle(buf);
+        let again = pool.take_zeroed(SMALLEST + 1);
+        assert_eq!(again.as_ptr(), address);
+        assert_eq!(again.len(), SMALLEST + 1);
+        assert!(again.iter().all(|&byte| byte == 0));
+        assert!(pool.take_zeroed(SMALLEST).iter().all(|&byte| byte == 0));
+        assert!(pool.take_zeroed(SMALLEST - 1).iter().all(|&byte| byte == 0));
     }
 
     #[test]
@@ -332,18 +567,286 @@ mod tests {
     }
 
     #[test]
+    fn a_buffer_beyond_the_top_class_is_kept_only_while_another_is_out() {
+        let pool = BufferPool::new();
+        let len = LARGEST + 1;
+        let first = pool.take(len);
+        let second = pool.take(len);
+        let at = first.as_ptr();
+        pool.recycle(first);
+        assert_eq!(pool.held(), len);
+        let again = pool.take(len);
+        assert_eq!((again.as_ptr(), again.len()), (at, len));
+        assert_eq!(pool.held(), 0);
+        pool.recycle(again);
+        assert_eq!(pool.held(), len);
+        pool.recycle(second);
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn buffers_beyond_the_top_class_stay_inside_the_bound_and_go_at_a_trim() {
+        let pool = BufferPool::new();
+        let len = LARGEST + 1;
+        let mut out: Vec<_> = (0..3).map(|_| pool.take(len)).collect();
+        pool.recycle(out.pop().expect("three are out"));
+        pool.recycle(out.pop().expect("two are out"));
+        assert_eq!(pool.held(), len);
+        assert_eq!(pool.trim_if_quiet(), len);
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn a_payload_beyond_the_top_class_comes_back_to_the_pool() {
+        static MINE: BufferPool = BufferPool::new();
+        with_pool(&MINE, || {
+            let len = LARGEST + 1;
+            let out = take(len);
+            drop(recycled_bytes(take(len)));
+            assert_eq!(MINE.held(), len);
+            recycle(out);
+            assert_eq!(MINE.held(), 0);
+        });
+    }
+
+    #[test]
+    fn empty_and_cleared_takes_beyond_the_top_class_count_and_take_a_waiting_buffer() {
+        let pool = BufferPool::new();
+        let len = LARGEST + 1;
+        let mut plain = pool.take(len);
+        plain[0] = 1;
+        let at = plain.as_ptr();
+        let empty = pool.take_empty(len).expect("the reservation holds");
+        pool.recycle(plain);
+        assert_eq!(pool.held(), len);
+        let zeroed = pool.take_zeroed(len);
+        assert_eq!((zeroed.as_ptr(), zeroed.len(), zeroed[0]), (at, len, 0));
+        assert_eq!(pool.held(), 0);
+        let (at, capacity) = (empty.as_ptr(), empty.capacity());
+        pool.recycle(empty);
+        assert_eq!(pool.held(), capacity);
+        let again = pool.take_empty(len).expect("the waiting buffer holds it");
+        assert_eq!((again.as_ptr(), again.len()), (at, 0));
+        assert_eq!(pool.held(), 0);
+        pool.recycle(again);
+        pool.recycle(zeroed);
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn a_count_left_by_a_buffer_that_never_comes_back_ends_at_the_next_trim() {
+        let pool = BufferPool::new();
+        let len = LARGEST + 1;
+        let lost = pool.take(len);
+        let back = pool.take(len);
+        drop(lost);
+        pool.recycle(back);
+        assert_eq!(pool.held(), len);
+        assert_eq!(pool.trim_if_quiet(), len);
+        pool.recycle(pool.take(len));
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn a_refused_take_beyond_the_top_class_is_counted_back_like_a_return() {
+        let pool = BufferPool::new();
+        let len = LARGEST + 1;
+        let out = pool.take(len);
+        assert!(pool.try_take(usize::MAX).is_err());
+        assert!(pool.take_empty(usize::MAX).is_err());
+        pool.recycle(out);
+        assert_eq!(pool.held(), 0);
+        let out = pool.take(len);
+        assert_eq!(pool.take_over(len), None);
+        pool.recycle(out);
+        assert_eq!(pool.held(), len);
+        pool.refused_over();
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn a_length_no_allocation_can_hold_is_refused() {
+        let pool = BufferPool::new();
+        assert!(pool.try_take(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn a_fresh_fallible_take_holds_its_class_and_serves_the_next_take() {
+        let pool = BufferPool::new();
+        let mut fresh = pool.try_take(SMALLEST + 1).unwrap();
+        assert_eq!(
+            (fresh.len(), fresh.capacity()),
+            (SMALLEST + 1, 2 * SMALLEST)
+        );
+        fresh.fill(0x17);
+        let address = fresh.as_ptr();
+        pool.recycle(fresh);
+        assert_eq!(pool.held(), 2 * SMALLEST);
+        let kept = pool.try_take(2 * SMALLEST).unwrap();
+        assert_eq!((kept.as_ptr(), kept.len()), (address, 2 * SMALLEST));
+        if !cfg!(debug_assertions) {
+            assert!(kept[..=SMALLEST].iter().all(|&byte| byte == 0x17));
+        }
+        let outside = pool.try_take(SMALLEST - 1).unwrap();
+        assert_eq!(
+            (outside.len(), outside.capacity()),
+            (SMALLEST - 1, SMALLEST - 1)
+        );
+        assert!(outside.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
     fn the_bound_turns_a_buffer_away() {
         let pool = BufferPool::new();
-        for _ in 0..BOUND / LARGEST {
-            pool.recycle(Vec::with_capacity(LARGEST));
+        let class = LARGEST / 2;
+        let short = 2 * SMALLEST;
+        for _ in 0..BOUND / class {
+            pool.recycle(Vec::with_capacity(class));
         }
         assert_eq!(pool.held(), BOUND);
-        pool.recycle(Vec::with_capacity(SMALLEST));
+        pool.recycle(Vec::with_capacity(short));
         assert_eq!(pool.held(), BOUND);
-        drop(pool.take(LARGEST));
-        assert_eq!(pool.held(), BOUND - LARGEST);
+        drop(pool.take(class));
+        assert_eq!(pool.held(), BOUND - class);
+        pool.recycle(Vec::with_capacity(short));
+        assert_eq!(pool.held(), BOUND - class + short);
+    }
+
+    #[test]
+    fn the_top_class_keeps_one_idle_buffer_outside_the_bound() {
+        let pool = BufferPool::new();
+        pool.recycle(Vec::with_capacity(LARGEST));
+        pool.recycle(Vec::with_capacity(LARGEST));
+        assert_eq!(pool.idle().classes[CLASSES - 1].len(), 1);
+        let short = 2 * SMALLEST;
+        for _ in 0..BOUND / short {
+            pool.recycle(Vec::with_capacity(short));
+        }
+        assert_eq!(pool.idle().classes[1].len(), BOUND / short);
+    }
+
+    #[test]
+    fn the_lowest_class_keeps_its_own_count_of_idle_buffers() {
+        let pool = BufferPool::new();
+        let most = LOWEST_BOUND / SMALLEST;
+        for _ in 0..=most {
+            pool.recycle(Vec::with_capacity(SMALLEST));
+        }
+        assert_eq!(pool.idle().classes[0].len(), most);
+        assert_eq!(pool.held(), LOWEST_BOUND);
+        assert_eq!(pool.trim_if_quiet(), 0);
         pool.recycle(Vec::with_capacity(SMALLEST));
-        assert_eq!(pool.held(), BOUND - LARGEST + SMALLEST);
+        assert!(pool.idle().classes[0].is_empty(), "set aside, they count");
+        drop(pool.take(SMALLEST));
+        pool.recycle(Vec::with_capacity(SMALLEST));
+        assert_eq!(pool.idle().classes[0].len(), 1);
+        assert_eq!(pool.held(), LOWEST_BOUND);
+        assert_eq!(pool.trim_if_quiet(), LOWEST_BOUND - SMALLEST);
+        assert_eq!(pool.held(), SMALLEST);
+    }
+
+    #[test]
+    fn a_longer_buffer_is_kept_while_the_lowest_class_is_full() {
+        let pool = BufferPool::new();
+        let most = LOWEST_BOUND / SMALLEST;
+        for _ in 0..most {
+            pool.recycle(Vec::with_capacity(SMALLEST));
+        }
+        let class = LARGEST / 2;
+        for _ in 0..BOUND / class {
+            pool.recycle(Vec::with_capacity(class));
+        }
+        assert_eq!(pool.idle().classes[CLASSES - 2].len(), BOUND / class);
+        assert_eq!(pool.held(), BOUND + LOWEST_BOUND);
+        pool.recycle(Vec::with_capacity(class));
+        pool.recycle(Vec::with_capacity(SMALLEST));
+        assert_eq!(pool.held(), BOUND + LOWEST_BOUND);
+        let reverse = BufferPool::new();
+        for _ in 0..BOUND / class {
+            reverse.recycle(Vec::with_capacity(class));
+        }
+        for _ in 0..most {
+            reverse.recycle(Vec::with_capacity(SMALLEST));
+        }
+        assert_eq!(reverse.idle().classes[0].len(), most);
+        assert_eq!(reverse.held(), BOUND + LOWEST_BOUND);
+    }
+
+    #[test]
+    fn two_trims_with_no_take_between_them_free_the_idle_buffers() {
+        let pool = BufferPool::new();
+        drop(pool.take(SMALLEST));
+        pool.recycle(Vec::with_capacity(SMALLEST));
+        pool.recycle(Vec::with_capacity(LARGEST));
+        assert_eq!(pool.trim_if_quiet(), 0);
+        assert_eq!(pool.held(), SMALLEST);
+        assert_eq!(pool.trim_if_quiet(), SMALLEST + LARGEST);
+        assert_eq!(pool.held(), 0);
+        assert!(pool.idle().classes.iter().all(Vec::is_empty));
+        assert_eq!(pool.trim_if_quiet(), 0);
+        assert_eq!(pool.take(SMALLEST).len(), SMALLEST);
+    }
+
+    #[test]
+    fn a_light_stream_behind_a_burst_keeps_its_buffer_and_the_rest_is_freed() {
+        let pool = BufferPool::new();
+        let burst: Vec<_> = (0..8).map(|_| pool.take(SMALLEST)).collect();
+        burst.into_iter().for_each(|buf| pool.recycle(buf));
+        assert_eq!(pool.held(), 8 * SMALLEST);
+        assert_eq!(pool.trim_if_quiet(), 0);
+        for _ in 0..4 {
+            pool.recycle(pool.take(SMALLEST));
+        }
+        assert_eq!(pool.trim_if_quiet(), 7 * SMALLEST);
+        assert_eq!(pool.held(), SMALLEST);
+        for _ in 0..3 {
+            let served = pool.take(SMALLEST);
+            assert_eq!(pool.held(), 0);
+            pool.recycle(served);
+            assert_eq!(pool.trim_if_quiet(), 0);
+            assert_eq!(pool.held(), SMALLEST);
+        }
+    }
+
+    #[test]
+    fn a_buffer_out_with_a_request_is_kept_through_the_trims_of_its_use() {
+        let pool = BufferPool::new();
+        pool.recycle(Vec::with_capacity(SMALLEST));
+        pool.recycle(Vec::with_capacity(SMALLEST));
+        assert_eq!(pool.trim_if_quiet(), 0);
+        let out = pool.take(SMALLEST);
+        assert_eq!(pool.trim_if_quiet(), SMALLEST);
+        assert_eq!(pool.trim_if_quiet(), 0);
+        assert_eq!(pool.held(), 0);
+        let address = out.as_ptr();
+        pool.recycle(out);
+        assert_eq!(pool.trim_if_quiet(), 0);
+        assert_eq!(pool.held(), SMALLEST);
+        let again = pool.take(SMALLEST);
+        assert_eq!(again.as_ptr(), address);
+    }
+
+    #[test]
+    fn the_buffers_set_aside_count_in_the_bound_and_in_the_top_class() {
+        let pool = BufferPool::new();
+        let class = LARGEST / 2;
+        let short = 2 * SMALLEST;
+        for _ in 0..BOUND / class {
+            pool.recycle(Vec::with_capacity(class));
+        }
+        pool.recycle(Vec::with_capacity(LARGEST));
+        assert_eq!(pool.trim_if_quiet(), 0);
+        assert_eq!(pool.held(), BOUND);
+        pool.recycle(Vec::with_capacity(short));
+        pool.recycle(Vec::with_capacity(LARGEST));
+        assert_eq!(pool.held(), BOUND);
+        assert!(pool.idle().classes.iter().all(Vec::is_empty));
+        drop(pool.take(class));
+        pool.recycle(Vec::with_capacity(short));
+        assert_eq!(pool.held(), BOUND - class + short);
+        drop(pool.take(LARGEST));
+        pool.recycle(Vec::with_capacity(LARGEST));
+        assert_eq!(pool.idle().classes[CLASSES - 1].len(), 1);
     }
 
     #[test]
@@ -383,7 +886,6 @@ mod tests {
             let address = pixels.as_ptr();
             let rgb = image::RgbImage::from_raw(1024, 1024, pixels).expect("sized");
             recycle_image(DynamicImage::ImageRgb8(rgb));
-            // The 4 MiB class of a 3 MiB buffer, whatever the floor.
             assert_eq!(MINE.held(), 4 << 20);
             let again = take(1024 * 1024 * 3);
             assert_eq!(again.as_ptr(), address);
@@ -391,5 +893,25 @@ mod tests {
             recycle_image(DynamicImage::ImageRgb16(wide));
             assert_eq!(MINE.held(), 0);
         });
+    }
+
+    #[test]
+    fn a_kept_take_serves_a_length_under_the_floor_from_the_lowest_class() {
+        let pool = BufferPool::new();
+        let short = pool.take_kept(30_000);
+        assert_eq!((short.len(), short.capacity()), (30_000, SMALLEST));
+        let address = short.as_ptr();
+        pool.recycle(short);
+        assert_eq!(pool.held(), SMALLEST);
+
+        let plain = pool.take(30_000);
+        assert_eq!(plain.capacity(), 30_000);
+        pool.recycle(plain);
+        assert_eq!(pool.held(), SMALLEST, "a plain short buffer is not kept");
+
+        let again = pool.take_kept(100_000);
+        assert_eq!((again.len(), again.as_ptr()), (100_000, address));
+        assert_eq!(pool.held(), 0);
+        assert_eq!(pool.take_kept(SMALLEST + 1).capacity(), 2 * SMALLEST);
     }
 }

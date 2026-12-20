@@ -1,0 +1,76 @@
+shows: Of two requests held behind a gRPC worker's pushed load, the higher band is placed first once the worker's pushed record frees room, though it was sent second.
+
+workers:
+  # The prefill gives the first of four tokens, then one decode pass a second.
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "1000", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  # `ahead` runs 3 seconds, and the worker's pushed record counts it.
+  - send: { as: ahead, open: true, prompt_tokens: 16 }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Counted and full, 1 - 1; with no worker counted the use alone reads 1.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send: { as: low, open: true, held: true, prompt_tokens: 16 }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 1
+  - send: { as: high, open: true, held: true, headers: { x-smg-priority: interactive }, prompt_tokens: 16 }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "100", result: held }
+        is: 1
+  # The record that states `ahead` ended frees the limit. The interactive
+  # class is band 100, in the top queue; the request with no class is band 0.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "100", end: turn }
+        is: 1
+  # `high` runs 3 seconds, so `low` has had no turn yet.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 0
+      within_ms: 1000
+  # `high` ends, and `low` is placed in its turn.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 15000
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+  # `prime`, `ahead`, `high` and `low` are answered to their end.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 4
+      within_ms: 15000
+  # The stream pushed the release: a polled record does not count here.
+  - until:
+      report_read: { worker: a, running: 0 }
+
+expect:
+  - answers: { of: prime, status: 200 }

@@ -1,6 +1,5 @@
-//! RL control plane for SMG: worker discovery, verbatim passthrough of
-//! engine-native RL routes, and label-selected fan-out. Compiled into the
-//! gateway but inert unless `--enable-rl`.
+//! RL control plane for SMG: worker discovery, verbatim passthrough of engine-native RL routes, and
+//! label-selected fan-out. Inert unless `--enable-rl`.
 
 pub mod calls;
 pub mod capability;
@@ -15,6 +14,7 @@ pub mod proxy;
 pub mod selector;
 pub mod state;
 #[cfg(test)]
+#[path = "../tests/unit/testing.rs"]
 pub(crate) mod testing;
 pub mod view;
 

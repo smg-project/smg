@@ -1,5 +1,3 @@
-//! A request sent under a model alias reaches preparation as the canonical model.
-
 use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
 use openai_protocol::{
     generate::GenerateRequest, model_card::ModelCard, worker::HealthCheckConfig,
@@ -50,7 +48,7 @@ async fn pd_generate_alias_is_canonical_before_preparation() {
         .unwrap();
 
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         policy_registry,
         None,
@@ -62,13 +60,10 @@ async fn pd_generate_alias_is_canonical_before_preparation() {
         templates: Arc::new(Templates::new(tokenizer_registry.clone())),
         tokenizer_registry,
         worker_registry,
-        tool_parser_factory: ToolParserFactory::default(),
-        reasoning_parser_factory: ReasoningParserFactory::default(),
         parser_resolver: utils::ParserResolver::disabled(),
         multimodal: None,
         tokenizer_autoload: true,
         tokenizer_load_failures: Arc::default(),
-        parser: ParserChoice::Legacy,
     });
     let request: GenerateRequest = serde_json::from_value(json!({
         "model": MODEL_ALIAS,
@@ -81,8 +76,6 @@ async fn pd_generate_alias_is_canonical_before_preparation() {
     assert_eq!(ctx.input.model_id, CANONICAL_MODEL);
     assert_eq!(ctx.generate_request_arc().model, CANONICAL_MODEL);
 
-    // Ingress up to worker selection: the canonical id must already be in
-    // place when selection runs.
     pipeline.stages.preparation.execute(&mut ctx).await.unwrap();
     pipeline
         .stages

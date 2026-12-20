@@ -2,7 +2,7 @@ use std::{collections::HashMap, future::Future, pin::Pin};
 
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
+    messages::CreateMessageRequest,
 };
 use tonic::Request;
 use tracing::{debug, warn};
@@ -16,7 +16,6 @@ use crate::{
     AbortOnDropClient, BoxedTraceInjector,
 };
 
-// Include the generated protobuf code
 #[expect(
     clippy::allow_attributes,
     reason = "the generator decides which lints fire, so these allows cannot be expects"
@@ -31,17 +30,15 @@ pub mod proto {
     tonic::include_proto!("trtllm");
 }
 
-/// Streaming `generate()` response that auto-aborts on drop. Concrete
-/// alias for the generic `crate::AbortOnDropStream`.
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, TrtllmServiceClient>;
 
-/// gRPC client for TensorRT-LLM service
+/// gRPC client for TensorRT-LLM service.
 #[derive(Clone)]
 pub struct TrtllmServiceClient {
     client: proto::trtllm_service_client::TrtllmServiceClient<Channel>,
     trace_injector: BoxedTraceInjector,
-    /// The client's own channel, the one its generated stub rides.
     channel: Channel,
 }
 
@@ -50,11 +47,7 @@ impl AbortOnDropClient for TrtllmServiceClient {
         self,
         request_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), tonic::Status>> + Send>> {
-        Box::pin(async move {
-            // trtllm's abort returns an `AbortResponse`; collapse to `()`
-            // so the wrapper matches the trait signature.
-            self.abort_request(request_id).await.map(|_| ())
-        })
+        Box::pin(async move { self.abort_request(request_id).await.map(|_| ()) })
     }
 }
 
@@ -67,7 +60,6 @@ impl TrtllmServiceClient {
         proto::trtllm_service_server::SERVICE_NAME
     );
 
-    /// Abort a request
     pub async fn abort_request(
         &self,
         request_id: String,
@@ -89,8 +81,7 @@ impl TrtllmServiceClient {
     }
 
     crate::impl_get_tokenizer!();
-    /// `GetLoads`: the engine's load per data-parallel rank, the router's
-    /// fallback poll for the records it takes over `SubscribeKvEvents`.
+    /// `GetLoads`: the engine's load per data-parallel rank.
     pub async fn get_loads(
         &self,
         include: Vec<String>,
@@ -108,7 +99,7 @@ impl TrtllmServiceClient {
 
     crate::impl_subscribe_kv_events!();
 
-    /// Build a TensorRT-LLM GenerateRequest from OpenAI ChatCompletionRequest
+    /// Build a TensorRT-LLM GenerateRequest from OpenAI ChatCompletionRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -167,7 +158,7 @@ impl TrtllmServiceClient {
             max_tokens,
             streaming: body.stream,
             stop,
-            stop_token_ids: vec![],
+            stop_token_ids: body.stop_token_ids.clone().unwrap_or_default(),
             ignore_eos: body.ignore_eos,
             guided_decoding,
             multimodal_input,
@@ -178,7 +169,7 @@ impl TrtllmServiceClient {
         Ok(grpc_request)
     }
 
-    /// Build a basic GenerateRequest from the GenerateRequest spec
+    /// Build a basic GenerateRequest from the GenerateRequest spec.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -246,63 +237,6 @@ impl TrtllmServiceClient {
         Ok(grpc_request)
     }
 
-    /// Build a GenerateRequest from ResponsesRequest (OpenAI Responses API)
-    #[expect(
-        clippy::unused_self,
-        reason = "method receiver kept for consistent public API"
-    )]
-    pub fn build_generate_request_from_responses(
-        &self,
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        let sampling_config = Self::build_sampling_config_from_responses(body);
-        let output_config = proto::OutputConfig {
-            logprobs: body.top_logprobs.map(|v| v as i32),
-            prompt_logprobs: None,
-            return_context_logits: false,
-            return_generation_logits: false,
-            exclude_input_from_output: true,
-            return_encoder_output: false,
-            return_perf_metrics: false,
-        };
-
-        let guided_decoding = Self::build_guided_decoding_from_responses(constraint)?;
-
-        let max_tokens = body.max_output_tokens.unwrap_or(2048);
-
-        let grpc_request = proto::GenerateRequest {
-            request_id,
-            tokenized: Some(proto::TokenizedInput {
-                original_text: processed_text,
-                input_token_ids: token_ids,
-                query_token_ids: vec![],
-            }),
-            sampling_config: Some(sampling_config),
-            output_config: Some(output_config),
-            max_tokens,
-            streaming: body.stream.unwrap_or(false),
-            stop: stop_strings(body.stop.as_ref()),
-            stop_token_ids: vec![],
-            ignore_eos: false,
-            guided_decoding,
-            multimodal_input: None,
-            include_stop_token_in_output: false,
-            ..Default::default()
-        };
-
-        Ok(grpc_request)
-    }
-
-    /// Build SamplingConfig from ChatCompletionRequest
-    ///
-    /// Uses sensible defaults when values are not specified:
-    /// - temperature: 1.0 (neutral sampling)
-    /// - top_p: 1.0 (no nucleus filtering)
-    /// - repetition_penalty: 1.0 (no penalty)
     #[expect(
         deprecated,
         reason = "ChatCompletionRequest.seed is marked Legacy by openai-protocol, but the engine still honors it"
@@ -351,12 +285,10 @@ impl TrtllmServiceClient {
         }
     }
 
-    /// Build GuidedDecodingParams from ChatCompletionRequest
     fn build_guided_decoding_from_chat(
         request: &ChatCompletionRequest,
         OutputConstraint { tool, set_aside }: OutputConstraint,
     ) -> Result<Option<proto::GuidedDecodingParams>, String> {
-        // Collect non-tool constraint (response_format, ebnf, regex)
         let format = body_format(request, set_aside)?;
         let mut guided = Self::guide_of(format.format);
 
@@ -401,33 +333,6 @@ impl TrtllmServiceClient {
         Ok(guided)
     }
 
-    /// Build SamplingConfig from ResponsesRequest
-    fn build_sampling_config_from_responses(request: &ResponsesRequest) -> proto::SamplingConfig {
-        proto::SamplingConfig {
-            beam_width: 1,
-            num_return_sequences: 1,
-            top_k: (request.top_k >= 0).then_some(request.top_k),
-            top_p: Some(request.top_p.unwrap_or(1.0)),
-            top_p_min: None,
-            top_p_reset_ids: None,
-            top_p_decay: None,
-            seed: None,
-            temperature: Some(request.temperature.unwrap_or(1.0)),
-            min_tokens: None,
-            beam_search_diversity_rate: None,
-            repetition_penalty: Some(request.repetition_penalty),
-            presence_penalty: request.presence_penalty,
-            frequency_penalty: request.frequency_penalty,
-            prompt_ignore_length: None,
-            length_penalty: None,
-            early_stopping: None,
-            no_repeat_ngram_size: None,
-            min_p: (request.min_p != 0.0).then_some(request.min_p),
-            beam_width_array: vec![],
-        }
-    }
-
-    /// Build GuidedDecodingParams from ResponsesRequest constraint
     fn build_guided_decoding_from_responses(
         constraint: Option<(String, String)>,
     ) -> Result<Option<proto::GuidedDecodingParams>, String> {
@@ -501,7 +406,6 @@ impl TrtllmServiceClient {
         Ok(grpc_request)
     }
 
-    /// Build SamplingConfig from CreateMessageRequest
     fn build_sampling_config_from_messages(
         request: &CreateMessageRequest,
     ) -> proto::SamplingConfig {
@@ -529,7 +433,6 @@ impl TrtllmServiceClient {
         }
     }
 
-    /// Build a GenerateRequest from CompletionRequest (`/v1/completions`)
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -607,7 +510,6 @@ impl TrtllmServiceClient {
         }
     }
 
-    /// The engine's guide for the structured constraint a request names.
     fn guide_of(
         constraint: Option<(ConstraintKind, String)>,
     ) -> Option<proto::GuidedDecodingParams> {
@@ -653,10 +555,8 @@ impl TrtllmServiceClient {
     }
 }
 
-/// The engine's wire carries a bias over the whole vocabulary as a dense
-/// vector sized by the engine (`embedding_bias`), not the request's sparse
-/// map, and the gateway does not know that size; a request that carries a
-/// bias is refused rather than served without it.
+/// The wire carries a bias as a dense vector sized by the engine (`embedding_bias`), which the
+/// gateway does not know, so a request with a bias is refused rather than served without it.
 fn refuse_logit_bias(bias: Option<&HashMap<String, f32>>) -> Result<(), String> {
     match bias {
         Some(bias) if !bias.is_empty() => Err("logit_bias is not supported on this worker: the \
@@ -667,16 +567,10 @@ fn refuse_logit_bias(bias: Option<&HashMap<String, f32>>) -> Result<(), String> 
     }
 }
 
-// ---------------------------------------------------------------------------
-// Proto → protocol type conversions (load metrics)
-// ---------------------------------------------------------------------------
-
-// The measured input capacity stays absent when the servicer reports none.
 crate::impl_rank_load_conversions!(proto);
 
-/// TRT-LLM reports liveness via a free-form status string whose only healthy
-/// value is `"OK"` (per `trtllm_service.proto`); anything else is an error
-/// description and must be treated as unhealthy.
+/// TRT-LLM's only healthy status value is `"OK"` (per `trtllm_service.proto`); anything else is an
+/// error description.
 pub fn status_healthy(status: &str) -> bool {
     status.trim().eq_ignore_ascii_case("ok")
 }
@@ -738,8 +632,6 @@ mod tests {
             .is_ok());
     }
 
-    /// A poll's answer reaches the worker's report rank for rank, the
-    /// measured capacity included where the servicer reports one.
     #[test]
     fn a_get_loads_answer_converts_rank_for_rank() {
         let response = proto::GetLoadsResponse {
@@ -748,6 +640,7 @@ mod tests {
             dp_rank_count: 2,
             loads: vec![
                 proto::SchedulerLoad {
+                    is_placeholder: false,
                     dp_rank: 0,
                     num_running_reqs: 3,
                     num_waiting_reqs: 1,
@@ -767,8 +660,10 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            dp_rank_count_verified: true,
         };
         let loads = openai_protocol::worker::WorkerLoadResponse::from(response);
+        assert!(!loads.dp_rank_count_unverified);
         assert_eq!(
             (
                 loads.dp_rank_count,
@@ -814,8 +709,6 @@ mod tests {
         );
     }
 
-    /// A chat request's `seed` reaches the sampling config, as a completion
-    /// request's does and with the same bits; a request without one sends none.
     #[test]
     fn chat_and_completion_sampling_configs_carry_the_seed() {
         let chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
@@ -852,8 +745,6 @@ mod tests {
         );
     }
 
-    /// A chat or completion request's `sampling_seed` reaches the sampling config whole, as on the
-    /// plain route, and wins over `seed` when a request sets both; `seed` alone still arrives.
     #[test]
     fn chat_and_completion_sampling_seed_reaches_the_engine_request() {
         let chat = |sampling_seed: Option<u64>, seed: Option<i64>| {
@@ -898,8 +789,29 @@ mod tests {
         assert_eq!(request.stop_token_ids, vec![1, 2]);
     }
 
-    /// A chat request's `min_tokens` reaches the sampling config, as a
-    /// completion request's does; a request without one leaves it unset.
+    #[test]
+    fn chat_stop_token_ids_reach_the_request() {
+        let stop_token_ids_of = |stop_token_ids: Option<Vec<u32>>| {
+            let body: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "stop_token_ids": stop_token_ids
+            }))
+            .expect("a chat request");
+            TrtllmServiceClient::build_generate_request_from_chat_parts(
+                "r".into(),
+                &body,
+                "hi".into(),
+                vec![3],
+                None,
+                OutputConstraint::default(),
+            )
+            .expect("built")
+            .stop_token_ids
+        };
+        assert_eq!(stop_token_ids_of(Some(vec![1, 2])), vec![1, 2]);
+        assert_eq!(stop_token_ids_of(None), Vec::<u32>::new());
+    }
+
     #[test]
     fn chat_and_completion_sampling_configs_carry_min_tokens() {
         let chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
@@ -928,9 +840,6 @@ mod tests {
         );
     }
 
-    /// A `response_format` set aside for the builder reads as absent: the tag
-    /// stays the request's one guide, where the body's schema wins when nothing
-    /// is set aside.
     #[test]
     fn a_response_format_set_aside_leaves_the_tag_as_the_one_guide() {
         use crate::request_fields::FormatSetAside;
@@ -955,7 +864,6 @@ mod tests {
             .map(|guided| (guided.guide_type, guided.guide))
         };
 
-        // The body's own format wins over a tool constraint on this engine.
         assert_eq!(
             guide_of(OutputConstraint::tool(tag.clone())),
             Some((
@@ -963,7 +871,6 @@ mod tests {
                 r#"{"type":"object"}"#.to_string()
             ))
         );
-        // Set aside, it is not read, and the tag that answers it is the guide.
         assert_eq!(
             guide_of(OutputConstraint {
                 tool: tag,
@@ -979,9 +886,6 @@ mod tests {
         );
     }
 
-    /// A plain request names at most one structured constraint, as a completion
-    /// request does: two are refused with the completion path's words, one still
-    /// reaches the request as its guide.
     #[test]
     fn a_plain_request_with_two_structured_constraints_is_refused_as_a_completion_is() {
         let schema = "{\"type\":\"object\"}";
@@ -1088,79 +992,6 @@ mod tests {
         assert_eq!(config.top_k, None);
     }
 
-    #[test]
-    fn test_responses_sampling_config_is_passed_through() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        let request = ResponsesRequest {
-            top_k: 40,
-            min_p: 0.05,
-            repetition_penalty: 1.2,
-            frequency_penalty: Some(0.3),
-            presence_penalty: Some(-0.4),
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_output_tokens: Some(128),
-            ..Default::default()
-        };
-
-        let cfg = TrtllmServiceClient::build_sampling_config_from_responses(&request);
-
-        assert_eq!(cfg.top_k, Some(40));
-        assert_eq!(cfg.min_p, Some(0.05));
-        assert_eq!(cfg.repetition_penalty, Some(1.2));
-        assert_eq!(cfg.frequency_penalty, Some(0.3));
-        assert_eq!(cfg.presence_penalty, Some(-0.4));
-
-        // Default top_k (-1) maps to None, letting TRT-LLM use its own default.
-        let disabled = ResponsesRequest {
-            top_k: -1,
-            ..Default::default()
-        };
-        let disabled_cfg = TrtllmServiceClient::build_sampling_config_from_responses(&disabled);
-        assert_eq!(disabled_cfg.top_k, None);
-        // Default min_p (0.0) maps to None for the same reason.
-        assert_eq!(disabled_cfg.min_p, None);
-    }
-
-    #[tokio::test]
-    async fn a_responses_request_s_stop_sequences_reach_the_engine_request() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        // A client over a lazy channel nothing listens on (made under the
-        // runtime a channel needs): the builders dial nothing.
-        let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
-            .expect("a channel to nowhere");
-        let client = TrtllmServiceClient {
-            client: proto::trtllm_service_client::TrtllmServiceClient::new(channel.clone()),
-            trace_injector: std::sync::Arc::new(crate::NoopTraceInjector),
-            channel,
-        };
-        let build = |request: &ResponsesRequest| {
-            client
-                .build_generate_request_from_responses(
-                    "r".to_string(),
-                    request,
-                    String::new(),
-                    vec![1],
-                    None,
-                )
-                .expect("build request")
-        };
-
-        // The string form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(openai_protocol::common::StringOrArray::String(
-                "STOP".to_string(),
-            )),
-            ..Default::default()
-        };
-        assert_eq!(build(&request).stop, vec!["STOP"]);
-
-        // A request without `stop` leaves the list empty.
-        assert!(build(&ResponsesRequest::default()).stop.is_empty());
-    }
-
     #[tokio::test]
     async fn connect_fails_on_a_malformed_or_refused_endpoint() {
         let malformed = TrtllmServiceClient::connect("not an endpoint").await;
@@ -1216,7 +1047,6 @@ mod tests {
         assert_eq!(guided.guide, r#"{"type": "object"}"#);
     }
 
-    /// Each constraint kind reaches the engine as its guide type; none stays none.
     #[test]
     fn guide_of_maps_each_kind_to_the_engines_guide_type() {
         use crate::request_fields::ConstraintKind;

@@ -1,13 +1,3 @@
-//! Runtime detection step.
-//!
-//! Tells which runtime a worker runs, over HTTP or gRPC.
-//! - HTTP: the owner its model list names at `/v1/models`, then the paths
-//!   that tell the runtimes apart, one a row of the runtime table. A live
-//!   OpenAI-compatible server that matches no row is registered as the
-//!   generic runtime rather than rejected: a gateway that stands in front of
-//!   an engine answers so.
-//! - gRPC: each runtime's health service in turn, in the table's order.
-
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,40 +8,59 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
-    host::{require_host, WorkflowHost},
+    host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     model_list::ModelsResponse,
-    reach::{grpc_health_answer, http_base_url},
+    reach::{grpc_health_answer_guarded, http_base_url},
     registration::DETECT_RUNTIME_STEP,
     runtimes::{listed, runtime_of_owner, HttpRuntime, GRPC_DETECTION_ORDER, HTTP_RUNTIMES},
 };
 use crate::{
-    connection::engine::EngineConnector,
+    connection::{
+        backend_tls::PoolTlsPolicyGuard, engine::EngineConnector,
+        http_client::STALE_POOL_TLS_POLICY,
+    },
     identity::{
         basic::{ConnectionMode, RuntimeType},
-        endpoint::{grpc_base_url, Endpoint},
+        endpoint::Endpoint,
+        metadata::http_route_url,
     },
+    worker::EngineDial,
 };
 
-// ─── gRPC runtime detection ────────────────────────────────────────────────
+fn ensure_policy_current(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<(), String> {
+    if policy_guard.is_some_and(|guard| !guard.is_current()) {
+        return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+    }
+    Ok(())
+}
 
-/// Detect a gRPC worker's runtime by asking each runtime's health service in
-/// turn, through `connector`, in the order of [`GRPC_DETECTION_ORDER`].
-///
-/// A runtime that answers its health RPC identifies itself whatever the
-/// answer says about the engine: an engine still loading, or draining, is
-/// that runtime all the same. Whether the engine is healthy enough to admit
-/// is the connection-mode detection's question, asked before this step.
+#[cfg(test)]
 async fn detect_grpc_runtime(
     connector: &dyn EngineConnector,
     url: &str,
     timeout_secs: u64,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
-    let grpc_url = grpc_base_url(url);
+    let dial = EngineDial::default().with_policy_guard(policy_guard.cloned());
+    detect_grpc_runtime_with(connector, url, timeout_secs, &dial).await
+}
+
+/// Even an engine still loading or draining identifies its runtime by answering; connection
+/// detection already checked health.
+async fn detect_grpc_runtime_with(
+    connector: &dyn EngineConnector,
+    url: &str,
+    timeout_secs: u64,
+    dial: &EngineDial,
+) -> Result<RuntimeType, String> {
+    dial.check_grpc(url)?;
     let mut errors = Vec::new();
 
     for runtime in GRPC_DETECTION_ORDER {
-        match grpc_health_answer(connector, &grpc_url, timeout_secs, runtime).await {
+        let answer = grpc_health_answer_guarded(connector, url, timeout_secs, runtime, dial);
+        match answer.await {
             Ok(_) => return Ok(runtime),
+            Err(error) if error.contains(POOL_TLS_SUPERSEDED) => return Err(error),
             Err(error) => errors.push(format!("{runtime}: {error}")),
         }
     }
@@ -64,31 +73,19 @@ async fn detect_grpc_runtime(
     ))
 }
 
-// ─── HTTP runtime detection ────────────────────────────────────────────────
-
-/// Outcome of probing `/v1/models`.
 enum ModelsProbe {
-    /// `owned_by` named a runtime of the table.
     Detected(RuntimeType),
-    /// The endpoint answered like an OpenAI server, but `owned_by` names no
-    /// runtime of the table (a gateway that stands in front of an engine
-    /// reports an owner of its own, say).
     UnrecognizedOwnedBy(Option<String>),
-    /// The endpoint could not be probed: unreachable, non-2xx, bad JSON, or
-    /// no models loaded yet.
     Failed(String),
 }
 
-/// Probe `/v1/models` and classify the runtime from its `owned_by` field.
 async fn probe_models_endpoint(
     url: &str,
     timeout_secs: u64,
     client: &Client,
     api_key: Option<&str>,
 ) -> ModelsProbe {
-    let models_url = format!("{}/v1/models", http_base_url(url));
-    // The address as the probe's failures name it: a userinfo in it masked
-    // (they end in the step's failure message and its lines).
+    let models_url = http_route_url(&http_base_url(url), "/v1/models");
     let shown = Endpoint::redacted_str(&models_url);
 
     let mut req = client
@@ -129,8 +126,6 @@ async fn probe_models_endpoint(
     }
 }
 
-/// Probe one path of the backend: `Ok` when it is reached and answers with
-/// a success status.
 async fn probe_path(
     url: &str,
     path: &str,
@@ -138,7 +133,7 @@ async fn probe_path(
     client: &Client,
     api_key: Option<&str>,
 ) -> Result<(), String> {
-    let probe_url = format!("{}{path}", http_base_url(url));
+    let probe_url = http_route_url(&http_base_url(url), path);
 
     let mut req = client
         .get(&probe_url)
@@ -162,22 +157,14 @@ async fn probe_path(
     Ok(())
 }
 
-/// Detect HTTP runtime type.
-///
-/// Strategy:
-/// 1. Primary: `GET /v1/models` → the `owned_by` field names a row of the
-///    runtime table
-/// 2. Fallback: probe the path of every row in parallel; the earliest row
-///    whose path answers is the runtime
-/// 3. Last resort: a live OpenAI-compatible server matching no row is
-///    registered as `generic` rather than rejected
 async fn detect_http_runtime(
     url: &str,
     timeout_secs: u64,
     client: &Client,
     api_key: Option<&str>,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
-    // Strategy 1: /v1/models owned_by
+    ensure_policy_current(policy_guard)?;
     let models_probe = probe_models_endpoint(url, timeout_secs, client, api_key).await;
     match &models_probe {
         ModelsProbe::Detected(runtime) => {
@@ -198,10 +185,12 @@ async fn detect_http_runtime(
         }
     }
 
-    // Strategy 2: probe every row's path in parallel. A later row's path is
-    // not its runtime's alone: an earlier row's runtime may serve it too. So
-    // the earliest row whose path answers decides, whatever the later rows
-    // answer.
+    // Re-check so a policy update during `/v1/models` cannot send more probes, with bearer
+    // credentials, over a superseded client or plaintext.
+    ensure_policy_current(policy_guard)?;
+
+    // A later row's path may be served by an earlier row's runtime too, so the earliest row whose
+    // path answers decides.
     let probes = join_all(
         HTTP_RUNTIMES
             .iter()
@@ -235,11 +224,8 @@ async fn detect_http_runtime(
     }
 
     match models_probe {
-        // Strategy 3: the server speaks OpenAI (a live /v1/models with at least
-        // one model) but matches no row: a gateway that stands in front of an
-        // engine reports an owner of its own and serves no row's path.
-        // Register it as a generic OpenAI-compatible backend instead of
-        // rejecting a healthy worker.
+        // A gateway in front of an engine reports its own owner and serves no row's path; register
+        // it as generic instead of rejecting a healthy worker.
         ModelsProbe::UnrecognizedOwnedBy(owned_by) => {
             let probed = HTTP_RUNTIMES
                 .iter()
@@ -267,20 +253,11 @@ async fn detect_http_runtime(
                 Endpoint::redacted_str(url)
             ))
         }
-        // Detected returned early above.
         ModelsProbe::Detected(runtime) => Ok(runtime),
     }
 }
 
-// ─── Step implementation ───────────────────────────────────────────────────
-
-/// Detects the runtime a local worker runs, or takes the one its spec
-/// declares.
-///
-/// Runs after the connection detection, and sets `detected_runtime_type` in
-/// the workflow data for the steps behind it. A ZMQ link is shared by the
-/// runtimes, so nothing on it tells one apart: a ZMQ worker whose spec
-/// declares no runtime keeps none here, and its host settles it.
+/// Detects the runtime a local worker runs, or takes the one its spec declares.
 pub struct DetectRuntimeStep;
 
 #[async_trait]
@@ -305,7 +282,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             .timeout_secs
             .unwrap_or_else(|| host.registration_settings().health_check_timeout_secs);
 
-        // If runtime_type is explicitly configured, use it and skip detection
         let config_runtime = config.runtime_type;
         if config_runtime.is_specified() {
             debug!(
@@ -325,21 +301,32 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
 
         let detected = match connection_mode {
             ConnectionMode::Http => {
-                let client = context.data.http_client(DETECT_RUNTIME_STEP)?;
-                detect_http_runtime(&config.url, timeout, &client, config.api_key.as_deref())
-                    .await
-                    .map_err(|e| WorkflowError::StepFailed {
-                        step_id: StepId::new(DETECT_RUNTIME_STEP),
-                        message: format!(
-                            "HTTP backend detection failed for {}: {}",
-                            Endpoint::redacted_str(&config.url),
-                            e
-                        ),
-                    })?
+                let (client, request_base_url, policy_guard) =
+                    context.data.http_target_with_guard(DETECT_RUNTIME_STEP)?;
+                let request_url = request_base_url.as_deref().unwrap_or(&config.url);
+                detect_http_runtime(
+                    request_url,
+                    timeout,
+                    &client,
+                    config.api_key.as_deref(),
+                    policy_guard.as_ref(),
+                )
+                .await
+                .map_err(|e| WorkflowError::StepFailed {
+                    step_id: StepId::new(DETECT_RUNTIME_STEP),
+                    message: format!(
+                        "HTTP backend detection failed for {}: {}",
+                        Endpoint::redacted_str(&config.url),
+                        e
+                    ),
+                })?
             }
             ConnectionMode::Grpc => {
+                let policy_guard = context.data.check_pool_tls_guard(DETECT_RUNTIME_STEP)?;
                 let connector = host.engine_connector();
-                detect_grpc_runtime(connector.as_ref(), &config.url, timeout)
+                let dial =
+                    EngineDial::for_key(config.api_key.as_deref()).with_policy_guard(policy_guard);
+                detect_grpc_runtime_with(connector.as_ref(), &config.url, timeout, &dial)
                     .await
                     .map_err(|e| WorkflowError::StepFailed {
                         step_id: StepId::new(DETECT_RUNTIME_STEP),
@@ -350,10 +337,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                         ),
                     })?
             }
-            // The ZMQ handshake is shared across the runtimes, so the runtime
-            // cannot be probed here. A declared `runtime_type` is honored by
-            // the early return above; a worker that left it unspecified keeps
-            // none, and its host settles it.
+            // The ZMQ handshake is shared across the runtimes, so the runtime cannot be probed
+            // here; its host settles it.
             ConnectionMode::Zmq => {
                 debug!(
                     "No runtime is told apart over ZMQ for {}",
@@ -371,6 +356,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         );
         context.data.detected_runtime_type = Some(detected.to_string());
         Ok(StepResult::Success)
+    }
+
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !is_pool_tls_superseded(error)
     }
 }
 

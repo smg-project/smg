@@ -1,20 +1,5 @@
 //! The table a model's response template compiles into, which the parser name `hf` selects
 //! ([`TEMPLATE_PARSER`](crate::config::TEMPLATE_PARSER)).
-//!
-//! A tokenizer's `tokenizer_config.json` may carry a `response_template`, transformers' description
-//! of how the model's output splits into a thought, content and tool calls. `smg-response-template`
-//! compiles one into a Symphony table ([`to_symphony::compile`]); the stop decoder hides the
-//! model's end-of-sequence tokens, so their texts are the compile's stops. The table's structural
-//! tags need a layout, how the model's chat template writes a turn: it is learned by rendering the
-//! compiler's probe conversation through the tokenizer's chat template ([`layout::learn`]); a
-//! template whose renderings give no layout still parses, and a forced call or a JSON answer then
-//! has no tag ([`constraint_for`](super::constraint::constraint_for)). The vocabulary's added
-//! tokens, as the tokenizer lists them, are the markers the tags write as tokens
-//! ([`Format::marker_tokens`]).
-//!
-//! A table is compiled once per model and tokenizer: a tokenizer registered anew under the model
-//! compiles again. What stops a compile is kept with the model and logged once, and is the reason
-//! a request naming `hf` for the model is refused.
 
 use std::{
     collections::HashMap,
@@ -39,23 +24,17 @@ use smg_response_template::{
 use symphony::Format;
 use tracing::info;
 
-/// The tables the registered tokenizers' response templates compile into, by model; and, by
-/// model, whether a table's markers are hidden by the model's decoder, decided once.
 pub(crate) struct Templates {
     tokenizers: Arc<TokenizerRegistry>,
     compiled: RwLock<HashMap<String, Entry>>,
     hidden: RwLock<HashMap<String, Hidden>>,
 }
 
-/// What a model's tokenizer compiled into, bound to that tokenizer: the table, shared with every
-/// request and engine that reads with it.
 struct Entry {
     tokenizer: Weak<dyn Tokenizer>,
     table: Result<Arc<Format>, String>,
 }
 
-/// Whether a table's markers are hidden by a model's decoder, bound to the tokenizer that decided
-/// it and to the markers it decided for.
 struct Hidden {
     tokenizer: Weak<dyn Tokenizer>,
     markers: Vec<String>,
@@ -71,11 +50,8 @@ impl Templates {
         }
     }
 
-    /// Whether `format`'s markers lose text when `tokenizer`, `model`'s, decodes them with the
-    /// special tokens dropped, as `decide` works it out: decided once per model, for the
-    /// tokenizer and the markers it was decided for, since deciding encodes and decodes every
-    /// marker and the answer depends on nothing else. A model whose tokenizer or whose table's
-    /// markers changed is decided again.
+    /// The cached answer depends on the tokenizer and the markers alone, so `decide` may read
+    /// nothing else.
     pub(crate) fn markers_hidden(
         &self,
         model: &str,
@@ -107,8 +83,6 @@ impl Templates {
         hidden
     }
 
-    /// The table `model`'s response template compiles into, or why it has none: no tokenizer, no
-    /// template, a template the crate does not read, or one the compile refuses.
     pub(crate) fn format(&self, model: &str) -> Result<Arc<Format>, String> {
         let Some(tokenizer) = self.tokenizers.get(model) else {
             return Err(format!("no tokenizer is registered for model '{model}'"));
@@ -140,8 +114,6 @@ impl Templates {
     }
 }
 
-/// The table `tokenizer`'s response template compiles into, with the layout its chat template
-/// gives and the vocabulary's marker tokens.
 fn compile(model: &str, tokenizer: &dyn Tokenizer) -> Result<Format, String> {
     let raw = tokenizer
         .response_template()
@@ -172,10 +144,7 @@ fn compile(model: &str, tokenizer: &dyn Tokenizer) -> Result<Format, String> {
     Ok(format.marker_tokens(token_texts(tokenizer)))
 }
 
-/// The probe's conversation `case` as the tokenizer's chat template renders it, with the probe's
-/// tools; `None` where the template raises. The messages' text takes the content format the
-/// template reads, as a request's does; the clock is pinned, so a template that writes the date
-/// writes the same one in every rendering.
+/// `None` where the template raises; the clock is pinned, so every rendering writes the same date.
 fn render(tokenizer: &dyn Tokenizer, case: Case) -> Option<String> {
     let mut messages = case.messages();
     if tokenizer.chat_template_content_format_for_request(true) == ChatTemplateContentFormat::OpenAI
@@ -211,7 +180,6 @@ fn has_float(value: &Value) -> bool {
     }
 }
 
-/// The texts of the tokens the model stops on: its end-of-sequence ids, and the named one.
 fn stop_texts(tokenizer: &dyn Tokenizer) -> Vec<String> {
     let mut texts: Vec<String> = Vec::new();
     let ids = tokenizer.eos_token_ids().iter();
@@ -224,9 +192,7 @@ fn stop_texts(tokenizer: &dyn Tokenizer) -> Vec<String> {
     texts
 }
 
-/// The texts of the vocabulary's added tokens: the ones the tokenizer lists for its prefix
-/// cache, taken on the raw text and after normalization, and the special tokens the config
-/// names. A template's markers are often added tokens that are not special.
+/// A template's markers are often added tokens that are not special.
 fn token_texts(tokenizer: &dyn Tokenizer) -> Vec<String> {
     let special = tokenizer.get_special_tokens();
     let named = [
@@ -253,148 +219,10 @@ fn token_texts(tokenizer: &dyn Tokenizer) -> Vec<String> {
     texts
 }
 
-/// The recorded templates the compiler's own tests pair: transformers' `serve` response
-/// template for Qwen 3.5 checkpoints, and the Qwen3.5-9B chat template, whose renderings give
-/// the table a layout.
 #[cfg(test)]
-pub(crate) mod fixtures {
-    use std::sync::Arc;
-
-    use llm_tokenizer::{registry::TokenizerRegistry, traits::Tokenizer, MockTokenizer};
-    use serde_json::Value;
-
-    use super::Templates;
-
-    const COMPILED: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../crates/response_template/tests/fixtures/compiled/templates.jsonl"
-    ));
-    const CHAT: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../crates/response_template/tests/fixtures/chat_templates/templates.jsonl"
-    ));
-
-    fn row(rows: &str, id: &str) -> Value {
-        rows.lines()
-            .map(|line| serde_json::from_str::<Value>(line).expect("a fixture row"))
-            .find(|row| row["id"] == id)
-            .expect("the fixture row")
-    }
-
-    /// transformers' `serve` response template for Qwen 3.5 checkpoints.
-    pub(crate) fn qwen3_5_response_template() -> Value {
-        row(COMPILED, "serve/qwen3_5")["template"].clone()
-    }
-
-    /// The Qwen3.5-9B chat template.
-    pub(crate) fn qwen3_5_chat_template() -> String {
-        row(CHAT, "Qwen/Qwen3.5-9B")["template"]
-            .as_str()
-            .expect("a Jinja template")
-            .to_string()
-    }
-
-    /// A tokenizer whose config ships the Qwen 3.5 response template and whose chat template
-    /// renders the probe: its table has a layout.
-    pub(crate) fn qwen3_5_tokenizer() -> Arc<dyn Tokenizer> {
-        Arc::new(
-            MockTokenizer::new()
-                .with_eos_token("<|im_end|>")
-                .with_response_template(qwen3_5_response_template())
-                .with_chat_template(&qwen3_5_chat_template())
-                .expect("a chat template"),
-        )
-    }
-
-    /// A tokenizer whose config ships the template but whose chat template is the mock's own,
-    /// which renders no probe: its table has no layout.
-    pub(crate) fn unrendered_tokenizer() -> Arc<dyn Tokenizer> {
-        Arc::new(
-            MockTokenizer::new()
-                .with_eos_token("<|im_end|>")
-                .with_response_template(qwen3_5_response_template()),
-        )
-    }
-
-    /// Registers `tokenizer` under `model`.
-    pub(crate) async fn register(
-        registry: &TokenizerRegistry,
-        model: &str,
-        tokenizer: Arc<dyn Tokenizer>,
-    ) {
-        registry
-            .load(model, model, "test", || async move { Ok(tokenizer) })
-            .await
-            .expect("registered");
-    }
-
-    /// Templates over a registry holding `tokenizer` under `model`.
-    pub(crate) async fn templates_with(model: &str, tokenizer: Arc<dyn Tokenizer>) -> Templates {
-        let registry = Arc::new(TokenizerRegistry::new());
-        register(&registry, model, tokenizer).await;
-        Templates::new(registry)
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/regular/symphony/template/fixtures.rs"]
+pub(crate) mod fixtures;
 
 #[cfg(test)]
-mod tests {
-    use llm_tokenizer::MockTokenizer;
-    use serde_json::json;
-
-    use super::{fixtures::*, *};
-
-    #[tokio::test]
-    async fn a_model_without_a_tokenizer_or_a_template_has_no_table() {
-        let none = Templates::new(Arc::new(TokenizerRegistry::new()));
-        assert_eq!(
-            none.format("m").expect_err("no tokenizer"),
-            "no tokenizer is registered for model 'm'"
-        );
-        let plain = templates_with("m", Arc::new(MockTokenizer::new())).await;
-        assert_eq!(
-            plain.format("m").expect_err("no template"),
-            "the tokenizer config has no response_template"
-        );
-        let float = json!({"defaults": {"temperature": 0.5}, "fields": {"content": {}}});
-        let float = templates_with(
-            "m",
-            Arc::new(MockTokenizer::new().with_response_template(float)),
-        )
-        .await;
-        assert!(float.format("m").expect_err("a float").contains("float"));
-        let unread = json!({"fields": {"content": {"open": "(?P<x>a"}}});
-        let unread = templates_with(
-            "m",
-            Arc::new(MockTokenizer::new().with_response_template(unread)),
-        )
-        .await;
-        assert!(unread.format("m").is_err());
-    }
-
-    #[tokio::test]
-    async fn the_template_compiles_into_a_table_with_the_layout_its_chat_template_gives() {
-        let templates = templates_with("m", qwen3_5_tokenizer()).await;
-        let format = templates.format("m").expect("a table");
-        assert_eq!(format.name(), "response_template");
-        assert!(format.layout().is_some(), "the renderings give a layout");
-        let unrendered = templates_with("m", unrendered_tokenizer()).await;
-        let format = unrendered.format("m").expect("a table");
-        assert!(format.layout().is_none(), "no rendering, no layout");
-    }
-
-    #[tokio::test]
-    async fn a_table_is_compiled_once_per_tokenizer() {
-        let registry = Arc::new(TokenizerRegistry::new());
-        register(&registry, "m", qwen3_5_tokenizer()).await;
-        let templates = Templates::new(registry.clone());
-        assert!(templates.format("m").is_ok());
-        assert!(templates.format("m").is_ok());
-        // Another tokenizer under the model compiles again: the cache follows the tokenizer.
-        registry.remove("m");
-        register(&registry, "m", Arc::new(MockTokenizer::new())).await;
-        assert_eq!(
-            templates.format("m").expect_err("the new tokenizer"),
-            "the tokenizer config has no response_template"
-        );
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/regular/symphony/template/tests.rs"]
+mod tests;

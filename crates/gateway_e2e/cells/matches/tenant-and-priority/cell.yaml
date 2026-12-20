@@ -1,0 +1,40 @@
+shows: A match of a tenant and a priority band takes only that tenant's requests in the band, and a request that holds either alone falls to the next binding.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2, 4 and 8: a match that asked one field alone would move
+  # 2 or 4 to the first binding.
+  - send:
+      as: both
+      count: 1
+      headers: { x-smg-tenant-id: gold, x-smg-priority: system }
+  - send:
+      as: tenant-only
+      count: 2
+      headers: { x-smg-tenant-id: gold, x-smg-priority: bulk }
+  - send:
+      as: band-only
+      count: 4
+      headers: { x-smg-tenant-id: silver, x-smg-priority: system }
+  - send: { as: neither, count: 8 }
+
+expect:
+  - answers: { of: both, status: 200 }
+  - answers: { of: tenant-only, status: 200 }
+  - answers: { of: band-only, status: 200 }
+  - answers: { of: neither, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: both }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 14
+  - received: { a: 15 }

@@ -7,7 +7,6 @@ use kv_index::{
 use super::*;
 use crate::common_proto::KvCacheCleared;
 
-/// A chain index and the cache group views beside it.
 struct KvIndex {
     chain: ChainIndex,
     groups: GroupViews,
@@ -144,7 +143,6 @@ fn a_store_with_an_unknown_parent_starts_a_new_chain() {
     let w1 = indexer.intern_worker("http://new-worker:8000").unwrap();
     let mut wb = WorkerIndexState::default();
 
-    // Pass parent_block_hash for an untracked worker — should fallback to no parent.
     let stored = KvBlocksStored {
         blocks: vec![block(1, &[10, 20, 30, 40])],
         parent_block_hash: Some(999),
@@ -260,7 +258,6 @@ fn apply_event_dispatches_a_clear() {
         &mut wb,
     );
 
-    // Clear
     apply_event(
         &KvCacheEvent {
             event_id: 2,
@@ -288,7 +285,6 @@ fn an_event_without_data_is_ignored() {
 
 const TOKENS: [u32; 4] = [10, 20, 30, 40];
 
-/// A block of these tokens at this hash, as wide as its tokens, the rest default.
 fn block(hash: i64, tokens: &[u32]) -> KvBlock {
     KvBlock {
         block_hash: hash,
@@ -444,8 +440,6 @@ fn remove_event(removed: KvBlocksRemoved) -> KvCacheEvent {
     }
 }
 
-/// A store of `group` of `kind` naming `hashes` without tokens, the way
-/// the relay forwards a group other than main attention.
 fn group_store(
     group: u32,
     kind: Option<&str>,
@@ -472,11 +466,6 @@ fn group_store(
     })
 }
 
-/// A kind-less event of a group (a removal never names its kind) is the
-/// group's even when it comes earlier in the batch than the group's first
-/// store, and even for a group past the view's bit limit: the main block
-/// of the same hash stays indexed. A main store without tokens indexes
-/// nothing.
 #[test]
 fn a_kind_less_group_event_never_reaches_the_main_index() {
     let indexer = KvIndex::chain();
@@ -499,8 +488,6 @@ fn a_kind_less_group_event_never_reaches_the_main_index() {
     let view = indexer.groups().get(w1).expect("the view");
     assert_eq!(view.retained_blocks(), 1);
 
-    // A group past the sixteenth bit: shown, never placed, and its
-    // kind-less removal is still not the main group's.
     let mut second = stored_event(2, &[50, 60, 70, 80]);
     second.parent_block_hash = Some(1);
     apply_events(
@@ -523,7 +510,6 @@ fn a_kind_less_group_event_never_reaches_the_main_index() {
         "a group without a bit is shown, never placed, never in the rule"
     );
 
-    // A main store without tokens is counted, not indexed.
     let mut bare = stored_event(3, &[]);
     bare.blocks[0].token_ids.clear();
     apply_event(&store_event(bare), w1, &indexer, &mut wb);
@@ -614,6 +600,22 @@ fn two_copies_need_two_removals() {
 }
 
 #[test]
+fn single_device_copies_take_no_memory() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    apply_stored(&stored_event(1, &TOKENS), w1, &indexer, &mut wb);
+    apply_stored(&stored_event(2, &[50, 60, 70, 80]), w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    assert_eq!(
+        wb.copies.capacity(),
+        0,
+        "a worker with single device copies holds no table of copies"
+    );
+}
+
+#[test]
 fn device_and_host_copies_are_counted_per_tier() {
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://w1:8000").unwrap();
@@ -632,10 +634,8 @@ fn device_and_host_copies_are_counted_per_tier() {
         Copies { device: 2, host: 1 }
     );
 
-    // A host removal consumes the host copy only.
     apply_removed(&from_host, w1, &indexer, &mut wb);
     assert!(routable(&indexer, w1, &hashes));
-    // A second host removal has nothing to take and evicts nothing.
     apply_removed(&from_host, w1, &indexer, &mut wb);
     assert!(routable(&indexer, w1, &hashes));
     assert_eq!(wb.counters.unknown_copy, 1);
@@ -664,6 +664,126 @@ fn clearing_forgets_copy_counts() {
         !routable(&indexer, w1, &hashes),
         "no count survives a clear"
     );
+}
+
+/// The first child lengthens the block's own run, and the table behind that run holds 196,608 more
+/// at the most.
+const CHILDREN: u32 = 196_609;
+
+fn child_hash(number: u32) -> i64 {
+    i64::from(number) + 2
+}
+
+fn child(number: u32) -> KvBlocksStored {
+    KvBlocksStored {
+        blocks: vec![block(child_hash(number), &[number, 0, 0, 1])],
+        parent_block_hash: Some(1),
+        ..Default::default()
+    }
+}
+
+fn store_a_full_table(indexer: &KvIndex, worker: u32, wb: &mut WorkerIndexState<ChainBlockMap>) {
+    apply_stored(&stored_event(1, &TOKENS), worker, indexer, wb);
+    for number in 0..CHILDREN {
+        apply_stored(&child(number), worker, indexer, wb);
+    }
+    assert_eq!(wb.counters.cap_refused_stores, 0);
+}
+
+/// A store the index declines at a cap counts copies for the blocks the
+/// index took alone: the blocks it left out stand in no index and open no
+/// entry, under a parent the worker holds and on the retry from the root.
+#[test]
+fn a_store_the_index_declines_counts_no_copy_of_the_blocks_it_left_out() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    store_a_full_table(&indexer, w1, &mut wb);
+    assert!(wb.copies.is_empty());
+
+    let mut over = child(CHILDREN);
+    over.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&over, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 1);
+    assert_eq!(wb.copies.len(), 0);
+
+    let mut orphan = child(CHILDREN + 1);
+    orphan.blocks.insert(0, block(1, &TOKENS));
+    orphan.parent_block_hash = Some(-1);
+    orphan.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&orphan, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 2);
+    assert_eq!(wb.copies.len(), 1);
+    assert_eq!(
+        wb.copies[&SequenceHash::from(1i64)],
+        Copies { device: 1, host: 1 }
+    );
+
+    let mut from_host = removed_event(child_hash(CHILDREN + 1));
+    from_host.tier = Some(KvCacheTier::Host as i32);
+    apply_removed(&from_host, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.unknown_copy, 1);
+    assert_eq!(wb.copies.len(), 1);
+}
+
+#[test]
+fn a_block_the_worker_holds_keeps_the_copy_a_declined_store_announces() {
+    const HELD: i64 = 900_000;
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    store_a_full_table(&indexer, w1, &mut wb);
+
+    let held = block(HELD, &[7, 7, 7, 7]);
+    let early = KvBlocksStored {
+        blocks: vec![held.clone()],
+        parent_block_hash: Some(child_hash(CHILDREN)),
+        ..Default::default()
+    };
+    apply_stored(&early, w1, &indexer, &mut wb);
+    assert!(wb.blocks.contains_key(SequenceHash::from(HELD)));
+    assert!(wb.copies.is_empty());
+
+    let mut over = child(CHILDREN);
+    over.blocks.push(held);
+    over.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&over, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 2);
+    assert_eq!(
+        wb.copies[&SequenceHash::from(HELD)],
+        Copies { device: 1, host: 1 }
+    );
+
+    apply_removed(&removed_event(HELD), w1, &indexer, &mut wb);
+    assert!(wb.blocks.contains_key(SequenceHash::from(HELD)));
+    assert_eq!(
+        wb.copies[&SequenceHash::from(HELD)],
+        Copies { device: 0, host: 1 }
+    );
+}
+
+#[test]
+fn a_block_left_out_on_the_host_leaves_the_index_with_its_device_copy() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    store_a_full_table(&indexer, w1, &mut wb);
+    let left_out = SequenceHash::from(child_hash(CHILDREN));
+
+    let mut on_host = child(CHILDREN);
+    on_host.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&on_host, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 1);
+
+    apply_removed(&removed_event(child_hash(1)), w1, &indexer, &mut wb);
+    apply_stored(&child(CHILDREN), w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 1);
+    assert!(wb.blocks.contains_key(left_out));
+
+    apply_removed(&removed_event(child_hash(CHILDREN)), w1, &indexer, &mut wb);
+    assert!(!wb.blocks.contains_key(left_out));
+    assert!(wb.copies.is_empty());
+    assert_eq!(wb.counters.unknown_copy, 0);
 }
 
 #[test]
@@ -705,11 +825,8 @@ fn stored_width(hash: i64, width: i32, tokens: &[u32], parent: Option<i64>) -> K
     }
 }
 
-/// A hybrid engine registers the prompt's tail inside its last block as a
-/// prefix entry at its hash granularity: a one-block store narrower than
-/// the block of record whose parent is an intermediate hash it never
-/// publishes. It is counted and left out of the index, never a
-/// parent-less store or a root chain of its own.
+/// A hybrid engine registers the prompt's tail inside its last block as a prefix entry at its hash
+/// granularity, a one-block store narrower than the block of record.
 #[test]
 fn a_sub_block_store_is_counted_and_not_indexed() {
     let indexer = KvIndex::chain();
@@ -719,7 +836,6 @@ fn a_sub_block_store_is_counted_and_not_indexed() {
     apply_stored(&stored_width(1, 32, &first, None), w1, &indexer, &mut wb);
     assert_eq!(indexer.current_size(), 1);
 
-    // The tail entry: four tokens under a parent the chain never named.
     apply_stored(
         &stored_width(77, 4, &[1, 2, 3, 4], Some(555)),
         w1,
@@ -736,7 +852,6 @@ fn a_sub_block_store_is_counted_and_not_indexed() {
     assert_eq!(wb.counters.parentless_stores, 0, "not a parent-less store");
     assert_eq!(wb.counters.parentless_blocks, 0);
 
-    // The chain goes on from the full block as if the entry never came.
     let second: Vec<u32> = (32..64).collect();
     apply_stored(
         &stored_width(2, 32, &second, Some(1)),
@@ -747,7 +862,6 @@ fn a_sub_block_store_is_counted_and_not_indexed() {
     assert_eq!(indexer.current_size(), 2);
     assert_eq!(wb.counters.parentless_stores, 0);
 
-    // The engine's eventual removal of the entry finds nothing to take out.
     apply_removed(
         &KvBlocksRemoved {
             block_hashes: vec![77],
@@ -761,9 +875,6 @@ fn a_sub_block_store_is_counted_and_not_indexed() {
     assert_eq!(wb.counters.sub_block_stores, 1);
 }
 
-/// The block of record is the widest block the worker stored so far: a
-/// narrower store before any wider one is indexed as it comes, a wider
-/// store raises the record, and a width of zero says nothing either way.
 #[test]
 fn the_block_of_record_is_the_widest_block_stored() {
     let indexer = KvIndex::chain();
@@ -803,10 +914,6 @@ fn the_block_of_record_is_the_widest_block_stored() {
     assert_eq!(wb.counters.parentless_stores, 0);
 }
 
-/// A clear is the worker's new cache incarnation (its publisher restarted
-/// or resynced): the block of record goes with the blocks, so a worker
-/// that comes back with a narrower block indexes its stores as they come
-/// instead of counting every one as a sub-block store.
 #[test]
 fn a_clear_resets_the_block_of_record() {
     let indexer = KvIndex::chain();
@@ -841,8 +948,6 @@ fn a_clear_resets_the_block_of_record() {
     );
 }
 
-/// A store of a window group that carries tokens, the way the relay
-/// forwards a rank without a main-attention group.
 fn window_only_store(group: u32, hash: i64, parent: Option<i64>, tokens: &[u32]) -> KvCacheEvent {
     store_event(KvBlocksStored {
         blocks: vec![block(hash, tokens)],
@@ -854,7 +959,6 @@ fn window_only_store(group: u32, hash: i64, parent: Option<i64>, tokens: &[u32])
     })
 }
 
-/// A kind-less removal naming its group, as the engines publish them.
 fn removal_in(group: u32, hash: i64) -> KvCacheEvent {
     let mut removed = removed_event(hash);
     removed.group_idx = Some(group);
@@ -873,10 +977,6 @@ fn overlap(indexer: &KvIndex, worker: u32, hashes: &[ContentHash]) -> u32 {
 const SECOND: [u32; 4] = [50, 60, 70, 80];
 const THIRD: [u32; 4] = [90, 91, 92, 93];
 
-/// A worker whose attention is all sliding window has no main group:
-/// its window stores carry tokens and are the prefix index's, as a plain
-/// worker's; no view is made for it; a kind-less removal of the group
-/// leaves the index.
 #[test]
 fn a_window_only_workers_stores_and_removals_are_the_prefix_indexs() {
     let indexer = KvIndex::chain();
@@ -916,10 +1016,6 @@ fn a_window_only_workers_stores_and_removals_are_the_prefix_indexs() {
     );
 }
 
-/// A store the index skips (a residency agent's, a remote tier's) shows
-/// no group in a batch: a foreign main store ahead of a window-only
-/// worker's store leaves that store in the prefix index, and a foreign
-/// window store shows no group.
 #[test]
 fn a_foreign_store_in_a_batch_shows_no_group() {
     let indexer = KvIndex::chain();
@@ -964,9 +1060,6 @@ fn a_foreign_store_in_a_batch_shows_no_group() {
         (1, 0, 1, 1)
     );
 
-    // The group pass's own case: a worker whose main group has shown
-    // gets a foreign window store, which would show that group and give
-    // the worker a view; skipped, the worker keeps none.
     let w2 = indexer.intern_worker("http://w2:8000").unwrap();
     let mut wb = WorkerIndexState::default();
     let mut remote_window = window_only_store(2, 9, None, &THIRD);
@@ -987,9 +1080,6 @@ fn a_foreign_store_in_a_batch_shows_no_group() {
     assert_eq!((wb.counters.group_stores, wb.counters.remote), (0, 1));
 }
 
-/// A relay snapshot replays the stores after a clear in one batch: the
-/// batch reads as the stream did, and a removal after it still leaves
-/// the index.
 #[test]
 fn a_window_only_workers_snapshot_replay_reads_as_its_stream() {
     let indexer = KvIndex::chain();
@@ -1028,11 +1118,6 @@ fn a_window_only_workers_snapshot_replay_reads_as_its_stream() {
     assert_eq!(wb.counters.window_only_removals, 2);
 }
 
-/// A worker whose first batches carried only a window group's stores
-/// (its main signal) and then shows a main group: the index lets the
-/// signal's blocks go and the main group's stores rebuild it, the window
-/// group moves to the view, and its removals are the view's from then
-/// on, never the main group's blocks'.
 #[test]
 fn a_main_group_shown_later_moves_the_window_group_to_the_view() {
     let indexer = KvIndex::chain();
@@ -1047,9 +1132,6 @@ fn a_main_group_shown_later_moves_the_window_group_to_the_view() {
     );
     assert!(routable(&indexer, w1, &one));
 
-    // The main lane's batch of the same block: the signal's copy goes,
-    // the main group's comes, one copy counted, the window group known
-    // to the view.
     let mut main = stored_event(1, &TOKENS);
     main.group_idx = Some(1);
     main.kv_cache_spec_kind = Some("full_attention".to_string());
@@ -1066,9 +1148,6 @@ fn a_main_group_shown_later_moves_the_window_group_to_the_view() {
         "the main group's copy is the only one"
     );
 
-    // The window group's later store is the view's, and its removals
-    // are the view's: the main group's blocks stand until the main
-    // group lets them go.
     apply_events(
         &[group_store(0, Some("sliding_window"), Some(64), &[1])],
         w1,
@@ -1095,9 +1174,6 @@ fn a_main_group_shown_later_moves_the_window_group_to_the_view() {
     assert_eq!(indexer.current_size(), 1);
 }
 
-/// Two groups gave a worker its main signal: whose block is whose is
-/// unknown at the restart, so the view stays incomplete and the overlap
-/// stands until a clear, counted as a late view is.
 #[test]
 fn two_signal_groups_leave_the_restarted_view_incomplete() {
     let indexer = KvIndex::chain();
@@ -1127,11 +1203,6 @@ fn two_signal_groups_leave_the_restarted_view_incomplete() {
     assert!(wb.shown.knows_group(0) && wb.shown.knows_group(2));
 }
 
-/// The restart's wait is bounded. Hashes-only stores of the window group
-/// before any main group fill the worker's view with blocks waiting for
-/// a name; when the main group shows, the signal's own block finds the
-/// wait full and is counted dropped, and the worker's counter reads the
-/// view's count after the restart.
 #[test]
 fn a_signal_block_the_restarts_full_wait_refuses_counts_as_dropped() {
     let indexer = KvIndex::chain();
@@ -1144,8 +1215,7 @@ fn a_signal_block_the_restarts_full_wait_refuses_counts_as_dropped() {
         &mut wb,
     );
 
-    // Blocks the view has no name for wait in it, up to its bound: fill
-    // the wait in batches until a batch adds nothing.
+    // Blocks the view has no name for wait in it, up to its bound.
     const BATCH: i64 = 1 << 16;
     let waiting_store = |from: i64| {
         let hashes: Vec<i64> = (from..from + BATCH).collect();
@@ -1173,9 +1243,6 @@ fn a_signal_block_the_restarts_full_wait_refuses_counts_as_dropped() {
     assert!(dropped > 0, "the last batch found the wait full");
     assert_eq!(wb.counters.group_dropped, dropped);
 
-    // The main group shows: the signal's block leaves the index and
-    // asks the full wait for a place; refused, it is counted dropped,
-    // and the counter reads the view.
     let mut main = stored_event(2, &SECOND);
     main.group_idx = Some(1);
     main.kv_cache_spec_kind = Some("full_attention".to_string());
@@ -1195,9 +1262,6 @@ fn a_signal_block_the_restarts_full_wait_refuses_counts_as_dropped() {
     );
 }
 
-/// Two groups gave a worker its main signal and their blocks left the
-/// index before the main group showed: the restart finds no block under
-/// the view, so the view is complete and no late view is counted.
 #[test]
 fn a_restart_over_no_blocks_counts_no_late_view() {
     let indexer = KvIndex::chain();
@@ -1231,8 +1295,6 @@ fn a_restart_over_no_blocks_counts_no_late_view() {
     assert_eq!(indexer.current_size(), 1, "the main group's block is in");
 }
 
-/// A window-only worker's second copy of a block (an engine's resend)
-/// needs a second removal, as a main group's does.
 #[test]
 fn a_window_only_workers_second_copy_needs_a_second_removal() {
     let indexer = KvIndex::chain();
@@ -1258,9 +1320,6 @@ fn a_window_only_workers_second_copy_needs_a_second_removal() {
     assert_eq!(wb.counters.window_only_removals, 2);
 }
 
-/// A hybrid worker whose window stores carry tokens (an engine that
-/// publishes every group's blocks with their tokens): the main group's
-/// store in the same batch keeps them the view's.
 #[test]
 fn a_hybrid_workers_tokenful_window_store_stays_in_the_view() {
     let indexer = KvIndex::chain();
@@ -1281,4 +1340,213 @@ fn a_hybrid_workers_tokenful_window_store_stays_in_the_view() {
         (wb.counters.window_only_stores, wb.counters.group_stores),
         (0, 1)
     );
+}
+
+#[test]
+fn a_stores_width_is_its_first_blocks() {
+    let store = |widths: &[i32]| KvBlocksStored {
+        blocks: widths
+            .iter()
+            .map(|&block_size| KvBlock {
+                block_size,
+                ..KvBlock::default()
+            })
+            .collect(),
+        ..KvBlocksStored::default()
+    };
+    let rows: [(&[i32], Option<u32>); 5] = [
+        (&[], None),
+        (&[0], None),
+        (&[-16], None),
+        (&[16], Some(16)),
+        (&[16, 32], Some(16)),
+    ];
+    for (widths, width) in rows {
+        assert_eq!(store_width(&store(widths)), width, "{widths:?}");
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Marks(Vec<i64>);
+
+impl HeldBlocks for Marks {
+    fn contains_key(&self, hash: SequenceHash) -> bool {
+        self.0.iter().any(|&mark| SequenceHash::from(mark) == hash)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn hashes(&self) -> Vec<SequenceHash> {
+        self.0
+            .iter()
+            .map(|&mark| SequenceHash::from(mark))
+            .collect()
+    }
+}
+
+#[test]
+fn a_lent_map_is_the_states_for_one_call() {
+    let mut wb = WorkerIndexState::<Marks>::default();
+    wb.blocks.0.push(9);
+    let mut lent = Marks(vec![1]);
+
+    let (inside, held) = wb.holding(&mut lent, |wb| {
+        wb.blocks.0.push(2);
+        wb.blocks.0.clone()
+    });
+    assert_eq!(inside, [1, 2], "`apply` wrote the lent map");
+    assert_eq!(held, 2, "the count is the lent map's at the call's end");
+    assert_eq!(lent, Marks(vec![1, 2]), "the lender has its map again");
+    assert_eq!(wb.blocks, Marks(vec![9]), "the state has its own map again");
+}
+
+#[test]
+fn an_apply_that_unwinds_leaves_both_maps_where_they_were() {
+    let mut wb = WorkerIndexState::<Marks>::default();
+    wb.blocks.0.push(9);
+    let mut lent = Marks::default();
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: ((), usize) = wb.holding(&mut lent, |wb| {
+            wb.blocks.0.push(2);
+            panic!("the call unwinds")
+        });
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(lent, Marks(vec![2]), "the lender has its map again");
+    assert_eq!(wb.blocks, Marks(vec![9]), "the state has its own map again");
+}
+
+#[test]
+fn an_emptied_index_hands_its_view_to_a_state_that_holds_one() {
+    let indexer = KvIndex::chain();
+    let other = indexer.intern_worker("http://w0:8000").unwrap();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    wb.index_emptied_in(&indexer, w1);
+    assert!(wb.groups.is_none(), "a state without a view takes none");
+    assert!(indexer.groups().is_empty(), "and none is made");
+
+    apply_events(
+        &[
+            store_event(stored_event(1, &TOKENS)),
+            group_store(1, Some("sliding_window"), Some(5), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let before = wb.groups.clone().expect("the group's store makes the view");
+    assert_eq!(before.retained_blocks(), 1);
+    indexer.groups().remove(w1);
+    wb.index_emptied_in(&indexer, w1);
+    assert_eq!(before.retained_blocks(), 0, "the view before is emptied");
+    let after = wb.groups.clone().expect("the state holds a view still");
+    assert!(!Arc::ptr_eq(&before, &after), "and it is let go");
+    let index = indexer.groups().get(w1).expect("the index's view");
+    assert!(
+        Arc::ptr_eq(&after, &index),
+        "the state's view is the index's view of its worker"
+    );
+    assert!(
+        indexer.groups().get(other).is_none(),
+        "no view of another worker is made"
+    );
+}
+
+#[test]
+fn a_snapshot_chunk_does_not_observe_event_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::common_proto::KvSnapshotChunk;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+    const WORKER_URL: &str = "grpc://snap-lag:9000";
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let count = |name: &str, extra: &[&str]| -> Option<f64> {
+        let worker = format!("worker=\"{WORKER_URL}\"");
+        handle
+            .render()
+            .lines()
+            .find(|line| {
+                line.starts_with(name)
+                    && line.contains(&worker)
+                    && extra.iter().all(|label| line.contains(label))
+            })
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker(WORKER_URL).unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let snapshot_batch = KvEventBatch {
+        sequence_number: 1,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(1, &TOKENS))],
+        dp_rank: Some(0),
+        snapshot: Some(KvSnapshotChunk {
+            index: 0,
+            count: 1,
+            blocks: 1,
+            unknown_before: 0,
+        }),
+        load: None,
+    };
+    let live_batch = KvEventBatch {
+        sequence_number: 2,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(2, &[5, 6, 7, 8]))],
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        let measured = apply_batch_measured(&snapshot_batch, WORKER_URL, w1, &indexer, &mut wb);
+        assert!(
+            measured.lag.is_none(),
+            "a snapshot chunk must report no delivery lag"
+        );
+
+        let _ = apply_counted(
+            &snapshot_batch,
+            WORKER_URL,
+            w1,
+            &indexer,
+            &mut wb,
+            "snapshot",
+            "snapshot",
+        );
+        assert_eq!(
+            count("smg_kv_event_lag_seconds_count{", &[]),
+            None,
+            "snapshot chunks must not observe smg_kv_event_lag_seconds"
+        );
+        assert_eq!(
+            count("smg_kv_event_batches_total{", &["disposition=\"snapshot\""]),
+            Some(1.0)
+        );
+
+        let _ = apply_counted(
+            &live_batch,
+            WORKER_URL,
+            w1,
+            &indexer,
+            &mut wb,
+            "stored",
+            "applied",
+        );
+        assert_eq!(
+            count("smg_kv_event_lag_seconds_count{", &[]),
+            Some(1.0),
+            "only the live batch should observe smg_kv_event_lag_seconds"
+        );
+    });
 }

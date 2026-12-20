@@ -1,0 +1,4 @@
+apiVersion: smg.policy/v1
+profiles: { fast: { pick: fastest } }
+bindings:
+  - profile: fast

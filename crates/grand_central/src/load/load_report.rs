@@ -1,0 +1,338 @@
+use std::{
+    iter,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use smg_worker::worker::{NamedValue, WorkerLoadResponse};
+
+use crate::{
+    document::spec::AcrossRanks,
+    engine::view::{permille, LoadRow, Role, SignalSource},
+    load::signals::SignalColumn,
+};
+
+/// One worker's load row sums request and token counts and averages KV
+/// ratios across the ranks. A prefill's drain is its measured input
+/// capacity, which only a complete report with every rank's rate states: a
+/// partial report or a rank without a rate leaves it unknown (zero), and
+/// the scorer prices the worker at the fleet's nominal rate. Any other
+/// role's drain is the generation rate of the ranks with a request running.
+/// A known rate under one token a second reads as one, zero being unknown.
+/// The resident tokens are counted by such a complete report alone: a
+/// rank the report leaves out holds tokens no sum of the others states.
+/// Their sum over the ranks is exact in any order of the ranks, in a count
+/// wider than a rank's: the row's field reads a sum past it as the most it
+/// states and one under zero as none, and nothing wraps.
+/// `source` says where the report came from. Age runs from the oldest rank
+/// to `now`. An unstamped rank or an empty report uses `sampled_at`.
+pub fn load_row(
+    report: &WorkerLoadResponse,
+    role: Role,
+    now: Instant,
+    sampled_at: Instant,
+    source: SignalSource,
+) -> LoadRow {
+    let (mut row, oldest) = sampled_row(report, role, sampled_at, source);
+    let age = now.saturating_duration_since(oldest).as_millis();
+    row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
+    row
+}
+
+/// A decision sets the age later on its own clock.
+pub(crate) fn sampled_row(
+    report: &WorkerLoadResponse,
+    role: Role,
+    sampled_at: Instant,
+    source: SignalSource,
+) -> (LoadRow, Instant) {
+    let mut oldest = None;
+    let mut running: i64 = 0;
+    let mut queued: i64 = 0;
+    let mut uncached: i64 = 0;
+    let mut max_running: i64 = 0;
+    let mut kv_usage = 0.0f64;
+    let mut active_kv = 0.0f64;
+    let mut live_rate = 0.0f64;
+    // A rank out of the current ones counts as one the report left out.
+    let counted = report.current_ranks().count();
+    let complete = report.lists_every_rank() && counted == report.loads.len();
+    let mut prefill_rate: Option<f64> = complete.then_some(0.0);
+    let mut resident: Option<i128> = complete.then_some(0);
+    let mut queue_complete = complete
+        && !report.dp_rank_count_unverified
+        && usize::try_from(report.dp_rank_count).ok() == Some(counted);
+    // Ordinary rows can be reordered. An ordered listing can prove uniqueness
+    // at any rank number; unordered listings outside the bitset stay unknown.
+    let (mut queue_ranks, mut last_rank) = (0u64, -1);
+    let (mut queue_ordered, mut queue_distinct) = (true, true);
+    for rank in report.current_ranks() {
+        if queue_complete {
+            let id = rank.dp_rank;
+            queue_complete = id >= 0
+                && rank.worker.is_none()
+                && !rank.is_placeholder
+                && rank.num_running_reqs >= 0
+                && rank.num_waiting_reqs >= 0
+                && rank.num_waiting_uncached_tokens >= 0
+                // A missing count or token measurement can appear as zero.
+                && (rank.num_waiting_uncached_tokens > 0) == (rank.num_waiting_reqs > 0);
+            queue_ordered &= last_rank < id;
+            last_rank = id;
+            if (0..64).contains(&id) {
+                let bit = 1u64 << id;
+                queue_distinct &= queue_ranks & bit == 0;
+                queue_ranks |= bit;
+            } else {
+                queue_distinct = false;
+            }
+        }
+        let own = rank.sampled_at.unwrap_or(sampled_at);
+        oldest = Some(own.min(oldest.unwrap_or(own)));
+        running += i64::from(rank.num_running_reqs);
+        queued += i64::from(rank.num_waiting_reqs);
+        uncached += i64::from(rank.num_waiting_uncached_tokens);
+        max_running += i64::from(rank.max_running_requests);
+        kv_usage += rank.token_usage;
+        active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
+        match role {
+            Role::Prefill => {
+                prefill_rate = prefill_rate
+                    .zip(
+                        rank.prefill_throughput
+                            .filter(|rate| rate.is_finite() && *rate > 0.0),
+                    )
+                    .map(|(sum, rate)| sum + rate);
+            }
+            _ if rank.num_running_reqs > 0 => live_rate += rank.gen_throughput,
+            _ => {}
+        }
+        resident = resident
+            .zip(rank.num_resident_tokens)
+            .map(|(sum, count)| sum + i128::from(count));
+    }
+    if role == Role::Prefill {
+        live_rate = prefill_rate.unwrap_or(0.0);
+    }
+    let ranks = counted.max(1) as f64;
+    let row = LoadRow {
+        running: narrow(running),
+        queued: narrow(queued),
+        queue_complete: queue_complete && (queue_ordered || queue_distinct),
+        waiting_uncached_tokens: narrow(uncached),
+        kv_usage_permille: permille(kv_usage / ranks),
+        active_kv_permille: permille(active_kv / ranks),
+        live_rate: if live_rate.is_finite() && live_rate > 0.0 {
+            // Zero says no rate: cut to it, a rate under one token a second
+            // would drain its row at the mean rate of the row's peers.
+            live_rate.clamp(1.0, f64::from(u32::MAX)) as u32
+        } else {
+            0
+        },
+        resident_tokens: resident.map_or(0, narrow),
+        // Counted when the report is complete and every rank it lists sends it.
+        resident_counted: resident.is_some(),
+        report_age_ms: 0,
+        source,
+        max_running: narrow(max_running),
+    };
+    (row, oldest.unwrap_or(sampled_at))
+}
+
+fn narrow(count: impl Into<i128>) -> u32 {
+    u32::try_from(count.into().max(0)).unwrap_or(u32::MAX)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReportSample {
+    Report {
+        width: i32,
+        at: Instant,
+    },
+    Rank {
+        id: i32,
+        at: Option<Instant>,
+        excluded: bool,
+    },
+}
+
+/// Returns whether `report` at `at` differs from `previous` (always, when `previous` is empty), and
+/// leaves `previous` holding its samples.
+pub(crate) fn report_samples(
+    report: &WorkerLoadResponse,
+    at: Instant,
+    previous: &mut Vec<ReportSample>,
+) -> bool {
+    let header = ReportSample::Report {
+        width: report.dp_rank_count,
+        at,
+    };
+    let ranks = || {
+        report.loads.iter().map(|rank| ReportSample::Rank {
+            id: rank.dp_rank,
+            at: rank.sampled_at,
+            excluded: rank.verdict_excluded,
+        })
+    };
+    let mut changed = true;
+    if previous.first() == Some(&header) && previous.len() == report.loads.len() + 1 {
+        let saved = &mut previous[1..];
+        if saved.iter().copied().eq(ranks()) {
+            return false;
+        }
+        if !saved.is_sorted() || !ranks().is_sorted() {
+            let mut current: Vec<_> = ranks().collect();
+            current.sort_unstable();
+            saved.sort_unstable();
+            changed = saved != current.as_slice();
+        }
+    }
+    // Keep the input order so an unchanged snapshot needs no sort.
+    previous.clear();
+    previous.extend(iter::once(header).chain(ranks()));
+    changed
+}
+
+/// `columns` must stand in name order, as [`AppliedSpec::signal_columns`] gives them: a name is
+/// found by binary search. A row has a value only where every rank states the name under one
+/// unit; a value is sampled at its entry's instant, less its own age where stated.
+///
+/// [`AppliedSpec::signal_columns`]: crate::document::AppliedSpec::signal_columns
+pub fn signal_values(
+    report: &WorkerLoadResponse,
+    columns: &[SignalColumn],
+    sampled_at: Instant,
+    mut each: impl FnMut(&SignalColumn, &str, f64, Instant),
+) {
+    // A rank out of the current ones states no value, so no name has every rank.
+    if columns.is_empty() || report.current_ranks().count() < report.loads.len() {
+        return;
+    }
+    let ranks = match report.loads.as_slice() {
+        [] => return,
+        [rank] if columns.len() <= u64::BITS as usize => {
+            let own = rank.sampled_at.unwrap_or(sampled_at);
+            let mut read = 0u64;
+            for stated in rank.named_values() {
+                let Some(at) = column_of(columns, &stated.name) else {
+                    continue;
+                };
+                let bit = 1u64 << at;
+                if read & bit == 0 {
+                    read |= bit;
+                    let sampled = sampled(&stated, own);
+                    each(&columns[at], &stated.unit, stated.value, sampled);
+                }
+            }
+            return;
+        }
+        ranks => ranks,
+    };
+    let mut made: Vec<Option<Made>> = vec![None; columns.len()];
+    for (nth, rank) in (0u32..).zip(ranks) {
+        let own = rank.sampled_at.unwrap_or(sampled_at);
+        for stated in rank.named_values() {
+            let Some(at) = column_of(columns, &stated.name) else {
+                continue;
+            };
+            let sampled = sampled(&stated, own);
+            let across = columns[at].across_ranks();
+            Made::join(
+                &mut made[at],
+                nth,
+                across,
+                &stated.unit,
+                stated.value,
+                sampled,
+            );
+        }
+    }
+    hand(columns, made, ranks.len() as u32, each);
+}
+
+fn column_of(columns: &[SignalColumn], name: &str) -> Option<usize> {
+    let found = columns.binary_search_by(|column| column.name().cmp(name));
+    found.ok()
+}
+
+fn sampled(stated: &NamedValue, sampled_at: Instant) -> Instant {
+    stated.age_ms.map_or(sampled_at, |age| {
+        let age = Duration::from_millis(u64::from(age));
+        sampled_at.checked_sub(age).unwrap_or(sampled_at)
+    })
+}
+
+fn hand(
+    columns: &[SignalColumn],
+    made: impl IntoIterator<Item = Option<Made>>,
+    count: u32,
+    mut each: impl FnMut(&SignalColumn, &str, f64, Instant),
+) {
+    for (column, made) in columns.iter().zip(made) {
+        let Some(made) = made.filter(|made| made.ranks == count) else {
+            continue;
+        };
+        let value = match column.across_ranks() {
+            AcrossRanks::Mean => made.value / f64::from(count),
+            AcrossRanks::Sum | AcrossRanks::Max | AcrossRanks::Min => made.value,
+        };
+        each(column, &made.unit, value, made.oldest);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Made {
+    ranks: u32,
+    unit: Arc<str>,
+    value: f64,
+    oldest: Instant,
+}
+
+impl Made {
+    fn join(
+        slot: &mut Option<Self>,
+        nth: u32,
+        across: AcrossRanks,
+        unit: &Arc<str>,
+        value: f64,
+        sampled: Instant,
+    ) {
+        match slot {
+            None if nth == 0 => {
+                *slot = Some(Self {
+                    ranks: 1,
+                    unit: Arc::clone(unit),
+                    value,
+                    oldest: sampled,
+                });
+            }
+            Some(row) if row.ranks == nth => {
+                if row.unit == *unit {
+                    row.ranks += 1;
+                    row.value = joined(across, row.value, value);
+                    row.oldest = row.oldest.min(sampled);
+                } else {
+                    *slot = None;
+                }
+            }
+            // A rank before this one left the name out or stated
+            // another unit, or this rank states the name once more.
+            _ => {}
+        }
+    }
+}
+
+fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
+    match across {
+        AcrossRanks::Sum | AcrossRanks::Mean => so_far + next,
+        AcrossRanks::Max | AcrossRanks::Min if !(so_far.is_finite() && next.is_finite()) => {
+            f64::NAN
+        }
+        AcrossRanks::Max => so_far.max(next),
+        AcrossRanks::Min => so_far.min(next),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/load/load_report/tests.rs"]
+pub(crate) mod tests;

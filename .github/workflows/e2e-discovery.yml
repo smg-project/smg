@@ -17,7 +17,6 @@ on:
       - crates/service_discovery/**
       # The gateway as discovery's host: its registry, its stamp and its job queue.
       - model_gateway/src/discovery_host.rs
-      - model_gateway/src/discovery_host/**
       - model_gateway/src/mesh/discovery/**
       # The start/skip gating for both discoveries now lives in `startup`,
       # and `cli/configure.rs` owns the CLI -> discovery-config conversion
@@ -35,7 +34,7 @@ on:
       - crates/worker/src/workflow.rs
       - crates/worker/src/worker.rs
       - crates/mock_worker/**
-      - model_gateway/tests/discovery/k8s_discovery_test.rs
+      - model_gateway/integration/tests/discovery/k8s_discovery_test.rs
       - e2e_test/discovery/**
       - .github/workflows/e2e-discovery.yml
   schedule:
@@ -51,6 +50,14 @@ on:
 # run shares go through the run's own token.
 permissions:
   contents: read
+
+# One group per pull request: a newer push cancels the run of the commit it
+# replaced, and cancel-pr-workflows.yml cancels the run when the pull request
+# closes (keep the group's pull request form in sync with it). A scheduled or
+# manual run has a group of its own and runs to its end.
+concurrency:
+  group: e2e-discovery-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:

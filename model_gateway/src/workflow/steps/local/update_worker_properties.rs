@@ -1,18 +1,17 @@
-//! Step to update worker properties.
-
 use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
-use openai_protocol::worker::{WorkerModels, WorkerSpec, WorkerStatus};
+use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStatus};
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
+    connection::http_client::STALE_POOL_TLS_POLICY,
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
     workflow::{
-        kv_transfer_value, model_card_for_labels, report_for_rank,
-        validate_constrained_decoding_label, DP_WIDTH_LABELS,
+        card_for_worker_labels, kv_transfer_value, report_for_rank, unnamed_grammar_start_warning,
+        validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
     },
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::check_local_worker::{validate_parser_overrides, warn_on_conflicting_parser_overrides};
@@ -22,12 +21,6 @@ use crate::{
     workflow::data::{require_app_context, WorkerUpdateWorkflowData},
 };
 
-/// Step to update worker properties.
-///
-/// This step creates new worker instances with updated properties and
-/// re-registers them to replace the old workers in the registry. The model
-/// card registration built from a worker's labels follows the labels it has
-/// after the update (`models_for_labels`).
 pub struct UpdateWorkerPropertiesStep;
 
 #[async_trait]
@@ -37,14 +30,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
         context: &mut WorkflowContext<WorkerUpdateWorkflowData>,
     ) -> WorkflowResult<StepResult> {
         let request = &context.data.config;
-        // A label refresh replaces what discovery read before with what the
-        // engine reports now (an operator's own labels keep their values) and
-        // rebuilds a worker only when that changes something; an API update
-        // merges the request's labels into the existing ones.
         let refresh = context.data.refresh_discovered_labels;
-        // The engine's KV transfer metadata travels in its report under label
-        // names. Take it out before merging labels and apply it to the same
-        // dedicated fields as registration.
+        // The engine's KV transfer metadata travels in its report under label names: take it out
+        // before merging labels.
         let (fresh_engine_labels, fresh_kv) = match context.data.fresh_engine_labels.clone() {
             Some(mut fresh) => {
                 let kv = EngineKvMetadata::take(&mut fresh);
@@ -73,16 +61,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
 
         let mut updated_workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_update.len());
 
-        // The labels each worker ends up with: the request's merged into its
-        // own. The admin check held the cap against the labels the worker had
-        // when the request arrived; updates queued together each passed it,
-        // so it is held again here, over the labels actually merged, and only
-        // when the merge adds keys: a worker over the cap through the labels
-        // discovered at registration still takes a rewrite of its keys and an
-        // update of its other properties. Every rank is checked before any is
-        // replaced, so a refusal leaves no partial update behind. The model
-        // card follows the labels, and a parser override the labels now name
-        // must be one the gateway can read with, as at registration.
+        // An API update's label cap is held again over the merged labels, only when the merge
+        // adds keys; every rank is checked before any is replaced, so a refusal leaves no partial
+        // update.
         let merged = workers_to_update
             .iter()
             .map(|worker| {
@@ -95,9 +76,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         &worker.metadata().discovered_labels,
                         &fresh_in_rank_space(worker, fresh),
                     );
-                    // An engine that reports a `constrained_decoding` naming no
-                    // policy is refused as at registration: the job fails with
-                    // the reason and the worker keeps the labels it had.
                     validate_constrained_decoding_label(
                         &labels,
                         worker.url(),
@@ -105,15 +83,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     )?;
                     labels
                 } else {
-                    // A window set here is the worker's only window, as at
-                    // registration (see `merge_labels`).
                     let updated_labels = match request.labels {
                         Some(ref new_labels) => {
-                            // The admin check refused labels for a discovered
-                            // worker when the request arrived, but a provider
-                            // can register the URL between then and this job
-                            // (its upsert queued first): held again against
-                            // the worker the update would change.
+                            // A provider can register the URL between the admin check and this job
+                            // (its upsert queued first), so the discovered-worker refusal is held
+                            // again here.
                             if let Some(provider) = existing.get(DISCOVERY_PROVIDER_LABEL) {
                                 return Err(WorkflowError::StepFailed {
                                     step_id: StepId::new("update_worker_properties"),
@@ -125,13 +99,15 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                                     ),
                                 });
                             }
+                            validate_bootstrap_port_label(
+                                new_labels,
+                                worker.url(),
+                                "update_worker_properties",
+                            )?;
                             merge_labels(existing, new_labels)
                         }
                         None => existing.clone(),
                     };
-                    // A `constrained_decoding` label sent in the update must name a
-                    // policy, as at registration (`create_worker`): a typo would
-                    // otherwise read as `requested` from here on.
                     validate_constrained_decoding_label(
                         &updated_labels,
                         worker.url(),
@@ -155,9 +131,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 };
                 let (models, card_fields) =
                     models_for_labels(worker.as_ref(), existing, &updated_labels);
-                // A parser override the labels now name is checked as at
-                // registration: it must be one the gateway reads with, and a
-                // peer of the model with another one is warned about.
                 if card_fields
                     .iter()
                     .any(|field| matches!(*field, "tool_parser" | "reasoning_parser"))
@@ -166,9 +139,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         validate_parser_overrides(
                             card,
                             worker.url(),
-                            app_context.router_config.parser,
-                            app_context.tool_parser_factory.as_ref(),
-                            app_context.reasoning_parser_factory.as_ref(),
                         )
                         .map_err(|message| WorkflowError::StepFailed {
                             step_id: StepId::new("update_worker_properties"),
@@ -189,10 +159,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             workers_to_update.iter().zip(merged).enumerate()
         {
             if refresh {
-                // The engine's id is the worker's live id from here, rebuilt
-                // or not (a rebuilt worker shares the cell): the id a handoff
-                // must target is the one the engine reports, as the recovery
-                // re-read holds.
+                // The engine's id is the worker's live id from here, rebuilt or not (a rebuilt
+                // worker shares the cell).
                 fresh_kv.apply_engine_id(worker);
             }
             if refresh
@@ -205,6 +173,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 );
                 continue;
             }
+            let lost_start = fresh_engine_labels
+                .as_ref()
+                .filter(|_| refresh)
+                .and_then(|fresh| refresh_left_no_grammar_start(worker, &updated_labels, fresh));
             if !card_fields.is_empty() {
                 info!(
                     worker_url = %worker.redacted_url(),
@@ -212,15 +184,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     "The worker's model card follows its labels"
                 );
             }
-            // A key an update sets is the operator's from then on, whatever
-            // value it carries: it leaves the discovered set, so a later
-            // refresh keeps it even when the engine reports another value.
+            // A key an update sets is the operator's from then on: it leaves the discovered set, so
+            // a later refresh keeps it even when the engine reports another value.
             let discovered_labels = match (refresh, fresh_engine_labels.as_ref()) {
-                // A refresh records the engine's report minus the keys the
-                // operator owns (a value that differs from the recorded report,
-                // or a key the report never had), so ownership survives the
-                // rebuilds between an operator's setting and the engine's next
-                // change of that value.
                 (true, Some(fresh)) => {
                     let before = &worker.metadata().discovered_labels;
                     let current = &worker.metadata().spec.labels;
@@ -242,38 +208,30 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 }
                 _ => (*worker.metadata().discovered_labels).clone(),
             };
-            // Resolve priority and cost: use update value if specified, otherwise keep existing
             let updated_priority = request.priority.unwrap_or_else(|| worker.priority());
             let updated_cost = request.cost.unwrap_or_else(|| worker.cost());
 
-            // Build updated health config from resolved runtime config
             let existing_health = &worker.metadata().health_config;
             let updated_health_config = match &request.health {
                 Some(update) => update.apply_to(existing_health),
                 None => existing_health.clone(),
             };
 
-            // Determine API key: use new one if provided, otherwise keep existing
             let updated_api_key = request
                 .api_key
                 .clone()
                 .or_else(|| worker.metadata().spec.api_key.clone());
 
-            // Keep the full spec so a metadata update preserves PD transport
-            // and DP configuration.
-            //
-            // Status: a metadata-only update is not a re-registration — the
-            // worker is the same endpoint. Preserve the old status so a
-            // healthy worker stays routable through the update. The one
-            // exception is when the update flips `disable_health_check` to
-            // `true`: the health checker skips disabled workers, so a stale
-            // Pending/NotReady status would never recover. Force Ready in
-            // that case.
+            // A metadata-only update keeps the old status; when `disable_health_check` is true the
+            // health checker skips the worker, so a stale status would never recover: force Ready.
             let next_status = if updated_health_config.disable_health_check {
                 WorkerStatus::Ready
             } else {
                 worker.status()
             };
+            let (overrides, defaults) = app_context
+                .registration_settings
+                .overload_for(&worker.metadata().spec);
             let mut builder = BasicWorkerBuilder::carrying(worker)
                 .labels(updated_labels)
                 .models(models)
@@ -281,30 +239,40 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 .health_config(updated_health_config.clone())
                 .priority(updated_priority)
                 .cost(updated_cost)
-                // The effective overload thresholds re-resolve against the
-                // same gateway defaults registration used.
-                .overload_defaults(app_context.router_config.worker_overload_thresholds())
+                .overload(overrides)
+                .overload_defaults(defaults)
                 .status(next_status);
             if refresh {
-                // A connector or role the operator configured none of follows
-                // the engine's report; a configured one stands, as at
-                // registration.
                 builder = fresh_kv.fill_fields(builder, &worker.metadata().spec);
             }
 
-            // Adopt the old worker's client only if it was materialized: a
-            // never-HTTP worker (ZMQ) keeps a deferred slot instead of having
-            // a client it will never use built for the replacement.
-            if let Some(client) = worker.http_client_handle_if_initialized() {
-                builder = builder.http_client(client);
+            // `BasicWorkerBuilder::carrying` preserves the HTTP client slot and policy guard; fail
+            // closed if the pool's BackendTLSPolicy rotated or disappeared before this rebuild.
+            if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+                if let Some(guard) = previous.http_client_policy_guard() {
+                    if !guard.is_current() {
+                        if refresh {
+                            debug!(
+                                worker_url = %worker.redacted_url(),
+                                "InferencePool BackendTLSPolicy changed during label refresh; \
+                                 skipping stale rebuild"
+                            );
+                            continue;
+                        }
+                        return Err(WorkflowError::StepFailed {
+                            step_id: StepId::new("update_worker_properties"),
+                            message: format!(
+                                "worker {} {STALE_POOL_TLS_POLICY}",
+                                worker.redacted_url(),
+                            ),
+                        });
+                    }
+                }
             }
-
             if let Some(ref api_key) = updated_api_key {
                 builder = builder.api_key(api_key.clone());
             }
 
-            // The spec retains the ZMQ address and engine count. The connect
-            // signal still has to come from the registry.
             builder =
                 builder.connect_signal_tx(app_context.worker_registry.connect_signal_sender());
 
@@ -316,25 +284,15 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             }
             let new_worker: Arc<dyn Worker> = Arc::new(new_worker);
 
-            // Replace the worker in the registry (overwrite-then-diff),
-            // against the id and revision the find step captured: a worker
-            // updated or replaced meanwhile (a provider registering its
-            // address included) fails the guard and is left as it is, and one
-            // removed (or removed and registered again at the same address,
-            // under a new id) is neither brought back nor touched. A refresh
-            // is dropped, and the next transition into service refreshes
-            // again; an update fails, rather than overwrite the newer
-            // registration with a rebuild of the one it found.
-            let worker_id = match snapshot.as_ref().and_then(|entries| entries.get(index)) {
+            // Replace against the id and revision the find step captured: a worker updated,
+            // replaced or removed meanwhile fails the guard; a refresh is dropped, an update fails.
+            match snapshot.as_ref().and_then(|entries| entries.get(index)) {
                 Some((id, expected))
                     if app_context.worker_registry.replace_claiming_local(
                         id,
                         new_worker.clone(),
                         *expected,
-                    ) =>
-                {
-                    id.clone()
-                }
+                    ) => {}
                 _ if refresh => {
                     debug!(
                         worker_url = %worker.redacted_url(),
@@ -352,29 +310,45 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         ),
                     });
                 }
-            };
+            }
 
-            // Same-URL replace preserves the existing shared runtime. If the
-            // update disables health checks, force the lifecycle to Ready so
-            // the worker does not stay stuck in a non-routable pre-update
-            // status while the manager correctly skips future probes.
-            if updated_health_config.disable_health_check {
-                let _ = app_context
-                    .worker_registry
-                    .transition_status(&worker_id, WorkerStatus::Ready);
+            if let Some(warning) = lost_start {
+                warn!("{warning}");
             }
 
             updated_workers.push(new_worker);
         }
 
-        // Log result
+        // A connected endpoint's fresh labels may equal its provisional labels; its rank
+        // registration still has to run, with the worker's effective labels.
+        if refresh && workers_to_update.len() == 1 {
+            if let Some((id, found_revision)) =
+                snapshot.as_ref().and_then(|entries| entries.first())
+            {
+                let (source, revision) = match updated_workers.first() {
+                    Some(updated) => (updated, updated.revision()),
+                    None => (&workers_to_update[0], *found_revision),
+                };
+                let published = app_context
+                    .worker_registry
+                    .expand_connected_zmq_ranks(id, revision, source)
+                    .map_err(|message| WorkflowError::StepFailed {
+                        step_id: StepId::new("update_worker_properties"),
+                        message,
+                    })?;
+                if !published.is_empty() {
+                    context.data.expanded_zmq_source = Some(Arc::clone(source));
+                    updated_workers = published.into_iter().map(|(_, rank)| rank).collect();
+                }
+            }
+        }
+
         if updated_workers.len() == 1 {
             info!("Updated worker {}", updated_workers[0].redacted_url());
         } else {
             info!("Updated {} workers", updated_workers.len());
         }
 
-        // Store updated workers for subsequent steps
         context.data.updated_workers = Some(updated_workers);
 
         Ok(StepResult::Success)
@@ -385,12 +359,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
     }
 }
 
-/// The worker's model cards for the labels it has now. Registration builds a
-/// local worker's one card from its labels (`build_model_card`), and that card
-/// follows them (`model_card_for_labels`); what the operator set by hand
-/// stands. The cards of an external worker come from the provider's model
-/// list, and a list of cards from elsewhere too, so those are left as they
-/// are. Also the names of the fields that changed.
 fn models_for_labels(
     worker: &dyn Worker,
     labels_before: &HashMap<String, String>,
@@ -399,16 +367,13 @@ fn models_for_labels(
     let spec = &worker.metadata().spec;
     match &spec.models {
         WorkerModels::Single(card) if spec.runtime_type != RuntimeType::External => {
-            let (card, changed) = model_card_for_labels(card, labels_before, labels_now);
+            let (card, changed) = card_for_worker_labels(worker, card, labels_before, labels_now);
             (WorkerModels::Single(Box::new(card)), changed)
         }
         models => (models.clone(), Vec::new()),
     }
 }
 
-/// The engine's KV transfer metadata, which its report carries under label
-/// names (`kv_connector`, `kv_role`, `kv_engine_id`) and the worker holds in
-/// dedicated fields, as at registration.
 #[derive(Debug, Default)]
 struct EngineKvMetadata {
     connector: Option<String>,
@@ -417,8 +382,6 @@ struct EngineKvMetadata {
 }
 
 impl EngineKvMetadata {
-    /// Takes the three keys out of the report, an empty value being none
-    /// (`kv_transfer_value`, the registration's reading of the same keys).
     fn take(report: &mut HashMap<String, String>) -> Self {
         let mut take = |key: &str| kv_transfer_value(report.remove(key));
         Self {
@@ -428,13 +391,11 @@ impl EngineKvMetadata {
         }
     }
 
-    /// Whether a rebuild would set a field the operator left unset.
     fn fills_a_field_of(&self, spec: &WorkerSpec) -> bool {
         (self.connector.is_some() && spec.kv_connector.is_none())
             || (self.role.is_some() && spec.kv_role.is_none())
     }
 
-    /// The fields the operator left unset, from the engine's report.
     fn fill_fields(
         &self,
         mut builder: BasicWorkerBuilder,
@@ -449,7 +410,6 @@ impl EngineKvMetadata {
         builder
     }
 
-    /// A reported engine id is the worker's live id, confirmed by this read.
     fn apply_engine_id(&self, worker: &Arc<dyn Worker>) {
         let Some(engine_id) = &self.engine_id else {
             return;
@@ -467,11 +427,6 @@ impl EngineKvMetadata {
     }
 }
 
-/// The engine's fresh report in the worker's rank space. The width comes
-/// from the labels the worker's own share was sized with: a DP label the
-/// operator set (its value differs from what discovery recorded, or
-/// discovery never read it) over the engine's report, so the record and the
-/// worker's labels agree on the share whichever side names the width.
 fn fresh_in_rank_space(
     worker: &Arc<dyn Worker>,
     fresh: &HashMap<String, String>,
@@ -489,17 +444,31 @@ fn fresh_in_rank_space(
     report_for_rank(fresh, worker.dp_rank().zip(worker.dp_size()), &width_source)
 }
 
-/// The labels a worker carries once its engine reports `fresh`: every label
-/// whose value came from discovery (`discovered_before`, still unchanged
-/// since) follows the engine, disappearing when the engine no longer reports
-/// it; a label the operator set or overrode (its value differs from what
-/// discovery read, or discovery never read it) keeps its value; a key the
-/// engine reports for the first time is added unless the operator already
-/// set it. The result then passes through the merge registration and a
-/// label update make (`merge_labels`, the operator's labels on top): a
-/// running window the operator set by hand stays the worker's only window,
-/// so the engine's figure under the other window name, which the reader
-/// would prefer, is not added beside it.
+fn refresh_left_no_grammar_start(
+    worker: &Arc<dyn Worker>,
+    labels: &HashMap<String, String>,
+    fresh: &HashMap<String, String>,
+) -> Option<String> {
+    let before = worker.metadata();
+    let start_before = before
+        .spec
+        .labels
+        .get(GrammarStart::LABEL)
+        .map(String::as_str);
+    let named_before = GrammarStart::from_label(start_before) != GrammarStart::Unknown;
+    if !named_before && !before.discovered_labels.is_empty() {
+        return None;
+    }
+    unnamed_grammar_start_warning(
+        worker.url(),
+        before.spec.connection_mode,
+        before.spec.runtime_type,
+        before.spec.worker_type,
+        fresh,
+        labels,
+    )
+}
+
 pub(crate) fn refreshed_labels(
     current: &HashMap<String, String>,
     discovered_before: &HashMap<String, String>,
@@ -508,7 +477,6 @@ pub(crate) fn refreshed_labels(
     let mut labels = current.clone();
     for (key, before) in discovered_before {
         if current.get(key) != Some(before) {
-            // The operator overrode (or removed) it: theirs stands.
             continue;
         }
         match fresh.get(key) {
@@ -534,4 +502,5 @@ pub(crate) fn refreshed_labels(
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/workflow/steps/local/update_worker_properties/tests/mod.rs"]
 mod tests;

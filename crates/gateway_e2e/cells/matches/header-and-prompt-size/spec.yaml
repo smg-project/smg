@@ -1,0 +1,18 @@
+# Requests whose x-tier header is gold and whose prompt is 500 tokens or
+# more use the profile both; every other request uses rest.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+profiles:
+  both:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match:
+      model: "*"
+      header: { name: x-tier, values: [gold] }
+      prompt_tokens: { min: 500 }
+    profile: both
+  - match: { model: "*" }
+    profile: rest

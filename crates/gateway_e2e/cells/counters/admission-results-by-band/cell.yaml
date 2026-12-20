@@ -1,0 +1,86 @@
+shows: After one mixed run, the admission counts read exactly by band what passed, was held, found its band's queue full and timed out.
+
+workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  # Sent to the worker itself, so every request below finds the limit crossed.
+  - send:
+      as: running
+      to: a
+      open: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  # One of each pair is held and the other finds its band's queue full.
+  # Band 0's pair is answered before the top band's is sent, so the hold
+  # never holds both its tickets: each refusal is `band-full`, not `full`.
+  # Band 0's held request times out; the top band's waits for the worker.
+  - send:
+      as: low
+      count: 2
+      at_once: true
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: high
+      count: 2
+      at_once: true
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - send:
+      as: after
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - answers: { of: low, status: { 429: 2 } }
+  - answers: { of: low, only: 429, status: 429, worker: { a: 0 } }
+  - answers: { of: high, status: { 200: 1, 429: 1 } }
+  - answers: { of: high, only: 429, status: 429, code: policy_hold_full }
+  - answers: { of: after, status: 200 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: band-full }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: passed }
+      is: 0
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: band-full }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: waited }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "100", end: turn }
+      is: 1

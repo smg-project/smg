@@ -1,18 +1,18 @@
-//! vLLM dialect: proto request → `EngineCoreRequest` translation (with the
-//! frontend's sampling defaults and checks) and `EngineCoreOutput` → proto
-//! response mapping.
-
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
+    num::NonZeroUsize,
+    ops::Range,
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
 use engine_zmq_client::{
-    codec::{decode_value, dtype::ModelDtype},
+    codec::{decode_value, dtype::ModelDtype, OpaqueValue},
     connector::EngineCoreStream,
     protocol::vllm::{
         logprobs::TokenLogprob,
+        multimodal::MmFeatures,
         output::{
             EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput, SpecDecodeMetrics,
             StopReason,
@@ -23,6 +23,7 @@ use engine_zmq_client::{
     },
 };
 use futures::Stream;
+use regex::Regex;
 use smg_grpc_client::vllm_proto as vllm;
 
 use crate::{
@@ -32,11 +33,13 @@ use crate::{
     multimodal,
     stream::{finish, poll_mapped, FinishParts, MappedGenerateStream, StreamState},
     structured_outputs::{ConstraintRef, StructuredOutputsBackendConfig, StructuredOutputsSupport},
+    vllm_cache_salt::engine_cache_salt,
 };
 
-/// Ranked candidates to emit per position for a requested logprob count:
-/// unset/`0` means the sampled (or prompt) token's own logprob only, and `-1`
-/// means every candidate the engine returned.
+const VALIDATION_ERROR_CODE: &str = "validation_error";
+
+/// Unset or `0` means the sampled (or prompt) token's own logprob only, and `-1` means every
+/// candidate the engine returned.
 pub(crate) fn ranked_candidate_count(requested: Option<i32>) -> usize {
     match requested {
         Some(n) if n < 0 => usize::MAX,
@@ -45,12 +48,19 @@ pub(crate) fn ranked_candidate_count(requested: Option<i32>) -> usize {
     }
 }
 
-/// Shape one position's wire entries (sampled first, then the engine's ranked
-/// candidates) into `top_logprobs`: the sampled entry leads, then ranked
-/// candidates fill up to `top_k` entries. The engine leaves the sampled token
-/// in its ranked columns, so the ranked entry repeating it is skipped —
-/// otherwise the list would carry it twice and drop the last candidate.
-pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
+/// EngineCore includes the sample before its ranked candidates. Output carries
+/// that score in a separate column, so the first entry never counts as a rank.
+fn shape_output_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
+    let (token_ids, values) = entries
+        .iter()
+        .skip(1)
+        .take(top_k)
+        .map(|entry| (entry.token_id, entry.logprob))
+        .unzip();
+    vllm::TopLogProbs { token_ids, values }
+}
+
+fn shape_prompt_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
     let mut top = vllm::TopLogProbs::default();
     let Some((sampled, ranked)) = entries.split_first() else {
         return top;
@@ -60,42 +70,29 @@ pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm
     }
     top.values.push(sampled.logprob);
     top.token_ids.push(sampled.token_id);
-    for entry in ranked {
-        if top.token_ids.len() >= top_k {
-            break;
-        }
-        if entry.token_id == sampled.token_id {
-            continue;
-        }
+    for entry in ranked
+        .iter()
+        .filter(|entry| entry.token_id != sampled.token_id)
+        .take(top_k - 1)
+    {
         top.values.push(entry.logprob);
         top.token_ids.push(entry.token_id);
     }
     top
 }
 
-/// Streaming generate output for one vLLM EngineCore sub-request, mapping each
-/// `EngineCoreOutput` to a vLLM-proto `GenerateResponse` (chunks until the
-/// terminal output, then a complete), tagged with this sub's choice `index`.
+/// Streaming generate output for one vLLM EngineCore sub-request: chunks, then a complete, as
+/// vLLM-proto `GenerateResponse`s tagged with this sub's choice `index`.
 pub struct VllmGenerateStream {
     inner: EngineCoreStream,
     state: StreamState,
-    /// Choice index stamped on every chunk/complete (0 for n=1; the fan-out
-    /// position for n>1) — the proto field the pipeline demuxes choices by.
     index: u32,
-    /// Number of ranked candidates the client requested per position; `0` when
-    /// only the sampled logprob (or nothing) was asked for, in which case no
-    /// `top_logprobs` are emitted.
     top_logprobs: usize,
-    /// Ranked candidates per PROMPT position (`prompt_logprobs`); `0` off.
     prompt_top_logprobs: usize,
-    /// First prompt token id; reported with a `null` logprob per the API
-    /// contract (nothing precedes it to condition on).
     first_prompt_token: Option<u32>,
-    /// Prompt logprobs are attached to the first emitted chunk exactly once.
     input_logprobs_emitted: bool,
-    /// Terminal `Complete` held back when the finish tick also carried new
-    /// tokens: streaming frontends decode text/logprobs from chunks only, so
-    /// the tick's delta goes out as a `Chunk` first.
+    /// Held back when the finish tick also carried new tokens: streaming frontends decode
+    /// text/logprobs from chunks only, so the tick's delta goes out as a `Chunk` first.
     pending: Option<vllm::GenerateResponse>,
     scheduled_at: Option<f64>,
     prefill_sample: Option<(u32, f64, f64)>,
@@ -104,11 +101,6 @@ pub struct VllmGenerateStream {
 }
 
 impl VllmGenerateStream {
-    /// Start one choice with no observed timing or capacity sample.
-    /// `prompt_tokens` is the number of prompt ids the request carries: the
-    /// usage's prompt count until the engine's prefill stats report their own
-    /// (an engine whose first output carries none would otherwise bill zero
-    /// input).
     pub(crate) fn new(
         inner: EngineCoreStream,
         index: u32,
@@ -136,7 +128,6 @@ impl VllmGenerateStream {
         }
     }
 
-    /// Consume one actual computed-token sample and its engine-clock interval.
     /// Initial queueing is excluded; preempted requests have no reliable interval.
     pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         self.prefill_sample.take()
@@ -147,13 +138,13 @@ impl VllmGenerateStream {
         self.index
     }
 
-    /// The engine-side id of this choice's request.
+    /// The id the caller submitted this choice's request under.
     pub fn request_id(&self) -> &str {
         self.inner.request_id()
     }
 
-    /// The data-parallel rank this choice's engine request went to; `None`
-    /// for an engine whose identity names no index.
+    /// The data-parallel rank this choice's engine request went to; `None` for an engine whose
+    /// identity names no index.
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
     }
@@ -174,6 +165,50 @@ impl finish::Parts for VllmGenerateStream {
     }
 }
 
+/// How vLLM's scheduler words a grammar it failed to compile (`RequestError` "validation_error").
+const COMPILE_FAILURE_PREFIX: &str = "Invalid structured outputs: ";
+
+/// The prefix with nothing after it is a failed compile too, trailing space trimmed or not; a
+/// worker-local compile failure is refused as the request's, as the prefix cannot tell them apart.
+fn validation_error_status(message: &str) -> tonic::Status {
+    let refused = message.starts_with(COMPILE_FAILURE_PREFIX)
+        || message.trim_end() == COMPILE_FAILURE_PREFIX.trim_end();
+    let message = sanitize_message(message);
+    if refused {
+        let head = COMPILE_FAILURE_PREFIX.trim_end();
+        let reason = message.strip_prefix(head).unwrap_or(&message).trim_start();
+        let words = format!("{head} the grammar failed to compile: {reason}");
+        smg_grpc_client::constraint_refused_status(words.trim_end())
+    } else {
+        tonic::Status::invalid_argument(message)
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "static patterns; an invalid one is a developer bug"
+)]
+fn sanitize_message(message: &str) -> String {
+    static PATTERNS: OnceLock<[(Regex, &str); 4]> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            (r" at 0x[0-9a-fA-F]+>", ">"),
+            (r#"\n?\s*File "[^"]+", line \d+, in \S+(\n\s+.*)?"#, ""),
+            (
+                r"/(?:home|usr|opt|var|tmp|root|lib|mnt|srv)(?:/[\w.\-]+)+",
+                "<path>",
+            ),
+            (r"(?:/[\w\-]+)+/[\w\-]+\.\w+", "<path>"),
+        ]
+        .map(|(pattern, replacement)| (Regex::new(pattern).expect("a valid pattern"), replacement))
+    });
+    let mut message = message.to_string();
+    for (pattern, replacement) in patterns {
+        message = pattern.replace_all(&message, *replacement).into_owned();
+    }
+    message.trim().to_string()
+}
+
 impl MappedGenerateStream for VllmGenerateStream {
     type Output = EngineCoreOutput;
     type Inner = EngineCoreStream;
@@ -186,7 +221,6 @@ impl MappedGenerateStream for VllmGenerateStream {
         &mut self.pending
     }
 
-    /// Map a step while retaining its first valid prefill timing for the servicer.
     /// Scheduling events require vLLM `log_stats`; missing events yield no sample.
     fn map_output(
         &mut self,
@@ -219,8 +253,6 @@ impl MappedGenerateStream for VllmGenerateStream {
         }
         let top_k = self.top_logprobs;
         let state = &mut self.state;
-        // The engine's own prompt count replaces the request's; an output
-        // without the stats leaves it.
         if let Some(stats) = &output.prefill_stats {
             state.prompt_tokens = stats.num_prompt_tokens;
             state.cached_tokens = stats.num_cached_tokens;
@@ -229,10 +261,6 @@ impl MappedGenerateStream for VllmGenerateStream {
         state.completion_tokens += token_ids.len() as u32;
         state.output_ids.extend(token_ids.iter().copied());
 
-        // Sampled-token logprobs (entry 0 per position) plus the requested
-        // ranked candidates (`top_logprobs`). Chunks carry this tick's
-        // increment; the terminal `Complete` carries the cumulative set, so
-        // accumulate into `state` and drain it on finish.
         let mut tick_logprobs_val = Vec::new();
         let mut tick_logprobs_idx = Vec::new();
         let mut tick_top_logprobs = Vec::new();
@@ -243,15 +271,11 @@ impl MappedGenerateStream for VllmGenerateStream {
                 };
                 tick_logprobs_val.push(sampled.logprob);
                 tick_logprobs_idx.push(sampled.token_id);
-                // The entries arrive sampled-first then rank-ordered; shape the
-                // requested count so one ranked list lands per sampled token.
                 if top_k > 0 {
-                    tick_top_logprobs.push(shape_top_logprobs(&position.entries, top_k));
+                    tick_top_logprobs.push(shape_output_top_logprobs(&position.entries, top_k));
                 }
             }
         }
-        // The tick's columns go into the chunk as they are; the history the
-        // terminal `Complete` drains is extended from them.
         let chunk_logprobs = (!tick_logprobs_val.is_empty()).then_some(vllm::OutputLogProbs {
             token_logprobs: tick_logprobs_val,
             token_ids: tick_logprobs_idx,
@@ -267,10 +291,8 @@ impl MappedGenerateStream for VllmGenerateStream {
                 .extend(tick.top_logprobs.iter().cloned());
         }
 
-        // Prompt logprobs accumulate the same way (chunked prefill delivers
-        // them incrementally); entry 0 per position is the actual prompt
-        // token. The API contract reports the first prompt token with a null
-        // logprob, so seed it once before the first scored position.
+        // The API contract reports the first prompt token with a null logprob, so seed it once
+        // before the first scored position.
         if let Some(decoded) = &output.new_prompt_logprobs_tensors {
             if state.prompt_logprobs.is_empty() && !decoded.positions.is_empty() {
                 if let Some(first) = self.first_prompt_token {
@@ -292,26 +314,23 @@ impl MappedGenerateStream for VllmGenerateStream {
                 });
                 state.prompt_token_ids.push(selected.token_id);
                 if self.prompt_top_logprobs > 0 {
-                    state.prompt_top_logprobs.push(shape_top_logprobs(
-                        &position.entries,
-                        self.prompt_top_logprobs,
-                    ));
+                    let top =
+                        shape_prompt_top_logprobs(&position.entries, self.prompt_top_logprobs);
+                    state.prompt_top_logprobs.push(top);
                 }
             }
         }
 
-        // An engine-side request failure (e.g. grammar compilation) must
-        // surface as an error, not as a normal completion with empty output —
-        // that would produce a 200 with no content. The engine names no cause
-        // on this wire: the same `Error` ends a request whose grammar rejected
-        // a token, a decode side whose KV load failed, an encoder-cache miss
-        // and a pre-processing fault, and an `Abort` the frontend did not ask
-        // for is a pause or a shutdown aborting every request; so a
-        // constrained request's `Error` stays the engine's own report (the
-        // router retries, charges and probes it as such) and its `Abort` keeps
-        // its shape. The constraint-failure status is raised only by a wire
-        // whose engine attributes the failure (see the SGLang stream).
+        // A bare `Error` names no cause and stays the engine's own report, whose status words the
+        // router matches; vLLM 0.33 on names `validation_error`, which is the caller's error.
         if matches!(output.finish_reason, Some(EngineCoreFinishReason::Error)) {
+            if let Some(cause) = output
+                .error
+                .as_deref()
+                .filter(|cause| cause.code() == VALIDATION_ERROR_CODE)
+            {
+                return Err(validation_error_status(cause.message()));
+            }
             return Err(tonic::Status::internal(
                 "engine finished the request with an error (see engine logs)",
             ));
@@ -353,7 +372,6 @@ impl MappedGenerateStream for VllmGenerateStream {
     }
 }
 
-/// The terminal `Complete` of this tick, direct or parked behind its chunk.
 fn complete_of<'a>(
     response: &'a mut vllm::GenerateResponse,
     pending: &'a mut Option<vllm::GenerateResponse>,
@@ -367,8 +385,6 @@ fn complete_of<'a>(
     }
 }
 
-/// Per-request speculative-decoding counts on the `Complete`, as the Python
-/// servicer reports them (accepted = histogram-weighted sum; drafted total).
 fn attach_spec_decode_counts(
     response: &mut vllm::GenerateResponse,
     pending: &mut Option<vllm::GenerateResponse>,
@@ -384,10 +400,6 @@ fn attach_spec_decode_counts(
     }
 }
 
-/// Put the connector's returned KV-transfer params (a PD prefill's handoff
-/// details) on the terminal `Complete`, direct or parked behind this tick's
-/// chunk: the JSON field verbatim, plus the legacy typed mirror when they
-/// carry a valid host/port, as the Python servicer reports them.
 fn attach_kv_transfer_params(
     response: &mut vllm::GenerateResponse,
     pending: &mut Option<vllm::GenerateResponse>,
@@ -396,7 +408,6 @@ fn attach_kv_transfer_params(
     let Some(params) = params else {
         return;
     };
-    // vLLM sets them on the finished output only; nothing to carry otherwise.
     let Some(complete) = complete_of(response, pending) else {
         return;
     };
@@ -418,10 +429,6 @@ fn attach_kv_transfer_params(
     complete.kv_transfer_params_json = Some(params.to_string());
 }
 
-/// Put the connector's returned encoder-cache transfer params (the encoder's
-/// handles an encode-prefill-decode prefill side pulls by) on the terminal
-/// `Complete`, direct or parked behind this tick's chunk: the JSON field
-/// verbatim, as the Python servicer reports them.
 fn attach_ec_transfer_params(
     response: &mut vllm::GenerateResponse,
     pending: &mut Option<vllm::GenerateResponse>,
@@ -446,25 +453,11 @@ impl Stream for VllmGenerateStream {
     }
 }
 
-/// Split an `n > 1` generate request into `n` independent single-sample wire
-/// requests (an `n <= 1` request passes through untouched).
-///
-/// - Rids: sub `i` is `"{request_id}-{i}"` — engine-side rids must be unique,
-///   and the pipeline's request id is already unique per request, so the
-///   suffixed forms are too. Dropping the merged stream aborts every sub.
-/// - Seeds: with no explicit seed each sub keeps `None` — the engine seeds each
-///   rid independently, so the samples differ. An explicit seed becomes
-///   `seed + i` per sub: a fixed seed with identical params would otherwise
-///   make all n samples identical, and deriving distinct per-sample seeds from
-///   the request seed is the established engine convention (each of the n
-///   sequences gets its own sampler state for exactly this reason) while
-///   staying deterministic for repeat runs. The wire carries each seed word
-///   in its unsigned form (see the translation), so a derived seed never
-///   reaches the engine as `-1`, which it reads as "no seed".
-/// - Usage: every sub reports the full `prompt_tokens` on its `Complete` (the
-///   subs share one prompt), matching the gRPC engines' n>1 contract — the
-///   pipeline de-duplicates (max per prompt), so nothing is counted n times.
-pub(crate) fn fan_out_requests(req: vllm::GenerateRequest) -> Vec<vllm::GenerateRequest> {
+/// An explicit seed becomes `seed + i` per sub so the samples differ; every sub reports the full
+/// `prompt_tokens`, which the pipeline de-duplicates.
+pub(crate) fn fan_out_requests(
+    req: vllm::GenerateRequest,
+) -> impl ExactSizeIterator<Item = vllm::GenerateRequest> {
     let n = req.sampling_params.as_ref().map_or(1, |sp| sp.n.max(1));
     fan_out_n(req, n, |sub, i| {
         sub.request_id = format!("{}-{i}", sub.request_id);
@@ -476,8 +469,6 @@ pub(crate) fn fan_out_requests(req: vllm::GenerateRequest) -> Vec<vllm::Generate
     })
 }
 
-/// Translate a vLLM-proto generate request into an `EngineCoreRequest`. ZMQ mode
-/// requires pre-tokenized input (SMG tokenizes upstream).
 #[cfg(test)]
 pub(crate) fn translate_request(
     req: vllm::GenerateRequest,
@@ -494,9 +485,7 @@ pub(crate) fn translate_request(
     )
 }
 
-/// [`StructuredOutputsBackendConfig`] from the configured backend name.
-/// vLLM accepts `xgrammar:...`/`guidance:...` option spellings and reads the
-/// backend off the prefix; an unknown name is `auto`.
+/// The structured-outputs backend a configured name pins, or `Auto` for a name it does not know.
 pub fn structured_outputs_backend_from_config(name: &str) -> StructuredOutputsBackendConfig {
     let name = name.trim();
     let backend = if name.starts_with("xgrammar") {
@@ -513,34 +502,27 @@ pub fn structured_outputs_backend_from_config(name: &str) -> StructuredOutputsBa
     StructuredOutputsBackendConfig::Pinned(backend)
 }
 
-/// A request's media translated once, for every choice of the request: the
-/// per-item features (built here, or relayed from a worker-side processor
-/// with the aux frames its encoder split off), or the identity salt of a
-/// tensor-less payload. Cloning shares the tensor bytes.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TranslatedMedia {
     pub(crate) mm_features: Option<MmFeaturesPayload>,
     pub(crate) aux_frames: Vec<Bytes>,
     pub(crate) cache_salt: Option<String>,
+    pub(crate) embed_positions: Vec<Range<usize>>,
+    pub(crate) identity_hashes: Vec<String>,
 }
 
-/// Media processed worker-side (the servicer's `media_refs` path), in the
-/// shape the processor's pipeline makes it.
+/// Media the worker has already processed (the servicer's `media_refs` path), as vLLM-encoded
+/// `mm_features` or as per-item batches.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProcessedMedia {
-    /// vLLM's own input processor ran: the request's `mm_features` as vLLM's
-    /// `MsgpackEncoder` wrote them, relayed to the engine as is.
+    /// `mm_features` as vLLM's own `MsgpackEncoder` wrote them, relayed to the engine as is.
     Encoded {
-        /// The encoder's primary buffer; `None` when the processed request
-        /// carries no features.
         mm_features: Option<Bytes>,
         /// The encoder's aux buffers in order: tensors over the zero-copy
         /// threshold, referenced from the primary buffer by index (1-based).
         aux_frames: Vec<Bytes>,
         cache_salt: Option<String>,
     },
-    /// smg's own pipeline ran: the batches a Router request would carry,
-    /// translated for the engine the same way.
     Batches(Vec<vllm::MultimodalInputs>),
 }
 
@@ -555,8 +537,7 @@ impl Default for ProcessedMedia {
 }
 
 impl ProcessedMedia {
-    /// Whether translating this means casting and splitting tensors, work
-    /// for a blocking thread.
+    /// Whether translating this means casting and splitting tensors, work for a blocking thread.
     pub fn is_batches(&self) -> bool {
         matches!(self, Self::Batches(_))
     }
@@ -576,10 +557,19 @@ impl ProcessedMedia {
                     .map(|bytes| decode_value(&bytes).map(MmFeaturesPayload::Raw))
                     .transpose()
                     .map_err(|error| format!("processed mm_features are not msgpack: {error}"))?;
+                let embed_positions = match &mm_features {
+                    Some(MmFeaturesPayload::Raw(features)) => {
+                        let prompt_len = prompt_token_ids(req).map_or(0, <[u32]>::len);
+                        encoded_embed_positions(features, &aux_frames, prompt_len)
+                    }
+                    _ => Vec::new(),
+                };
                 Ok(TranslatedMedia {
                     mm_features,
                     aux_frames,
                     cache_salt,
+                    embed_positions,
+                    identity_hashes: Vec::new(),
                 })
             }
             Self::Batches(batches) => translate_batches_for(req, batches, model_dtype),
@@ -587,8 +577,6 @@ impl ProcessedMedia {
     }
 }
 
-/// The per-item split and dtype cast of Router-shaped batches, for a request
-/// whose prompt already carries the expanded placeholders.
 fn translate_batches_for(
     req: &vllm::GenerateRequest,
     batches: Vec<vllm::MultimodalInputs>,
@@ -597,24 +585,141 @@ fn translate_batches_for(
     if batches.is_empty() {
         return Ok(TranslatedMedia::default());
     }
-    // A pixel-less batch is a remote side's: a PD decode side's (remote KV) or
-    // an encoder-cache consumer's (the encoder's handles).
     let has_remote_transfer =
         kv_transfer_params(req)?.is_some() || ec_transfer_params(req)?.is_some();
-    let (mm_features, cache_salt) = multimodal::translate_batches(
-        batches,
-        prompt_token_ids(req)?,
-        model_dtype,
-        has_remote_transfer,
-    )?;
+    let prompt = prompt_token_ids(req)?;
+    let (mm_features, identity_hashes) =
+        multimodal::translate_batches(batches, prompt, model_dtype, has_remote_transfer)?;
+    // From the features, not the batches: a tensor-less identity batch sends no feature, so the
+    // engine reads its positions as text.
+    let embed_positions = mm_features
+        .as_ref()
+        .map(|features| typed_embed_positions(features, prompt.len()))
+        .unwrap_or_default();
     Ok(TranslatedMedia {
         mm_features: mm_features.map(MmFeaturesPayload::Typed),
         aux_frames: Vec::new(),
-        cache_salt,
+        cache_salt: None,
+        embed_positions,
+        identity_hashes,
     })
 }
 
-/// Whether the request carries multimodal batches to translate.
+fn typed_embed_positions(features: &MmFeatures, prompt_len: usize) -> Vec<Range<usize>> {
+    let mut runs = Vec::new();
+    for feature in features {
+        let position = &feature.mm_position;
+        let mask = position
+            .is_embed
+            .as_ref()
+            .filter(|tensor| tensor.dtype == "bool")
+            .and_then(|tensor| tensor.data.as_raw_view())
+            .map(Bytes::as_ref);
+        push_item_runs(
+            &mut runs,
+            position.offset,
+            position.length,
+            mask,
+            prompt_len,
+        );
+    }
+    merge_runs(runs)
+}
+
+fn encoded_embed_positions(
+    features: &OpaqueValue,
+    aux_frames: &[Bytes],
+    prompt_len: usize,
+) -> Vec<Range<usize>> {
+    fn field<'v>(value: &'v OpaqueValue, key: &str) -> Option<&'v OpaqueValue> {
+        value
+            .as_map()?
+            .iter()
+            .find(|(name, _)| name.as_str() == Some(key))
+            .map(|(_, value)| value)
+    }
+    fn bool_mask<'v>(tensor: &'v OpaqueValue, aux_frames: &'v [Bytes]) -> Option<&'v [u8]> {
+        let [dtype, _shape, data] = tensor.as_array()?.as_slice() else {
+            return None;
+        };
+        if dtype.as_str() != Some("bool") {
+            return None;
+        }
+        match data {
+            OpaqueValue::Ext(3, bytes) => Some(bytes.as_slice()),
+            index => {
+                let index = usize::try_from(index.as_u64()?).ok()?;
+                aux_frames.get(index.checked_sub(1)?).map(Bytes::as_ref)
+            }
+        }
+    }
+    let mut runs = Vec::new();
+    for item in features.as_array().map(Vec::as_slice).unwrap_or_default() {
+        let Some(position) = field(item, "mm_position") else {
+            continue;
+        };
+        let (Some(offset), Some(length)) = (
+            field(position, "offset").and_then(OpaqueValue::as_u64),
+            field(position, "length").and_then(OpaqueValue::as_u64),
+        ) else {
+            continue;
+        };
+        let mask = field(position, "is_embed").and_then(|tensor| bool_mask(tensor, aux_frames));
+        push_item_runs(
+            &mut runs,
+            usize::try_from(offset).unwrap_or(usize::MAX),
+            usize::try_from(length).unwrap_or(usize::MAX),
+            mask,
+            prompt_len,
+        );
+    }
+    merge_runs(runs)
+}
+
+/// A mask that is not one byte per position is not trusted and the range counts whole, as vLLM's
+/// `None` mask means.
+fn push_item_runs(
+    runs: &mut Vec<Range<usize>>,
+    offset: usize,
+    length: usize,
+    mask: Option<&[u8]>,
+    prompt_len: usize,
+) {
+    let start = offset.min(prompt_len);
+    let end = start.saturating_add(length).min(prompt_len);
+    let Some(mask) = mask.filter(|mask| mask.len() == length) else {
+        runs.push(start..end);
+        return;
+    };
+    let mut open: Option<usize> = None;
+    for (position, &byte) in (start..end).zip(mask) {
+        match (byte != 0, open) {
+            (true, None) => open = Some(position),
+            (false, Some(from)) => {
+                runs.push(from..position);
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = open {
+        runs.push(from..end);
+    }
+}
+
+fn merge_runs(mut runs: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    runs.retain(|run| !run.is_empty());
+    runs.sort_unstable_by_key(|run| run.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(runs.len());
+    for run in runs {
+        match merged.last_mut() {
+            Some(last) if run.start <= last.end => last.end = last.end.max(run.end),
+            _ => merged.push(run),
+        }
+    }
+    merged
+}
+
 pub(crate) fn has_media(req: &vllm::GenerateRequest) -> bool {
     req.mm_inputs.is_some() || !req.extra_mm_inputs.is_empty()
 }
@@ -629,12 +734,8 @@ fn prompt_token_ids(req: &vllm::GenerateRequest) -> Result<&[u32], String> {
     }
 }
 
-/// Take the request's multimodal batches (`mm_inputs` plus `extra_mm_inputs`)
-/// and translate them: the per-item split the Python servicer performs before
-/// the engine happens here instead (the ZMQ path bypasses it). This reads
-/// `/dev/shm` payloads (once; the file is unlinked) and casts tensors, so a
-/// caller on an async runtime runs it off the runtime for requests that carry
-/// media ([`has_media`]).
+/// This reads `/dev/shm` payloads once (the file is unlinked) and casts tensors, so a caller on an
+/// async runtime runs it off the runtime for requests with media.
 pub(crate) fn translate_media(
     req: &mut vllm::GenerateRequest,
     model_dtype: ModelDtype,
@@ -651,8 +752,6 @@ pub(crate) fn translate_media(
     translate_batches_for(req, batches, model_dtype)
 }
 
-/// The media of a request whose `media_refs` a worker-side processor already
-/// turned into engine features, in place of translating its batches.
 pub(crate) fn translated_from_processed(
     req: &vllm::GenerateRequest,
     processed: ProcessedMedia,
@@ -668,8 +767,6 @@ pub(crate) fn translated_from_processed(
     processed.into_translated(req, model_dtype)
 }
 
-/// [`translate_request`] with the grammar backend configured for the engine;
-/// the request's media is translated inline.
 #[cfg(test)]
 pub(crate) fn translate_request_with_backend(
     mut req: vllm::GenerateRequest,
@@ -680,18 +777,13 @@ pub(crate) fn translate_request_with_backend(
 ) -> Result<EngineCoreRequest, String> {
     let media = translate_media(&mut req, model_dtype)?;
     let support: StructuredOutputsSupport = structured_backend.into();
-    // The client refuses an unenforceable constraint before it fans the
-    // request out (`ZmqEngineClient::generate_vllm_streams`).
-    if let Some(sp) = req.sampling_params.as_ref() {
+    if let Some(sp) = req.sampling_params.as_mut() {
+        send_answer_tag_as_schema(sp, support);
         crate::structured_outputs::refuse_unenforceable_constraint(constraint_ref(sp), support)?;
     }
     translate_request_with_media(req, media, max_model_len, eos, support)
 }
 
-/// Translate a request whose media was already translated
-/// ([`translate_media`]), so the choices of one request share the work.
-/// An empty prompt, or one that fills the context window, is refused before
-/// it can reach the engine ([`admit_prompt`]).
 pub(crate) fn translate_request_with_media(
     req: vllm::GenerateRequest,
     media: TranslatedMedia,
@@ -710,8 +802,6 @@ pub(crate) fn translate_request_with_media(
                 .map_err(|error| format!("invalid chat_template_kwargs_json: {error}"))
         })
         .transpose()?;
-    // Connector params ride `SamplingParams.extra_args`, where vLLM's own
-    // frontend puts them, so a request carrying them always gets params.
     let kv_transfer_params = kv_transfer_params(&req)?;
     let ec_transfer_params = ec_transfer_params(&req)?;
     // vLLM's frontend defaults an unset `max_tokens` to the remaining context
@@ -725,7 +815,10 @@ pub(crate) fn translate_request_with_media(
         mm_features,
         aux_frames: _,
         cache_salt,
+        embed_positions: _,
+        identity_hashes,
     } = media;
+    let cache_salt = engine_cache_salt(req.cache_salt, &identity_hashes)?.or(cache_salt);
     let data_parallel_rank = req
         .data_parallel_rank
         .map(|rank| u32::try_from(rank).map_err(|_| format!("invalid data_parallel_rank: {rank}")))
@@ -733,12 +826,8 @@ pub(crate) fn translate_request_with_media(
     if let Some(sp) = req.sampling_params.as_ref() {
         validate_sampling(sp, sp.max_tokens.unwrap_or(default_max_tokens))?;
     }
-    // A grammar the gateway led with the model's thought for a worker whose
-    // grammar starts at the first token starts there whatever reasoning parser
-    // the engine runs: `reasoning_ended = true` is the engine's own switch for
-    // the gate behind its parser being passed. A request that constrains
-    // nothing, or whose grammar the gateway did not shape, says nothing of it,
-    // and the engine starts the grammar where it does.
+    // `reasoning_ended = true` is the engine's own switch for the gate behind its reasoning parser
+    // being passed.
     let grammar_from_first_token = req
         .sampling_params
         .as_ref()
@@ -769,10 +858,6 @@ pub(crate) fn translate_request_with_media(
     })
 }
 
-/// Connector KV-transfer params for PD disaggregation, read as the Python
-/// servicer reads them: the JSON field verbatim (preferred), else the legacy
-/// typed host/port pair. The engine's connector interprets them; here they
-/// only have to be a JSON object.
 pub(crate) fn kv_transfer_params(
     req: &vllm::GenerateRequest,
 ) -> Result<Option<serde_json::Value>, String> {
@@ -800,11 +885,26 @@ pub(crate) fn kv_transfer_params(
     Ok(None)
 }
 
-/// Connector encoder-cache transfer params for encode-prefill-decode
-/// disaggregation, read as the Python servicer reads them: the JSON field
-/// verbatim (the encoder's request names the consumer's destination, the
-/// prefill side's the encoder's handles), which has to be a JSON object; the
-/// engine's connector interprets it. An empty field is no parameters.
+/// The legacy typed host/port pair alone is no claim: vLLM's PD connectors pull only on
+/// `do_remote_prefill`, so an engine handed the pair alone computes the prompt itself.
+pub(crate) fn consumes_remote_prefill(req: &vllm::GenerateRequest) -> bool {
+    if req.sampling_params.as_ref().map_or(1, |sp| sp.n) > 1 {
+        return false;
+    }
+    matches!(
+        kv_transfer_params(req),
+        Ok(Some(params)) if params.get("do_remote_prefill") == Some(&serde_json::Value::Bool(true))
+    )
+}
+
+const DO_REMOTE_PREFILL_CONNECTORS: [&str; 3] =
+    ["NixlConnector", "MooncakeConnector", "MoRIIOConnector"];
+
+pub(crate) fn pulls_on_do_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {
+    matches!(kv_role, "kv_consumer" | "kv_both")
+        && DO_REMOTE_PREFILL_CONNECTORS.contains(&kv_connector)
+}
+
 pub(crate) fn ec_transfer_params(
     req: &vllm::GenerateRequest,
 ) -> Result<Option<serde_json::Value>, String> {
@@ -823,9 +923,6 @@ pub(crate) fn ec_transfer_params(
     Ok(Some(params))
 }
 
-/// The connector params as `SamplingParams.extra_args`, where vLLM's own
-/// frontend puts them: a PD request's KV-transfer params, an encode-prefill-decode
-/// request's encoder-cache params, either or both; `None` without any.
 fn connector_extra_args(
     kv_transfer_params: Option<serde_json::Value>,
     ec_transfer_params: Option<serde_json::Value>,
@@ -848,10 +945,8 @@ pub(crate) fn translate_sampling(
     ec_transfer_params: Option<serde_json::Value>,
     structured_backend: StructuredOutputsBackendConfig,
 ) -> EngineCoreSamplingParams {
-    // Stopping at EOS is the frontend's duty here: the primary id rides
-    // `_eos_token_id`, extra ids merge into `stop_token_ids`, and the union
-    // feeds `_all_stop_token_ids` (engine-side `min_tokens` masking, built
-    // regardless of `ignore_eos`).
+    // Stopping at EOS is the frontend's duty here; `_all_stop_token_ids` feeds engine-side
+    // `min_tokens` masking and is built regardless of `ignore_eos`.
     let mut stop_token_ids = sp.stop_token_ids;
     if !sp.ignore_eos {
         for id in &eos.extra {
@@ -872,8 +967,6 @@ pub(crate) fn translate_sampling(
                 .filter_map(|(token, bias)| match u32::try_from(token) {
                     Ok(t) => Some((t, bias)),
                     Err(_) => {
-                        // Don't fold negatives onto key 0 (which would silently
-                        // drop all but the last); skip them with a warning.
                         tracing::warn!("dropping negative logit_bias token id {token}");
                         None
                     }
@@ -881,9 +974,8 @@ pub(crate) fn translate_sampling(
                 .collect::<HashMap<_, _>>(),
         )
     };
-    // Proto defaults the Python servicer also normalizes before vLLM sees
-    // them: an unset `top_p`/`repetition_penalty` arrives as 0.0, which the
-    // engine rejects, and means "disabled" (1.0).
+    // An unset `top_p`/`repetition_penalty` arrives as 0.0, which the engine rejects, and means
+    // "disabled" (1.0).
     let normalize_one = |value: f32| if value == 0.0 { 1.0 } else { value };
     EngineCoreSamplingParams {
         temperature: sp.temperature.unwrap_or(1.0),
@@ -898,9 +990,8 @@ pub(crate) fn translate_sampling(
         stop_token_ids,
         eos_token_id: (!sp.ignore_eos).then_some(eos.primary).flatten(),
         all_stop_token_ids,
-        // The seed word in its unsigned form: the engine reads a seed of -1 as "no seed", and a
-        // word that is never negative never is one, whether it came from the request or was
-        // derived per sub by an offset; the form is one-to-one, so distinct words stay distinct.
+        // The engine reads a seed of -1 as "no seed"; the unsigned form is never negative and stays
+        // one-to-one, so derived per-sub seeds stay distinct.
         seed: sp.seed.map(|seed| i64::from(seed as u32)),
         logprobs: sp.logprobs,
         prompt_logprobs: sp.prompt_logprobs,
@@ -914,17 +1005,8 @@ pub(crate) fn translate_sampling(
     }
 }
 
-/// vLLM's own `SamplingParams` checks, applied before a request reaches the
-/// engine. The Python servicer gets them for free (vLLM validates when it
-/// builds the params in the frontend); over ZMQ the engine deserializes the
-/// request on its input thread, where a validation error kills that thread
-/// and silently stops the engine from reading any further input. So the
-/// checks run here, and a bad request is an `invalid_argument` to its caller
-/// rather than an outage. Zero `top_p`/`repetition_penalty` are the proto's
-/// "unset" and are normalized to 1.0 by the translation, so they pass.
-/// vLLM's `_verify_greedy_sampling`: greedy decoding (temperature below its
-/// sampling epsilon) cannot yield distinct choices. Checked on the request's
-/// own `n`, before the fan-out hands each choice `n = 1`.
+/// Over ZMQ the engine deserializes the request on its input thread, where a validation error kills
+/// that thread and silently stops the engine reading input; so vLLM's checks run here.
 pub(crate) fn refuse_greedy_choices(sp: &vllm::SamplingParams) -> Result<(), String> {
     if sp.temperature.is_some_and(|temperature| temperature < 1e-5) && sp.n > 1 {
         return Err(format!(
@@ -990,10 +1072,260 @@ pub(crate) fn validate_sampling(sp: &vllm::SamplingParams, max_tokens: u32) -> R
     Ok(())
 }
 
-/// The request's constraint as the shared refusal reads it
-/// ([`crate::structured_outputs::refuse_unenforceable_constraint`]): the
-/// proto `constraint` one-of by kind, with its text. `json_object = false`
-/// is an opt-out, no constraint.
+/// The default of vLLM's `VLLM_MAX_STOP_TOKEN_IDS` from 0.35. The engine does not report it and
+/// the gateway may front engines it did not launch, so it never reads its own environment for it.
+pub(crate) const MAX_STOP_TOKEN_IDS: usize = 128;
+
+/// The cap merged after 0.34.0 was cut, so a build after it (`0.34.1rc0`) may have it.
+const LAST_RELEASE_WITHOUT_STOP_ID_CAP: (u32, u32, u32) = (0, 34, 0);
+
+/// A rank is held unless its release is no later than 0.34.0; a `dev` one, naming none, is held:
+/// holding a rank without the cap refuses only what is over it, missing one ends its input thread.
+#[derive(Default)]
+pub(crate) struct StopIdCaps {
+    /// `u32::MAX` for an engine whose identity names none; `None` where no rank is held.
+    highest_held_rank: Option<u32>,
+    ranks_before_the_cap: HashSet<u32>,
+    set: OnceLock<ServicerCaps>,
+}
+
+struct ServicerCaps {
+    max: usize,
+    local_ranks: Option<u32>,
+    unpinned: usize,
+}
+
+impl ServicerCaps {
+    fn cap_for(&self, rank: Option<u32>) -> usize {
+        match rank {
+            None => self.unpinned,
+            Some(rank) if self.local_ranks.is_none_or(|local| rank < local) => self.max,
+            Some(_) => self.max.min(MAX_STOP_TOKEN_IDS),
+        }
+    }
+}
+
+impl StopIdCaps {
+    pub(crate) fn declared<'a>(engines: impl Iterator<Item = (Option<u32>, &'a str)>) -> Self {
+        let mut caps = Self::default();
+        for (rank, version) in engines {
+            if release_of(version)
+                .is_some_and(|release| release <= LAST_RELEASE_WITHOUT_STOP_ID_CAP)
+            {
+                caps.ranks_before_the_cap.extend(rank);
+            } else {
+                caps.highest_held_rank = caps.highest_held_rank.max(rank.or(Some(u32::MAX)));
+            }
+        }
+        caps
+    }
+
+    pub(crate) fn some_rank_held(&self) -> bool {
+        self.highest_held_rank.is_some()
+    }
+
+    pub(crate) fn set_max(&self, max: usize, local_ranks: Option<u32>) {
+        let every_held_rank_local = local_ranks
+            .zip(self.highest_held_rank)
+            .is_none_or(|(local, highest)| highest < local);
+        let unpinned = if every_held_rank_local {
+            max
+        } else {
+            max.min(MAX_STOP_TOKEN_IDS)
+        };
+        if unpinned < max {
+            tracing::warn!(
+                configured = max,
+                held_to = unpinned,
+                "VLLM_MAX_STOP_TOKEN_IDS is above vLLM's default, but ranks not launched \
+                 here are presumed at the default: a request that may reach one is held to it"
+            );
+        }
+        let _ = self.set.set(ServicerCaps {
+            max,
+            local_ranks,
+            unpinned,
+        });
+    }
+
+    /// The cap of a request pinned to `rank`, or of one whose rank is picked
+    /// only as it is sent; `None` where no rank it may reach is held.
+    pub(crate) fn cap_for(&self, rank: Option<u32>) -> Option<usize> {
+        let before_the_cap = rank.is_some_and(|rank| self.ranks_before_the_cap.contains(&rank));
+        (self.some_rank_held() && !before_the_cap).then(|| {
+            self.set
+                .get()
+                .map_or(MAX_STOP_TOKEN_IDS, |set| set.cap_for(rank))
+        })
+    }
+}
+
+fn release_of(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((major, minor, patch.parse().ok()?))
+}
+
+/// The engine applies this cap outside the handler that answers a refusal, so a request over it
+/// ends the engine's input thread and the engine takes no later request.
+pub(crate) fn refuse_too_many_stop_token_ids(ids: &[u32], max: usize) -> Result<(), String> {
+    if ids.len() <= max {
+        return Ok(());
+    }
+    let distinct = ids.iter().collect::<HashSet<_>>().len();
+    if distinct > max {
+        return Err(format!(
+            "Too many stop_token_ids: {distinct}. The max number is {max}. \
+             The count includes the model's EOS token ids and single-token stop strings, \
+             which are sent as stop_token_ids."
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VocabBounds {
+    pub(crate) model: u32,
+    /// vLLM's frontend holds every prompt position to this, as some multimodal placeholder tokens
+    /// lie past the model's vocabulary; the model's own when the tokenizer is unknown.
+    pub(crate) outer: u32,
+}
+
+impl VocabBounds {
+    pub(crate) fn new(model_vocab_size: u32, tokenizer_max_token_id: Option<u32>) -> Self {
+        let tokenizer = tokenizer_max_token_id.map_or(0, |id| id.saturating_add(1));
+        Self {
+            model: model_vocab_size,
+            outer: model_vocab_size.max(tokenizer),
+        }
+    }
+}
+
+/// The engine indexes the embedding table and logits with these ids, so one out-of-range id is a
+/// CUDA illegal-address fault that takes down every DP rank of the engine.
+pub(crate) fn validate_token_ids(
+    req: &vllm::GenerateRequest,
+    embed_positions: &[Range<usize>],
+    bounds: VocabBounds,
+    handoff_tail: Option<NonZeroUsize>,
+) -> Result<(), String> {
+    let sampling = req.sampling_params.as_ref();
+    if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &req.input {
+        let ids = &tokenized.input_ids;
+        let scores_prompt = sampling.is_some_and(|sp| sp.prompt_logprobs.is_some());
+        // A pulled prefix takes no embedding row; with `prompt_logprobs` vLLM skips the prefix
+        // cache and computes the whole prompt locally, so the ordinary bounds hold.
+        let tail = handoff_tail.filter(|_| !scores_prompt && consumes_remote_prefill(req));
+        let text_bound = if tail.is_some() {
+            bounds.outer
+        } else {
+            bounds.model
+        };
+        validate_prompt_ids(ids, embed_positions, text_bound, bounds.outer)?;
+        if let Some(tail) = tail {
+            let start = ids.len().saturating_sub(tail.get());
+            let largest = ids[start..]
+                .iter()
+                .enumerate()
+                .filter(|&(offset, &id)| {
+                    id >= bounds.model && !in_runs(embed_positions, start + offset)
+                })
+                .map(|(_, &id)| id)
+                .max();
+            if let Some(id) = largest {
+                return Err(format!("Token id {id} is out of vocabulary"));
+            }
+        }
+        if scores_prompt {
+            refuse_unscorable_prompt_ids(ids, bounds.model)?;
+        }
+    }
+    let Some(sp) = sampling else {
+        return Ok(());
+    };
+    let vocab_size = bounds.model;
+    let bad = out_of_vocab(
+        sp.stop_token_ids.iter().map(|&id| i64::from(id)),
+        vocab_size,
+    );
+    if !bad.is_empty() {
+        return Err(format!(
+            "token_id(s) {bad:?} in stop_token_ids contain out-of-vocab token ids. \
+             Vocabulary size: {vocab_size}"
+        ));
+    }
+    let bad = out_of_vocab(sp.logit_bias.keys().map(|&id| i64::from(id)), vocab_size);
+    if !bad.is_empty() {
+        return Err(format!(
+            "token_id(s) {bad:?} in logit_bias contain out-of-vocab token ids. \
+             Vocabulary size: {vocab_size}"
+        ));
+    }
+    Ok(())
+}
+
+fn in_runs(runs: &[Range<usize>], position: usize) -> bool {
+    let after = runs.partition_point(|run| run.start <= position);
+    after > 0 && runs[after - 1].contains(&position)
+}
+
+pub(crate) fn validate_prompt_ids(
+    input_ids: &[u32],
+    embed_positions: &[Range<usize>],
+    text_bound: u32,
+    embed_bound: u32,
+) -> Result<(), String> {
+    let lower = text_bound.min(embed_bound);
+    let largest = input_ids
+        .iter()
+        .enumerate()
+        .filter(|&(position, &id)| {
+            if id < lower {
+                return false;
+            }
+            let bound = if in_runs(embed_positions, position) {
+                embed_bound
+            } else {
+                text_bound
+            };
+            id >= bound
+        })
+        .map(|(_, &id)| id)
+        .max();
+    match largest {
+        Some(id) => Err(format!("Token id {id} is out of vocabulary")),
+        None => Ok(()),
+    }
+}
+
+/// The engine scores each prompt position by gathering the next id's logit from a tensor of
+/// `vocab_size` columns, so an id past it would index out of range.
+fn refuse_unscorable_prompt_ids(input_ids: &[u32], vocab_size: u32) -> Result<(), String> {
+    match input_ids
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|&id| id >= vocab_size)
+        .max()
+    {
+        Some(id) => Err(format!(
+            "prompt_logprobs cannot score token id {id}: it lies past the model's \
+             vocabulary (size {vocab_size})"
+        )),
+        None => Ok(()),
+    }
+}
+
+fn out_of_vocab(ids: impl Iterator<Item = i64>, vocab_size: u32) -> Vec<i64> {
+    let vocab = i64::from(vocab_size);
+    let mut bad: Vec<i64> = ids.filter(|&id| id < 0 || id >= vocab).collect();
+    bad.sort_unstable();
+    bad.dedup();
+    bad
+}
+
 pub(crate) fn constraint_ref(sp: &vllm::SamplingParams) -> Option<ConstraintRef<'_>> {
     use vllm::sampling_params::Constraint;
     match sp.constraint.as_ref()? {
@@ -1007,18 +1339,23 @@ pub(crate) fn constraint_ref(sp: &vllm::SamplingParams) -> Option<ConstraintRef<
     }
 }
 
-/// Map the proto `constraint` oneof onto typed structured-output params (the
-/// backend is pinned by the caller, [`translate_sampling`]);
-/// `json_object=false` selects no constraint (the caller opted out), so it
-/// maps to `None`.
+pub(crate) fn send_answer_tag_as_schema(
+    sp: &mut vllm::SamplingParams,
+    support: StructuredOutputsSupport,
+) {
+    let schema =
+        crate::structured_outputs::answer_schema_in_place_of_tag(constraint_ref(sp), support);
+    if let Some(schema) = schema {
+        sp.constraint = Some(vllm::sampling_params::Constraint::JsonSchema(schema));
+    }
+}
+
 pub(crate) fn translate_constraint(
     constraint: vllm::sampling_params::Constraint,
 ) -> Option<StructuredOutputsParams> {
     use vllm::sampling_params::Constraint;
     match constraint {
         Constraint::JsonSchema(schema) => Some(StructuredOutputsParams::json(
-            // The engine accepts a JSON schema object or a schema string; parse
-            // to preserve object shape, falling back to the raw string.
             serde_json::from_str(&schema).unwrap_or(serde_json::Value::String(schema)),
         )),
         Constraint::Regex(regex) => Some(StructuredOutputsParams::regex(regex)),

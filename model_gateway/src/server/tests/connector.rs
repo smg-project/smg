@@ -1,5 +1,3 @@
-//! Worker connections through the context built at startup.
-
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -7,9 +5,12 @@ use std::{
 };
 
 use async_trait::async_trait;
+use mock_worker::config::SchedulerWire;
 use smg_worker::{
     common_proto::KvEventBatch,
-    connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::engine::{
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    },
     identity::{
         basic::{ConnectionMode, Worker},
         error::WorkerError,
@@ -32,14 +33,22 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
 use super::super::{build_app_context, Extensions, ServerConfig};
 use crate::{
     app_context::AppContext,
-    config::RouterConfig,
-    routers::grpc::backend_client::{get_backend_client, BackendConnector, BasicWorkerBuilder},
+    config::{PolicyConfig, RouterConfig},
+    routers::{
+        common::{
+            placement::{select_single, PlacementInputs, Stated},
+            snapshot::RoutingPool,
+        },
+        grpc::backend_client::{get_backend_client, BackendConnector, BasicWorkerBuilder, Fronted},
+    },
     workflow::{
         data::{WorkerRegistrationMode, WorkerUpdateWorkflowData, WorkerWorkflowData},
         steps::{
             create_worker_update_workflow_data, create_worker_workflow_data,
-            local::RediscoverLabelsStep, util::mock_grpc_engine, CreateExternalWorkersStep,
-            FindWorkerToUpdateStep, RegisterWorkersStep, UpdateWorkerPropertiesStep,
+            local::RediscoverLabelsStep,
+            util::{mock_grpc_engine, mock_grpc_engine_stating},
+            CreateExternalWorkersStep, FindWorkerToUpdateStep, RegisterWorkersStep,
+            UpdateWorkerPropertiesStep,
         },
     },
 };
@@ -110,14 +119,11 @@ impl EngineConnection for HostConnection {
         NoEngine.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         NoEngine.subscribe_load_records().await
     }
 }
 
-/// The host owns one address with no listener and delegates other addresses.
 #[derive(Debug)]
 struct HostConnector;
 
@@ -165,6 +171,7 @@ fn registration(app: &Arc<AppContext>, url: &str) -> WorkflowContext<WorkerWorkf
 
 async fn register_grpc(app: &Arc<AppContext>, url: &str) -> Arc<dyn Worker> {
     let mut context = registration(app, url);
+    context.data.config.health.timeout_secs = Some(30);
     context.data.worker_kind = Some(WorkerKind::Local);
     DetectConnectionModeStep
         .execute(&mut context)
@@ -231,14 +238,16 @@ fn update_context(app: &Arc<AppContext>) -> WorkflowContext<WorkerUpdateWorkflow
 
 async fn assert_host_connection(worker: &dyn Worker) {
     let connection = worker.engine_connection().await.unwrap().unwrap();
-    assert!(connection.downcast_arc::<HostConnection>().is_some());
+    let fronted = connection.downcast_arc::<Fronted>().unwrap();
+    let front = Arc::clone(fronted.front());
+    assert!(front.downcast_arc::<HostConnection>().is_some());
 }
 
 #[tokio::test]
 async fn registration_probes_and_connects_through_the_host() {
-    let connector: Arc<dyn EngineConnector> = Arc::new(HostConnector);
-    let app = gateway(Extensions::new().connector(Arc::clone(&connector))).await;
-    assert!(Arc::ptr_eq(&app.engine_connector(), &connector));
+    let app = gateway(Extensions::new().connector(Arc::new(HostConnector))).await;
+    let wrap = format!("{:?}", app.engine_connector());
+    assert_eq!(wrap, "Fronting(HostConnector)");
     let worker = register_grpc(&app, HOST_URL).await;
     assert_eq!(worker.model_id(), MODEL_ID);
     assert_host_connection(worker.as_ref()).await;
@@ -253,8 +262,8 @@ async fn an_imported_worker_connects_through_the_host() {
 
 #[tokio::test]
 async fn workers_built_or_rebuilt_by_the_gateway_carry_the_host_connector() {
-    let connector: Arc<dyn EngineConnector> = Arc::new(HostConnector);
-    let app = gateway(Extensions::new().connector(Arc::clone(&connector))).await;
+    let app = gateway(Extensions::new().connector(Arc::new(HostConnector))).await;
+    let connector = app.engine_connector();
     let local = build_local(&app).await;
     let external = build_external(&app).await;
     assert_host_connection(local.as_ref()).await;
@@ -277,6 +286,8 @@ async fn workers_built_or_rebuilt_by_the_gateway_carry_the_host_connector() {
         &connector
     ));
     assert_host_connection(rebuilt.as_ref()).await;
+    // The gateway's client has no wire for this worker's runtime: the
+    // request path refuses it by name, and dials nothing.
     assert!(matches!(
         get_backend_client(rebuilt.as_ref()).await,
         Err(WorkerError::ConnectionFailed { reason, .. })
@@ -326,14 +337,129 @@ async fn stock_startup_uses_the_stock_connector_on_each_path() {
 #[tokio::test]
 async fn the_host_can_delegate_a_stock_engine_to_the_stock_connector() {
     let (url, _) = mock_grpc_engine().await;
-    let connector: Arc<dyn EngineConnector> = Arc::new(HostConnector);
-    let app = gateway(Extensions::new().connector(Arc::clone(&connector))).await;
+    let app = gateway(Extensions::new().connector(Arc::new(HostConnector))).await;
     let worker = register_grpc(&app, &url).await;
+    let connector = app.engine_connector();
     assert!(Arc::ptr_eq(&worker.engine_connector().unwrap(), &connector));
+    let connection = worker.engine_connection().await.unwrap().unwrap();
+    assert!(connection.downcast_arc::<Fronted>().is_none());
     let client = get_backend_client(worker.as_ref()).await.unwrap().unwrap();
     assert!(EngineConnection::health_check(client.as_ref())
         .await
         .unwrap());
+}
+
+struct HostLoads(Arc<dyn EngineConnection>);
+
+#[async_trait]
+impl EngineConnection for HostLoads {
+    fn carries_admin_calls(&self) -> bool {
+        self.0.carries_admin_calls()
+    }
+
+    fn is_alive(&self) -> bool {
+        self.0.is_alive()
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        self.0.health_answer().await
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        self.0.model_labels().await
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        self.0.server_labels().await
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        HostConnection.get_loads().await
+    }
+
+    async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        self.0.flush_cache(timeout_s).await
+    }
+
+    async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        self.0.start_profile(options).await
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        self.0.stop_profile().await
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        start_seq: u64,
+    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        self.0.subscribe_kv_events(start_seq).await
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        self.0.subscribe_load_records().await
+    }
+}
+
+#[derive(Debug)]
+struct HostLoadsConnector;
+
+#[async_trait]
+impl EngineConnector for HostLoadsConnector {
+    async fn connect_grpc(
+        &self,
+        url: &str,
+        runtime: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        let stock = BackendConnector::shared()
+            .connect_grpc(url, runtime)
+            .await?;
+        Ok(Arc::new(HostLoads(stock)))
+    }
+
+    async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        BackendConnector::shared().connect_zmq(link).await
+    }
+
+    async fn dial_grpc(&self, url: &str, timeout: Duration) -> Result<(), String> {
+        BackendConnector::shared().dial_grpc(url, timeout).await
+    }
+}
+
+/// A gRPC worker on a host's own connection, with the host's connector as
+/// it is: the worker registers through it, is polled through the host's
+/// connection and is sent to through the gateway's client behind the
+/// gateway's front. The load port publishes the host's report, and the
+/// engine answers through the client the request path reads.
+#[tokio::test]
+async fn a_worker_on_a_hosts_connection_is_polled_through_it_and_sent_to_through_the_gateways_client(
+) {
+    let (url, _) = mock_grpc_engine().await;
+    let app = gateway(Extensions::new().connector(Arc::new(HostLoadsConnector))).await;
+    let worker = register_grpc(&app, &url).await;
+    let connection = worker.engine_connection().await.unwrap().unwrap();
+    let fronted = connection.downcast_arc::<Fronted>().unwrap();
+    let front = Arc::clone(fronted.front());
+    assert!(front.downcast_arc::<HostLoads>().is_some());
+
+    let client = get_backend_client(worker.as_ref()).await.unwrap().unwrap();
+    assert!(EngineConnection::health_check(client.as_ref())
+        .await
+        .unwrap());
+
+    let monitor = app.worker_monitor.as_ref().unwrap();
+    let mut reader = monitor.subscribe();
+    let key = WorkerGroupKey {
+        model_id: worker.model_id().into(),
+        worker_type: *worker.worker_type(),
+        connection_mode: *worker.connection_mode(),
+    };
+    poll_group_once_for_test(monitor, &key, Duration::from_secs(11), Instant::now()).await;
+    let snapshot = reader.borrow_and_update();
+    let report = snapshot.get(worker.url()).unwrap();
+    assert_eq!(report.loads.len(), 1);
+    assert_eq!(report.loads[0].num_running_reqs, 37);
+    assert_eq!(report.loads[0].num_waiting_reqs, 29);
 }
 
 #[tokio::test]
@@ -356,4 +482,106 @@ async fn the_load_port_publishes_the_host_connections_report() {
     assert_eq!(report.loads.len(), 1);
     assert_eq!(report.loads[0].num_running_reqs, 37);
     assert_eq!(report.loads[0].num_waiting_reqs, 29);
+}
+
+/// One poll of `worker`'s group by the gateway's load monitor, each of the
+/// group's engines through its own connection.
+async fn poll_once(app: &AppContext, worker: &dyn Worker) {
+    let key = WorkerGroupKey {
+        model_id: worker.model_id().into(),
+        worker_type: *worker.worker_type(),
+        connection_mode: *worker.connection_mode(),
+    };
+    assert_eq!(key.connection_mode, ConnectionMode::Grpc);
+    let monitor = app.worker_monitor.as_ref().unwrap();
+    poll_group_once_for_test(monitor, &key, Duration::from_secs(11), Instant::now()).await;
+}
+
+/// On each stock gRPC wire an engine states a value by name in its answer
+/// to a load poll. The gateway's own client reads the list and the load
+/// monitor publishes it: the feed the gateway's policies read holds each
+/// engine's own value under its name.
+#[tokio::test]
+async fn the_load_feed_holds_the_value_a_stock_grpc_polls_answer_states_by_name() {
+    const NAME: &str = "free_slots";
+    const UNIT: &str = "slots";
+    for wire in [
+        SchedulerWire::TokenSpeed,
+        SchedulerWire::Vllm,
+        SchedulerWire::Sglang,
+    ] {
+        let router = RouterConfig {
+            policy: PolicyConfig::RoundRobin,
+            ..RouterConfig::default()
+        };
+        let app = build_app_context(&ServerConfig::minimal(router), Extensions::new())
+            .await
+            .unwrap();
+        let mut engines = Vec::new();
+        for free in [10.0, 40.0, 70.0] {
+            let url = mock_grpc_engine_stating(wire, NAME, UNIT, free).await;
+            let worker = register_grpc(&app, &url).await;
+            engines.push((worker, free));
+        }
+        let (first, _) = &engines[0];
+        let feed = app.worker_monitor.as_ref().unwrap().subscribe();
+        // A poll moves on without an engine whose answer misses the poll's
+        // deadline, as on a loaded host: the case polls until the feed
+        // holds every engine's report.
+        for _ in 0..10 {
+            poll_once(&app, first.as_ref()).await;
+            let published = feed.borrow();
+            if engines
+                .iter()
+                .all(|(worker, _)| published.get(worker.url()).is_some())
+            {
+                break;
+            }
+        }
+
+        let published = feed.borrow();
+        for (worker, free) in &engines {
+            let report = published.get(worker.url()).unwrap_or_else(|| {
+                panic!("{wire:?}: no report of {} after ten polls", worker.url())
+            });
+            let stated: Vec<_> = report
+                .loads
+                .iter()
+                .flat_map(|rank| &rank.values)
+                .map(|value| (&*value.name, &*value.unit, value.value))
+                .collect();
+            assert_eq!(stated, [(NAME, UNIT, *free)], "{wire:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_model_only_a_peers_worker_serves_is_placed_by_the_default_policy() {
+    let router = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        ..RouterConfig::default()
+    };
+    let host = Extensions::new().connector(Arc::new(HostConnector));
+    let app = build_app_context(&ServerConfig::minimal(router), host)
+        .await
+        .unwrap();
+    let worker = import_worker(&app);
+    let model = worker.model_id().to_owned();
+    assert!(!app.worker_registry.serves_model_locally(&model));
+
+    let policies = &app.policy_registry;
+    assert!(policies.get_policy(&model).is_none());
+    let read = policies.get_policy_or_default(&model);
+    assert!(Arc::ptr_eq(&read, &policies.get_default_policy()));
+    let placed = select_single(
+        &app.worker_registry,
+        policies,
+        &model,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(placed.worker(), &worker));
 }

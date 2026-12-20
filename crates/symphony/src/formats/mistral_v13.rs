@@ -1,28 +1,15 @@
-//! Mistral v13: the thought between `[THINK]` and `[/THINK]`, which the model writes itself (the
-//! generation prompt ends at `[/INST]` whatever the request says), and each call as `[TOOL_CALLS]`,
-//! the tool's name, `[ARGS]` and the arguments object alone, one call after another with nothing
-//! between or after them: `[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}`. Content comes before
-//! the calls. The templates of Devstral 2, Ministral 3, Mistral Medium 3.5 and Mistral Small 4
-//! write this (the v13 tokenizer's spelling; the older `[TOOL_CALLS][{…}]` list of Mistral 7B
-//! v0.3 is another syntax, the gateway's older `mistral` parser's). Recorded as
-//! `ministral-3-14b-reasoning-2512`, `mistral-medium-3.5-128b`, `mistral-small-4-119b-2603` and
-//! the instruct groups `devstral-2-123b-instruct-2512`, `ministral-3-3b-instruct-2512`,
-//! `ministral-3-3b-instruct-2512-bf16`, `ministral-3-8b-instruct-2512-bf16` and
-//! `ministral-3-14b-instruct-2512-bf16`, whose templates have no thought.
-//!
-//! The table is named after the tokenizer version that brought `[ARGS]`, and apart from the
-//! [`mistral`](super::mistral()) table, which reads 7B v0.3's list, the gateway's older `mistral`
-//! parser's format: an operator naming `mistral` reads with that table under `--parser symphony`,
-//! and the registry picks this one for the groups above.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Mistral v13: the thought between `[THINK]` and `[/THINK]`, and each call as `[TOOL_CALLS]`, the
+//! name, `[ARGS]` and the arguments object, with nothing between calls.
 
 use crate::format::{CallSyntax, Emits, Format};
 
 /// The marker between a call's name and its arguments.
 pub const ARGS: &str = "[ARGS]";
 
-/// The Mistral v13 table.
+/// What stands between two calls: nothing. The syntax and the layout both say it, and the tag of
+/// several calls reads the layout's, so the two read this one text.
+const BETWEEN_CALLS: &str = "";
+
 pub fn mistral_v13() -> Format {
     Format::new("mistral_v13")
         .terminal("think_open", "[THINK]")
@@ -37,9 +24,10 @@ pub fn mistral_v13() -> Format {
         .transition("call", "call_open", "call")
         .calls(CallSyntax::NamedArguments {
             marker: ARGS,
-            between_calls: "",
+            between_calls: BETWEEN_CALLS,
         })
         .opens_turn("[/INST]")
+        .with_layout(super::calls_layout(BETWEEN_CALLS))
 }
 
 #[cfg(test)]
@@ -52,7 +40,6 @@ mod tests {
         Declared,
     };
 
-    /// The generation prompt's tail: the user turn's close, and nothing more.
     const PROMPT: &str = "[/INST]";
 
     fn run(prompt: &str, output: &str) -> Vec<Event<'static>> {
@@ -63,8 +50,6 @@ mod tests {
         )
     }
 
-    /// A call whose arguments are not JSON carries them as the model wrote them and says once,
-    /// with no bytes, that they are no JSON; nothing leaks into content, whole and in pieces.
     #[test]
     fn arguments_that_are_not_json_stay_the_calls_own_and_are_said_to_be_no_json() {
         let output = "[TOOL_CALLS]plot_sine_wave[ARGS]{\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}";
@@ -106,7 +91,6 @@ mod tests {
 
     #[test]
     fn the_thought_then_a_call_as_the_reasoning_template_writes_them() {
-        // ministral-3-14b-reasoning-2512/parse/call-single-thinking-on
         let events = run(
             PROMPT,
             "[THINK]The user asks about Paris.[/THINK][TOOL_CALLS]get_weather[ARGS]\
@@ -130,7 +114,6 @@ mod tests {
 
     #[test]
     fn calls_follow_one_another_from_their_own_openers_with_content_before_them() {
-        // ministral-3-14b-reasoning-2512/parse/calls-parallel-three, call-with-content
         let events = run(
             PROMPT,
             "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]\
@@ -170,7 +153,6 @@ mod tests {
 
     #[test]
     fn empty_arguments_and_nested_ones_arrive_as_the_model_wrote_them() {
-        // call-empty-arguments, call-nested-arguments
         let events = run(PROMPT, "[TOOL_CALLS]get_stock_price[ARGS]{}");
         assert_eq!(
             calls(&events),
@@ -188,8 +170,6 @@ mod tests {
 
     #[test]
     fn content_and_a_thought_without_calls_keep_the_other_families_markers_as_text() {
-        // content-thinking-on, reasoning-then-content, and the two probes: neither `<tool_call>`
-        // nor `</think>` is this table's, so the fence stays content and the marker reasoning text.
         let events = run(PROMPT, "Hello!");
         assert_eq!(content(&events), "Hello!");
         assert_eq!(finish(&events), (FinishReason::Stop, 0));
@@ -219,9 +199,6 @@ mod tests {
 
     #[test]
     fn the_prompt_after_a_tool_result_leaves_the_output_in_content() {
-        // After a tool result the prompt ends in `[/TOOL_RESULTS]`, and its last `[/INST]` stands
-        // before the previous turn's calls: the replay walks into the call state, which the prompt
-        // never enters, so the output starts in content, where the template puts it.
         let prompt = "[INST]Weather in Paris?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \
                       \"Paris\"}</s>[TOOL_RESULTS]{\"temperature\": 18}[/TOOL_RESULTS]";
         assert_eq!(
@@ -239,5 +216,83 @@ mod tests {
         format.validate().expect("a valid table");
         assert_eq!(format.name(), "mistral_v13");
         assert_eq!(format.turn_opener(), Some("[/INST]"));
+    }
+
+    #[test]
+    fn the_calls_marker_inside_an_argument_string_is_that_strings_text() {
+        let first = "{\"note\": \"write [TOOL_CALLS] here\"}";
+        let output = format!(
+            "[TOOL_CALLS]save_note[ARGS]{first}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Rome\"}}"
+        );
+        let at = output
+            .find("CALLS] here")
+            .expect("the marker inside the string");
+        for pieces in [vec![output.as_str()], vec![&output[..at], &output[at..]]] {
+            let events = drive(
+                &mut Engine::new(mistral_v13(), Declared::default()),
+                PROMPT,
+                &pieces,
+            );
+            assert_eq!(content(&events), "", "{pieces:?}");
+            assert_eq!(
+                calls(&events),
+                [
+                    ("save_note".to_string(), first.to_string()),
+                    (
+                        "get_weather".to_string(),
+                        "{\"city\": \"Rome\"}".to_string()
+                    ),
+                ],
+                "{pieces:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_calls_marker_inside_an_argument_key_is_that_keys_text() {
+        let first = "{\"[TOOL_CALLS]\": \"here\"}";
+        let output = format!(
+            "[TOOL_CALLS]save_note[ARGS]{first}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Rome\"}}"
+        );
+        let events = drive(
+            &mut Engine::new(mistral_v13(), Declared::default()),
+            PROMPT,
+            &[output.as_str()],
+        );
+        assert_eq!(content(&events), "");
+        assert_eq!(
+            calls(&events),
+            [
+                ("save_note".to_string(), first.to_string()),
+                (
+                    "get_weather".to_string(),
+                    "{\"city\": \"Rome\"}".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_calls_marker_inside_a_nested_argument_string_is_that_strings_text() {
+        let first = "{\"notes\": [\"write [TOOL_CALLS] here\", {\"next\": \"[TOOL_CALLS]\"}]}";
+        let output = format!(
+            "[TOOL_CALLS]save_note[ARGS]{first}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Rome\"}}"
+        );
+        let events = drive(
+            &mut Engine::new(mistral_v13(), Declared::default()),
+            PROMPT,
+            &[output.as_str()],
+        );
+        assert_eq!(content(&events), "");
+        assert_eq!(
+            calls(&events),
+            [
+                ("save_note".to_string(), first.to_string()),
+                (
+                    "get_weather".to_string(),
+                    "{\"city\": \"Rome\"}".to_string()
+                ),
+            ]
+        );
     }
 }

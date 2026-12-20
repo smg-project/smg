@@ -1,0 +1,109 @@
+/// How to read the rows [`WarmUpRule::list_warming_rows`] named: whether they are the thin ones,
+/// and the instant from which they are named.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WarmUpState {
+    pub thin: bool,
+    pub from: u64,
+}
+
+/// The warm-up stage's ruling of who warms, as three numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WarmUpRule {
+    /// How long after its admission a worker is young, in microseconds; `0` keeps nobody young.
+    pub(crate) window_micros: u64,
+    pub(crate) blocks: u32,
+    pub(crate) thin_ratio: f32,
+}
+
+impl WarmUpRule {
+    #[inline]
+    pub(crate) fn is_thin(&self, indexed: u32, level: u32) -> bool {
+        self.thin_ratio > 0.0
+            && level >= self.blocks
+            && (indexed == 0 || f64::from(indexed) < f64::from(level) * f64::from(self.thin_ratio))
+    }
+
+    #[inline]
+    pub(crate) fn is_young(&self, age_micros: u64, growth: u32) -> bool {
+        age_micros < self.window_micros && growth < self.blocks
+    }
+
+    /// The fleet's index level: the upper median of the rows' index sizes, so one emptied worker
+    /// does not drag it down. Reorders `sizes`.
+    #[inline]
+    pub(crate) fn level(sizes: &mut [u32]) -> u32 {
+        if sizes.is_empty() {
+            return 0;
+        }
+        let mid = sizes.len() / 2;
+        let (_, level, _) = sizes.select_nth_unstable(mid);
+        *level
+    }
+
+    /// Times are microseconds on the clock `now` is read on; `out` is emptied first and gets each
+    /// row with the instant its naming ends, `u64::MAX` for the thin.
+    pub fn list_warming_rows(
+        &self,
+        sizes: &[u32],
+        admitted: &[u64],
+        now: u64,
+        scratch: &mut Vec<u32>,
+        out: &mut Vec<(u32, u64)>,
+    ) -> WarmUpState {
+        self.list_warming_rows_grown(sizes, sizes, admitted, now, scratch, out)
+    }
+
+    /// `growth` is what each row's index gained since admission (youth reads it), `sizes` what it
+    /// holds (thinness reads it); a returning worker keeps its last run's blocks.
+    pub fn list_warming_rows_grown(
+        &self,
+        sizes: &[u32],
+        growth: &[u32],
+        admitted: &[u64],
+        now: u64,
+        scratch: &mut Vec<u32>,
+        out: &mut Vec<(u32, u64)>,
+    ) -> WarmUpState {
+        out.clear();
+        let young = |grown: u32, admitted: u64| self.is_young(now.saturating_sub(admitted), grown);
+        let any_indexed = sizes.iter().any(|&size| size > 0);
+        let youngs = growth
+            .iter()
+            .zip(admitted)
+            .filter(|&(&grown, &admitted)| young(grown, admitted))
+            .count();
+        if !any_indexed && youngs == 0 {
+            return WarmUpState::default();
+        }
+        let level = if any_indexed {
+            scratch.clear();
+            scratch.extend_from_slice(sizes);
+            Self::level(scratch)
+        } else {
+            0
+        };
+        out.extend(
+            (0u32..)
+                .zip(sizes)
+                .filter(|&(_, &size)| self.is_thin(size, level))
+                .map(|(row, _)| (row, u64::MAX)),
+        );
+        if !out.is_empty() {
+            return WarmUpState {
+                thin: true,
+                from: 0,
+            };
+        }
+        let window = self.window_micros;
+        out.extend(
+            (0u32..)
+                .zip(growth.iter().zip(admitted))
+                .filter(|&(_, (&grown, &admitted))| young(grown, admitted))
+                .map(|(row, (_, &admitted))| (row, admitted.saturating_add(window))),
+        );
+        let first_end = out.iter().map(|&(_, until)| until).min();
+        let from = first_end.filter(|_| youngs == sizes.len()).unwrap_or(0);
+        WarmUpState { thin: false, from }
+    }
+}

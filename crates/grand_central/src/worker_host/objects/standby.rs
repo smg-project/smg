@@ -1,0 +1,163 @@
+//! The applier releases the log lock before the holder takes its turn, and the store's write
+//! returns first, so no store lock spans a registry write.
+
+use std::sync::{atomic::Ordering::Release, Arc};
+
+use smg_worker::registry::Generation;
+
+use super::{leave_whole, status::served, Objects, OldLife, Since};
+use crate::{
+    engine::view::WorkerId,
+    store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
+};
+
+#[cfg_attr(
+    not(any(test, feature = "controller")),
+    expect(
+        dead_code,
+        reason = "a controller's standby and a gateway's watcher follow through the holder"
+    )
+)]
+impl<G: Generation> Objects<G> {
+    /// Returns whether the store took the event.
+    pub(crate) fn follow_at(
+        &self,
+        store: &MemoryStore,
+        at: Position,
+        epoch: u64,
+        change: MembershipChange,
+        row: Option<WorkerRow>,
+    ) -> bool {
+        let _turn = self.turn.lock();
+        match (change, row) {
+            (MembershipChange::Removed { id }, None) => {
+                let mut before = self.row_before(id);
+                let told = || store.follow_landed(at, epoch, change, None, before.as_mut());
+                leave_whole(store, &self.leaving, id, told, || self.end(id))
+            }
+            (change, Some(mut row)) => {
+                let in_place = matches!(
+                    change,
+                    MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. }
+                );
+                if in_place {
+                    self.keep_admitted(&mut row);
+                }
+                let mut before = match change {
+                    MembershipChange::Replaced { old, .. } => self.row_before(old),
+                    MembershipChange::Relabelled { id } | MembershipChange::Resized { id } => {
+                        self.row_before(id)
+                    }
+                    _ => None,
+                };
+                // An in-place change to a row written outside the holder
+                // must preserve the store's admission time on the new object.
+                let around = in_place && before.is_none();
+                if let Some(admitted) = around.then(|| store.admitted_at(row.id)).flatten() {
+                    row.admitted_at = admitted;
+                }
+                let built = self.build(&row);
+                let told = Some(row.clone());
+                // The write that takes the old life's row out is counted in `leaving` until the put
+                // lays the new object in the old one's place.
+                let next_life = matches!(change, MembershipChange::Replaced { .. });
+                let old = if next_life {
+                    OldLife::HandsOn
+                } else {
+                    OldLife::Ends
+                };
+                if next_life {
+                    self.leaving.fetch_add(1, Release);
+                }
+                let landed = store.follow_landed(at, epoch, change, told, before.as_mut());
+                if landed {
+                    self.put(&row, built, old);
+                }
+                if next_life {
+                    self.leaving.fetch_sub(1, Release);
+                }
+                if landed {
+                    self.copy_status(store, row.id);
+                }
+                landed
+            }
+            // A status journals model ids without a row. If no object is
+            // registered, a journaling store needs the row it kept.
+            (
+                MembershipChange::StatusChanged {
+                    id,
+                    from,
+                    to,
+                    overloaded,
+                },
+                None,
+            ) => {
+                let models = store.journals().then(|| self.served_by(id)).flatten();
+                let landed = store.status_followed(at, epoch, id, from, (to, overloaded), models);
+                if landed {
+                    self.copy_status(store, id);
+                }
+                landed
+            }
+            (change, None) => store.follow_landed(at, epoch, change, None, None),
+        }
+    }
+
+    /// The turn prevents replacement on a follower but permits concurrent edits to model cards.
+    fn served_by(&self, id: WorkerId) -> Option<Arc<[String]>> {
+        let object = self.registry.get(&self.object(id)?)?;
+        Some(served(object.as_ref()))
+    }
+
+    fn keep_admitted(&self, row: &mut WorkerRow) {
+        let stood = self.object(row.id);
+        if let Some(stood) = stood.and_then(|object| self.remainder(&object)) {
+            row.admitted_at = stood.admitted_at;
+        }
+    }
+
+    pub(crate) fn restore_from(&self, store: &MemoryStore, cut: StoreCheckpoint) -> bool {
+        let _turn = self.turn.lock();
+        self.laid_whole(store, cut, MemoryStore::restore_handed, OldLife::Ends)
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a gateway's watcher lays its snapshot here")
+    )]
+    pub(crate) fn watch_from(&self, store: &MemoryStore, mut cut: StoreCheckpoint) -> bool {
+        let _turn = self.turn.lock();
+        for row in &mut cut.rows {
+            self.keep_admitted(row);
+        }
+        self.laid_whole(store, cut, MemoryStore::watch_handed, OldLife::HandsOn)
+    }
+
+    fn laid_whole(
+        &self,
+        store: &MemoryStore,
+        cut: StoreCheckpoint,
+        door: impl FnOnce(&MemoryStore, StoreCheckpoint, Vec<WorkerRow>) -> bool,
+        old: OldLife,
+    ) -> bool {
+        let rows = cut.rows.clone();
+        let gone = self.dropped_by(&rows);
+        let dropped = gone.iter().filter_map(|id| self.row_before(*id));
+        let dropped = dropped.collect();
+        self.leaving.fetch_add(1, Release);
+        if !door(store, cut, dropped) {
+            self.leaving.fetch_sub(1, Release);
+            return false;
+        }
+        self.reconcile(&rows, gone, old);
+        self.leaving.fetch_sub(1, Release);
+        for row in rows {
+            self.copy_status_dated(store, row.id, Since::anew);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/worker_host/objects/standby/tests.rs"]
+mod tests;

@@ -9,9 +9,11 @@
 use std::path::Path;
 
 use crate::{
-    chat_template::{ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateState},
+    chat_template::{
+        render_instant, ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateState,
+    },
     encoders::glm53,
-    traits::MediaHandling,
+    traits::{MediaHandling, SpecialTokens},
 };
 
 /// Presence identifies the GLM text or vision checkpoint family. Media reminders
@@ -48,11 +50,21 @@ impl Checkpoint {
         }
     }
 
-    /// Opt out of preprocessing only when the active template preserves reminders.
-    pub(super) fn media_handling(&self, template: &ChatTemplateState) -> MediaHandling {
+    /// Opt out of preprocessing only when the active template preserves
+    /// reminders: the one a request without tools renders through and the
+    /// one a request that declares tools does (a named `tool_use` template),
+    /// since the gateway decides media handling once for both. The probes
+    /// render with the tokenizer's `special_tokens`, as a request does.
+    pub(super) fn media_handling(
+        &self,
+        template: &ChatTemplateState,
+        special_tokens: &SpecialTokens,
+    ) -> MediaHandling {
         if matches!(self, Self::Text)
-            && template.content_format() == ChatTemplateContentFormat::OpenAI
-            && renders_media_reminders(template)
+            && [false, true].into_iter().all(|has_tools| {
+                template.content_format_for_tools(has_tools) == ChatTemplateContentFormat::OpenAI
+            })
+            && renders_media_reminders(template, special_tokens)
         {
             MediaHandling::TemplateText
         } else {
@@ -69,26 +81,79 @@ impl Checkpoint {
 /// a request's media parts (`image_url`, `video_url`, `audio_url`,
 /// `input_audio`) to the bare `image`, `video` and `audio` kinds before it
 /// renders, so how a template treats the request spellings never decides.
-fn renders_media_reminders(template: &ChatTemplateState) -> bool {
-    for modality in ["image", "video", "audio"] {
-        let visible_text = format!(
-            "before<reminder>You are unable to process this {modality} because you don't have \
-             multi-modal input ability. Try different methods.</reminder>after"
-        );
-        for role in ["user", "tool"] {
-            let media = [serde_json::json!({"role": role, "content": [
+/// They render without tools, with an empty tools list and with one tool:
+/// a declared list selects the template a request with tools renders
+/// through, and only a nonempty one reaches a template's branch for them.
+/// A tool result is probed both answering an assistant's call by its id and
+/// answering none in the history, which the family's templates also render.
+fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &SpecialTokens) -> bool {
+    let one_tool = [serde_json::json!({"type": "function", "function": {
+        "name": "probe", "description": "A probe.",
+        "parameters": {"type": "object", "properties": {"probe": {"type": "string"}}}
+    }})];
+    // A tool message answers the assistant's call, whose arguments reach the
+    // template as the gateway hands them over (as text, or parsed).
+    let arguments = serde_json::json!({"probe": "probe"});
+    let arguments = if template.raw_tool_call_arguments() {
+        serde_json::Value::String(arguments.to_string())
+    } else {
+        arguments
+    };
+    // A call without content reaches the template as no parts, as the
+    // gateway hands over an assistant message with no body.
+    let call = serde_json::json!({"role": "assistant", "content": [], "tool_calls": [{
+        "id": "call_0", "type": "function",
+        "function": {"name": "probe", "arguments": arguments},
+    }]});
+    // One instant for every render: a template that writes the time
+    // (`strftime_now`) must not tell two renders apart by the clock alone.
+    let now = render_instant();
+    for tools in [None, Some(&[][..]), Some(&one_tool[..])] {
+        let params = || ChatTemplateParams {
+            tools,
+            special_tokens: Some(special_tokens),
+            now: Some(now),
+            ..Default::default()
+        };
+        for modality in ["image", "video", "audio"] {
+            let visible_text = format!(
+                "before<reminder>You are unable to process this {modality} because you don't \
+                 have multi-modal input ability. Try different methods.</reminder>after"
+            );
+            // A user turn; a tool result that answers the call; and one that
+            // answers no call in the history, which a template may refuse
+            // outright (no request renders it then) but must not render
+            // without its media.
+            let conversations = |content: serde_json::Value| {
+                let result = serde_json::json!({
+                    "role": "tool", "tool_call_id": "call_0", "content": content
+                });
+                [
+                    (
+                        vec![serde_json::json!({"role": "user", "content": content})],
+                        true,
+                    ),
+                    (vec![call.clone(), result.clone()], true),
+                    (vec![result], false),
+                ]
+            };
+            let media = conversations(serde_json::json!([
                 {"type": "text", "text": "before"}, {"type": modality},
                 {"type": "text", "text": "after"}
-            ]})];
-            let text = [serde_json::json!({"role": role, "content": [
+            ]));
+            let text = conversations(serde_json::json!([
                 {"type": "text", "text": visible_text}
-            ]})];
-            let actual = template.apply(&media, ChatTemplateParams::default());
-            let expected = template.apply(&text, ChatTemplateParams::default());
-            if !matches!((actual, expected), (Ok(actual), Ok(expected))
-                if actual == expected && actual.contains(&visible_text))
-            {
-                return false;
+            ]));
+            for ((media, required), (text, _)) in media.into_iter().zip(text) {
+                match (
+                    template.apply(&media, params()),
+                    template.apply(&text, params()),
+                ) {
+                    (Ok(actual), Ok(expected))
+                        if actual == expected && actual.contains(&visible_text) => {}
+                    (Err(_), Err(_)) if !required => {}
+                    _ => return false,
+                }
             }
         }
     }
@@ -216,6 +281,137 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(tokenizer.renderer_capabilities().media_handling, Preprocess);
+    }
+
+    /// The gateway decides media handling once for a checkpoint, and a
+    /// request that declares tools renders through the `tool_use` template of
+    /// a named pair (or of a processor template taken as the default): media
+    /// stays text only when that template keeps the reminder too. One that
+    /// takes a message as one string would drop a tool request's media.
+    #[test]
+    fn media_policy_requires_every_template_a_request_renders_through() {
+        use MediaHandling::{Preprocess, TemplateText};
+
+        use crate::chat_template::ConfigChatTemplates;
+
+        let pair = |tool_use: &str| {
+            ChatTemplateState::from_config(ConfigChatTemplates {
+                default: Some(TEMPLATE.to_string()),
+                tool_use: Some(tool_use.to_string()),
+            })
+            .unwrap()
+        };
+        let string_format = "{% for m in messages %}{{ m['content'] }}{% endfor %}";
+        let special_tokens = SpecialTokens::default();
+        assert_eq!(
+            Checkpoint::Text.media_handling(&pair(string_format), &special_tokens),
+            Preprocess
+        );
+        assert_eq!(
+            Checkpoint::Text.media_handling(&pair(TEMPLATE), &special_tokens),
+            TemplateText
+        );
+    }
+
+    /// The probes render as a request does: a request with tools declares a
+    /// nonempty list, which a template's branch for declared tools reads
+    /// where an empty one is falsy; a tool message answers the assistant's
+    /// call by its id; and every render has the tokenizer's special tokens
+    /// and one instant for both renders compared.
+    #[test]
+    fn media_probes_render_with_tools_and_special_tokens_as_a_request_does() {
+        use MediaHandling::{Preprocess, TemplateText};
+
+        const REMINDERS: &str = "{%- for m in messages -%}\
+            {%- if m['content'] is string -%}{{ m['content'] }}\
+            {%- else -%}{%- for p in m['content'] -%}\
+            {%- if p['type'] == 'text' -%}{{ p['text'] }}\
+            {%- elif CONDITION -%}<reminder>You are unable to process this {{ p['type'] }} \
+            because you don't have multi-modal input ability. Try different methods.</reminder>\
+            {%- endif -%}{%- endfor -%}{%- endif -%}{%- endfor -%}";
+        let template = |prefix: &str, condition: &str| {
+            ChatTemplateState::new(Some(format!(
+                "{prefix}{}",
+                REMINDERS.replace("CONDITION", condition)
+            )))
+            .unwrap()
+        };
+        let none = SpecialTokens::default();
+        let bos = SpecialTokens {
+            bos_token: Some("<s>".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template("", "true"), &none),
+            TemplateText
+        );
+        // Reminders only without tools: a request with tools loses its media.
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template("", "not tools"), &none),
+            Preprocess
+        );
+        // A template that needs the BOS token renders once the tokenizer has one.
+        let needs_bos = "{% if bos_token is not defined %}{{ raise_exception('no bos_token') }}\
+                         {% endif %}{{ bos_token }}";
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(needs_bos, "true"), &bos),
+            TemplateText
+        );
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(needs_bos, "true"), &none),
+            Preprocess
+        );
+        // A tools branch that checks each tool message answers a call.
+        let checks_calls = "{% if tools %}{% for m in messages %}\
+                            {% if m['role'] == 'tool' and m['tool_call_id'] is not defined %}\
+                            {{ raise_exception('a tool message without tool_call_id') }}\
+                            {% endif %}{% endfor %}{% endif %}";
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(checks_calls, "true"), &none),
+            TemplateText
+        );
+        // A tools branch that writes the time.
+        let writes_time = "{% if tools %}{{ strftime_now('%s.%f') }}{% endif %}";
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(writes_time, "true"), &none),
+            TemplateText
+        );
+        // A call without content reaches the template as no parts.
+        let content_beside_calls =
+            "{% for m in messages %}{% if m['tool_calls'] and m['content'] %}\
+                                    {{ raise_exception('content beside tool calls') }}\
+                                    {% endif %}{% endfor %}";
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(content_beside_calls, "true"), &none),
+            TemplateText
+        );
+        // A template that writes a history call's arguments as text is handed
+        // them as text, as the gateway hands them over.
+        let concatenates = "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+                            {{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}";
+        let concatenating = template(concatenates, "true");
+        assert!(concatenating.raw_tool_call_arguments());
+        assert_eq!(
+            Checkpoint::Text.media_handling(&concatenating, &none),
+            TemplateText
+        );
+        // A tool result that answers no call in the history keeps its media too.
+        let answered_only = ChatTemplateState::new(Some(
+            REMINDERS
+                .replacen(
+                    "{%- for m in messages -%}",
+                    "{%- set ns = namespace(called=false) -%}{%- for m in messages -%}\
+                     {%- if m['tool_calls'] -%}{%- set ns.called = true -%}{%- endif -%}",
+                    1,
+                )
+                .replace("CONDITION", "m['role'] != 'tool' or ns.called"),
+        ))
+        .unwrap();
+        assert_eq!(
+            Checkpoint::Text.media_handling(&answered_only, &none),
+            Preprocess
+        );
     }
 
     #[test]

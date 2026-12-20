@@ -1,19 +1,20 @@
-//! The gateway's command line: `url_port` is what the gateway
-//! reads before clap sees it, `value` the parsers of the flags' values,
-//! `secrets` the settings a secret can come from, `configure` the server
-//! configuration the parsed flags assemble.
+//! Gateway launch options and the Grand Central spec client.
 
 pub(crate) mod configure;
 pub(crate) mod secrets;
+mod spec;
 pub(crate) mod url_port;
 pub(crate) mod value;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use smg_grand_central::document::{FilterSpec, PickSpec, PolicySpec, ScoreSpec};
+use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
 
 use self::{
+    configure::PolicySpecPrint,
     secrets::process_env,
     url_port::CommandLine,
     value::{
@@ -25,9 +26,13 @@ use self::{
 };
 use crate::{
     config::{
-        AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
-        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        bounds::CONTROLLER_ANSWER_WAIT_MS, validation::ConfigValidator, AccessLogField,
+        ConfigError, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
+        DEFAULT_CB_FAILURE_THRESHOLD, DEFAULT_CB_SUCCESS_THRESHOLD,
+        DEFAULT_CB_TIMEOUT_DURATION_SECS, DEFAULT_CB_WINDOW_DURATION_SECS,
+        DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
+    observability::log_format::TextFields,
     secrets::SecretFiles,
     server::{self, posture::SecretSources, Extensions, ServerConfig, DEFAULT_SHUTDOWN_GRACE_SECS},
     version,
@@ -98,6 +103,7 @@ fn write_flag_value<V: ValueEnum + std::fmt::Debug>(
 Shepherd Model Gateway - Rust-based inference gateway
 
 Usage:
+  smg spec [OPTIONS] <COMMAND>     Manage a Grand Central controller's policy
   smg launch [OPTIONS]             Launch gateway (short command)
   amg launch [OPTIONS]             Launch gateway (alternative)
   shepherd-model-gateway launch [OPTIONS] Launch gateway (full name)
@@ -135,25 +141,11 @@ struct Cli {
 enum Commands {
     /// Launch the router (same as running without subcommand)
     #[command(visible_alias = "start")]
-    Launch {
-        #[command(flatten)]
-        args: CliArgs,
-    },
+    Launch(Box<CliArgs>),
+    Spec(spec::Spec),
 }
 
-// clap renders `--help` by `help_heading`: the headings in first-use order,
-// the fields of a heading in declaration order. The sections below follow
-// that grouping, one header per heading, so a field is added under its
-// heading's header; the Mesh Server section is the exception, its flags
-// carry no heading and `--help` lists them under Options. A field's doc
-// comment is its help text. The second
-// spellings, each a `visible_alias` of its field and mirrored by the Python
-// launcher's `RouterArgs`: --cache-match-threshold (--cache-threshold),
-// --spill-abs-threshold (--balance-abs-threshold), --spill-rel-threshold
-// (--balance-rel-threshold), --sticky-key-idle-secs (--max-idle-secs),
-// --sticky-sessions (--routing-key-override) and --worker-auto-recovery
-// (--remove-unhealthy-workers); the hidden ones: --model (--model-path),
-// --runtime (--backend), and `start` for the `launch` subcommand.
+// Mirror visible aliases in Python's RouterArgs. Clap lists Mesh Server flags under Options.
 // Keep clap's generated construction functions on sibling stack frames. In
 // debug builds, deriving all flags together exceeds a 2 MiB thread stack.
 // Add flags to their responsibility's group so construction stays bounded;
@@ -173,12 +165,17 @@ struct CliArgs {
     model: ModelArgs,
     #[command(flatten)]
     integrations: IntegrationArgs,
+    #[cfg(feature = "gateway-api")]
+    #[command(flatten)]
+    gateway_api: crate::gateway_api::GatewayApiArgs,
 }
 
 /// The routing flags a policy document replaces. `--policy-spec` conflicts
 /// with each of them, and the parser knows where a value came from: a flag
 /// typed beside a document is refused by both names, at its default value
-/// too. A flag the gateway still reads under a document is not listed.
+/// too. A flag the gateway still reads under a document is not listed, but
+/// for `grouped_dp_sticky`: the dispatch pins by the gateway's own key, and
+/// a supplied document names its own key sources.
 const DOCUMENT_REPLACES: [&str; 45] = [
     "policy",
     "cache_threshold",
@@ -230,7 +227,6 @@ const DOCUMENT_REPLACES: [&str; 45] = [
 #[derive(clap::Args, Debug)]
 #[group(skip)]
 struct RoutingArgs {
-    // ==================== Worker Configuration ====================
     /// Host address to bind the router server: an IP literal, IPv6 with or
     /// without brackets (`0.0.0.0`, `::`, `[::]`, `[fd00::1]`)
     #[arg(long, default_value = "0.0.0.0", help_heading = "Worker Configuration")]
@@ -310,6 +306,18 @@ struct RoutingArgs {
     #[arg(long, num_args = 0.., help_heading = "Worker Configuration")]
     worker_urls: Vec<String>,
 
+    /// Register one worker per routable prefill rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    prefill_dp_aware: bool,
+
+    /// Register one worker per routable decode rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    decode_dp_aware: bool,
+
+    /// Register one worker per routable encode rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    encode_dp_aware: bool,
+
     /// Max pending control-plane jobs (worker add/remove, tokenizer, MCP,
     /// WASM). Size to fleet scale so a service-discovery reconcile pass can
     /// enqueue every worker without blocking.
@@ -320,12 +328,31 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 200, value_parser = parse_job_queue_concurrency, help_heading = "Worker Configuration")]
     job_queue_concurrency: usize,
 
-    /// DP engines per startup ZMQ worker: each ipc:// or tcp:// worker becomes a
-    /// grouped worker whose handshake awaits this many engines on one socket set
-    /// (default: as many as the first engine to dial declares, one for an
-    /// engine that declares none).
+    /// DP engines per registered endpoint unless its worker spec sets dp_size.
+    /// HTTP and gRPC use the count when the engine reports no width and supports
+    /// per-rank routing. ZMQ awaits this many engines, or the group's declared
+    /// count when omitted. Each role's DP awareness controls whether its ranks
+    /// register as individual workers.
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    engine_count: Option<usize>,
+
+    /// DP engines per registered prefill endpoint. Overrides --engine-count for prefill.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    prefill_engine_count: Option<usize>,
+
+    /// DP engines per registered decode endpoint. Overrides --engine-count for decode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    decode_engine_count: Option<usize>,
+
+    /// DP engines per registered encode endpoint. Overrides --engine-count for encode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    encode_engine_count: Option<usize>,
+
+    // Hidden startup options retain the transport scope of existing launch commands.
+    #[arg(long, hide = true, conflicts_with = "engine_count", value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
     zmq_engine_count: Option<usize>,
+    #[arg(long, hide = true, conflicts_with = "decode_engine_count", value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    decode_zmq_engine_count: Option<usize>,
 
     /// Seconds any one stage of a ZMQ engine's startup handshake (its HELLO,
     /// its READY, its input registration) may stay silent before the router
@@ -359,7 +386,6 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 30, help_heading = "Worker Configuration")]
     worker_startup_check_interval: u64,
 
-    // ==================== Routing Policy ====================
     /// Load balancing policy to use. Defaults to cache_aware. A policy
     /// document replaces the routing flags, and --policy is refused beside one.
     #[arg(long, value_parser = ["random", "round_robin", "passthrough", "cache_aware", "power_of_two", "least_load", "prefix_hash", "consistent_hashing", "manual", "bucket"], help_heading = "Routing Policy")]
@@ -449,24 +475,22 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     overload_token_usage_threshold: f32,
 
-    /// Worker overload protection (the default; kept so existing command
-    /// lines still parse). A worker whose load report is at or above
-    /// --worker-overload-waiting-requests or --worker-overload-token-usage is
-    /// left out of routing while another worker is under them; when every
-    /// worker is over them the request goes to the least-loaded one, unless
-    /// --worker-overload-shed asks for a 503 instead. Unless
-    /// --worker-overload-shed is set, a cache-aware prefill pool of gRPC and
-    /// HTTP prefill/decode pair placement is not steered by them: its spill
-    /// gate balances it; nor is a regular request that consistent_hashing
-    /// places by its routing key, which stays on its ring owner.
-    /// Evaluated once per load report, never per request. Per-worker `overload` blocks on a
-    /// WorkerSpec override the gateway values per signal
+    /// Worker overload protection is on by default. Steer away from workers at or above
+    /// --worker-overload-waiting-requests or --worker-overload-token-usage.
+    /// Under --grand-central each threshold becomes a load limit for every role.
+    /// Local registration drops worker overrides. A worker regains capacity as
+    /// soon as its load falls below both limits. If all workers are overloaded, the profile
+    /// picks one unless --worker-overload-shed asks for a 503.
+    /// Classic routing checks each report against the gateway thresholds with
+    /// per-signal WorkerSpec overrides. Without shedding it falls back to the
+    /// least-loaded worker. The cache-aware prefill spill gate still balances
+    /// HTTP and gRPC pairs, and consistent_hashing keeps a keyed request on its owner
     #[arg(long, default_value_t = true, help_heading = "Routing Policy")]
     worker_overload_protection: bool,
 
-    /// Switch worker overload protection off: no worker is ever left out of
-    /// routing for its waiting queue or KV usage (per-worker `overload` blocks
-    /// on a WorkerSpec still apply)
+    /// Disable the gateway thresholds. Classic routing still applies worker
+    /// overrides. Under --grand-central the generated spec sets overload.enabled
+    /// to false and omits the load limits
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     disable_worker_overload_protection: bool,
 
@@ -486,13 +510,10 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 0.8, value_parser = parse_unit_fraction, help_heading = "Routing Policy")]
     worker_overload_token_usage: f64,
 
-    /// Refuse a request with a 503 (worker_overload_protection_shed,
-    /// Retry-After the load poll interval) when every worker it could use is
-    /// overloaded, instead of routing it to the least-loaded one (or, for a
-    /// cache-aware prefill pool or a regular request that consistent_hashing
-    /// places by its routing key, by its policy); also sheds a worker that
-    /// crossed a threshold between selection and dispatch. Off by default:
-    /// steering never turns a load signal into an outage
+    /// Return 503 (worker_overload_protection_shed) when all usable workers
+    /// are overloaded. Retry-After uses the configured load monitor interval.
+    /// Classic routing also checks the chosen worker at dispatch. Grand Central
+    /// checks the limits only at placement. Off by default
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     worker_overload_shed: bool,
 
@@ -532,8 +553,13 @@ struct RoutingArgs {
     eviction_interval: u64,
 
     /// Maximum total size of each model's approximation tree for cache-aware
-    /// routing (chars for HTTP, tokens for gRPC), shared across all workers;
-    /// eviction keeps every tree at or under this bound
+    /// routing, summed over all workers: for requests routed by text the
+    /// chars of the nodes each worker stands on plus 1024 for each such
+    /// node, for requests routed by token ids (gRPC, and HTTP requests that
+    /// carry them) the tokens each worker holds, so a prefix that several
+    /// workers hold counts once for each of them; each eviction cycle trims
+    /// every tree back toward this bound, and writes take a tree past it
+    /// until the next cycle
     #[arg(long, default_value_t = 67108864, help_heading = "Routing Policy")]
     max_tree_size: usize,
 
@@ -596,10 +622,10 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 0.15, help_heading = "Routing Policy")]
     least_load_kv_pressure_weight: f64,
 
-    /// Input throughput (tokens/s) for least_load prefill workers; fallback
-    /// output throughput for other workers when no candidate reports a live rate.
-    /// Shared across roles; separate prefill/decode values require constructing
-    /// RouterConfig programmatically in Rust.
+    /// Throughput (tokens/s) used for least_load decode workers, and fallback
+    /// for prefill and regular workers when no candidate in the pool reports a
+    /// usable live rate. Shared across roles; separate prefill/decode values
+    /// require constructing RouterConfig programmatically in Rust.
     #[arg(long, default_value_t = 2000.0, help_heading = "Routing Policy")]
     least_load_default_throughput: f64,
 
@@ -613,7 +639,7 @@ struct RoutingArgs {
     #[arg(long, default_value = "expected_wait", value_parser = parse_power_of_two_load_metric, help_heading = "Routing Policy")]
     power_of_two_load_metric: PowerOfTwoLoadMetric,
 
-    /// Enable data parallelism aware scheduling
+    /// Deprecated global DP-awareness switch, accepted and ignored (warned at start-up)
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     dp_aware: bool,
 
@@ -635,9 +661,11 @@ struct RoutingArgs {
     /// transfer protocol. `lenient` refuses only a known difference in
     /// runtime, transport or KV layout (unknown components and engine
     /// versions pair with anything); `strict` also refuses unknown
-    /// components and version differences; `off` compares nothing of it.
-    /// On the gRPC wire two known runtimes never pair, in any mode: its
-    /// requests are in the runtime's own message type.
+    /// components and version differences; `off` compares nothing of it,
+    /// except prepared-input (`sglang_prepared_key`) compatibility so managed
+    /// and unmanaged workers never mix. On the gRPC wire two known runtimes
+    /// never pair, in any mode: its requests are in the runtime's own message
+    /// type.
     #[arg(
         long,
         value_parser = ["off", "lenient", "strict"],
@@ -653,13 +681,10 @@ struct RoutingArgs {
     #[arg(long, num_args = 0.., default_value = "x-smg-routing-key", value_parser = parse_routing_key_header, help_heading = "Routing Policy")]
     routing_key_headers: Vec<String>,
 
-    /// Whether, and how, a request that carries a routing key is pinned to
-    /// one engine of a grouped data-parallel worker (a ZMQ worker whose
-    /// socket set several engines dial, as many as --zmq-engine-count says
-    /// or its engines declare), so a conversation keeps one engine's prefix
-    /// cache. The key is the sticky-session key: the first valid
-    /// --routing-key-headers header, or the body rid under
-    /// --routing-key-override
+    /// Pin requests with a routing key to an engine of a grouped ZMQ worker,
+    /// so a conversation can reuse its prefix cache. Rank workers are already
+    /// pinned by the policy's choice. The key is the first valid
+    /// --routing-key-headers header, or the body rid under --routing-key-override.
     #[arg(
         long,
         value_enum,
@@ -672,11 +697,9 @@ struct RoutingArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     enable_igw: bool,
 
-    /// Choose a data-parallel rank per request from the ranks' reported token
-    /// loads: the HTTP prefill-decode router, for an engine registered as one
-    /// worker. Under --dp-aware the engine's ranks are workers and the policy's
-    /// pick among them is the rank choice, so this flag chooses nothing there
-    /// (warned at start-up)
+    /// Choose a data-parallel rank from its reported token load when the HTTP
+    /// prefill-decode router selects a grouped worker. Selecting a rank worker
+    /// already pins the request to that rank.
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     dp_minimum_tokens_scheduler: bool,
 
@@ -713,22 +736,69 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 8, help_heading = "Routing Policy")]
     worker_warmup_divert_every: u64,
 
-    /// Choose off for the classic routing policies or on for the policy
-    /// controller. With on, the routing flags keep their meaning through a
-    /// policy document. Requests the controller cannot decide are refused
-    /// by name without using the classic policies
+    /// Choose off for the classic routing policies or on for Grand
+    /// Central. With on, the routing flags keep their meaning through a
+    /// policy document. Under a provider backend alone (such as --backend
+    /// openai, without --enable-igw) the gateway places by no routing
+    /// policy: on without a policy document moves nothing there, and the
+    /// start says so once
     #[arg(
         long,
+        visible_alias = "policy-controller",
         value_parser = ["on", "off"],
         default_value = "off",
         help_heading = "Routing Policy"
     )]
-    policy_controller: String,
+    grand_central: String,
+
+    /// List the Grand Central controller's gateway listeners in the order
+    /// to try them. Separate addresses with commas. The controller supplies
+    /// the workers. The gateway follows its worker list, and registers,
+    /// discovers and health-checks no worker of its own and polls no load.
+    /// The controller decides a request's worker on the routes that ask it
+    /// (crates/grand_central/docs/service.md lists them). The gateway's own
+    /// engine places every other request over that list. On those routes it
+    /// also decides a request when it has no session with the controller, no
+    /// answer in time or no target it can send to. A request that an
+    /// admission of the policy spec holds waits on a ticket where no answer
+    /// comes, and the gateway asks again. Needs --grand-central on and
+    /// Linux or macOS, and is refused beside worker URLs, a discovery
+    /// provider or a mesh
+    #[arg(long, value_name = "HOST:PORT[,...]", help_heading = "Routing Policy")]
+    grand_central_address: Option<String>,
+
+    /// Milliseconds to wait for each controller reply. A controller ticket can extend the wait.
+    #[arg(
+        long,
+        value_name = "1 to 50",
+        default_value_t = DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i64).range(CONTROLLER_ANSWER_WAIT_MS),
+        help_heading = "Routing Policy"
+    )]
+    grand_central_answer_wait_ms: i64,
+
+    /// Dial that controller under TLS: the PEM file of the root that proves
+    /// the controller's certificate. The gateway trusts that root alone for
+    /// the dial, holds the certificate to the address's host, and presents
+    /// no certificate of its own. With no file the dial is plain. A file
+    /// that cannot be read, that holds a block that does not decode, or
+    /// that holds no certificate, refuses the start.
+    /// Needs --grand-central-address
+    #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
+    grand_central_ca_cert_path: Option<String>,
 
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
-    /// setting and the overload, warm-up and pairing settings are each
-    /// refused beside it by name
+    /// setting, the overload flags, the warm-up and pairing settings,
+    /// --routing-key-override, --grouped-dp-sticky and
+    /// --dp-minimum-tokens-scheduler are each refused beside it by name. The
+    /// document states its own load limits. The gateway's own prefill admission
+    /// (--prefill-max-inflight-requests-per-worker, --prefill-queue-size and
+    /// --prefill-queue-timeout-secs) is refused beside it too: the document
+    /// writes that wait as a queue, and that cap as a load limit, which is no
+    /// strict cap on requests in flight.
+    /// A file named `.json` is read as JSON, any other name as YAML
     #[arg(
         long,
         value_name = "FILE",
@@ -743,35 +813,37 @@ struct RoutingArgs {
     /// checks it: the routing flags, the discovery flags and the tenant
     /// header's name. A Consul address and the Consul environment are
     /// resolved at a start alone. A flag of a wrong shape is refused first,
-    /// as at a start. Nothing is started and no file is read, so no secret
-    /// and no key. A start checks the rest of the command line. A setting the
-    /// document cannot say yet, and a part of the document this build's
-    /// controller does not run yet, is named in one sentence on stderr, and
-    /// the exit is then a failure
+    /// as at a start. Nothing is started, and no secret and no key is read.
+    /// One file is read, where the line names it: the file of
+    /// --priority-scheduler-config. The document caps each tenant's priority
+    /// as that file and --priority-scheduler-default-max-class say, for the
+    /// tenants that --trust-tenant-header lets a request have. A start
+    /// checks the rest of the command line. A setting the document cannot
+    /// say yet, a scheduler setting that cannot be read, and a part of the
+    /// document this build's controller does not run yet, is named in one
+    /// sentence on stderr, and the exit is then a failure
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
 
-    /// Follow workers from the policy controller's gateway listener (requires --policy-controller on).
-    #[arg(long, value_name = "host:port", help_heading = "Policy Controller")]
-    policy_controller_address: Option<String>,
-
-    /// PEM certificate authority file for the controller connection.
-    #[arg(long, value_name = "path", help_heading = "Policy Controller")]
-    policy_controller_tls_ca_cert: Option<String>,
-
-    /// PEM client certificate file for the controller connection.
-    #[arg(long, value_name = "path", help_heading = "Policy Controller")]
-    policy_controller_tls_cert: Option<String>,
-
-    /// PEM client private key file for the controller connection.
-    #[arg(long, value_name = "path", help_heading = "Policy Controller")]
-    policy_controller_tls_key: Option<String>,
+    /// Check --policy-spec as startup would, including the priority scheduler,
+    /// tenant header and overload settings. A pass lists each profile's stages
+    /// and built-in picker settings on stdout and exits 0. A refusal prints the
+    /// startup error to stderr and exits 1. WARNING rows on stderr leave the
+    /// exit code unchanged. Starts no listener, worker or controller connection.
+    /// Requires --policy-spec and conflicts with --print-policy-spec
+    #[arg(
+        long,
+        default_value_t = false,
+        help_heading = "Routing Policy",
+        requires = "policy_spec",
+        conflicts_with = "print_policy_spec"
+    )]
+    check_policy_spec: bool,
 }
 
 #[derive(clap::Args, Debug)]
 #[group(skip)]
 struct WorkerArgs {
-    // ==================== RL Control Plane ====================
     /// Mount the RL control plane under /v1/rl (worker discovery,
     /// engine-route passthrough, fan-out). Off by default; when off, no RL
     /// code path is reachable.
@@ -787,7 +859,6 @@ struct WorkerArgs {
     #[arg(long, default_value_t = 32, help_heading = "RL Control Plane")]
     rl_fanout_concurrency: usize,
 
-    // ==================== PD Disaggregation ====================
     /// Enable PD (Prefill-Decode) disaggregated mode
     #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
     pd_disaggregation: bool,
@@ -810,16 +881,22 @@ struct WorkerArgs {
     #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "power_of_two", "least_load", "prefix_hash", "consistent_hashing", "manual", "bucket"], help_heading = "PD Disaggregation")]
     decode_policy: Option<String>,
 
-    /// Maximum in-flight Prefill requests per worker in PD or EPD mode (non-positive to disable)
+    /// Maximum in-flight Prefill requests per worker in PD or EPD mode (non-positive to disable).
+    /// Refused beside --policy-spec, as --prefill-queue-size and --prefill-queue-timeout-secs
+    /// are: a policy spec writes the cap as a load limit of its `prefill` role, and holds the
+    /// wait in a queue of that admission's scheduler. That load limit is not a strict cap on
+    /// requests in flight: where the cap must be strict, keep this flag and state no --policy-spec
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "PD Disaggregation")]
     prefill_max_inflight_requests_per_worker: i32,
 
-    /// Maximum number of requests waiting for Prefill admission (default: 100 when enabled)
+    /// Maximum number of requests waiting for Prefill admission (default: 100 when enabled).
+    /// Refused beside --policy-spec
     #[arg(long, help_heading = "PD Disaggregation")]
     prefill_queue_size: Option<usize>,
 
     /// Maximum time in seconds a request may wait for Prefill admission (default: 60 when enabled);
-    /// in the gRPC router the wait is also held to --queue-timeout-secs, counted from admission
+    /// in the gRPC router the wait is also held to --queue-timeout-secs, counted from admission.
+    /// Refused beside --policy-spec
     #[arg(long, help_heading = "PD Disaggregation")]
     prefill_queue_timeout_secs: Option<u64>,
 
@@ -827,10 +904,15 @@ struct WorkerArgs {
     #[arg(long, value_parser = ["random", "round_robin", "consistent_hashing"], help_heading = "PD Disaggregation")]
     encode_policy: Option<String>,
 
-    // ==================== Load Monitoring ====================
     /// Interval in seconds between load monitor checks for PowerOfTwo routing
     #[arg(long, default_value_t = 10, help_heading = "Load Monitoring")]
     load_monitor_interval: u64,
+
+    /// Interval in milliseconds between load monitor checks, 100 at the
+    /// least. When set it is the interval, and --load-monitor-interval is
+    /// not read for it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(100..), help_heading = "Load Monitoring")]
+    load_monitor_interval_ms: Option<u64>,
 
     /// Seconds without any contact from a worker (a load poll, a health probe,
     /// a KV event, a response) after which a transport failure excludes it
@@ -900,10 +982,20 @@ struct WorkerArgs {
     #[arg(long, default_value_t = 30, help_heading = "Load Monitoring")]
     pd_admission_wait_secs: u64,
 
-    // ==================== Multimodal ====================
+    /// Let the decode engine admit PD requests without a gateway limit on its running window.
+    #[arg(long, help_heading = "Load Monitoring")]
+    disable_pd_admission: bool,
+
     /// Multimodal tensor transport mode: `inline` (default), `shm` (same-host
-    /// /dev/shm), or `auto` (shm only when the worker shares /dev/shm). A
-    /// per-worker `WorkerSpec.multimodal_tensor_transport` overrides this.
+    /// /dev/shm), `auto` (shm only when the worker shares /dev/shm), or `rdma`
+    /// (the NIXL lane; needs the `mm-rdma` build and `--rdma-listen-ip`, and
+    /// falls back to inline where the lane is unavailable). A per-worker
+    /// `WorkerSpec.multimodal_tensor_transport` overrides this, but only the
+    /// router-level settings turn the lane on (`rdma` here, or the legacy
+    /// `--mm-pixel-rdma`): `rdma` per worker alone does not, and while the
+    /// lane is on, the gateway tries it first for each encoder input of a
+    /// TokenSpeed gRPC worker that did not go to shared memory, under a
+    /// per-worker `inline` too.
     #[arg(long, value_parser = parse_transport_mode, help_heading = "Multimodal")]
     multimodal_tensor_transport: Option<TransportMode>,
 
@@ -932,9 +1024,12 @@ struct WorkerArgs {
     /// `auto` (worker when the model spec and the worker both allow it,
     /// else router), `router` (always the gateway), `worker` (the engine,
     /// except that a request whose items carry per-item hints
-    /// (max_long_side_pixel, fps) is preprocessed by the gateway, which
-    /// applies them; models without worker expansion are rejected). Falls
-    /// back to `SMG_MM_PROCESSING`, then `auto`.
+    /// (max_long_side_pixel, fps, detail) is preprocessed by the gateway,
+    /// which applies them, unless every media-processing worker of the model
+    /// applies the required hints itself (mm_item_hints / mm_item_detail)
+    /// and the request carries no audio and is not pinned to SGLang (a LoRA
+    /// adapter, scoring); models without worker expansion are rejected).
+    /// Falls back to `SMG_MM_PROCESSING`, then `auto`.
     #[arg(long, value_parser = parse_mm_processing, help_heading = "Multimodal")]
     mm_processing: Option<MmProcessingMode>,
 
@@ -979,10 +1074,28 @@ struct WorkerArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
     mm_video_fetch_timeout_ms: Option<u64>,
 
-    /// Image/audio download timeout in milliseconds; positive.
+    /// Image/audio download timeout in milliseconds; positive (per attempt when
+    /// retries are enabled).
     /// Falls back to `SMG_MM_FETCH_TIMEOUT_MS`, then 10000.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
     mm_fetch_timeout_ms: Option<u64>,
+
+    /// Maximum retries for transient media URL fetch failures (0 disables retries).
+    /// Falls back to `SMG_MM_FETCH_MAX_RETRIES`, then 0.
+    #[arg(long, help_heading = "Multimodal")]
+    mm_fetch_max_retries: Option<u32>,
+
+    /// Initial exponential backoff delay before the first media URL fetch retry,
+    /// in milliseconds; positive.
+    /// Falls back to `SMG_MM_FETCH_INITIAL_BACKOFF_MS`, then 50.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
+    mm_fetch_initial_backoff_ms: Option<u64>,
+
+    /// Maximum exponential backoff delay between media URL fetch retries, in
+    /// milliseconds; positive and >= initial backoff.
+    /// Falls back to `SMG_MM_FETCH_MAX_BACKOFF_MS`, then 5000.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
+    mm_fetch_max_backoff_ms: Option<u64>,
 
     /// Listener IP for the RDMA pixel lane's metadata exchange, a plain IPv4
     /// or IPv6 address (no hostname, port or brackets: the workers connect to
@@ -1007,7 +1120,6 @@ struct WorkerArgs {
 #[derive(clap::Args, Debug)]
 #[group(skip)]
 struct DiscoveryArgs {
-    // ==================== Service Discovery (Kubernetes) ====================
     /// Enable Kubernetes service discovery (the legacy spelling of
     /// `--discovery-provider kubernetes`)
     #[arg(
@@ -1050,6 +1162,18 @@ struct DiscoveryArgs {
     )]
     kv_engine_id_annotation: String,
 
+    /// Pod label containing the worker's prefill/decode pairing protocol.
+    /// A prefill and a decode pair only when their protocols are equal, so
+    /// an operator that rolls both roles can label the Pods of one rollout
+    /// alike and keep a prefill of one rollout from a decode of another.
+    /// A Pod without the label states none.
+    #[arg(
+        long,
+        default_value = "smg.ai/pairing-protocol",
+        help_heading = "Service Discovery (Kubernetes)"
+    )]
+    pairing_protocol_label: String,
+
     /// Label selector for encode server pods in EPD mode
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     encode_selector: Vec<String>,
@@ -1062,7 +1186,8 @@ struct DiscoveryArgs {
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     decode_selector: Vec<String>,
 
-    /// Label selector for router pod discovery in HA mesh mode (format: key=value)
+    /// Label selector for router pod discovery in HA mesh mode and, with Kubernetes discovery,
+    /// for the count of gateways that divides an admission of `share: auto` (format: key=value)
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     router_selector: Vec<String>,
 
@@ -1077,11 +1202,13 @@ struct DiscoveryArgs {
     /// including workers registered by Kubernetes service discovery.
     /// Matching is case-sensitive. A vendor-named alias (kimi-*, minimax-*,
     /// ...) also gives the served model that vendor's contract profile under
-    /// both names.
+    /// both names. An alias that is the name of a checkpoint Symphony lists
+    /// gives the served model that checkpoint's table, where the served name
+    /// does not already select a format and no parser name is set for the model; of several such aliases the first
+    /// in sorted order gives its table.
     #[arg(long = "model-alias", action = ArgAction::Append, value_parser = parse_model_alias, help_heading = "Service Discovery (Kubernetes)")]
     model_alias: Vec<String>,
 
-    // ==================== Service Discovery ====================
     /// Worker discovery provider. Give this or `--service-discovery`, not both
     #[arg(
         long,
@@ -1091,7 +1218,6 @@ struct DiscoveryArgs {
     )]
     discovery_provider: Option<DiscoveryProvider>,
 
-    // ==================== Service Discovery (File) ====================
     /// JSON manifest listing the workers, for `--discovery-provider file`. It
     /// may be created after startup
     #[arg(long, help_heading = "Service Discovery (File)")]
@@ -1104,7 +1230,6 @@ struct DiscoveryArgs {
     #[arg(long, help_heading = "Service Discovery")]
     discovery_check_interval_secs: Option<u64>,
 
-    // ==================== Service Discovery (Slurm) ====================
     /// Slurm job name whose nodes are regular workers, for
     /// `--discovery-provider slurm` (can be specified multiple times)
     #[arg(long, action = ArgAction::Append, help_heading = "Service Discovery (Slurm)")]
@@ -1147,7 +1272,6 @@ struct DiscoveryArgs {
     #[arg(long, help_heading = "Service Discovery (Slurm)")]
     slurm_partition: Option<String>,
 
-    // ==================== Service Discovery (Consul) ====================
     /// Consul service whose instances with passing health checks are the
     /// workers (required with `--discovery-provider consul`). Each instance's
     /// `smg_*` service metadata configures its worker
@@ -1171,7 +1295,6 @@ struct DiscoveryArgs {
 #[derive(clap::Args, Debug)]
 #[group(skip)]
 struct ServingArgs {
-    // ==================== Logging ====================
     /// Directory for the log files, created at start-up when missing (under
     /// a writable directory); an existing path must be a writable directory
     /// (unset: console only)
@@ -1193,7 +1316,11 @@ struct ServingArgs {
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 
-    // ==================== Prometheus Metrics ====================
+    /// Include the routed worker address in the x-smg-routed-worker-id response header.
+    /// The access log can record the worker independently with --access-log-fields worker.
+    #[arg(long, default_value_t = false, help_heading = "Logging")]
+    debug_headers: bool,
+
     /// Port to expose Prometheus metrics (at least 1). Each listener (--port,
     /// --prometheus-port, --health-check-port, --mesh-port) needs its own
     /// port.
@@ -1210,7 +1337,13 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Prometheus Metrics")]
     prometheus_duration_buckets: Vec<f64>,
 
-    // ==================== Profiling ====================
+    /// Report worker-reported token usage by authenticated tenant on regular
+    /// HTTP workers (`smg_tenant_tokens_total` and
+    /// `smg_tenant_token_usage_outcomes_total`). Only configured
+    /// `tenant_api_keys` tenants are labelled.
+    #[arg(long, default_value_t = false, help_heading = "Prometheus Metrics")]
+    tenant_token_metrics_enabled: bool,
+
     /// Directory where `POST /heap_profile` (an admin route) writes a jemalloc
     /// heap profile of this gateway. Needs a build with the `jemalloc-profiling`
     /// feature, started with `_RJEM_MALLOC_CONF=prof:true,prof_active:true`;
@@ -1218,7 +1351,6 @@ struct ServingArgs {
     #[arg(long, help_heading = "Profiling")]
     jemalloc_prof_dir: Option<String>,
 
-    // ==================== Request Handling ====================
     /// Custom HTTP headers to check for request IDs. The first one present
     /// is honoured when its value is 1 to 128 visible-ASCII characters;
     /// otherwise a fresh id is generated
@@ -1278,7 +1410,12 @@ struct ServingArgs {
     /// Idle timeout in seconds for pooled upstream connections. Must stay
     /// below the backend HTTP server's keep-alive timeout (vLLM and SGLang
     /// default to 5), or reused connections the server already closed fail
-    /// non-idempotent sends. 0 keeps idle connections forever.
+    /// non-idempotent sends. 0 keeps idle connections forever. While a
+    /// nonzero value is below the interval the load monitor polls a worker
+    /// at (the router's, unless a worker of its group sets its own), an idle
+    /// HTTP worker is connected anew for every load poll; where the server's
+    /// keep-alive can be raised above that interval, a value between the two
+    /// keeps the connection.
     #[arg(long, default_value_t = 3, help_heading = "Request Handling")]
     upstream_pool_idle_timeout_secs: u64,
 
@@ -1308,8 +1445,10 @@ struct ServingArgs {
     /// streams to the worker verbatim — forfeiting router-level retries. A
     /// streamed request reaches the worker as the client sent it: JSON
     /// validation defers to the worker, and the provider profile's request
-    /// normalization (which the buffered path applies) is skipped. 0 never
-    /// buffers for retries
+    /// normalization (which the buffered path applies) is skipped. This also
+    /// bounds the transcription audio held for one resend after a pre-response
+    /// connection failure and for the retries that take a failed transcription
+    /// to another worker; 0 disables both kinds of buffering.
     #[arg(long, default_value_t = 1_048_576, help_heading = "Request Handling")]
     max_buffered_request_bytes: u64,
 
@@ -1358,6 +1497,10 @@ struct ServingArgs {
     #[arg(long, default_value_t = 0, help_heading = "Request Handling")]
     max_connections: usize,
 
+    /// Enable authenticated GET upgrades on /v1/responses for store:false sessions
+    #[arg(long, help_heading = "Request Handling")]
+    enable_responses_websocket: bool,
+
     /// Most client connections the admin listener (--admin-port) holds open
     /// at once, the bound --max-connections puts on the data listener: a
     /// connection beyond it is closed at accept, unanswered, and counted in
@@ -1376,7 +1519,6 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Request Handling")]
     cors_allowed_origins: Vec<String>,
 
-    // ==================== Rate Limiting ====================
     /// Maximum standing concurrent requests. Each admission permit is held
     /// for the full response, including streaming bodies. -1 (default)
     /// derives the bound from the host (1024 per available core, at least
@@ -1410,9 +1552,13 @@ struct ServingArgs {
     #[arg(long, default_value_t = 1024, help_heading = "Rate Limiting")]
     max_background_responses: usize,
 
-    // ==================== Priority Scheduler ====================
     /// Enable the priority-aware admission scheduler. When unset (default),
-    /// the legacy concurrency-limit middleware stays wired.
+    /// the legacy concurrency-limit middleware stays wired. Refused together
+    /// with --grand-central on, where no --policy-spec and no
+    /// --grand-central-address is given and the flags make a pair wait: a
+    /// prefill cap (a pair mode, or --enable-igw), or the decode admission
+    /// (a pair over gRPC or ZMQ, or --enable-igw; not with
+    /// --disable-pd-admission, nor with --pd-admission-wait-secs 0)
     #[arg(long, help_heading = "Priority Scheduler")]
     priority_scheduler_enabled: bool,
 
@@ -1434,7 +1580,6 @@ struct ServingArgs {
     #[arg(long, default_value_t = 32, help_heading = "Priority Scheduler")]
     priority_scheduler_tenant_metric_top_n: u32,
 
-    // ==================== Tenant Rate Limit ====================
     /// Enable per-tenant LLM token/request rate limiting. When unset
     /// (default), no rate limiter is constructed.
     #[arg(long, help_heading = "Tenant Rate Limit")]
@@ -1445,7 +1590,6 @@ struct ServingArgs {
     #[arg(long, help_heading = "Tenant Rate Limit")]
     tenant_rate_limit_config: Option<String>,
 
-    // ==================== Retry Configuration ====================
     /// Default attempts per request in all, the first one included (1 disables retries).
     /// A worker's per-model retry override takes precedence.
     #[arg(long, default_value_t = 5, help_heading = "Retry Configuration")]
@@ -1471,38 +1615,37 @@ struct ServingArgs {
     #[arg(long, default_value_t = false, help_heading = "Retry Configuration")]
     disable_retries: bool,
 
-    // ==================== Circuit Breaker ====================
     /// Number of failed requests before the circuit opens (a request's retries
     /// on a worker count once)
-    #[arg(long, default_value_t = 10, help_heading = "Circuit Breaker")]
+    #[arg(long, default_value_t = DEFAULT_CB_FAILURE_THRESHOLD, help_heading = "Circuit Breaker")]
     cb_failure_threshold: u32,
 
     /// Successes needed in half-open state to close
-    #[arg(long, default_value_t = 3, help_heading = "Circuit Breaker")]
+    #[arg(long, default_value_t = DEFAULT_CB_SUCCESS_THRESHOLD, help_heading = "Circuit Breaker")]
     cb_success_threshold: u32,
 
     /// Seconds before attempting to close open circuit
-    #[arg(long, default_value_t = 60, help_heading = "Circuit Breaker")]
+    #[arg(long, default_value_t = DEFAULT_CB_TIMEOUT_DURATION_SECS, help_heading = "Circuit Breaker")]
     cb_timeout_duration_secs: u64,
 
-    /// Sliding window duration for tracking failures
-    #[arg(long, default_value_t = 120, help_heading = "Circuit Breaker")]
+    /// While the circuit is closed, a failed request more than this many
+    /// seconds after the last one starts the count anew (at least 1)
+    #[arg(long, default_value_t = DEFAULT_CB_WINDOW_DURATION_SECS, help_heading = "Circuit Breaker")]
     cb_window_duration_secs: u64,
 
     /// Disable circuit breaker
     #[arg(long, default_value_t = false, help_heading = "Circuit Breaker")]
     disable_circuit_breaker: bool,
 
-    // ==================== Health Checks ====================
     /// Consecutive probe failures before a worker is taken out of rotation
     /// (at least 1)
     #[arg(long, default_value_t = 3, help_heading = "Health Checks")]
     health_failure_threshold: u32,
 
-    /// Consecutive probe successes before a worker returns to rotation (at
-    /// least 1): a pending worker's reads are an interval apart, a demoted
-    /// worker's a probe timeout apart (or an interval, if that is shorter)
-    /// once one passes
+    /// Consecutive probe successes before a taken-out or failed worker returns
+    /// to rotation (at least 1), its reads a probe timeout apart (or an
+    /// interval, if that is shorter) once one passes; a pending worker enters on
+    /// its first passing probe
     #[arg(long, default_value_t = 2, help_heading = "Health Checks")]
     health_success_threshold: u32,
 
@@ -1554,7 +1697,6 @@ struct ServingArgs {
 #[derive(clap::Args, Debug)]
 #[group(skip)]
 struct ModelArgs {
-    // ==================== Tokenizer ====================
     /// Model path for loading tokenizer (HuggingFace ID, fetched lazily, or a
     /// local path: one that exists must hold a tokenizer layout; one that
     /// does not is left to the worker's tokenizer where a gRPC worker can
@@ -1571,6 +1713,10 @@ struct ModelArgs {
     /// Chat template path: an existing, non-empty template file
     #[arg(long, help_heading = "Tokenizer")]
     chat_template: Option<String>,
+
+    /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
+    #[arg(long, help_heading = "Tokenizer")]
+    trust_remote_code: bool,
 
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
@@ -1596,51 +1742,23 @@ struct ModelArgs {
     #[arg(long, default_value_t = 52428800, help_heading = "Tokenizer")]
     tokenizer_cache_l1_max_memory: usize,
 
-    // ==================== Parsers ====================
-    /// Parser for reasoning models (e.g., deepseek-r1, qwen3). Under --parser
-    /// symphony, a worker's labels decide for its model, else Symphony's
-    /// registry for a model it knows, and this flag for the models the
-    /// registry does not know: a Symphony table's name here (and in
-    /// --tool-call-parser, or there alone) reads them with that table, and
-    /// so does a legacy parser's name whose format a table reads (the
-    /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// Native Symphony format for reasoning (e.g. qwen3). A known checkpoint keeps
+    /// its native format when only this flag names a format. If both flags name formats,
+    /// --tool-call-parser selects the format for both channels. Worker format labels take
+    /// precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     reasoning_parser: Option<String>,
 
-    /// Parser for tool-call interactions (e.g., json, qwen). Under --parser
-    /// symphony, a worker's labels decide for its model, else Symphony's
-    /// registry for a model it knows, and this flag for the models the
-    /// registry does not know: a Symphony table's name here (and in
-    /// --reasoning-parser, or here alone) reads them with that table, and
-    /// so does a legacy parser's name whose format a table reads (the
-    /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// Native Symphony format for tool calls (e.g. json or qwen3). When both flags
+    /// name formats, this format reads both tool calls and reasoning. Worker format labels
+    /// take precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     tool_call_parser: Option<String>,
-
-    /// Which parser reads a chat completion's reasoning and tool calls:
-    /// Symphony (the default) or the per-model parsers (legacy). With
-    /// Symphony, a model's worker labels decide, else Symphony's registry
-    /// for a model it knows, else --tool-call-parser and
-    /// --reasoning-parser: a Symphony table's name reads with that table,
-    /// and so does a legacy parser's name whose format a table reads (qwen
-    /// for qwen3, qwen_xml for qwen3_tagged: the table's aliases, so
-    /// existing flags keep a working parser); any other legacy parser's
-    /// name keeps the legacy parsers (the Symphony crate lists each with
-    /// the reason, passthrough among them), and no name leaves the legacy
-    /// parsers to detect. A request's X-SMG-Parser header overrides the
-    /// flag for that request.
-    #[arg(long, default_value = "symphony", value_parser = ["legacy", "symphony"], help_heading = "Parsers")]
-    parser: String,
 
     /// Path to MCP server configuration file
     #[arg(long, help_heading = "Parsers")]
     mcp_config_path: Option<String>,
 
-    // ==================== Backend ====================
     /// Backend runtime to use (auto-detected if not specified)
     #[arg(long, value_enum, alias = "runtime", help_heading = "Backend")]
     backend: Option<Backend>,
@@ -1687,7 +1805,6 @@ struct ModelArgs {
 #[derive(clap::Args, Debug)]
 #[group(skip)]
 struct IntegrationArgs {
-    // ==================== Oracle Database ====================
     /// Path to Oracle ATP wallet directory
     #[arg(long, env = "ATP_WALLET_PATH", help_heading = "Oracle Database")]
     oracle_wallet_path: Option<String>,
@@ -1748,7 +1865,6 @@ struct IntegrationArgs {
     #[arg(long, env = "ATP_OP_TIMEOUT_SECS", help_heading = "Oracle Database")]
     oracle_op_timeout_secs: Option<u64>,
 
-    // ==================== PostgreSQL Database ====================
     /// PostgreSQL database connection URL (env: SMG_POSTGRES_DB_URL; or a
     /// file holding it, --postgres-db-url-file). The flag beats the
     /// environment; a URL and a URL file together are refused
@@ -1769,7 +1885,6 @@ struct IntegrationArgs {
     #[arg(long, help_heading = "PostgreSQL Database")]
     postgres_op_timeout_secs: Option<u64>,
 
-    // ==================== Redis Database ====================
     /// Redis connection URL (env: SMG_REDIS_URL; or a file holding it,
     /// --redis-url-file). The flag beats the environment; a URL and a URL
     /// file together are refused
@@ -1794,7 +1909,6 @@ struct IntegrationArgs {
     #[arg(long, help_heading = "Redis Database")]
     redis_op_timeout_secs: Option<u64>,
 
-    // ==================== TLS/mTLS Security ====================
     /// Path to server TLS certificate (PEM format)
     #[arg(long, help_heading = "TLS/mTLS Security")]
     tls_cert_path: Option<String>,
@@ -1802,6 +1916,21 @@ struct IntegrationArgs {
     /// Path to server TLS private key (PEM format)
     #[arg(long, help_heading = "TLS/mTLS Security")]
     tls_key_path: Option<String>,
+
+    /// CA certificates (PEM) inbound client TLS certificates are verified
+    /// against (mTLS); several paths per flag, and the flag repeats. Requires
+    /// --tls-cert-path and --tls-key-path
+    #[arg(long, num_args = 1.., help_heading = "TLS/mTLS Security")]
+    tls_client_ca_paths: Vec<String>,
+
+    /// Inbound client certificate verification mode when --tls-client-ca-paths
+    /// is set: required (default when CAs are given) or optional
+    #[arg(
+        long,
+        value_parser = ["required", "optional"],
+        help_heading = "TLS/mTLS Security"
+    )]
+    tls_client_auth: Option<String>,
 
     /// Client certificate (PEM) presented to workers for mTLS; with
     /// --client-key-path, both or neither
@@ -1834,7 +1963,6 @@ struct IntegrationArgs {
     )]
     otlp_traces_endpoint: String,
 
-    // ==================== Control Plane Authentication ====================
     /// Shared API key the serving routes require and the admin routes fall
     /// back to (env: SMG_API_KEY; or a file holding it, --api-key-file). The
     /// flag beats the environment; a key and a key file together are refused
@@ -1903,7 +2031,6 @@ struct IntegrationArgs {
     )]
     disable_audit_logging: bool,
 
-    // ==================== Data Plane Authentication ====================
     /// Per-tenant API keys for serving-path auth (format: tenant_id:key,
     /// repeatable). Layers on top of `--api-key`, each resolving to its own
     /// tenant identity. Stored responses and conversations are scoped to the
@@ -1934,10 +2061,13 @@ struct IntegrationArgs {
     secret_files: SecretFiles,
 
     /// Watch the key files (`--api-key-file`, `--tenant-api-keys-file`,
-    /// `--control-plane-api-keys-file`) and put a changed file's keys in
-    /// force, as `POST /secrets/reload` does: a mounted secret rotated in
-    /// place takes effect without a restart. Off by default; a start with no
-    /// key file has nothing to watch and says so.
+    /// `--control-plane-api-keys-file`), server TLS files (`--tls-cert-path`,
+    /// `--tls-key-path`, `--tls-client-ca-paths`), and worker TLS files
+    /// (`--client-cert-path`, `--client-key-path`, `--ca-cert-paths`) and put
+    /// changed files in force without a restart: a mounted secret or
+    /// certificate rotated in
+    /// place takes effect automatically. Off by default; a start with no
+    /// watched file has nothing to watch and says so.
     #[arg(
         long,
         default_value_t = false,
@@ -1945,7 +2075,6 @@ struct IntegrationArgs {
     )]
     secrets_auto_reload: bool,
 
-    // ==================== Mesh Server ====================
     /// Start the mesh: several gateways find each other, keep one membership
     /// table and replicate the workers each of them registered locally.
     #[arg(long, default_value_t = false)]
@@ -1974,10 +2103,10 @@ struct IntegrationArgs {
     #[arg(long, default_value_t = 39527)]
     mesh_port: u16,
 
-    /// Where to join, as `ip:port` of other members' mesh listeners,
-    /// space- or comma-separated: while the membership table holds nobody
-    /// else, the entries are dialed in turn under the retry backoff until
-    /// one answers, and the rest of the mesh is learned from that member. On
+    /// Where to join, as `ip:port` of other members' mesh listeners, space- or
+    /// comma-separated. In its first rounds the node dials each entry once, unless
+    /// it holds a live member there already. After that, while it holds no live
+    /// member, the entries are dialed in turn under the retry backoff. On
     /// Kubernetes `--router-selector` finds the members instead.
     #[arg(long, num_args = 0.., value_delimiter = ',')]
     mesh_peer_urls: Vec<String>,
@@ -1996,7 +2125,6 @@ struct IntegrationArgs {
     #[arg(long, requires_all = ["mesh_tls_ca_cert", "mesh_tls_cert"])]
     mesh_tls_key: Option<String>,
 
-    // ==================== WebRTC ====================
     /// Bind address for WebRTC UDP sockets (client-facing ICE candidate IP).
     /// Default: the unspecified address of `--host`'s family (`::`, dual-stack
     /// on Linux, for an IPv6 host; `0.0.0.0` otherwise), the candidate IP
@@ -2012,42 +2140,38 @@ struct IntegrationArgs {
     #[arg(long, help_heading = "WebRTC")]
     webrtc_stun_server: Option<String>,
 
-    // ==================== Runtime ====================
-    /// Explicit async runtime worker-thread count, from 1 to 4096 on every
-    /// host (a refusal names the ceiling); a count above 4 x the CPUs
-    /// available to the process starts with a warning, since a worker thread
-    /// beyond the CPUs only waits for one. Leave unset to use tokio's default
-    /// (`available_parallelism()`), which already honors the cgroup CPU quota
-    /// on Rust 1.95+ and is therefore container-aware.
+    /// Explicit async runtime worker-thread count, from 1 to 4096 on every host; a count above
+    /// 4 x the CPUs available to the process starts with a warning. Leave unset to use tokio's
+    /// default (`available_parallelism()`), which honors the cgroup CPU quota on Rust 1.95+ and
+    /// is container-aware. The rayon pool starts with that count, at most the CPUs, unless
+    /// `RAYON_NUM_THREADS` sets one.
     #[arg(long, help_heading = "Runtime")]
     runtime_worker_threads: Option<usize>,
 }
 
-/// The text a version flag prints, read before anything else is parsed so a
-/// command line with an error elsewhere still answers `--version`.
-fn version_flag(args: &[String]) -> Option<String> {
-    args.iter().find_map(|arg| match arg.as_str() {
+/// A version flag before `--` wins even if other arguments are invalid.
+fn version_flag(args: &[std::ffi::OsString]) -> Option<String> {
+    let mut flags = args.iter().skip(1).take_while(|arg| *arg != "--");
+    flags.find_map(|arg| match arg.to_str()? {
         "--version" | "-V" => Some(version::get_version_string()),
         "--version-verbose" => Some(version::get_verbose_version_string()),
         _ => None,
     })
 }
 
-/// Phase 1, parse: clap over the command line with the `--prefill` /
-/// `--encode` occurrences already taken out, `smg launch ...` and the bare
-/// form alike. A usage error or `--help` ends the process here, before the
-/// banner. Selecting a discovery provider turns IGW mode on here as well, so
-/// the flags are final when this returns and the phases after it only read
-/// them; the second value says whether this call turned IGW on, for the
-/// announcement.
-fn parse_cli_args(clap_args: Vec<String>) -> (CliArgs, bool) {
-    let cli = Cli::parse_from(clap_args);
-    let mut cli_args = match cli.command {
-        Some(Commands::Launch { args }) => args,
-        None => cli.router_args,
-    };
-    let igw_enabled_for_discovery = cli_args.enable_igw_for_discovery();
-    (cli_args, igw_enabled_for_discovery)
+impl Cli {
+    fn launch_args(self) -> Result<CliArgs, clap::Error> {
+        use clap::error::ErrorKind;
+
+        match self.command {
+            Some(Commands::Launch(args)) => Ok(*args),
+            None => Ok(self.router_args),
+            Some(Commands::Spec(_)) => Err(spec::usage_error(
+                ErrorKind::ArgumentConflict,
+                "spec must precede all options",
+            )),
+        }
+    }
 }
 
 /// Phase 4, serve: the async runtime (tokio's container-aware default size
@@ -2070,55 +2194,136 @@ fn serve(
     server::run_with(&runtime, server_config, extensions)
 }
 
-/// Says the refusal of a `--print-policy-spec` on stderr, as its type writes
-/// the sentence, and answers with the failing exit. `main`'s own error
-/// return would print the type's debug form.
-#[expect(
-    clippy::print_stderr,
-    reason = "the refusal of --print-policy-spec, said before any logger is up"
-)]
-fn refused_print(refusal: &str) -> ExitCode {
-    eprintln!("error: {refusal}");
-    ExitCode::FAILURE
+/// A host may exit as soon as the document is printed. Success requires
+/// both a flushed document and a passing check.
+pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
+    use std::io::Write as _;
+
+    if let Err(error) = answer.write_document(io::stdout().lock()) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "error: failed to write policy spec: {error}"
+        );
+        return false;
+    }
+    if let Some(refusal) = answer.refusal() {
+        let _ = writeln!(io::stderr().lock(), "error: {refusal}");
+        return false;
+    }
+    true
 }
 
-/// The start-up sequence: parse, resolve the secrets' sources, announce,
-/// configure, serve. The version flags are answered first, before clap sees
-/// the line. `--print-policy-spec` is answered right after the parse, ahead
-/// of the secrets and the banner: its output is the document alone, it
-/// reads no secret, and nothing is started. A refusal of it is a failing
-/// exit with its sentence on stderr; every other failure is the error return.
-#[expect(
-    clippy::print_stdout,
-    reason = "the answers of the version flags and of --print-policy-spec"
-)]
+pub(super) fn check_policy_spec(
+    config: &ServerConfig,
+    extensions: Extensions,
+) -> Result<(), String> {
+    let router = &config.router_config;
+    ConfigValidator::validate_policy_document(router).map_err(|refusal| refusal.to_string())?;
+    let Some(document) = &router.policy_spec else {
+        let field = "policy_spec".to_owned();
+        return Err(ConfigError::MissingRequired { field }.to_string());
+    };
+    let rows = warning_rows(BoxMakeWriter::new(io::stderr));
+    let _rows_until_the_answer = tracing::subscriber::set_default(rows);
+    server::policy_spec_checked(config, extensions)?;
+    let file = router.policy_spec_path.as_deref().unwrap_or("(inline)");
+    match write_policy_check(io::stdout().lock(), file, document) {
+        // A reader may stop at the original pass line.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|error| format!("failed to write policy spec check: {error}")),
+    }
+}
+
+fn write_policy_check(mut out: impl io::Write, file: &str, spec: &PolicySpec) -> io::Result<()> {
+    writeln!(
+        out,
+        "Grand Central: the policy spec {file} passes this gateway's checks"
+    )?;
+    writeln!(out, "Grand Central: stages named by each profile")?;
+    for (name, profile) in &spec.profiles {
+        let filters: Vec<_> = profile.filter.iter().map(FilterSpec::name).collect();
+        let scores = profile
+            .score
+            .iter()
+            .map(|score| match score {
+                ScoreSpec::Params(_) => serde_json::to_string(score),
+                score => Ok(format!("{:?}", score.name())),
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+        let pick = match &profile.pick {
+            pick @ PickSpec::Params(_) => serde_json::to_string(pick)?,
+            pick => format!("{:?}", pick.name()),
+        };
+        writeln!(
+            out,
+            "- {name:?}: filter={filters:?} score=[{scores}] pick={pick}"
+        )?;
+    }
+    out.flush()
+}
+
+/// The check runs before logging starts. Use startup's `TextFields` to escape line breaks
+/// so each warning or error fits one WARNING row without a clock, level, source or colour.
+fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
+    let word: fn(&mut Writer<'_>) -> std::fmt::Result = |row| row.write_str("WARNING:");
+    tracing_subscriber::fmt()
+        .with_writer(out)
+        .with_max_level(tracing::Level::WARN)
+        .with_timer(word)
+        .with_level(false)
+        .with_target(false)
+        .with_ansi(false)
+        .fmt_fields(TextFields)
+        .finish()
+}
+
+/// `spec` skips gateway setup. `--print-policy-spec` reads no secrets and
+/// writes only the document to stdout or its refusal to stderr.
+///
+/// `--check-policy-spec` builds the startup configuration, including secrets and the file,
+/// before capturing warnings. It returns startup errors before the banner.
+#[expect(clippy::print_stdout, reason = "the answer of the version flags")]
 pub(super) fn main_from_args(
     extensions: Extensions,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    use std::ffi::OsString;
+
+    use clap::error::ErrorKind;
+
+    let args: Vec<_> = std::env::args_os().collect();
     if let Some(version) = version_flag(&args) {
         println!("{version}");
         return Ok(ExitCode::SUCCESS);
     }
+    if args.get(1).is_some_and(|name| name == "spec") {
+        return Ok(spec::Spec::parse_from(args.into_iter().skip(1)).run());
+    }
+    let args = args
+        .into_iter()
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|_| clap::Error::new(ErrorKind::InvalidUtf8).exit());
     let command_line = CommandLine::split(&args);
-    let (mut cli_args, igw_enabled_for_discovery) = parse_cli_args(command_line.clap_args);
+    let mut cli_args = Cli::parse_from(command_line.clap_args)
+        .launch_args()
+        .unwrap_or_else(|error| error.exit());
     if cli_args.routing.print_policy_spec {
         let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
         let answer = cli_args.policy_spec_print(prefill, encode);
-        if let Some(document) = answer.document() {
-            print!("{document}");
-        }
-        return Ok(match answer.refusal() {
-            Some(refusal) => refused_print(refusal),
-            None => ExitCode::SUCCESS,
+        return Ok(if print_policy_spec(&answer) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         });
     }
     cli_args.resolve_secret_sources(&process_env)?;
-    cli_args.announce(
-        igw_enabled_for_discovery,
-        &command_line.prefill_urls,
-        &command_line.encode_urls,
-    );
+    if cli_args.routing.check_policy_spec {
+        let config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
+        check_policy_spec(&config, extensions)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    cli_args.announce(&command_line.prefill_urls, &command_line.encode_urls);
     let server_config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
     serve(server_config, extensions)?;
     Ok(ExitCode::SUCCESS)
@@ -2136,8 +2341,8 @@ mod tests {
     use crate::{
         config::{
             CacheIndexKind, ConfigError, ConfigResult, ConsulDiscoveryConfig, DiscoveryConfig,
-            FileDiscoveryConfig, ManualAssignmentMode, ParserChoice, PolicyConfig,
-            SlurmDiscoveryConfig, UnhealthyRemovalScope, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
+            FileDiscoveryConfig, ManualAssignmentMode, PolicyConfig, SlurmDiscoveryConfig,
+            UnhealthyRemovalScope, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
         },
         server::posture::SecretSource,
     };
@@ -2159,10 +2364,7 @@ mod tests {
                         let cli =
                             Cli::try_parse_from(prefix.iter().copied().chain(["--port", "31000"]))
                                 .unwrap();
-                        let mut args = match cli.command {
-                            Some(Commands::Launch { args }) => args,
-                            None => cli.router_args,
-                        };
+                        let mut args = cli.launch_args().unwrap();
                         args.resolve_secret_sources(&|_| Ok(None)).unwrap();
                         let router = args.to_router_config(vec![], vec![]).unwrap();
                         let server = args.to_server_config(router).unwrap();
@@ -2201,116 +2403,44 @@ mod tests {
         Cli::parse_from(argv).router_args
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn the_policy_controller_flags_reach_the_router_configuration() {
-        let cli = Cli::try_parse_from([
-            "smg",
-            "--policy-controller",
-            "on",
-            "--policy-controller-address",
-            "controller:30100",
-            "--policy-controller-tls-ca-cert",
-            "ca.pem",
-            "--policy-controller-tls-cert",
-            "cert.pem",
-            "--policy-controller-tls-key",
-            "key.pem",
-        ])
-        .unwrap();
-        let config = cli
-            .router_args
-            .configure(vec![], vec![])
-            .unwrap()
-            .router_config;
-        assert!(config.policy_controller);
-        assert_eq!(
-            config.policy_controller_address.as_deref(),
-            Some("controller:30100")
-        );
-        assert_eq!(
-            config.policy_controller_tls_ca_cert.as_deref(),
-            Some("ca.pem")
-        );
-        assert_eq!(
-            config.policy_controller_tls_cert.as_deref(),
-            Some("cert.pem")
-        );
-        assert_eq!(config.policy_controller_tls_key.as_deref(), Some("key.pem"));
-    }
-
-    #[test]
-    fn a_controller_address_refuses_worker_urls_even_outside_the_selected_mode() {
-        let cli = Cli::try_parse_from([
-            "smg",
-            "--policy-controller",
-            "on",
-            "--policy-controller-address",
-            "controller:30100",
-        ])
-        .unwrap();
-        let error = cli
-            .router_args
-            .to_router_config(vec![("http://worker:8000".to_owned(), None)], vec![])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("--policy-controller-address") && error.contains("--prefill"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_controller_address_refuses_a_discovery_provider_before_reading_its_settings() {
-        let cli = Cli::try_parse_from([
-            "smg",
-            "--policy-controller",
-            "on",
-            "--policy-controller-address",
-            "controller:30100",
-            "--discovery-provider",
-            "file",
-        ])
-        .unwrap();
-        let error = cli
-            .router_args
-            .to_router_config(vec![], vec![])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("--policy-controller-address") && error.contains("--discovery-provider"),
-            "{error}"
-        );
-    }
-
     #[test]
     fn the_switch_flows_into_router_config() {
         use clap::error::ErrorKind;
 
         for (flags, enabled) in [
             (&[][..], false),
+            (&["--grand-central", "on"][..], true),
+            (&["--grand-central", "off"][..], false),
             (&["--policy-controller", "on"][..], true),
             (&["--policy-controller", "off"][..], false),
         ] {
             let config = cli_args_from(flags)
                 .to_router_config(vec![], vec![])
                 .expect("the routing configuration");
-            assert_eq!(config.policy_controller, enabled, "{flags:?}");
+            assert_eq!(config.grand_central, enabled, "{flags:?}");
         }
-        let refusal = Cli::try_parse_from(["smg", "--policy-controller", "other"])
+        let refusal = Cli::try_parse_from(["smg", "--grand-central", "other"])
             .expect_err("the switch takes only on and off");
         assert_eq!(refusal.kind(), ErrorKind::InvalidValue);
-        assert!(refusal.to_string().contains("--policy-controller"));
+        assert!(refusal.to_string().contains("--grand-central"));
+    }
+
+    /// `--help` names the switch's earlier spelling beside it, so a launch
+    /// check that reads the help for the flags it passes finds it.
+    #[test]
+    fn the_help_names_the_switchs_earlier_spelling() {
+        use clap::CommandFactory;
+
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--grand-central"), "{help}");
+        assert!(help.contains("[alias: --policy-controller]"), "{help}");
     }
 
     fn policy_file(
         name: &str,
-    ) -> Result<
-        (tempfile::NamedTempFile, smg_policy_controller::PolicySpec),
-        Box<dyn std::error::Error>,
-    > {
+    ) -> Result<(tempfile::NamedTempFile, PolicySpec), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let document = smg_policy_controller::PolicySpec::preset(name)?;
+        let document = PolicySpec::preset(name)?;
         serde_yaml::to_writer(file.as_file(), &document)?;
         Ok((file, document))
     }
@@ -2319,7 +2449,7 @@ mod tests {
     fn the_plain_start_takes_the_document() {
         let (file, document) = policy_file("round_robin").expect("a policy document file");
         let path = file.path().to_str().expect("a UTF-8 path");
-        let config = cli_args_from(&["--policy-controller", "on", "--policy-spec", path])
+        let config = cli_args_from(&["--grand-central", "on", "--policy-spec", path])
             .to_router_config(vec![], vec![])
             .expect("the routing configuration");
         assert_eq!(config.policy_spec_path.as_deref(), Some(path));
@@ -2327,12 +2457,45 @@ mod tests {
         assert_eq!(config.policy_document_in_force(), Ok(document));
     }
 
+    /// A supplied document states its own load limits: either overload
+    /// threshold typed beside it is refused, at its default value too.
+    #[test]
+    fn numeric_overload_flags_conflict_with_a_supplied_spec() {
+        let (file, _) = policy_file("round_robin").expect("a policy document file");
+        let path = file.path().to_str().expect("a UTF-8 path");
+        for (flag, value) in [
+            ("--worker-overload-waiting-requests", "8"),
+            ("--worker-overload-token-usage", "0.9"),
+        ] {
+            let line = [
+                "smg",
+                "--grand-central",
+                "on",
+                "--policy-spec",
+                path,
+                flag,
+                value,
+            ];
+            let refusal =
+                Cli::try_parse_from(line).expect_err("the flag is typed beside a document");
+            assert_eq!(
+                refusal.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flag}: {refusal}"
+            );
+        }
+    }
+
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 6] = [
-        "policy_controller",
+    const BESIDE_A_DOCUMENT: [&str; 10] = [
+        "grand_central",
+        "grand_central_address",
+        "grand_central_answer_wait_ms",
+        "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
+        "check_policy_spec",
         "dp_aware",
         "routing_key_headers",
         "enable_igw",
@@ -2368,8 +2531,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{id} is no flag of the command line"));
             let flag = format!("--{}", arg.get_long().expect("a long flag"));
             let mut line = vec!["smg", "--policy-spec", "routing.yaml", flag.as_str()];
-            // The flag's own default where it has one: the parser refuses
-            // by where the value came from, never by the value.
+            // The parser refuses by where the value came from, never by the value.
             let default = arg
                 .get_default_values()
                 .first()
@@ -2811,8 +2973,6 @@ mod tests {
                 .any(|m| m.contains("--worker-urls") && m.contains("--service-discovery")),
             "{both:?}"
         );
-        // Another provider ignores the selectors too, and the worker-urls
-        // note names the provider that was given.
         let under_file = cli_args_from(&[
             "--discovery-provider",
             "file",
@@ -2861,6 +3021,24 @@ mod tests {
         assert!(paired.is_empty(), "{paired:?}");
     }
 
+    /// The scheduler's file with the scheduler off. With Grand Central off
+    /// the launcher's note reads as it always read, word for word, with
+    /// the option written out or left at its default. With Grand Central
+    /// on the note is not said: the spec built from the flags takes the
+    /// file's classes as its tenants' caps there.
+    #[test]
+    fn the_schedulers_file_is_named_ignored_with_grand_central_off_alone() {
+        let file = ["--priority-scheduler-config", "/dev/null"];
+        let noted = |option: &[&str]| {
+            let flags = [option, &file].concat();
+            cli_args_from(&flags).ignored_companions(&[], &[])
+        };
+        let note = "--priority-scheduler-config is ignored without --priority-scheduler-enabled";
+        assert_eq!(noted(&[]), [note]);
+        assert_eq!(noted(&["--grand-central", "off"]), [note]);
+        assert_eq!(noted(&["--grand-central", "on"]), [""; 0]);
+    }
+
     /// The arguments of `smg launch ...`, the form a deployment uses.
     fn launch_args_from(args: &[&str]) -> CliArgs {
         let argv: Vec<String> = ["smg", "launch"]
@@ -2868,10 +3046,7 @@ mod tests {
             .map(str::to_string)
             .chain(args.iter().map(|s| (*s).to_string()))
             .collect();
-        match Cli::parse_from(argv).command {
-            Some(Commands::Launch { args }) => args,
-            None => panic!("the launch subcommand"),
-        }
+        Cli::parse_from(argv).launch_args().unwrap()
     }
 
     /// A flag whose documented domain has a negative sentinel takes it in the
@@ -3196,7 +3371,7 @@ mod tests {
             config.client_identity.is_some(),
             "certificate and key form the identity"
         );
-        assert_eq!(config.client_key_path.as_deref(), Some(key.as_str()));
+        assert_eq!(config.client_key_path(), Some(key.as_str()));
         assert_eq!(config.ca_certificates.len(), 3);
 
         let err = cli_args_from(&["--client-cert-path", &cert])
@@ -3210,6 +3385,78 @@ mod tests {
             "no flags, no client identity"
         );
         assert!(plain.ca_certificates.is_empty(), "no flags, no CA list");
+    }
+
+    #[test]
+    fn server_tls_client_auth_flags_parse_and_validate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cert = dir.path().join("server.crt");
+        let key = dir.path().join("server.key");
+        let ca1 = dir.path().join("ca1.pem");
+        let ca2 = dir.path().join("ca2.pem");
+        std::fs::write(&cert, b"cert-pem").expect("write cert");
+        std::fs::write(&key, b"key-pem").expect("write key");
+        std::fs::write(&ca1, b"ca1-pem").expect("write ca1");
+        std::fs::write(&ca2, b"ca2-pem").expect("write ca2");
+        let cert_s = cert.to_str().expect("utf8");
+        let key_s = key.to_str().expect("utf8");
+        let ca1_s = ca1.to_str().expect("utf8");
+        let ca2_s = ca2.to_str().expect("utf8");
+
+        let cfg = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-ca-paths",
+            ca1_s,
+            "--tls-client-ca-paths",
+            ca2_s,
+        ])
+        .to_router_config(vec![], vec![])
+        .expect("repeatable client CA paths build");
+        assert_eq!(cfg.server_client_ca_certs().len(), 2);
+        assert_eq!(cfg.server_client_ca_paths(), &[ca1_s, ca2_s]);
+        assert_eq!(
+            cfg.effective_server_client_auth(),
+            Some(crate::config::TlsClientAuthMode::Required)
+        );
+
+        let opt_cfg = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-ca-paths",
+            ca1_s,
+            "--tls-client-auth",
+            "optional",
+        ])
+        .to_router_config(vec![], vec![])
+        .expect("optional client auth builds");
+        assert_eq!(
+            opt_cfg.effective_server_client_auth(),
+            Some(crate::config::TlsClientAuthMode::Optional)
+        );
+
+        let err = cli_args_from(&["--tls-client-ca-paths", ca1_s])
+            .to_router_config(vec![], vec![])
+            .expect_err("client CAs without server TLS refused");
+        assert!(err.to_string().contains("--tls-cert-path"), "{err}");
+
+        let err = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-auth",
+            "required",
+        ])
+        .to_router_config(vec![], vec![])
+        .expect_err("client auth without CAs refused");
+        assert!(err.to_string().contains("--tls-client-ca-paths"), "{err}");
+
+        assert!(CliArgs::try_parse_from(["smg", "--tls-client-auth", "invalid"]).is_err());
     }
 
     #[test]
@@ -3423,26 +3670,41 @@ mod tests {
         ));
     }
 
-    /// A grouped ZMQ handshake needs at least one engine, so `0` (and any
-    /// non-positive value) must be rejected at parse time rather than silently
-    /// degrading to an ungrouped worker.
     #[test]
-    fn zmq_engine_count_rejects_non_positive() {
+    fn engine_counts_reach_the_config_and_reject_zero() {
+        let flags = [
+            "--engine-count",
+            "--prefill-engine-count",
+            "--decode-engine-count",
+            "--encode-engine-count",
+        ];
+        let args = cli_args_from(&[flags[0], "2", flags[1], "3", flags[2], "4", flags[3], "5"]);
+        let config = args.to_router_config(vec![], vec![]).unwrap();
         assert_eq!(
-            cli_args_from(&["--zmq-engine-count", "2"])
-                .routing
-                .zmq_engine_count,
-            Some(2)
+            [
+                config.engine_count,
+                config.prefill_engine_count,
+                config.decode_engine_count,
+                config.encode_engine_count
+            ],
+            [Some(2), Some(3), Some(4), Some(5)]
         );
-        assert_eq!(cli_args_from(&[]).routing.zmq_engine_count, None);
-
-        for bad in ["0", "-1"] {
-            let argv = ["smg", "--zmq-engine-count", bad];
-            assert!(
-                Cli::try_parse_from(argv).is_err(),
-                "--zmq-engine-count {bad} should be rejected"
-            );
+        for flag in flags {
+            for bad in ["0", "-1"] {
+                assert!(
+                    Cli::try_parse_from(["smg", flag, bad]).is_err(),
+                    "{flag} {bad}"
+                );
+            }
         }
+        let aliases = cli_args_from(&["--zmq-engine-count", "2", "--decode-zmq-engine-count", "4"]);
+        assert_eq!(
+            (
+                aliases.routing.zmq_engine_count,
+                aliases.routing.decode_zmq_engine_count
+            ),
+            (Some(2), Some(4))
+        );
     }
 
     /// The deprecated `--kv-index`, `--kv-indexer-ttl-secs` and
@@ -3534,14 +3796,16 @@ mod tests {
     /// `RouterConfig`, where the dispatch path latches it at startup.
     #[test]
     fn pd_admission_wait_flag_flows_into_router_config() {
-        let cli = cli_args_from(&["--pd-admission-wait-secs", "5"]);
+        let cli = cli_args_from(&["--pd-admission-wait-secs", "5", "--disable-pd-admission"]);
         let router_config = cli.to_router_config(vec![], vec![]).unwrap();
         assert_eq!(router_config.pd_admission_wait_secs, 5);
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.pd_admission_wait_secs, 5);
+        assert!(server_config.router_config.disable_pd_admission);
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.pd_admission_wait_secs, 30);
+        assert!(!defaults.disable_pd_admission);
     }
 
     /// The streamed-body stall timeout is a router-only setting and must
@@ -3554,6 +3818,34 @@ mod tests {
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.stream_body_stall_timeout_secs, 300);
+    }
+
+    #[test]
+    fn role_dp_awareness_flows_into_worker_registration() {
+        use smg_worker::worker::WorkerType;
+
+        for (flag, grouped) in [
+            ("--prefill-dp-aware", WorkerType::Prefill),
+            ("--decode-dp-aware", WorkerType::Decode),
+            ("--encode-dp-aware", WorkerType::Encode),
+        ] {
+            let router = cli_args_from(&[flag, "false"])
+                .to_router_config(vec![], vec![])
+                .unwrap();
+            let settings = router.registration_settings();
+            for role in [
+                WorkerType::Regular,
+                WorkerType::Prefill,
+                WorkerType::Decode,
+                WorkerType::Encode,
+            ] {
+                assert_eq!(
+                    settings.dp_aware_for(role),
+                    role != grouped,
+                    "{flag}, {role}"
+                );
+            }
+        }
     }
 
     /// The connection-level timeouts of the HTTP edge are router settings
@@ -3586,6 +3878,17 @@ mod tests {
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.max_connections, 0);
+    }
+
+    #[test]
+    fn responses_websocket_requires_the_cli_flag() {
+        let config = |flags: &[&str]| {
+            cli_args_from(flags)
+                .to_router_config(vec![], vec![])
+                .unwrap()
+        };
+        assert!(!config(&[]).enable_responses_websocket);
+        assert!(config(&["--enable-responses-websocket"]).enable_responses_websocket);
     }
 
     /// `--admin-max-connections` is the admin listener's own bound and must
@@ -3623,15 +3926,12 @@ mod tests {
 
     #[test]
     fn routing_key_flags_flow_into_router_config() {
-        // The override enables with no other configuration; the sticky map
-        // defaults to delegate while the manual policy default stays random.
         let cli = cli_args_from(&["--routing-key-override"]);
         let config = cli.to_router_config(vec![], vec![]).unwrap();
         let override_cfg = &config.routing_key_override;
         assert!(override_cfg.enabled);
         assert_eq!(override_cfg.assignment_mode, ManualAssignmentMode::Delegate);
 
-        // An explicit --assignment-mode overrides the sticky-map default.
         let explicit = cli_args_from(&["--routing-key-override", "--assignment-mode", "min_load"])
             .to_router_config(vec![], vec![])
             .unwrap();
@@ -3650,7 +3950,6 @@ mod tests {
 
     #[test]
     fn routing_key_headers_flow_into_router_config() {
-        // Space-separated list, order preserved; names normalize to lowercase.
         let config = cli_args_from(&[
             "--routing-key-headers",
             "X-Routing-Key",
@@ -3674,7 +3973,6 @@ mod tests {
 
     #[test]
     fn grouped_dp_sticky_flag_flows_into_router_config() {
-        // Off by default: no request is pinned to an engine of a grouped worker.
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.grouped_dp_sticky, GroupedDpSticky::Off);
 
@@ -3702,8 +4000,6 @@ mod tests {
 
     #[test]
     fn manual_policy_assignment_default_stays_random() {
-        // One invocation, both contexts: the manual policy keeps its random
-        // default while the override sticky map defaults to delegate.
         let config = cli_args_from(&["--policy", "manual", "--routing-key-override"])
             .to_router_config(vec![], vec![])
             .unwrap();
@@ -3915,6 +4211,37 @@ mod tests {
         assert_eq!(defaults.kv_engine_id_annotation, "smg.ai/kv-engine-id");
     }
 
+    #[test]
+    fn the_pairing_protocol_label_flows_into_both_configs() {
+        let cli = cli_args_from(&[
+            "--service-discovery",
+            "--selector",
+            "app=worker",
+            "--pairing-protocol-label",
+            "example.com/rollout",
+        ]);
+        let router = cli.to_router_config(vec![], vec![]).unwrap();
+        let Some(DiscoveryConfig::Kubernetes(discovery)) = &router.discovery else {
+            panic!("expected Kubernetes discovery");
+        };
+        assert_eq!(discovery.pairing_protocol_label, "example.com/rollout");
+
+        let server = cli.to_server_config(router).unwrap();
+        let Some(RuntimeDiscoveryConfig::Kubernetes(discovery)) = &server.service_discovery_config
+        else {
+            panic!("expected Kubernetes runtime discovery");
+        };
+        assert_eq!(discovery.pairing_protocol_label, "example.com/rollout");
+
+        let defaults = cli_args_from(&["--service-discovery", "--selector", "app=worker"])
+            .to_router_config(vec![], vec![])
+            .unwrap();
+        let Some(DiscoveryConfig::Kubernetes(defaults)) = &defaults.discovery else {
+            panic!("expected Kubernetes discovery");
+        };
+        assert_eq!(defaults.pairing_protocol_label, "smg.ai/pairing-protocol");
+    }
+
     /// `--discovery-provider kubernetes` is `--service-discovery` under its
     /// new name: the same detail flags build the same configuration, worker
     /// and router discovery alike.
@@ -3986,7 +4313,6 @@ mod tests {
                 check_interval_secs: DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
             }))
         );
-        // Recovery by removal works here too: the next reread re-adds the worker.
         assert_eq!(
             router.unhealthy_removal_scope(),
             UnhealthyRemovalScope::DiscoveryOwned
@@ -4295,34 +4621,69 @@ mod tests {
         }
     }
 
-    /// IGW mode follows the selected provider, whichever spelling selected it.
     #[test]
     fn selecting_a_discovery_provider_enables_igw() {
-        for selection in [
-            &["--service-discovery"][..],
-            &["--discovery-provider", "kubernetes"][..],
-            &["--discovery-provider", "file", "--discovery-file", "w.json"][..],
-            &[
-                "--discovery-provider",
-                "slurm",
-                "--slurm-job-name",
-                "w",
-                "--slurm-port",
-                "8000",
-            ][..],
-        ] {
-            let mut cli = cli_args_from(selection);
-            assert!(cli.enable_igw_for_discovery(), "{selection:?}");
-            assert!(cli.routing.enable_igw, "{selection:?}");
+        let discovery = (true, Some("service discovery is turned on"));
+        for provider in DiscoveryProvider::value_variants() {
+            let cli = cli_args_from(&["--discovery-provider", &provider.to_string()]);
+            assert_eq!(cli.igw_mode(), discovery, "{provider}");
         }
 
-        let mut already_on = cli_args_from(&["--service-discovery", "--enable-igw"]);
-        assert!(!already_on.enable_igw_for_discovery());
-        assert!(already_on.routing.enable_igw);
+        assert_eq!(
+            cli_args_from(&["--service-discovery"]).igw_mode(),
+            discovery
+        );
+        let explicit = cli_args_from(&["--service-discovery", "--enable-igw"]);
+        assert_eq!(explicit.igw_mode(), (true, None));
+        let native = cli_args_from(&[
+            "--service-discovery",
+            "--epd-disaggregation",
+            "--backend=sglang",
+        ]);
+        assert_eq!(native.igw_mode(), (false, None));
+        assert_eq!(cli_args_from(&[]).igw_mode(), (false, None));
+    }
 
-        let mut no_discovery = cli_args_from(&[]);
-        assert!(!no_discovery.enable_igw_for_discovery());
-        assert!(!no_discovery.routing.enable_igw);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn following_a_controllers_worker_list_enables_igw() {
+        let under = ["--grand-central=on", "--grand-central-address=ctl:30100"];
+        let why =
+            Some("the gateway follows its controller's worker list (--grand-central-address)");
+        for (flags, enabled, reason) in [
+            (&[][..], true, why),
+            (&["--backend", "sglang"], true, why),
+            (&["--backend", "vllm"], true, why),
+            (&["--backend", "trtllm"], true, why),
+            (&["--backend", "tokenspeed"], true, why),
+            (&["--epd-disaggregation", "--backend=tokenspeed"], true, why),
+            (&["--epd-disaggregation", "--backend=sglang"], false, None),
+            (&["--enable-igw"], true, None),
+        ] {
+            let cli = launch_args_from(&[&under[..], flags].concat());
+            let config = cli.to_router_config(vec![], vec![]).expect("valid launch");
+            assert_eq!(config.enable_igw, enabled, "{flags:?}");
+            assert_eq!(cli.igw_mode(), (enabled, reason), "{flags:?}");
+        }
+        for backend in ["openai", "anthropic", "gemini"] {
+            let mut flags = [&under[..], &["--backend", backend]].concat();
+            let cli = launch_args_from(&flags);
+            assert_eq!(cli.igw_mode(), (false, None), "{backend}");
+            let error = cli
+                .to_router_config(vec![], vec![])
+                .expect_err("provider alone");
+            let error = error.to_string();
+            assert!(error.contains("grand_central_address"), "{error}");
+            assert!(error.contains(&format!("mode = {backend}")), "{error}");
+            flags.push("--enable-igw");
+            let explicit = launch_args_from(&flags);
+            assert_eq!(explicit.igw_mode(), (true, None), "{backend}");
+            let config = explicit
+                .to_router_config(vec![], vec![])
+                .expect("explicit IGW");
+            assert!(config.enable_igw);
+            assert_eq!(config.mode_type(), backend);
+        }
     }
 
     /// `--worker-auto-recovery` follows discovery when it is not given:
@@ -4547,7 +4908,6 @@ mod tests {
             );
         }
 
-        // The inclusive ends of the accepted ranges must still parse.
         assert!(Cli::try_parse_from(["smg", "--worker-overload-waiting-requests", "1"]).is_ok());
         assert!(Cli::try_parse_from(["smg", "--worker-overload-token-usage", "1.0"]).is_ok());
     }
@@ -4596,6 +4956,55 @@ mod tests {
         let server_config = cli.to_server_config(router_config).unwrap();
         assert!(server_config.router_config.worker_overload_protection);
         assert!(!server_config.router_config.disable_load_monitoring);
+    }
+
+    /// `--load-monitor-interval-ms` reaches both configurations beside the
+    /// seconds option, which keeps its own value, and is the monitor's
+    /// interval over it. With no word of it the seconds are the interval,
+    /// ten by default. A value under the monitor's least is refused when
+    /// the line is read.
+    #[test]
+    fn the_load_monitor_interval_in_milliseconds_flows_into_both_configs() {
+        use std::time::Duration;
+
+        use smg_worker::load::monitor::LEAST_POLL_INTERVAL;
+
+        let cli = cli_args_from(&[
+            "--load-monitor-interval",
+            "5",
+            "--load-monitor-interval-ms",
+            "250",
+        ]);
+        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
+        assert_eq!(router_config.load_monitor_interval_secs, 5);
+        assert_eq!(router_config.load_monitor_interval_ms, Some(250));
+        assert_eq!(
+            router_config.load_monitor_interval(),
+            Duration::from_millis(250)
+        );
+        let server_config = cli.to_server_config(router_config).unwrap();
+        let nested = &server_config.router_config;
+        assert_eq!(nested.load_monitor_interval_secs, 5);
+        assert_eq!(nested.load_monitor_interval_ms, Some(250));
+
+        let seconds = |flags: &[&str]| {
+            let config = cli_args_from(flags).to_router_config(vec![], vec![]);
+            let config = config.unwrap();
+            assert_eq!(config.load_monitor_interval_ms, None);
+            config.load_monitor_interval()
+        };
+        assert_eq!(
+            seconds(&["--load-monitor-interval", "5"]),
+            Duration::from_secs(5)
+        );
+        assert_eq!(seconds(&[]), Duration::from_secs(10));
+
+        let least = LEAST_POLL_INTERVAL.as_millis();
+        for (millis, taken) in [(least - 1, false), (least, true)] {
+            let millis = millis.to_string();
+            let line = ["smg", "--load-monitor-interval-ms", millis.as_str()];
+            assert_eq!(Cli::try_parse_from(line).is_ok(), taken, "{millis} ms");
+        }
     }
 
     /// Cache-index flags must reach the cache_aware policy variant and the
@@ -4700,13 +5109,23 @@ mod tests {
         assert!(Cli::try_parse_from(["smg", "--cache-ttl-secs", "0"]).is_err());
     }
 
-    /// Millisecond fetch budgets accept only positive integers at the CLI boundary.
+    /// Millisecond fetch budgets and retry backoff flags accept only positive
+    /// integers, while `--mm-fetch-max-retries` accepts 0 or positive integers.
     #[test]
     fn mm_fetch_timeout_flags_reject_invalid_values() {
-        for flag in ["--mm-fetch-timeout-ms", "--mm-video-fetch-timeout-ms"] {
+        for flag in [
+            "--mm-fetch-timeout-ms",
+            "--mm-video-fetch-timeout-ms",
+            "--mm-fetch-initial-backoff-ms",
+            "--mm-fetch-max-backoff-ms",
+        ] {
             for value in ["0", "-1", "invalid", "1.5"] {
                 assert!(Cli::try_parse_from(["smg", flag, value]).is_err());
             }
+        }
+        assert!(Cli::try_parse_from(["smg", "--mm-fetch-max-retries", "0"]).is_ok());
+        for value in ["-1", "invalid", "1.5"] {
+            assert!(Cli::try_parse_from(["smg", "--mm-fetch-max-retries", value]).is_err());
         }
     }
 
@@ -4721,6 +5140,12 @@ mod tests {
             "60000",
             "--mm-video-fetch-timeout-ms",
             "120000",
+            "--mm-fetch-max-retries",
+            "3",
+            "--mm-fetch-initial-backoff-ms",
+            "100",
+            "--mm-fetch-max-backoff-ms",
+            "2000",
             "--mm-pixel-cache-mb",
             "256",
             "--mm-pixel-rdma",
@@ -4742,6 +5167,9 @@ mod tests {
         assert_eq!(router_config.mm_pixel_cache_mb, Some(256));
         assert_eq!(router_config.mm_fetch_timeout_ms, Some(60000));
         assert_eq!(router_config.mm_video_fetch_timeout_ms, Some(120000));
+        assert_eq!(router_config.mm_fetch_max_retries, Some(3));
+        assert_eq!(router_config.mm_fetch_initial_backoff_ms, Some(100));
+        assert_eq!(router_config.mm_fetch_max_backoff_ms, Some(2000));
         assert!(router_config.mm_pixel_rdma);
         assert_eq!(router_config.rdma_listen_ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(router_config.rdma_slot_ttl_s, Some(600));
@@ -4756,6 +5184,9 @@ mod tests {
         assert_eq!(nested.mm_pixel_cache_mb, Some(256));
         assert_eq!(nested.mm_fetch_timeout_ms, Some(60000));
         assert_eq!(nested.mm_video_fetch_timeout_ms, Some(120000));
+        assert_eq!(nested.mm_fetch_max_retries, Some(3));
+        assert_eq!(nested.mm_fetch_initial_backoff_ms, Some(100));
+        assert_eq!(nested.mm_fetch_max_backoff_ms, Some(2000));
         assert!(nested.mm_pixel_rdma);
         assert_eq!(nested.rdma_listen_ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(nested.rdma_slot_ttl_s, Some(600));
@@ -4780,12 +5211,29 @@ mod tests {
         assert_eq!(router_config.mm_turbojpeg, None);
         assert_eq!(router_config.mm_fetch_timeout_ms, None);
         assert_eq!(router_config.mm_video_fetch_timeout_ms, None);
+        assert_eq!(router_config.mm_fetch_max_retries, None);
+        assert_eq!(router_config.mm_fetch_initial_backoff_ms, None);
+        assert_eq!(router_config.mm_fetch_max_backoff_ms, None);
 
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.mm_processing, None);
         assert_eq!(server_config.router_config.mm_turbojpeg, None);
         assert!(!server_config.router_config.log_mm_timing);
         assert!(!server_config.router_config.mm_allow_private_media_hosts);
+    }
+
+    /// `--debug-headers` turns the routed worker's response header on, in
+    /// both configs; without it the header stays off.
+    #[test]
+    fn debug_headers_flow_into_both_configs() {
+        let cli = cli_args_from(&["--debug-headers"]);
+        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
+        assert!(router_config.debug_headers);
+        let server_config = cli.to_server_config(router_config).unwrap();
+        assert!(server_config.router_config.debug_headers);
+
+        let unset = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(!unset.debug_headers);
     }
 
     /// `--access-log-fields` takes the record's optional fields by name,
@@ -4820,6 +5268,17 @@ mod tests {
             text.contains("peer") && text.contains("forwarded_for"),
             "the refusal names the unknown field and the known ones: {text}"
         );
+    }
+
+    #[test]
+    fn tenant_token_metrics_enabled_defaults_false_and_flows_to_router_config() {
+        let default_cfg = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(!default_cfg.tenant_token_metrics_enabled);
+
+        let enabled_cfg = cli_args_from(&["--tenant-token-metrics-enabled"])
+            .to_router_config(vec![], vec![])
+            .unwrap();
+        assert!(enabled_cfg.tenant_token_metrics_enabled);
     }
 
     #[test]
@@ -4878,7 +5337,6 @@ mod tests {
             Some(128)
         );
 
-        // clap rejects a zero limit outright.
         assert!(Cli::try_parse_from(["smg", "--mm-per-request-image-limit", "0"]).is_err());
     }
 
@@ -4893,30 +5351,6 @@ mod tests {
 
         let server_config = cli.to_server_config(router_config).unwrap();
         assert!(!server_config.router_config.engine_metrics);
-    }
-
-    /// Symphony is the default parser in both conversions; `--parser legacy`
-    /// selects the per-model parsers, and any other name is refused by clap.
-    #[test]
-    fn parser_defaults_to_symphony_and_legacy_selects_the_legacy_parsers() {
-        let cli = cli_args_from(&[]);
-        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
-        assert_eq!(router_config.parser, ParserChoice::Symphony);
-        let server_config = cli.to_server_config(router_config).unwrap();
-        assert_eq!(server_config.router_config.parser, ParserChoice::Symphony);
-
-        let cli = cli_args_from(&["--parser", "legacy"]);
-        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
-        assert_eq!(router_config.parser, ParserChoice::Legacy);
-        let server_config = cli.to_server_config(router_config).unwrap();
-        assert_eq!(server_config.router_config.parser, ParserChoice::Legacy);
-
-        let cli = cli_args_from(&["--parser", "symphony"]);
-        assert_eq!(
-            cli.to_router_config(vec![], vec![]).unwrap().parser,
-            ParserChoice::Symphony
-        );
-        assert!(Cli::try_parse_from(["smg", "--parser", "fast"]).is_err());
     }
 
     /// clap rejects out-of-range probe ports at parse time (the `u16`
@@ -4963,9 +5397,6 @@ mod tests {
     /// and the value; the smallest count and a plain address pass.
     #[test]
     fn runtime_worker_threads_and_rdma_listen_ip_are_validated_on_the_cli_path() {
-        // The builder validates as it builds the configuration, and the
-        // configure phase validates once more before the runtime is built;
-        // the refusal reads the same from either.
         let refusal = |args: &[&str]| match cli_args_from(args).to_router_config(vec![], vec![]) {
             Err(err) => err.to_string(),
             Ok(config) => config.validate().expect_err("refused").to_string(),
@@ -5148,8 +5579,6 @@ mod tests {
                 if field == "model_alias" && reason == "Alias maps to both 'a' and 'b'"
         ));
     }
-
-    // ==================== Secret sources ====================
 
     /// An environment lookup over a table: no test here touches the
     /// process environment.
@@ -5909,28 +6338,31 @@ mod tests {
         assert_eq!(listener.runtime_worker_threads, Some(2));
     }
 
-    /// `configure` validates the configuration once, through the builder's
-    /// `build()`: a second pass over the same value repeats every file read
-    /// of the validators (the scheduler YAML, the log-directory probe) for no
-    /// second opinion. An inotify watch on the scheduler file counts the
-    /// read-only opens `configure` closes; the count does not depend on
-    /// timing, since the events queue until they are read. The watch takes
-    /// the opens as well: the kernel folds two identical queued events into
-    /// one, and the open between two closes keeps them apart.
+    /// Observe real scheduler-file opens through the original configure path.
+    /// Keep the fixture on an anonymous inode so unrelated traversal of named
+    /// temporary files cannot open it. CLOEXEC keeps its owner descriptor out
+    /// of the subprocesses other CLI tests start in the same test process.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn configure_reads_the_scheduler_file_once() {
-        use std::mem::MaybeUninit;
+    fn scheduler_read_events_after_configuration(
+        configure_calls: usize,
+    ) -> (usize, usize, Vec<u32>) {
+        use std::{io::Write, mem::MaybeUninit, os::fd::AsRawFd};
 
-        use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+        use rustix::fs::{
+            inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+            memfd_create, MemfdFlags,
+        };
 
-        let dir = tempfile::tempdir().unwrap();
-        let scheduler = dir.path().join("scheduler.yaml");
-        std::fs::write(&scheduler, "{}\n").unwrap();
+        let mut scheduler_file = std::fs::File::from(
+            memfd_create("smg-scheduler-config-read-oracle", MemfdFlags::CLOEXEC).unwrap(),
+        );
+        scheduler_file.write_all(b"{}\n").unwrap();
+        assert!(scheduler_file.metadata().unwrap().is_file());
+        let scheduler = format!("/proc/self/fd/{}", scheduler_file.as_raw_fd());
         let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
         inotify::add_watch(
             &watch,
-            &scheduler,
+            scheduler.as_str(),
             WatchFlags::OPEN | WatchFlags::CLOSE_NOWRITE,
         )
         .unwrap();
@@ -5938,19 +6370,30 @@ mod tests {
         let cli = cli_args_from(&[
             "--priority-scheduler-enabled",
             "--priority-scheduler-config",
-            scheduler.to_str().unwrap(),
+            scheduler.as_str(),
         ]);
-        cli.configure(vec![], vec![]).expect("configures");
+        for _ in 0..configure_calls {
+            cli.configure(vec![], vec![]).expect("configures");
+        }
 
-        // Every read-only open `configure` made has closed by now; the
-        // non-blocking read drains what queued and stops at an empty queue.
+        // Count and drain every event. OPEN prevents identical queued CLOSE
+        // events from coalescing when the witness configures twice.
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         let mut events = inotify::Reader::new(&watch, &mut buf);
         let mut reads = 0;
+        let mut opens = 0;
+        let mut observed_events = Vec::new();
         loop {
             match events.next() {
                 Ok(event) => {
-                    if event.events().contains(ReadFlags::CLOSE_NOWRITE) {
+                    let flags = event.events();
+                    if observed_events.len() < 32 {
+                        observed_events.push(flags.bits());
+                    }
+                    if flags.contains(ReadFlags::OPEN) {
+                        opens += 1;
+                    }
+                    if flags.contains(ReadFlags::CLOSE_NOWRITE) {
                         reads += 1;
                     }
                 }
@@ -5958,6 +6401,40 @@ mod tests {
                 Err(error) => panic!("reading the inotify events: {error}"),
             }
         }
-        assert_eq!(reads, 1, "configure read the scheduler file {reads} times");
+        (reads, opens, observed_events)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configure_reads_the_scheduler_file_once() {
+        let (reads, opens, observed_events) = scheduler_read_events_after_configuration(1);
+        assert_eq!(
+            reads, 1,
+            "configure read the scheduler file {reads} times; observed {opens} opens; \
+             event flag prefix {observed_events:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scheduler_read_observer_detects_repeated_configuration() {
+        let (reads, opens, observed_events) = scheduler_read_events_after_configuration(2);
+        assert_eq!(
+            reads, 2,
+            "two configurations must read twice; observed {reads} closes and {opens} opens; \
+             event flag prefix {observed_events:?}"
+        );
+        assert_eq!(
+            opens, 2,
+            "two configurations must open twice; event flag prefix {observed_events:?}"
+        );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/warning_rows_tests.rs"]
+mod warning_rows_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/check_policy_spec_tests.rs"]
+mod check_policy_spec_tests;

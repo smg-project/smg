@@ -19,19 +19,20 @@ use crate::{
     builders::{ChatCompletionResponseBuilder, ChatCompletionStreamResponseBuilder},
     ext::kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
     profile::ProviderProfile,
+    routing_marker::{
+        fnv1a, fold_members, fold_sampled, push_marker, FNV_OFFSET, PART_DIGEST_BYTES,
+        PART_MARKERS_A_REQUEST,
+    },
     strict_value::StrictValue,
     validated::Normalizable,
 };
 
-// ============================================================================
-// Chat Messages
-// ============================================================================
-
+crate::kind_read::by_kind! {
 /// One message of a chat conversation, tagged by its `role` (system, user,
 /// assistant, tool, function, developer or root), carrying the content and
 /// fields that role has.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "role")]
 pub enum ChatMessage {
     #[serde(rename = "system")]
@@ -101,11 +102,26 @@ pub enum ChatMessage {
     /// Hoisted to the front for dispatch (several merge into one), where the
     /// chat template reads it; a template without a root branch gets it as
     /// the leading system message. Rejected by other profiles.
+    ///
+    /// The vendor's chat templates read a date and a location off this
+    /// message beside its content and print one line for each behind the
+    /// text of the slot it fills. Both are plain fields with a default, not
+    /// a flattened struct: a variant with a flattened field is no longer
+    /// read from the array form of a message, which this one is. A date or
+    /// a location that is no string is dropped, as a key the message does
+    /// not know is: the request is not refused for it.
     #[serde(rename = "root")]
     Root {
         content: MessageContent,
         name: Option<String>,
+        /// The text behind `Current date: ` in the rendered prompt.
+        #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
+        current_date: Option<String>,
+        /// The text behind `Current location: ` in the rendered prompt.
+        #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
+        current_location: Option<String>,
     },
+}
 }
 
 /// The audio answer of an earlier assistant turn, referred to by its id: the
@@ -251,7 +267,6 @@ impl<'de> Deserialize<'de> for MessageContent {
                         }
                     })?;
                     let Some(value) = next else { break };
-                    // The buffer's map is the part's fields: read by kind, not built a second time.
                     let part = match value {
                         Value::Object(fields) => ContentPart::from_fields(fields),
                         other => serde_json::from_value(other),
@@ -361,10 +376,6 @@ impl MessageContent {
     }
 }
 
-// ============================================================================
-// Chat Completion Request
-// ============================================================================
-
 /// A request to the chat completions route: the conversation so far, the model,
 /// and the sampling, tool, response-format and streaming parameters, validated
 /// together before dispatch.
@@ -374,6 +385,7 @@ impl MessageContent {
 pub struct ChatCompletionRequest {
     /// A list of messages comprising the conversation so far
     #[validate(custom(function = "validate_messages"))]
+    #[serde(deserialize_with = "crate::kind_read::list")]
     pub messages: Vec<ChatMessage>,
 
     /// ID of the model to use
@@ -394,6 +406,7 @@ pub struct ChatCompletionRequest {
     /// Modify the likelihood of specified tokens appearing in the completion:
     /// token id to a bias in -100..=100, applied by the engine's sampler
     #[validate(custom(function = "validate_logit_bias"))]
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub logit_bias: Option<HashMap<String, f32>>,
 
     /// Whether to return log probabilities of the output tokens
@@ -410,6 +423,7 @@ pub struct ChatCompletionRequest {
     pub max_completion_tokens: Option<u32>,
 
     /// Developer-defined tags and values used for filtering completions in the dashboard
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub metadata: Option<HashMap<String, String>>,
 
     /// Output types that you would like the model to generate for this request
@@ -476,9 +490,6 @@ pub struct ChatCompletionRequest {
     pub tool_choice: Option<ToolChoice>,
 
     /// A list of tools the model may call
-    // Shared, not copied, with what reads the set on the serving path (the
-    // response spec, the readers that type the calls): the parser allocates
-    // the list once and hands it over (`Self::shared_tool_list`).
     pub tools: Option<Arc<[Tool]>>,
 
     /// An integer between 0 and 20 specifying the number of most likely tokens to return
@@ -493,12 +504,6 @@ pub struct ChatCompletionRequest {
     #[validate(custom(function = "validate_verbosity"))]
     pub verbosity: Option<String>,
 
-    // =============================================================================
-    // Engine-Specific Sampling Parameters
-    // =============================================================================
-    // These parameters are extensions beyond the OpenAI API specification and
-    // control model generation behavior in engine-specific ways.
-    // =============================================================================
     /// Top-k sampling parameter (-1 to disable)
     #[validate(custom(function = "validate_top_k_value"))]
     pub top_k: Option<i32>,
@@ -570,6 +575,7 @@ pub struct ChatCompletionRequest {
     pub lora_path: Option<String>,
 
     /// Session parameters for continual prompting
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub session_params: Option<HashMap<String, Value>>,
 
     /// Separate reasoning content from final answer (O1-style models)
@@ -589,6 +595,7 @@ pub struct ChatCompletionRequest {
     pub stream_reasoning: bool,
 
     /// Chat template kwargs
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub chat_template_kwargs: Option<HashMap<String, Value>>,
 
     /// Return model hidden states
@@ -598,6 +605,25 @@ pub struct ChatCompletionRequest {
         skip_serializing_if = "is_false"
     )]
     pub return_hidden_states: bool,
+
+    /// Return the prompt as rendered for the model. With `true` the answer
+    /// carries `prompt_text` ([`ChatCompletionResponse::prompt_text`]; on a
+    /// stream, [`ChatCompletionStreamResponse::prompt_text`]) where the path
+    /// that serves the request returns it (that field says which): the chat
+    /// template's output for this request, with the special tokens and the
+    /// generation prefix the template wrote. Encoding that string anew need
+    /// not give the token ids the model received: where the text of a
+    /// message is encoded as plain text in the prompt, text that spells a
+    /// special token becomes that token when the whole string is encoded
+    /// again.
+    /// This type serializes the key only when `true`; a path that forwards
+    /// the client's own bytes forwards the key as the client wrote it.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_false",
+        skip_serializing_if = "is_false"
+    )]
+    pub return_prompt_text: bool,
 
     /// Random seed for sampling for deterministic outputs
     pub sampling_seed: Option<u64>,
@@ -782,9 +808,18 @@ where
     }
 }
 
-// ============================================================================
-// Validation Functions
-// ============================================================================
+/// The date or the location of a root message: the string where the key
+/// holds one, nothing for any other value, so a key of another shape is
+/// dropped as it was before the message read the two keys.
+fn deserialize_text_or_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    })
+}
 
 fn validate_messages(messages: &[ChatMessage]) -> Result<(), validator::ValidationError> {
     if messages.is_empty() {
@@ -816,7 +851,6 @@ fn validate_verbosity(verbosity: &str) -> Result<(), validator::ValidationError>
 fn validate_chat_cross_parameters(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
-    // 1. Validate logprobs dependency
     if req.top_logprobs.is_some() && !req.logprobs {
         return Err(invalid_at(
             "top_logprobs",
@@ -825,7 +859,6 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 2. Validate stream_options dependency
     if req.stream_options.is_some() && !req.stream {
         return Err(invalid_at(
             "stream_options",
@@ -834,7 +867,6 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 3. Validate token limits - min <= max
     if let (Some(min), Some(max)) = (req.min_tokens, req.output_token_cap()) {
         if min > max {
             return Err(invalid_at(
@@ -845,9 +877,6 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // 4. Validate structured output conflicts: a response format that
-    //    constrains the output (a JSON one, a structural tag) beside a grammar
-    //    of the request's own
     let has_format_constraint = matches!(
         req.response_format,
         Some(
@@ -873,7 +902,6 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 5. Validate mutually exclusive structured output constraints
     let constraint_count = [
         req.regex.is_some(),
         req.ebnf.is_some(),
@@ -893,14 +921,12 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 6. Validate response format JSON schema name and shape
     if let Some(ResponseFormat::JsonSchema { json_schema }) = &req.response_format {
         validate_json_schema_shape(&json_schema.name, &json_schema.schema)
             .map_err(|error| on_field(error, "response_format"))?;
     }
 
-    // 7. A function has a name. The rule stands ahead of the choice's, so
-    //    the unnamed tool is the one refused whatever `tool_choice` says
+    // Ahead of the `tool_choice` check, so an unnamed tool is refused whatever `tool_choice` says.
     for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
         if tool.function.name.is_empty() {
             let field = format!("tools[{index}].function.name");
@@ -908,17 +934,12 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // The provider profile, derived once here for the tool-choice rule (8)
-    // and the contract rules (11).
     let provider = ProviderProfile::for_model(&req.model);
 
-    // 8. A tool_choice against the tools the model will see
     if let Some(tool_choice) = &req.tool_choice {
         validate_tool_choice(req, provider, tool_choice)?;
     }
 
-    // 9. A function's `parameters`, when given, is a JSON Schema object (an
-    //    absent or null schema was read as none and passes)
     for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
         let Some(schema) = &tool.function.parameters else {
             continue;
@@ -936,9 +957,8 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // 10. A continued final message and the generation header exclude each
-    //     other: the pair set together is refused, as the engine that has
-    //     the field refuses it; `continue_final_message` alone continues.
+    // Setting both is refused, as the engine that has the field refuses it;
+    // `continue_final_message` alone continues.
     if req.continue_final_message && req.add_generation_prompt == Some(true) {
         return Err(invalid_at(
             "add_generation_prompt",
@@ -947,15 +967,17 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 11. Provider-profile contract rules, selected from the model id. Both
-    //     token limits at once are judged there: the request keeps whichever
-    //     the client wrote and `output_token_cap` reads `max_completion_tokens`
-    //     first, the precedence the serving engines apply themselves; only
-    //     OpenAI's own contract refuses the pair.
+    // Both token limits at once are judged here: `output_token_cap` reads `max_completion_tokens`
+    // first, as the serving engines do; only OpenAI's own contract refuses the pair.
     provider.validate_chat(req)?;
 
     Ok(())
 }
+
+/// The longest allowed-tools list [`validate_tool_choice`] checks by a search
+/// for each entry. Up to this length the search is the cheaper check; a longer
+/// list is walked once.
+const SEARCHED_ALLOWED_ENTRIES: usize = 36;
 
 /// A `tool_choice` against the tools the model will see: the request's tools
 /// plus the dynamic tools its system and developer messages declare under
@@ -984,8 +1006,40 @@ fn validate_tool_choice(
     if !has_tools {
         return Ok(());
     }
+    let function_names = || {
+        effective_tools()
+            .filter(|tool| tool.tool_type == "function")
+            .map(|tool| {
+                #[cfg(test)]
+                crate::responses::count_declared_name_read();
+                tool.function.name.as_str()
+            })
+    };
     let declared = |name: &str| {
-        effective_tools().any(|tool| tool.tool_type == "function" && tool.function.name == name)
+        effective_tools().any(|tool| {
+            #[cfg(test)]
+            if tool.tool_type == "function" {
+                crate::responses::count_declared_name_read();
+            }
+            tool.tool_type == "function" && tool.function.name == name
+        })
+    };
+    let not_declared = |name: &str| {
+        invalid_at(
+            "tool_choice.tools",
+            "tool_choice_tool_not_found",
+            format!("Invalid value for 'tool_choice.allowed_tools.tools': tool '{name}' not found in 'tools'."),
+        )
+    };
+    let no_function = |tool_ref: &ToolReference| {
+        invalid_at(
+            "tool_choice.tools",
+            "tool_choice_invalid_tool_type",
+            format!(
+                "Invalid value for 'tool_choice.allowed_tools.tools': Chat Completion API only supports function tools, got '{}'.",
+                tool_ref.identifier()
+            ),
+        )
     };
     match tool_choice {
         ToolChoice::Function { function, .. } if !declared(&function.name) => Err(invalid_at(
@@ -1005,22 +1059,24 @@ fn validate_tool_choice(
                 ),
             ))
         }
-        // The Chat Completions API takes function tools only in an allowed-tools choice.
+        // Entries are refused in the order a search for each refuses them: only entries ahead of
+        // the first non-function tool can be refused as undeclared.
+        ToolChoice::AllowedTools { tools, .. } if tools.len() > SEARCHED_ALLOWED_ENTRIES => {
+            let ahead = tools
+                .iter()
+                .take_while(|tool_ref| matches!(tool_ref, ToolReference::Function { .. }))
+                .count();
+            let (functions, rest) = tools.split_at(ahead);
+            match (crate::responses::first_undeclared_function(functions, function_names()), rest.first()) {
+                (Some(name), _) => Err(not_declared(name)),
+                (None, Some(tool_ref)) => Err(no_function(tool_ref)),
+                (None, None) => Ok(()),
+            }
+        }
         ToolChoice::AllowedTools { tools, .. } => tools.iter().try_for_each(|tool_ref| match tool_ref {
-            ToolReference::Function { name } if !declared(name) => Err(invalid_at(
-                "tool_choice.tools",
-                "tool_choice_tool_not_found",
-                format!("Invalid value for 'tool_choice.allowed_tools.tools': tool '{name}' not found in 'tools'."),
-            )),
+            ToolReference::Function { name } if !declared(name) => Err(not_declared(name)),
             ToolReference::Function { .. } => Ok(()),
-            _ => Err(invalid_at(
-                "tool_choice.tools",
-                "tool_choice_invalid_tool_type",
-                format!(
-                    "Invalid value for 'tool_choice.allowed_tools.tools': Chat Completion API only supports function tools, got '{}'.",
-                    tool_ref.identifier()
-                ),
-            )),
+            _ => Err(no_function(tool_ref)),
         }),
         ToolChoice::Function { .. } | ToolChoice::Value(_) => Ok(()),
     }
@@ -1158,30 +1214,25 @@ impl ChatCompletionRequest {
     }
 }
 
-// ============================================================================
-// Normalizable Implementation
-// ============================================================================
-
 impl Normalizable for ChatCompletionRequest {
     /// Normalize the request:
-    /// 1. Apply the profile's rewrites to the request as the client sent it,
-    ///    before any migration: drop message extensions that belong to another
-    ///    provider's profile and merge MiniMax `root` messages into one
-    ///    leading root (see [`ProviderProfile::normalize_chat`])
-    /// 2. Migrate deprecated fields to their replacements
-    /// 3. Clear deprecated fields and log warnings
-    /// 4. Apply OpenAI defaults for tool_choice
+    /// 1. Migrate the deprecated `functions` to `tools` and `function_call` to
+    ///    `tool_choice`, clear the deprecated field and log a warning. A
+    ///    deprecated field sent beside its replacement is left as sent
+    /// 2. Apply the provider profile's rewrites
+    ///    ([`ProviderProfile::normalize_chat`]). The profile sees the
+    ///    migrated fields, so its rules read the tools and the tool choice
+    ///    from `tools` and `tool_choice` only
+    /// 3. Fill OpenAI's default `tool_choice` where the profile leaves none
+    ///    and the request has `tools`: `auto`, or `none` for an empty list
     ///
     /// The deprecated `max_tokens` is not migrated: a proxied request reaches
     /// its upstream with the cap under the name the client wrote, and the
     /// router reads the number through [`Self::output_token_cap`].
     fn normalize(&mut self) {
-        ProviderProfile::for_model(&self.model).normalize_chat(self);
-
-        // Migrate deprecated functions → tools
         #[expect(
             deprecated,
-            reason = "the one read of functions: its migration to tools"
+            reason = "the migration of the deprecated functions to tools"
         )]
         if self.tools.is_none() && self.functions.is_some() {
             tracing::warn!("functions is deprecated, use tools instead");
@@ -1197,10 +1248,9 @@ impl Normalizable for ChatCompletionRequest {
             self.functions = None; // Clear deprecated field
         }
 
-        // Migrate deprecated function_call → tool_choice
         #[expect(
             deprecated,
-            reason = "the one read of function_call: its migration to tool_choice"
+            reason = "the migration of the deprecated function_call to tool_choice"
         )]
         if self.tool_choice.is_none() && self.function_call.is_some() {
             tracing::warn!("function_call is deprecated, use tool_choice instead");
@@ -1215,7 +1265,8 @@ impl Normalizable for ChatCompletionRequest {
             self.function_call = None; // Clear deprecated field
         }
 
-        // Apply tool_choice defaults
+        ProviderProfile::for_model(&self.model).normalize_chat(self);
+
         if self.tool_choice.is_none() {
             if let Some(tools) = &self.tools {
                 let choice_value = if tools.is_empty() {
@@ -1225,18 +1276,17 @@ impl Normalizable for ChatCompletionRequest {
                 };
                 self.tool_choice = Some(ToolChoice::Value(choice_value));
             }
-            // If tools is None, leave tool_choice as None (don't set it)
         }
     }
 }
 
-// ============================================================================
-// GenerationRequest Trait Implementation
-// ============================================================================
-
 impl GenerationRequest for ChatCompletionRequest {
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
+    }
+
+    fn max_output_tokens(&self) -> Option<u32> {
+        self.output_token_cap()
     }
 
     fn is_stream(&self) -> bool {
@@ -1258,67 +1308,100 @@ impl GenerationRequest for ChatCompletionRequest {
     }
 
     fn extract_text_for_routing(&self) -> String {
-        // Extract text from messages for routing decisions
-        // Use a single buffer to avoid intermediate Vec<String> allocations
-        let mut buffer = String::new();
-        let mut has_content = false;
+        self.joined_text(|_, _| {})
+    }
 
+    fn routing_text(&self) -> String {
+        let mut markers = 0;
+        self.joined_text(|buffer, part| {
+            if markers < PART_MARKERS_A_REQUEST {
+                markers += 1;
+                push_part_marker(buffer, part);
+            }
+        })
+    }
+}
+
+impl ChatCompletionRequest {
+    /// The request's text in message and part order, each piece that is not
+    /// empty joined to the text before it by one space; `other` is handed
+    /// each part that is no text, at its place.
+    fn joined_text(&self, mut other: impl FnMut(&mut String, &ContentPart)) -> String {
+        fn join(buffer: &mut String, text: &str) {
+            if !text.is_empty() {
+                if !buffer.is_empty() {
+                    buffer.push(' ');
+                }
+                buffer.push_str(text);
+            }
+        }
+        let mut buffer = String::new();
+        let mut join_content = |buffer: &mut String, content: &MessageContent| match content {
+            MessageContent::Text(text) => join(buffer, text),
+            MessageContent::Parts(parts) => {
+                for part in parts {
+                    match part.text() {
+                        Some(text) => join(buffer, text),
+                        None => other(buffer, part),
+                    }
+                }
+            }
+        };
         for msg in &self.messages {
             match msg {
                 ChatMessage::System { content, .. }
                 | ChatMessage::User { content, .. }
                 | ChatMessage::Tool { content, .. }
                 | ChatMessage::Developer { content, .. }
-                | ChatMessage::Root { content, .. } => {
-                    if has_content && content.has_text() {
-                        buffer.push(' ');
-                    }
-                    if content.append_text_to(&mut buffer) {
-                        has_content = true;
-                    }
-                }
+                | ChatMessage::Root { content, .. } => join_content(&mut buffer, content),
                 ChatMessage::Assistant {
                     content, reasoning, ..
                 } => {
-                    // Append main content
-                    if let Some(c) = content {
-                        if has_content && c.has_text() {
-                            buffer.push(' ');
-                        }
-                        if c.append_text_to(&mut buffer) {
-                            has_content = true;
-                        }
+                    if let Some(content) = content {
+                        join_content(&mut buffer, content);
                     }
-                    // Append reasoning content
                     if let Some(text) = &reasoning.text {
-                        if !text.is_empty() {
-                            if has_content {
-                                buffer.push(' ');
-                            }
-                            buffer.push_str(text);
-                            has_content = true;
-                        }
+                        join(&mut buffer, text);
                     }
                 }
                 ChatMessage::Function { content, .. } => {
-                    if let Some(content) = content.as_deref().filter(|c| !c.is_empty()) {
-                        if has_content {
-                            buffer.push(' ');
-                        }
-                        buffer.push_str(content);
-                        has_content = true;
+                    if let Some(content) = content {
+                        join(&mut buffer, content);
                     }
                 }
             }
         }
-
         buffer
     }
 }
 
-// ============================================================================
-// Response Types
-// ============================================================================
+/// Joins the marker of a part that is no text to the routing text. Out of
+/// line: a request of text alone never comes here, and its walk stays the
+/// walk of `extract_text_for_routing`.
+#[cold]
+fn push_part_marker(buffer: &mut String, part: &ContentPart) {
+    push_marker(buffer, part_digest(part));
+}
+
+/// The digest of a part that is no text, for its marker in the routing text:
+/// the part's kind and what it names (the URL or the inline data as the
+/// request carries it; the members of a part of an unknown kind), reading
+/// [`PART_DIGEST_BYTES`] at most. It reads the reference, never the media:
+/// one image under two URLs has two digests.
+fn part_digest(part: &ContentPart) -> u64 {
+    let mut budget = PART_DIGEST_BYTES;
+    let (kind, reference) = match part {
+        ContentPart::ImageUrl { image_url } => ("image_url", image_url.url.as_str()),
+        ContentPart::AudioUrl { audio_url } => ("audio_url", audio_url.url.as_str()),
+        ContentPart::InputAudio { input_audio } => ("input_audio", input_audio.data.as_str()),
+        ContentPart::VideoUrl { video_url } => ("video_url", video_url.url.as_str()),
+        ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
+            ("text", text.as_str())
+        }
+        ContentPart::Unknown(fields) => return fold_members(FNV_OFFSET, fields, &mut budget),
+    };
+    fold_sampled(fnv1a(FNV_OFFSET, kind.as_bytes()), reference, &mut budget)
+}
 
 /// The complete (non-streamed) answer of the chat completions route, object
 /// `chat.completion`: the choices with their messages, and the usage.
@@ -1336,6 +1419,17 @@ pub struct ChatCompletionResponse {
     /// OpenAI API sends it; the gateway has one tier, `default`.
     #[serde(default = "default_service_tier")]
     pub service_tier: String,
+    /// The prompt as rendered for the model, on the answer of a request that
+    /// set `return_prompt_text`: the chat template's output, with the
+    /// special tokens and the generation prefix the template wrote. The
+    /// gateway's gRPC path returns it for a request that sends the worker no
+    /// media; where media
+    /// travels to the worker with the prompt, the answer carries none. The
+    /// rule follows what
+    /// was sent: an image that a text-only model's template turned into a
+    /// note in the prompt sent no media, and the answer carries the prompt,
+    /// note included. Absent otherwise.
+    pub prompt_text: Option<String>,
 }
 
 /// The one service tier the gateway serves.
@@ -1373,8 +1467,6 @@ pub struct ChatCompletionMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     pub reasoning_content: Option<String>,
-    // Note: function_call is deprecated and not included
-    // Note: audio is not added yet
 }
 
 /// One generated alternative of a chat completion: its index, the assistant
@@ -1407,6 +1499,11 @@ pub struct ChatCompletionStreamResponse {
     pub created: u64,
     pub model: String,
     pub system_fingerprint: Option<String>,
+    /// The prompt as rendered for the model
+    /// ([`ChatCompletionResponse::prompt_text`]). The gateway's gRPC path
+    /// writes it on the first chunk that opens a choice and on no other, so
+    /// a stream of several choices carries it once.
+    pub prompt_text: Option<String>,
     pub choices: Vec<ChatStreamChoice>,
     pub usage: Option<Usage>,
 }
@@ -1866,8 +1963,6 @@ mod tests {
                 None,
                 Some("none"),
             ),
-            // A kwarg switch is not this method's to read: the gateway applies
-            // it where the template reads that key.
             (
                 json!({"reasoning_effort": "high", "chat_template_kwargs": {"thinking_mode": "disabled"}}),
                 Some("high"),
@@ -1918,14 +2013,11 @@ mod tests {
 
     #[test]
     fn thinking_from_reasoning_effort_maps_disable_values() {
-        // "none"/"minimal" mean do-not-reason -> thinking OFF.
         assert_eq!(thinking_from_reasoning_effort(Some("none")), Some(false));
         assert_eq!(thinking_from_reasoning_effort(Some("minimal")), Some(false));
-        // Level values do not toggle thinking on their own.
         assert_eq!(thinking_from_reasoning_effort(Some("low")), None);
         assert_eq!(thinking_from_reasoning_effort(Some("medium")), None);
         assert_eq!(thinking_from_reasoning_effort(Some("high")), None);
-        // Unspecified / unknown -> defer.
         assert_eq!(thinking_from_reasoning_effort(None), None);
         assert_eq!(thinking_from_reasoning_effort(Some("bogus")), None);
     }
@@ -2004,7 +2096,6 @@ mod tests {
         let serialized = serde_json::to_value(request).expect("request must serialize");
         assert_eq!(serialized["thinking"], json!({"type": "adaptive"}));
 
-        // `type` omitted (KVV test_default_type_is_enabled sends `{"keep": "all"}`).
         let request = request_with_output_fields(&[("thinking", json!({"keep": "all"}))]);
         let thinking = request.thinking.as_ref().expect("thinking must be typed");
         assert_eq!(thinking.r#type, None);
@@ -2032,7 +2123,6 @@ mod tests {
         }
         assert_eq!(request_with_output_fields(&[]).thinking_toggle(), None);
 
-        // `thinking.effort` beats the top-level field; absent, the field applies.
         let request = request_with_output_fields(&[
             ("thinking", json!({"type": "enabled", "effort": "low"})),
             ("reasoning_effort", json!("max")),
@@ -2048,7 +2138,6 @@ mod tests {
             None
         );
 
-        // Unknown `type` values and non-object shapes fail deserialization.
         for thinking in [json!({"type": "bogus"}), json!("enabled"), json!(true)] {
             let mut request = json!({
                 "model": "test-model",
@@ -2064,8 +2153,6 @@ mod tests {
 
     #[test]
     fn chat_request_accepts_function_tool_without_parameters() {
-        // https://github.com/smg-project/smg/issues/1974 — omitting
-        // `parameters` is spec-legal and must not reject the request.
         let value = json!({
             "model": "test-model",
             "messages": [{"role": "user", "content": "hello"}],
@@ -2121,8 +2208,6 @@ mod tests {
             all_null[field] = Value::Null;
         }
 
-        // A client that serializes an unset option as null gets the default,
-        // the same request an absent key produces.
         let nulled: ChatCompletionRequest =
             serde_json::from_value(all_null).expect("null means the field's default");
         let absent: ChatCompletionRequest = serde_json::from_value(base).unwrap();
@@ -2189,8 +2274,6 @@ mod tests {
 
     #[test]
     fn completion_message_carries_the_always_present_annotations() {
-        // Parsed without annotations (an engine's answer), the message leaves
-        // with the public API's empty list.
         let message: super::ChatCompletionMessage = serde_json::from_value(json!({
             "role": "assistant", "content": "Hello!", "refusal": null, "reasoning_content": null
         }))
@@ -2201,8 +2284,6 @@ mod tests {
 
     #[test]
     fn an_upstreams_null_annotations_read_as_the_empty_list_and_a_list_is_kept() {
-        // An upstream that writes the key as `null` parses (the key was ignored
-        // before the field existed) and leaves as the empty list.
         let message: super::ChatCompletionMessage = serde_json::from_value(json!({
             "role": "assistant", "content": "Hello!", "refusal": null,
             "annotations": null, "reasoning_content": null
@@ -2210,7 +2291,6 @@ mod tests {
         .expect("a null annotations list parses");
         let value = serde_json::to_value(&message).expect("serialize");
         assert_eq!(value["annotations"], json!([]), "{value}");
-        // A list an upstream sent is kept as it was.
         let sent =
             json!([{"type": "url_citation", "url_citation": {"url": "https://example.com"}}]);
         let message: super::ChatCompletionMessage = serde_json::from_value(json!({
@@ -2289,6 +2369,182 @@ mod tests {
             "a chat message is {} bytes",
             size_of::<ChatMessage>()
         );
+    }
+
+    /// The routing text of a chat request carries, at the place of each part
+    /// that is no text, a marker of 256 characters made from the part's
+    /// digest, 32 markers a request at most. The pairs below are parts the
+    /// digest tells apart within the bytes it reads; a part whose members
+    /// come in another order keeps its marker.
+    #[test]
+    fn the_routing_text_carries_a_marker_of_each_part_that_is_no_text() {
+        let routed = |parts: Value| -> String {
+            let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m", "messages": [{"role": "user", "content": parts}]
+            }))
+            .unwrap();
+            chat.routing_text()
+        };
+        let text = json!({"type": "text", "text": "what does it show"});
+        let image = |url: &str| json!({"type": "image_url", "image_url": {"url": url}});
+        let around = |part: Value| json!([text, part, text]);
+
+        let first = routed(around(image("https://example.com/a.png")));
+        assert!(first.starts_with("what does it show ") && first.ends_with(" what does it show"));
+        // The marker is the digest's 16 digits sixteen times: 256 characters.
+        assert_eq!(first.len(), 18 + 256 + 18);
+        assert_eq!(first[18..274], first[18..34].repeat(16));
+
+        let inline = |last: char| {
+            image(&format!(
+                "data:image/png;base64,{}{last}",
+                "A".repeat(1 << 20)
+            ))
+        };
+        assert_ne!(routed(around(inline('B'))), routed(around(inline('C'))));
+
+        for (one, two) in [
+            (
+                json!({"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}}),
+                json!({"type": "audio_url", "audio_url": {"url": "https://example.com/b.wav"}}),
+            ),
+            (
+                json!({"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}}),
+                json!({"type": "input_audio", "input_audio": {"data": "QUJE", "format": "wav"}}),
+            ),
+            (
+                json!({"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}),
+                json!({"type": "video_url", "video_url": {"url": "https://example.com/b.mp4"}}),
+            ),
+            (
+                json!({"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}}),
+                json!({"type": "file", "file": {"file_id": "file-2", "filename": "a.pdf"}}),
+            ),
+            (
+                json!({"type": "file", "file": {"file_id": 0}}),
+                json!({"type": "file", "file": {"file_id": ""}}),
+            ),
+            (
+                json!({"type": "file", "file": {"pages": [[1, 2], [3]]}}),
+                json!({"type": "file", "file": {"pages": [[1], [2, 3]]}}),
+            ),
+            (
+                json!({"type": "file", "file": {"file_id": 9_007_199_254_740_993_u64}}),
+                json!({"type": "file", "file": {"file_id": 9_007_199_254_740_992_u64}}),
+            ),
+            (
+                json!({"type": "file", "a": null, "b": null}),
+                json!({"type": "file", "a": false, "b": false}),
+            ),
+            (
+                json!({"type": "file", "file": {
+                    "file_data": "A".repeat(64),
+                    "a": null, "b": null, "c": null, "d": null, "e": null, "f": null, "g": null
+                }}),
+                json!({"type": "file", "file": {
+                    "file_data": format!("B{}", "A".repeat(63)),
+                    "a": null, "b": null, "c": null, "d": null, "e": null, "f": null, "g": null
+                }}),
+            ),
+            (
+                json!({"type": "file", "file": {"pages": ["x".repeat(479)]}}),
+                json!({"type": "file", "file": {"pages": ["x".repeat(479), null]}}),
+            ),
+        ] {
+            let (one, two) = (routed(around(one)), routed(around(two)));
+            assert_eq!(one[..18], two[..18]);
+            assert_ne!(one[18..34], two[18..34], "{one} / {two}");
+        }
+
+        assert_eq!(
+            routed(around(
+                json!({"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}})
+            )),
+            routed(around(
+                json!({"file": {"filename": "a.pdf", "file_id": "file-1"}, "type": "file"})
+            )),
+        );
+        let (data, other) = ("QUJD".repeat(1024), "QUJE".repeat(1024));
+        assert_eq!(
+            routed(around(
+                json!({"type": "file", "file": {"file_data": data, "filename": "a.pdf"}})
+            )),
+            routed(around(
+                json!({"file": {"filename": "a.pdf", "file_data": data}, "type": "file"})
+            )),
+        );
+        assert_ne!(
+            routed(around(
+                json!({"type": "file", "file": {"file_data": data, "filename": "a.pdf"}})
+            )),
+            routed(around(
+                json!({"type": "file", "file": {"file_data": other, "filename": "a.pdf"}})
+            )),
+        );
+
+        // One request carries 32 markers at most: the 32nd image still parts two keys, the 33rd no
+        // longer does.
+        let images = |changed: usize| -> Vec<Value> {
+            (0..40)
+                .map(|at| image(&format!("https://example.com/{at}-{}.png", at == changed)))
+                .collect()
+        };
+        assert_ne!(routed(json!(images(31))), routed(json!(images(40))));
+        assert_eq!(routed(json!(images(32))), routed(json!(images(40))));
+        let mut longer = images(40);
+        longer.extend([text.clone(), image("https://example.com/next.png")]);
+        assert!(routed(json!(longer)).starts_with(&routed(json!(images(40)))));
+    }
+
+    /// The text for routing of a mixed request, piece by piece: an empty
+    /// text part joins nothing, a part that is no text gives nothing between
+    /// two texts, an assistant's reasoning follows its content and a function
+    /// message gives its content. The routing text is another text exactly
+    /// where a part of the request is no text.
+    #[test]
+    fn the_text_for_routing_joins_the_texts_of_a_mixed_request() {
+        let chat = |messages: Value| -> ChatCompletionRequest {
+            serde_json::from_value(json!({"model": "m", "messages": messages})).unwrap()
+        };
+        let image = json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}});
+        let history = |part: Value| {
+            chat(json!([
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": ""},
+                    {"type": "text", "text": "what does"},
+                    part,
+                    {"type": "text", "text": "it show"},
+                ]},
+                {"role": "assistant", "content": "a cat", "reasoning_content": "four legs"},
+                {"role": "function", "name": "lookup", "content": "tabby"},
+            ]))
+        };
+        let mixed = history(image.clone());
+        assert_eq!(
+            mixed.extract_text_for_routing(),
+            "be brief what does it show a cat four legs tabby"
+        );
+        let refused = history(json!({"type": "refusal", "refusal": "no"}));
+        assert_eq!(
+            refused.extract_text_for_routing(),
+            "be brief what does no it show a cat four legs tabby"
+        );
+        let replayed = chat(json!([
+            {"role": "user", "content": "what does it show"},
+            {"role": "assistant", "content": [{"type": "text", "text": "a cat"}, image]},
+        ]));
+        assert_eq!(
+            replayed.extract_text_for_routing(),
+            "what does it show a cat"
+        );
+
+        for (request, marked) in [(mixed, true), (refused, false), (replayed, true)] {
+            assert_eq!(
+                request.routing_text() != request.extract_text_for_routing(),
+                marked
+            );
+        }
     }
 }
 
@@ -2606,6 +2862,106 @@ mod tool_choice_tests {
             );
         }
     }
+
+    fn functions(count: usize) -> Value {
+        (0..count)
+            .map(|at| json!({"type": "function", "function": {"name": format!("f{at}"), "parameters": {"type": "object"}}}))
+            .collect()
+    }
+
+    /// The code an allowed list of 40 entries over 40 declared functions is
+    /// refused with: its entry at `missing` names no declared function and its
+    /// entry at `other` is no function tool (40 leaves either out).
+    fn long_list_verdict(missing: usize, other: usize) -> Option<String> {
+        let tools: Vec<Value> = (0..40)
+            .map(|at| match at {
+                _ if at == other => json!({"type": "mcp", "server_label": "docs"}),
+                _ if at == missing => json!({"type": "function", "name": "absent"}),
+                _ => json!({"type": "function", "name": format!("f{at}")}),
+            })
+            .collect();
+        verdict(
+            functions(40),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": tools}),
+        )
+    }
+
+    /// The declared names one check reads for an allowed list of `entries`
+    /// entries over as many declared functions.
+    fn names_read_for_a_list_of(entries: usize) -> u64 {
+        let listed: Vec<Value> = (0..entries)
+            .map(|at| json!({"type": "function", "name": format!("f{at}")}))
+            .collect();
+        let req = request(
+            functions(entries),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": listed}),
+        );
+        let choice = req.tool_choice.as_ref().expect("a tool choice");
+        let before = crate::responses::declared_names_read();
+        assert!(validate_tool_choice(&req, ProviderProfile::for_model(&req.model), choice).is_ok());
+        crate::responses::declared_names_read() - before
+    }
+
+    #[test]
+    fn a_long_allowed_list_reads_each_declared_tool_once() {
+        let read = names_read_for_a_list_of(64);
+        assert_eq!(
+            read, 64,
+            "{read} declared tools read for a list of 64 entries over 64 tools"
+        );
+    }
+
+    #[test]
+    fn a_list_of_thirty_six_entries_is_searched_and_one_of_thirty_seven_is_walked() {
+        // A search reads the declared names up to the one it looks for: 1 to 36.
+        assert_eq!(names_read_for_a_list_of(36), 666);
+        let read = names_read_for_a_list_of(37);
+        assert_eq!(
+            read, 37,
+            "{read} declared tools read for a list of 37 entries over 37 tools"
+        );
+    }
+
+    #[test]
+    fn a_long_allowed_list_names_its_first_entry_of_another_type() {
+        let tools: Vec<Value> = (0..40)
+            .map(|at| match at {
+                5 => json!({"type": "mcp", "server_label": "docs"}),
+                12 => json!({"type": "mcp", "server_label": "wiki"}),
+                _ => json!({"type": "function", "name": format!("f{at}")}),
+            })
+            .collect();
+        let req = request(
+            functions(40),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": tools}),
+        );
+        let choice = req.tool_choice.as_ref().expect("a tool choice");
+        let refused = validate_tool_choice(&req, ProviderProfile::for_model(&req.model), choice)
+            .expect_err("an entry that is no function tool");
+        let message = refused.message.as_deref().unwrap_or_default();
+        assert!(message.contains("got 'mcp:docs'"), "{message}");
+    }
+
+    #[test]
+    fn a_long_allowed_list_refuses_the_entry_a_search_refuses_first() {
+        assert_eq!(long_list_verdict(40, 40), None);
+        assert_eq!(
+            long_list_verdict(7, 40).as_deref(),
+            Some("tool_choice_tool_not_found")
+        );
+        assert_eq!(
+            long_list_verdict(3, 10).as_deref(),
+            Some("tool_choice_tool_not_found")
+        );
+        assert_eq!(
+            long_list_verdict(10, 3).as_deref(),
+            Some("tool_choice_invalid_tool_type")
+        );
+        assert_eq!(
+            long_list_verdict(40, 19).as_deref(),
+            Some("tool_choice_invalid_tool_type")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2671,7 +3027,6 @@ mod content_tests {
                 json!([5]),
                 "invalid type: integer `5`, expected a map, in `content[0]`",
             ),
-            // A value the client sent that holds ", in `" does not move the place.
             (
                 json!(["see, in `x"]),
                 "invalid type: string \"see, in `x\", expected a map, in `content[0]`",

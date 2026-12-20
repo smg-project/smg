@@ -1,0 +1,19 @@
+# Mock workers send no cache events, and the gateway holds no tokenizer
+# here, so a tree index is the gateway's own tree of the prompt texts it
+# sent to each worker.
+apiVersion: smg.policy/v1
+index:
+  mock-model: { kind: tree }
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      # No source: the default, merged, reads the record of the prefixes
+      # sent to every worker for a request hashed by its text.
+      # Weighed four times least-load, as the cache_aware preset weighs it.
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

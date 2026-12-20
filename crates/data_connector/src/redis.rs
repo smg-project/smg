@@ -1,6 +1,9 @@
-//! Redis storage implementation using RedisStore helper
-
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -16,14 +19,13 @@ use crate::{
     config::RedisConfig,
     context::current_extra_columns,
     core::{
-        make_item_id, ConditionalStore, Conversation, ConversationId, ConversationItem,
-        ConversationItemId, ConversationItemResult, ConversationItemStorage,
+        id_held_by_another_record, make_item_id, ConditionalStore, Conversation, ConversationId,
+        ConversationItem, ConversationItemId, ConversationItemResult, ConversationItemStorage,
         ConversationItemStorageError, ConversationMetadata, ConversationResult,
         ConversationStorage, ConversationStorageError, ListParams, NewConversation,
         NewConversationItem, ResponseId, ResponseResult, ResponseStorage, ResponseStorageError,
-        SortOrder, StoredResponse, TERMINAL_RESPONSE_STATUSES,
+        SortOrder, StoreContactError, StoredResponse, TERMINAL_RESPONSE_STATUSES,
     },
-    factory::StoreContactError,
     schema::SchemaConfig,
 };
 
@@ -39,14 +41,9 @@ impl RedisStore {
         schema.validate()?;
         let schema = Arc::new(schema);
 
-        // Each call as a whole is bounded by the `bounded` wrappers the
-        // factory installs. The pool and the client library bound their own
-        // steps (connecting, a response, waiting for a pooled connection,
-        // creating one, recycling one) at twice that bound: backstops that
-        // clean up after a call the wrapper has already answered, never the
-        // first to fire. Left to its defaults the library bounded a response
-        // at 500 ms and a connection at 1 s, which failed every call to a
-        // store a few hundred milliseconds away.
+        // The `bounded` wrappers bound each call; the pool and client bound their own steps at
+        // twice that as backstops, never first to fire. Library defaults (500 ms, 1 s) fail distant
+        // stores.
         let backstop = config.op_timeout().saturating_mul(2);
         let connection = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(backstop))
@@ -71,9 +68,6 @@ impl RedisStore {
         })
     }
 
-    /// The start-up contact: one connection and one round trip within
-    /// `bound`, so a store that refuses the connection, or accepts it and never
-    /// answers, is a verdict before the gateway serves.
     pub(crate) async fn contact(&self, bound: Duration) -> Result<(), StoreContactError> {
         let round_trip = async {
             let mut conn = self.pool.get().await.map_err(|e| e.to_string())?;
@@ -90,17 +84,11 @@ impl RedisStore {
         }
     }
 
-    /// The retention of a stored record and of the keys that go with it, in
-    /// seconds; `None` when records are kept for good.
+    /// In seconds; `None` when records are kept for good.
     fn retention_seconds(&self) -> Option<u64> {
         self.retention_days.map(|days| days * 24 * 60 * 60)
     }
 
-    /// Appends to `pipe` the expiry of an index key that lists records (a
-    /// conversation's items, a safety identifier's responses): the
-    /// retention, counted from this write, as the records' own. The index
-    /// lives as long as the newest record it lists could and then goes by
-    /// itself. Nothing when records are kept for good.
     fn expire_index(&self, pipe: &mut redis::Pipeline, key: &str) {
         if let Some(seconds) = self.retention_seconds() {
             pipe.expire(key, seconds as i64).ignore();
@@ -127,7 +115,6 @@ impl RedisConversationStorage {
         Self { store }
     }
 
-    /// A pooled connection, or this store's error for an unavailable pool.
     async fn conn(&self) -> Result<Connection, ConversationStorageError> {
         self.store
             .pool
@@ -149,8 +136,6 @@ impl RedisConversationStorage {
         parse_conversation_metadata(metadata).map_err(ConversationStorageError::StorageError)
     }
 
-    /// The tenant stored on a conversation's hash: `None` when the schema
-    /// skips the column or the record carries none.
     async fn read_tenant(
         &self,
         conn: &mut Connection,
@@ -202,7 +187,6 @@ impl ConversationStorage for RedisConversationStorage {
             }
         }
 
-        // Append extra columns from hooks or defaults
         let hook_extra = current_extra_columns().unwrap_or_default();
         for (name, val) in resolve_extra_column_values(s, &hook_extra) {
             if let Some(v) = val {
@@ -333,8 +317,6 @@ impl ConversationStorage for RedisConversationStorage {
 
         let mut conn = self.conn().await?;
 
-        // The pipeline answers one count per DEL (the conversation key, then
-        // its item index); the conversation existed if its key was deleted.
         let (deleted, _item_index_deleted): (usize, usize) = redis::pipe()
             .del(&key)
             .del(&items_key)
@@ -355,7 +337,6 @@ impl RedisConversationItemStorage {
         Self { store }
     }
 
-    /// A pooled connection, or this store's error for an unavailable pool.
     async fn conn(&self) -> Result<Connection, ConversationItemStorageError> {
         self.store
             .pool
@@ -378,9 +359,6 @@ impl RedisConversationItemStorage {
         }
     }
 
-    /// Parse a Redis hash map into a `ConversationItem`, returning errors for
-    /// corrupted data instead of silently substituting defaults.
-    /// Fields listed in `skip_columns` use defaults since they were not stored.
     fn build_item_from_map(
         &self,
         map: &HashMap<String, String>,
@@ -473,26 +451,305 @@ impl RedisConversationItemStorage {
     }
 }
 
-/// The sorted-set score of a conversation link: `added_at` in milliseconds, with the
-/// microseconds as the fraction. Links a microsecond apart keep their order (on whole
-/// milliseconds they tied, and Redis orders a tie by the member, the random item id); a
-/// whole-millisecond stamp scores as before, so links already stored keep their place.
+/// Behind a cursor asks 32 more (the cursor and links sharing its score); a sum past `isize::MAX`
+/// is asked as that value, since unchecked it overflows or wraps.
+fn index_count(limit: usize, behind_cursor: bool) -> isize {
+    let slack = if behind_cursor { 32 } else { 1 };
+    isize::try_from(limit.saturating_add(slack)).unwrap_or(isize::MAX)
+}
+
+const EXPIRED_STRIDE: usize = 32;
+
+struct Links {
+    ids: Vec<String>,
+    /// The index holds the cursor of the read.
+    behind_cursor: bool,
+    full: bool,
+}
+
+#[derive(Default)]
+struct Tied {
+    links: usize,
+    before: usize,
+}
+
+trait LinkReads {
+    fn newest_first(&self) -> bool;
+
+    fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> impl Future<Output = ConversationItemResult<Links>> + Send;
+
+    fn tied(&mut self, after: &str) -> impl Future<Output = ConversationItemResult<Tied>> + Send;
+
+    fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> impl Future<Output = ConversationItemResult<usize>> + Send;
+}
+
+fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) {
+    let Links {
+        mut ids,
+        behind_cursor,
+        full,
+    } = links;
+    let Some(cursor) = cursor.filter(|_| behind_cursor) else {
+        ids.truncate(count);
+        return (ids, full);
+    };
+    let at = ids.iter().position(|id| id == cursor);
+    let behind = at.map_or(ids.len(), |at| at + 1);
+    let more = full || at.is_none() || ids.len() - behind > count;
+    (ids.into_iter().skip(behind).take(count).collect(), more)
+}
+
+fn holds_none_behind(links: &Links, cursor: &str) -> bool {
+    links.behind_cursor
+        && links.full
+        && links
+            .ids
+            .iter()
+            .position(|id| id == cursor)
+            .is_none_or(|at| at + 1 == links.ids.len())
+}
+
+async fn read_on_to_cursor<R: LinkReads + Send>(
+    reads: &mut R,
+    links: Links,
+    cursor: &str,
+    count: usize,
+) -> ConversationItemResult<Links> {
+    if !holds_none_behind(&links, cursor) {
+        return Ok(links);
+    }
+    let tied = reads.tied(cursor).await?;
+    let step = links.ids.len().saturating_sub(1);
+    let place = tied
+        .before
+        .checked_rem(step)
+        .map_or(step, |past| (tied.before - past).max(step));
+    // As many links before the cursor as share its score, or more, means the cursor was written
+    // again behind the score read; where they fill a step or more, the read at `place` is skipped.
+    let past_the_links = tied.before >= tied.links && tied.links >= step;
+    if place > step && !past_the_links {
+        let on = reads.links(Some(cursor), count, place).await?;
+        if !holds_none_behind(&on, cursor) && on.ids.iter().any(|id| id == cursor) {
+            return Ok(on);
+        }
+    }
+    let mut skip = step;
+    while skip < tied.links {
+        let on = reads.links(Some(cursor), count, skip).await?;
+        if !holds_none_behind(&on, cursor) {
+            let holds_cursor = on.ids.iter().any(|id| id == cursor);
+            return Ok(if holds_cursor { on } else { links });
+        }
+        skip += on.ids.len().saturating_sub(1).max(1);
+    }
+    Ok(links)
+}
+
+/// The read answers whether the list ended: `true` only where the index holds no link behind the
+/// last link read and that link is the last row listed, or, with no link read, none behind the
+/// cursor.
+async fn list_walk<R: LinkReads + Send>(
+    reads: &mut R,
+    mut after: Option<String>,
+    limit: usize,
+) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
+    let mut items: Vec<ConversationItem> = Vec::new();
+    let mut count = limit;
+    let mut first = true;
+    let mut ended = false;
+    loop {
+        let mut links = reads.links(after.as_deref(), count, 0).await?;
+        if let Some(cursor) = after.as_deref() {
+            links = read_on_to_cursor(reads, links, cursor, count).await?;
+        }
+        if !first && !links.behind_cursor {
+            break;
+        }
+        let (mut ids, more) = cut(links, after.as_deref(), count);
+        ended = !more
+            && ids.is_empty()
+            && (first || after.as_ref() == items.last().map(|item| &item.id.0));
+        let mut listed_last = None;
+        if !first {
+            // A link written again between two batches is read twice: its row is listed once.
+            let listed: HashSet<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+            if ids.last().is_some_and(|id| listed.contains(id.as_str())) {
+                listed_last = ids.pop();
+            }
+            ids.retain(|id| !listed.contains(id.as_str()));
+        }
+        if ids.is_empty() {
+            break;
+        }
+        let live = reads.rows(&ids, &mut items, limit).await?;
+        ended = !more && listed_last.is_none() && items.last().map(|item| &item.id.0) == ids.last();
+        let owed = limit.saturating_sub(items.len());
+        let run_of_expired = !first && live == 0;
+        // Newest first, retention takes rows in link order, so a batch with a live row that ends in
+        // an expired one ends the read.
+        let expired_tail =
+            reads.newest_first() && live > 0 && items.last().map(|item| &item.id.0) != ids.last();
+        if owed == 0 || !more || run_of_expired || expired_tail {
+            break;
+        }
+        after = listed_last.or_else(|| ids.into_iter().next_back());
+        count = owed.max(EXPIRED_STRIDE);
+        first = false;
+    }
+    Ok((items, ended))
+}
+
+struct IndexReads<'a> {
+    storage: &'a RedisConversationItemStorage,
+    conn: Connection,
+    key: String,
+    order: SortOrder,
+}
+
+impl LinkReads for IndexReads<'_> {
+    fn newest_first(&self) -> bool {
+        self.order == SortOrder::Desc
+    }
+
+    async fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> ConversationItemResult<Links> {
+        let mut min = "-inf".to_string();
+        let mut max = "+inf".to_string();
+        let mut behind_cursor = false;
+
+        if let Some(after_id) = after {
+            let score: Option<f64> = self
+                .conn
+                .zscore(&self.key, after_id)
+                .await
+                .map_err(ConversationItemStorageError::from_redis)?;
+            if let Some(s) = score {
+                behind_cursor = true;
+                match self.order {
+                    SortOrder::Asc => min = s.to_string(),
+                    SortOrder::Desc => max = s.to_string(),
+                }
+            }
+        }
+
+        let fetch_limit = index_count(count, behind_cursor);
+        let offset = if behind_cursor {
+            isize::try_from(skip).unwrap_or(isize::MAX)
+        } else {
+            0
+        };
+
+        let ids: Vec<String> = match self.order {
+            SortOrder::Asc => self
+                .conn
+                .zrangebyscore_limit(&self.key, min, max, offset, fetch_limit)
+                .await
+                .map_err(ConversationItemStorageError::from_redis)?,
+            SortOrder::Desc => self
+                .conn
+                .zrevrangebyscore_limit(&self.key, max, min, offset, fetch_limit)
+                .await
+                .map_err(ConversationItemStorageError::from_redis)?,
+        };
+        let full = isize::try_from(ids.len()).is_ok_and(|n| n >= fetch_limit);
+
+        Ok(Links {
+            ids,
+            behind_cursor,
+            full,
+        })
+    }
+
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<Tied> {
+        let score: Option<f64> = self
+            .conn
+            .zscore(&self.key, after)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)?;
+        let Some(score) = score.map(|s| s.to_string()) else {
+            return Ok(Tied::default());
+        };
+        let open = format!("({score}");
+        let mut pipe = redis::pipe();
+        pipe.atomic().zcount(&self.key, &score, &score);
+        match self.order {
+            SortOrder::Asc => pipe
+                .zrank(&self.key, after)
+                .zcount(&self.key, "-inf", &open),
+            SortOrder::Desc => pipe
+                .zrevrank(&self.key, after)
+                .zcount(&self.key, &open, "+inf"),
+        };
+        let (links, rank, ahead): (usize, Option<usize>, usize) = pipe
+            .query_async(&mut self.conn)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)?;
+        let before = rank.map_or(0, |rank| rank.saturating_sub(ahead));
+        Ok(Tied { links, before })
+    }
+
+    async fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> ConversationItemResult<usize> {
+        let mut pipe = redis::pipe();
+        for iid in ids {
+            pipe.hgetall(self.storage.item_key(iid));
+        }
+
+        let results: Vec<HashMap<String, String>> = pipe
+            .query_async(&mut self.conn)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)?;
+
+        let mut live = 0;
+        items.reserve_exact(results.len().min(limit.saturating_sub(items.len())));
+        for (i, map) in results.into_iter().enumerate() {
+            if map.is_empty() {
+                continue;
+            }
+
+            live += 1;
+            if items.len() < limit {
+                items.push(self.storage.build_item_from_map(&map, &ids[i])?);
+            }
+        }
+
+        Ok(live)
+    }
+}
+
+/// Score is `added_at` in milliseconds with microseconds as the fraction; whole-millisecond stamps
+/// score as plain milliseconds, so links already stored keep their place.
 fn link_score(added_at: DateTime<Utc>) -> f64 {
     added_at.timestamp_micros() as f64 / 1000.0
 }
 
-/// The write of [`ConversationItemStorage::create_item`], one run on the
-/// server: the hash under `KEYS[1]` is written (its fields `ARGV[2..]`, in
-/// pairs; its expiry `ARGV[1]`, in seconds, when not empty) only when no key
-/// exists under the id, and an empty table is answered then; an existing
-/// hash is answered as it is (`HGETALL`) and left untouched, so a second
-/// create under an id is the stored item on this backend as on the others.
 const CREATE_ITEM_SCRIPT: &str = "
 if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('HGETALL', KEYS[1]) end
 for i = 2, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
 if ARGV[1] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return {}
 ";
+
+static CREATE_ITEM: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(CREATE_ITEM_SCRIPT));
 
 #[async_trait]
 impl ConversationItemStorage for RedisConversationItemStorage {
@@ -561,7 +818,6 @@ impl ConversationItemStorage for RedisConversationItemStorage {
             }
         }
 
-        // Append extra columns from hooks or defaults
         let hook_extra = current_extra_columns().unwrap_or_default();
         for (name, val) in resolve_extra_column_values(si, &hook_extra) {
             if let Some(v) = val {
@@ -569,17 +825,12 @@ impl ConversationItemStorage for RedisConversationItemStorage {
             }
         }
 
-        // One run on the server: the hash is written only when nothing is
-        // stored under the id, and an existing hash is answered as it is, so
-        // a second create under an id is the stored item here as on every
-        // backend (a plain HSET merged the new fields into the old hash).
         let retention = self
             .store
             .retention_seconds()
             .map(|seconds| seconds.to_string())
             .unwrap_or_default();
-        let script = redis::Script::new(CREATE_ITEM_SCRIPT);
-        let mut invocation = script.key(&key);
+        let mut invocation = CREATE_ITEM.key(&key);
         invocation.arg(retention);
         for (field, value) in &fields {
             invocation.arg(*field).arg(value);
@@ -607,7 +858,6 @@ impl ConversationItemStorage for RedisConversationItemStorage {
         let score = link_score(added_at);
 
         let mut conn = self.conn().await?;
-        // The link and the index's expiry in the one round trip.
         let mut pipe = redis::pipe();
         pipe.zadd(&key, iid, score).ignore();
         self.store.expire_index(&mut pipe, &key);
@@ -650,82 +900,26 @@ impl ConversationItemStorage for RedisConversationItemStorage {
         conversation_id: &ConversationId,
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>> {
+        let (items, _) = self.list_page(conversation_id, params).await?;
+        Ok(items)
+    }
+
+    async fn list_page(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
         let cid = conversation_id.0.as_str();
         let key = self.conv_items_key(cid);
-        let mut conn = self.conn().await?;
+        let conn = self.conn().await?;
 
-        let mut min = "-inf".to_string();
-        let mut max = "+inf".to_string();
-        let mut cursor_score: Option<f64> = None;
-        let mut cursor_id: Option<String> = None;
-
-        if let Some(after_id) = &params.after {
-            let score: Option<f64> = conn
-                .zscore(&key, after_id)
-                .await
-                .map_err(ConversationItemStorageError::from_redis)?;
-            if let Some(s) = score {
-                cursor_score = Some(s);
-                cursor_id = Some(after_id.clone());
-                match params.order {
-                    SortOrder::Asc => min = s.to_string(),
-                    SortOrder::Desc => max = s.to_string(),
-                }
-            }
-        }
-
-        let fetch_limit = if cursor_score.is_some() {
-            (params.limit + 32) as isize
-        } else {
-            params.limit as isize
+        let mut reads = IndexReads {
+            storage: self,
+            conn,
+            key,
+            order: params.order,
         };
-
-        let item_ids: Vec<String> = match params.order {
-            SortOrder::Asc => conn
-                .zrangebyscore_limit(&key, min, max, 0, fetch_limit)
-                .await
-                .map_err(ConversationItemStorageError::from_redis)?,
-            SortOrder::Desc => conn
-                .zrevrangebyscore_limit(&key, max, min, 0, fetch_limit)
-                .await
-                .map_err(ConversationItemStorageError::from_redis)?,
-        };
-
-        let item_ids: Vec<String> = if let (Some(_), Some(ref c_id)) = (cursor_score, &cursor_id) {
-            item_ids
-                .into_iter()
-                .skip_while(|id| id != c_id)
-                .skip(1)
-                .take(params.limit)
-                .collect()
-        } else {
-            item_ids.into_iter().take(params.limit).collect()
-        };
-
-        if item_ids.is_empty() {
-            return Ok(Vec::<ConversationItem>::new());
-        }
-
-        let mut pipe = redis::pipe();
-        for iid in &item_ids {
-            pipe.hgetall(self.item_key(iid));
-        }
-
-        let results: Vec<HashMap<String, String>> = pipe
-            .query_async(&mut conn)
-            .await
-            .map_err(ConversationItemStorageError::from_redis)?;
-
-        let mut items: Vec<ConversationItem> = Vec::with_capacity(results.len());
-        for (i, map) in results.into_iter().enumerate() {
-            if map.is_empty() {
-                continue;
-            }
-
-            items.push(self.build_item_from_map(&map, &item_ids[i])?);
-        }
-
-        Ok(items)
+        list_walk(&mut reads, params.after, params.limit).await
     }
 
     async fn get_item(
@@ -793,7 +987,6 @@ impl RedisResponseStorage {
         Self { store }
     }
 
-    /// A pooled connection, or this store's error for an unavailable pool.
     async fn conn(&self) -> Result<Connection, ResponseStorageError> {
         self.store
             .pool
@@ -809,10 +1002,6 @@ impl RedisResponseStorage {
         }
     }
 
-    /// `ARGV[1]` of [`store_if_open_script`]: the field holding the stored
-    /// object, or empty when the schema skips it. With no status to check
-    /// the script writes while the record exists, as the SQL stores' plain
-    /// update for the same schema does.
     fn object_field_arg(&self) -> &str {
         let sr = &self.store.schema.responses;
         if sr.is_skipped("raw_response") {
@@ -829,10 +1018,6 @@ impl RedisResponseStorage {
         }
     }
 
-    /// The key that points from an output item id at the response that
-    /// produced it: the lookup behind `item_reference` input items. Written
-    /// with the response (a hash cannot be searched by a field of its JSON
-    /// payload short of scanning every response) and removed with it.
     fn output_item_key(&self, item_id: &str) -> String {
         match &self.store.schema.owner {
             Some(owner) => format!("{owner}:output_item:{item_id}"),
@@ -840,8 +1025,6 @@ impl RedisResponseStorage {
         }
     }
 
-    /// The output-item keys pointing at the responses stored under `keys`,
-    /// read from each hash's `raw_response` (before the hashes go).
     async fn output_item_keys_of_many(
         &self,
         conn: &mut Connection,
@@ -871,9 +1054,6 @@ impl RedisResponseStorage {
         Ok(out)
     }
 
-    /// The fields of the response's hash, in the order they are written,
-    /// skipping the configured `skip_columns` and appending the extra
-    /// columns of hooks or defaults.
     fn hash_fields<'a>(
         &'a self,
         response: &'a StoredResponse,
@@ -926,60 +1106,54 @@ impl RedisResponseStorage {
         Ok(fields)
     }
 
-    /// The writes that go with a stored response besides its hash: one key
-    /// per output item id (with the response's retention) and the hash's
-    /// expiry.
-    fn index_writes(&self, pipe: &mut redis::Pipeline, key: &str, response: &StoredResponse) {
-        let sr = &self.store.schema.responses;
-        let response_id_str = response.id.0.as_str();
-        let retention = self.store.retention_seconds();
-        if !sr.is_skipped("raw_response") {
-            for item_id in output_item_ids(&response.raw_response) {
-                let item_key = self.output_item_key(item_id);
-                match retention {
-                    Some(seconds) => {
-                        pipe.set_ex(item_key, response_id_str, seconds);
-                    }
-                    None => {
-                        pipe.set(item_key, response_id_str);
-                    }
-                }
-            }
-        }
-        if let Some(seconds) = retention {
-            pipe.expire(key, seconds as i64);
-        }
-    }
-
-    /// One run of [`store_if_open_script`] on the hash under `key`, answered
-    /// with the script's verdict: the output-item keys of `raw_response` go
-    /// with the hash as the further keys, then the response id they point
-    /// at, the retention and the hash's `fields`.
-    async fn write_if_open(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one run of a store script: its keys and arguments, each named"
+    )]
+    async fn write_record(
         &self,
+        script: &redis::Script,
         conn: &mut Connection,
         key: &str,
         response_id: &str,
         raw_response: &Value,
         fields: &[(&str, String)],
+        writer: Option<Option<&str>>,
+        identifier: Option<(String, f64)>,
     ) -> ResponseResult<String> {
         let sr = &self.store.schema.responses;
-        let script = redis::Script::new(&store_if_open_script());
         let mut invocation = script.key(key);
         if !sr.is_skipped("raw_response") {
             for item_id in output_item_ids(raw_response) {
                 invocation.key(self.output_item_key(item_id));
             }
         }
+        if let Some((index, _)) = &identifier {
+            invocation.key(index);
+        }
         let retention = self
             .store
             .retention_seconds()
             .map(|seconds| seconds.to_string())
             .unwrap_or_default();
+        let tenant_field = match writer {
+            Some(_) if !sr.is_skipped("tenant") => sr.col("tenant"),
+            _ => "",
+        };
+        let writer = writer
+            .flatten()
+            .map(|tenant| format!("={tenant}"))
+            .unwrap_or_default();
         invocation
             .arg(self.object_field_arg())
+            .arg(tenant_field)
+            .arg(writer)
             .arg(response_id)
             .arg(retention);
+        match identifier {
+            Some((_, score)) => invocation.arg(score),
+            None => invocation.arg(""),
+        };
         for (field, value) in fields {
             invocation.arg(*field).arg(value);
         }
@@ -989,30 +1163,26 @@ impl RedisResponseStorage {
             .map_err(ResponseStorageError::from_redis)
     }
 
-    /// Appends to `pipe` the response's entry in the index of its safety
-    /// identifier, if it has one, and the index's expiry (the retention, as
-    /// the record's). Nothing when the schema skips the identifier.
     fn index_by_identifier(&self, pipe: &mut redis::Pipeline, response: &StoredResponse) {
-        let sr = &self.store.schema.responses;
-        if sr.is_skipped("safety_identifier") {
-            return;
-        }
-        if let Some(safety) = &response.safety_identifier {
-            let safety_key = self.safety_key(safety);
-            let score = response.created_at.timestamp_millis() as f64;
+        if let Some((safety_key, score)) = self.identifier_entry(response) {
             pipe.zadd(&safety_key, response.id.0.as_str(), score)
                 .ignore();
             self.store.expire_index(pipe, &safety_key);
         }
     }
 
-    /// Pushes the expiry of the identifier index forward with the record's,
-    /// after a write that moved the record's expiry without re-indexing it (a
-    /// status transition's object update): the identifier is read from the
-    /// hash, since the index key depends on it and cannot be declared to the
-    /// write's script up front. Nothing without a retention, under a schema
-    /// that skips the identifier, or for a record without one. The callers
-    /// treat an error as bookkeeping left undone, not as a failed write.
+    fn identifier_entry(&self, response: &StoredResponse) -> Option<(String, f64)> {
+        if self.store.schema.responses.is_skipped("safety_identifier") {
+            return None;
+        }
+        let safety = response.safety_identifier.as_deref()?;
+        Some((
+            self.safety_key(safety),
+            response.created_at.timestamp_millis() as f64,
+        ))
+    }
+
+    /// Callers treat an error as bookkeeping undone, not a failed write.
     async fn refresh_identifier_index(
         &self,
         conn: &mut Connection,
@@ -1037,8 +1207,6 @@ impl RedisResponseStorage {
         Ok(())
     }
 
-    /// Build a `StoredResponse` from the Redis hash map returned by `HGETALL`.
-    /// Fields listed in `skip_columns` use defaults since they were not stored.
     fn build_response_from_map(
         &self,
         map: HashMap<String, String>,
@@ -1125,13 +1293,13 @@ impl RedisResponseStorage {
         })
     }
 
-    /// The responses stored under `response_ids`, in that order, those the
-    /// caller's `tenant` may see; with them the ids whose hash is gone (the
-    /// retention took it), which belong in no index any more.
+    /// A response stored again under another identifier keeps its id in the first index until its
+    /// record is gone; such an id is no response of `identifier`.
     async fn visible_responses(
         &self,
         conn: &mut Connection,
         response_ids: &[String],
+        identifier: &str,
         tenant: Option<&str>,
     ) -> ResponseResult<(Vec<StoredResponse>, Vec<String>)> {
         if response_ids.is_empty() {
@@ -1154,11 +1322,51 @@ impl RedisResponseStorage {
                 continue;
             }
             let response = self.build_response_from_map(map, &response_ids[i])?;
-            if response.is_visible_to(tenant) {
+            if response.safety_identifier.as_deref() == Some(identifier)
+                && response.is_visible_to(tenant)
+            {
                 out.push(response);
             }
         }
         Ok((out, gone))
+    }
+
+    /// Ids leave the index only while their record is gone; a server error answer falls back to
+    /// plain `ZREM`, which removes them regardless. A failure without an answer is returned.
+    async fn take_out_gone<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        self.take_out_gone_by(conn, TAKE_OUT_GONE_SCRIPT, index, ids)
+            .await
+    }
+
+    async fn take_out_gone_by<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        script: &str,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        let script = redis::Script::new(script);
+        let mut invocation = script.key(index);
+        for id in ids {
+            invocation
+                .key(self.response_key(id.as_ref()))
+                .arg(id.as_ref());
+        }
+        let outcome: redis::RedisResult<()> = invocation.invoke_async(conn).await;
+        match outcome {
+            Err(answer) if server_answered(&answer) => {
+                let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+                conn.zrem::<_, _, ()>(index, ids)
+                    .await
+                    .map_err(ResponseStorageError::from_redis)
+            }
+            outcome => outcome.map_err(ResponseStorageError::from_redis),
+        }
     }
 }
 
@@ -1174,17 +1382,21 @@ impl ResponseStorage for RedisResponseStorage {
 
         let mut conn = self.conn().await?;
 
-        // The hash, the keys that go with it and the identifier's index
-        // entry in the one round trip.
-        let mut pipe = redis::pipe();
-        for (field, value) in &fields {
-            pipe.hset(&key, *field, value);
+        let outcome = self
+            .write_record(
+                &STORE,
+                &mut conn,
+                &key,
+                &response_id.0,
+                &response.raw_response,
+                &fields,
+                Some(response.tenant.as_deref()),
+                self.identifier_entry(&response),
+            )
+            .await?;
+        if outcome == "held" {
+            return Err(id_held_by_another_record());
         }
-        self.index_writes(&mut pipe, &key, &response);
-        self.index_by_identifier(&mut pipe, &response);
-        pipe.query_async::<()>(&mut conn)
-            .await
-            .map_err(ResponseStorageError::from_redis)?;
 
         Ok(response_id)
     }
@@ -1198,29 +1410,25 @@ impl ResponseStorage for RedisResponseStorage {
 
         let mut conn = self.conn().await?;
 
-        // The status check, the hash write, the output-item keys and the
-        // expiry run as one script: nothing closes the record between the
-        // check and the write, and the record is never stored without the
-        // keys that find it, whatever becomes of the connection afterwards.
+        // The status check and the write run as one script, so nothing closes the record between
+        // them and the record is never stored without the keys that find it.
         let outcome = self
-            .write_if_open(
+            .write_record(
+                &STORE_IF_OPEN,
                 &mut conn,
                 &key,
                 &response.id.0,
                 &response.raw_response,
                 &fields,
+                Some(response.tenant.as_deref()),
+                None,
             )
             .await?;
         match outcome.as_str() {
+            "held" => Err(id_held_by_another_record()),
             "stored" => {
-                // A repeat of the entry the record's first store made (the
-                // identifier does not change between the writes of one
-                // response) with the index's expiry afresh, as the script
-                // refreshed the record's. The script has committed the write
-                // by now: a failure here is bookkeeping, logged, and leaves
-                // the index with its earlier expiry, which the next write
-                // under the identifier moves on; the caller is told what was
-                // written.
+                // The write is committed: a failure here is logged and leaves the index with its
+                // earlier expiry until the next write under the identifier.
                 let mut pipe = redis::pipe();
                 self.index_by_identifier(&mut pipe, &response);
                 if !pipe.is_empty() {
@@ -1252,32 +1460,25 @@ impl ResponseStorage for RedisResponseStorage {
     ) -> ResponseResult<ConditionalStore> {
         let sr = &self.store.schema.responses;
         if sr.is_skipped("raw_response") {
-            // No object field: nothing a transition could move.
             return Ok(ConditionalStore::Stored);
         }
         let key = self.response_key(&id.0);
         let json_raw_response = serde_json::to_string(&raw_response)?;
         let mut conn = self.conn().await?;
-        // The same script as the full store, with the object's field alone;
-        // the output-item keys and the expiry follow the object in the same
-        // run.
         let outcome = self
-            .write_if_open(
+            .write_record(
+                &STORE_IF_OPEN,
                 &mut conn,
                 &key,
                 &id.0,
                 &raw_response,
                 &[(sr.col("raw_response"), json_raw_response)],
+                None,
+                None,
             )
             .await?;
         match outcome.as_str() {
             "stored" => {
-                // The script moved the record's expiry; the identifier's
-                // index follows, so the record is listed under it for as long
-                // as it exists. The write is committed by now: a failure of
-                // the refresh is logged and the caller is told what was
-                // written (the index keeps its earlier expiry, which the next
-                // write under the identifier moves on).
                 if let Err(e) = self.refresh_identifier_index(&mut conn, &key).await {
                     tracing::warn!(
                         response_id = %id.0,
@@ -1331,6 +1532,9 @@ impl ResponseStorage for RedisResponseStorage {
             .get(self.output_item_key(item_id))
             .await
             .map_err(ResponseStorageError::from_redis)?;
+        // `get_response` takes a pooled connection of its own: this one goes
+        // back first, so the lookup holds one connection at a time.
+        drop(conn);
         match response_id {
             Some(id) => self.get_response(&ResponseId(id)).await,
             None => Ok(None),
@@ -1344,36 +1548,33 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.response_key(id);
         let mut conn = self.conn().await?;
 
-        let output_item_keys = self
+        // Delete item keys together with the hash so a timeout or `take_out_gone`
+        // failure never leaves orphaned item keys behind a removed hash.
+        let mut keys = self
             .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
             .await?;
 
         if sr.is_skipped("safety_identifier") {
-            conn.del::<_, ()>(&key)
+            keys.push(key);
+            conn.del::<_, ()>(&keys)
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
         } else {
             let col_safety = sr.col("safety_identifier");
+            let mut pipe = redis::pipe();
+            pipe.atomic().hget(&key, col_safety);
+            keys.push(key);
 
-            let (safety, ()): (Option<String>, ()) = redis::pipe()
-                .atomic()
-                .hget(&key, col_safety)
-                .del(&key)
+            let (safety, ()): (Option<String>, ()) = pipe
+                .del(&keys)
                 .query_async(&mut conn)
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
 
             if let Some(s) = safety {
-                conn.zrem::<_, _, ()>(self.safety_key(&s), id)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
+                self.take_out_gone(&mut conn, &self.safety_key(&s), &[id])
+                    .await?;
             }
-        }
-
-        if !output_item_keys.is_empty() {
-            conn.del::<_, ()>(output_item_keys)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
         }
 
         Ok(())
@@ -1387,22 +1588,16 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.response_key(response_id.0.as_str());
         let mut conn = self.conn().await?;
 
-        // The record and the output-item keys pointing at it go together;
-        // the identifier index tolerates a member whose record is gone.
-        let mut keys = self
+        let item_keys = self
             .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
             .await?;
-        keys.push(key);
-        let seconds = i64::try_from(after.as_secs().max(1)).unwrap_or(i64::MAX);
-        let mut pipe = redis::pipe();
-        for key in &keys {
-            pipe.expire(key, seconds);
+        let millis = i64::try_from(after.as_millis().max(1)).unwrap_or(i64::MAX);
+        // Expire item keys before the record: any item failure leaves the record
+        // untouched so `delete_response` can still discover all item keys.
+        if !item_keys.is_empty() {
+            expire_keys_if_earlier(&mut conn, &item_keys, millis).await?;
         }
-        let _: () = pipe
-            .query_async(&mut conn)
-            .await
-            .map_err(ResponseStorageError::from_redis)?;
-        Ok(())
+        expire_keys_if_earlier(&mut conn, std::slice::from_ref(&key), millis).await
     }
 
     async fn list_identifier_responses(
@@ -1419,22 +1614,18 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.safety_key(identifier);
         let mut conn = self.conn().await?;
 
-        // The whole index, newest first: the tenant is a field of each
-        // record, so the limit applies after the records the caller may not
-        // see are dropped.
+        // The tenant and identifier are fields of each record, so the limit applies after records
+        // the caller may not see, or stored again under another identifier, are dropped.
         let response_ids: Vec<String> = conn
             .zrevrange(&key, 0, -1)
             .await
             .map_err(ResponseStorageError::from_redis)?;
 
         let (mut out, gone) = self
-            .visible_responses(&mut conn, &response_ids, tenant)
+            .visible_responses(&mut conn, &response_ids, identifier, tenant)
             .await?;
-        // The ids whose hash the retention took leave the index here.
         if !gone.is_empty() {
-            conn.zrem::<_, _, ()>(&key, &gone)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
+            self.take_out_gone(&mut conn, &key, &gone).await?;
         }
         if let Some(limit) = limit {
             out.truncate(limit);
@@ -1463,19 +1654,15 @@ impl ResponseStorage for RedisResponseStorage {
             return Ok(0);
         }
 
-        // Only the records the caller may see go; the others keep their
-        // place in the index; the ids whose hash is already gone leave it too.
         let (visible, gone) = self
-            .visible_responses(&mut conn, &response_ids, tenant)
+            .visible_responses(&mut conn, &response_ids, identifier, tenant)
             .await?;
+        if !gone.is_empty() {
+            self.take_out_gone(&mut conn, &key, &gone).await?;
+        }
         let visible_ids: Vec<String> = visible.into_iter().map(|response| response.id.0).collect();
         let count = visible_ids.len();
         if count == 0 {
-            if !gone.is_empty() {
-                conn.zrem::<_, _, ()>(&key, &gone)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
-            }
             return Ok(0);
         }
 
@@ -1492,10 +1679,7 @@ impl ResponseStorage for RedisResponseStorage {
         for item_key in &output_item_keys {
             pipe.del(item_key);
         }
-        // An index left empty goes with its last member.
-        let mut leaving = visible_ids;
-        leaving.extend(gone);
-        pipe.zrem(&key, &leaving);
+        pipe.zrem(&key, &visible_ids);
 
         pipe.query_async::<()>(&mut conn)
             .await
@@ -1505,30 +1689,108 @@ impl ResponseStorage for RedisResponseStorage {
     }
 }
 
-/// The script of [`ResponseStorage::store_response_if_open`]: `KEYS[1]` is
-/// the response's hash and `KEYS[2..]` the output-item keys that point at
-/// it; `ARGV[1]` the name of the field holding the stored object (empty when
-/// the schema skips it), `ARGV[2]` the response id (what each output-item
-/// key holds), `ARGV[3]` the retention in seconds (empty: none), `ARGV[4..]`
-/// the hash's fields and values. It writes only while the stored object's
-/// status is not terminal ([`TERMINAL_RESPONSE_STATUSES`]) and answers
-/// `stored`, `closed` or `missing`. A hash that exists without the object
-/// field, or without a status in it, counts as open, as a row whose object
-/// column is NULL does in the SQL stores; so does every existing hash under
-/// a schema that skips the field, where the SQL stores' update is plain.
-/// Only a hash that is gone is `missing`. The fields, the output-item keys
-/// and the hash's expiry are written in the one run: a record is never
-/// stored without the keys that find it, whatever becomes of the connection
-/// afterwards (a retry finds the record closed and writes nothing more, so
-/// the keys would never come).
+const TAKE_OUT_GONE_SCRIPT: &str = "
+for i = 1, #ARGV do if redis.call('EXISTS', KEYS[i + 1]) == 0 then redis.call('ZREM', KEYS[1], ARGV[i]) end end
+";
+
+fn server_answered(error: &redis::RedisError) -> bool {
+    use redis::ErrorKind;
+    matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
+}
+
+fn is_noscript(error: &redis::RedisError) -> bool {
+    error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
+}
+
+async fn expire_keys_if_earlier(
+    conn: &mut Connection,
+    keys: &[String],
+    millis: i64,
+) -> ResponseResult<()> {
+    let mut pipe = redis::pipe();
+    pipe.ignore_errors();
+    for key in keys {
+        pipe.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+    }
+    let results: Vec<redis::RedisResult<i64>> = pipe
+        .query_async(conn)
+        .await
+        .map_err(ResponseStorageError::from_redis)?;
+    let mut first_error = None;
+    let mut retry = redis::pipe();
+    retry.ignore_errors();
+    for (key, result) in keys.iter().zip(results) {
+        match result {
+            Ok(_) => {}
+            Err(e) if is_noscript(&e) => {
+                retry.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if !retry.is_empty() {
+        if let Err(e) = EXPIRE_IF_EARLIER.load_async(conn).await {
+            first_error.get_or_insert(e);
+        } else {
+            match retry
+                .query_async::<Vec<redis::RedisResult<i64>>>(conn)
+                .await
+            {
+                Ok(retried) => {
+                    for result in retried {
+                        if let Err(e) = result {
+                            first_error.get_or_insert(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        return Err(ResponseStorageError::from_redis(e));
+    }
+    Ok(())
+}
+
+static STORE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(&store_script(false)));
+
+static STORE_IF_OPEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(&store_if_open_script()));
+
+/// Monotonic single-key expiry (`KEYS[1]`, `ARGV[1]` = ms >= 1): sets a missing deadline (`-1`) or
+/// tightens a later one, leaving a gone key (`-2`), imminent (`0`), equal and earlier ones as-is.
+const EXPIRE_IF_EARLIER_SCRIPT: &str = "
+local pttl = redis.call('PTTL', KEYS[1])
+local ms = tonumber(ARGV[1])
+if pttl == -1 or (pttl > 0 and ms < pttl) then
+  return redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return 0
+";
+
+static EXPIRE_IF_EARLIER: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(EXPIRE_IF_EARLIER_SCRIPT));
+
 fn store_if_open_script() -> String {
-    let closed = TERMINAL_RESPONSE_STATUSES
-        .iter()
-        .map(|status| format!("status == '{status}'"))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    format!(
-        "
+    store_script(true)
+}
+
+/// KEYS[1] the hash, KEYS[2..] output-item keys then any identifier index; ARGV[1] object field,
+/// [2] tenant field, [3] `=`tenant, [4] id, [5] retention s, [6] entry score, [7..] fields.
+fn store_script(check_open: bool) -> String {
+    let open = if check_open {
+        let closed = TERMINAL_RESPONSE_STATUSES
+            .iter()
+            .map(|status| format!("status == '{status}'"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        format!(
+            "
 local raw = nil
 if ARGV[1] ~= '' then raw = redis.call('HGET', KEYS[1], ARGV[1]) end
 if not raw and redis.call('EXISTS', KEYS[1]) == 0 then return 'missing' end
@@ -1537,18 +1799,33 @@ if raw then
   local ok, doc = pcall(cjson.decode, raw)
   if ok and type(doc) == 'table' and type(doc['status']) == 'string' then status = doc['status'] end
 end
-if {closed} then return 'closed' end
-for i = 4, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
-for k = 2, #KEYS do
-  if ARGV[3] == '' then redis.call('SET', KEYS[k], ARGV[2]) else redis.call('SETEX', KEYS[k], ARGV[3], ARGV[2]) end
+if {closed} then return 'closed' end"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{open}
+if ARGV[2] ~= '' and redis.call('EXISTS', KEYS[1]) == 1 then
+  local held = redis.call('HGET', KEYS[1], ARGV[2])
+  if (held and ('=' .. held) or '') ~= ARGV[3] then return 'held' end
 end
-if ARGV[3] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[3]) end
+for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
+local items = #KEYS
+if ARGV[6] ~= '' then items = items - 1 end
+for k = 2, items do
+  if ARGV[5] == '' then redis.call('SET', KEYS[k], ARGV[4]) else redis.call('SETEX', KEYS[k], ARGV[5], ARGV[4]) end
+end
+if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[5]) end
+if ARGV[6] ~= '' then
+  redis.call('ZADD', KEYS[#KEYS], ARGV[6], ARGV[4])
+  if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[#KEYS], ARGV[5]) end
+end
 return 'stored'
 "
     )
 }
 
-/// The ids of the output items of a stored response (`raw_response.output[].id`).
 fn output_item_ids(raw_response: &Value) -> Vec<&str> {
     raw_response
         .get("output")
@@ -1563,148 +1840,5 @@ fn output_item_ids(raw_response: &Value) -> Vec<&str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn output_item_ids_reads_the_output_array_only() {
-        let raw = json!({
-            "id": "resp_1",
-            "output": [
-                {"type": "reasoning", "id": "rs_1"},
-                {"type": "message", "id": "msg_1"},
-                {"type": "message"}
-            ]
-        });
-        assert_eq!(output_item_ids(&raw), vec!["rs_1", "msg_1"]);
-        assert!(output_item_ids(&json!({"id": "resp_2"})).is_empty());
-        assert!(output_item_ids(&Value::Null).is_empty());
-    }
-
-    #[test]
-    fn link_scores_a_microsecond_apart_keep_their_order() {
-        let base = DateTime::from_timestamp_micros(1_700_000_000_123_456).unwrap();
-        let later = base + chrono::TimeDelta::microseconds(1);
-        assert!(link_score(base) < link_score(later));
-        assert!(link_score(later) < link_score(later + chrono::TimeDelta::microseconds(1)));
-    }
-
-    #[test]
-    fn link_score_of_a_whole_millisecond_is_its_millisecond_count() {
-        // The score links were stored with before, so stored and new links sort together.
-        let whole = DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
-        assert_eq!(
-            link_score(whole).to_bits(),
-            1_700_000_000_123.0_f64.to_bits()
-        );
-    }
-
-    #[test]
-    fn create_item_script_answers_an_existing_hash_and_writes_only_a_missing_one() {
-        let script = CREATE_ITEM_SCRIPT;
-        let answered = script
-            .find("if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('HGETALL', KEYS[1]) end")
-            .expect("an existing hash is answered as it is");
-        for write in [
-            "for i = 2, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end",
-            "if ARGV[1] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[1]) end",
-        ] {
-            let at = script
-                .find(write)
-                .unwrap_or_else(|| panic!("the script writes: {write}"));
-            assert!(
-                at > answered,
-                "written only past the existence check: {write}"
-            );
-        }
-        assert!(script.trim_end().ends_with("return {}"));
-    }
-
-    #[test]
-    fn store_if_open_script_writes_an_existing_hash_without_a_status_and_refuses_a_missing_one() {
-        let script = store_if_open_script();
-        // The object field is read only when the schema has one.
-        assert!(
-            script.contains("if ARGV[1] ~= '' then raw = redis.call('HGET', KEYS[1], ARGV[1]) end")
-        );
-        // Without it, or without the field in the hash, the hash itself
-        // decides between missing and open.
-        assert!(script.contains(
-            "if not raw and redis.call('EXISTS', KEYS[1]) == 0 then return 'missing' end"
-        ));
-        assert!(script.contains(
-            "if status == 'completed' or status == 'incomplete' or status == 'failed' or \
-             status == 'cancelled' then return 'closed' end"
-        ));
-        assert!(script.trim_end().ends_with("return 'stored'"));
-    }
-
-    #[test]
-    fn store_if_open_script_writes_the_output_item_keys_and_the_expiry_with_the_fields() {
-        let script = store_if_open_script();
-        let check = script.find("return 'closed'").expect("the status check");
-        // Everything a stored record carries is written in the one run, after
-        // the check: the fields, one key per output item under the retention
-        // (a plain SET without one), the hash's expiry.
-        for write in [
-            "for i = 4, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end",
-            "for k = 2, #KEYS do",
-            "if ARGV[3] == '' then redis.call('SET', KEYS[k], ARGV[2]) \
-             else redis.call('SETEX', KEYS[k], ARGV[3], ARGV[2]) end",
-            "if ARGV[3] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[3]) end",
-        ] {
-            let at = script
-                .find(write)
-                .unwrap_or_else(|| panic!("the script writes: {write}"));
-            assert!(at > check, "written after the status check: {write}");
-        }
-        assert!(script.trim_end().ends_with("return 'stored'"));
-    }
-
-    #[test]
-    fn the_object_field_argument_is_empty_when_the_schema_skips_the_column() {
-        let storage = |schema: Option<SchemaConfig>| {
-            RedisResponseStorage::new(
-                RedisStore::new(RedisConfig {
-                    url: "redis://127.0.0.1:1/0".to_string(),
-                    pool_max: 1,
-                    op_timeout_secs: 1,
-                    schema,
-                    retention_days: None,
-                })
-                .expect("a pool is built without a connection"),
-            )
-        };
-        assert_eq!(storage(None).object_field_arg(), "raw_response");
-        let mut mapped = SchemaConfig::default();
-        mapped
-            .responses
-            .columns
-            .insert("raw_response".to_string(), "payload".to_string());
-        assert_eq!(storage(Some(mapped)).object_field_arg(), "payload");
-        let mut skipped = SchemaConfig::default();
-        skipped
-            .responses
-            .skip_columns
-            .insert("raw_response".to_string());
-        assert_eq!(storage(Some(skipped)).object_field_arg(), "");
-    }
-
-    #[test]
-    fn the_retention_in_seconds_is_the_configured_days() {
-        let store = |retention_days: Option<u64>| {
-            RedisStore::new(RedisConfig {
-                url: "redis://127.0.0.1:1/0".to_string(),
-                pool_max: 1,
-                op_timeout_secs: 1,
-                schema: None,
-                retention_days,
-            })
-            .expect("a pool is built without a connection")
-        };
-        assert_eq!(store(Some(2)).retention_seconds(), Some(172_800));
-        assert_eq!(store(None).retention_seconds(), None);
-    }
-}
+#[path = "../tests/unit/redis/tests.rs"]
+mod tests;

@@ -1,0 +1,2 @@
+apiVersion: smg.policy/v2
+profiles: { main: { pick: round-robin } }

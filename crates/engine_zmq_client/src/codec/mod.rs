@@ -1,9 +1,6 @@
 // Adapted from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): protocol/mod.rs.
 
-//! Engine-agnostic wire primitives: msgpack (de)serialization, numpy dtype
-//! handling, and the zero-copy tensor aux-frame codec.
-
 use std::{
     any::type_name,
     fmt,
@@ -25,15 +22,11 @@ pub mod tensor;
 
 pub use frame_str::FrameStr;
 
-/// Dynamic msgpack value used for schema positions that are preserved but not
-/// yet strongly typed.
+/// Dynamic msgpack value for schema positions that are preserved but not strongly typed.
 pub type OpaqueValue = Value;
 
-/// Decode adapter for msgspec `array_like` structs. Upstream grows those
-/// structs by appending fields, so a newer engine sends a longer positional
-/// array than this client knows about — and `rmp-serde` rejects an array with
-/// unconsumed elements, which would fail the whole message. This wrapper
-/// consumes the elements `T` declares and discards the trailing remainder.
+/// Upstream appends fields, so a newer engine sends a longer positional array than `T` declares,
+/// which `rmp-serde` rejects; this consumes the declared elements and discards the rest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrailingTolerant<T>(pub T);
 
@@ -68,8 +61,8 @@ where
     }
 }
 
-/// Deserialize a sequence of `array_like` structs, tolerating trailing wire
-/// fields in each element. Use as `#[serde(deserialize_with = ...)]`.
+/// Deserialize a sequence of `array_like` structs, tolerating trailing wire fields in each
+/// element. Use as `#[serde(deserialize_with = ...)]`.
 pub fn deserialize_tolerant_seq<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -79,10 +72,8 @@ where
     Ok(items.into_iter().map(|item| item.0).collect())
 }
 
-/// Encode a Rust value into msgpack using named fields (map encoding for
-/// structs; positional arrays come from `serde_tuple`-derived types). The
-/// buffer grows from empty; a value whose size is known up front goes
-/// through [`encode_msgpack_with_capacity`].
+/// Encode a Rust value into msgpack using named fields (map encoding for structs; positional arrays
+/// come from `serde_tuple`-derived types).
 pub fn encode_msgpack<T>(value: &T) -> Result<Vec<u8>>
 where
     T: Serialize + fmt::Debug,
@@ -90,10 +81,8 @@ where
     encode_msgpack_with_capacity(value, 0)
 }
 
-/// [`encode_msgpack`] into a buffer of `capacity` bytes, reserved before the
-/// write: a value that fits costs one allocation, where a buffer grown from
-/// empty costs one per doubling and asks for a third more bytes than it
-/// keeps. A value past the capacity still encodes; its buffer grows as before.
+/// [`encode_msgpack`] into a buffer with `capacity` bytes reserved up front, so a value that fits
+/// costs one allocation.
 pub fn encode_msgpack_with_capacity<T>(value: &T, capacity: usize) -> Result<Vec<u8>>
 where
     T: Serialize + fmt::Debug,
@@ -112,15 +101,10 @@ where
     Ok(buffer.0)
 }
 
-/// The encoder's buffer: a `Vec<u8>` whose growth fails as an I/O error the
-/// encode reports instead of aborting the process. The same writer as the
-/// one `rmp_serde::to_vec_named` uses, which is private and starts from an
-/// empty vector, so a reserved buffer needs its own.
+/// A `Vec<u8>` whose growth failure is an I/O error the encode reports, not an abort.
 struct FallibleBuffer(Vec<u8>);
 
 impl Write for FallibleBuffer {
-    // Inlined as the encoder's own writer is: a message is written in many
-    // small pieces, and a call per piece shows in the instructions.
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.write_all(bytes)?;
@@ -141,32 +125,71 @@ impl Write for FallibleBuffer {
     }
 }
 
-/// Room for an add-request's fields beside its prompt token ids: the request
-/// id, the sampling parameters, the flags, a structured-output grammar or a
-/// trace context of ordinary size.
 const ADD_REQUEST_ROOM: usize = 1024;
 
-/// The buffer an add-request of `prompt_tokens` ids is encoded into in one
-/// write: msgpack spells a token id in at most five bytes (`uint32`), and the
-/// rest of the request fits `ADD_REQUEST_ROOM`. The frame bytes do not
-/// depend on it; a request past the bound grows its buffer as it used to.
+/// msgpack spells a token id in at most five bytes (`uint32`).
 pub fn add_request_capacity(prompt_tokens: usize) -> usize {
     prompt_tokens
         .saturating_mul(5)
         .saturating_add(ADD_REQUEST_ROOM)
 }
 
+const VALUE_FALLBACK_MAX_BYTES: usize = 512;
+
+const DECODE_ERROR_MAX_BYTES: usize = 4096;
+
+fn decode_error_message(error: impl fmt::Display, bytes: &[u8]) -> String {
+    let mut message = BoundedText::default();
+    // A write into a `BoundedText` never fails.
+    let _ = fmt::Write::write_fmt(
+        &mut message,
+        format_args!("{error}; value fallback: {}", decode_value_preview(bytes)),
+    );
+    message.finish()
+}
+
+#[derive(Default)]
+struct BoundedText {
+    text: String,
+    written: usize,
+}
+
+impl BoundedText {
+    fn finish(self) -> String {
+        if self.written > self.text.len() {
+            format!("{} <cut, {} bytes in all>", self.text, self.written)
+        } else {
+            self.text
+        }
+    }
+}
+
+impl fmt::Write for BoundedText {
+    fn write_str(&mut self, part: &str) -> fmt::Result {
+        if self.written == self.text.len() {
+            let mut end = part.len().min(DECODE_ERROR_MAX_BYTES - self.text.len());
+            while !part.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.text.push_str(&part[..end]);
+        }
+        self.written = self.written.saturating_add(part.len());
+        Ok(())
+    }
+}
+
 fn decode_value_preview(bytes: &[u8]) -> String {
+    if bytes.len() > VALUE_FALLBACK_MAX_BYTES {
+        return format!("<{} bytes, not rendered>", bytes.len());
+    }
     match decode_value(bytes) {
         Ok(value) => format!("{value}"),
         Err(error) => format!("<value decode failed: {error}>"),
     }
 }
 
-/// Decode a msgpack payload with a [`DeserializeSeed`]: a decoder that needs
-/// a fact known only at run time (the positions an engine declared for the
-/// optional columns of its output batch), with the diagnostics of
-/// [`decode_msgpack`].
+/// Decode a msgpack payload with a [`DeserializeSeed`], for a decoder that needs a fact known only
+/// at run time.
 pub fn decode_msgpack_seed<'de, S>(bytes: &'de [u8], seed: S) -> Result<S::Value>
 where
     S: DeserializeSeed<'de>,
@@ -175,19 +198,18 @@ where
     seed.deserialize(&mut deserializer)
         .map_err(|error| Error::Decode {
             target_type: type_name::<S::Value>(),
-            message: format!("{error}; value fallback: {}", decode_value_preview(bytes)),
+            message: decode_error_message(error, bytes),
         })
 }
 
-/// Decode a msgpack payload into a strongly typed value, attaching a dynamic
-/// value preview to decode failures for diagnostics.
+/// Decode a msgpack payload into a typed value; a failure carries a dynamic value preview.
 pub fn decode_msgpack<T>(bytes: &[u8]) -> Result<T>
 where
     T: for<'de> Deserialize<'de>,
 {
     rmp_serde::from_slice(bytes).map_err(|error| Error::Decode {
         target_type: type_name::<T>(),
-        message: format!("{error}; value fallback: {}", decode_value_preview(bytes)),
+        message: decode_error_message(error, bytes),
     })
 }
 
@@ -196,8 +218,6 @@ pub fn decode_value(bytes: &[u8]) -> Result<Value> {
     Ok(rmpv::decode::read_value(&mut Cursor::new(bytes))?)
 }
 
-/// The bytes of a hex pin captured from an engine's own encoder; spaces and
-/// line breaks between the digits are ignored (tests only).
 #[cfg(test)]
 pub(crate) fn hex(text: &str) -> Vec<u8> {
     let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -223,6 +243,50 @@ mod tests {
             rendered.contains("READY"),
             "missing value fallback: {rendered}"
         );
+    }
+
+    #[test]
+    fn the_value_fallback_names_a_long_payload_by_its_length() {
+        let mut payload = vec![0xdd];
+        payload.extend_from_slice(&(1u32 << 20).to_be_bytes());
+        payload.resize(payload.len() + (1 << 20), 0xc0);
+        let rendered = decode_msgpack::<u64>(&payload).unwrap_err().to_string();
+        assert!(
+            rendered.len() < 1024,
+            "the error text holds {} characters",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains(&format!("<{} bytes, not rendered>", payload.len())),
+            "missing payload length: {rendered}"
+        );
+    }
+
+    #[test]
+    fn the_whole_decode_error_text_is_cut_and_names_its_length() {
+        let refused = "a".repeat(1 << 20);
+        let payload = rmp_serde::to_vec(&refused).unwrap();
+        let texts = [
+            decode_msgpack::<Vec<u64>>(&payload)
+                .unwrap_err()
+                .to_string(),
+            decode_msgpack_seed(&payload, PhantomData::<Vec<u64>>)
+                .unwrap_err()
+                .to_string(),
+        ];
+        for rendered in texts {
+            assert!(
+                rendered.len() < 8 * 1024,
+                "the error text holds {} characters",
+                rendered.len()
+            );
+            let named: usize = rendered
+                .rsplit_once("<cut, ")
+                .and_then(|(_, tail)| tail.strip_suffix(" bytes in all>"))
+                .and_then(|length| length.parse().ok())
+                .unwrap_or_else(|| panic!("missing full length: {rendered}"));
+            assert!(named > refused.len(), "the full length reads {named}");
+        }
     }
 
     #[test]

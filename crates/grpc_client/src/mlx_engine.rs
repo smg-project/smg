@@ -1,7 +1,6 @@
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
-    sampling_params::SamplingParams as GenerateSamplingParams,
+    messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
 
 use crate::{
@@ -12,7 +11,6 @@ use crate::{
     BoxedTraceInjector,
 };
 
-// Include the generated protobuf code
 #[expect(
     clippy::allow_attributes,
     reason = "the generator decides which lints fire, so these allows cannot be expects"
@@ -22,17 +20,15 @@ pub mod proto {
     tonic::include_proto!("mlx.grpc.engine");
 }
 
-/// Streaming `generate()` response that auto-aborts on drop. Concrete
-/// alias for the generic `crate::AbortOnDropStream`.
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, MlxEngineClient>;
 
-/// gRPC client for MLX engine
+/// gRPC client for MLX engine.
 #[derive(Clone)]
 pub struct MlxEngineClient {
     client: proto::mlx_engine_client::MlxEngineClient<Channel>,
     trace_injector: BoxedTraceInjector,
-    /// The client's own channel, the one its generated stub rides.
     channel: Channel,
 }
 
@@ -51,25 +47,8 @@ impl MlxEngineClient {
 
     crate::impl_get_tokenizer!();
 
-    // ── Request builders ────────────────────────────────────────────────
-
-    // ── Unsupported feature validation ────────────────────────────────
-    //
-    // TODO(mlx): Gaps preventing feature parity with vLLM/SGLang:
-    //
-    // mlx-lm engine limitations:
-    //   - Constrained decoding (json_schema, regex, grammar, structural_tag)
-    //     — needs outlines/xgrammar integration in mlx-lm
-    //   - Parallel samples (n > 1) — mlx-lm server doesn't expose this
-    //   - response_format — same as constrained decoding
-    //
-    // Servicer limitations (fixable without mlx-lm changes):
-    //   - TODO(mlx): String stop sequences — mlx-lm supports this via
-    //     tokenizer.encode() → SequenceStateMachine. Fix by converting stop
-    //     strings to token IDs in the preparation stage (which already has the
-    //     Rust tokenizer) and passing them as stop_token_ids in the proto.
-    //
-    // Track upstream: https://github.com/ml-explore/mlx-lm
+    // TODO(mlx): convert stop strings to token IDs in the preparation stage and pass them as
+    // `stop_token_ids`.
 
     fn reject_constraint(constraint: Option<&(String, String)>) -> Result<(), String> {
         if let Some((kind, _)) = constraint {
@@ -114,9 +93,8 @@ impl MlxEngineClient {
         Ok(())
     }
 
-    // ── Public request builders ────────────────────────────────────────
-
-    /// Build a GenerateRequest from OpenAI ChatCompletionRequest
+    /// Build an MLX generate request from a chat completion request; an error when it asks for
+    /// what MLX does not support, such as `n`, stop strings, a tool constraint or response format.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -146,7 +124,6 @@ impl MlxEngineClient {
         ))
     }
 
-    /// Build a GenerateRequest from CompletionRequest (`/v1/completions`)
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -176,7 +153,8 @@ impl MlxEngineClient {
         ))
     }
 
-    /// Build a GenerateRequest from CreateMessageRequest (Anthropic Messages API)
+    /// Build an MLX generate request from an Anthropic Messages request; an error when it asks
+    /// for a tool constraint or stop sequences, which MLX does not support.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -202,7 +180,8 @@ impl MlxEngineClient {
         ))
     }
 
-    /// Build a basic GenerateRequest from the native GenerateRequest
+    /// Build an MLX generate request from a native generate request; an error when it asks for what
+    /// MLX does not support, such as `n`, stop strings or a constraint.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -234,33 +213,6 @@ impl MlxEngineClient {
         ))
     }
 
-    /// Build a GenerateRequest from ResponsesRequest (OpenAI Responses API)
-    #[expect(
-        clippy::unused_self,
-        reason = "method receiver kept for consistent public API across gRPC backends"
-    )]
-    pub fn build_generate_request_from_responses(
-        &self,
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        Self::reject_constraint(constraint.as_ref())?;
-        Self::reject_stop_strings(body.stop.as_ref().is_some_and(|s| !s.is_empty()))?;
-
-        let sampling_params = Self::build_sampling_params_from_responses(body);
-        Ok(Self::make_generate_request(
-            request_id,
-            processed_text,
-            token_ids,
-            sampling_params,
-            body.stream.unwrap_or(false),
-        ))
-    }
-
-    /// Shared helper to construct the proto GenerateRequest.
     fn make_generate_request(
         request_id: String,
         text: String,
@@ -280,8 +232,6 @@ impl MlxEngineClient {
             stream,
         }
     }
-
-    // ── Private sampling param builders ─────────────────────────────────
 
     #[expect(deprecated, reason = "seed is legacy but still forwarded to backends")]
     fn build_sampling_params_from_chat(request: &ChatCompletionRequest) -> proto::SamplingParams {
@@ -398,24 +348,6 @@ impl MlxEngineClient {
 
         sampling
     }
-
-    fn build_sampling_params_from_responses(request: &ResponsesRequest) -> proto::SamplingParams {
-        proto::SamplingParams {
-            temperature: request.temperature,
-            top_p: request.top_p.unwrap_or(1.0),
-            top_k: request.top_k.max(0) as u32,
-            min_p: request.min_p,
-            repetition_penalty: request.repetition_penalty,
-            frequency_penalty: request.frequency_penalty.unwrap_or(0.0),
-            presence_penalty: request.presence_penalty.unwrap_or(0.0),
-            logit_bias: Default::default(),
-            max_tokens: request.max_output_tokens,
-            stop_token_ids: vec![],
-            ignore_eos: false,
-            logprobs: request.top_logprobs.map(|v| v as i32),
-            seed: None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -437,8 +369,6 @@ mod tests {
         assert_eq!(plain(None), None);
     }
 
-    /// The engine seeds an unsigned word: a seed that fits and is not negative is itself, any
-    /// other seed arrives non-negative instead of being dropped (or, folded negative, refused).
     #[test]
     #[expect(deprecated, reason = "seed is legacy but still forwarded to backends")]
     fn legacy_seed_reaches_the_wire_non_negative() {
@@ -456,8 +386,6 @@ mod tests {
         assert_eq!(chat(None), None);
     }
 
-    /// A chat or completion request's `sampling_seed` reaches the wire non-negative, as on the
-    /// plain route, and wins over `seed` when a request sets both; `seed` alone still arrives.
     #[test]
     fn chat_and_completion_sampling_seed_reaches_the_engine_request() {
         let chat = |sampling_seed: Option<u64>, seed: Option<i64>| {

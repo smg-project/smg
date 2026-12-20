@@ -4,70 +4,79 @@ use std::{
 };
 
 use dashmap::DashSet;
+use llm_multimodal::MediaConnector;
 use llm_tokenizer::registry::TokenizerRegistry;
 use openai_protocol::profile::ProviderProfile;
-use parking_lot::Mutex;
-use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use reqwest::Client;
 use smg_data_connector::{
     create_storage, ConversationItemStorage, ConversationStorage, ResponseStorage,
     StorageFactoryConfig,
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
+use smg_grand_central::{
+    document::{operator::SpecFileWatch, AppliedSpec, IndexKind, LeftOut, PolicySpec},
+    engine::{CacheIndexes, InProcess, Members, WorkerData},
+    service::worker_follower::{LinkKeeper, PemFile, Tls},
+    stages::StageRegistry,
+};
 use smg_mcp::McpOrchestrator;
-use smg_policy_controller::{store::MemoryStore, Catalog};
+#[cfg(any(test, feature = "test-util"))]
+use smg_worker::load::state::LoadReceiver;
 use smg_worker::{
     connection::{
+        backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry},
         engine::EngineConnector,
         http_client::{
-            build_client, connect_timeout_secs_below, WorkerHttpClientCache,
+            build_client, connect_timeout_secs_below, pool_idle_timeout, WorkerHttpClientCache,
             DEFAULT_CONNECT_TIMEOUT_SECS,
         },
     },
     health::liveness,
+    inference_pool::InferencePoolKey,
     settings::RegistrationSettings,
     workflow::WorkflowHost,
 };
 use tokio::sync::broadcast::error::RecvError;
-use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, info};
 
 use crate::{
     admin::worker_service::WorkerService,
-    config::{ParserChoice, RouterConfig},
-    middleware::{AuthConfig, TokenBucket},
+    config::{validation::ConfigValidator, RouterConfig},
+    middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
-    policies::{kv_index::event_monitor::KvEventMonitor, PolicyRegistry},
-    policy_controller::{
-        self,
-        feed::Feed,
-        follower::{Follower, Settings},
-        host::Host,
-    },
+    policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
     rl_adapter,
     routers::{
         common::{
             openai_bridge::FormatRegistry,
             overload, pd_admission,
+            placement::NO_PLAN_BOUND_CODE,
             prefill_admission::PrefillAdmission,
             realtime::RealtimeRegistry,
             snapshot::{ModelWorkerSnapshot, WorkerMonitor, WorkerRegistry},
         },
         gateway::Gateway,
         grpc::{
-            backend_client::BackendConnector,
+            backend_client::{BackendConnector, Fronting},
             multimodal::MultimodalConfigRegistry,
-            regular::symphony::{check_names, named_table},
-            utils::{Names, ALIASES},
+            regular::symphony::{check_names, read_by_alias, ByAlias},
         },
     },
-    server::http_client_builder,
+    server::worker_client_builder,
     wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
     workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
 };
 
-/// Error type for AppContext builder
+fn left_out_line(left: &[LeftOut]) -> String {
+    let records: Vec<String> = left.iter().map(ToString::to_string).collect();
+    format!(
+        "the policy spec in force binds no plan for the requests that need these plans: {}. Each such request is answered 501 {NO_PLAN_BOUND_CODE}",
+        records.join("; ")
+    )
+}
+
+/// Why an `AppContext` could not be built: a required field unset or an invalid configuration.
 #[derive(Debug)]
 pub enum AppContextBuildError {
     MissingField(&'static str),
@@ -85,38 +94,95 @@ impl std::fmt::Display for AppContextBuildError {
 
 impl std::error::Error for AppContextBuildError {}
 
+pub(crate) struct ListFollower {
+    keeper: parking_lot::Mutex<Option<LinkKeeper>>,
+    /// CA roots only, no client identity; held here so `--secrets-auto-reload` rotates its CA
+    /// bundle alongside `AppContext::worker_client_cache`.
+    http_client_cache: Option<Arc<WorkerHttpClientCache>>,
+}
+
+impl ListFollower {
+    pub(crate) async fn stop(&self) {
+        let Some(keeper) = self.keeper.lock().take() else {
+            return;
+        };
+        keeper.stop().await;
+    }
+
+    /// A follower that left its controller answers no, as one that went with its context does: the
+    /// gateway is stopping.
+    pub(crate) fn has_first_snapshot(&self) -> bool {
+        let keeper = self.keeper.lock();
+        keeper.as_ref().is_some_and(LinkKeeper::has_first_snapshot)
+    }
+
+    pub(crate) fn http_client_cache(&self) -> Option<Arc<WorkerHttpClientCache>> {
+        self.http_client_cache.clone()
+    }
+}
+
+trait ErasedWorkflowEngines: Send + Sync {
+    fn engines(&self) -> &WorkflowEngines;
+    fn into_inner(self: Box<Self>) -> WorkflowEngines;
+}
+
+impl ErasedWorkflowEngines for WorkflowEngines {
+    fn engines(&self) -> &WorkflowEngines {
+        self
+    }
+
+    fn into_inner(self: Box<Self>) -> WorkflowEngines {
+        *self
+    }
+}
+
+/// Type-erased `OnceLock<WorkflowEngines>` that breaks the `AppContext -> WorkflowEngines ->
+/// WorkflowData -> AppContext` auto-trait cycle (`Send`/`Sync`).
+#[derive(Default)]
+pub struct WorkflowEnginesSlot(OnceLock<Box<dyn ErasedWorkflowEngines>>);
+
+impl WorkflowEnginesSlot {
+    pub const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub fn get(&self) -> Option<&WorkflowEngines> {
+        self.0.get().map(|v| v.engines())
+    }
+
+    pub fn set(&self, engines: WorkflowEngines) -> Result<(), WorkflowEngines> {
+        self.0
+            .set(Box::new(engines))
+            .map_err(ErasedWorkflowEngines::into_inner)
+    }
+}
+
+impl std::fmt::Debug for WorkflowEnginesSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowEnginesSlot")
+            .field("initialized", &self.0.get().is_some())
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppContext {
     pub client: Client,
     pub router_config: RouterConfig,
-    /// Every credential that authenticates as this gateway: the shared
-    /// `api_key` plus any per-tenant keys, derived once from `router_config`.
-    /// The serving auth layer and the `/v1/models` BYOK short-circuit both
-    /// read this set, so they cannot drift apart.
     pub gateway_auth: AuthConfig,
     pub rate_limiter: Option<Arc<TokenBucket>>,
     pub rate_limit_manager: Option<Arc<RateLimitManager>>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
-    /// The served models whose tokenizer load was skipped or failed for good:
-    /// written by the tokenizer registration (a worker's autoload, an
-    /// operator's request), read where a request finds no tokenizer for its
-    /// model.
     pub tokenizer_load_failures: Arc<TokenizerLoadFailures>,
-    /// The ids of the tokenizer entries a worker's registration loaded:
-    /// written by the registration workflow's loader under the registry's
-    /// per-name lock, before the entry is published (a reader that sees the
-    /// entry sees the record), read by the removal workflow's release step
-    /// and by the second look of a put-back or a worker's load, which take
-    /// no other entry (the startup entry and an operator's stay however
-    /// their models' workers come and go), and dropped with the entry on
-    /// every removal path, the operator's `DELETE /v1/tokenizers/{id}`
-    /// included: that ends the worker's ownership, and the model's next
-    /// registration loads afresh and records again.
+    /// Written under the registry's per-name lock before the entry is published, so a reader that
+    /// sees the entry sees the record.
     pub worker_loaded_tokenizers: Arc<DashSet<String>>,
     pub multimodal_config_registry: Arc<MultimodalConfigRegistry>,
-    pub reasoning_parser_factory: Option<ReasoningParserFactory>,
-    pub tool_parser_factory: Option<ToolParserFactory>,
+    pub(crate) media_connector: OnceLock<Arc<MediaConnector>>,
     pub worker_registry: Arc<WorkerRegistry>,
+    pub(crate) worker_follower: Option<Arc<ListFollower>>,
+    pub(crate) stated_name: Option<String>,
+    pub(crate) _spec_file_watch: Option<Arc<SpecFileWatch>>,
     engine_connector: Arc<dyn EngineConnector>,
     pub prefill_admission: Option<Arc<PrefillAdmission>>,
     pub policy_registry: Arc<PolicyRegistry>,
@@ -127,36 +193,38 @@ pub struct AppContext {
     pub worker_monitor: Option<Arc<WorkerMonitor>>,
     pub configured_reasoning_parser: Option<String>,
     pub configured_tool_parser: Option<String>,
+    pub(crate) by_alias: Arc<[ByAlias]>,
     pub worker_job_queue: Arc<OnceLock<Arc<JobQueue>>>,
-    pub workflow_engines: Arc<OnceLock<WorkflowEngines>>,
+    pub workflow_engines: Arc<WorkflowEnginesSlot>,
     pub mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
     pub mcp_format_registry: FormatRegistry,
     pub wasm_manager: Option<Arc<WasmModuleManager>>,
     pub worker_service: Arc<WorkerService>,
-    /// Worker-directed HTTP clients, shared across workers with the same
-    /// effective connection config.
     pub worker_client_cache: Arc<WorkerHttpClientCache>,
-    /// What the worker crate's registration steps read of the configuration.
+    pub pool_backend_tls: Arc<PoolBackendTlsRegistry>,
     pub registration_settings: RegistrationSettings,
     pub inflight_tracker: Arc<InFlightRequestTracker>,
     pub kv_event_monitor: Option<Arc<KvEventMonitor>>,
-    /// The policy controller's store, where the controller was picked to
-    /// decide for this process; `None` under the classic policies.
-    pub policy_store: Option<Arc<MemoryStore>>,
-    /// The worker watch, owned by the context until server teardown.
-    pub(crate) policy_follower: Option<Arc<Mutex<Option<Follower>>>>,
-    /// The policy controller's host. Routers ask it for placement wherever
-    /// the policy store is present.
-    pub(crate) policy_host: Option<Arc<Host>>,
-    /// The membership feed over [`Self::policy_store`], present wherever the store is.
-    pub(crate) policy_feed: Option<Feed>,
-    /// RL control plane state; `None` unless `router_config.rl.enabled`.
     pub rl: Option<Arc<smg_rl::RlState>>,
     pub realtime_registry: Arc<RealtimeRegistry>,
     /// Bind address for WebRTC UDP sockets (`None` = `0.0.0.0`, auto-detect).
     pub webrtc_bind_addr: Option<std::net::IpAddr>,
     /// STUN server for ICE candidate gathering. Defaults to `stun.l.google.com:19302`; `"none"` to disable.
     pub webrtc_stun_server: Option<String>,
+}
+
+impl AppContext {
+    pub(crate) fn current_client(&self) -> Arc<Client> {
+        self.worker_client_cache
+            .default_slot()
+            .map_or_else(|_| Arc::new(self.client.clone()), |slot| slot.client())
+    }
+
+    pub(crate) fn followed_worker_client_cache(&self) -> Option<Arc<WorkerHttpClientCache>> {
+        self.worker_follower
+            .as_ref()
+            .and_then(|follower| follower.http_client_cache())
+    }
 }
 
 impl std::fmt::Debug for AppContext {
@@ -189,29 +257,15 @@ fn start_prefill_admission_notifier(
     Ok(())
 }
 
-/// In-flight requests admitted per available core when
-/// `max_concurrent_requests` is unset.
 pub(crate) const DEFAULT_INFLIGHT_PER_CORE: usize = 1024;
 
-/// Floor of the derived in-flight bound, so a router with few cores still
-/// admits a fleet's worth of long-lived streams.
 pub(crate) const DEFAULT_INFLIGHT_FLOOR: usize = 4096;
 
-/// The in-flight bound used when `max_concurrent_requests` is unset (-1):
-/// 1024 per available core, at least 4096. Far above a healthy router's
-/// in-flight count (arrival rate x latency), and the point past which an
-/// overloaded router sheds instead of queueing without bound: every parked
-/// request holds its body and its encoding until it is served, so growth
-/// without a bound only ends at the memory limit.
 fn default_max_concurrent_requests() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     (cores * DEFAULT_INFLIGHT_PER_CORE).max(DEFAULT_INFLIGHT_FLOOR)
 }
 
-/// The admission bound `max_concurrent_requests` resolves to: none when
-/// admission control is off (0), the host-derived default when unset (-1),
-/// the value otherwise. The one place the sentinels are read, for the
-/// admission bucket and for the start-up checks that compare with it.
 pub(crate) fn effective_max_concurrent_requests(configured: i32) -> Option<usize> {
     match configured {
         0 => None,
@@ -222,13 +276,16 @@ pub(crate) fn effective_max_concurrent_requests(configured: i32) -> Option<usize
 
 pub struct AppContextBuilder {
     client: Option<Client>,
+    uses_custom_client: bool,
+    default_request_timeout_secs: Option<u64>,
     router_config: Option<RouterConfig>,
     rate_limiter: Option<Arc<TokenBucket>>,
     rate_limit_manager: Option<Arc<RateLimitManager>>,
     tokenizer_registry: Option<Arc<TokenizerRegistry>>,
-    reasoning_parser_factory: Option<ReasoningParserFactory>,
-    tool_parser_factory: Option<ToolParserFactory>,
     worker_registry: Option<Arc<WorkerRegistry>>,
+    worker_follower: Option<Arc<ListFollower>>,
+    stated_name: Option<String>,
+    spec_file_watch: Option<Arc<SpecFileWatch>>,
     engine_connector: Arc<dyn EngineConnector>,
     policy_registry: Option<Arc<PolicyRegistry>>,
     gateway: Option<Arc<Gateway>>,
@@ -237,24 +294,15 @@ pub struct AppContextBuilder {
     conversation_item_storage: Option<Arc<dyn ConversationItemStorage>>,
     worker_monitor: Option<Arc<WorkerMonitor>>,
     worker_job_queue: Option<Arc<OnceLock<Arc<JobQueue>>>>,
-    workflow_engines: Option<Arc<OnceLock<WorkflowEngines>>>,
+    workflow_engines: Option<Arc<WorkflowEnginesSlot>>,
     mcp_orchestrator: Option<Arc<OnceLock<Arc<McpOrchestrator>>>>,
     mcp_format_registry: Option<FormatRegistry>,
     wasm_manager: Option<Arc<WasmModuleManager>>,
     kv_event_monitor: Option<Arc<KvEventMonitor>>,
-    policy_store: Option<Arc<MemoryStore>>,
-    /// The membership feed, built with the policy store.
-    policy_feed: Option<Feed>,
-    /// The host over the feed's holder, built with the feed.
-    policy_host: Option<Arc<Host>>,
-    policy_follower: Option<Arc<Mutex<Option<Follower>>>>,
     webrtc_bind_addr: Option<std::net::IpAddr>,
     webrtc_stun_server: Option<String>,
 }
 
-/// The context hosts the worker crate's workflow steps: they read the
-/// registry, the worker clients, the registration's settings and the engine
-/// connector through this and nothing else of the gateway.
 impl WorkflowHost for AppContext {
     type Generation = ModelWorkerSnapshot;
     type RegistrationNotes = RegistrationNotes;
@@ -271,8 +319,24 @@ impl WorkflowHost for AppContext {
         &self.registration_settings
     }
 
+    fn discovers_zmq_ranks(&self) -> bool {
+        !self.follows_controller()
+    }
+
+    fn withholds_its_key_from_grpc(&self) -> bool {
+        true
+    }
+
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
         Arc::clone(&self.engine_connector)
+    }
+
+    fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+        self.pool_backend_tls.get(key)
+    }
+
+    fn pool_backend_tls_registry(&self) -> Option<Arc<PoolBackendTlsRegistry>> {
+        Some(Arc::clone(&self.pool_backend_tls))
     }
 }
 
@@ -281,17 +345,11 @@ impl AppContext {
         AppContextBuilder::new()
     }
 
-    /// Whether a policy controller supplies this gateway's workers: the
-    /// context was built under a controller's address and holds the
-    /// follower of its watch. The start asks it at each step such a
-    /// gateway leaves to the controller: the startup registration, the
-    /// health checks and the discovery.
     pub(crate) fn follows_controller(&self) -> bool {
-        self.policy_follower.is_some()
+        self.worker_follower.is_some()
     }
 
-    /// Create AppContext from config with all components initialized
-    /// This is the main entry point that replaces ~194 lines of initialization in server.rs
+    /// Create AppContext from config with all components initialized.
     pub fn from_config(
         router_config: RouterConfig,
         request_timeout_secs: u64,
@@ -313,8 +371,8 @@ impl AppContext {
         request_timeout_secs: u64,
         webrtc_bind_addr: Option<std::net::IpAddr>,
         webrtc_stun_server: Option<String>,
-        stages: Option<Catalog>,
         connector: Option<Arc<dyn EngineConnector>>,
+        policy_stages: Option<StageRegistry>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, String>> + Send>> {
         Box::pin(async move {
             Box::pin(AppContextBuilder::from_config_with_extensions(
@@ -322,8 +380,8 @@ impl AppContext {
                 request_timeout_secs,
                 webrtc_bind_addr,
                 webrtc_stun_server,
-                stages,
                 connector,
+                policy_stages,
             ))
             .await?
             .build()
@@ -332,8 +390,6 @@ impl AppContext {
     }
 }
 
-/// Whether a worker URL given in the configuration needs TLS. Discovered
-/// workers are not known yet when the shared client is built.
 fn has_https_worker(config: &RouterConfig) -> bool {
     use crate::config::RoutingMode;
 
@@ -366,6 +422,40 @@ fn has_https_worker(config: &RouterConfig) -> bool {
     }
 }
 
+fn shed_retry_after_secs(interval: Duration) -> u64 {
+    interval.as_secs() + u64::from(interval.subsec_nanos() != 0)
+}
+
+/// A controller keeps one session under a name, so two gateways stating one name end each other's
+/// session; port 0 gets a random name. 253 bytes is the controller's bound on a stated name.
+fn gateway_name(hostname: Option<String>, port: u16) -> String {
+    hostname
+        .filter(|host| !host.is_empty() && port != 0)
+        .map(|host| format!("{host}-{port}"))
+        .filter(|name| name.len() <= 253 && smg_grand_central::store::token(name))
+        .unwrap_or_else(|| format!("smg-{}", uuid::Uuid::now_v7()))
+}
+
+const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
+
+fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
+    let Some(path) = &config.grand_central_ca_cert_path else {
+        return Ok(None);
+    };
+    let root = PemFile::of(CONTROLLER_ROOT, path.clone());
+    root.check_as_root()
+        .map_err(|unusable| format!("Grand Central: {unusable}"))?;
+    Ok(Some(Tls::of(root, None)))
+}
+
+type SpecInForce = (PolicySpec, AppliedSpec);
+
+type SpecChecked = (
+    Option<SpecInForce>,
+    Option<StageRegistry>,
+    Option<SchedulerSettings>,
+);
+
 impl AppContextBuilder {
     pub fn new() -> Self {
         Self::new_with_connector(None)
@@ -374,14 +464,17 @@ impl AppContextBuilder {
     fn new_with_connector(connector: Option<Arc<dyn EngineConnector>>) -> Self {
         Self {
             client: None,
+            uses_custom_client: false,
+            default_request_timeout_secs: None,
             router_config: None,
             rate_limiter: None,
             rate_limit_manager: None,
             tokenizer_registry: None,
-            reasoning_parser_factory: None,
-            tool_parser_factory: None,
             worker_registry: None,
-            engine_connector: connector.unwrap_or_else(BackendConnector::shared),
+            worker_follower: None,
+            stated_name: None,
+            spec_file_watch: None,
+            engine_connector: connector.map_or_else(BackendConnector::shared, Fronting::around),
             policy_registry: None,
             gateway: None,
             response_storage: None,
@@ -394,10 +487,6 @@ impl AppContextBuilder {
             mcp_format_registry: None,
             wasm_manager: None,
             kv_event_monitor: None,
-            policy_store: None,
-            policy_feed: None,
-            policy_host: None,
-            policy_follower: None,
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
         }
@@ -405,6 +494,7 @@ impl AppContextBuilder {
 
     pub fn client(mut self, client: Client) -> Self {
         self.client = Some(client);
+        self.uses_custom_client = true;
         self
     }
 
@@ -418,20 +508,13 @@ impl AppContextBuilder {
         self
     }
 
-    /// Set an already-built tenant rate limiter directly, bypassing
-    /// `maybe_rate_limit_manager`'s config-loading. For callers (test
-    /// harnesses) that build `AppContext` piecemeal rather than through
-    /// `from_config` and so can't reach that private, config-driven setter.
+    /// Sets the tenant rate limiter to one the caller built, instead of one built from the
+    /// configuration.
     pub fn rate_limit_manager(mut self, rate_limit_manager: Option<Arc<RateLimitManager>>) -> Self {
         self.rate_limit_manager = rate_limit_manager;
         self
     }
 
-    /// Build the tenant rate limiter from config. `Ok(None)` (feature
-    /// disabled) is a valid, non-fatal outcome. `Err` (enabled but the
-    /// policy YAML failed to load/parse/validate) fails startup — an
-    /// operator who explicitly turned rate limiting on must not get a
-    /// gateway that silently runs unlimited.
     fn maybe_rate_limit_manager(mut self, config: &RouterConfig) -> Result<Self, String> {
         self.rate_limit_manager = RateLimitManager::from_config(config)?;
         Ok(self)
@@ -439,19 +522,6 @@ impl AppContextBuilder {
 
     pub fn tokenizer_registry(mut self, tokenizer_registry: Arc<TokenizerRegistry>) -> Self {
         self.tokenizer_registry = Some(tokenizer_registry);
-        self
-    }
-
-    pub fn reasoning_parser_factory(
-        mut self,
-        reasoning_parser_factory: Option<ReasoningParserFactory>,
-    ) -> Self {
-        self.reasoning_parser_factory = reasoning_parser_factory;
-        self
-    }
-
-    pub fn tool_parser_factory(mut self, tool_parser_factory: Option<ToolParserFactory>) -> Self {
-        self.tool_parser_factory = tool_parser_factory;
         self
     }
 
@@ -501,7 +571,7 @@ impl AppContextBuilder {
         self
     }
 
-    pub fn workflow_engines(mut self, workflow_engines: Arc<OnceLock<WorkflowEngines>>) -> Self {
+    pub fn workflow_engines(mut self, workflow_engines: Arc<WorkflowEnginesSlot>) -> Self {
         self.workflow_engines = Some(workflow_engines);
         self
     }
@@ -551,66 +621,34 @@ impl AppContextBuilder {
         // before that build (`from_config` and the test harness do).
         // This call covers a context assembled without such a constructor.
         liveness::configure_from(router_config.worker_liveness_budgets());
+        crate::rayon_pool::build().map_err(AppContextBuildError::InvalidConfig)?;
         let configured_reasoning_parser = router_config.reasoning_parser.clone();
         let configured_tool_parser = router_config.tool_call_parser.clone();
 
-        // The configured parser names are checked against the registries at startup: the
-        // legacy parsers', and Symphony's tables under `--parser symphony`
-        // (`regular::symphony::check_names`). A name whose factory is absent is not checked,
-        // as before.
-        let names = Names {
-            tool: configured_tool_parser.clone(),
-            reasoning: configured_reasoning_parser.clone(),
-        };
         if let Err(why) = check_names(
-            router_config.parser,
-            &names,
-            self.tool_parser_factory.as_ref(),
-            self.reasoning_parser_factory.as_ref(),
+            configured_tool_parser.as_deref(),
+            configured_reasoning_parser.as_deref(),
         ) {
-            let listed = |names: Option<Vec<String>>| names.unwrap_or_default().join(", ");
-            let legacy_tool_parsers =
-                listed(self.tool_parser_factory.as_ref().map(|f| f.list_parsers()));
-            let legacy_reasoning_parsers = listed(
-                self.reasoning_parser_factory
-                    .as_ref()
-                    .map(|f| f.list_parsers()),
-            );
             let symphony_tables: Vec<&str> = symphony::formats::Table::ALL
                 .iter()
                 .map(|table| table.name())
                 .collect();
-            // The other names a table answers to: the legacy names that read a table's format,
-            // and the names no other list has, a launcher's for a family whose table has no
-            // older parser and an engine's exact name for a table.
-            let symphony_aliases: Vec<&str> = ALIASES.iter().map(|(alias, _)| *alias).collect();
             tracing::error!(
-                tool_call_parser = ?names.tool,
-                reasoning_parser = ?names.reasoning,
-                legacy_tool_parsers = %legacy_tool_parsers,
-                legacy_reasoning_parsers = %legacy_reasoning_parsers,
+                tool_call_parser = ?configured_tool_parser,
+                reasoning_parser = ?configured_reasoning_parser,
                 symphony_tables = %symphony_tables.join(", "),
-                symphony_aliases = %symphony_aliases.join(", "),
-                "Unknown parser name"
+                reason = %why,
+                "Invalid parser configuration"
             );
             return Err(AppContextBuildError::InvalidConfig(why.into()));
         }
-        if router_config.parser == ParserChoice::Symphony
-            && names.tool.is_some()
-            && named_table(&names).is_none()
-        {
-            tracing::warn!(
-                tool_call_parser = ?names.tool,
-                reasoning_parser = ?names.reasoning,
-                "The configured tool-call parser name selects no Symphony table, so under \
-                 --parser symphony every model the registry does not know is read by the legacy \
-                 parsers (the registry's table reads the models it knows, a worker's own labels \
-                 aside); a table's name, a legacy name that reads a table's format (qwen, \
-                 qwen_xml, ...), a launcher's name for a family whose table has no older \
-                 parser (muse), or an engine's exact name for a table (llama4_pythonic), reads \
-                 those models with that table"
-            );
-        }
+        let by_alias = read_by_alias(
+            router_config
+                .model_aliases
+                .iter()
+                .map(|(alias, served)| (alias.as_str(), served.as_str())),
+        )
+        .into();
 
         let worker_registry = self
             .worker_registry
@@ -639,47 +677,69 @@ impl AppContextBuilder {
         {
             start_prefill_admission_notifier(&worker_registry, admission)?;
         }
-        // The hash rings are filled where a membership change is heard, off
-        // the request path. Where no runtime is entered nothing warms them,
-        // and the first reader of a generation fills its ring.
+        // Where no runtime is entered nothing warms the hash rings, and the first reader of a
+        // generation fills its ring.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             policy_registry.keep_rings_warm(&worker_registry, &runtime);
         }
 
-        // Create WorkerService from the already-built components
         let worker_service = Arc::new(WorkerService::new(
             worker_registry.clone(),
             worker_job_queue.clone(),
             router_config.clone(),
         ));
 
+        let client = self
+            .client
+            .ok_or(AppContextBuildError::MissingField("client"))?;
         let worker_client_cache = Arc::new(WorkerHttpClientCache::new(
             router_config.worker_http_client_settings(),
         ));
+        if self.uses_custom_client {
+            worker_client_cache.pin_default_client(Arc::new(client.clone()));
+        } else if let Some(timeout_secs) = self.default_request_timeout_secs {
+            if timeout_secs != router_config.request_timeout_secs {
+                worker_client_cache.set_default_request_timeout_secs(timeout_secs);
+            }
+        }
         let registration_settings = router_config.registration_settings();
         let gateway_auth = AuthConfig::with_tenant_keys(
             router_config.api_key.clone(),
             &router_config.tenant_api_keys,
         );
+        policy_registry
+            .callers()
+            .follow_serving_keys(gateway_auth.clone());
 
-        let rl = rl_adapter::build_rl_state(&worker_registry, &worker_client_cache, &router_config);
+        // Under a Grand Central controller, RL control calls use the CA-only follower cache so no
+        // gateway client certificate is presented to followed workers.
+        let rl_client_cache = self
+            .worker_follower
+            .as_ref()
+            .and_then(|follower| follower.http_client_cache())
+            .unwrap_or_else(|| Arc::clone(&worker_client_cache));
+        let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
+        let tokenizer_registry = self
+            .tokenizer_registry
+            .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?;
+        let multimodal_config_registry = Arc::new(
+            MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
+        );
         Ok(AppContext {
             gateway_auth,
-            client: self
-                .client
-                .ok_or(AppContextBuildError::MissingField("client"))?,
+            client,
             router_config,
             rate_limiter: self.rate_limiter,
             rate_limit_manager: self.rate_limit_manager,
-            tokenizer_registry: self
-                .tokenizer_registry
-                .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?,
-            multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            tokenizer_registry,
+            multimodal_config_registry,
+            media_connector: OnceLock::new(),
             tokenizer_load_failures: Arc::new(TokenizerLoadFailures::new()),
             worker_loaded_tokenizers: Arc::new(DashSet::new()),
-            reasoning_parser_factory: self.reasoning_parser_factory,
-            tool_parser_factory: self.tool_parser_factory,
             worker_registry,
+            worker_follower: self.worker_follower,
+            stated_name: self.stated_name,
+            _spec_file_watch: self.spec_file_watch,
             engine_connector: self.engine_connector,
             prefill_admission,
             policy_registry,
@@ -696,6 +756,7 @@ impl AppContextBuilder {
             worker_monitor: self.worker_monitor,
             configured_reasoning_parser,
             configured_tool_parser,
+            by_alias,
             worker_job_queue,
             workflow_engines: self
                 .workflow_engines
@@ -707,13 +768,10 @@ impl AppContextBuilder {
             wasm_manager: self.wasm_manager,
             worker_service,
             worker_client_cache,
+            pool_backend_tls: Arc::new(PoolBackendTlsRegistry::new()),
             registration_settings,
             inflight_tracker: InFlightRequestTracker::new(),
             kv_event_monitor: self.kv_event_monitor,
-            policy_store: self.policy_store,
-            policy_follower: self.policy_follower,
-            policy_host: self.policy_host,
-            policy_feed: self.policy_feed,
             rl,
             realtime_registry: Arc::new(RealtimeRegistry::new()),
             webrtc_bind_addr: self.webrtc_bind_addr,
@@ -721,8 +779,7 @@ impl AppContextBuilder {
         })
     }
 
-    /// Initialize AppContext from config - creates ALL components
-    /// This replaces ~194 lines of initialization logic from server.rs
+    /// A builder with every component made from `router_config`, ready for [`Self::build`].
     pub async fn from_config(
         router_config: RouterConfig,
         request_timeout_secs: u64,
@@ -745,11 +802,28 @@ impl AppContextBuilder {
         request_timeout_secs: u64,
         webrtc_bind_addr: Option<std::net::IpAddr>,
         webrtc_stun_server: Option<String>,
-        stages: Option<Catalog>,
         connector: Option<Arc<dyn EngineConnector>>,
+        policy_stages: Option<StageRegistry>,
     ) -> Result<Self, String> {
-        // A served model aliased under a vendor name keeps that vendor's
-        // contract profile after the alias is resolved into the served name.
+        // The policy document is checked first, before the stores, storage hooks and listeners, so
+        // a refused document ends the start in its own words.
+        let (policy, policy_stages, caps) = Self::spec_checked(&router_config, policy_stages)?;
+        ConfigValidator::validate_grand_central_address(&router_config)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
+        let under_controller = router_config.grand_central_address.is_some();
+        let supplied = router_config.policy_spec.is_some();
+        let (respec, pushed_stages) = match (policy.is_some(), under_controller) {
+            (true, false) if supplied => (
+                Some(Self::respec(&router_config, None, caps.clone())),
+                policy_stages,
+            ),
+            (true, false) => (
+                Some(Self::respec(&router_config, policy_stages, caps.clone())),
+                None,
+            ),
+            (_, true) => (None, policy_stages),
+            (false, false) => (None, None),
+        };
         ProviderProfile::register_model_aliases(
             router_config
                 .model_aliases
@@ -760,16 +834,15 @@ impl AppContextBuilder {
         // registry is built below (the first call wins; `build` keeps its
         // call for a context assembled without this constructor).
         liveness::configure_from(router_config.worker_liveness_budgets());
+        // Ahead of the first work on rayon's pool: the storage hook's compile.
+        crate::rayon_pool::build()?;
         Ok(Self::new_with_connector(connector)
             .with_client(&router_config, request_timeout_secs)?
             .maybe_rate_limiter(&router_config)
             .maybe_rate_limit_manager(&router_config)?
             .with_tokenizer_registry()
-            .with_reasoning_parser_factory()
-            .with_tool_parser_factory()
             .with_worker_registry()
             .with_policy_registry(&router_config)
-            .with_policy_controller(&router_config, stages)?
             .with_storage(&router_config)
             .await?
             .with_worker_monitor(&router_config)?
@@ -779,6 +852,8 @@ impl AppContextBuilder {
             .await?
             .with_wasm_manager(&router_config)
             .with_kv_event_monitor()
+            .with_engine(policy, respec, under_controller)?
+            .with_worker_follower(&router_config, pushed_stages, caps)?
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
             )
@@ -788,31 +863,15 @@ impl AppContextBuilder {
             .router_config(router_config))
     }
 
-    /// Create the shared HTTP client for upstream calls not addressed to a
-    /// registered worker (external providers, IGW model discovery, worker
-    /// classification). Worker-directed traffic uses each worker's own client
-    /// from [`WorkerHttpClientCache`].
-    ///
-    /// Uses the rustls TLS backend when TLS/mTLS is configured (client cert or
-    /// CA certs provided) for PKCS#8 key support; plain HTTP skips TLS setup.
-    /// A host without a native CA root store is tolerated unless TLS is
-    /// needed (see [`build_client`]).
     fn with_client(mut self, config: &RouterConfig, timeout_secs: u64) -> Result<Self, String> {
         let has_tls_config = config.client_identity.is_some() || !config.ca_certificates.is_empty();
-        // With a client identity, a CA bundle or an HTTPS worker URL, TLS is
-        // needed: a missing root store is then an error, not worked around.
         let tls_required = has_tls_config || has_https_worker(config);
 
-        // Idle pooled connections must expire before the backend server's
-        // keep-alive closes them (the engines' default: 5s), or checkout races
-        // the server's FIN and non-idempotent sends fail.
-        let pool_idle_timeout = match config.upstream_pool_idle_timeout_secs {
-            0 => None,
-            secs => Some(Duration::from_secs(secs)),
-        };
-        // mTLS client identity and CA certificates for verifying worker TLS
-        // (both loaded during config creation), parsed once: the builder
-        // closure runs again if the first build fails for want of a root store.
+        // Idle pooled connections must expire before the backend's keep-alive closes them (engines
+        // default to 5s), or checkout races the server's FIN.
+        let pool_idle_timeout = pool_idle_timeout(config.upstream_pool_idle_timeout_secs);
+        // Parsed once: the builder closure runs again if the first build fails for want of a root
+        // store.
         let identity = config
             .client_identity
             .as_deref()
@@ -839,22 +898,18 @@ impl AppContextBuilder {
         }
 
         let make_builder = || {
-            let mut client_builder = http_client_builder()
+            let mut client_builder = worker_client_builder()
                 .pool_idle_timeout(pool_idle_timeout)
                 .pool_max_idle_per_host(500)
                 .timeout(Duration::from_secs(timeout_secs))
-                // Below the request timeout, as the worker clients keep it
-                // (`smg_worker::connection::http_client::connect_timeout_secs_below`): a dark
-                // external host fails as a connect timeout, not as the
-                // request's own (except under a 1 s request timeout, where the
-                // two timers race).
+                // Kept below the request timeout so a dark host fails as a connect timeout; under a
+                // 1 s request timeout the two timers race.
                 .connect_timeout(Duration::from_secs(connect_timeout_secs_below(
                     DEFAULT_CONNECT_TIMEOUT_SECS,
                     timeout_secs,
                 )))
                 .tcp_nodelay(true)
                 .tcp_keepalive(Some(Duration::from_secs(30)));
-            // Force rustls backend when TLS is configured
             if has_tls_config {
                 client_builder = client_builder.use_rustls_tls();
             }
@@ -869,13 +924,10 @@ impl AppContextBuilder {
         let client = build_client(make_builder, tls_required, "HTTP client")?;
 
         self.client = Some(client);
+        self.default_request_timeout_secs = Some(timeout_secs);
         Ok(self)
     }
 
-    /// Create the admission bucket from config: an explicit
-    /// `max_concurrent_requests` is the cap, 0 disables admission control,
-    /// and the unset value (-1) takes the host-derived default so an
-    /// overloaded router sheds instead of queueing without bound.
     fn maybe_rate_limiter(mut self, config: &RouterConfig) -> Self {
         let capacity = match effective_max_concurrent_requests(config.max_concurrent_requests) {
             None => {
@@ -898,8 +950,7 @@ impl AppContextBuilder {
                 bound
             }
         };
-        // No refill unless explicitly configured: the cap bounds
-        // standing concurrency, not admission rate.
+        // No refill unless configured: the cap bounds standing concurrency, not admission rate.
         let rate_limit_tokens = config
             .rate_limit_tokens_per_second
             .filter(|&t| t > 0)
@@ -911,34 +962,11 @@ impl AppContextBuilder {
         self
     }
 
-    /// Create reasoning parser factory for gRPC mode or IGW mode
-    fn with_reasoning_parser_factory(mut self) -> Self {
-        // Initialize reasoning parser factory
-        self.reasoning_parser_factory = Some(ReasoningParserFactory::new());
-        self
-    }
-
-    /// Create tool parser factory for gRPC mode or IGW mode
-    fn with_tool_parser_factory(mut self) -> Self {
-        // Initialize tool parser factory
-        self.tool_parser_factory = Some(ToolParserFactory::new());
-        self
-    }
-
-    /// Create empty tokenizer registry
-    ///
-    /// Tokenizers are loaded via the tokenizer_registration workflow, which is triggered:
-    /// - At startup (if --tokenizer-path or --model-path is provided)
-    /// - When workers connect (registers under model_id)
-    /// - Via POST /v1/tokenizers API (registers under user-specified name)
-    ///
-    /// This unified approach ensures consistent behavior (caching, validation) across all paths.
     fn with_tokenizer_registry(mut self) -> Self {
         self.tokenizer_registry = Some(Arc::new(TokenizerRegistry::new()));
         self
     }
 
-    /// Create worker registry
     fn with_worker_registry(mut self) -> Self {
         self.worker_registry = Some(Arc::new(
             WorkerRegistry::new().with_engine_connector(Arc::clone(&self.engine_connector)),
@@ -946,47 +974,11 @@ impl AppContextBuilder {
         self
     }
 
-    /// Start the policy store with its membership feed and host and, under
-    /// a controller's address, the follower of that controller's workers.
-    /// A start the store refuses stops this one, by name.
-    fn with_policy_controller(
-        mut self,
-        config: &RouterConfig,
-        stages: Option<Catalog>,
-    ) -> Result<Self, String> {
-        self.policy_store =
-            policy_controller::start_with(config, stages).map_err(|refusal| refusal.to_string())?;
-        if let Some(store) = &self.policy_store {
-            let registry = self.worker_registry.as_ref().ok_or_else(|| {
-                "worker_registry must be set before the policy controller".to_string()
-            })?;
-            let controller = config
-                .policy_controller_address
-                .as_ref()
-                .map(|address| Settings::new(address.clone(), config));
-            let connector = Arc::clone(&self.engine_connector);
-            let (feed, follower) = policy_controller::feeds(store, registry, connector, controller);
-            let host = Host::new(Arc::clone(store), Arc::clone(&feed.objects));
-            self.policy_feed = Some(feed);
-            self.policy_host = Some(Arc::new(host));
-            self.policy_follower = follower.map(|follower| Arc::new(Mutex::new(Some(follower))));
-        }
-        Ok(self)
-    }
-
-    /// Create policy registry
     fn with_policy_registry(mut self, config: &RouterConfig) -> Self {
-        self.policy_registry = Some(Arc::new(
-            PolicyRegistry::with_override(
-                config.policy.clone(),
-                config.routing_key_override.clone(),
-            )
-            .with_pd_pairing_mode(config.pd_pairing_mode),
-        ));
+        self.policy_registry = Some(Arc::new(PolicyRegistry::of_config(config)));
         self
     }
 
-    /// Create all storage backends using the factory function
     async fn with_storage(mut self, config: &RouterConfig) -> Result<Self, String> {
         let hook: Option<Arc<dyn smg_data_connector::hooks::StorageHook>> =
             match &config.storage_hook_wasm_path {
@@ -1024,12 +1016,7 @@ impl AppContextBuilder {
         Ok(self)
     }
 
-    /// Create load monitor
     fn with_worker_monitor(mut self, config: &RouterConfig) -> Result<Self, String> {
-        if config.policy_controller_address.is_some() {
-            info!("Skipping worker load monitoring because --policy-controller-address is set");
-            return Ok(self);
-        }
         let policy_registry = self
             .policy_registry
             .as_ref()
@@ -1042,66 +1029,336 @@ impl AppContextBuilder {
             .clone();
         let interval = config.load_monitor_interval_secs;
         let (engine_metrics, conditional) = (config.engine_metrics, config.disable_load_monitoring);
-        // Where the controller was picked the collector says its facts to
-        // the feed's sink, which writes the store, and no classic policy
-        // reads a load. Else it keeps the classic sink, and its snapshot
-        // feeds every policy that consumes it; the monitor polls every group
-        // by default, conditionally under `--disable-load-monitoring`.
-        let monitor = match &self.policy_feed {
-            Some(feed) => Arc::new(WorkerMonitor::with_sink(
-                registry,
-                feed.load_sink(Duration::from_secs(interval.max(1))),
-                interval,
-                engine_metrics,
-                conditional,
-            )),
-            None => {
-                let monitor = Arc::new(WorkerMonitor::new(
-                    registry,
-                    Arc::clone(&policy_registry),
-                    interval,
-                    engine_metrics,
-                    conditional,
-                ));
-                policy_registry.set_load_receiver(Some(monitor.subscribe()));
-                monitor
-            }
-        };
-        // The overload shed advertises the poll interval as Retry-After — the
-        // veto cannot clear between polls.
-        overload::set_shed_retry_after_secs(config.load_monitor_interval_secs);
+        let monitor = WorkerMonitor::new(
+            registry,
+            Arc::clone(&policy_registry),
+            interval,
+            engine_metrics,
+            conditional,
+        );
+        let monitor = Arc::new(match config.load_monitor_interval_ms {
+            Some(millis) => monitor.with_interval(Duration::from_millis(millis)),
+            None => monitor,
+        });
+        policy_registry.set_load_receiver(Some(monitor.subscribe()));
+        // Retry-After uses the configured interval even when gRPC pushes load.
+        overload::set_shed_retry_after_secs(shed_retry_after_secs(config.load_monitor_interval()));
         if let Some(registry) = self.worker_registry.as_ref() {
-            registry.set_overload_shed(config.worker_overload_shed);
+            registry.set_overload_shed(config.shed_word_in_force());
         }
-        // PD dispatch waits here, not in the decode engine's queue, when the
-        // pair's running window is full.
-        pd_admission::set_pd_admission_wait_secs(config.pd_admission_wait_secs);
+        pd_admission::configure(config.pd_admission_wait_secs, config.disable_pd_admission);
         self.worker_monitor = Some(monitor);
         Ok(self)
     }
 
-    /// Create worker job queue OnceLock container
+    fn policy_in_force(
+        config: &RouterConfig,
+        stages: Option<&StageRegistry>,
+        caps: Option<&SchedulerSettings>,
+    ) -> Result<Option<(PolicySpec, AppliedSpec)>, String> {
+        if !config.grand_central {
+            return Ok(None);
+        }
+        ConfigValidator::validate_scheduler_beside_a_waiting_pair(config)
+            .and_then(|()| ConfigValidator::validate_prefill_admission_beside_a_spec(config))
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
+        if !config.engine_decides() {
+            info!(
+                "Grand Central on and placing no request: mode = {} places its requests by no routing policy",
+                config.mode_type()
+            );
+            return Ok(None);
+        }
+        let stock = config.stage_table(None);
+        let stages = stages.unwrap_or(&stock);
+        let document = config
+            .policy_document_in_force_over(stages, caps)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
+        let checked = config.hosted_policy(&document, stages);
+        let spec = checked.map_err(|refused| format!("Grand Central: {refused}"))?;
+        let mut entries = document.index.values();
+        if config.policy_spec.is_none() && entries.any(|entry| entry.kind == IndexKind::Hash) {
+            let block = spec.block_size().max(1);
+            let most = u32::try_from(spec.max_block_hashes()).unwrap_or(u32::MAX);
+            let past = spec.boundaries_past_hashes();
+            if !past.is_empty() {
+                let reach = u64::from(most) * u64::from(block);
+                tracing::warn!(
+                    "Grand Central: cache_index = hash: cache_boundaries {past:?} lie past the {reach} tokens a request is hashed to at the document's block size of {block} tokens, so cache_aware remembers no prefill-decode pair at them unless the model's workers report a larger block"
+                );
+            }
+        }
+        let left = config
+            .left_out(&document, stages)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
+        if !left.is_empty() {
+            tracing::warn!("Grand Central: {}", left_out_line(&left));
+        }
+        config
+            .supplied_shed_word()
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
+        for warning in config.overload_warnings(&document, &spec) {
+            tracing::warn!("Grand Central: {warning}");
+        }
+        Ok(Some((document, spec)))
+    }
+
+    pub(crate) fn spec_checked(
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+    ) -> Result<SpecChecked, String> {
+        let stages = stages.map(|own| config.stage_table(Some(own)));
+        let caps = config
+            .grand_central
+            .then(|| config.scheduler_caps())
+            .flatten();
+        let policy = Self::policy_in_force(config, stages.as_ref(), caps.as_ref())?;
+        Ok((policy, stages, caps))
+    }
+
+    fn with_engine(
+        self,
+        policy: Option<(PolicySpec, AppliedSpec)>,
+        respec: Option<crate::policies::Respec>,
+        pushed: bool,
+    ) -> Result<Self, String> {
+        let Some((document, spec)) = policy else {
+            return Ok(self);
+        };
+        let unset = |field: &str| format!("{field} must be set before Grand Central");
+        let policies = self
+            .policy_registry
+            .as_ref()
+            .ok_or_else(|| unset("policy_registry"))?;
+        let registry = self
+            .worker_registry
+            .as_ref()
+            .ok_or_else(|| unset("worker_registry"))?;
+        let monitor = self
+            .worker_monitor
+            .as_ref()
+            .ok_or_else(|| unset("worker_monitor"))?;
+        let cache_events = self
+            .kv_event_monitor
+            .as_ref()
+            .ok_or_else(|| unset("kv_event_monitor"))?;
+        let events = Some(cache_events);
+        let later = respec.is_some() || pushed;
+        let data = WorkerData::of(
+            Arc::clone(registry) as Arc<dyn Members>,
+            Some(monitor.subscribe()),
+            Self::engine_caches(&document, &spec, events, policies, registry, later),
+        );
+        Self::start_engine(spec, data, policies, registry, respec)?;
+        Ok(self)
+    }
+
+    fn respec(
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+        caps: Option<SchedulerSettings>,
+    ) -> crate::policies::Respec {
+        let config = config.clone();
+        let stages = stages.unwrap_or_else(|| config.stage_table(None));
+        Box::new(move |labels, generation| {
+            config.hosted_policy_with_caps(labels, generation, &stages, caps.as_ref())
+        })
+    }
+
+    fn engine_caches(
+        document: &PolicySpec,
+        spec: &AppliedSpec,
+        events: Option<&Arc<KvEventMonitor>>,
+        policies: &PolicyRegistry,
+        workers: &WorkerRegistry,
+        later: bool,
+    ) -> Option<Arc<dyn CacheIndexes>> {
+        if spec.needs().sent_prefixes {
+            policies.lend_trees(document, spec.block_size(), workers);
+        }
+        let caches = EngineCaches::of(events.cloned(), policies.lent_cell(), later)?;
+        Some(Arc::new(caches) as Arc<dyn CacheIndexes>)
+    }
+
+    fn start_engine(
+        spec: AppliedSpec,
+        data: WorkerData,
+        policies: &PolicyRegistry,
+        workers: &Arc<WorkerRegistry>,
+        respec: Option<crate::policies::Respec>,
+    ) -> Result<(), String> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
+            format!("Grand Central: the engine's task needs a Tokio runtime: {error}")
+        })?;
+        // One engine for the life of the process: its placements borrow it.
+        let (engine, task) = InProcess::start(spec, data);
+        // The engine's task holds nothing a shutdown waits for; it ends with the runtime.
+        runtime.spawn(task);
+        // The maker stands before the engine does: a registration finds
+        // both, or no engine and decides nothing.
+        if let Some(respec) = respec {
+            policies.set_respec(respec, Arc::clone(workers));
+        }
+        policies.set_engine(engine);
+        Ok(())
+    }
+
+    fn with_worker_follower(
+        mut self,
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+        caps: Option<SchedulerSettings>,
+    ) -> Result<Self, String> {
+        let Some(address) = &config.grand_central_address else {
+            return Ok(self.with_spec_watch(config, stages, caps));
+        };
+        {
+            use smg_grand_central::{
+                service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
+                worker_host::Objects,
+            };
+
+            let unset = |field: &str| format!("{field} must be set before the worker follower");
+            let registry = self
+                .worker_registry
+                .as_ref()
+                .ok_or_else(|| unset("worker_registry"))?;
+            let policies = self
+                .policy_registry
+                .as_ref()
+                .ok_or_else(|| unset("policy_registry"))?;
+            let followed_cache = Arc::new(WorkerHttpClientCache::new(
+                config.followed_worker_http_client_settings(),
+            ));
+            let objects = Objects::new(Arc::clone(registry))
+                .with_connector(Arc::clone(&self.engine_connector))
+                .with_model_aliases(config.model_aliases.clone())
+                .with_circuit_breaker(config.registration_settings().circuit_breaker)
+                .with_http_clients(Arc::clone(&followed_cache));
+            let objects = Arc::new(objects);
+            let tls = controller_tls(config)?;
+            let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
+            let dial = if tls.is_some() { ", under TLS" } else { "" };
+            info!(
+                "Grand Central: gateway {name} follows the workers of the controller at {address}{dial}"
+            );
+            self.stated_name = Some(name.clone());
+            let store = Arc::new(MemoryStore::new());
+            let engine = policies.engine().ok_or(
+                "Grand Central must be started before the reader of its controller's specs",
+            )?;
+            let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
+            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), || {});
+            let stages = stages.unwrap_or_else(|| config.stage_table(None));
+            let denied = config.denied_view_headers().map(str::to_owned);
+            keeper.link().say_breaker_vetoes();
+            policies.set_controller(keeper.under_controller(objects));
+            let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
+            keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
+                policies.put_pushed(engine, &workers, document, spec)
+            });
+            let follower = ListFollower {
+                keeper: parking_lot::Mutex::new(Some(keeper)),
+                http_client_cache: Some(followed_cache),
+            };
+            self.worker_follower = Some(Arc::new(follower));
+        }
+        Ok(self)
+    }
+
+    /// Routes derive their pair classes at startup, so changing `plans.pd-pair.pairing` requires a
+    /// restart.
+    fn with_spec_watch(
+        mut self,
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+        caps: Option<SchedulerSettings>,
+    ) -> Self {
+        let (Some(_), Some(path)) = (&config.policy_spec, &config.policy_spec_path) else {
+            return self;
+        };
+        let (policies, workers) = (self.policy_registry.clone(), self.worker_registry.clone());
+        let engine = policies.as_ref().and_then(|policies| policies.engine());
+        let (Some(engine), Some(policies), Some(workers)) = (engine, policies, workers) else {
+            return self;
+        };
+        let pairing = config.pd_pairing_in_force();
+        let mut edited = config.clone();
+        let check = move |document: PolicySpec| {
+            let asks =
+                document.explain.sample != 0 || document.issued_session_headers().next().is_some();
+            edited.policy_spec = Some(document);
+            let checked = Self::policy_in_force(&edited, stages.as_ref(), caps.as_ref())?;
+            if edited.pd_pairing_in_force() != pairing
+                || asks && !engine.keeps_sample() && !engine.issues_session_ids()
+            {
+                return Err("Grand Central: the edit turns `plans.pd-pair.pairing`, or turns on `explain.sample` or `issue_session_id` under a spec with neither: this gateway reads each at its start alone: restart it".to_owned());
+            }
+            Ok(checked)
+        };
+        let put = move |document, spec| policies.put_pushed(engine, &workers, document, spec);
+        let watch = SpecFileWatch::start(path.into(), engine, check, put);
+        self.spec_file_watch = Some(Arc::new(watch));
+        self
+    }
+
+    /// Starts Grand Central's engine for a context a test builds by hand, with the start's own two
+    /// steps and nothing added: `policy_in_force`, then `start_engine`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn start_engine_by_hand(
+        config: &RouterConfig,
+        stages: Option<&StageRegistry>,
+        policies: &PolicyRegistry,
+        registry: &Arc<WorkerRegistry>,
+        monitor: &WorkerMonitor,
+    ) -> Result<(), String> {
+        let caps = config.scheduler_caps();
+        if let Some((document, spec)) = Self::policy_in_force(config, stages, caps.as_ref())? {
+            let respec = stages.is_none().then(|| Self::respec(config, None, caps));
+            let later = respec.is_some();
+            let data = WorkerData::of(
+                Arc::clone(registry) as Arc<dyn Members>,
+                Some(monitor.subscribe()),
+                Self::engine_caches(&document, &spec, None, policies, registry, later),
+            );
+            Self::start_engine(spec, data, policies, registry, respec)?;
+        }
+        Ok(())
+    }
+
+    /// Starts Grand Central's engine for a bench, which has no context or load monitor:
+    /// `policy_in_force` over the stock stages, then `start_engine`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn start_engine_for_bench(
+        config: &RouterConfig,
+        policies: &PolicyRegistry,
+        registry: &Arc<WorkerRegistry>,
+        loads: Option<LoadReceiver>,
+    ) -> Result<(), String> {
+        let caps = config.scheduler_caps();
+        if let Some((document, spec)) = Self::policy_in_force(config, None, caps.as_ref())? {
+            let data = WorkerData::of(
+                Arc::clone(registry) as Arc<dyn Members>,
+                loads,
+                Self::engine_caches(&document, &spec, None, policies, registry, true),
+            );
+            let respec = Some(Self::respec(config, None, caps));
+            Self::start_engine(spec, data, policies, registry, respec)?;
+        }
+        Ok(())
+    }
+
     fn with_worker_job_queue(mut self) -> Self {
         self.worker_job_queue = Some(Arc::new(OnceLock::new()));
         self
     }
 
-    /// Create workflow engines OnceLock container
     fn with_workflow_engines(mut self) -> Self {
-        self.workflow_engines = Some(Arc::new(OnceLock::new()));
+        self.workflow_engines = Some(Arc::new(WorkflowEnginesSlot::new()));
         self
     }
 
-    /// Create and initialize the MCP orchestrator from the operator's MCP
-    /// config (`--mcp-config-path`), minus its server list.
-    ///
-    /// The servers are registered later via the InitializeMcpServers job, so
-    /// startup never waits on one. The pool limits, the global proxy, the
-    /// inventory settings and the approval policy have to be in place before
-    /// that: the orchestrator resolves each server's proxy against its global
-    /// proxy and builds its policy engine once, at construction.
     async fn with_mcp_orchestrator(mut self, router_config: &RouterConfig) -> Result<Self, String> {
-        // Create OnceLock container
         let mcp_orchestrator_lock = Arc::new(OnceLock::new());
 
         let config = mcp_bootstrap_config(router_config.mcp_config.as_ref());
@@ -1115,7 +1372,6 @@ impl AppContextBuilder {
             .await
             .map_err(|e| format!("Failed to initialize MCP orchestrator: {e}"))?;
 
-        // Store the initialized orchestrator in the OnceLock
         mcp_orchestrator_lock
             .set(Arc::new(orchestrator))
             .map_err(|_| "Failed to set MCP orchestrator in OnceLock".to_string())?;
@@ -1125,35 +1381,17 @@ impl AppContextBuilder {
         Ok(self)
     }
 
-    /// Create the KV event monitor: the streams of the gRPC workers.
-    ///
-    /// Every gateway has one, whatever its policies: a worker under a
-    /// cache-aware policy streams its KV events into the model's index, every
-    /// other gRPC worker streams its load records alone, so load-aware
-    /// routing prices a worker by a record at the engine's cadence rather
-    /// than by the last poll (`start_kv_stream` picks the kind per worker,
-    /// for a registration and for an update that rebuilt the worker alike;
-    /// HTTP and ZMQ workers are never subscribed). The monitor itself
-    /// is cheap (empty maps) and stays dormant until workers are added; a
-    /// model without an events subscription has no index and no index
-    /// gauges.
     fn with_kv_event_monitor(mut self) -> Self {
         let monitor = Arc::new(KvEventMonitor::new());
         debug!("Created KV event monitor for the workers' KV-event and load streams");
-        // The load records on the streams are polls of the worker.
         if let Some(worker_monitor) = &self.worker_monitor {
             monitor.set_load_sink(worker_monitor);
         }
-        // The add reads the registry before it stops or starts a stream: a
-        // worker the registry no longer holds under its URL gets none.
         if let Some(registry) = &self.worker_registry {
             monitor.set_worker_registry(registry);
         }
         monitor.start_stats_task();
 
-        // Inject monitor into PolicyRegistry — propagates to default_policy
-        // and any cache-aware policy created later from a worker's policy
-        // label.
         if let Some(ref registry) = self.policy_registry {
             registry.set_kv_event_monitor(Some(Arc::clone(&monitor)));
         }
@@ -1162,7 +1400,6 @@ impl AppContextBuilder {
         self
     }
 
-    /// Create wasm manager if enabled in config
     fn with_wasm_manager(mut self, config: &RouterConfig) -> Self {
         self.wasm_manager = if config.enable_wasm {
             Some(Arc::new(WasmModuleManager::new(
@@ -1181,11 +1418,6 @@ impl Default for AppContextBuilder {
     }
 }
 
-/// The orchestrator's startup configuration: the operator's MCP file with
-/// its server list removed (the `InitializeMcpServers` job registers those
-/// once the gateway is up), and the global proxy taken from the environment
-/// (`MCP_HTTP_PROXY`, `MCP_HTTPS_PROXY`, `MCP_NO_PROXY`, or their unprefixed
-/// forms) when the file sets none.
 fn mcp_bootstrap_config(file: Option<&smg_mcp::McpConfig>) -> smg_mcp::McpConfig {
     let mut config = file.cloned().unwrap_or_default();
     config.servers.clear();
@@ -1217,23 +1449,6 @@ mod tests {
         },
     };
 
-    #[tokio::test]
-    async fn a_context_without_a_controller_address_has_no_follower() {
-        for policy_controller in [false, true] {
-            let config = RouterConfig {
-                policy_controller,
-                ..Default::default()
-            };
-            let context = AppContext::from_config(config, 10, None, None)
-                .await
-                .unwrap();
-            assert!(context.policy_follower.is_none());
-            assert_eq!(context.policy_store.is_some(), policy_controller);
-            assert!(context.worker_monitor.is_some());
-        }
-    }
-    /// Loopback echo server; axum::serve accepts HTTP/1.1 and prior-knowledge
-    /// h2c on the same listener, mirroring a dual-protocol engine.
     async fn spawn_echo_server() -> String {
         let app = axum::Router::new().route("/probe", axum::routing::get(|| async { "ok" }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1250,9 +1465,6 @@ mod tests {
         format!("http://{addr}/probe")
     }
 
-    /// Child-process body of the root-store test below (see
-    /// `smg_worker::connection::http_client::no_root_store`); a no-op unless the case
-    /// variable is set.
     #[test]
     fn child_with_client_without_native_roots() {
         use smg_worker::connection::http_client::no_root_store;
@@ -1305,8 +1517,6 @@ mod tests {
             .expect("client set")
     }
 
-    /// `--upstream-http2` is a worker-client concern; the shared client keeps
-    /// negotiating normally (HTTP/1.1 on cleartext, ALPN on TLS).
     #[tokio::test]
     async fn shared_client_ignores_upstream_http2() {
         let url = spawn_echo_server().await;
@@ -1331,9 +1541,6 @@ mod tests {
         assert_eq!(resp.text().await.expect("body"), "ok");
     }
 
-    /// The admission bucket of a ten-request cap under
-    /// `rate_limit_tokens_per_second` hands out its ten tokens and refills
-    /// none over 150 ms; a returned token is handed out again.
     async fn ten_tokens_and_no_refill(rate_limit_tokens_per_second: Option<i32>) {
         let config = RouterConfig {
             max_concurrent_requests: 10,
@@ -1346,8 +1553,6 @@ mod tests {
             .expect("rate limiter should be enabled");
 
         assert!(bucket.try_acquire(10.0).is_ok());
-        // An earlier fallback refilled at max_concurrent_requests per second,
-        // which would restore a token during this wait.
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(bucket.try_acquire(1.0).is_err());
 
@@ -1360,9 +1565,6 @@ mod tests {
         ten_tokens_and_no_refill(None).await;
     }
 
-    /// With no explicit cap the admission bucket still exists, sized by the
-    /// host-derived default: the request past the bound is rejected instead
-    /// of queued without limit, and a completion frees a slot again.
     #[test]
     fn unset_concurrency_cap_gets_a_host_derived_bound() {
         let bucket = AppContextBuilder::new()
@@ -1411,8 +1613,6 @@ mod tests {
         }
     }
 
-    /// Whether `with_kv_event_monitor` creates the monitor under `policy`.
-    /// This run of the builder needs no storage or network.
     fn kv_monitor_created_for(policy: PolicyConfig) -> bool {
         let config = config_with_policy(policy);
         AppContextBuilder::new()
@@ -1422,9 +1622,6 @@ mod tests {
             .is_some()
     }
 
-    /// The load-snapshot feed must be wired whenever the worker monitor is
-    /// built — without a KV-event monitor in the chain — so HTTP-only
-    /// cache-aware deployments get waiting-prefill and KV-usage data.
     #[test]
     fn worker_monitor_wires_load_receiver_into_policies() {
         use crate::policies::as_cache_aware;
@@ -1465,79 +1662,40 @@ mod tests {
         assert!(cache_aware.has_load_receiver_for_test());
     }
 
-    /// Under the policy controller the monitor says its facts to the feed's
-    /// sink: a pushed record lands on the store's row, and no classic
-    /// policy is handed the monitor's load feed.
-    #[tokio::test]
-    async fn under_the_feed_the_collectors_sink_is_the_feeds() {
-        use smg_policy_controller::{
-            store::{HealthPolicy, LoadSink, Maker, WorkerFacts},
-            view::{Role, WireModes},
-            worker_host::{Expect, Wrote},
+    #[test]
+    fn the_worker_monitor_takes_its_interval_in_milliseconds_over_the_seconds() {
+        let built_with = |millis: Option<u64>| {
+            let config = RouterConfig {
+                load_monitor_interval_secs: 5,
+                load_monitor_interval_ms: millis,
+                ..config_with_policy(PolicyConfig::RoundRobin)
+            };
+            AppContextBuilder::new()
+                .with_client(&config, 5)
+                .expect("client builds")
+                .with_worker_registry()
+                .with_policy_registry(&config)
+                .with_worker_monitor(&config)
+                .expect("worker monitor builds")
+                .worker_monitor
+                .expect("the worker monitor")
+                .interval()
         };
-        use smg_worker::common_proto::EngineLoad;
-
-        use crate::policies::as_cache_aware;
-
-        const URL: &str = "http://worker:8000";
-        let config = RouterConfig {
-            policy_controller: true,
-            ..config_with_policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 30, 1000))
-        };
-        let builder = AppContextBuilder::new()
-            .with_client(&config, 5)
-            .expect("client builds")
-            .with_worker_registry()
-            .with_policy_registry(&config)
-            .with_policy_controller(&config, None)
-            .expect("the policy controller starts")
-            .with_worker_monitor(&config)
-            .expect("worker monitor builds");
-        let feed = builder.policy_feed.as_ref().expect("the store has a feed");
-        let store = builder.policy_store.as_ref().expect("the store started");
-        let monitor = builder.worker_monitor.as_ref().expect("the monitor");
-        let registry = builder.worker_registry.as_ref().expect("the registry");
-
-        let facts = WorkerFacts {
-            key: URL.to_owned(),
-            engine: URL.to_owned(),
-            role: Role::Single,
-            wire_modes: WireModes::HTTP,
-            models: vec!["model-a".to_owned()],
-            dp_size: 1,
-            health: HealthPolicy {
-                probes: false,
-                ..HealthPolicy::default()
-            },
-            ..WorkerFacts::default()
-        };
-        let Ok(Wrote::Registered(row)) =
-            feed.door
-                .found(&Maker::Control, Expect::Nothing, URL, &|_| facts.clone())
-        else {
-            panic!("the worker registers at the feed's door");
-        };
-        let worker = registry.get_by_url(URL).expect("the row's worker stands");
-        let record = EngineLoad {
-            waiting_requests: 6,
-            ..EngineLoad::default()
-        };
-        monitor.apply_pushed_load(&worker, 0, &record, std::time::Instant::now());
-        let sample = LoadSink::load(&**store, row, 0).expect("the row holds the pushed sample");
-        assert_eq!(sample.row.queued, 6);
-
-        let policy = builder
-            .policy_registry
-            .as_ref()
-            .expect("policy registry set")
-            .get_default_policy();
-        let cache_aware = as_cache_aware(policy.as_ref()).expect("default policy is cache-aware");
-        assert!(!cache_aware.has_load_receiver_for_test());
+        assert_eq!(built_with(Some(250)), Duration::from_millis(250));
+        assert_eq!(built_with(None), Duration::from_secs(5));
     }
 
-    /// Every policy gets the monitor: a cache-aware one for its indexes, any
-    /// other for the load stream of its gRPC workers, which the policies'
-    /// load feed reads in place of the poll.
+    #[test]
+    fn the_sheds_retry_after_raises_a_fraction_to_the_next_second() {
+        for (millis, seconds) in [(100, 1), (250, 1), (1_000, 1), (1_500, 2), (10_000, 10)] {
+            assert_eq!(
+                shed_retry_after_secs(Duration::from_millis(millis)),
+                seconds,
+                "{millis} ms"
+            );
+        }
+    }
+
     #[test]
     fn every_policy_creates_the_kv_event_monitor() {
         assert!(kv_monitor_created_for(PolicyConfig::Passthrough));
@@ -1550,9 +1708,6 @@ mod tests {
         )));
     }
 
-    /// The monitor reaches a cache-aware policy created later from a
-    /// worker's policy label under a non-cache-aware default: its model's
-    /// workers get the event-driven index rather than the approximate tree.
     #[test]
     fn a_cache_aware_policy_from_a_worker_label_gets_the_kv_event_monitor() {
         use crate::policies::as_cache_aware;
@@ -1572,9 +1727,6 @@ mod tests {
         assert!(cache_aware.kv_event_monitor_is_set_for_test());
     }
 
-    /// A dropped context lets its worker monitor go: the monitor holds the
-    /// policy registry, and nothing the context builds holds the monitor
-    /// back.
     #[tokio::test]
     async fn a_dropped_context_lets_its_worker_monitor_go() {
         let mut config = RouterConfig::builder()
@@ -1592,8 +1744,438 @@ mod tests {
         );
     }
 
-    /// A context built on a runtime starts the task that fills the hash
-    /// rings: the ring of a generation is filled with no request to read it.
+    #[tokio::test]
+    async fn the_start_lends_the_engine_the_token_trees_its_document_reads() {
+        use std::time::Instant;
+
+        use openai_protocol::worker::RuntimeType;
+
+        use crate::routers::common::{
+            placement::{select_single, PlacementInputs, Stated},
+            snapshot::{test_support::grpc_worker, RoutingPool},
+        };
+
+        let started = |policy: PolicyConfig| async {
+            let mut config = config_with_policy(policy);
+            config.grand_central = true;
+            config.health_check.disable_health_check = true;
+            let context = AppContext::from_config(config, 30, None, None).await;
+            context.expect("a context")
+        };
+        let plain = started(PolicyConfig::RoundRobin).await;
+        assert!(plain.policy_registry.engine().is_some());
+        assert!(plain.policy_registry.lent_trees().is_none());
+
+        let context = started(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096)).await;
+        let trees = context.policy_registry.lent_trees();
+        let trees = trees.expect("the start made the trees");
+        for at in 0..4 {
+            let url = format!("grpc://w{at}:9000");
+            let worker = grpc_worker(&url, "m", RuntimeType::Vllm, &[]);
+            context.worker_registry.register(worker).expect("a worker");
+        }
+        let turn = |said: &[u32]| {
+            let inputs = PlacementInputs {
+                tokens: Some(said),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &context.worker_registry,
+                &context.policy_registry,
+                "m",
+                RoutingPool::GrpcPipelineRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            placed.expect("a worker").into_worker().url().to_owned()
+        };
+        let mut said: Vec<u32> = (0..256).collect();
+        let first = turn(&said);
+        for next in 1..8_u32 {
+            said.extend(next * 1_000_000..next * 1_000_000 + 16);
+            assert_eq!(turn(&said), first, "turn {next}");
+        }
+        let tree = trees.token_tree("m");
+        let held: Vec<String> = tree.get_tenant_token_counts().into_keys().collect();
+        assert_eq!(held, [first.as_str()]);
+
+        let registry = &context.worker_registry;
+        registry.remove_by_url(&first).expect("the removal");
+        let bound = Instant::now() + Duration::from_secs(60);
+        while !tree.get_tenant_token_counts().is_empty() {
+            assert!(Instant::now() < bound, "the trees' task never purged");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let mut paged = PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096);
+        if let PolicyConfig::CacheAware { block_size, .. } = &mut paged {
+            *block_size = 8;
+        }
+        let supplied = config_with_policy(paged.clone()).policy_document();
+        let by_settings = started(paged).await.policy_registry.lent_trees();
+        let by_settings = by_settings.expect("the start made the trees");
+        assert_eq!(by_settings.token_tree("m").page_size(), 8);
+        let mut config = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(supplied.expect("the settings' document")),
+            ..RouterConfig::default()
+        };
+        config.health_check.disable_health_check = true;
+        let context = AppContext::from_config(config, 30, None, None).await;
+        let by_document = context.expect("a context").policy_registry.lent_trees();
+        let by_document = by_document.expect("the supplied document reads sent prefixes");
+        assert_eq!(by_document.token_tree("m").page_size(), 8);
+
+        let mut config = config_with_policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+        config.grand_central = true;
+        let policies = Arc::new(PolicyRegistry::of_config(&config));
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor =
+            WorkerMonitor::new(Arc::clone(&registry), Arc::clone(&policies), 1, false, true);
+        let by_hand =
+            AppContextBuilder::start_engine_by_hand(&config, None, &policies, &registry, &monitor);
+        by_hand.expect("the settings' own document");
+        assert!(policies.lent_trees().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_start_under_a_temperature_a_decay_or_an_accounting_time_places_requests() {
+        for setting in [
+            "selection_temperature",
+            "overlap_decay",
+            "selection_accounting_ttl_ms",
+        ] {
+            a_start_places_a_conversation(setting).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_start_under_the_uncached_credit_places_requests() {
+        a_start_places_a_conversation("balance_uncached_credit").await;
+    }
+
+    async fn a_start_places_a_conversation(setting: &str) {
+        use openai_protocol::worker::RuntimeType;
+
+        use crate::routers::common::{
+            placement::{select_single, PlacementInputs, Stated},
+            snapshot::{test_support::grpc_worker, RoutingPool},
+        };
+
+        let mut policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096);
+        if let PolicyConfig::CacheAware {
+            selection_temperature,
+            overlap_decay,
+            selection_accounting_ttl_ms,
+            balance_uncached_credit,
+            ..
+        } = &mut policy
+        {
+            match setting {
+                "selection_temperature" => *selection_temperature = 0.05,
+                "overlap_decay" => *overlap_decay = 0.5,
+                "balance_uncached_credit" => *balance_uncached_credit = true,
+                _ => *selection_accounting_ttl_ms = 200,
+            }
+        }
+        let mut config = config_with_policy(policy);
+        config.grand_central = true;
+        config.health_check.disable_health_check = true;
+        let context = AppContext::from_config(config, 30, None, None).await;
+        let context = context.expect("the gateway starts under the setting");
+        assert!(
+            context.policy_registry.engine().is_some(),
+            "the engine runs"
+        );
+        for at in 0..4 {
+            let url = format!("grpc://w{at}:9000");
+            let worker = grpc_worker(&url, "m", RuntimeType::Vllm, &[]);
+            context.worker_registry.register(worker).expect("a worker");
+        }
+        let turn = |said: &[u32]| {
+            let inputs = PlacementInputs {
+                tokens: Some(said),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &context.worker_registry,
+                &context.policy_registry,
+                "m",
+                RoutingPool::GrpcPipelineRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            placed.expect("a worker").into_worker().url().to_owned()
+        };
+        let mut said: Vec<u32> = (0..256).collect();
+        let first = turn(&said);
+        for next in 1..8_u32 {
+            said.extend(next * 1_000_000..next * 1_000_000 + 16);
+            assert_eq!(turn(&said), first, "turn {next}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_start_lends_the_engine_the_placement_map_a_hash_index_reads() {
+        a_start_reads_the_placement_map_it_lends(false).await;
+    }
+
+    #[tokio::test]
+    async fn the_start_under_the_uncached_credit_beside_a_hash_index_observes_no_match_ratio() {
+        a_start_reads_the_placement_map_it_lends(true).await;
+    }
+
+    async fn a_start_reads_the_placement_map_it_lends(credits: bool) {
+        use std::time::Instant;
+
+        use kv_index::{hash_token_head, live_holders_in};
+        use openai_protocol::worker::RuntimeType;
+
+        use crate::{
+            config::types::CacheIndexKind,
+            routers::common::{
+                placement::{select_single, PlacementInputs, Stated},
+                snapshot::{test_support::grpc_worker, RoutingPool},
+            },
+        };
+
+        let mut policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096);
+        if let PolicyConfig::CacheAware {
+            cache_index,
+            cache_boundaries,
+            balance_uncached_credit,
+            ..
+        } = &mut policy
+        {
+            *cache_index = CacheIndexKind::Hash;
+            *cache_boundaries = vec![64, 256];
+            *balance_uncached_credit = credits;
+        }
+        let mut config = config_with_policy(policy).unreported();
+        config.grand_central = true;
+        config.health_check.disable_health_check = true;
+        let context = AppContext::from_config(config, 30, None, None).await;
+        let context = context.expect("a context");
+        let owner = context.policy_registry.lent_trees();
+        let owner = owner.expect("the start made the owner of the map");
+        for at in 0..4 {
+            let url = format!("grpc://w{at}:9000");
+            let worker = grpc_worker(&url, "m", RuntimeType::Vllm, &[]);
+            context.worker_registry.register(worker).expect("a worker");
+        }
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let scrape = recorder.handle();
+        let turn = |said: &[u32]| {
+            let inputs = PlacementInputs {
+                tokens: Some(said),
+                ..PlacementInputs::default()
+            };
+            let placed = metrics::with_local_recorder(&recorder, || {
+                select_single(
+                    &context.worker_registry,
+                    &context.policy_registry,
+                    "m",
+                    RoutingPool::GrpcPipelineRegular,
+                    None,
+                    inputs,
+                    Stated::nothing,
+                )
+            });
+            placed.expect("a worker").into_worker().url().to_owned()
+        };
+        let mut said: Vec<u32> = (0..256).collect();
+        let first = turn(&said);
+        for next in 1..8_u32 {
+            said.extend(next * 1_000_000..next * 1_000_000 + 16);
+            assert_eq!(turn(&said), first, "turn {next}");
+        }
+        let mut other: Vec<u32> = (0..64).collect();
+        other.extend(9_000_000..9_000_400);
+        assert_eq!(turn(&other), first, "the head of 64 tokens");
+        let rendered = scrape.render();
+        let selections = rendered
+            .lines()
+            .filter(|line| line.starts_with("smg_worker_selection_total{"));
+        let counted: u64 = selections
+            .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+            .sum();
+        assert_eq!(counted, 9, "{rendered}");
+        let ratio = "smg_cache_aware_match_ratio";
+        assert!(
+            !rendered.lines().any(|line| line.starts_with(ratio)),
+            "{rendered}"
+        );
+
+        let map = owner.placement_map("m");
+        let hour = Duration::from_secs(3_600);
+        let holders = |prompt: &[u32], end: usize| {
+            let key = (end, hash_token_head(None::<[u32; 2]>, &prompt[..end]));
+            let names = |held: &[kv_index::PlacementHolder]| {
+                let names = held.iter().map(|holder| holder.worker_url.clone());
+                names.collect::<Vec<_>>()
+            };
+            live_holders_in(&map, key, Instant::now(), hour, names)
+        };
+        for (prompt, end) in [(&said, 64), (&said, 256), (&other, 256)] {
+            let held = holders(prompt, end);
+            assert_eq!(held, Some(vec![first.clone()]), "the head of {end}");
+        }
+        assert_eq!(map.len(), 3, "a key for each head written");
+
+        let registry = &context.worker_registry;
+        registry.remove_by_url(&first).expect("the removal");
+        let bound = Instant::now() + Duration::from_secs(60);
+        while !map.is_empty() {
+            assert!(Instant::now() < bound, "the map's task never purged");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_whose_index_holds_no_block_is_decided_in_the_lent_tree() {
+        use std::time::Instant;
+
+        use kv_index::{ContentHash, SequenceHash, StoredBlock};
+        use openai_protocol::worker::RuntimeType;
+
+        use crate::{
+            policies::kv_index::index_backend::{KvIndex, WorkerBlocks},
+            routers::common::{
+                placement::{select_single, PlacementInputs, Stated},
+                snapshot::{test_support::grpc_worker, RoutingPool},
+            },
+        };
+
+        let mut config = config_with_policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+        config.grand_central = true;
+        config.health_check.disable_health_check = true;
+        let context = AppContext::from_config(config, 30, None, None).await;
+        let context = context.expect("a context");
+        let trees = context.policy_registry.lent_trees();
+        let tree = trees.expect("the start made the trees").token_tree("m");
+        let monitor = context.kv_event_monitor.as_ref();
+        let index = Arc::new(KvIndex::chain());
+        monitor
+            .expect("the monitor")
+            .set_index("m", Arc::clone(&index));
+        for at in 0..4 {
+            let url = format!("grpc://w{at}:9000");
+            let worker = grpc_worker(&url, "m", RuntimeType::Vllm, &[]);
+            context.worker_registry.register(worker).expect("a worker");
+        }
+        let turn = |said: &[u32]| {
+            let inputs = PlacementInputs {
+                tokens: Some(said),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &context.worker_registry,
+                &context.policy_registry,
+                "m",
+                RoutingPool::GrpcPipelineRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            placed.expect("a worker").into_worker().url().to_owned()
+        };
+        let mut said: Vec<u32> = (0..256).collect();
+        let first = turn(&said);
+        for next in 1..8_u32 {
+            said.extend(next * 1_000_000..next * 1_000_000 + 16);
+            assert_eq!(turn(&said), first, "turn {next}");
+        }
+        let held: Vec<String> = tree.get_tenant_token_counts().into_keys().collect();
+        assert_eq!(held, [first.as_str()]);
+
+        let worker = index.intern_worker("grpc://w0:9000").expect("a number");
+        let block = StoredBlock {
+            seq_hash: SequenceHash(1),
+            content_hash: ContentHash(101),
+        };
+        let stored = index.apply_stored(worker, &[block], None, &mut WorkerBlocks::default());
+        stored.expect("a block stored");
+        let counted = || tree.get_tenant_token_counts().into_values().sum::<usize>();
+        let bound = Instant::now() + Duration::from_secs(60);
+        let mut prompt = 100_u32;
+        loop {
+            let before = counted();
+            prompt += 1;
+            let fresh: Vec<u32> = (prompt * 1_000_000..prompt * 1_000_000 + 64).collect();
+            turn(&fresh);
+            if counted() == before {
+                break;
+            }
+            assert!(Instant::now() < bound, "the list never left the tree");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_start_lends_the_engine_the_string_trees_a_request_of_text_reads() {
+        use std::{fmt::Write as _, time::Instant};
+
+        use kv_index::TenantId;
+        use openai_protocol::worker::RuntimeType;
+
+        use crate::routers::common::{
+            placement::{select_single, PlacementInputs, Stated},
+            snapshot::{test_support::grpc_worker, RoutingPool},
+        };
+
+        let mut config = config_with_policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+        config.grand_central = true;
+        config.health_check.disable_health_check = true;
+        let context = AppContext::from_config(config, 30, None, None).await;
+        let context = context.expect("a context");
+        let trees = context.policy_registry.lent_trees();
+        let trees = trees.expect("the start made the trees");
+        for at in 0..4 {
+            let url = format!("grpc://w{at}:9000");
+            let worker = grpc_worker(&url, "m", RuntimeType::Vllm, &[]);
+            context.worker_registry.register(worker).expect("a worker");
+        }
+        let turn = |said: &str| {
+            let inputs = PlacementInputs {
+                text: Some(said),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &context.worker_registry,
+                &context.policy_registry,
+                "m",
+                RoutingPool::GrpcPipelineRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            placed.expect("a worker").into_worker().url().to_owned()
+        };
+        let mut said: String = (0..16).map(|window| format!("{window:<64}")).collect();
+        let first = turn(&said);
+        for next in 1..8 {
+            let words = format!("turn {next}");
+            write!(said, "{words:<64}").expect("a string takes its words");
+            assert_eq!(turn(&said), first, "turn {next}");
+        }
+        let tree = trees.string_tree("m");
+        let found = tree.match_prefix_with_counts(&said);
+        assert_eq!(found.matched_char_count, said.chars().count());
+        assert_eq!(found.matched_tenants, [TenantId::from(first.as_str())]);
+        let tokens = trees.token_tree("m").get_tenant_token_counts();
+        assert!(tokens.is_empty(), "no token tree takes a prompt of text");
+
+        let registry = &context.worker_registry;
+        registry.remove_by_url(&first).expect("the removal");
+        let bound = Instant::now() + Duration::from_secs(60);
+        while !tree.get_tenant_char_count().is_empty() {
+            assert!(Instant::now() < bound, "the trees' task never purged");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     #[tokio::test]
     async fn a_context_built_on_a_runtime_fills_the_hash_rings_itself() {
         use openai_protocol::UNKNOWN_MODEL_ID;
@@ -1629,6 +2211,357 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    fn a_providers_gateway_with_the_option_on() -> RouterConfig {
+        let mut config = RouterConfig {
+            mode: crate::config::RoutingMode::OpenAI {
+                worker_urls: Vec::new(),
+            },
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        config.health_check.disable_health_check = true;
+        config
+    }
+
+    #[tokio::test]
+    async fn a_providers_gateway_starts_with_the_option_on_and_runs_no_engine() {
+        use crate::config::PdPairingMode;
+
+        let config = RouterConfig {
+            pd_pairing_mode: PdPairingMode::Strict,
+            ..a_providers_gateway_with_the_option_on()
+        };
+        let context = AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("the gateway starts");
+        let registry = &context.policy_registry;
+        assert!(registry.engine().is_none(), "no engine runs");
+        assert!(registry.keeps_classic_policies());
+        assert_eq!(registry.pd_pairing_mode(), PdPairingMode::Strict);
+    }
+
+    #[tokio::test]
+    async fn a_document_supplied_to_a_providers_gateway_is_refused_at_the_start() {
+        use smg_grand_central::document::PolicySpec;
+
+        let config = RouterConfig {
+            policy_spec: Some(PolicySpec::preset("round_robin").expect("a preset")),
+            ..a_providers_gateway_with_the_option_on()
+        };
+        let words = config
+            .policy_document()
+            .expect_err("the mode has no document")
+            .to_string();
+        assert!(words.contains("openai"), "{words}");
+
+        let refused = AppContext::from_config(config, 30, None, None)
+            .await
+            .expect_err("the start is refused");
+        assert_eq!(refused, format!("Grand Central: {words}"));
+    }
+
+    #[tokio::test]
+    async fn a_providers_mode_beside_other_routers_starts_the_engine() {
+        let config = RouterConfig {
+            enable_igw: true,
+            ..a_providers_gateway_with_the_option_on()
+        };
+        let regular = RouterConfig {
+            mode: RouterConfig::default().mode,
+            ..config.clone()
+        };
+        assert_eq!(
+            config.policy_document_in_force(),
+            regular.policy_document_in_force(),
+            "the regular document"
+        );
+
+        let context = AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("the gateway starts");
+        let registry = &context.policy_registry;
+        assert!(registry.engine().is_some(), "the engine runs");
+        assert!(!registry.keeps_classic_policies());
+    }
+
+    #[tokio::test]
+    async fn the_start_alone_says_once_that_the_option_moves_nothing() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        use crate::config::validation::ConfigValidator;
+
+        const LINE: &str = "Grand Central on and placing no request: mode = openai";
+        let config = a_providers_gateway_with_the_option_on();
+        assert!(PolicyRegistry::of_config(&config).keeps_classic_policies());
+        assert_eq!(config.pd_pairing_in_force(), config.pd_pairing_mode);
+        ConfigValidator::validate_policy_document(&config).expect("no document to refuse");
+        assert!(!logs.contain(LINE), "a reader other than the start said it");
+
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("the gateway starts");
+        logs.assert(|lines: &[&str]| {
+            match lines.iter().filter(|line| line.contains(LINE)).count() {
+                1 => Ok(()),
+                said => Err(format!("the start said the line {said} times")),
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn the_start_under_the_hash_index_runs_its_engine_and_says_nothing_of_it() {
+        use smg_grand_central::document::Override;
+
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        use crate::config::{validation::ConfigValidator, CacheIndexKind, PolicyConfig};
+
+        const LINE: &str = "cache_index = hash";
+        let of_kind = |kind: CacheIndexKind| {
+            let boundaries = vec![512, 2048];
+            let mut config = RouterConfig {
+                policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1_000),
+                cache_boundaries: boundaries.clone(),
+                grand_central: true,
+                ..RouterConfig::default()
+            };
+            if let PolicyConfig::CacheAware {
+                cache_index,
+                cache_boundaries,
+                ..
+            } = &mut config.policy
+            {
+                *cache_index = kind;
+                *cache_boundaries = boundaries;
+            }
+            config.health_check.disable_health_check = true;
+            config
+        };
+        let hashed = of_kind(CacheIndexKind::Hash);
+        let document = hashed
+            .policy_document_in_force()
+            .expect("the settings' document");
+        let mut entries = document.index.values();
+        assert!(entries.any(|entry| entry.kind == IndexKind::Hash));
+        ConfigValidator::validate_policy_document(&hashed).expect("the start's check takes it");
+        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None, None);
+        let off = RouterConfig {
+            grand_central: false,
+            ..hashed.clone()
+        };
+        assert!(matches!(step(&off), Ok(None)));
+        assert!(matches!(step(&of_kind(CacheIndexKind::Tree)), Ok(Some(_))));
+        let supplied = RouterConfig {
+            policy_spec: Some(document.clone()),
+            ..hashed.clone()
+        };
+        assert!(matches!(step(&supplied), Ok(Some(_))));
+        let mut credited = hashed.clone();
+        if let PolicyConfig::CacheAware {
+            balance_uncached_credit,
+            ..
+        } = &mut credited.policy
+        {
+            *balance_uncached_credit = true;
+        }
+        assert!(
+            matches!(step(&credited), Ok(Some(_))),
+            "the check takes the uncached credit beside a hash index"
+        );
+        assert!(!logs.contain(LINE), "a step of the start said it");
+        let mut unwritten = document.clone();
+        unwritten.bindings[0].profile = Some("unwritten".into());
+        let refused = RouterConfig {
+            policy_spec: Some(unwritten),
+            ..hashed.clone()
+        };
+        assert!(
+            matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
+            "the check refuses a binding whose profile is not written"
+        );
+        assert!(!logs.contain(LINE), "a refused start said it");
+        let stock = RouterConfig {
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let mut overriding = stock
+            .policy_document_in_force()
+            .expect("the default settings' document");
+        overriding.bindings[0].profile_override = Override::Allowed;
+        let named = RouterConfig {
+            policy_spec: Some(overriding),
+            ..stock
+        };
+        let taken = step(&named);
+        assert!(
+            matches!(taken, Ok(Some(_))),
+            "the check takes a request that names its profile: {:?}",
+            taken.err()
+        );
+
+        let context = AppContext::from_config(hashed, 30, None, None)
+            .await
+            .expect("the gateway starts");
+        let registry = &context.policy_registry;
+        assert!(registry.engine().is_some(), "the engine runs");
+        assert!(!logs.contain(LINE), "the start said it");
+    }
+
+    #[tokio::test]
+    async fn the_start_says_once_which_boundaries_of_a_hash_index_key_no_pair() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        use crate::config::{CacheIndexKind, PolicyConfig};
+
+        const LINE: &str = "cache_index = hash";
+        const SAID: &str = "cache_boundaries [65552, 131072] lie past the 65536 tokens a request is hashed to at the document's block size of 16 tokens, so cache_aware remembers no prefill-decode pair at them";
+        let of_kind = |kind: CacheIndexKind| {
+            let boundaries = vec![512, 65_552, 131_072];
+            let mut config = RouterConfig {
+                policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1_000),
+                cache_boundaries: boundaries.clone(),
+                grand_central: true,
+                ..RouterConfig::default()
+            };
+            if let PolicyConfig::CacheAware {
+                cache_index,
+                cache_boundaries,
+                ..
+            } = &mut config.policy
+            {
+                *cache_index = kind;
+                *cache_boundaries = boundaries;
+            }
+            config.health_check.disable_health_check = true;
+            config
+        };
+        let hashed = of_kind(CacheIndexKind::Hash);
+        let document = hashed
+            .policy_document_in_force()
+            .expect("the settings' document");
+        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None, None);
+        let off = RouterConfig {
+            grand_central: false,
+            ..hashed.clone()
+        };
+        assert!(matches!(step(&off), Ok(None)));
+        assert!(matches!(step(&of_kind(CacheIndexKind::Tree)), Ok(Some(_))));
+        let supplied = RouterConfig {
+            policy_spec: Some(document),
+            ..hashed.clone()
+        };
+        assert!(matches!(step(&supplied), Ok(Some(_))));
+        assert!(!logs.contain(LINE), "a step of the start said it");
+
+        let context = AppContext::from_config(hashed, 30, None, None)
+            .await
+            .expect("the gateway starts");
+        let registry = &context.policy_registry;
+        assert!(registry.engine().is_some(), "the engine runs");
+        logs.assert(|lines: &[&str]| {
+            let said: Vec<_> = lines.iter().filter(|line| line.contains(LINE)).collect();
+            match said.as_slice() {
+                [line] if line.contains("WARN") && line.contains(SAID) => Ok(()),
+                [line] => Err(format!("the start said it otherwise: {line}")),
+                said => Err(format!("the start said the line {} times", said.len())),
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn the_start_says_once_which_families_the_spec_in_force_leaves_out() {
+        use smg_grand_central::document::{PlanName, RoutingSettingsError};
+
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        use crate::config::{PolicyConfig, RoutingKeyOverrideConfig, RoutingMode};
+
+        const LINE: &str = "binds no plan for the requests that need these plans";
+        let under = |headers: &[&str]| {
+            let mut config = RouterConfig {
+                enable_igw: true,
+                grand_central: true,
+                policy: PolicyConfig::ConsistentHashing,
+                mode: RoutingMode::PrefillDecode {
+                    prefill_urls: Vec::new(),
+                    decode_urls: Vec::new(),
+                    prefill_policy: Some(PolicyConfig::RoundRobin),
+                    decode_policy: Some(PolicyConfig::RoundRobin),
+                },
+                routing_key_override: RoutingKeyOverrideConfig {
+                    enabled: true,
+                    headers: headers.iter().map(|&header| header.to_owned()).collect(),
+                    ..RoutingKeyOverrideConfig::default()
+                },
+                ..RouterConfig::default()
+            };
+            config.health_check.disable_health_check = true;
+            config
+        };
+        let left_out = |config: &RouterConfig| {
+            let document = config.policy_document_in_force();
+            let document = document.expect("the settings' document");
+            let left = config.left_out(&document, &config.stage_table(None));
+            left.expect("the planner's answer")
+        };
+        let unnamed = under(&["x-other"]);
+        let left = left_out(&unnamed);
+        let [record] = left.as_slice() else {
+            panic!("one record, not {left:?}");
+        };
+        assert_eq!(record.plans, [PlanName::Epd, PlanName::Single]);
+        let refusal = record.refusal.as_ref().expect("the plans' refusal");
+        assert!(matches!(
+            refusal,
+            RoutingSettingsError::UnsupportedSetting {
+                setting: "routing_key_override.headers",
+                ..
+            }
+        ));
+        let refusal = refusal.to_string();
+        let said = format!(
+            "{}, {} ({refusal}). Each such request is answered 501 {NO_PLAN_BOUND_CODE}",
+            PlanName::Epd.name(),
+            PlanName::Single.name()
+        );
+        let named = under(&["x-smg-routing-key"]);
+        assert_eq!(left_out(&named), []);
+        let off = RouterConfig {
+            grand_central: false,
+            ..unnamed.clone()
+        };
+
+        for (silent, engine) in [(off, false), (named, true)] {
+            let context = AppContext::from_config(silent, 30, None, None)
+                .await
+                .expect("the gateway starts");
+            assert_eq!(context.policy_registry.engine().is_some(), engine);
+        }
+        assert!(
+            !logs.contain(LINE),
+            "a start with no family left out said it"
+        );
+
+        let context = AppContext::from_config(unnamed, 30, None, None)
+            .await
+            .expect("the gateway starts");
+        let registry = &context.policy_registry;
+        assert!(registry.engine().is_some(), "the engine runs");
+        logs.assert(|lines: &[&str]| {
+            let lines: Vec<_> = lines.iter().filter(|line| line.contains(LINE)).collect();
+            match lines.as_slice() {
+                [line] if !line.contains("WARN") || !line.contains(said.as_str()) => {
+                    Err(format!("the start said it otherwise: {line}"))
+                }
+                [line] => match line.matches(refusal.as_str()).count() {
+                    1 => Ok(()),
+                    times => Err(format!("the line says the refusal {times} times: {line}")),
+                },
+                lines => Err(format!("the start said the line {} times", lines.len())),
+            }
+        });
     }
 
     #[test]
@@ -1722,9 +2655,6 @@ policy:
         );
     }
 
-    /// The registry the gateway builds connects its mesh imports through
-    /// the gateway's connector: an imported gRPC worker's connect reaches
-    /// for its engine, it is not refused for want of a connector.
     #[tokio::test]
     async fn the_gateways_registry_connects_its_mesh_imports() {
         let refused = RefusedAddress::reserve();
@@ -1827,9 +2757,6 @@ policy:
         drop(occupied);
     }
 
-    /// The app wires its worker registry into the monitor: an add for a
-    /// gRPC worker the registry does not hold starts no stream, and the
-    /// same worker gets one once registered.
     #[traced_test]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_kv_event_monitor_reads_the_apps_worker_registry() {
@@ -1881,8 +2808,6 @@ policy:
 mod effective_max_concurrent_requests_tests {
     use super::{default_max_concurrent_requests, effective_max_concurrent_requests};
 
-    /// The three readings of `max_concurrent_requests`, pinned in one place
-    /// for the admission bucket and the start-up checks alike.
     #[test]
     fn the_sentinels_resolve_to_off_the_default_and_the_value() {
         assert_eq!(effective_max_concurrent_requests(0), None);
@@ -1894,15 +2819,13 @@ mod effective_max_concurrent_requests_tests {
     }
 }
 
-/// The test fixture shared by the modules whose cases need an `AppContext`
-/// built by hand.
 #[cfg(test)]
 pub(crate) mod testing {
     use std::sync::Arc;
 
     use smg_worker::connection::http_client::WorkerHttpClientCache;
 
-    use super::{AppContext, BackendConnector, ToolParserFactory};
+    use super::{AppContext, BackendConnector, WorkflowEnginesSlot};
     use crate::{
         admin::worker_service::WorkerService,
         config::RouterConfig,
@@ -1916,20 +2839,15 @@ pub(crate) mod testing {
         server::http_client,
     };
 
-    /// An `AppContext` over `router_config` and `worker_registry`: in-memory
-    /// storage, a generous rate limiter, no gateway, worker monitor or WASM
-    /// manager, the policy registry the configuration's policy, routing-key
-    /// override and pairing mode select, the given tool parsers (a parser override is validated
-    /// against them when they are given), and an uninitialized worker job
-    /// queue: submitted jobs are accepted and queued but never processed, so a
-    /// test observes what a step or a pass submits without spawning workflow
-    /// background tasks.
     pub(crate) fn app_context_for_tests(
         router_config: RouterConfig,
         worker_registry: Arc<WorkerRegistry>,
-        tool_parser_factory: Option<ToolParserFactory>,
     ) -> Arc<AppContext> {
         let job_queue = Arc::new(std::sync::OnceLock::new());
+        let tokenizer_registry = Arc::new(llm_tokenizer::registry::TokenizerRegistry::new());
+        let multimodal_config_registry = Arc::new(
+            MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
+        );
 
         Arc::new(AppContext {
             gateway_auth: AuthConfig::new(None),
@@ -1938,6 +2856,9 @@ pub(crate) mod testing {
             rate_limiter: Some(Arc::new(TokenBucket::new(1000, 1000))),
             rate_limit_manager: None,
             worker_registry: Arc::clone(&worker_registry),
+            worker_follower: None,
+            stated_name: None,
+            _spec_file_watch: None,
             engine_connector: BackendConnector::shared(),
             prefill_admission: None,
             policy_registry: Arc::new(
@@ -1947,8 +2868,6 @@ pub(crate) mod testing {
                 )
                 .with_pd_pairing_mode(router_config.pd_pairing_mode),
             ),
-            reasoning_parser_factory: None,
-            tool_parser_factory,
             gateway: None,
             response_storage: Arc::new(smg_data_connector::MemoryResponseStorage::new()),
             conversation_storage: Arc::new(smg_data_connector::MemoryConversationStorage::new()),
@@ -1958,18 +2877,21 @@ pub(crate) mod testing {
             worker_monitor: None,
             configured_reasoning_parser: None,
             configured_tool_parser: None,
+            by_alias: Arc::new([]),
             worker_job_queue: Arc::clone(&job_queue),
-            workflow_engines: Arc::new(std::sync::OnceLock::new()),
+            workflow_engines: Arc::new(WorkflowEnginesSlot::new()),
             mcp_orchestrator: Arc::new(std::sync::OnceLock::new()),
             mcp_format_registry: openai_bridge::FormatRegistry::new(),
-            tokenizer_registry: Arc::new(llm_tokenizer::registry::TokenizerRegistry::new()),
-            multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            tokenizer_registry,
+            multimodal_config_registry,
+            media_connector: std::sync::OnceLock::new(),
             tokenizer_load_failures: Arc::default(),
             worker_loaded_tokenizers: Arc::default(),
             wasm_manager: None,
             worker_client_cache: Arc::new(WorkerHttpClientCache::new(
                 router_config.worker_http_client_settings(),
             )),
+            pool_backend_tls: Arc::new(super::PoolBackendTlsRegistry::new()),
             registration_settings: router_config.registration_settings(),
             worker_service: Arc::new(WorkerService::new(
                 worker_registry,
@@ -1978,10 +2900,6 @@ pub(crate) mod testing {
             )),
             inflight_tracker: InFlightRequestTracker::new(),
             kv_event_monitor: None,
-            policy_store: None,
-            policy_follower: None,
-            policy_host: None,
-            policy_feed: None,
             rl: None,
             realtime_registry: Arc::new(RealtimeRegistry::new()),
             webrtc_bind_addr: None,
@@ -1989,25 +2907,14 @@ pub(crate) mod testing {
         })
     }
 
-    /// An `AppContext` with an uninitialized worker job queue: submitted jobs are
-    /// accepted and queued but never processed, so a test observes what is
-    /// *submitted* without spawning workflow background tasks.
-    /// [`live_app_context`] is the one whose jobs run.
     pub(crate) fn create_test_app_context() -> Arc<AppContext> {
         let router_config = RouterConfig::builder()
             .worker_startup_timeout_secs(1)
             .build_unchecked();
 
-        // Note: Using uninitialized queue for tests to avoid spawning background workers
-        // Jobs submitted during tests will queue but not be processed
-        app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()), None)
+        app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()))
     }
 
-    /// An `AppContext` whose jobs run: a live job queue and workflow engines, so
-    /// a test observes what the registry *ends up with* once its jobs run.
-    /// Regular routing with round-robin, a five-second startup window for an
-    /// engine slow to answer its probes, and no drain wait on removal.
-    /// [`create_test_app_context`] is the one whose jobs never run.
     pub(crate) fn live_app_context() -> Arc<AppContext> {
         use std::sync::OnceLock;
 
@@ -2044,7 +2951,7 @@ pub(crate) mod testing {
                 .conversation_storage(Arc::new(MemoryConversationStorage::new()))
                 .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
                 .worker_job_queue(Arc::new(OnceLock::new()))
-                .workflow_engines(Arc::new(OnceLock::new()))
+                .workflow_engines(Arc::new(WorkflowEnginesSlot::new()))
                 .mcp_orchestrator(Arc::new(OnceLock::new()))
                 .build()
                 .unwrap(),
@@ -2062,4 +2969,56 @@ pub(crate) mod testing {
             .ok();
         context
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod follower {
+        use std::sync::Arc;
+
+        use smg_grand_central::{
+            service::worker_follower::{LinkKeeper, WorkerFollowerSettings},
+            store::MemoryStore,
+            worker_host::Objects,
+        };
+
+        use crate::{app_context::ListFollower, routers::common::snapshot::ModelWorkerSnapshot};
+
+        impl ListFollower {
+            pub(crate) fn start(
+                settings: WorkerFollowerSettings,
+                store: Arc<MemoryStore>,
+                objects: Arc<Objects<ModelWorkerSnapshot>>,
+                after_event: impl Fn() + Send + Sync + 'static,
+            ) -> Self {
+                let keeper = LinkKeeper::start(settings, store, objects, after_event);
+                Self {
+                    keeper: parking_lot::Mutex::new(Some(keeper)),
+                    http_client_cache: None,
+                }
+            }
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/app_context/worker_follower_tests.rs"]
+pub(crate) mod worker_follower_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/app_context/spec_file_watch_tests.rs"]
+mod spec_file_watch_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/app_context/scheduler_beside_a_waiting_pair.rs"]
+mod scheduler_beside_a_waiting_pair;
+
+#[cfg(test)]
+#[path = "../tests/unit/app_context/scheduler_caps.rs"]
+mod scheduler_caps;
+
+#[cfg(test)]
+#[path = "../tests/unit/app_context/pool_backend_tls_tests.rs"]
+mod pool_backend_tls_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/app_context/workflow_engines_slot.rs"]
+mod workflow_engines_slot;

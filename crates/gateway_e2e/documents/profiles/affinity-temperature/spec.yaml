@@ -1,0 +1,5 @@
+apiVersion: smg.policy/v1
+profiles:
+  main:
+    score: [{ prefix-affinity: { proportional: true, temperature: 0.5 } }]
+    pick: best

@@ -1,13 +1,10 @@
-// These modules are used by tests and benchmarks
 #![allow(dead_code, clippy::allow_attributes, clippy::large_futures)]
 
 pub mod decode_stream;
 pub mod engine_answers;
 pub mod grpc_harness;
 pub mod held_worker;
-/// The gateway's hub fetcher (beside the checkpoint tokenizer fixtures of the
-/// gRPC router's tests), re-exported so a test binary that links both crates
-/// has one module and one download lock.
+/// Re-exported so a test binary that links both crates has one module and one download lock.
 pub use smg::routers::grpc::tokenizer_cache::hub_fetch;
 pub mod metrics_capture;
 pub mod mock_mcp_server;
@@ -25,7 +22,6 @@ pub mod tls_mock_worker;
 #[cfg(test)]
 mod worker_name_census;
 
-// Re-export commonly used test builders
 use std::{
     collections::HashMap,
     future::Future,
@@ -39,10 +35,9 @@ use openai_protocol::{
     common::{Function, Tool},
     model_card::ModelCard,
 };
-use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use serde_json::json;
 use smg::{
-    app_context::AppContext,
+    app_context::{AppContext, AppContextBuilder},
     config::{RouterConfig, RoutingMode},
     middleware::TokenBucket,
     policies::PolicyRegistry,
@@ -52,20 +47,20 @@ use smg::{
         grpc::backend_client::BasicWorkerBuilder,
         RouterFactory, RouterTrait,
     },
+    wasm::module_manager::WasmModuleManager,
     workflow::Job,
 };
 use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage, StorageBundle,
 };
+use smg_grand_central::stages::StageRegistry;
 use smg_worker::{
     health::liveness,
     identity::basic::{RuntimeType, Worker, WorkerType},
 };
 #[allow(unused_imports)]
 pub use test_config::{TestRouterConfig, TestWorkerConfig};
-use tool_parser::ParserFactory as ToolParserFactory;
 
-/// Test context for directly testing mock workers without full router setup.
 pub struct WorkerTestContext {
     pub workers: Vec<MockWorker>,
     pub worker_urls: Vec<String>,
@@ -193,20 +188,15 @@ impl WorkerTestContext {
     }
 }
 
-/// Test context for integration tests that go through the full axum app stack.
 pub struct AppTestContext {
     pub workers: Vec<MockWorker>,
     pub router: Arc<dyn RouterTrait>,
     pub config: RouterConfig,
     pub app_context: Arc<AppContext>,
-    /// The URL each worker bound, in the order the configs were given.
     pub worker_urls: Vec<String>,
-    /// The port each worker's config named, parallel to `worker_urls`.
     named_ports: Vec<u16>,
 }
 
-/// Rewrite a URL that names one of the started workers by its configured port
-/// to the address that worker actually bound; any other URL is left alone.
 fn rebind_url(url: &mut String, bound_by_named_port: &HashMap<u16, String>) {
     let named = url
         .trim_end_matches('/')
@@ -235,9 +225,6 @@ impl AppTestContext {
                 .max_concurrent_requests(64)
                 .queue_timeout_secs(60)
                 .build_unchecked();
-            // Test mock workers don't need health checks — start Ready immediately.
-            // Tests that need to exercise Pending/Failed semantics should use
-            // `new_with_config()` with an explicit config.
             config.health_check.disable_health_check = true;
 
             Self::new_with_config(config, worker_configs).await
@@ -257,10 +244,8 @@ impl AppTestContext {
             let mut workers = Vec::new();
             let mut worker_urls = Vec::new();
             let mut named_ports = Vec::new();
-            // Workers bind ephemeral ports (see `MockWorker::start`); the
-            // ports the configs name are identities. URLs the router config
-            // spells out with those names are rewritten to the bound
-            // addresses below.
+            // Workers bind ephemeral ports; the ports the configs name are identities, and URLs in
+            // the router config that use them are rewritten to the bound addresses.
             let mut bound_by_named_port: HashMap<u16, String> = HashMap::new();
 
             for worker_config in worker_configs {
@@ -365,10 +350,6 @@ impl AppTestContext {
                     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                 }
 
-                // A hash policy places a request on the ring the gateway
-                // keeps for the model, and that ring follows a registration
-                // by one fill of a task: a case starts on the ring of the
-                // workers it asked for.
                 while !app_context
                     .policy_registry
                     .hash_rings_are_current(&app_context.worker_registry)
@@ -400,8 +381,6 @@ impl AppTestContext {
         })
     }
 
-    /// The URL bound by the worker whose config named `port` (the port a
-    /// test spelled in its `MockWorkerConfig`, not the one actually bound).
     #[expect(
         clippy::expect_used,
         reason = "test helper - panicking on failure is intentional"
@@ -422,8 +401,6 @@ impl AppTestContext {
         )
     }
 
-    /// The production routers: the data listener's and, with
-    /// `admin_listener`, the admin listener's.
     pub fn create_apps(&self, admin_listener: bool) -> smg::server::GatewayApps {
         test_app::create_test_apps_with_context(
             Arc::clone(&self.router),
@@ -432,7 +409,6 @@ impl AppTestContext {
         )
     }
 
-    /// The production routers with initialized control-plane auth.
     pub fn create_apps_with_auth(
         &self,
         control_plane_auth: Option<smg_auth::ControlPlaneAuthState>,
@@ -453,35 +429,65 @@ impl AppTestContext {
     }
 }
 
-/// Shared `AppContext` construction tail for the `create_test_context_*`
-/// family below: registries, storage backends, worker monitor, job queue,
-/// workflow engines, OpenAI-mode external worker registration, and MCP
-/// orchestrator startup are identical across all of them. Only the
-/// tokenizer registry, parser factories, rate-limit manager, and MCP config
-/// vary by caller, so those are the only parameters.
+tokio::task_local! {
+    static POLICY_STAGES: StageRegistry;
+}
+
+/// The table is lent to the task that awaits this call: a context built on a task the test spawned
+/// does not see it.
+pub async fn with_policy_stages<T>(stages: StageRegistry, test: impl Future<Output = T>) -> T {
+    let stages = RouterConfig::default().stage_table(Some(stages));
+    POLICY_STAGES.scope(stages, test).await
+}
+
+pub const GRAND_CENTRAL_ENV: &str = "SMG_TEST_GRAND_CENTRAL";
+
+pub fn grand_central_forced() -> bool {
+    std::env::var(GRAND_CENTRAL_ENV).is_ok_and(|value| value == "on")
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "test helper - panicking on failure is intentional"
+)]
+fn start_engine(
+    config: &RouterConfig,
+    policies: &PolicyRegistry,
+    registry: &Arc<WorkerRegistry>,
+    monitor: &WorkerMonitor,
+) {
+    let start = |stages: Option<&StageRegistry>| {
+        AppContextBuilder::start_engine_by_hand(config, stages, policies, registry, monitor)
+    };
+    POLICY_STAGES
+        .try_with(|stages| start(Some(stages)))
+        .unwrap_or_else(|_| start(None))
+        .expect("Grand Central starts");
+}
+
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
 )]
 async fn build_test_app_context(
-    config: RouterConfig,
+    mut config: RouterConfig,
     tokenizer_registry: Arc<TokenizerRegistry>,
-    reasoning_parser_factory: Option<ReasoningParserFactory>,
-    tool_parser_factory: Option<ToolParserFactory>,
     rate_limit_manager: Option<Arc<smg::rate_limit::RateLimitManager>>,
     mcp_config: smg_mcp::McpConfig,
     storages: Option<StorageBundle>,
 ) -> Arc<AppContext> {
     use smg_mcp::McpOrchestrator;
 
-    // See `test_app::create_test_app_context`: no environment proxy in a test's path.
+    if grand_central_forced() {
+        config.grand_central = true;
+    }
+
     let client = smg::server::http_client_builder()
         .no_proxy()
         .build()
         .expect("test client");
 
-    // Initialize rate limiter
     let rate_limiter = match config.max_concurrent_requests {
         n if n <= 0 => None,
         n => {
@@ -496,23 +502,13 @@ async fn build_test_app_context(
         }
     };
 
-    // The configuration's liveness budgets before the policy registry is
-    // built, as `AppContextBuilder::from_config` orders them: the first call
-    // in a process wins.
+    // The configuration's liveness budgets are set before the policy registry is built, as
+    // `AppContextBuilder::from_config` orders them; the first call in a process wins.
     liveness::configure_from(config.worker_liveness_budgets());
 
-    // Initialize registries. The policy registry takes the configuration's
-    // pairing mode, as `AppContextBuilder::from_config` gives it: without it
-    // a test router pairs under the default mode whatever its configuration
-    // says.
     let worker_registry = Arc::new(WorkerRegistry::new());
-    let policy_registry = Arc::new(
-        PolicyRegistry::with_override(config.policy.clone(), config.routing_key_override.clone())
-            .with_pd_pairing_mode(config.pd_pairing_mode),
-    );
+    let policy_registry = Arc::new(PolicyRegistry::of_config(&config));
 
-    // Initialize storage backends (Memory for tests, unless the caller brought
-    // its own: a history store that is down, for one).
     let StorageBundle {
         response_storage,
         conversation_storage,
@@ -523,7 +519,6 @@ async fn build_test_app_context(
         conversation_item_storage: Arc::new(MemoryConversationItemStorage::new()),
     });
 
-    // Initialize load monitor
     let worker_monitor = Some(Arc::new(WorkerMonitor::new(
         worker_registry.clone(),
         policy_registry.clone(),
@@ -532,23 +527,26 @@ async fn build_test_app_context(
         config.disable_load_monitoring,
     )));
 
-    // Create empty OnceLock for worker job queue, workflow engines, and mcp orchestrator
+    if let Some(monitor) = &worker_monitor {
+        start_engine(&config, &policy_registry, &worker_registry, monitor);
+    }
+
     let worker_job_queue = Arc::new(OnceLock::new());
-    let workflow_engines = Arc::new(OnceLock::new());
+    let workflow_engines = Arc::default();
     let mcp_orchestrator_lock = Arc::new(OnceLock::new());
 
     let app_context = Arc::new(
         AppContext::builder()
-            // Building applies the configuration's liveness budgets
-            // (process-wide, the first context a test binary builds sets
-            // them), as it does for the server.
             .router_config(config.clone())
             .client(client)
             .rate_limiter(rate_limiter)
+            .wasm_manager(
+                config
+                    .enable_wasm
+                    .then(|| Arc::new(WasmModuleManager::with_default_config())),
+            )
             .rate_limit_manager(rate_limit_manager)
             .tokenizer_registry(tokenizer_registry)
-            .reasoning_parser_factory(reasoning_parser_factory)
-            .tool_parser_factory(tool_parser_factory)
             .worker_registry(worker_registry)
             .policy_registry(policy_registry)
             .response_storage(response_storage)
@@ -562,14 +560,10 @@ async fn build_test_app_context(
             .unwrap(),
     );
 
-    // Mirror production wiring: start the WorkerMonitor event
-    // loop so tests exercise the event-driven group reconciliation
-    // path instead of an inert monitor.
     if let Some(monitor) = &app_context.worker_monitor {
         monitor.start_event_loop();
     }
 
-    // Initialize JobQueue after AppContext is created
     let weak_context = Arc::downgrade(&app_context);
     let job_queue =
         smg::workflow::JobQueue::new(smg::workflow::JobQueueConfig::default(), weak_context);
@@ -578,7 +572,6 @@ async fn build_test_app_context(
         .set(job_queue)
         .expect("JobQueue should only be initialized once");
 
-    // Initialize typed workflow engines
     use smg::workflow::WorkflowEngines;
     let engines = WorkflowEngines::new(&config);
     app_context
@@ -586,10 +579,8 @@ async fn build_test_app_context(
         .set(engines)
         .expect("WorkflowEngines should only be initialized once");
 
-    // Register external workers for OpenAI mode
     if let RoutingMode::OpenAI { worker_urls, .. } = &config.mode {
         for url in worker_urls {
-            // Create a worker that supports common test models
             let models = vec![
                 ModelCard::new("mock-model"),
                 ModelCard::new("gpt-4"),
@@ -622,8 +613,6 @@ async fn build_test_app_context(
     app_context
 }
 
-/// An empty MCP config -- no servers, defaults everywhere -- for the
-/// `create_test_context_*` variants that don't exercise MCP themselves.
 fn empty_mcp_config() -> smg_mcp::McpConfig {
     smg_mcp::McpConfig {
         servers: vec![],
@@ -635,18 +624,12 @@ fn empty_mcp_config() -> smg_mcp::McpConfig {
     }
 }
 
-/// Helper function to create AppContext for tests
 pub fn create_test_context(
     config: RouterConfig,
 ) -> Pin<Box<dyn Future<Output = Arc<AppContext>> + Send>> {
     create_test_context_with_tokenizer_registry(config, Arc::new(TokenizerRegistry::new()))
 }
 
-/// Same as [`create_test_context`], but with a caller-supplied tokenizer
-/// registry instead of an always-empty one, and real (not `None`) parser
-/// factories -- `GrpcRouter::new` requires both to be `Some`. For tests that
-/// build a real gRPC router (e.g. against a gRPC mock worker, which has no
-/// tokenizer artifacts of its own to autoload from).
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -656,10 +639,6 @@ pub fn create_test_context_with_tokenizer_registry(
     tokenizer_registry: Arc<TokenizerRegistry>,
 ) -> Pin<Box<dyn Future<Output = Arc<AppContext>> + Send>> {
     Box::pin(async move {
-        // Build the tenant rate limiter from `config` the same way
-        // `AppContext::from_config` does (that path's own
-        // `maybe_rate_limit_manager` is private, so it's replicated here via
-        // the public direct setter added for this purpose).
         let tenant_rate_limit_manager = smg::rate_limit::RateLimitManager::from_config(&config)
             .expect("tenant rate limit config should be valid");
         create_test_context_with_rate_limiter(config, tokenizer_registry, tenant_rate_limit_manager)
@@ -667,9 +646,6 @@ pub fn create_test_context_with_tokenizer_registry(
     })
 }
 
-/// [`create_test_context_with_tokenizer_registry`] with a tenant rate limiter
-/// of the caller's (a manager over a backend of the test's, or none) in place
-/// of the one `config` would build.
 pub fn create_test_context_with_rate_limiter(
     config: RouterConfig,
     tokenizer_registry: Arc<TokenizerRegistry>,
@@ -679,8 +655,6 @@ pub fn create_test_context_with_rate_limiter(
         build_test_app_context(
             config,
             tokenizer_registry,
-            Some(ReasoningParserFactory::new()),
-            Some(ToolParserFactory::new()),
             rate_limit_manager,
             empty_mcp_config(),
             None,
@@ -689,9 +663,6 @@ pub fn create_test_context_with_rate_limiter(
     })
 }
 
-/// `create_test_context_with_tokenizer_registry` over a registry holding the
-/// mock tokenizer for `model` (loaded as `tokenizer-id`, source `test`): the
-/// context the gRPC worker tests run their routers in.
 pub fn create_test_context_with_mock_tokenizer(
     config: RouterConfig,
     model: &str,
@@ -703,17 +674,10 @@ pub fn create_test_context_with_mock_tokenizer(
     })
 }
 
-/// A tokenizer registry holding the mock tokenizer for `model`, loaded as
-/// `tokenizer-id` from source `test`: what the context helpers run on, for
-/// the tests that build their context some other way.
 pub async fn mock_tokenizer_registry(model: &str) -> Arc<TokenizerRegistry> {
     tokenizer_registry_with(model, Arc::new(MockTokenizer::new())).await
 }
 
-/// A tokenizer registry holding `tokenizer` for `model`, loaded as
-/// `tokenizer-id` from source `test`: the one load behind
-/// [`mock_tokenizer_registry`] and the gRPC harness's context over a
-/// tokenizer of the binary's own.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -735,8 +699,6 @@ pub async fn tokenizer_registry_with(
     tokenizer_registry
 }
 
-/// `create_test_context_with_tokenizer_registry` over the caller's storage
-/// backends instead of the in-memory ones.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -752,8 +714,6 @@ pub fn create_test_context_with_storages(
         build_test_app_context(
             config,
             tokenizer_registry,
-            Some(ReasoningParserFactory::new()),
-            Some(ToolParserFactory::new()),
             tenant_rate_limit_manager,
             empty_mcp_config(),
             Some(storages),
@@ -762,22 +722,6 @@ pub fn create_test_context_with_storages(
     })
 }
 
-/// Helper function to create AppContext for tests with parser factories initialized
-pub fn create_test_context_with_parsers(
-    config: RouterConfig,
-) -> Pin<Box<dyn Future<Output = Arc<AppContext>> + Send>> {
-    Box::pin(build_test_app_context(
-        config,
-        Arc::new(TokenizerRegistry::new()),
-        Some(ReasoningParserFactory::new()),
-        Some(ToolParserFactory::new()),
-        None,
-        empty_mcp_config(),
-        None,
-    ))
-}
-
-/// Helper function to create AppContext for tests with MCP config from file
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -795,8 +739,6 @@ pub fn create_test_context_with_mcp_config(
             config,
             Arc::new(TokenizerRegistry::new()),
             None,
-            None,
-            None,
             mcp_config,
             None,
         )
@@ -804,11 +746,6 @@ pub fn create_test_context_with_mcp_config(
     })
 }
 
-/// Waits for `done` to hold, polling it every 20 ms, within `bound`; the
-/// bound passing first fails the test naming `what`. The wait for something
-/// another task finishes (a registration, a promotion, a recovery): the
-/// condition ends it, where a fixed sleep is too long on a quiet machine and
-/// too short on a loaded one.
 pub async fn wait_until(what: &str, bound: std::time::Duration, mut done: impl FnMut() -> bool) {
     let started = tokio::time::Instant::now();
     while !done() {
@@ -817,12 +754,9 @@ pub async fn wait_until(what: &str, bound: std::time::Duration, mut done: impl F
     }
 }
 
-/// Waits, within `bound`, for the worker at `url` to be registered and its
-/// registration job to be over. The registration workflow inserts the worker
-/// into the registry and then activates it and updates the policies, so a
-/// worker in the registry alone may still be unready; a finished job's entry
-/// leaves the job queue's status map. A failed one's stays with the job's
-/// message, and the wait fails at once naming it.
+/// A worker in the registry alone may still be unready: the registration workflow inserts it, then
+/// activates it. A finished job's entry leaves the queue's status map; a failed one's stays with
+/// its message.
 #[expect(
     clippy::expect_used,
     reason = "test helper: a context without a job queue fails the fixture"
@@ -855,7 +789,6 @@ pub async fn wait_for_worker_registration(
     .await;
 }
 
-/// Common test prompts for consistency across tests
 pub const TEST_PROMPTS: [&str; 4] = [
     "deep learning is",
     "Deep learning is",
@@ -863,7 +796,6 @@ pub const TEST_PROMPTS: [&str; 4] = [
     "another prompt",
 ];
 
-/// Pre-computed hashes for verification
 pub const EXPECTED_HASHES: [u64; 4] = [
     1209591529327510910,
     4181375434596349981,
@@ -871,7 +803,6 @@ pub const EXPECTED_HASHES: [u64; 4] = [
     5097285695902185237,
 ];
 
-/// Create a comprehensive set of test tools covering all parser test scenarios
 pub fn create_test_tools() -> Vec<Tool> {
     vec![
         Tool {

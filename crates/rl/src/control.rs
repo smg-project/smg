@@ -1,14 +1,5 @@
-//! Where a worker's RL control routes live. For an HTTP worker that is the
-//! worker itself; for a gRPC or ZMQ worker it is the URL the engine advertised
-//! (label `rl.control_url`), with a wildcard bind host swapped for the host the
-//! gateway already reaches the worker on.
-
-/// Resolve an advertised control URL against the worker's own base URL.
-///
-/// An engine does not advertise a wildcard bind, but an operator may label
-/// one (`http://0.0.0.0:P`); the only host the gateway knows is reachable is
-/// the worker's own, so use it. A worker with no host of its own (an `ipc://`
-/// ZMQ worker) leaves the label as it is.
+/// An operator may label a wildcard bind host; the only host known reachable is the worker's own,
+/// so use it, and a worker with no host (`ipc://`) keeps the label.
 pub fn resolve_control_url(advertised: &str, worker_url: &str) -> String {
     let advertised = advertised.trim().trim_end_matches('/');
     let Some((scheme, rest)) = advertised.split_once("://") else {
@@ -62,51 +53,5 @@ fn split_host_port(authority: &str) -> (&str, Option<&str>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn concrete_hosts_pass_through() {
-        assert_eq!(
-            resolve_control_url("http://10.0.0.5:40100", "grpc://10.0.0.5:30000"),
-            "http://10.0.0.5:40100"
-        );
-        assert_eq!(
-            resolve_control_url("http://ctl.internal:8001/", "grpc://a:1"),
-            "http://ctl.internal:8001"
-        );
-    }
-
-    #[test]
-    fn wildcard_hosts_take_the_worker_host() {
-        assert_eq!(
-            resolve_control_url("http://0.0.0.0:40100", "grpc://10.0.0.5:30000"),
-            "http://10.0.0.5:40100"
-        );
-        assert_eq!(
-            resolve_control_url("http://[::]:40100", "grpc://[fd00::5]:30000"),
-            "http://[fd00::5]:40100"
-        );
-        assert_eq!(
-            resolve_control_url("http://:40100", "grpc://10.0.0.5:30000"),
-            "http://10.0.0.5:40100"
-        );
-    }
-
-    #[test]
-    fn a_worker_without_a_host_keeps_the_label_as_advertised() {
-        assert_eq!(
-            resolve_control_url("http://0.0.0.0:40100", "ipc:///tmp/engine.sock"),
-            "http://0.0.0.0:40100",
-            "there is no worker host to substitute"
-        );
-    }
-
-    #[test]
-    fn schemeless_or_odd_input_is_returned_unchanged() {
-        assert_eq!(
-            resolve_control_url("10.0.0.5:40100", "grpc://a:1"),
-            "10.0.0.5:40100"
-        );
-    }
-}
+#[path = "../tests/unit/control/tests.rs"]
+mod tests;

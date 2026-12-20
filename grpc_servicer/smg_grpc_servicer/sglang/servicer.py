@@ -8,9 +8,10 @@ for orchestration without tokenization.
 import asyncio
 import json
 import logging
+import math
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from datetime import datetime, timezone
 from traceback import format_exc as get_exception_traceback
@@ -40,29 +41,40 @@ from smg_grpc_proto.generated import common_pb2
 
 from smg_grpc_servicer.engine_status import abort_for_constraint_failure
 from smg_grpc_servicer.health_probe import await_probe
+from smg_grpc_servicer.load_record import LoadSource, SnapshotLoadSource, stream_load_records
+from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.sglang.compat import (
     get_disaggregation_types,
     get_multimodal_types,
     get_tokenizer,
+    redact_engine_secrets,
+    resolved_server_args,
 )
-from smg_grpc_servicer.sglang.config_view import EngineConfigView
+from smg_grpc_servicer.sglang.config_view import EngineConfigView, v41_vision
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
 from smg_grpc_servicer.sglang.hidden_states import (
     refuse_hidden_states_above_server_mode,
     refuse_hidden_states_on_this_servicer,
 )
-from smg_grpc_servicer.sglang.kv_events import subscribe_kv_events
+from smg_grpc_servicer.sglang.kv_events import dp_rank_count, subscribe_kv_events
 from smg_grpc_servicer.sglang.loads import (
     convert_loads_to_protobuf,
     effective_running_window,
     load_record,
+    load_record_lookup,
     ranks_with_a_window,
 )
 from smg_grpc_servicer.sglang.lora import PreloadedLoras
 from smg_grpc_servicer.sglang.model_artifacts import tokenizer_dir_for
 from smg_grpc_servicer.sglang.request_manager import (
+    BeforeSend,
+    GrpcReqState,
     GrpcRequestManager,
     _validate_token_ids_logprobs,
+)
+from smg_grpc_servicer.sglang.rust_encode import (
+    EncodeDispatchBridge,
+    refuse_a_frontend_receiver,
 )
 from smg_grpc_servicer.sglang.utils import (
     abort_code_from_output,
@@ -74,10 +86,13 @@ from smg_grpc_servicer.tensor_wire import tensor_from_parts
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
 
 from ..constrained_decoding import (
+    SGLANG_SCHEMA_BACKENDS,
+    answer_schema_in_place_of_tag,
     grammar_backend_entry,
     grammar_start_labels,
     sglang_constrained_decoding_start,
     sglang_grammar_backend,
+    structural_tag_vocabulary_entry,
 )
 from ..mm_item_limits import MM_ITEM_LIMITS_KEY, sglang_item_limits
 from ..pd_pairing import pairing_protocol_from_env
@@ -90,6 +105,123 @@ logger = logging.getLogger(__name__)
 HEALTH_CHECK_TIMEOUT = int(os.getenv("SGLANG_HEALTH_CHECK_TIMEOUT", 20))
 # Profile round-trips include trace serialization, which can take minutes.
 PROFILE_COMM_TIMEOUT = 600.0
+
+
+# The grid only the Router's DeepSeek-V4.1 preprocessor sends with an image
+# batch; GLM-5.3 Flash sends ``patches_per_image`` as well.
+V41_MARKER = "vit_grid"
+V41_PREFIX = "DeepSeek-V4.1 image batch:"
+
+
+def _v41_image_tokens(height: int, width: int, ratio: int) -> int:
+    """How many prompt positions SGLang's V4.1 model fills for a patch grid: the
+    length of its ``image_token_types`` for the downsampled grid, a start token,
+    each line's tokens and a newline, and an end token."""
+    lines, tokens_per_line = (height + ratio - 1) // ratio, (width + ratio - 1) // ratio
+    return lines * (tokens_per_line + 1) + 2
+
+
+def _deepseek_v41_items(feature, tensors: dict, offsets: list, vision=None) -> list:
+    """One item per image, the shape SGLang's own DeepSeek-V4.1 processor builds.
+
+    The Router sends every image's patches in one tensor, with each image's
+    patch grid (``vit_grid``), patch count and token count alongside. SGLang's
+    V4.1 model encodes one image per item and reads its grid as ``n_vit_h`` /
+    ``n_vit_w``; a batch whose counts disagree is refused here, before the
+    scheduler, where it would stop the engine. With the served model's patch
+    size and downsample ratio (``vision``, from ``v41_vision``), so is a batch
+    whose patch rows or spans do not fit that model.
+    """
+    prefix = V41_PREFIX
+    if "patches_per_image" not in tensors:
+        raise ValueError(f"{prefix} no patches_per_image")
+    counts = {}
+    for name in ("vit_grid", "patches_per_image", "types_per_image"):
+        tensor = tensors.get(name)
+        if tensor is None:
+            continue
+        if tensor.is_floating_point() or tensor.is_complex():
+            raise ValueError(f"{prefix} {name} is {tensor.dtype}, not an integer tensor")
+        counts[name] = tensor.reshape(-1).tolist()
+    grid_values = counts["vit_grid"]
+    if len(grid_values) % 2:
+        raise ValueError(
+            f"{prefix} vit_grid holds {len(grid_values)} values, not (height, width) pairs"
+        )
+    grids = list(zip(grid_values[0::2], grid_values[1::2]))
+    patches = counts["patches_per_image"]
+    tokens = counts.get("types_per_image")
+    images = len(grids)
+    if images == 0:
+        raise ValueError(f"{prefix} no images")
+    for name, count in (
+        ("placeholders", len(offsets)),
+        ("patch counts", len(patches)),
+        ("token counts", images if tokens is None else len(tokens)),
+    ):
+        if count != images:
+            raise ValueError(f"{prefix} {images} images but {count} {name}")
+    # A patch row holds at least one value.
+    if len(feature.shape) < 2 or 0 in feature.shape[1:]:
+        raise ValueError(
+            f"{prefix} pixel_values has shape {list(feature.shape)}, not rows of patches"
+        )
+    rows = feature.shape[0]
+    if sum(patches) != rows:
+        raise ValueError(f"{prefix} {sum(patches)} patches but the pixel tensor has {rows} rows")
+    if vision is not None:
+        patch_size = vision[0]
+        # The model's patch embedding is a Linear(3 * patch_size**2, ...) over
+        # each flattened row.
+        row_values = math.prod(feature.shape[1:])
+        if row_values != 3 * patch_size**2:
+            raise ValueError(
+                f"{prefix} each patch row holds {row_values} values, but the model's "
+                f"{patch_size}x{patch_size} patches take 3x{patch_size}x{patch_size} = "
+                f"{3 * patch_size**2}"
+            )
+    items = []
+    start = 0
+    previous_last = None
+    for index, ((height, width), count, (first, last)) in enumerate(zip(grids, patches, offsets)):
+        if height < 1 or width < 1 or height * width != count:
+            raise ValueError(
+                f"{prefix} image {index} has a {height}x{width} grid but {count} patches"
+            )
+        # SGLang writes the items' embeddings over the placeholders in prompt
+        # order, so the ranges must be in prompt order and must not overlap.
+        if previous_last is not None and first <= previous_last:
+            raise ValueError(
+                f"{prefix} image {index}'s placeholder {first}..={last} does not start "
+                f"after image {index - 1}'s, which ends at {previous_last}"
+            )
+        previous_last = last
+        span = last - first + 1
+        if tokens is not None and span != tokens[index]:
+            raise ValueError(
+                f"{prefix} image {index} fills {span} prompt positions but has "
+                f"{tokens[index]} tokens"
+            )
+        if vision is not None:
+            grid_tokens = _v41_image_tokens(height, width, vision[1])
+            if span != grid_tokens:
+                raise ValueError(
+                    f"{prefix} image {index} fills {span} prompt positions but its "
+                    f"{height}x{width} grid makes {grid_tokens} tokens"
+                )
+        pixels = feature[start : start + count]
+        items.append(
+            MultimodalDataItem(
+                modality=Modality.IMAGE,
+                # The scheduler receives the item pickled, and a view would
+                # carry every image's patches with it.
+                feature=pixels if images == 1 else pixels.clone(),
+                model_specific_data={"n_vit_h": int(height), "n_vit_w": int(width)},
+                offsets=[(first, last)],
+            )
+        )
+        start += count
+    return items
 
 
 def _aggregate_communicator_results(results: list, ok_message: str) -> tuple[bool, str]:
@@ -142,6 +274,23 @@ def _compute_aggregate_protobuf(
     )
 
 
+class NoEncoderForMedia(Exception):
+    """No encoder can take a request's media references (this worker runs no
+    encode dispatch, or its receiver has no encoder registered): the request
+    is refused, never run as text."""
+
+
+def _refuse_a_reserved_request_id(request_id: str) -> None:
+    """``HEALTH_CHECK`` begins only this servicer's own probe ids: SGLang's
+    scheduler skips such a request while it is busy, and the request
+    manager's abort paths leave it to the probe."""
+    if request_id.startswith("HEALTH_CHECK"):
+        raise ValueError(
+            f"request id {request_id!r} begins with HEALTH_CHECK, which the engine "
+            "reserves for its own health checks"
+        )
+
+
 def _scheduler_abort_detail(finish_reason: dict) -> str:
     """The engine's own account of an abort, for the constraint-failure status."""
     return (
@@ -149,11 +298,21 @@ def _scheduler_abort_detail(finish_reason: dict) -> str:
     )
 
 
+def _reads_cache_partition() -> bool:
+    """Whether the installed proto package declares ``GenerateRequest.cache_partition``."""
+    return "cache_partition" in sglang_scheduler_pb2.GenerateRequest.DESCRIPTOR.fields_by_name
+
+
 class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer):
     """
     Standalone gRPC service implementation using GrpcRequestManager.
     Fully separated from HTTP server with its own process and no shared globals.
     """
+
+    # A language-side worker's encode dispatch (SGLang's own encoder bootstrap
+    # server and receiver), started last in the constructor so one that raises
+    # leaves no port bound; ``None`` on every other worker.
+    encode_dispatch: EncodeDispatchBridge | None = None
 
     # The running window the schedulers computed, once every rank's load
     # snapshot has shown its bound (the bound does not change for the
@@ -172,6 +331,9 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         """Initialize the standalone gRPC service."""
         self.request_manager = request_manager
         self.server_args = server_args
+        # Read once: the grammar backend the scheduler was started with, which
+        # decides how an answer's structural tag is sent.
+        self._grammar_backend = sglang_grammar_backend(server_args)
         self.model_config = model_config
         self.model_info = model_info
         self.scheduler_info = scheduler_info
@@ -190,20 +352,12 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
                 revision=server_args.revision,
                 tokenizer_backend=server_args.tokenizer_backend,
             )
-        self.mm_receiver = None
-        if (
-            self.server_args.language_only
-            and self.server_args.encoder_transfer_backend == "zmq_to_scheduler"
-        ):
-            from sglang.srt.disaggregation import encode_receiver as mm_receiver
-
-            self.mm_receiver = mm_receiver.create_mm_receiver(self.server_args)
-
         # Parse KV events config for SubscribeKvEvents support
         self._kv_events_config: KVEventsConfig | None = None
-        if server_args.kv_events_config:
+        kv_events_config = getattr(resolved_server_args(server_args), "kv_events_config", None)
+        if kv_events_config:
             try:
-                self._kv_events_config = KVEventsConfig.from_cli(server_args.kv_events_config)
+                self._kv_events_config = KVEventsConfig.from_cli(kv_events_config)
                 if self._kv_events_config.publisher != "zmq":
                     logger.info(
                         "KV events publisher is '%s', SubscribeKvEvents disabled",
@@ -220,6 +374,13 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         # Start the request manager's event loop using auto_create_handle_loop
         self.request_manager.auto_create_handle_loop()
+
+        # Guard direct construction as well; serve_grpc runs the same refusal
+        # before launching schedulers.
+        if server_args.language_only:
+            refuse_a_frontend_receiver(server_args, "Python")
+            self.encode_dispatch = EncodeDispatchBridge(server_args)
+            self.encode_dispatch.start()
 
         logger.info("gRPC scheduler servicer initialized")
 
@@ -242,15 +403,16 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         response_generator = None
         try:
+            _refuse_a_reserved_request_id(request.request_id)
             # Convert gRPC request to internal format
             tokenized_req = self._convert_generate_request(request)
-            self._handle_epd_disaggregation_encode_request(request, tokenized_req)
 
             # Submit to request manager (automatically handles n>1)
             response_generator = self.request_manager.generate_request(
                 obj=tokenized_req,
                 request_id=request.request_id,
                 grpc_context=context,
+                before_send=self._encode_dispatch_for(request),
             )
 
             async for output in response_generator:
@@ -316,6 +478,9 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         except grpc.aio.AbortError:
             raise
+        except NoEncoderForMedia as e:
+            logger.warning(f"Generate refused request {request.request_id}: {e}")
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
         except ValueError as e:
             logger.warning(f"Generate invalid request {request.request_id}: {e}")
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
@@ -338,6 +503,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         logger.info(f"Receive embedding request: {request.request_id}")
 
         try:
+            _refuse_a_reserved_request_id(request.request_id)
             tokenized_req = self._convert_embed_request(request)
 
             future = await self.request_manager.embedding_request(
@@ -588,6 +754,14 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         # extras and none of the fields the gateway reads. msgspec's own
         # asdict is the conversion upstream uses on this type.
         server_args_dict = msgspec.structs.asdict(self.server_args)
+        resolved_kv_events = getattr(
+            resolved_server_args(self.server_args), "kv_events_config", None
+        )
+        if (
+            resolved_kv_events is not None
+            and server_args_dict.get("kv_events_config") != resolved_kv_events
+        ):
+            server_args_dict["kv_events_config"] = resolved_kv_events
         server_args_struct = Struct()
 
         def make_serializable(obj):
@@ -602,7 +776,10 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             else:
                 return str(obj)
 
-        serializable_args = make_serializable(server_args_dict)
+        # A credential among the args never leaves the engine.
+        serializable_args = redact_secrets(
+            make_serializable(redact_engine_secrets(server_args_dict))
+        )
         from smg_grpc_servicer.sglang.mm_defaults import encoder_dtype
 
         serializable_args["multimodal_encoder_dtype"] = encoder_dtype(
@@ -619,6 +796,10 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         item_limits = sglang_item_limits(self.server_args)
         if item_limits:
             serializable_args[MM_ITEM_LIMITS_KEY] = item_limits
+        # The fields of `GenerateRequest.cache_partition` that this servicer
+        # gives to the scheduler.
+        if _reads_cache_partition():
+            serializable_args["cache_partition_fields"] = "cache_salt,extra_key"
         # The engine's reasoning parser and where it starts a grammar on a
         # thinking prompt (after the thought with a parser, from the first
         # token without), for the gateway to shape a forced tool call's
@@ -630,7 +811,12 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         )
         # The grammar backend the scheduler runs, resolved (the raw argument
         # is None unless set), under the same key the Rust servicer reads.
-        grammar_backend_entry(serializable_args, sglang_grammar_backend(self.server_args))
+        grammar_backend = sglang_grammar_backend(self.server_args)
+        grammar_backend_entry(serializable_args, grammar_backend)
+        # The vocabulary of structural-tag nodes that backend takes, as the
+        # Rust launcher reports it: the Router spells an older xgrammar's
+        # structural tags in the older vocabulary.
+        structural_tag_vocabulary_entry(serializable_args, grammar_backend)
         # The gateway reads this worker's running window (its PD admission
         # bound, its share of the fleet's capacity) from `max_running_requests`
         # here, which is None unless the operator set the flag: the scheduler
@@ -683,7 +869,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
     def _rank_count(self) -> int:
         """How many schedulers publish a load snapshot, on either engine
         release (see `ServerArgsSection.scheduler_count`)."""
-        return EngineConfigView(self.server_args).server_args.scheduler_count
+        return EngineConfigView(resolved_server_args(self.server_args)).server_args.scheduler_count
 
     def _running_window(self) -> int:
         """The running window the schedulers enforce, in the flag's units: the
@@ -752,13 +938,16 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         loads = [convert_loads_to_protobuf(r) for r in results]
 
-        return sglang_scheduler_pb2.GetLoadsResponse(
+        response = sglang_scheduler_pb2.GetLoadsResponse(
             timestamp=datetime.now(timezone.utc).isoformat(),
             version=sglang.__version__,
-            dp_rank_count=len(loads),
+            dp_rank_count=1 if dp_rank is not None else self._rank_count(),
             loads=loads,
             aggregate=_compute_aggregate_protobuf(loads),
         )
+        if "dp_rank_count_verified" in response.DESCRIPTOR.fields_by_name:
+            response.dp_rank_count_verified = True
+        return response
 
     async def FlushCache(
         self,
@@ -915,7 +1104,22 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[common_pb2.KvEventBatch]:
         """Relay the scheduler's ZMQ KV cache events, every DP rank's publisher,
-        as one gRPC stream (see ``smg_grpc_servicer.kv_relay``)."""
+        as one gRPC stream (see ``smg_grpc_servicer.kv_relay``), or stream load
+        records alone when ``request.loads_only`` is set."""
+        if request.loads_only:
+            if getattr(self.request_manager, "load_snapshot_reader", None) is None:
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records unavailable: no load_snapshot_reader on request manager",
+                )
+                return
+            async for batch in stream_load_records(
+                self._load_source(),
+                context,
+                ranks=range(dp_rank_count(resolved_server_args(self.server_args))),
+            ):
+                yield batch
+            return
         if self._kv_events_config is None:
             await context.abort(
                 grpc.StatusCode.UNIMPLEMENTED,
@@ -926,38 +1130,121 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         async for batch in subscribe_kv_events(
             self._kv_events_config,
-            self.server_args,
+            resolved_server_args(self.server_args),
             request.start_sequence_number,
             context,
-            load_source=self._load_record,
+            load_source=self._load_source(),
+            load_records_before_first_batch=request.load_records_before_first_batch,
         ):
             yield batch
+
+    def _load_snapshot(self) -> LoadSource:
+        """Read every published rank once and index by ``dp_rank`` for one tick."""
+        snapshots = list(self.request_manager.load_snapshot_reader.read_all())
+        if not snapshots:
+            return lambda _dp_rank: None
+        return load_record_lookup(snapshots, dp_rank_count=max(1, self._rank_count()))
 
     def _load_record(self, dp_rank: int | None) -> common_pb2.EngineLoad | None:
         """The load record the KV-event stream carries for ``dp_rank``: the
         scheduler's published snapshot as ``GetLoads`` reports it, read for
-        every batch and heartbeat; ``None`` while none is published. A read
+        stamped batches and single-rank callers (heartbeat sweeps use
+        :meth:`_load_snapshot`); ``None`` while none is published. A read
         that raises is the recorder's to report."""
-        return load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
+        record = load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
+        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = max(1, self._rank_count())
+        return record
 
-    def _handle_epd_disaggregation_encode_request(
+    def _load_source(self) -> LoadSource:
+        return SnapshotLoadSource(self._load_record, self._load_snapshot)
+
+    def _encode_dispatch_for(
         self,
         grpc_req: sglang_scheduler_pb2.GenerateRequest,
-        tokenized_req: TokenizedGenerateReqInput,
-    ) -> None:
-        if not self.mm_receiver:
-            return
-
-        image_urls = list(grpc_req.mm_inputs.image_urls)
-        if not image_urls:
-            return
-
-        encode_req = self.mm_receiver.build_and_send_encode_request(
-            image_urls=image_urls,
-            rid=grpc_req.request_id,
+    ) -> BeforeSend | None:
+        """On a language-side worker, the step that sends a request's media
+        references to the encoders as SGLang's own frontend does, run by the
+        request manager on each request the scheduler receives (each choice of
+        an n>1 request under its own id, as the Rust servicer dispatches
+        them); ``None`` when there is nothing to dispatch, preprocessed pixels
+        included, and references refused on any other worker. The scheduler's
+        request then carries what the receiver set: the wait flag, the
+        per-encoder assignment and the encoder list."""
+        mm_inputs = grpc_req.mm_inputs
+        image_urls, video_urls, audio_urls = (
+            list(mm_inputs.image_urls),
+            list(mm_inputs.video_urls),
+            list(mm_inputs.audio_urls),
         )
-        tokenized_req.need_wait_for_mm_inputs = bool(encode_req.need_wait_for_mm_inputs)
-        tokenized_req.num_items_assigned = encode_req.num_items_assigned
+        if mm_inputs.HasField("pixel_values") or not (image_urls or video_urls or audio_urls):
+            return None
+        if self.encode_dispatch is None:
+            raise NoEncoderForMedia(
+                "multimodal payload carries media references but no preprocessed tensors, "
+                "and this worker runs no encode dispatch (not a language-only worker of an "
+                "encode/prefill-disaggregated deployment)"
+            )
+        if self.encode_dispatch.transport_mode == "grpc" and (video_urls or audio_urls):
+            raise ValueError(
+                "multimodal payload names video or audio references; the encoders' gRPC "
+                "transport takes image references only (the engine's HTTP encoders take "
+                "video and audio)"
+            )
+        dispatch = self.encode_dispatch
+        loop = asyncio.get_running_loop()
+
+        def before_send(
+            obj: TokenizedGenerateReqInput, state: GrpcReqState
+        ) -> Callable[[], None] | None:
+            rid = obj.rid
+
+            def on_error(message: str, code: int) -> None:
+                if loop.is_closed():
+                    return
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self._forward_encode_failure(rid, state, message, code),
+                        loop,
+                    )
+                except RuntimeError:
+                    pass
+
+            request, release = dispatch.send(rid, image_urls, video_urls, audio_urls, on_error)
+            if not request.need_wait_for_mm_inputs:
+                if release is not None:
+                    release()
+                raise NoEncoderForMedia(
+                    "no encoder is registered with this language-only worker: the "
+                    "request's media cannot be encoded"
+                )
+            obj.need_wait_for_mm_inputs = True
+            obj.num_items_assigned = request.num_items_assigned
+            obj.encoder_urls = request.encoder_urls
+            return release
+
+        return before_send
+
+    async def _forward_encode_failure(
+        self, rid: str, state: GrpcReqState, message: str, code: int
+    ) -> None:
+        """A failure the receiver reports goes to the scheduler as SGLang's own
+        frontend sends it (``EncoderDispatchErrorReq``): the scheduler fails
+        the request waiting for its media under that exact id, with the
+        receiver's message and code. A request that has finished, or whose id
+        a later request has taken, is not reported. A notice the socket fails
+        aborts the request with that message and code."""
+        if self.request_manager.rid_to_state.get(rid) is not state or state.finished:
+            return
+        from sglang.srt.managers.io_struct import EncoderDispatchErrorReq
+
+        reason = {"type": "abort", "message": message, "status_code": code}
+        notice = EncoderDispatchErrorReq(rid=rid, error_msg=message, error_code=code)
+        try:
+            await self.request_manager.send_for_request(notice, state, reason)
+        except Exception:
+            logger.exception("The encode failure of request %s did not reach the scheduler", rid)
+            await self.request_manager.abort_request(rid, finished_reason=reason)
 
     # Helper methods for request/response conversion
 
@@ -1006,6 +1293,13 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         # Parse multimodal inputs if present
         mm_inputs = None
+        if (
+            grpc_req.HasField("mm_inputs")
+            and not grpc_req.mm_inputs.HasField("pixel_values")
+            and V41_MARKER in grpc_req.mm_inputs.model_specific_tensors
+        ):
+            # Grids without the pixels they describe would drop the images unseen.
+            raise ValueError(f"{V41_PREFIX} no pixel_values to cut its per-image items from")
         if grpc_req.HasField("mm_inputs") and grpc_req.mm_inputs.HasField("pixel_values"):
             mm_inputs = self._parse_mm_inputs(grpc_req.mm_inputs, extra_mm_inputs, len(input_ids))
 
@@ -1016,6 +1310,13 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             # servicer's own answer: hidden states are served by the Rust one.
             refuse_hidden_states_above_server_mode()
             refuse_hidden_states_on_this_servicer()
+
+        # An empty string is unset. SGLang's tokenizer manager applies that
+        # rule, and a request on this path does not pass through it.
+        extra_key = cache_salt = None
+        if _reads_cache_partition():
+            extra_key = grpc_req.cache_partition.extra_key or None
+            cache_salt = grpc_req.cache_partition.cache_salt or None
 
         return TokenizedGenerateReqInput(
             rid=grpc_req.request_id,
@@ -1039,6 +1340,8 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             bootstrap_port=bootstrap_port,
             bootstrap_room=bootstrap_room,
             require_reasoning=require_reasoning,
+            extra_key=extra_key,
+            cache_salt=cache_salt,
         )
 
     @staticmethod
@@ -1087,14 +1390,30 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
                     "failed to find the placeholder token in input_ids. "
                     "Check that placeholder_token_id matches the tokenized image token."
                 )
+            feature = self._decode_tensor_data(batch.pixel_values)
+            tensors = {
+                key: self._decode_tensor_data(value)
+                for key, value in batch.model_specific_tensors.items()
+            }
+            if modality != Modality.IMAGE and V41_MARKER in tensors:
+                # Only an image batch is cut into V4.1 items. Under the video
+                # label the batch would go on as a video item, which SGLang's
+                # V4.1 model has no embedder for.
+                raise ValueError(f"{V41_PREFIX} vit_grid on a video batch")
+            if modality == Modality.IMAGE and V41_MARKER in tensors:
+                if token is None:
+                    # SGLang pads the image positions only when the id is set.
+                    # Without it the model finds no position for the items'
+                    # embeddings and fails in the scheduler.
+                    raise ValueError(f"{V41_PREFIX} no im_token_id")
+                vision = v41_vision(self.model_config.hf_config)
+                mm_items.extend(_deepseek_v41_items(feature, tensors, offsets, vision))
+                continue
             mm_items.append(
                 MultimodalDataItem(
                     modality=modality,
-                    feature=self._decode_tensor_data(batch.pixel_values),
-                    model_specific_data={
-                        key: self._decode_tensor_data(value)
-                        for key, value in batch.model_specific_tensors.items()
-                    },
+                    feature=feature,
+                    model_specific_data=tensors,
                     offsets=offsets or None,
                 )
             )
@@ -1153,6 +1472,18 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             ebnf_grammar = grpc_params.ebnf_grammar
         elif grpc_params.HasField("structural_tag"):
             structural_tag = grpc_params.structural_tag
+            # A tag that is a JSON answer's schema alone goes as that schema
+            # to a backend the tag is not spelled for (llguidance, outlines).
+            schema = answer_schema_in_place_of_tag(
+                structural_tag, self._grammar_backend, SGLANG_SCHEMA_BACKENDS
+            )
+            if schema is not None:
+                logger.debug(
+                    "a structural tag that is a JSON answer's schema alone goes to the "
+                    "%s grammar backend as that schema",
+                    self._grammar_backend,
+                )
+                json_schema, structural_tag = schema, None
 
         # Handle optional parameters conversion
         custom_params = (
@@ -1385,4 +1716,8 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             self.health_servicer.set_not_serving()
 
         # Shutdown request manager (handles its own tasks)
-        await self.request_manager.shutdown()
+        try:
+            await self.request_manager.shutdown()
+        finally:
+            if self.encode_dispatch is not None:
+                self.encode_dispatch.shutdown()

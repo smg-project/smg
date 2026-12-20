@@ -1,28 +1,15 @@
-//! The ids of an output's tool calls.
-//!
-//! A client keeps its calls and their results by id across a conversation, so an id must not
-//! repeat between one turn's calls and the next's. The engine mints them from a nonce drawn when
-//! it is made, so no table, assembler or caller chooses one: the output's call `index` is the
-//! nonce `index` steps on, written as `call_` and 24 lowercase hex characters, the shape the
-//! gateway's other parsers mint, so a client tells no difference between them.
+//! An id must not repeat between one turn's calls and the next's; `call_` and 24 lowercase hex
+//! characters is the shape the gateway's other parsers mint.
 
-/// The hex characters after `call_`.
+const PREFIX: &str = "call_";
 const HEX: usize = 24;
-/// The ids count within those characters.
+const DIGITS: &[u8; 16] = b"0123456789abcdef";
 const MASK: u128 = (1u128 << (4 * HEX)) - 1;
 
-/// Where one output's call ids count from.
-///
-/// [`CallIds::fresh`] draws the nonce at random (96 bits), so no two engines share one and an
-/// output's ids are distinct from every other output's; within the output, call `index` adds
-/// `index` to the nonce, so the ids are distinct from each other and the same for the output
-/// however its stream is cut. A time-ordered UUIDv7 would not do for the nonce: its in-process
-/// counter steps consecutive values by one within a millisecond, which would make one engine's
-/// call 1 the next engine's call 0. [`CallIds::from_nonce`] names the nonce, for a replay that
-/// wants the ids reproducible.
+/// The nonce is random; a UUIDv7 would not do, since its counter steps consecutive values by one,
+/// making one engine's call 1 the next engine's call 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallIds {
-    /// The first call's number.
     base: u128,
 }
 
@@ -46,15 +33,18 @@ impl CallIds {
 
     /// The id of the output's call `index`.
     pub fn id(&self, index: u32) -> String {
-        format!(
-            "call_{:0width$x}",
-            self.base.wrapping_add(u128::from(index)) & MASK,
-            width = HEX
-        )
+        let number = self.base.wrapping_add(u128::from(index)) & MASK;
+        let mut id = String::with_capacity(PREFIX.len() + HEX);
+        id.push_str(PREFIX);
+        id.extend(
+            (0..HEX)
+                .rev()
+                .map(|digit| char::from(DIGITS[((number >> (4 * digit)) & 0xf) as usize])),
+        );
+        id
     }
 }
 
-/// Whether `id` has the shape the engine mints: `call_` and 24 lowercase hex characters.
 #[cfg(test)]
 pub(crate) fn is_minted(id: &str) -> bool {
     id.strip_prefix("call_").is_some_and(|hex| {
@@ -107,5 +97,15 @@ mod tests {
         let ids = CallIds::from_nonce("ffffffffffffffffffffffff").expect("24 hex");
         assert_eq!(ids.id(0), "call_ffffffffffffffffffffffff");
         assert_eq!(ids.id(1), "call_000000000000000000000000");
+    }
+
+    #[test]
+    fn an_id_takes_its_own_length_of_room() {
+        let ids = CallIds::from_nonce("000000000000000000000000").expect("24 hex");
+        for index in [0, 9, u32::MAX] {
+            let id = ids.id(index);
+            assert!(is_minted(&id), "{id}");
+            assert_eq!(id.capacity(), id.len(), "{id}");
+        }
     }
 }

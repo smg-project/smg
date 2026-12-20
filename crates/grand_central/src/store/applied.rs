@@ -1,0 +1,163 @@
+//! Each published world keeps the spec its decisions run under.
+
+#[cfg(feature = "in-process")]
+use std::sync::Arc;
+use std::{ops::Deref, time::Instant};
+
+#[cfg(feature = "in-process")]
+use smg_worker::load::state::LoadSnapshot;
+
+#[cfg(feature = "in-process")]
+use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
+#[cfg(not(feature = "in-process"))]
+use crate::stages::Lifecycle;
+use crate::{document::spec::AppliedSpec, store::StaleGeneration, tracking::lease::Membership};
+
+/// All three counts are zero without `in-process`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EngineFaults {
+    pub decisions: u64,
+    pub events: u64,
+    pub upkeep: u64,
+}
+
+/// Decisions hold the spec only through their world, so only a thread applying a spec or publishing
+/// a world frees retired stages.
+#[derive(Debug)]
+pub(crate) struct Applied {
+    #[cfg(feature = "in-process")]
+    engine: Arc<InProcess>,
+    #[cfg(feature = "in-process")]
+    spec: SpecHandle,
+    #[cfg(not(feature = "in-process"))]
+    spec: AppliedSpec,
+}
+
+impl Applied {
+    /// The store starts with [`AppliedSpec::unbound`]. Pass the store clock's origin.
+    pub(crate) fn unbound(origin: Instant) -> Self {
+        let spec = AppliedSpec::unbound();
+        #[cfg(feature = "in-process")]
+        let applied = {
+            let engine = Arc::new(InProcess::with_origin(spec, origin));
+            let spec = engine.spec();
+            Self { engine, spec }
+        };
+        #[cfg(not(feature = "in-process"))]
+        let applied = {
+            let _ = origin;
+            Self { spec }
+        };
+        applied
+    }
+
+    /// Take the workers lock then the loads lock and, with both held, call this after the last
+    /// check that can refuse the generation; publish the spec on success.
+    pub(crate) fn next(&self, spec: AppliedSpec) -> Result<Self, StaleGeneration> {
+        #[cfg(feature = "in-process")]
+        let next = {
+            self.engine.apply(spec)?;
+            Self {
+                engine: Arc::clone(&self.engine),
+                spec: self.engine.spec(),
+            }
+        };
+        #[cfg(not(feature = "in-process"))]
+        let next = {
+            let (standing, offered) = (self.spec.generation(), spec.generation());
+            if offered <= standing {
+                return Err(StaleGeneration { standing, offered });
+            }
+            spec.engine().succeed(self.spec.engine());
+            Self { spec }
+        };
+        Ok(next)
+    }
+
+    pub(crate) fn tell_built_new(&self, word: &Membership<'_>) {
+        #[cfg(feature = "in-process")]
+        self.engine.on_membership_built_new(word);
+        #[cfg(not(feature = "in-process"))]
+        self.spec.engine().on_membership(word);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(any(feature = "controller", test)),
+        expect(dead_code, reason = "a controller's deciding thread asks it")
+    )]
+    pub(crate) fn front(&self) -> Loaded<'_, '_> {
+        self.spec.under(&self.engine)
+    }
+
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(
+            clippy::unused_self,
+            reason = "a build without the front holds no count"
+        )
+    )]
+    pub(crate) fn faults(&self) -> EngineFaults {
+        #[cfg(feature = "in-process")]
+        let [decisions, events, upkeep] = self.engine.held_faults();
+        #[cfg(not(feature = "in-process"))]
+        let [decisions, events, upkeep] = [0; 3];
+        EngineFaults {
+            decisions,
+            events,
+            upkeep,
+        }
+    }
+
+    /// Call under the workers lock.
+    pub(crate) fn on_membership(&self, word: &Membership<'_>) {
+        #[cfg(feature = "in-process")]
+        self.engine.on_membership(word);
+        #[cfg(not(feature = "in-process"))]
+        self.spec.engine().on_membership(word);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "a controller's tick asks it")
+    )]
+    pub(crate) fn sweep(&self, now: Instant) {
+        self.engine.upkeep(now);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "a controller's read of its load monitor asks it")
+    )]
+    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
+        self.engine.reported(loads, now);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "a controller's metrics page asks it")
+    )]
+    pub(crate) fn render_series(&self, out: &mut String) {
+        self.engine.render_admissions(out);
+        self.engine.render_hosts(out);
+        self.engine.render_sessions(out);
+    }
+}
+
+impl Deref for Applied {
+    type Target = AppliedSpec;
+
+    fn deref(&self) -> &AppliedSpec {
+        &self.spec
+    }
+}
+
+// Keep `cfg(test)` separate so the test lints recognize this module.
+#[cfg(test)]
+#[cfg(feature = "in-process")]
+#[path = "../../tests/unit/store/applied/tests.rs"]
+mod tests;

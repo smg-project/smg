@@ -1,0 +1,1943 @@
+use super::*;
+use crate::{
+    engine::{
+        decision::{Pair, Targets},
+        framework::Picker,
+        view::DecodeKv,
+    },
+    stages::{
+        pickers::{target_of, Best},
+        scorers::{
+            tests::{candidate, kept, report, unlike_the_default},
+            SessionAffinity, TIE_EPSILON_SECS,
+        },
+    },
+    tracking::rank_credit::{tests::take_lane, HeldCredit, RANK_CREDIT_KEPT},
+};
+
+impl LeastLoad {
+    /// One rank's held work as a decision reads it: token-work, a send of
+    /// no stated size at the mean prefill, and requests.
+    fn held_word_at(&self, worker: WorkerId, dp_rank: u16) -> (u64, u64) {
+        self.sent
+            .credits()
+            .tally
+            .load()
+            .get(&(worker, dp_rank))
+            .map_or((0, 0), |since| {
+                let (HeldCredit { tokens, requests }, unsized_held) = since.held_for_test();
+                let unsized_held = u64::from(unsized_held);
+                (
+                    tokens + unsized_held * u64::from(self.mean_prefill_tokens),
+                    requests,
+                )
+            })
+    }
+
+    fn settle_of(&self, worker: WorkerId, dp_rank: u16) {
+        if let Some(since) = self.sent.credits().tally.load().get(&(worker, dp_rank)) {
+            since.settle_for_test();
+        }
+    }
+
+    fn lanes_and_folds_at(&self, worker: WorkerId, dp_rank: u16) -> (usize, [u32; 2]) {
+        let tally = self.sent.credits().tally.load();
+        tally.get(&(worker, dp_rank)).map_or((0, [0, 0]), |since| {
+            let ([first, second], _) = since.folds_for_test();
+            (since.singles_for_test(), [first.1, second.1])
+        })
+    }
+}
+
+fn send_to(ll: &LeastLoad, row: &Candidate, at_micros: u64, tokens: u32) {
+    let lease = Lease {
+        issued_micros: at_micros,
+        tokens,
+        ..Lease::default()
+    };
+    ll.on_dispatched(&lease, &target_of(row), Side::Single, 0);
+}
+
+#[test]
+fn least_load_prices_work_over_drain_and_credits_a_dispatch_until_its_report() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    pool[0].load = Some(report(1, 0));
+    pool[0].load_sampled_at_micros = 1_000;
+    pool[1].load = Some(report(0, 4096));
+    pool[1].load_sampled_at_micros = 1_000;
+    let mut scores = [0.0f32; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 0.0],
+        "one running request beats a queue of 4096 tokens"
+    );
+
+    let lease = Lease {
+        issued_micros: 2_000,
+        tokens: 8_192,
+        ..Lease::default()
+    };
+    ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 0);
+    assert_eq!(ll.held(pool[0].id), 1);
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(scores, [0.0, 1.0], "the credited worker now costs more");
+
+    pool[0].load_sampled_at_micros = 3_000;
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(ll.held(pool[0].id), 0);
+    assert_eq!(scores, [1.0, 0.0]);
+
+    ll.on_dispatched(&lease, &target_of(&pool[1]), Side::Single, 0);
+    ll.on_membership(&Membership::Removed(pool[1].id));
+    assert_eq!(ll.held(pool[1].id), 0);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn decode_prices_active_kv_after_credit_release() {
+    use std::time::{Duration, Instant};
+
+    use smg_worker::{
+        load::state::{one_rank_load, LoadSnapshot},
+        test_support::worker_with_model_aliases,
+        worker::WorkerType,
+    };
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            records::{DecisionClock, Live, PoolRecords},
+            view::LoadReportCutoff,
+        },
+    };
+
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let spec = AppliedSpec::validate(&PolicySpec::preset("least_load").unwrap()).unwrap();
+    let rr = AppliedSpec::validate(&PolicySpec::preset("round_robin").unwrap()).unwrap();
+    let clock = DecisionClock::new();
+    let workers = ["http://a:1", "http://b:2", "http://c:3"]
+        .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
+    let at = Instant::now() + Duration::from_millis(2);
+    COUNT_WAITS.set(Vec::new());
+    let mut storage = None;
+    for third in [Some(128_000), Some(0), None] {
+        let records = PoolRecords::new(&workers, &spec, &clock);
+        let reports = [
+            (3, 0.65, Some(128_000)),
+            (8, 0.03, Some(128_000)),
+            (10, 0.1, third),
+        ];
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            workers
+                .iter()
+                .zip(reports)
+                .filter_map(|(w, (running, active, capacity))| {
+                    let mut load = one_rank_load(0, 0.9, 0.0);
+                    load.sampled_at = Some(at);
+                    load.loads[0].num_running_reqs = running;
+                    load.loads[0].active_token_usage = Some(active);
+                    load.loads[0].max_total_num_tokens = capacity?;
+                    Some((w.url().to_owned(), load))
+                })
+                .collect(),
+            |url| workers.iter().find(|w| w.url() == url).cloned(),
+        );
+        let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
+        assert!(live.decode_kv(rr.engine(), workers.len()).is_none());
+        let mut rows = Vec::new();
+        for contended in [true, false] {
+            let _claim = contended.then(|| records.hold_conversion());
+            let (pool, _) = records.write(&workers, &live, &mut rows);
+            let view = live.decode_kv(spec.engine(), workers.len());
+            let facts = RequestFacts {
+                decode_kv: view.as_ref(),
+                ..Default::default()
+            };
+            send_to(&ll, &pool[0], 1_000, 84_000);
+            assert_eq!(ll.held(pool[0].id), 1);
+            let mut scores = [0.0; 2];
+            ll.score(&facts, pool, &kept(2), &mut scores);
+            assert_eq!(ll.held(pool[0].id), 0);
+            assert_eq!(scores, [0.0, 1.0]);
+
+            scores.fill(f32::NAN);
+            let (_, front) = ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
+            if third == Some(0) {
+                assert_eq!(front, ScoreFront::Whole);
+            } else {
+                assert_eq!(front, ScoreFront::Unsaid);
+                assert_eq!(scores, [0.0, 1.0]);
+            }
+            let mut all = [0.0; 3];
+            let reads = Cell::new(0);
+            ll.score_with(&facts, pool, &kept(3), &mut all, |row| {
+                reads.set(reads.get() + 1);
+                row.load.as_ref()
+            });
+            assert_eq!(reads.get(), 3);
+            // Switching from complete to mixed coverage must reuse the same allocation.
+            let waits = COUNT_WAITS.take();
+            assert!(waits.capacity() >= workers.len());
+            assert_eq!(*storage.get_or_insert(waits.as_ptr()), waits.as_ptr());
+            COUNT_WAITS.set(waits);
+            assert_eq!(all[0] > all[1], third == Some(0));
+            if third.is_none() {
+                assert_eq!(
+                    all,
+                    [0.0, 1.0, 1.0],
+                    "a missing peer takes the best baseline"
+                );
+            }
+            if third == Some(0) {
+                let cutoff = LoadReportCutoff::new(2_000, 1);
+                pool[2].load_sampled_at_micros = 999;
+                ll.score_with(&facts, pool, &kept(3), &mut all, |row| cutoff.load(row));
+                assert_eq!(all, [0.0, 1.0, 1.0]);
+            }
+            for role in [Role::Single, Role::Prefill] {
+                pool[0].role = role;
+                pool[1].role = role;
+                ll.score(&facts, pool, &kept(2), &mut scores);
+                assert_eq!(scores, [1.0, 0.0], "{role:?} keeps the count estimate");
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_work_rounds_once_above_f32_integer_precision() {
+    for (active, mean, running, queue, credit, expected) in [
+        (17_000_002, 1024, 128, 1027, [0, 0], [1.0, 1.0]),
+        (1024, 32_768, 512, 3, [3, 2], [1.0, 0.0]),
+    ] {
+        let ll = LeastLoad::new(0.15, mean, 2000.0);
+        let view = DecodeKv {
+            pages: &[Arc::new([active; DECODE_PAGE])],
+            covered: true,
+        };
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..Default::default()
+        };
+        let mut pool = [candidate(0, 0), candidate(1, 0)];
+        for (i, row) in pool.iter_mut().enumerate() {
+            row.role = Role::Decode;
+            row.decode_slot = std::num::NonZeroU32::new(i as u32 + 1);
+            row.load = Some(report(running, queue + 2 * i as u32));
+            row.load_sampled_at_micros = 1_000;
+            if credit[i] > 0 {
+                send_to(&ll, row, 2_000, credit[i]);
+            }
+        }
+        let mut pair = [0.0; 2];
+        ll.score(&facts, &pool, &[0, 1], &mut pair);
+        let mut full = [0.0; 2];
+        ll.score_front(&facts, &pool, &[0, 1], &[0, 1], &mut full);
+        assert_eq!([pair, full], [expected; 2]);
+    }
+}
+
+#[test]
+fn decode_transfer_counts_once_while_waiting_and_running() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    for (row, expected) in [
+        (report(1, 32_768), 33_792.0),
+        (report(2, 0), 33_792.0),
+        (report(1, 40_000), 41_024.0),
+    ] {
+        let sent = SentCredit {
+            requests: 1,
+            tokens: 256,
+            unsized_requests: 0,
+        };
+        assert_eq!(
+            ll.owed_row(&row, 0, sent, 1024.0, Some(33_792)),
+            expected + 256.0
+        );
+    }
+}
+
+#[test]
+fn a_credit_dates_from_the_dispatch_and_not_from_the_decision() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0)];
+    pool[0].load = Some(report(0, 0));
+    let lease = Lease {
+        issued_micros: 100,
+        tokens: 10,
+        ..Lease::default()
+    };
+    // Decided at 100, held in a queue, dispatched at 300.
+    ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 200);
+    let mut scores = [0.0f32; 1];
+    pool[0].load_sampled_at_micros = 200;
+    ll.score(&RequestFacts::default(), &pool, &kept(1), &mut scores);
+    assert_eq!(
+        ll.held(pool[0].id),
+        1,
+        "a sample before the dispatch keeps the credit"
+    );
+    pool[0].load_sampled_at_micros = 300;
+    ll.score(&RequestFacts::default(), &pool, &kept(1), &mut scores);
+    assert_eq!(
+        ll.held(pool[0].id),
+        0,
+        "a sample at the dispatch releases it"
+    );
+}
+
+#[test]
+fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
+    let mut pool = [candidate(0, 2), candidate(1, 2)];
+    pool[0].load = Some(report(0, 0));
+    pool[1].load = Some(report(0, 0));
+    let unstated = Lease {
+        issued_micros: 2_000,
+        ..Lease::default()
+    };
+    let stated = Lease {
+        tokens: 48,
+        ..unstated
+    };
+    let report = pool[0].load.as_ref().unwrap();
+    let facts = RequestFacts::default();
+    for mean in [512, 2_048] {
+        let ll = LeastLoad::new(0.15, mean, 2000.0);
+        let running_mean = mean as f32 * LeastLoad::running_work_share(pool[0].role);
+        let in_flight = ll.owed_row(report, 2, SentCredit::default(), running_mean, None);
+        assert_eq!(in_flight, 2.0 * mean as f32);
+        for _ in 0..2 {
+            ll.on_dispatched(&unstated, &target_of(&pool[0]), Side::Single, 0);
+            ll.on_dispatched(&stated, &target_of(&pool[1]), Side::Single, 0);
+        }
+        assert_eq!(ll.held_word_at(pool[0].id, 0), (2 * u64::from(mean), 2));
+        let unstated_read = ll.sent.read(&facts, &pool[0]);
+        let unstated_sent = SentCredit {
+            requests: unstated_read.requests,
+            tokens: unstated_read.tokens,
+            unsized_requests: unstated_read.unsized_requests,
+        };
+        assert_eq!(
+            (unstated_sent.tokens, unstated_sent.unsized_requests),
+            (0, 2)
+        );
+        assert_eq!(
+            ll.owed_row(report, 2, unstated_sent, running_mean, None),
+            in_flight
+        );
+        assert_eq!(ll.held_word_at(pool[1].id, 0), (96, 2));
+        let stated_read = ll.sent.read(&facts, &pool[1]);
+        let stated_sent = SentCredit {
+            requests: stated_read.requests,
+            tokens: stated_read.tokens,
+            unsized_requests: stated_read.unsized_requests,
+        };
+        assert_eq!(
+            ll.owed_row(report, 2, stated_sent, running_mean, None),
+            96.0
+        );
+    }
+}
+
+#[test]
+fn a_membership_snapshot_keeps_only_the_tallies_of_its_ids() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let pool = [candidate(0, 0), candidate(1, 0)];
+    let lease = Lease::default();
+    ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 0);
+    ll.on_dispatched(&lease, &target_of(&pool[1]), Side::Single, 0);
+    ll.on_membership(&Membership::Snapshot(&[pool[0].id]));
+    assert_eq!(ll.held(pool[0].id), 1);
+    assert_eq!(
+        ll.held(pool[1].id),
+        0,
+        "a worker the snapshot lacks is gone"
+    );
+}
+
+#[test]
+fn a_dark_fleet_scores_by_in_flight_and_a_missing_report_by_the_peer_baseline() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let pool = [candidate(0, 3), candidate(1, 1)];
+    let mut scores = [0.0f32; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(scores, [0.0, 1.0]);
+    let mut mixed = pool;
+    mixed[0].load = Some(report(0, 0));
+    mixed[0].in_flight = 0;
+    ll.score(&RequestFacts::default(), &mixed, &kept(2), &mut scores);
+    assert_eq!(scores[0], 1.0, "the idle reporting worker wins");
+    assert!(
+        scores[1] < 1.0,
+        "the dark worker starts from the baseline plus its in-flight"
+    );
+}
+
+#[test]
+fn a_row_without_a_report_drains_at_its_peers_mean_rate() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 4), candidate(2, 0)];
+    for row in &mut pool {
+        row.role = Role::Prefill;
+    }
+    pool[0].load = Some(LoadRow {
+        live_rate: 8_000,
+        ..report(0, 0)
+    });
+    pool[2].load = Some(LoadRow {
+        live_rate: 1_000,
+        ..report(1, 0)
+    });
+    let mut scores = [0.0f32; 3];
+    ll.score(&RequestFacts::default(), &pool, &kept(3), &mut scores);
+    assert!(scores[0] > scores[1] && scores[1] > scores[2], "{scores:?}");
+}
+
+#[test]
+fn a_first_row_without_a_rate_drains_at_the_mean_of_the_rows_behind_it() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    for row in &mut pool {
+        row.role = Role::Prefill;
+    }
+    pool[0].load = Some(LoadRow {
+        live_rate: 0,
+        ..report(4, 0)
+    });
+    pool[1].load = Some(LoadRow {
+        live_rate: 8_000,
+        ..report(0, 0)
+    });
+    pool[2].load = Some(LoadRow {
+        live_rate: 1_000,
+        ..report(1, 0)
+    });
+    let mut scores = [0.0f32; 3];
+    ll.score(&RequestFacts::default(), &pool, &kept(3), &mut scores);
+    assert!(scores[1] > scores[0] && scores[0] > scores[2], "{scores:?}");
+    assert_eq!(ll.mean_rate(&pool, &kept(3), |c| c.load.as_ref()), 4_500.0);
+}
+
+#[test]
+fn a_row_without_a_report_drains_at_the_mean_a_row_without_a_rate_waits_for() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [
+        candidate(0, 0),
+        candidate(1, 4),
+        candidate(2, 0),
+        candidate(3, 0),
+    ];
+    for row in &mut pool {
+        row.role = Role::Prefill;
+    }
+    pool[0].load = Some(LoadRow {
+        live_rate: 0,
+        ..report(0, 0)
+    });
+    pool[2].load = Some(LoadRow {
+        live_rate: 8_000,
+        ..report(0, 0)
+    });
+    pool[3].load = Some(LoadRow {
+        live_rate: 1_000,
+        ..report(1, 0)
+    });
+    let mut scores = [0.0f32; 4];
+    ll.score(&RequestFacts::default(), &pool, &kept(4), &mut scores);
+    assert_eq!(
+        (scores[0], scores[2]),
+        (1.0, 1.0),
+        "the idle rows cost nothing"
+    );
+    assert!(scores[1] < 1.0 && scores[1] > scores[3], "{scores:?}");
+}
+
+#[test]
+fn a_fleet_whose_reports_state_no_rate_ranks_by_its_work() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    pool[0].load = Some(LoadRow {
+        live_rate: 0,
+        ..report(2, 0)
+    });
+    pool[1].load = Some(LoadRow {
+        live_rate: 0,
+        ..report(1, 0)
+    });
+    let mut scores = [0.0f32; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(scores, [0.0, 1.0]);
+    assert_eq!(
+        ll.mean_rate(&pool, &kept(2), |c| c.load.as_ref()),
+        ll.default_throughput
+    );
+}
+
+#[test]
+fn kv_pressure_raises_the_cost_of_an_otherwise_equal_worker() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    pool[0].load = Some(report(1, 0));
+    pool[1].load = Some(LoadRow {
+        kv_usage_permille: 900,
+        active_kv_permille: 900,
+        ..report(1, 0)
+    });
+    let mut scores = [0.0f32; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(scores, [1.0, 0.0]);
+}
+
+#[test]
+fn reclaimable_prefix_cache_does_not_make_an_idle_worker_busy() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    pool[0].load = Some(LoadRow {
+        kv_usage_permille: 1000,
+        active_kv_permille: 0,
+        ..report(0, 0)
+    });
+    pool[1].load = Some(LoadRow {
+        kv_usage_permille: 500,
+        active_kv_permille: 500,
+        ..report(1, 0)
+    });
+    let mut scores = [0.0f32; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(scores[0], 1.0, "the idle worker wins");
+    assert!(
+        scores[1] < 1.0,
+        "the busy worker's held share is the pressure"
+    );
+}
+
+#[test]
+fn the_kv_barrier_reads_the_active_share_at_its_clamp() {
+    let scorer = LeastLoad::new(0.15, 1024, 2000.0);
+    let row = |active: u16, total: u16, queued: u32| LoadRow {
+        active_kv_permille: active,
+        kv_usage_permille: total,
+        queued,
+        live_rate: 2000,
+        ..LoadRow::default()
+    };
+    let facts = RequestFacts::default();
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    pool[0].load = Some(row(1000, 1000, 0));
+    pool[1].load = Some(row(0, 0, 10));
+    let mut scores = [0.0f32; 2];
+    scorer.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(scores[0] > scores[1], "{scores:?}");
+    pool[1].load = Some(row(0, 0, 9));
+    scorer.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(scores[1] > scores[0], "{scores:?}");
+    pool[0].load = Some(row(100, 1000, 0));
+    pool[1].load = Some(row(500, 500, 0));
+    scorer.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(scores[0] > scores[1], "{scores:?}");
+}
+
+#[test]
+fn least_load_answers_for_the_rows_asked_unless_one_holds_no_report() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let facts = RequestFacts::default();
+    let reports = [(1, 2_000), (3, 0), (2, 18_000), (1, 100), (1, 100)];
+    let mut pool: Vec<Candidate> = (0..5).map(|at| candidate(at, 0)).collect();
+    for (row, (running, live_rate)) in pool.iter_mut().zip(reports) {
+        row.role = Role::Prefill;
+        row.load = Some(LoadRow {
+            live_rate,
+            ..report(running, 0)
+        });
+    }
+    let (mut said, mut plain) = ([0.0f32; 3], [0.0f32; 3]);
+    let band = ll.score(&facts, &pool, &kept(3), &mut plain);
+    assert_eq!(
+        ll.score_front(&facts, &pool, &kept(3), &kept(3), &mut said),
+        (band, ScoreFront::Unsaid)
+    );
+    assert_eq!(said, plain);
+    assert!(plain[1] > plain[0], "{plain:?}");
+    let word = ll
+        .score_front(&facts, &pool, &kept(3), &[0, 1], &mut said[..2])
+        .1;
+    assert_eq!((word, &said[..2]), (ScoreFront::Unsaid, &[0.0, 1.0][..]));
+    pool[1].load = None;
+    let mut untouched = [-1.0f32; 2];
+    let word = ll
+        .score_front(&facts, &pool, &kept(3), &[0, 1], &mut untouched)
+        .1;
+    assert_eq!(word, ScoreFront::Whole);
+    assert_eq!(untouched, [-1.0; 2], "nothing is costed");
+    let word = ll
+        .score_front(&facts, &pool, &kept(3), &[0, 2], &mut said[..2])
+        .1;
+    assert_eq!(word, ScoreFront::Unsaid);
+}
+
+#[test]
+fn least_load_ties_within_a_microsecond_of_wait_on_a_spread_pool() {
+    // The band is exact down to the normalized scale's resolution: a spread past about 16 s widens
+    // a tie beyond the microsecond.
+    let ll = LeastLoad::new(0.0, 1024, 1_000_000.0);
+    let near = |tokens: u32| LoadRow {
+        waiting_uncached_tokens: tokens,
+        live_rate: 4_000_000,
+        ..LoadRow::default()
+    };
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    pool[0].load = Some(near(4_000_000)); // 1.0 s
+    pool[1].load = Some(near(4_000_001)); // 1.0 s + 0.25 us
+    pool[2].load = Some(near(20_000_000)); // 5 s
+    let mut scores = [0.0f32; 3];
+    let band = ll.score(&RequestFacts::default(), &pool, &kept(3), &mut scores);
+    assert!(
+        band.0 < TieBand::NORMALIZED.0,
+        "a spread pool narrows the band: {band:?}"
+    );
+    let mut picks = [0usize; 3];
+    for seed in 0..200u64 {
+        let facts = RequestFacts {
+            seed,
+            ..RequestFacts::default()
+        };
+        let mut out = Targets::new();
+        Best.pick(&facts, &pool, &kept(3), &scores, band, &mut out);
+        picks[out.first().map(|t| t.position).unwrap_or(0) as usize] += 1;
+    }
+    assert!(picks[0] > 40 && picks[1] > 40 && picks[2] == 0, "{picks:?}");
+
+    pool[1].load = Some(near(4_000_008)); // 1.0 s + 2 us
+    let band = ll.score(&RequestFacts::default(), &pool, &kept(3), &mut scores);
+    let mut out = Targets::new();
+    for seed in 0..50u64 {
+        out.clear();
+        let facts = RequestFacts {
+            seed,
+            ..RequestFacts::default()
+        };
+        Best.pick(&facts, &pool, &kept(3), &scores, band, &mut out);
+        assert_eq!(
+            out.first().map(|t| t.position),
+            Some(0),
+            "two microseconds apart is no tie"
+        );
+    }
+}
+
+#[test]
+fn a_cold_fleet_spreads_its_picks_across_every_worker() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let pool: Vec<Candidate> = (0..128)
+        .map(|i| {
+            let mut c = candidate(i, 0);
+            c.load = Some(report(0, 0));
+            c
+        })
+        .collect();
+    let kept = kept(128);
+    let mut scores = vec![0.0f32; 128];
+    let band = ll.score(&RequestFacts::default(), &pool, &kept, &mut scores);
+    let mut hits = vec![0usize; 128];
+    for seed in 0..1_000u64 {
+        let facts = RequestFacts {
+            seed,
+            ..RequestFacts::default()
+        };
+        let mut out = Targets::new();
+        Best.pick(&facts, &pool, &kept, &scores, band, &mut out);
+        hits[out.first().map(|t| t.position).unwrap_or(0) as usize] += 1;
+    }
+    let idle = hits.iter().filter(|&&n| n == 0).count();
+    assert!(
+        idle <= 2,
+        "{idle} of 128 cold workers never picked in a thousand draws"
+    );
+    assert!(
+        hits.iter().all(|&n| n < 40),
+        "a cold worker took {} of a thousand",
+        hits.iter().max().unwrap_or(&0)
+    );
+}
+
+#[test]
+fn a_dispatch_credits_the_worker_of_its_side() {
+    let scorer = LeastLoad::new(0.15, 1024, 2000.0);
+    let lease = Lease {
+        issued_micros: 10,
+        tokens: 100,
+        ..Lease::default()
+    };
+    let target = Target {
+        position: 0,
+        id: WorkerId(1),
+        dp_rank: 0,
+        pair: Some(Pair {
+            decode_position: 0,
+            decode_id: WorkerId(2),
+            ..Pair::default()
+        }),
+    };
+    scorer.on_dispatched(&lease, &target, Side::Prefill, 0);
+    scorer.on_dispatched(&lease, &target, Side::Decode, 0);
+    assert_eq!(
+        scorer.held(WorkerId(1)),
+        1,
+        "the prefill side credits the prefill"
+    );
+    assert_eq!(
+        scorer.held(WorkerId(2)),
+        1,
+        "the decode side credits the pair's decode"
+    );
+    let single = Target {
+        pair: None,
+        ..target
+    };
+    scorer.on_dispatched(&lease, &single, Side::Single, 0);
+    assert_eq!(scorer.held(WorkerId(1)), 2);
+}
+
+#[test]
+fn two_ranks_of_one_worker_are_credited_and_released_apart() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    for (rank, c) in pool.iter_mut().enumerate() {
+        c.id = WorkerId(7);
+        c.dp_rank = rank as u16;
+        c.dp_size = 2;
+        c.load = Some(report(0, 0));
+        c.load_sampled_at_micros = 1_000;
+    }
+    let lease = Lease {
+        issued_micros: 2_000,
+        tokens: 8_192,
+        ..Lease::default()
+    };
+    ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 0);
+    assert_eq!(
+        (ll.held_at(WorkerId(7), 0), ll.held_at(WorkerId(7), 1)),
+        (1, 0)
+    );
+    assert_eq!(ll.held(WorkerId(7)), 1);
+    let mut scores = [0.0f32; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [0.0, 1.0],
+        "the credited rank costs more than its idle sibling"
+    );
+    pool[1].load_sampled_at_micros = 3_000;
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        ll.held_at(WorkerId(7), 0),
+        1,
+        "a sibling rank's report is not this rank's"
+    );
+    assert_eq!(scores, [0.0, 1.0]);
+    pool[0].load_sampled_at_micros = 3_000;
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(ll.held(WorkerId(7)), 0);
+    assert_eq!(scores, [1.0, 1.0]);
+    let pair = Target {
+        position: 0,
+        id: WorkerId(1),
+        dp_rank: 0,
+        pair: Some(Pair {
+            decode_position: 1,
+            decode_id: WorkerId(7),
+            decode_dp_rank: 1,
+            ..Pair::default()
+        }),
+    };
+    ll.on_dispatched(&lease, &pair, Side::Decode, 0);
+    assert_eq!(
+        (ll.held_at(WorkerId(7), 0), ll.held_at(WorkerId(7), 1)),
+        (0, 1)
+    );
+    ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 0);
+    ll.on_membership(&Membership::Resized(WorkerId(7)));
+    assert_eq!(ll.held(WorkerId(7)), 0);
+    ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 0);
+    ll.on_dispatched(&lease, &pair, Side::Decode, 0);
+    ll.on_membership(&Membership::Removed(WorkerId(7)));
+    assert_eq!(ll.held(WorkerId(7)), 0);
+}
+
+#[test]
+fn a_lane_filling_after_another_keeps_its_recent_credits_past_a_partial_release() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool: Vec<Candidate> = vec![candidate(0, 0)];
+    pool[0].load = Some(report(0, 0));
+    pool[0].load_sampled_at_micros = 1_000;
+    let kept: Vec<u32> = vec![0];
+    let book = |lane: usize, from: u64, count: u64, tokens: u32| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                take_lane(lane);
+                for n in 0..count {
+                    send_to(&ll, &pool[0], from + n, tokens);
+                }
+            });
+        });
+    };
+    book(0, 2_000, RANK_CREDIT_KEPT, 7);
+    book(1, 20_000, 1_000, 70);
+    let every = RANK_CREDIT_KEPT + 1_000;
+    assert_eq!(ll.held(pool[0].id) as u64, every, "every one counts");
+    let mut scores = vec![0.0f32; 1];
+    let mut sampled = pool.clone();
+    sampled[0].load_sampled_at_micros = 15_000;
+    ll.score(&RequestFacts::default(), &sampled, &kept, &mut scores);
+    assert_eq!(ll.held(pool[0].id), 1_000, "the recent credits");
+    assert_eq!(
+        ll.held_word_at(pool[0].id, 0),
+        (1_000 * 70, 1_000),
+        "their token-work"
+    );
+}
+
+#[test]
+fn a_dispatch_past_the_bound_is_counted_and_its_row_reads_heavier_than_a_peer() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool: Vec<Candidate> = vec![candidate(0, 0), candidate(1, 0)];
+    for row in &mut pool {
+        row.load = Some(report(0, 0));
+        row.load_sampled_at_micros = 1_000;
+    }
+    // On a thread of its own: a thread keeps the lane it took.
+    let book = |row: usize, lane: usize, from: u64, count: u64| {
+        take_lane(lane);
+        for n in 0..count {
+            send_to(&ll, &pool[row], from + n, 7);
+        }
+    };
+    std::thread::scope(|s| {
+        for row in 0..2 {
+            s.spawn(move || book(row, 0, 2_000, 10));
+            s.spawn(move || book(row, 1, 3_000, RANK_CREDIT_KEPT - 10));
+        }
+    });
+    std::thread::scope(|s| {
+        s.spawn(|| book(0, 2, 30_000, 1));
+    });
+    let past = RANK_CREDIT_KEPT + 1;
+    assert_eq!(ll.held(pool[0].id) as u64, past, "the one past it counts");
+    assert_eq!(ll.held_word_at(pool[0].id, 0), (past * 7, past));
+    assert_eq!(ll.held(pool[1].id) as u64, RANK_CREDIT_KEPT);
+    let mut scores = vec![0.0f32; 2];
+    ll.score(&RequestFacts::default(), &pool, &[0, 1], &mut scores);
+    assert!(scores[1] > scores[0], "the peer at the bound reads lighter");
+    std::thread::scope(|s| {
+        for lane in 0..8 {
+            s.spawn(move || book(0, lane, 40_000, 500));
+        }
+    });
+    let past = past + 4_000;
+    assert_eq!(ll.held(pool[0].id) as u64, past, "each one counts");
+    assert_eq!(ll.held_word_at(pool[0].id, 0), (past * 7, past));
+    std::thread::scope(|s| {
+        for lane in 0..8 {
+            s.spawn(move || book(0, lane, 50_000, 500));
+        }
+        s.spawn(|| {
+            let mut sampled = pool.clone();
+            for at in (2_000..50_000).step_by(16) {
+                sampled[0].load_sampled_at_micros = at;
+                ll.score(&RequestFacts::default(), &sampled, &[0, 1], &mut [0.0; 2]);
+            }
+        });
+    });
+    let mut sampled = pool.clone();
+    sampled[0].load_sampled_at_micros = 49_999;
+    ll.score(&RequestFacts::default(), &sampled, &[0, 1], &mut scores);
+    assert_eq!(ll.held(pool[0].id), 4_000, "none of the newer went");
+    assert_eq!(ll.held_word_at(pool[0].id, 0), (4_000 * 7, 4_000));
+}
+
+#[test]
+fn two_rows_past_the_bound_share_small_sends_evenly() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    for row in &mut pool {
+        row.load = Some(report(0, 0));
+        row.load_sampled_at_micros = 1_000;
+    }
+    for n in 0..=RANK_CREDIT_KEPT {
+        send_to(&ll, &pool[0], 2_000 + n, 1_024);
+        send_to(&ll, &pool[1], 2_000 + n, 1_024);
+    }
+    let mut took = [0u32; 2];
+    let mut scores = [0.0f32; 2];
+    for n in 0..64 {
+        ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+        let row = usize::from(scores[1] > scores[0]);
+        took[row] += 1;
+        send_to(&ll, &pool[row], 20_000 + n, 1);
+    }
+    assert_eq!(took, [32, 32]);
+}
+
+#[test]
+fn a_row_past_the_bound_still_weighs_its_oldest_send() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    for row in &mut pool {
+        row.load = Some(report(0, 0));
+        row.load_sampled_at_micros = 1_000;
+    }
+    send_to(&ll, &pool[0], 2_000, 1_024);
+    send_to(&ll, &pool[1], 2_000, 32);
+    for n in 1..=RANK_CREDIT_KEPT {
+        send_to(&ll, &pool[0], 2_000 + n, 16);
+        if n < RANK_CREDIT_KEPT {
+            send_to(&ll, &pool[1], 2_000 + n, 16);
+        }
+    }
+    assert_eq!(ll.held_word_at(pool[0].id, 0), (132_096, 8_193));
+    assert_eq!(ll.held_word_at(pool[1].id, 0), (131_088, 8_192));
+    let mut scores = [0.0f32; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert!(scores[1] > scores[0], "the second reads lighter");
+}
+
+#[test]
+fn a_fold_takes_the_rows_oldest_by_instant_across_interleaved_lanes() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool: Vec<Candidate> = vec![candidate(0, 0)];
+    pool[0].load = Some(report(0, 0));
+    pool[0].load_sampled_at_micros = 1_000;
+    let kept: Vec<u32> = vec![0];
+    let book = |lane: usize, from: u64, count: u64| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                take_lane(lane);
+                for n in 0..count {
+                    send_to(&ll, &pool[0], from + n, 7);
+                }
+            });
+        });
+    };
+    book(1, 2_000, 1);
+    book(0, 3_000, RANK_CREDIT_KEPT - 101);
+    book(1, 20_000, 100);
+    book(2, 30_000, 1);
+    let mut scores = vec![0.0f32; 1];
+    let mut sampled = pool.clone();
+    sampled[0].load_sampled_at_micros = 2_000;
+    ll.score(&RequestFacts::default(), &sampled, &kept, &mut scores);
+    let every = RANK_CREDIT_KEPT + 1;
+    assert_eq!(
+        ll.held_word_at(pool[0].id, 0),
+        (every * 7, every),
+        "the old dispatch stands in the fold, past the sample"
+    );
+    let in_lanes = RANK_CREDIT_KEPT as usize - 1;
+    assert_eq!(ll.lanes_and_folds_at(pool[0].id, 0), (in_lanes, [2, 0]));
+    sampled[0].load_sampled_at_micros = 3_000;
+    ll.score(&RequestFacts::default(), &sampled, &kept, &mut scores);
+    let left = RANK_CREDIT_KEPT - 1;
+    assert_eq!(
+        ll.held_word_at(pool[0].id, 0),
+        (left * 7, left),
+        "the fold went whole at its own instant"
+    );
+    assert_eq!(ll.lanes_and_folds_at(pool[0].id, 0), (in_lanes, [0, 0]));
+}
+
+#[test]
+fn a_settle_of_a_row_under_its_bound_moves_none() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool: Vec<Candidate> = vec![candidate(0, 0)];
+    pool[0].load = Some(report(0, 0));
+    pool[0].load_sampled_at_micros = 1_000;
+    let kept: Vec<u32> = vec![0];
+    let book = |lane: usize, from: u64, count: u64| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                take_lane(lane);
+                for n in 0..count {
+                    send_to(&ll, &pool[0], from + n, 7);
+                }
+            });
+        });
+    };
+    book(0, 2_000, RANK_CREDIT_KEPT - 1);
+    book(1, 20_000, 100);
+    let mut scores = vec![0.0f32; 1];
+    let mut sampled = pool.clone();
+    sampled[0].load_sampled_at_micros = 15_000;
+    ll.score(&RequestFacts::default(), &sampled, &kept, &mut scores);
+    assert_eq!(ll.held(pool[0].id), 100, "the release past the older lane");
+    assert_eq!(ll.lanes_and_folds_at(pool[0].id, 0), (100, [0, 0]));
+    ll.settle_of(pool[0].id, 0);
+    assert_eq!(
+        ll.lanes_and_folds_at(pool[0].id, 0),
+        (100, [0, 0]),
+        "it folds no dispatch of a row under its bound"
+    );
+    assert_eq!(ll.held_word_at(pool[0].id, 0), (100 * 7, 100));
+}
+
+#[test]
+fn a_dispatch_landing_behind_a_later_instant_keeps_its_lane_oldest_first() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool: Vec<Candidate> = vec![candidate(0, 0)];
+    pool[0].load = Some(report(0, 0));
+    pool[0].load_sampled_at_micros = 1_000;
+    let kept: Vec<u32> = vec![0];
+    for issued_micros in [20_000, 2_000] {
+        let lease = Lease {
+            issued_micros,
+            tokens: 7,
+            ..Lease::default()
+        };
+        ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 0);
+    }
+    let mut scores = vec![0.0f32; 1];
+    let mut sampled = pool.clone();
+    sampled[0].load_sampled_at_micros = 15_000;
+    ll.score(&RequestFacts::default(), &sampled, &kept, &mut scores);
+    assert_eq!(
+        ll.held(pool[0].id),
+        1,
+        "the release through the older dispatch takes it from behind the later one"
+    );
+    assert_eq!(ll.held_word_at(pool[0].id, 0), (7, 1));
+}
+
+#[test]
+fn concurrent_dispatches_and_releases_keep_the_tally_exact() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool: Vec<Candidate> = (0..9).map(|i| candidate(i, 0)).collect();
+    for c in &mut pool {
+        c.load = Some(report(0, 0));
+        c.load_sampled_at_micros = 1_000;
+    }
+    let kept: Vec<u32> = (0..9).collect();
+    let sampled_at = |pool: &[Candidate], at: u64| -> Vec<Candidate> {
+        let mut sampled = pool.to_vec();
+        for c in &mut sampled {
+            c.load_sampled_at_micros = at;
+        }
+        sampled
+    };
+    std::thread::scope(|s| {
+        for t in 0..8u32 {
+            let (ll, pool, kept, sampled_at) = (&ll, &pool, &kept, &sampled_at);
+            s.spawn(move || {
+                take_lane(t as usize);
+                let mut scores = vec![0.0f32; 9];
+                for n in 0..500u64 {
+                    let lease = Lease {
+                        issued_micros: 2_000 + n,
+                        tokens: 7,
+                        ..Lease::default()
+                    };
+                    ll.on_dispatched(&lease, &target_of(&pool[t as usize]), Side::Single, 0);
+                    ll.on_dispatched(&lease, &target_of(&pool[8]), Side::Single, 0);
+                    if n % 50 == 0 {
+                        let midpoint = sampled_at(pool, 2_000 + n / 2);
+                        ll.score(&RequestFacts::default(), &midpoint, kept, &mut scores);
+                    }
+                }
+            });
+        }
+    });
+    let mut scores = vec![0.0f32; 9];
+    let midpoint = sampled_at(&pool, 2_250);
+    ll.score(&RequestFacts::default(), &midpoint, &kept, &mut scores);
+    for c in &pool[..8] {
+        assert_eq!(ll.held(c.id), 249, "{:?}", c.id);
+        assert_eq!(ll.held_word_at(c.id, 0), (249 * 7, 249), "{:?}", c.id);
+    }
+    assert_eq!(ll.held(pool[8].id), 8 * 249, "the shared rank");
+    assert_eq!(
+        ll.held_word_at(pool[8].id, 0),
+        (8 * 249 * 7, 8 * 249),
+        "the shared rank's word"
+    );
+    let past = sampled_at(&pool, 3_000);
+    ll.score(&RequestFacts::default(), &past, &kept, &mut scores);
+    assert!(past.iter().all(|c| ll.held(c.id) == 0));
+    assert!(past.iter().all(|c| ll.held_word_at(c.id, 0) == (0, 0)));
+}
+
+#[test]
+fn the_affinity_scorers_read_the_rows_facts() {
+    let hashes = [1u64, 2, 3, 4];
+    let facts = RequestFacts {
+        block_hashes: &hashes,
+        ..RequestFacts::default()
+    };
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    pool[1].session_hit = true;
+    let mut scores = [0.0f32; 2];
+    SessionAffinity.score(&facts, &pool, &kept(2), &mut scores);
+    assert_eq!(scores, [0.0, 1.0]);
+    assert!(SessionAffinity.needs().headers);
+    assert!(LeastLoad::new(0.15, 1024, 2000.0).needs().loads);
+}
+
+#[test]
+fn least_load_scores_by_no_fact_of_the_request_but_the_instant() {
+    const NOW: u64 = 5_000;
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    assert!(!ll.reads_request());
+    let mut pool = [candidate(0, 2), candidate(1, 0), candidate(2, 1)];
+    pool[0].load = Some(report(1, 0));
+    pool[0].load_sampled_at_micros = 1_000;
+    pool[1].load = Some(report(0, 4096));
+    pool[1].load_sampled_at_micros = 1_000;
+    send_to(&ll, &pool[0], 2_000, 8_192);
+    assert_eq!(ll.held(pool[0].id), 1);
+
+    let plain = RequestFacts {
+        seed: 7,
+        now_micros: NOW,
+        ..RequestFacts::default()
+    };
+    let unlike = unlike_the_default(7, NOW);
+    let scored = |facts: &RequestFacts<'_>| {
+        let mut scores = [0.0f32; 3];
+        let band = ll.score(facts, &pool, &kept(3), &mut scores);
+        let mut front = [0.0f32; 1];
+        let asked = ll.score_front(facts, &pool, &kept(3), &[1], &mut front);
+        (band, scores, asked, front)
+    };
+    let (band, scores, asked, front) = scored(&plain);
+    assert_eq!((band, scores, asked, front), scored(&unlike));
+    assert!(scores.iter().any(|&score| score != scores[0]), "{scores:?}");
+}
+
+#[test]
+fn a_row_that_waits_ties_a_rated_row_at_the_mean_summed_in_the_rows_order() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    // (the rate stated, the tokens owed): one second for the first two
+    // rows, two seconds for the rest.
+    let reports = [
+        (33_554_432, 33_554_432),
+        (0, 6_291_456),
+        (4_194_304, 8_388_608),
+        (1, 2),
+        (1, 2),
+        (1, 2),
+        (1, 2),
+    ];
+    let mut pool: Vec<Candidate> = (0..7).map(|at| candidate(at, 0)).collect();
+    for (row, (live_rate, owed)) in pool.iter_mut().zip(reports) {
+        row.role = Role::Prefill;
+        row.load = Some(LoadRow {
+            live_rate,
+            ..report(0, owed)
+        });
+    }
+    let facts = RequestFacts::default();
+    assert_eq!(
+        ll.mean_rate(&pool, &kept(7), |c| c.load.as_ref()),
+        6_291_456.0
+    );
+    let mut scores = [0.5f32; 7];
+    let band = ll.score(&facts, &pool, &kept(7), &mut scores);
+    assert_eq!(scores, [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(band, TieBand(TIE_EPSILON_SECS));
+    let mut front = [0.5f32; 2];
+    let word = ll.score_front(&facts, &pool, &kept(7), &[0, 1], &mut front);
+    assert_eq!(word, (TieBand::NORMALIZED, ScoreFront::Unsaid));
+    assert_eq!(front, [1.0, 1.0]);
+
+    let mut picks = [0usize; 7];
+    for seed in 0..64u64 {
+        let facts = RequestFacts {
+            seed,
+            ..RequestFacts::default()
+        };
+        let mut out = Targets::new();
+        Best.pick(&facts, &pool, &kept(7), &scores, band, &mut out);
+        picks[out.first().map(|t| t.position).unwrap_or(6) as usize] += 1;
+    }
+    assert!(picks[0] > 0 && picks[1] > 0, "{picks:?}");
+    assert_eq!(picks[0] + picks[1], 64, "{picks:?}");
+}
+
+#[test]
+fn every_row_that_waits_is_costed_once_where_more_wait_than_the_stage_lists() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let pool: Vec<Candidate> = (0..100u32)
+        .map(|n| {
+            let mut row = candidate(n, 0);
+            row.load = Some(LoadRow {
+                live_rate: if n % 5 == 0 { 1_000 } else { 0 },
+                ..report(0, n * 1_000)
+            });
+            row
+        })
+        .collect();
+    let waits = |row: &&Candidate| row.load.is_some_and(|load| load.live_rate == 0);
+    assert!(pool.iter().filter(waits).count() > LISTED);
+    let mut scores = vec![0.5f32; 100];
+    ll.score(&RequestFacts::default(), &pool, &kept(100), &mut scores);
+    let line: Vec<f32> = (0..100u32).map(|n| 1.0 - n as f32 / 99.0).collect();
+    assert_eq!(scores, line);
+}
+
+#[test]
+fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut draw = move |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % below
+    };
+    let facts = RequestFacts::default();
+    let mut most_waiting = 0;
+    let roles = [Role::Single, Role::Decode, Role::Prefill, Role::Encode];
+    for fleet in 0..100 {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let rows = 1 + draw(90) as u32;
+        let mut pool: Vec<Candidate> = (0..rows)
+            .map(|at| {
+                let mut row = candidate(at, draw(6) as u32);
+                row.role = if fleet % 2 == 0 {
+                    Role::Prefill
+                } else {
+                    roles[draw(roles.len() as u64) as usize]
+                };
+                row
+            })
+            .collect();
+        for row in &mut pool {
+            let kind = draw(8);
+            if kind == 0 {
+                continue;
+            }
+            row.load = Some(LoadRow {
+                running: draw(12) as u32,
+                queued: draw(4) as u32,
+                waiting_uncached_tokens: if draw(3) == 0 { 0 } else { draw(8_192) as u32 },
+                active_kv_permille: draw(1_001) as u16,
+                live_rate: if kind < 4 {
+                    0
+                } else {
+                    500 + draw(3_500) as u32
+                },
+                ..LoadRow::default()
+            });
+            row.load_sampled_at_micros = 1_000;
+            if draw(3) == 0 {
+                send_to(&ll, row, 2_000, draw(4_096) as u32);
+            }
+        }
+        let kept = kept(rows);
+        let mut scores = vec![0.5f32; pool.len()];
+        let band = ll.score(&facts, &pool, &kept, &mut scores);
+
+        let mean = ll.mean_rate(&pool, &kept, |c| c.load.as_ref());
+        let cost = |row: &Candidate| {
+            row.load.as_ref().map(|report| {
+                let sent = ll.sent.read(&facts, row);
+                let running_mean =
+                    ll.mean_prefill_tokens as f32 * LeastLoad::running_work_share(row.role);
+                let sent_credit = SentCredit {
+                    requests: sent.requests,
+                    tokens: sent.tokens,
+                    unsized_requests: sent.unsized_requests,
+                };
+                let owed = ll.owed_row(report, row.in_flight, sent_credit, running_mean, None);
+                let drain = if LeastLoad::uses_default_rate(row.role) {
+                    ll.default_throughput
+                } else if report.live_rate > 0 {
+                    report.live_rate as f32
+                } else {
+                    mean
+                };
+                ll.wait_of(report, owed, drain)
+            })
+        };
+        let reported: Vec<Option<f32>> = pool.iter().map(cost).collect();
+        let fleet_has_loads = reported.iter().any(Option::is_some);
+        let least = reported
+            .iter()
+            .flatten()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let baseline = if least.is_finite() { least } else { 0.0 };
+        let rate = if fleet_has_loads {
+            mean
+        } else {
+            ll.default_throughput
+        };
+        let mut formula: Vec<f32> = pool
+            .iter()
+            .zip(&reported)
+            .map(|(row, cost)| {
+                cost.unwrap_or_else(|| {
+                    let row_rate = if LeastLoad::uses_default_rate(row.role) {
+                        ll.default_throughput
+                    } else {
+                        rate
+                    };
+                    ll.unreported_cost(row.role, row.in_flight, row_rate, fleet_has_loads, baseline)
+                })
+            })
+            .collect();
+        let span = normalize_costs(&mut formula);
+        let formula_band = if span > 0.0 {
+            TieBand((TIE_EPSILON_SECS / span).min(1.0))
+        } else {
+            TieBand::NORMALIZED
+        };
+        assert_eq!((scores, band), (formula, formula_band), "fleet {fleet}");
+        let waits = |row: &&Candidate| {
+            !LeastLoad::uses_default_rate(row.role)
+                && row.load.is_some_and(|load| load.live_rate == 0)
+        };
+        most_waiting = most_waiting.max(pool.iter().filter(waits).count());
+    }
+    assert!(most_waiting > LISTED, "{most_waiting}");
+}
+
+#[test]
+fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut busy = candidate(0, 61);
+    busy.role = Role::Decode;
+    busy.load = Some(LoadRow {
+        running: 54,
+        queued: 7,
+        kv_usage_permille: 600,
+        active_kv_permille: 600,
+        live_rate: 1_620,
+        ..LoadRow::default()
+    });
+    busy.load_sampled_at_micros = 1_000;
+
+    let mut light = candidate(1, 14);
+    light.role = Role::Decode;
+    light.load = Some(LoadRow {
+        running: 14,
+        queued: 0,
+        kv_usage_permille: 110,
+        active_kv_permille: 110,
+        live_rate: 420,
+        ..LoadRow::default()
+    });
+    light.load_sampled_at_micros = 1_000;
+
+    let mut dark = candidate(2, 1);
+    dark.role = Role::Decode;
+
+    let pool = [busy, light, dark];
+    assert_eq!(
+        ll.mean_rate(&pool, &kept(3), |c| c.load.as_ref()),
+        ll.default_throughput,
+        "decode live_rate must not enter mean_rate"
+    );
+
+    let facts = RequestFacts::default();
+    let mut scores = [0.0f32; 3];
+    ll.score(&facts, &pool, &kept(3), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "light decode worker must beat busy decode worker: {scores:?}"
+    );
+    assert!(
+        scores[1] > scores[2] && scores[2] > scores[0],
+        "unreported decode worker must drain at default_throughput: {scores:?}"
+    );
+
+    send_to(&ll, &pool[1], 2_000, 128_000);
+    let mut pair_scores = [0.0f32; 2];
+    ll.score(&facts, &pool[..2], &kept(2), &mut pair_scores);
+    assert!(
+        pair_scores[0] > pair_scores[1],
+        "busy wins the single turn after light takes a 128k prompt: {pair_scores:?}"
+    );
+    send_to(&ll, &pool[0], 2_001, 128_000);
+    ll.score(&facts, &pool[..2], &kept(2), &mut pair_scores);
+    assert!(
+        pair_scores[1] > pair_scores[0],
+        "light retakes the lead once both hold a 128k prompt: {pair_scores:?}"
+    );
+    let mut front = [0.0f32; 2];
+    let (_, word) = ll.score_front(&facts, &pool[..2], &kept(2), &[0, 1], &mut front);
+    assert_eq!(word, ScoreFront::Unsaid);
+    assert_eq!(front, pair_scores);
+
+    let overflow_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut overflow: Vec<Candidate> = (0..(LISTED + 3))
+        .map(|at| {
+            let mut row = candidate(at as u32, 0);
+            row.role = Role::Prefill;
+            row.load = Some(LoadRow {
+                running: 1,
+                live_rate: 0,
+                ..LoadRow::default()
+            });
+            row
+        })
+        .collect();
+    overflow[0].load = Some(LoadRow {
+        running: 1,
+        live_rate: 20_000,
+        ..LoadRow::default()
+    });
+    let decode_idx = LISTED + 2;
+    overflow[decode_idx].role = Role::Decode;
+    overflow[decode_idx].load = Some(LoadRow {
+        running: 1,
+        live_rate: 0,
+        ..LoadRow::default()
+    });
+    let all_kept = kept(overflow.len() as u32);
+    let mut mixed_scores = vec![0.0f32; overflow.len()];
+    overflow_ll.score(&facts, &overflow, &all_kept, &mut mixed_scores);
+    assert_eq!(
+        mixed_scores[decode_idx], 0.0,
+        "decode row behind LISTED waiting rows drains once at default_throughput"
+    );
+    assert_eq!(mixed_scores[0], 1.0);
+    assert_eq!(mixed_scores[1], 1.0);
+}
+
+#[test]
+fn single_rows_drain_at_default_throughput_and_ignore_live_rate() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let mut busy = candidate(0, 10);
+    busy.role = Role::Single;
+    busy.load = Some(LoadRow {
+        running: 10,
+        queued: 2,
+        live_rate: 2_000,
+        ..LoadRow::default()
+    });
+    busy.load_sampled_at_micros = 1_000;
+
+    let mut light = candidate(1, 1);
+    light.role = Role::Single;
+    light.load = Some(LoadRow {
+        running: 1,
+        queued: 0,
+        live_rate: 100,
+        ..LoadRow::default()
+    });
+    light.load_sampled_at_micros = 1_000;
+
+    let pool = [busy, light];
+    assert_eq!(
+        ll.mean_rate(&pool, &kept(2), |c| c.load.as_ref()),
+        ll.default_throughput,
+        "single live_rate must not enter mean_rate"
+    );
+
+    let facts = RequestFacts::default();
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "light single worker must beat busy single worker despite lower gen_throughput: {scores:?}"
+    );
+}
+
+#[test]
+fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
+    let make_ll = |limited: bool| {
+        let settings = if limited {
+            SentSettings {
+                ttl_ms: Some(50),
+                report_delay_ms: Some(5),
+                ..SentSettings::default()
+            }
+        } else {
+            SentSettings::default()
+        };
+        LeastLoad {
+            feeds: true,
+            ..LeastLoad::of_profile(0.15, 1024, 2000.0, Arc::new(DispatchCredit::new(settings)))
+        }
+    };
+    fn general_unreported_or_mixed(
+        ll: &LeastLoad,
+        facts: &RequestFacts<'_>,
+        pool: &[Candidate; 2],
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> ([f32; 2], TieBand) {
+        let mut out = [0.0f32; 2];
+        let band = ll.costs::<true>(facts, pool, &[0, 1], &[0, 1], &mut out, load);
+        (out, band)
+    }
+
+    let ll = make_ll(false);
+    let facts = RequestFacts::default();
+    let sample_report = LoadRow {
+        running: 2,
+        queued: 1,
+        active_kv_permille: 600,
+        live_rate: 1500,
+        ..LoadRow::default()
+    };
+    let unreported_and_mixed = [
+        (Role::Single, None, 2, Role::Single, None, 5),
+        (Role::Single, None, 3, Role::Single, None, 3),
+        (Role::Prefill, None, 0, Role::Decode, None, u32::MAX),
+        (
+            Role::Prefill,
+            Some(sample_report),
+            4,
+            Role::Prefill,
+            None,
+            1,
+        ),
+        (Role::Single, None, 2, Role::Single, Some(sample_report), 3),
+    ];
+    for (r0, l0, f0, r1, l1, f1) in unreported_and_mixed {
+        let mut c0 = candidate(0, f0);
+        c0.role = r0;
+        c0.load = l0;
+        let mut c1 = candidate(1, f1);
+        c1.role = r1;
+        c1.load = l1;
+        let pool = [c0, c1];
+        let mut pair_scores = [0.0f32; 2];
+        let pair_band = ll.score(&facts, &pool, &[0, 1], &mut pair_scores);
+        let (general_scores, general_band) =
+            general_unreported_or_mixed(&ll, &facts, &pool, |c| c.load.as_ref());
+        assert_eq!((pair_scores, pair_band), (general_scores, general_band));
+    }
+    let mut stale0 = candidate(0, 2);
+    stale0.load = Some(sample_report);
+    stale0.load_sampled_at_micros = 100;
+    let mut stale1 = candidate(1, 5);
+    stale1.load = Some(sample_report);
+    stale1.load_sampled_at_micros = 500;
+    for cutoff in [600u64, 300] {
+        let pool = [stale0, stale1];
+        let mut pair_scores = [0.0f32; 2];
+        let pair_band = ll.score_with(&facts, &pool, &[0, 1], &mut pair_scores, |c| {
+            (c.load_sampled_at_micros >= cutoff)
+                .then_some(c.load.as_ref())
+                .flatten()
+        });
+        let (general_scores, general_band) = general_unreported_or_mixed(&ll, &facts, &pool, |c| {
+            (c.load_sampled_at_micros >= cutoff)
+                .then_some(c.load.as_ref())
+                .flatten()
+        });
+        assert_eq!((pair_scores, pair_band), (general_scores, general_band));
+    }
+
+    let roles = [Role::Single, Role::Decode, Role::Prefill, Role::Encode];
+    let explicit_reported = [
+        (
+            Role::Prefill,
+            LoadRow {
+                running: 2,
+                queued: 1,
+                active_kv_permille: 750,
+                live_rate: 0,
+                ..LoadRow::default()
+            },
+            5,
+            Role::Single,
+            LoadRow {
+                running: 1,
+                queued: 0,
+                active_kv_permille: 200,
+                live_rate: 4000,
+                ..LoadRow::default()
+            },
+            1,
+        ),
+        (
+            Role::Prefill,
+            LoadRow {
+                running: 2,
+                queued: 1,
+                waiting_uncached_tokens: 2048,
+                active_kv_permille: 999,
+                live_rate: 0,
+                ..LoadRow::default()
+            },
+            6,
+            Role::Decode,
+            LoadRow {
+                running: 3,
+                queued: 1,
+                active_kv_permille: 1000,
+                live_rate: 3000,
+                ..LoadRow::default()
+            },
+            4,
+        ),
+        (
+            Role::Encode,
+            LoadRow {
+                running: 1,
+                queued: 0,
+                live_rate: 0,
+                ..LoadRow::default()
+            },
+            3,
+            Role::Prefill,
+            LoadRow {
+                running: 2,
+                queued: 0,
+                live_rate: 4000,
+                ..LoadRow::default()
+            },
+            2,
+        ),
+    ];
+    for limited in [false, true] {
+        let req_facts = RequestFacts {
+            now_micros: 30_000,
+            ..RequestFacts::default()
+        };
+        for &(r0, l0, f0, r1, l1, f1) in &explicit_reported {
+            let ll_pair = make_ll(limited);
+            let ll_general = make_ll(limited);
+            let mut c0 = candidate(0, f0);
+            c0.role = r0;
+            c0.load = Some(l0);
+            c0.load_sampled_at_micros = 10_000;
+            let mut c1 = candidate(1, f1);
+            c1.role = r1;
+            c1.load = Some(l1);
+            c1.load_sampled_at_micros = 10_000;
+            let pool = [c0, c1];
+            for (row, ts, tok) in [(0, 12_000, 1500), (0, 13_000, 0), (1, 8_000, 900)] {
+                send_to(&ll_pair, &pool[row], ts, tok);
+                send_to(&ll_general, &pool[row], ts, tok);
+            }
+            let mut pair_scores = [0.0f32; 2];
+            let pair_band = ll_pair.score(&req_facts, &pool, &[0, 1], &mut pair_scores);
+            let mut general_scores = [0.0f32; 2];
+            let (general_band, front) =
+                ll_general.score_front(&req_facts, &pool, &[0, 1], &[0, 1], &mut general_scores);
+            assert_eq!(front, ScoreFront::Unsaid);
+            assert_eq!((pair_scores, pair_band), (general_scores, general_band));
+        }
+
+        let mut page = [0; 256];
+        page[1] = 80_000;
+        let view = DecodeKv {
+            pages: &[Arc::new(page)],
+            covered: false,
+        };
+        let req_facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..req_facts
+        };
+        let mut state = 0x517c_c1b7_2722_0a95_u64 ^ u64::from(limited);
+        let mut draw = move |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        for case in 0..200 {
+            let ll_pair = make_ll(limited);
+            let ll_general = make_ll(limited);
+            let mut make_row = |at: u32| {
+                let running = draw(8) as u32;
+                let queued = draw(5) as u32;
+                let mut row = candidate(at, running + queued + draw(4) as u32);
+                row.role = roles[draw(roles.len() as u64) as usize];
+                row.load = Some(LoadRow {
+                    running,
+                    queued,
+                    waiting_uncached_tokens: if draw(2) == 0 { 0 } else { draw(8_192) as u32 },
+                    active_kv_permille: draw(1_001) as u16,
+                    live_rate: if draw(2) == 0 {
+                        0
+                    } else {
+                        500 + draw(3_500) as u32
+                    },
+                    ..LoadRow::default()
+                });
+                row.load_sampled_at_micros = 10_000;
+                row
+            };
+            let mut pool = [make_row(0), make_row(1)];
+            for row in &mut pool {
+                if row.role == Role::Decode {
+                    row.decode_slot = std::num::NonZeroU32::new(draw(3) as u32);
+                }
+            }
+            for row in &pool {
+                for _ in 0..draw(4) {
+                    let ts = 6_000 + draw(20_000);
+                    let tok = if draw(2) == 0 {
+                        0
+                    } else {
+                        1 + draw(4_096) as u32
+                    };
+                    send_to(&ll_pair, row, ts, tok);
+                    send_to(&ll_general, row, ts, tok);
+                }
+            }
+            let mut pair_scores = [0.0f32; 2];
+            let pair_band = ll_pair.score(&req_facts, &pool, &[0, 1], &mut pair_scores);
+            let mut general_scores = [0.0f32; 2];
+            let (general_band, front) =
+                ll_general.score_front(&req_facts, &pool, &[0, 1], &[0, 1], &mut general_scores);
+            assert_eq!(front, ScoreFront::Unsaid);
+            assert_eq!(
+                (pair_scores, pair_band),
+                (general_scores, general_band),
+                "limited={limited} case={case}"
+            );
+        }
+    }
+
+    let edges = [
+        0.0f32,
+        -0.0,
+        1e-45,
+        f32::MIN_POSITIVE,
+        1.0,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for &a in &edges {
+        for &b in &edges {
+            let (mut o0, mut o1) = (0.0f32, 0.0f32);
+            let pair_band = LeastLoad::normalize_pair(a, b, &mut o0, &mut o1);
+            let pair_scores = [o0, o1];
+            let mut general_scores = [a, b];
+            let general_band = band_of(normalize_costs(&mut general_scores));
+            assert_eq!(
+                (pair_scores, pair_band),
+                (general_scores, general_band),
+                "a={a:?} b={b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn near_full_kv_pressure_does_not_outweigh_a_deeper_queue() {
+    use crate::{
+        document::PolicySpec,
+        engine::{
+            decision::LiftedVeto,
+            view::{Constraints, PoolFacts},
+            Scratch,
+        },
+    };
+
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let make_row = |at: u32, queued: u32, active_kv_permille: u16| {
+        let mut row = candidate(at, 48 + queued);
+        row.role = Role::Single;
+        row.health.overloaded = true;
+        row.load = Some(LoadRow {
+            running: 48,
+            queued,
+            kv_usage_permille: active_kv_permille,
+            active_kv_permille,
+            ..LoadRow::default()
+        });
+        row
+    };
+
+    let facts = RequestFacts::default();
+    for (deep_q, shallow_q, high_kv) in [(650, 580, 997), (680, 580, 1000)] {
+        let pool = [make_row(0, deep_q, 935), make_row(1, shallow_q, high_kv)];
+        let mut scores = [0.0f32; 2];
+        ll.score(&facts, &pool, &kept(2), &mut scores);
+        assert!(
+            scores[1] > scores[0],
+            "shallow queue ({shallow_q} at {high_kv} permille) must beat deeper queue ({deep_q} at 935 permille): {scores:?}"
+        );
+    }
+
+    let engine = PolicySpec::preset("power_of_two")
+        .expect("preset exists")
+        .validate()
+        .expect("preset validates");
+    let pool = [make_row(0, 650, 935), make_row(1, 580, 997)];
+    let pool_facts = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    for seed in 1..=8 {
+        let req = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let decision = engine.decide(
+            &req,
+            &pool_facts,
+            &pool,
+            &Constraints::default(),
+            &mut scratch,
+        );
+        let pick = decision.pick().expect("steered pick");
+        assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+        assert_eq!(
+            pick.targets.first().map(|t| t.position),
+            Some(1),
+            "seed {seed}: power_of_two under AllVetoed::Steer must pick shallower queue"
+        );
+    }
+}
+
+#[test]
+fn short_prompt_credit_outweighs_running_decode_and_kv_delta() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let facts = RequestFacts::default();
+    let mut scores = [0.0f32; 2];
+
+    let mut pool = [candidate(0, 1), candidate(1, 1)];
+    pool[0].load = Some(LoadRow {
+        running: 0,
+        active_kv_permille: 0,
+        ..report(0, 0)
+    });
+    pool[0].load_sampled_at_micros = 1_000;
+    pool[1].load = Some(LoadRow {
+        running: 1,
+        active_kv_permille: 2,
+        ..report(1, 0)
+    });
+    pool[1].load_sampled_at_micros = 1_000;
+    send_to(&ll, &pool[0], 2_000, 973);
+    ll.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "running peer must beat worker actively prefilling 973 tokens: {scores:?}"
+    );
+
+    let ll_multi = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut multi = [candidate(0, 4), candidate(1, 4)];
+    multi[0].load = Some(LoadRow {
+        running: 3,
+        active_kv_permille: 150,
+        ..report(3, 0)
+    });
+    multi[0].load_sampled_at_micros = 1_000;
+    multi[1].load = Some(LoadRow {
+        running: 4,
+        active_kv_permille: 180,
+        ..report(4, 0)
+    });
+    multi[1].load_sampled_at_micros = 1_000;
+    send_to(&ll_multi, &multi[0], 2_000, 1_024);
+    ll_multi.score(&facts, &multi, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "peer at running=4 must beat worker at running=3 + 1024-token prefill: {scores:?}"
+    );
+}
+
+#[test]
+fn medium_and_long_prompt_credits_scale_with_prompt_tokens() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let facts = RequestFacts::default();
+    let mut pool = [candidate(0, 2), candidate(1, 2), candidate(2, 1)];
+    for row in &mut pool {
+        row.load = Some(report(1, 0));
+        row.load_sampled_at_micros = 1_000;
+    }
+    pool[2].load = Some(report(1, 16_384));
+    send_to(&ll, &pool[0], 2_000, 8_192);
+    send_to(&ll, &pool[1], 2_000, 32_768);
+    let mut scores = [0.0f32; 3];
+    ll.score(&facts, &pool, &kept(3), &mut scores);
+    assert!(
+        scores[0] > scores[2] && scores[2] > scores[1],
+        "8k credit < 16k waiting queue < 32k credit: {scores:?}"
+    );
+
+    let ll_tie = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pair = [candidate(0, 5), candidate(1, 2)];
+    for row in &mut pair {
+        row.load = Some(report(1, 0));
+        row.load_sampled_at_micros = 1_000;
+    }
+    for n in 0..4u64 {
+        send_to(&ll_tie, &pair[0], 2_000 + n, 8_192);
+    }
+    send_to(&ll_tie, &pair[1], 2_000, 32_768);
+    let mut pair_scores = [0.0f32; 2];
+    ll_tie.score(&facts, &pair, &kept(2), &mut pair_scores);
+    assert_eq!(pair_scores, [1.0, 1.0]);
+}
+
+#[test]
+fn decode_running_and_unsized_credits_stay_symmetric() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let facts = RequestFacts::default();
+    let mut held = candidate(0, 67);
+    held.role = Role::Decode;
+    held.load = Some(report(67, 0));
+    held.load_sampled_at_micros = 1_000;
+
+    let mut idle = candidate(1, 0);
+    idle.role = Role::Decode;
+    idle.load = Some(report(0, 0));
+    idle.load_sampled_at_micros = 1_000;
+
+    for n in 0..67u64 {
+        let pool = [held, idle];
+        let mut scores = [0.0f32; 2];
+        ll.score(&facts, &pool, &kept(2), &mut scores);
+        assert!(
+            scores[1] > scores[0],
+            "ask {n}: idle decode with {n} unsized bookings must beat 67 running decodes: {scores:?}"
+        );
+        send_to(&ll, &idle, 2_000 + n, 0);
+    }
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &[held, idle], &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 1.0],
+        "67 unsized decode bookings must tie 67 running decodes"
+    );
+
+    let ll_unit = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut dec_a = candidate(0, 1);
+    dec_a.role = Role::Decode;
+    dec_a.load = Some(report(1, 0));
+    dec_a.load_sampled_at_micros = 1_000;
+    let mut dec_b = candidate(1, 0);
+    dec_b.role = Role::Decode;
+    dec_b.load = Some(report(0, 0));
+    dec_b.load_sampled_at_micros = 1_000;
+    send_to(&ll_unit, &dec_b, 2_000, 0);
+    let mut unit_scores = [0.0f32; 2];
+    ll_unit.score(&facts, &[dec_a, dec_b], &kept(2), &mut unit_scores);
+    assert_eq!(
+        unit_scores,
+        [1.0, 1.0],
+        "Role::Decode running=1 must tie one unsized decode credit"
+    );
+
+    let ll_single = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut sin_a = candidate(0, 1);
+    sin_a.role = Role::Single;
+    sin_a.load = Some(report(1, 0));
+    sin_a.load_sampled_at_micros = 1_000;
+    let mut sin_b = candidate(1, 0);
+    sin_b.role = Role::Single;
+    sin_b.load = Some(report(0, 0));
+    sin_b.load_sampled_at_micros = 1_000;
+    send_to(&ll_single, &sin_b, 2_000, 0);
+    ll_single.score(&facts, &[sin_a, sin_b], &kept(2), &mut unit_scores);
+    assert_eq!(
+        unit_scores,
+        [1.0, 0.0],
+        "Role::Single running=1 (0.25x) must beat one unsized credit (1.0x)"
+    );
+}

@@ -1,30 +1,8 @@
-//! Execution of CPU-bound vision preprocessing: how work splits into tasks
-//! and where those tasks run.
-//!
-//! The crate never touches rayon's global pool. A host chooses once, at
-//! startup, between a dedicated pool of its own size ([`Parallelism::Pool`])
-//! and running every task inline on the calling thread
-//! ([`Parallelism::Inline`]), for a host that already runs requests
-//! concurrently and wants preprocessing to cost exactly one thread each.
-//! Unconfigured, the crate builds a small dedicated pool on first use.
-//!
-//! Why not the global pool: its worker count follows the machine, and every
-//! entry wakes a share of those workers whether or not there is work for
-//! them. Preprocessing a single image is sub-millisecond, so on a large host
-//! the wake-ups cost several times the work itself.
-//!
-//! Under load the pool is shared by every request. A split is bounded by the
-//! pool's free share, counted from the tasks spawned and not yet returned, so
-//! one image on an idle host spreads across the pool while eight concurrent
-//! images each keep their caller's thread instead of queueing behind one
-//! another's bands. The bytes do not depend on the split.
-//!
-//! The pool's size therefore bounds one image's split, not the total: an
-//! operation that finds the pool busy runs on its caller's thread, so
-//! preprocessing under load uses about the pool's threads plus one per
-//! concurrent request.
+//! Preprocessing never uses rayon's global pool: it wakes workers per the machine's size, which
+//! costs more than sub-millisecond work. A split is bounded by the pool's free share.
 
 use std::{
+    cell::Cell,
     marker::PhantomData,
     num::NonZeroUsize,
     sync::{
@@ -35,13 +13,9 @@ use std::{
 
 const PARALLEL_MIN_BYTES: usize = 1 << 19;
 const MAX_TASKS_PER_OPERATION: usize = 8;
-/// Threads in the dedicated pool when the host names no size: enough to
-/// split one large image, few enough to leave the host its cores.
 const DEFAULT_POOL_THREADS: usize = 8;
-/// Overrides the dedicated pool's size (a positive thread count): how many
-/// threads one image's stages may spread over. An operation that finds the
-/// pool busy runs on its caller's thread rather than waiting for it, so this
-/// is not a cap on the preprocessing CPU under load.
+/// Overrides the dedicated pool's size (a positive thread count): threads one image may use.
+/// Not a CPU cap under load: an operation that finds the pool busy runs on its caller's thread.
 pub const POOL_THREADS_ENV: &str = "SMG_MM_THREADS";
 /// Prefix of the dedicated pool's thread names.
 pub const POOL_THREAD_NAME_PREFIX: &str = "smg-mm-";
@@ -49,17 +23,13 @@ pub const POOL_THREAD_NAME_PREFIX: &str = "smg-mm-";
 /// Where preprocessing tasks run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Parallelism {
-    /// A dedicated pool of this many threads, built on first use.
     Pool(NonZeroUsize),
-    /// Every task runs on the calling thread, in order; no threads are
-    /// created. For a host that supplies the concurrency itself.
     Inline,
 }
 
 impl Parallelism {
-    /// The pool the crate uses when the host names none: `SMG_MM_THREADS`
-    /// when set to a positive count, else the smaller of the machine's
-    /// parallelism and eight.
+    /// The pool the crate uses when the host names none: `SMG_MM_THREADS` when set to a positive
+    /// count, else the smaller of the machine's parallelism and eight.
     pub fn default_pool() -> Self {
         let from_env = std::env::var(POOL_THREADS_ENV)
             .ok()
@@ -75,12 +45,8 @@ impl Parallelism {
 
 static PARALLELISM: OnceLock<Parallelism> = OnceLock::new();
 static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-/// Tasks spawned on the pool and not yet returned: the pool's busy share,
-/// which a new operation's split leaves alone.
 static BUSY_TASKS: AtomicUsize = AtomicUsize::new(0);
 
-/// One task counted in [`BUSY_TASKS`] from its spawn until it returns or
-/// unwinds.
 struct BusyTask;
 
 impl BusyTask {
@@ -96,9 +62,8 @@ impl Drop for BusyTask {
     }
 }
 
-/// Choose where preprocessing runs, once per process, before the first
-/// preprocessing call. Returns the mode already in force when it differs
-/// from the one asked for (a later caller cannot change it).
+/// Choose once per process, before the first preprocessing call; returns the mode already in force
+/// when it differs from the one asked for.
 pub fn configure_parallelism(mode: Parallelism) -> Result<(), Parallelism> {
     match PARALLELISM.set(mode) {
         Ok(()) => Ok(()),
@@ -134,8 +99,7 @@ fn pool(threads: NonZeroUsize) -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-/// Spawns the tasks of one `scope`: onto the pool, or inline in order.
-pub struct Spawner<'a, 'scope> {
+pub(crate) struct Spawner<'a, 'scope> {
     inner: SpawnerInner<'a, 'scope>,
 }
 
@@ -145,9 +109,7 @@ enum SpawnerInner<'a, 'scope> {
 }
 
 impl<'scope> Spawner<'_, 'scope> {
-    /// Run `task` within the scope: concurrently on the pool, or right now
-    /// inline. The scope ends when every task has.
-    pub fn spawn<F>(&self, task: F)
+    pub(crate) fn spawn<F>(&self, task: F)
     where
         F: FnOnce(&Spawner<'_, 'scope>) + Send + 'scope,
     {
@@ -168,39 +130,62 @@ impl<'scope> Spawner<'_, 'scope> {
     }
 }
 
-/// Run `operation` with a spawner for its tasks; returns once every task has
-/// finished.
 pub(crate) fn scope<'scope, OP, R>(operation: OP) -> R
 where
     OP: FnOnce(&Spawner<'_, 'scope>) -> R + Send,
     R: Send,
 {
+    #[cfg(test)]
+    SCOPES_ENTERED.set(SCOPES_ENTERED.get() + 1);
     let pool = match parallelism() {
         Parallelism::Inline => None,
         Parallelism::Pool(threads) => pool(threads),
     };
     match pool {
-        Some(pool) => pool.scope(|scope| {
-            operation(&Spawner {
-                inner: SpawnerInner::Pool(scope),
+        Some(pool) => {
+            debug_assert!(
+                !ON_CALLER.get(),
+                "an operation run by `on_caller` entered a scope on the pool"
+            );
+            pool.scope(|scope| {
+                operation(&Spawner {
+                    inner: SpawnerInner::Pool(scope),
+                })
             })
-        }),
+        }
         None => operation(&Spawner {
             inner: SpawnerInner::Inline(PhantomData),
         }),
     }
 }
 
-/// How many tasks to split an operation into: one unless the output is
-/// large, the mode runs tasks concurrently and the pool has threads to
-/// spare; an operation that finds the pool busy runs whole on its caller's
-/// thread rather than queueing its bands behind other operations' tasks.
+thread_local! {
+    static ON_CALLER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Every [`task_count`] inside `operation` reads one task. The flag is thread-local: a task spawned
+/// elsewhere does not carry it, and `operation` enters no [`scope`] on the pool, where a waiting
+/// worker would run other operations' tasks under it.
+pub(crate) fn on_caller<R>(operation: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ON_CALLER.set(self.0);
+        }
+    }
+    let _restore = Restore(ON_CALLER.replace(true));
+    operation()
+}
+
 pub(crate) fn task_count(
     output_bytes: usize,
     work_items: usize,
     min_items_per_task: usize,
 ) -> usize {
     debug_assert!(min_items_per_task > 0);
+    if ON_CALLER.get() {
+        return 1;
+    }
     let threads = match parallelism() {
         Parallelism::Inline => return 1,
         Parallelism::Pool(threads) => threads.get(),
@@ -216,6 +201,64 @@ pub(crate) fn task_count(
         .min(free)
         .clamp(1, MAX_TASKS_PER_OPERATION)
 }
+
+/// Whole tasks asked of the pool and not yet ended: the queue ahead of the next one, which
+/// [`BUSY_TASKS`] does not see (it counts at spawn, and a spawn itself waits for a pool thread).
+static WHOLE_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct WholeTasks(usize);
+
+impl WholeTasks {
+    fn begin(tasks: usize) -> (usize, Self) {
+        let ahead = WHOLE_TASKS.fetch_add(tasks, Ordering::Relaxed);
+        (ahead, WholeTasks(tasks))
+    }
+}
+
+impl Drop for WholeTasks {
+    fn drop(&mut self) {
+        WHOLE_TASKS.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Whether the pool takes `tasks` whole tasks of one operation, which then count as asked of it
+/// until the guard drops.
+pub(crate) fn pool_takes(tasks: usize) -> Option<WholeTasks> {
+    if ON_CALLER.get() {
+        return None;
+    }
+    let threads = match parallelism() {
+        Parallelism::Inline => return None,
+        Parallelism::Pool(threads) => threads.get(),
+    };
+    let (ahead, asked) = WholeTasks::begin(tasks);
+    (ahead < threads.saturating_mul(tasks)).then_some(asked)
+}
+
+#[cfg(test)]
+pub(crate) fn whole_tasks_ahead(tasks: usize) -> WholeTasks {
+    WholeTasks::begin(tasks).1
+}
+
+#[cfg(test)]
+pub(crate) fn whole_tasks_counted() -> usize {
+    WHOLE_TASKS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCOPES_ENTERED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn scopes_entered() -> usize {
+    SCOPES_ENTERED.get()
+}
+
+/// Taken by the tests that hold the shared pool; tests elsewhere spawn on it too, so counts are
+/// read with slack.
+#[cfg(test)]
+pub(crate) static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -239,17 +282,44 @@ mod tests {
     }
 
     #[test]
+    fn an_operation_on_its_caller_is_one_task() {
+        let largest = || task_count(usize::MAX, usize::MAX, 1);
+        on_caller(|| {
+            assert!(ON_CALLER.get(), "the flag is set inside the operation");
+            assert_eq!(largest(), 1);
+            assert_eq!(on_caller(largest), 1);
+            assert_eq!(largest(), 1, "a nested call ends the outer one");
+            let elsewhere = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| ON_CALLER.get())
+                    .join()
+                    .expect("the thread returns")
+            });
+            assert!(!elsewhere, "another thread took the flag");
+        });
+        assert!(!ON_CALLER.get(), "the flag outlived its operation");
+    }
+
+    #[test]
+    fn a_panic_on_its_caller_restores_the_word() {
+        let unwound = std::panic::catch_unwind(|| {
+            on_caller(|| {
+                if ON_CALLER.get() {
+                    std::panic::panic_any("the operation fails");
+                }
+            });
+        });
+        assert!(unwound.is_err(), "the flag was not set");
+        assert!(!ON_CALLER.get(), "the flag outlived the panic");
+    }
+
+    #[test]
     fn the_default_pool_is_small() {
         let Parallelism::Pool(threads) = Parallelism::default_pool() else {
             panic!("the default is a pool");
         };
         assert!(threads.get() <= DEFAULT_POOL_THREADS);
     }
-
-    /// The two tests of this module that hold the shared pool take this, so
-    /// neither holds it under the other; tests elsewhere in the binary spawn
-    /// on the pool too, which is why the counts below are read with slack.
-    static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn a_busy_pool_keeps_a_new_operation_whole() {
@@ -272,7 +342,6 @@ mod tests {
                 scope(|spawner| {
                     for _ in 0..threads {
                         spawner.spawn(|_| {
-                            // Holds a pool thread until released.
                             let _ = held
                                 .lock()
                                 .expect("receiver")
@@ -287,8 +356,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let split = task_count(PARALLEL_MIN_BYTES, usize::MAX, 1);
-            // Released before any assertion, so a failure cannot wait out
-            // the holds.
+            // Released before any assertion, so a failure cannot wait out the holds.
             for _ in 0..threads {
                 let _ = release.send(());
             }
@@ -299,10 +367,6 @@ mod tests {
             split, 1,
             "a pool held by {threads} tasks splits a new operation no further"
         );
-        // The count returns once the held tasks do. Other tests of the binary
-        // spawn on the pool as well, so the count is not exact at an instant:
-        // what holds is that it comes back down to, or below, its reading
-        // before the holds, within the time their tasks take.
         let deadline = Instant::now() + Duration::from_secs(5);
         while BUSY_TASKS.load(Ordering::Relaxed) > before && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));

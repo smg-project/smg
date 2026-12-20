@@ -55,18 +55,9 @@ use tracing::{info, warn};
 
 use crate::{ServerThread, ServicerError, Shutdown};
 
-/// The exposition content type, as the gateway answers it.
 const CONTENT_TYPE_PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
-/// How often the listener's thread drains pending histogram samples into
-/// the rendered distributions (and resets the pressure sampler) between
-/// scrapes.
 pub(crate) const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
-/// Pending inter-token observations above which the sampler drops the next
-/// one and counts it: about 8 MB at the measured cost per pending sample,
-/// reached only by a servicer nobody scrapes for minutes at tens of thousands
-/// of tokens per second, or whose listener thread died.
 pub(crate) const ITL_PENDING_BOUND: u32 = 512 * 1024;
-/// The least a stop gives the listener to close, however spent the budget.
 const METRICS_STOP_FLOOR: Duration = Duration::from_millis(500);
 
 /// vLLM's time-to-first-token buckets (seconds): the same edges, so a
@@ -86,17 +77,12 @@ pub(crate) const REQUEST_LATENCY_BUCKETS: &[f64] = &[
     0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 60.0, 120.0, 240.0,
     480.0, 960.0, 1920.0, 7680.0,
 ];
-/// Buckets of the `n` parameter.
 pub(crate) const PARAMS_N_BUCKETS: &[f64] = &[1.0, 2.0, 5.0, 10.0, 20.0];
-/// Buckets of the media references a request carries, per modality.
 pub(crate) const MEDIA_ITEMS_BUCKETS: &[f64] =
     &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 16.0, 32.0, 64.0];
-/// The token-count buckets' ceiling when the model's context length is not
-/// known.
 const DEFAULT_MAX_MODEL_LEN: u32 = 32_768;
 
-/// A 1-2-5 series of bucket edges up to `max_value` (vLLM's
-/// `build_1_2_5_buckets`): the token-count histograms' edges.
+/// A 1-2-5 series of bucket edges up to `max_value`, as vLLM's `build_1_2_5_buckets`.
 pub(crate) fn one_two_five_buckets(max_value: u32) -> Vec<f64> {
     let max_value = f64::from(max_value.max(1));
     let mut buckets = Vec::new();
@@ -113,23 +99,15 @@ pub(crate) fn one_two_five_buckets(max_value: u32) -> Vec<f64> {
     }
 }
 
-/// How a request ended, as `smg_servicer_requests_total` splits it. A
-/// fan-out (`n > 1`) is one request: its reason is that of the last choice
-/// to end, with an abort winning over the rest.
+/// A fan-out (`n > 1`) is one request: its reason is that of the last choice to end, with an abort
+/// winning over the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum FinishReason {
-    /// The engine's stop (EOS, a stop id, or a stop string this servicer
-    /// matched itself).
     Stop = 0,
-    /// The token budget ran out.
     Length = 1,
-    /// The caller's abort (the `Abort` RPC or a dropped stream), or the
-    /// engine's own.
     Abort = 2,
-    /// The engine or the wire failed the request.
     Error = 3,
-    /// A shutdown cut the request while it was still open.
     Cut = 4,
 }
 
@@ -141,7 +119,6 @@ impl FinishReason {
         Self::Error,
         Self::Cut,
     ];
-    /// No choice has ended yet.
     const NONE: u8 = u8::MAX;
 
     const fn label(self) -> &'static str {
@@ -154,9 +131,8 @@ impl FinishReason {
         }
     }
 
-    /// The reason a terminal `Complete` carries on every wire (`stop`,
-    /// `length`, `abort`, `error`); anything else counts as a stop, the way
-    /// the adapters normalize an unknown wire value.
+    /// Anything other than `length`, `abort` or `error` counts as a stop, the way the adapters
+    /// normalize an unknown wire value.
     pub(crate) fn from_wire(finish_reason: &str) -> Self {
         match finish_reason {
             "length" => Self::Length,
@@ -171,17 +147,11 @@ impl FinishReason {
     }
 }
 
-/// Why a request was refused before it reached the engine
-/// (`smg_servicer_requests_refused_total`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal {
-    /// The id names a request still in flight.
     DuplicateId = 0,
-    /// The servicer is draining.
     Draining = 1,
-    /// The request itself was invalid.
     InvalidArgument = 2,
-    /// The request's media could not be processed.
     Media = 3,
 }
 
@@ -203,25 +173,15 @@ impl Refusal {
     }
 }
 
-/// The message of the `UNAVAILABLE` status a draining servicer refuses new
-/// requests with (the registry's), the one refusal told apart by its text.
+/// The one refusal told apart by its text: must match the registry's draining message.
 pub(crate) const DRAINING_MESSAGE: &str = "servicer is draining";
 
-/// The lifecycle state a scrape reports as `smg_servicer_state`, one-hot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServicerState {
-    /// The engine has not completed its handshake.
     Starting = 0,
-    /// The engine is connected and alive, admission is open and readiness
-    /// is reported.
     Serving = 1,
-    /// The lifecycle owner announced a drain: admission is closed.
     Draining = 2,
-    /// The engine connection failed or the engine is no longer alive.
     EngineDown = 3,
-    /// The engine is connected and alive and admission is open, but the
-    /// lifecycle owner holds readiness back (a planned warm-up before
-    /// SERVING).
     WarmingUp = 4,
 }
 
@@ -245,29 +205,17 @@ impl ServicerState {
     }
 }
 
-/// What a scrape reads off the servicer's state: the gauges that are
-/// derived rather than counted.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Snapshot {
-    /// Admitted requests still preprocessing, streaming, or unwinding.
     pub(crate) active: usize,
     pub(crate) state: Option<ServicerState>,
 }
 
-/// The facts a servicer's metrics carry on every series: fixed for the life
-/// of the process.
 pub(crate) struct Identity {
-    /// The served model name (`model` label).
     pub(crate) model: String,
-    /// The wire's name (`wire` label): the per-engine module's constant.
     pub(crate) wire: &'static str,
-    /// The engines that dial in: one handle set per rank (`rank` label).
     pub(crate) ranks: usize,
-    /// The model's context length, the token-count histograms' ceiling.
     pub(crate) max_model_len: u32,
-    /// Whether this servicer matches string stops itself (vLLM and
-    /// TokenSpeed; SGLang's scheduler matches its own): the string-stop
-    /// family is registered only then.
     pub(crate) matches_string_stops: bool,
     /// Whether this servicer processes media itself (the worker-side media
     /// path): the three media families are registered only then, so a wire
@@ -292,9 +240,7 @@ struct RankHandles {
     request_params_n: Histogram,
 }
 
-/// The plain atomics the request path adds to; mapped onto the rank's
-/// counters at scrape (`Counter::absolute`). They exist whether or not a
-/// listener does: the periodic stats line reads the token totals.
+/// These exist whether or not a listener does: the periodic stats line reads the token totals.
 #[derive(Default)]
 struct RankTotals {
     prompt_tokens: AtomicU64,
@@ -303,19 +249,12 @@ struct RankTotals {
     string_stops: AtomicU64,
 }
 
-/// What exists only with a listener: the recorder and every handle on it.
 struct Recorded {
     handle: PrometheusHandle,
     ranks: Vec<RankHandles>,
-    /// The handles of a rank beyond the configured width (an engine that
-    /// dialed in under an index the launcher did not announce), built on
-    /// first use under `rank="other"`.
     other_rank: OnceLock<RankHandles>,
     registrar: Registrar,
     refused: [Counter; Refusal::ALL.len()],
-    /// One counter per gRPC code, registered on the first error of that
-    /// code (an error is a cold path; a code that never happens renders no
-    /// series).
     errors: Vec<OnceLock<Counter>>,
     active: Gauge,
     state: [Gauge; ServicerState::ALL.len()],
@@ -323,15 +262,11 @@ struct Recorded {
     scrape_seconds: Gauge,
     scrapes_ok: Counter,
     scrapes_failed: Counter,
-    /// Worker-side media: the references per request by modality (image,
-    /// video, audio), the time per stage, the requests by outcome; `None` on
-    /// a wire that processes no media itself.
     media_items: Option<[Histogram; MEDIA_MODALITIES.len()]>,
     media_stages: Option<[Histogram; MediaStage::ALL.len()]>,
     media_outcomes: Option<[Counter; MediaOutcome::ALL.len()]>,
 }
 
-/// Registers handles on this servicer's own recorder with its fixed labels.
 struct Registrar {
     recorder: metrics_exporter_prometheus::PrometheusRecorder,
     model: String,
@@ -409,7 +344,6 @@ impl Registrar {
     }
 }
 
-/// The family names, each with the prefix.
 pub(crate) mod names {
     pub(crate) const REQUESTS_TOTAL: &str = "smg_servicer_requests_total";
     pub(crate) const REQUESTS_REFUSED_TOTAL: &str = "smg_servicer_requests_refused_total";
@@ -438,8 +372,6 @@ pub(crate) mod names {
     pub(crate) const MEDIA_REQUESTS_TOTAL: &str = "smg_servicer_media_requests_total";
 }
 
-/// A media request's stage, for its time: the wait for a processing slot
-/// and the processing itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaStage {
     Wait = 0,
@@ -457,11 +389,6 @@ impl MediaStage {
     }
 }
 
-/// How a request's worker-side media processing ended: processed, refused
-/// before processing (references this worker does not take, a missing
-/// processor, no slot), or the processor's verdict (the caller's media, a
-/// transient failure, an invalid request, an unavailable or a failed
-/// processor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaOutcome {
     Ok = 0,
@@ -497,25 +424,18 @@ impl MediaOutcome {
     }
 }
 
-/// The media modalities a request's references are counted under.
 const MEDIA_MODALITIES: [&str; 3] = ["image", "video", "audio"];
 
-/// A servicer's metrics: the totals the request path adds to, and, with a
-/// listener, the recorder and the handles the scrape renders.
 pub(crate) struct ServicerMetrics {
     totals: Vec<RankTotals>,
     other_totals: RankTotals,
     recorded: Option<Recorded>,
-    /// Pending inter-token observations since the last drain (the pressure
-    /// sampler's count) and the observations it dropped.
     inter_token_pending: AtomicU32,
     inter_token_dropped: AtomicU64,
 }
 
 impl ServicerMetrics {
-    /// The metrics of a servicer that exposes them (`enabled`), or the bare
-    /// token totals of one that does not: without a listener nothing is
-    /// recorded, because nothing would ever drain it.
+    /// Without a listener nothing is recorded, because nothing would ever drain it.
     pub(crate) fn new(identity: &Identity, enabled: bool) -> Result<Arc<Self>, ServicerError> {
         let ranks = identity.ranks.max(1);
         let recorded = enabled
@@ -530,19 +450,16 @@ impl ServicerMetrics {
         }))
     }
 
-    /// Whether observations are recorded (a listener exists).
     pub(crate) fn enabled(&self) -> bool {
         self.recorded.is_some()
     }
 
-    /// Prompt tokens counted so far, over every rank: the stats line's figure.
     pub(crate) fn prompt_tokens_total(&self) -> u64 {
         self.totals()
             .map(|totals| totals.prompt_tokens.load(Ordering::Relaxed))
             .sum()
     }
 
-    /// Generation tokens counted so far, over every rank.
     pub(crate) fn generation_tokens_total(&self) -> u64 {
         self.totals()
             .map(|totals| totals.generation_tokens.load(Ordering::Relaxed))
@@ -555,8 +472,6 @@ impl ServicerMetrics {
             .chain(std::iter::once(&self.other_totals))
     }
 
-    /// The slot of a rank: its index, or the catch-all past the configured
-    /// width for an index the launcher did not announce (or none).
     fn slot(&self, rank: Option<u32>) -> usize {
         rank.and_then(|rank| usize::try_from(rank).ok())
             .filter(|rank| *rank < self.totals.len())
@@ -578,10 +493,8 @@ impl ServicerMetrics {
         }))
     }
 
-    /// A request was admitted and its choices submitted: the observation
-    /// its stream and choices record into, ending when the last of them
-    /// drops. `prompt_tokens` is the servicer's own count of the prompt
-    /// (the engine's report replaces it at the first output).
+    /// `prompt_tokens` is the servicer's own count of the prompt; the engine's report replaces it
+    /// at the first output.
     pub(crate) fn request(
         self: &Arc<Self>,
         arrival: Instant,
@@ -600,11 +513,6 @@ impl ServicerMetrics {
         self.observation(slot, arrival, prompt_tokens, true)
     }
 
-    /// A request of the servicer's own (its health probe of the scheduler):
-    /// an observation that records nothing, so the probe's one token every
-    /// probe interval never reads as a client's request in the counters, the
-    /// token totals or the latencies. The stream and its choices record into
-    /// it as into any.
     pub(crate) fn uncounted(self: &Arc<Self>) -> Arc<RequestMetrics> {
         self.observation(self.slot(None), Instant::now(), 0, false)
     }
@@ -633,9 +541,8 @@ impl ServicerMetrics {
         })
     }
 
-    /// The media references a request carried, per modality, counted before
-    /// they are checked (a refused request's included); a modality with none
-    /// is not an observation.
+    /// Counted before the references are checked, a refused request's included; a modality with
+    /// none is not an observation.
     pub(crate) fn media_items(&self, image: usize, video: usize, audio: usize) {
         let Some(handles) = self
             .recorded
@@ -651,7 +558,6 @@ impl ServicerMetrics {
         }
     }
 
-    /// A media request's time in `stage`.
     pub(crate) fn media_stage(&self, stage: MediaStage, took: Duration) {
         if let Some(handles) = self
             .recorded
@@ -662,7 +568,6 @@ impl ServicerMetrics {
         }
     }
 
-    /// How a request's worker-side media processing ended.
     pub(crate) fn media_outcome(&self, outcome: MediaOutcome) {
         if let Some(handles) = self
             .recorded
@@ -684,10 +589,6 @@ impl ServicerMetrics {
         }
     }
 
-    /// A request ended before its stream existed: the status `Generate`
-    /// answered with. A refusal of the servicer's own (a duplicate id, a
-    /// drain, an invalid request, media that could not be processed) counts
-    /// under its reason; anything else is an error under its gRPC code.
     pub(crate) fn request_not_started(&self, status: &Status) {
         let Some(recorded) = &self.recorded else {
             return;
@@ -710,8 +611,6 @@ impl ServicerMetrics {
         }
     }
 
-    /// One inter-token observation, under the pressure sampler: above the
-    /// bound of pending samples the observation is dropped and counted.
     fn inter_token(&self, slot: usize, latency: Duration) {
         let Some(handles) = self.rank_handles(slot) else {
             return;
@@ -725,9 +624,6 @@ impl ServicerMetrics {
         handles.inter_token_latency.record(latency);
     }
 
-    /// Drain pending histogram samples into the rendered distributions and
-    /// reset the pressure sampler: the listener's periodic upkeep, and the
-    /// first step of every scrape.
     fn upkeep(&self) {
         if let Some(recorded) = &self.recorded {
             recorded.handle.run_upkeep();
@@ -735,8 +631,6 @@ impl ServicerMetrics {
         self.inter_token_pending.store(0, Ordering::Relaxed);
     }
 
-    /// Set the derived gauges and map the totals onto their counters, then
-    /// render the exposition. Only a listener calls it; a test may too.
     pub(crate) fn render(&self, snapshot: Snapshot) -> String {
         let Some(recorded) = &self.recorded else {
             return String::new();
@@ -762,9 +656,6 @@ impl ServicerMetrics {
         recorded.handle.render()
     }
 
-    /// The scrape as the listener serves it: the body and its status; a
-    /// failure inside the render (a panic) is one 500, counted, and the
-    /// next scrape renders again.
     fn scrape(&self, snapshot: impl FnOnce() -> Snapshot) -> (StatusCode, String) {
         let Some(recorded) = &self.recorded else {
             return (StatusCode::NOT_FOUND, String::new());
@@ -893,7 +784,6 @@ impl Recorded {
         })
     }
 
-    /// The error counter of a gRPC code, registered on first use.
     fn error(&self, code: Code) -> &Counter {
         let index = usize::try_from(i32::from(code))
             .ok()
@@ -909,7 +799,6 @@ impl Recorded {
 /// The largest gRPC status code (`UNAUTHENTICATED`).
 const GRPC_CODES: usize = 16;
 
-/// A gRPC code as the `code` label spells it.
 fn code_label(code: Code) -> &'static str {
     match code {
         Code::Ok => "ok",
@@ -1031,25 +920,18 @@ fn describe(registrar: &Registrar) {
     );
 }
 
-/// One request's observation, shared by its stream and its choices; the
-/// request-level families are recorded when the last holder drops.
 pub(crate) struct RequestMetrics {
     metrics: Arc<ServicerMetrics>,
     slot: usize,
     arrival: Instant,
-    /// Whether the request is a client's, recorded as one; the servicer's
-    /// own health probe is not ([`ServicerMetrics::uncounted`]).
     counted: bool,
     first_output: OnceLock<Instant>,
     /// Nanoseconds from arrival to the last output chunk; 0 before any.
     last_output_ns: AtomicU64,
-    /// Whether the engine's prompt figures went into the totals (at the
-    /// first output that reports a non-zero prompt, once per request).
     prompt_counted: AtomicBool,
     prompt_tokens: AtomicU32,
     generation_tokens: AtomicU32,
-    /// The reason of the last choice to end ([`FinishReason`] as `u8`;
-    /// [`FinishReason::NONE`] while none has).
+    /// [`FinishReason`] as `u8`; [`FinishReason::NONE`] while no choice has ended.
     last_finish: AtomicU8,
     aborted: AtomicBool,
     cut: AtomicBool,
@@ -1057,7 +939,6 @@ pub(crate) struct RequestMetrics {
 }
 
 impl RequestMetrics {
-    /// The observation of one choice of this request.
     pub(crate) fn choice(self: &Arc<Self>) -> ChoiceMetrics {
         ChoiceMetrics {
             request: Arc::clone(self),
@@ -1065,12 +946,10 @@ impl RequestMetrics {
         }
     }
 
-    /// A shutdown cut the request while a choice was still open.
     pub(crate) fn cut(&self) {
         self.cut.store(true, Ordering::Relaxed);
     }
 
-    /// The stream ended with a gRPC status.
     pub(crate) fn failed(&self, code: Code) {
         if !self.counted {
             return;
@@ -1084,11 +963,6 @@ impl RequestMetrics {
             .store(FinishReason::Error as u8, Ordering::Relaxed);
     }
 
-    /// An output (a chunk or the terminal) reached the servicer, with the
-    /// engine's prompt figures: the first non-zero prompt report goes into
-    /// the totals once per request, whether or not a listener exists (the
-    /// stats line reads them); `now` is the instant a listener read, and the
-    /// first one is the request's first output.
     fn output(&self, now: Option<Instant>, prompt_tokens: u32, cached_tokens: u32) {
         if !self.counted {
             return;
@@ -1137,8 +1011,6 @@ impl RequestMetrics {
 }
 
 impl Drop for RequestMetrics {
-    /// The stream and every choice are gone: the request's end (of a
-    /// client's request; the servicer's own probe is none of the counters').
     fn drop(&mut self) {
         if !self.counted {
             return;
@@ -1172,18 +1044,13 @@ impl Drop for RequestMetrics {
     }
 }
 
-/// The observation of one choice: the per-choice inter-token clock over the
-/// request's shared observation.
 pub(crate) struct ChoiceMetrics {
     request: Arc<RequestMetrics>,
     last_chunk: Option<Instant>,
 }
 
 impl ChoiceMetrics {
-    /// An output chunk of `tokens` new tokens reached the servicer, with
-    /// the engine's prompt figures on it. Returns the instant it read, for
-    /// a caller that needs one too; `None` without a listener (nothing read)
-    /// and for an uncounted request (nothing recorded).
+    /// Returns the instant it read; `None` without a listener and for an uncounted request.
     pub(crate) fn chunk(
         &mut self,
         tokens: u32,
@@ -1223,7 +1090,6 @@ impl ChoiceMetrics {
         Some(now)
     }
 
-    /// The engine's terminal for this choice, with the reason it carries.
     pub(crate) fn complete(&mut self, finish_reason: &str, prompt_tokens: u32, cached_tokens: u32) {
         self.request.output(
             self.request.metrics.enabled().then(Instant::now),
@@ -1234,7 +1100,6 @@ impl ChoiceMetrics {
             .choice_ended(FinishReason::from_wire(finish_reason));
     }
 
-    /// This servicer ended the choice on a stop string it matched.
     pub(crate) fn string_stop(&mut self) {
         if !self.request.counted {
             return;
@@ -1247,21 +1112,16 @@ impl ChoiceMetrics {
         self.request.choice_ended(FinishReason::Stop);
     }
 
-    /// The choice ended on a completion this servicer synthesized (an
-    /// abort), or the engine's held one, with `finish_reason`.
     pub(crate) fn ended(&mut self, finish_reason: &str) {
         self.request
             .choice_ended(FinishReason::from_wire(finish_reason));
     }
 
-    /// The choice's stream failed with a gRPC status.
     pub(crate) fn failed(&mut self, code: Code) {
         self.request.failed(code);
     }
 }
 
-/// The finish reason of a terminal response in the vLLM proto shape every
-/// wire's intermediate carries, for the per-wire modules' bookkeeping.
 pub(crate) fn complete_finish_reason(response: &vllm::GenerateResponse) -> Option<&str> {
     match response.response.as_ref()? {
         vllm::generate_response::Response::Complete(complete) => {
@@ -1271,7 +1131,6 @@ pub(crate) fn complete_finish_reason(response: &vllm::GenerateResponse) -> Optio
     }
 }
 
-/// What a scrape reads off the servicer at that moment.
 pub(crate) type Probe = Arc<dyn Fn() -> Snapshot + Send + Sync>;
 
 struct ListenerState {
@@ -1285,15 +1144,11 @@ async fn serve_scrape(AxumState(state): AxumState<Arc<ListenerState>>) -> impl I
     (status, [(CONTENT_TYPE, CONTENT_TYPE_PROMETHEUS)], body)
 }
 
-/// The `GET /metrics` listener on its own thread and runtime.
 pub(crate) struct MetricsListener {
     thread: ServerThread,
 }
 
 impl MetricsListener {
-    /// Bind `bind_address` (`host:port`; port 0 for an ephemeral one) and
-    /// serve `metrics` from a dedicated thread. A bind failure is a startup
-    /// error: the operator asked for the port.
     pub(crate) fn start(
         bind_address: &str,
         metrics: Arc<ServicerMetrics>,
@@ -1338,607 +1193,15 @@ impl MetricsListener {
         Ok(Self { thread })
     }
 
-    /// The bound address.
     pub(crate) fn address(&self) -> SocketAddr {
         self.thread.address()
     }
 
-    /// Close the listener and join its thread, within what is left of a
-    /// stop budget (never less than a floor: closing takes no drain).
     pub(crate) fn stop(&self, remaining: Duration) -> Result<(), ServicerError> {
         self.thread.stop(remaining.max(METRICS_STOP_FLOOR))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        io::{Read, Write},
-        net::TcpStream,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    use super::*;
-    use crate::testing::http_get;
-
-    fn identity(ranks: usize) -> Identity {
-        Identity {
-            model: "served".to_string(),
-            wire: "test",
-            ranks,
-            max_model_len: 100,
-            matches_string_stops: true,
-            processes_media: true,
-        }
-    }
-
-    fn snapshot() -> Snapshot {
-        Snapshot {
-            active: 0,
-            state: Some(ServicerState::Serving),
-        }
-    }
-
-    fn sample(body: &str, name: &str, labels: &str) -> Option<f64> {
-        let prefix = format!("{name}{{");
-        body.lines()
-            .find(|line| {
-                line.starts_with(&prefix) && labels.split(',').all(|label| line.contains(label))
-            })
-            .and_then(|line| line.rsplit(' ').next())
-            .and_then(|value| value.parse().ok())
-    }
-
-    #[test]
-    fn the_token_count_buckets_follow_the_1_2_5_series_up_to_the_context_length() {
-        assert_eq!(
-            one_two_five_buckets(100),
-            [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0]
-        );
-        assert_eq!(one_two_five_buckets(0), [1.0]);
-        assert_eq!(one_two_five_buckets(4096).len(), 11);
-    }
-
-    /// The servicer's own probe is none of the counters': its observation
-    /// records nothing, from the chunk to the drop, beside a client's that
-    /// does.
-    #[test]
-    fn an_uncounted_observation_records_nothing() {
-        let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
-        let probe = metrics.uncounted();
-        let mut choice = probe.choice();
-        assert_eq!(
-            choice.chunk(1, 3, 0),
-            None,
-            "nothing read, nothing recorded"
-        );
-        choice.complete("length", 3, 0);
-        choice.string_stop();
-        probe.failed(Code::Internal);
-        drop(choice);
-        drop(probe);
-        assert_eq!(
-            (
-                metrics.prompt_tokens_total(),
-                metrics.generation_tokens_total()
-            ),
-            (0, 0)
-        );
-        let body = metrics.render(snapshot());
-        for reason in ["length", "stop", "error", "abort"] {
-            assert_eq!(
-                sample(
-                    &body,
-                    names::REQUESTS_TOTAL,
-                    &format!("finish_reason=\"{reason}\"")
-                ),
-                Some(0.0),
-                "{reason}"
-            );
-        }
-        assert_eq!(
-            sample(&body, names::REQUEST_ERRORS_TOTAL, "code=\"internal\""),
-            None,
-            "the error counter was never touched"
-        );
-        let request = metrics.request(Instant::now(), Some(0), 3, Some(8), 1);
-        let mut choice = request.choice();
-        assert!(choice.chunk(1, 3, 0).is_some(), "a client's is read");
-        drop(choice);
-        drop(request);
-        assert_eq!(
-            (
-                metrics.prompt_tokens_total(),
-                metrics.generation_tokens_total()
-            ),
-            (3, 1)
-        );
-    }
-
-    #[test]
-    fn a_request_records_its_families_when_the_last_holder_drops() {
-        let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
-        let arrival = Instant::now();
-        let request = metrics.request(arrival, Some(0), 3, Some(8), 1);
-        let mut choice = request.choice();
-        assert!(choice.chunk(1, 3, 1).is_some());
-        choice.chunk(2, 3, 1);
-        choice.complete("length", 3, 1);
-        drop(choice);
-        drop(request);
-        let body = metrics.render(snapshot());
-        assert_eq!(
-            sample(&body, names::REQUESTS_TOTAL, "finish_reason=\"length\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::PROMPT_TOKENS_TOTAL, "rank=\"0\""),
-            Some(3.0)
-        );
-        assert_eq!(
-            sample(&body, names::PROMPT_TOKENS_CACHED_TOTAL, "rank=\"0\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::GENERATION_TOKENS_TOTAL, "rank=\"0\""),
-            Some(3.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                &format!("{}_count", names::TIME_TO_FIRST_TOKEN_SECONDS),
-                "rank=\"0\""
-            ),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                &format!("{}_count", names::INTER_TOKEN_LATENCY_SECONDS),
-                "rank=\"0\""
-            ),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                &format!("{}_count", names::REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS),
-                "rank=\"0\""
-            ),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                &format!("{}_count", names::E2E_REQUEST_LATENCY_SECONDS),
-                "rank=\"0\""
-            ),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                &format!("{}_sum", names::REQUEST_PROMPT_TOKENS),
-                "rank=\"0\""
-            ),
-            Some(3.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                &format!("{}_sum", names::REQUEST_GENERATION_TOKENS),
-                "rank=\"0\""
-            ),
-            Some(3.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                &format!("{}_sum", names::REQUEST_PARAMS_MAX_TOKENS),
-                "rank=\"0\""
-            ),
-            Some(8.0)
-        );
-        assert_eq!(sample(&body, names::STATE, "state=\"serving\""), Some(1.0));
-        assert_eq!(sample(&body, names::STATE, "state=\"starting\""), Some(0.0));
-        assert_eq!(
-            sample(&body, names::STATE, "state=\"warming_up\""),
-            Some(0.0)
-        );
-        assert!(body.contains("# HELP smg_servicer_requests_total "));
-    }
-
-    /// Without a listener nothing is recorded or read beyond the token
-    /// totals; the per-token path reads no clock.
-    #[test]
-    fn without_a_listener_only_the_token_totals_count() {
-        let metrics = ServicerMetrics::new(&identity(1), false).unwrap();
-        let request = metrics.request(Instant::now(), Some(0), 3, Some(8), 1);
-        let mut choice = request.choice();
-        assert!(choice.chunk(4, 3, 1).is_none());
-        choice.complete("stop", 3, 1);
-        drop(choice);
-        drop(request);
-        assert_eq!(metrics.generation_tokens_total(), 4);
-        assert_eq!(metrics.prompt_tokens_total(), 3, "the stats line's figure");
-        assert_eq!(metrics.render(snapshot()), "");
-    }
-
-    /// The prompt goes into the totals at the first output that reports it
-    /// (a chunk may precede the engine's prefill figures), once per request,
-    /// with or without a listener.
-    #[test]
-    fn the_prompt_counts_once_at_the_first_non_zero_report() {
-        for enabled in [false, true] {
-            let metrics = ServicerMetrics::new(&identity(1), enabled).unwrap();
-            let request = metrics.request(Instant::now(), Some(0), 3, None, 1);
-            let mut choice = request.choice();
-            choice.chunk(1, 0, 0);
-            choice.chunk(1, 5, 2);
-            choice.chunk(1, 5, 2);
-            choice.complete("stop", 5, 2);
-            drop(choice);
-            drop(request);
-            assert_eq!(metrics.prompt_tokens_total(), 5, "enabled={enabled}");
-            assert_eq!(
-                metrics
-                    .rank_totals(0)
-                    .prompt_tokens_cached
-                    .load(Ordering::Relaxed),
-                2
-            );
-        }
-    }
-
-    /// A fan-out is one request: its reason is the last choice's, an abort
-    /// wins, and the first output of any choice is the request's.
-    #[test]
-    fn a_fan_out_counts_one_request_with_the_last_reason_and_an_abort_winning() {
-        let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
-        let request = metrics.request(Instant::now(), Some(0), 3, None, 2);
-        let mut first = request.choice();
-        let mut second = request.choice();
-        first.chunk(1, 3, 0);
-        second.chunk(1, 3, 0);
-        first.complete("stop", 3, 0);
-        second.complete("length", 3, 0);
-        drop((first, second, request));
-        let request = metrics.request(Instant::now(), Some(0), 3, None, 2);
-        let mut first = request.choice();
-        let mut second = request.choice();
-        first.ended("abort");
-        second.complete("stop", 3, 0);
-        drop((first, second, request));
-        let body = metrics.render(snapshot());
-        assert_eq!(
-            sample(&body, names::REQUESTS_TOTAL, "finish_reason=\"length\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::REQUESTS_TOTAL, "finish_reason=\"abort\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::REQUESTS_TOTAL, "finish_reason=\"stop\""),
-            Some(0.0)
-        );
-        assert_eq!(
-            sample(&body, names::PROMPT_TOKENS_TOTAL, "rank=\"0\""),
-            Some(6.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                &format!("{}_count", names::TIME_TO_FIRST_TOKEN_SECONDS),
-                "rank=\"0\""
-            ),
-            Some(2.0)
-        );
-    }
-
-    /// A stream dropped with no choice ended, a cut and a failure each
-    /// have their reason; a failure also counts under its code.
-    #[test]
-    fn a_dropped_cut_or_failed_request_counts_under_its_reason() {
-        let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
-        drop(metrics.request(Instant::now(), Some(0), 3, None, 1));
-        let cut = metrics.request(Instant::now(), Some(0), 3, None, 1);
-        cut.cut();
-        drop(cut);
-        let failed = metrics.request(Instant::now(), Some(0), 3, None, 1);
-        failed.failed(Code::Internal);
-        failed.failed(Code::Internal);
-        drop(failed);
-        metrics.request_not_started(&Status::already_exists("dup"));
-        metrics.request_not_started(&Status::unavailable(DRAINING_MESSAGE));
-        metrics.request_not_started(&Status::invalid_argument("bad"));
-        metrics.request_not_started(&Status::unavailable("engine is still connecting"));
-        let body = metrics.render(snapshot());
-        assert_eq!(
-            sample(&body, names::REQUESTS_TOTAL, "finish_reason=\"abort\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::REQUESTS_TOTAL, "finish_reason=\"cut\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::REQUESTS_TOTAL, "finish_reason=\"error\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::REQUEST_ERRORS_TOTAL, "code=\"internal\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::REQUEST_ERRORS_TOTAL, "code=\"unavailable\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                names::REQUESTS_REFUSED_TOTAL,
-                "reason=\"duplicate_id\""
-            ),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::REQUESTS_REFUSED_TOTAL, "reason=\"draining\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                names::REQUESTS_REFUSED_TOTAL,
-                "reason=\"invalid_argument\""
-            ),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::REQUESTS_REFUSED_TOTAL, "reason=\"media\""),
-            Some(0.0)
-        );
-    }
-
-    /// Every rank has its own series; an index past the configured width
-    /// lands under `other`, which exists only once used.
-    #[test]
-    fn ranks_have_their_own_series_and_an_unannounced_one_lands_under_other() {
-        let metrics = ServicerMetrics::new(&identity(2), true).unwrap();
-        let before = metrics.render(snapshot());
-        assert!(!before.contains("rank=\"other\""));
-        for rank in [Some(0), Some(1), Some(1), Some(7), None] {
-            let request = metrics.request(Instant::now(), rank, 3, None, 1);
-            let mut choice = request.choice();
-            choice.chunk(1, 3, 0);
-            choice.complete("stop", 3, 0);
-        }
-        let body = metrics.render(snapshot());
-        let stops = |rank: &str| {
-            sample(
-                &body,
-                names::REQUESTS_TOTAL,
-                &format!("finish_reason=\"stop\",model=\"served\",rank=\"{rank}\""),
-            )
-        };
-        assert_eq!(stops("0"), Some(1.0));
-        assert_eq!(stops("1"), Some(2.0));
-        assert_eq!(stops("other"), Some(2.0));
-        assert_eq!(metrics.generation_tokens_total(), 5);
-    }
-
-    #[test]
-    fn the_inter_token_sampler_drops_and_counts_above_the_bound() {
-        let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
-        for _ in 0..(ITL_PENDING_BOUND + 10) {
-            metrics.inter_token(0, Duration::from_millis(1));
-        }
-        assert_eq!(metrics.inter_token_dropped.load(Ordering::Relaxed), 10);
-        assert_eq!(
-            metrics.inter_token_pending.load(Ordering::Relaxed),
-            ITL_PENDING_BOUND
-        );
-        let body = metrics.render(snapshot());
-        assert_eq!(
-            sample(
-                &body,
-                names::METRICS_DROPPED_TOTAL,
-                "family=\"inter_token_latency\""
-            ),
-            Some(10.0)
-        );
-        assert_eq!(
-            sample(
-                &body,
-                &format!("{}_count", names::INTER_TOKEN_LATENCY_SECONDS),
-                "rank=\"0\""
-            ),
-            Some(f64::from(ITL_PENDING_BOUND))
-        );
-        // The scrape drained the samples: the sampler starts over.
-        assert_eq!(metrics.inter_token_pending.load(Ordering::Relaxed), 0);
-        metrics.inter_token(0, Duration::from_millis(1));
-        assert_eq!(metrics.inter_token_dropped.load(Ordering::Relaxed), 10);
-    }
-
-    /// The render time of a scrape at one rank and at eight (the handle
-    /// sets of a data-parallel group), printed for the Numbers table: a
-    /// scrape runs on the listener's thread, never on the request runtime,
-    /// so this is a cost in milliseconds per scrape, not per request.
-    #[test]
-    #[expect(
-        clippy::print_stderr,
-        reason = "the render times are the test's report"
-    )]
-    fn a_scrape_renders_in_milliseconds_at_one_and_eight_ranks() {
-        for ranks in [1usize, 8] {
-            let metrics = ServicerMetrics::new(&identity(ranks), true).unwrap();
-            for rank in 0..ranks {
-                for _ in 0..16 {
-                    let request = metrics.request(Instant::now(), Some(rank as u32), 3, Some(8), 1);
-                    let mut choice = request.choice();
-                    choice.chunk(1, 3, 1);
-                    choice.chunk(1, 3, 1);
-                    choice.complete("stop", 3, 1);
-                }
-            }
-            let mut renders = Vec::new();
-            let mut bytes = 0;
-            for _ in 0..20 {
-                let started = Instant::now();
-                bytes = metrics.render(snapshot()).len();
-                renders.push(started.elapsed());
-            }
-            renders.sort();
-            eprintln!(
-                "scrape at {ranks} rank(s): median {:.3} ms, max {:.3} ms, {bytes} bytes",
-                renders[renders.len() / 2].as_secs_f64() * 1e3,
-                renders[renders.len() - 1].as_secs_f64() * 1e3
-            );
-            assert!(renders[renders.len() / 2] < Duration::from_millis(100));
-        }
-    }
-
-    /// Two servicers in one process keep two registries: nothing is
-    /// process-global.
-    #[test]
-    fn a_process_hosting_two_servicers_keeps_two_registries() {
-        let first = ServicerMetrics::new(&identity(1), true).unwrap();
-        let second = ServicerMetrics::new(
-            &Identity {
-                model: "other".to_string(),
-                ..identity(1)
-            },
-            true,
-        )
-        .unwrap();
-        drop(first.request(Instant::now(), Some(0), 1, None, 1));
-        let first_body = first.render(snapshot());
-        let second_body = second.render(snapshot());
-        assert_eq!(
-            sample(
-                &first_body,
-                names::REQUESTS_TOTAL,
-                "finish_reason=\"abort\",model=\"served\""
-            ),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(
-                &second_body,
-                names::REQUESTS_TOTAL,
-                "finish_reason=\"abort\",model=\"other\""
-            ),
-            Some(0.0)
-        );
-        assert!(!second_body.contains("model=\"served\""));
-    }
-
-    #[test]
-    fn the_listener_serves_a_scrape_and_an_ipv6_host_binds_with_or_without_brackets() {
-        let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
-        let probe: Probe = Arc::new(snapshot);
-        let listener =
-            MetricsListener::start("127.0.0.1:0", Arc::clone(&metrics), Arc::clone(&probe))
-                .unwrap();
-        let (status, body) = http_get(listener.address(), "/metrics");
-        assert_eq!(status, 200);
-        assert!(body.contains("smg_servicer_state{"));
-        assert_eq!(http_get(listener.address(), "/other").0, 404);
-        listener.stop(Duration::from_secs(5)).unwrap();
-        // Nothing to assert on a host without an IPv6 loopback.
-        if std::net::TcpListener::bind("[::1]:0").is_err() {
-            return;
-        }
-        for bind in ["[::1]:0", "::1:0"] {
-            let listener =
-                MetricsListener::start(bind, Arc::clone(&metrics), Arc::clone(&probe)).unwrap();
-            assert!(
-                listener.address().is_ipv6(),
-                "{bind} bound {}",
-                listener.address()
-            );
-            assert_eq!(http_get(listener.address(), "/metrics").0, 200);
-            listener.stop(Duration::from_secs(5)).unwrap();
-        }
-    }
-
-    #[test]
-    fn a_busy_metrics_port_is_a_startup_error() {
-        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
-        let error = MetricsListener::start(
-            &busy.local_addr().unwrap().to_string(),
-            metrics,
-            Arc::new(snapshot),
-        )
-        .err()
-        .expect("a busy port is refused");
-        let text = error.to_string();
-        assert!(text.contains("metrics listener: failed to bind"), "{text}");
-    }
-
-    /// A scraper holding a connection does not hold the stop: the listener
-    /// closes at once, inside the budget, and the port refuses after.
-    #[test]
-    fn stop_closes_the_listener_inside_the_budget_with_a_scraper_connected() {
-        let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
-        let listener = MetricsListener::start("127.0.0.1:0", metrics, Arc::new(snapshot)).unwrap();
-        let address = listener.address();
-        let mut held = TcpStream::connect(address).unwrap();
-        write!(held, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
-        let mut first = [0u8; 16];
-        held.read_exact(&mut first).unwrap();
-        assert!(first.starts_with(b"HTTP/1.1 200"));
-        let started = Instant::now();
-        listener.stop(Duration::from_secs(5)).unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
-        held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut rest = Vec::new();
-        let _ = held.read_to_end(&mut rest);
-        assert!(TcpStream::connect(address).is_err(), "the port is closed");
-    }
-
-    /// A probe that panics fails that scrape alone with a 500; the next
-    /// scrape renders again and the failure is counted.
-    #[test]
-    fn a_failed_scrape_answers_500_once_and_the_next_renders_again() {
-        let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let probe_calls = Arc::clone(&calls);
-        let probe: Probe = Arc::new(move || {
-            assert_ne!(
-                probe_calls.fetch_add(1, Ordering::Relaxed),
-                0,
-                "the first scrape fails"
-            );
-            snapshot()
-        });
-        let listener = MetricsListener::start("127.0.0.1:0", metrics, probe).unwrap();
-        let (status, body) = http_get(listener.address(), "/metrics");
-        assert_eq!(status, 500);
-        assert!(body.contains("the next scrape renders again"));
-        let (status, body) = http_get(listener.address(), "/metrics");
-        assert_eq!(status, 200);
-        assert_eq!(
-            sample(&body, names::METRICS_SCRAPES_TOTAL, "code=\"500\""),
-            Some(1.0)
-        );
-        assert_eq!(
-            sample(&body, names::METRICS_SCRAPES_TOTAL, "code=\"200\""),
-            Some(0.0),
-            "the current scrape counts once it is rendered"
-        );
-        let (_, body) = http_get(listener.address(), "/metrics");
-        assert_eq!(
-            sample(&body, names::METRICS_SCRAPES_TOTAL, "code=\"200\""),
-            Some(1.0)
-        );
-        assert!(sample(&body, names::METRICS_SCRAPE_SECONDS, "wire=\"test\"").is_some());
-        listener.stop(Duration::from_secs(5)).unwrap();
-    }
-}
+#[path = "../tests/unit/metrics/tests.rs"]
+mod tests;

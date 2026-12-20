@@ -1,5 +1,3 @@
-//! Reconnection management for MCP servers.
-
 use std::time::Duration;
 
 use tracing::{error, info, warn};
@@ -28,7 +26,8 @@ impl ReconnectionManager {
         Self::default()
     }
 
-    /// delay = min(base_delay * 2^(attempt-1), max_delay)
+    /// Delay before retry `attempt`: `base_delay` doubled per retry after the first, at most
+    /// `max_delay`, and zero for attempt 0.
     pub fn calculate_backoff(&self, attempt: u32) -> Duration {
         if attempt == 0 {
             return Duration::ZERO;
@@ -77,14 +76,5 @@ impl ReconnectionManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_backoff_calculation() {
-        let manager = ReconnectionManager::new();
-        assert_eq!(manager.calculate_backoff(1), Duration::from_millis(500));
-        assert_eq!(manager.calculate_backoff(2), Duration::from_millis(1000));
-        assert_eq!(manager.calculate_backoff(5), Duration::from_millis(8000));
-    }
-}
+#[path = "../../tests/unit/core/reconnect/tests.rs"]
+mod tests;

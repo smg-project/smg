@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use validator::Validate;
 
-use super::common::{invalid, invalid_at, StringOrArray};
+use super::common::{invalid, invalid_at, validate_stop_sequence_len, StringOrArray};
 
 /// Sampling parameters for text generation
 #[serde_with::skip_serializing_none]
@@ -27,6 +27,7 @@ pub struct SamplingParams {
     pub presence_penalty: Option<f32>,
     #[validate(range(min = 0.0, max = 2.0))]
     pub repetition_penalty: Option<f32>,
+    #[validate(custom(function = "validate_stop_lengths"))]
     pub stop: Option<StringOrArray>,
     pub ignore_eos: Option<bool>,
     pub skip_special_tokens: Option<bool>,
@@ -39,18 +40,14 @@ pub struct SamplingParams {
     pub min_new_tokens: Option<u32>,
     pub stop_token_ids: Option<Vec<u32>>,
     pub no_stop_trim: Option<bool>,
-    /// The number of choices to sample, one or more: the lower bound the chat
-    /// route puts on its `n`.
-    #[validate(range(min = 1))]
+    /// The number of choices to sample, 1 to 128: the bounds the chat route
+    /// puts on its `n`.
+    #[validate(range(min = 1, max = 128))]
     pub n: Option<u32>,
     pub sampling_seed: Option<u64>,
     /// Custom parameters for engine-specific sampling behavior.
     pub custom_params: Option<Map<String, Value>>,
 }
-
-// ============================================================================
-// Shared Validation Functions
-// ============================================================================
 
 /// Validates top_p: 0.0 < top_p <= 1.0 (can't use range validator for open
 /// interval). The error names the bound crossed as the public API does
@@ -85,13 +82,15 @@ pub fn validate_top_k_value(top_k: i32) -> Result<(), validator::ValidationError
     Ok(())
 }
 
-// ============================================================================
-// SamplingParams-Specific Validation
-// ============================================================================
+/// Validates `stop`: this form bounds no count of stop sequences, and each
+/// one is held to the length bound of every form.
+fn validate_stop_lengths(stop: &StringOrArray) -> Result<(), validator::ValidationError> {
+    stop.iter()
+        .try_for_each(|s| validate_stop_sequence_len("stop", s))
+}
 
 /// Validation function for SamplingParams - cross-field validation only
 fn validate_sampling_params(params: &SamplingParams) -> Result<(), validator::ValidationError> {
-    // 1. Cross-field validation: min_new_tokens <= max_new_tokens
     if let (Some(min), Some(max)) = (params.min_new_tokens, params.max_new_tokens) {
         if min > max {
             return Err(invalid_at(
@@ -102,8 +101,7 @@ fn validate_sampling_params(params: &SamplingParams) -> Result<(), validator::Va
         }
     }
 
-    // 2. Validate mutually exclusive structured output constraints; the
-    //    refusal names the second one set.
+    // The refusal names the second constraint set.
     let set: Vec<&str> = [
         ("regex", params.regex.is_some()),
         ("ebnf", params.ebnf.is_some()),

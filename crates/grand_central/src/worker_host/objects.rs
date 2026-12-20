@@ -1,0 +1,1309 @@
+//! The holder of a replica's worker objects: every writer of a row writes through it, and it writes
+//! the registry.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+        Arc,
+    },
+    time::Instant,
+};
+
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
+use smg_worker::{
+    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
+    health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
+    identity::basic::{BasicWorker, Worker},
+    registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
+    worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
+};
+#[cfg(feature = "in-process")]
+use smg_worker::{labels, worker::WorkerType};
+#[cfg(feature = "controller")]
+use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
+use tracing::warn;
+
+#[cfg(feature = "in-process")]
+use super::found::{left_to_object, lends_images};
+#[cfg(feature = "in-process")]
+use super::members::{EncodeColumns, Members, MembersRing, Stated};
+#[cfg(feature = "controller")]
+use super::object::KV_ENGINE_ID_LABEL;
+#[cfg(feature = "in-process")]
+use super::object::{runtime, wire_number};
+#[cfg(feature = "in-process")]
+use super::reach::{ListReach, Reach};
+#[cfg(feature = "controller")]
+use super::sent_trees::SentTrees;
+use super::{
+    found::{as_built, engine_of, untold_engine_id},
+    kv_tables::KvTables,
+    membership_writer::RowRevision,
+    object::{
+        answers_http2, builder, dial_address, dials_http, external, takes_default, thresholds,
+        unchecked,
+    },
+    remainder::RowRemainder,
+    DISCOVERY,
+};
+#[cfg(feature = "controller")]
+use crate::document::spec::ViewLists;
+#[cfg(feature = "in-process")]
+use crate::{
+    document::spec::Pairing,
+    engine::{
+        demands::RouteSupport, DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList,
+        PartnerClasses, Role,
+    },
+    store::{
+        encoding::EncodeOffer,
+        pairing::{Member, PairClasses, PairingDescriptor},
+    },
+};
+use crate::{
+    engine::{framework::contained, view::WorkerId},
+    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
+    tracking::HostCount,
+};
+
+mod host_count;
+mod read;
+mod since;
+mod standby;
+mod status;
+mod write;
+
+use self::since::Since;
+
+#[cfg(feature = "in-process")]
+const RINGS_KEPT: usize = 8;
+
+fn say_no_host_client(cause: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        warn!(
+            cause,
+            "the host's HTTP client for its workers was not built: each object that dials over \
+             HTTP keeps the worker crate's own"
+        );
+    }
+}
+
+#[derive(Clone)]
+struct Laid {
+    remainder: Arc<RowRemainder>,
+    object: Arc<dyn Worker>,
+    count: Arc<dyn HostCount>,
+    since: Arc<Since>,
+}
+
+#[cfg(feature = "follower")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldRows {
+    AsStated,
+    Number(u32),
+    NoNumber,
+}
+
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowLent {
+    Absent,
+    Moved,
+    At(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OldLife {
+    Ends,
+    HandsOn,
+    HandsOnAnew,
+}
+
+#[derive(Default)]
+struct Held {
+    objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
+    rows: HashMap<ObjectId, Laid>,
+    by_object: FxHashMap<usize, WorkerId>,
+    ranks: HashMap<String, Vec<(u16, WorkerId)>>,
+    tables: Option<Arc<KvTables>>,
+    #[cfg(feature = "controller")]
+    sent: Option<Arc<SentTrees>>,
+}
+
+impl Held {
+    fn state(&mut self, row: &WorkerRow) {
+        self.unrank(row.id);
+        self.rank(row.id, &row.facts);
+        if let Some(tables) = &self.tables {
+            tables.member(row);
+        }
+    }
+
+    fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
+        self.ranks
+            .entry(dial_address(facts).to_owned())
+            .or_default()
+            .push((facts.dp_rank, row));
+    }
+
+    fn unrank(&mut self, row: WorkerId) {
+        let standing = self.objects.get(&row);
+        let Some(address) = standing.map(|(_, laid)| engine_of(laid.object.as_ref())) else {
+            return;
+        };
+        let Some(rows) = self.ranks.get_mut(address) else {
+            return;
+        };
+        rows.retain(|&(_, ranked)| ranked != row);
+        if rows.is_empty() {
+            self.ranks.remove(address);
+        }
+    }
+
+    /// The trees are not notified here: `Self::end` and `Self::tell_a_list_left` do.
+    fn leave(&mut self, id: WorkerId) {
+        // The rank first: it is found by the row's object.
+        self.unrank(id);
+        self.replace(id, None);
+        if let Some(tables) = &self.tables {
+            tables.forget(id);
+        }
+    }
+
+    fn end(&mut self, id: WorkerId) {
+        // The trees first: the address is the standing object's.
+        #[cfg(feature = "controller")]
+        if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
+            sent.left(laid.object.url());
+        }
+        self.leave(id);
+    }
+
+    #[cfg(feature = "controller")]
+    fn tell_a_list_left(&self, id: WorkerId, next: &Arc<dyn Worker>, stated: &WorkerFacts) {
+        if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
+            let old = laid.remainder.row_before(laid.object.as_ref());
+            let left = Self::left_a_list(&laid.object, &old.facts.models, next);
+            if left || !moved_models_alone(&old.facts, stated) {
+                sent.left(laid.object.url());
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    fn left_a_list(old: &Arc<dyn Worker>, stated: &[String], next: &Arc<dyn Worker>) -> bool {
+        if old.worker_type() != next.worker_type() {
+            return true;
+        }
+        let stands = worker_model_ids(next);
+        let left =
+            |model: &str| model != UNKNOWN_MODEL_ID && !stands.iter().any(|held| held == model);
+        if stated.is_empty() {
+            left(old.model_id())
+        } else {
+            stated.iter().any(|model| left(model))
+        }
+    }
+
+    /// The old object's `by_object` entry leaves before the new one's is written, so a lay that
+    /// writes one object twice keeps its entry.
+    fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
+        let Some((id, laid)) = laid else {
+            let (id, stood) = self.objects.remove(&row)?;
+            self.by_object.remove(&place_of(&stood.object));
+            return self.rows.remove(&id);
+        };
+        let stood = self.objects.insert(row, (id.clone(), laid.clone()));
+        if let Some((_, stood)) = &stood {
+            self.by_object.remove(&place_of(&stood.object));
+        }
+        let other = self.by_object.insert(place_of(&laid.object), row);
+        debug_assert!(other.is_none(), "one object stands for one row");
+        self.rows.insert(id, laid)
+    }
+}
+
+fn place_of(object: &Arc<dyn Worker>) -> usize {
+    Arc::as_ptr(object).cast::<()>().addr()
+}
+
+#[cfg(feature = "controller")]
+fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
+    old.alike_but_models(next, |old, next| {
+        let held = |(name, id): &(&String, &String)| *name != KV_ENGINE_ID_LABEL || id.is_empty();
+        old.iter().filter(held).eq(next.iter().filter(held))
+    })
+}
+
+/// Lock order: a door's turn or document door's lock, the holder's turn, a leases' file turn, an
+/// object's mutation lock, the store's membership lock; the turn is not reentrant. A host that does
+/// not lead must not write through it: its leader's next event would no longer fit its store.
+pub struct Objects<G> {
+    registry: Arc<WorkerRegistry<G>>,
+    connector: Option<Arc<dyn EngineConnector>>,
+    found: Option<String>,
+    found_clients: Option<Arc<WorkerHttpClientCache>>,
+    http_clients: Option<Arc<WorkerHttpClientCache>>,
+    breaker: Option<CircuitBreakerConfig>,
+    host_local_unchecked: bool,
+    /// Zero, which names no controller's gateway, until a watcher tells one.
+    own_gateway: AtomicU64,
+    model_aliases: HashMap<String, String>,
+    overload_defaults: Option<OverloadThresholds>,
+    defaults_on: AtomicBool,
+    #[cfg(feature = "in-process")]
+    numbers_wires: bool,
+    turn: Mutex<()>,
+    /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
+    held: RwLock<Held>,
+    leaving: AtomicU32,
+    #[cfg(feature = "in-process")]
+    unstated: AtomicU64,
+    /// Behind a lock that is a leaf of the holder's order: held for a read or a write of this list
+    /// alone, and under it nothing is taken.
+    #[cfg(feature = "in-process")]
+    rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
+}
+
+impl<G> fmt::Debug for Objects<G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Objects")
+            .field("held", &self.held.read().objects.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<G> Objects<G> {
+    /// For a host that is not a gateway: the object of a row only one gateway reaches is built with
+    /// its health checks off, whatever the row's policy says.
+    #[must_use]
+    pub fn with_host_local_unchecked(mut self) -> Self {
+        self.host_local_unchecked = true;
+        self
+    }
+
+    /// Without this no object states a threshold; with it a row's own stand, and `defaults` fill
+    /// the signals it names none for unless it states an external runtime or overload is off.
+    #[must_use]
+    pub fn with_overload_thresholds(mut self, defaults: OverloadThresholds) -> Self {
+        self.overload_defaults = Some(defaults);
+        self
+    }
+
+    /// Build each object's cards with the host's model aliases (`aliases` maps an alias to its
+    /// model), so a registry lookup under an alias finds the model's workers.
+    #[must_use]
+    pub fn with_model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
+        self.model_aliases = aliases;
+        self
+    }
+
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn numbering_wires(mut self) -> Self {
+        self.numbers_wires = true;
+        self
+    }
+}
+
+impl<G: Generation> Objects<G> {
+    /// A holder that writes `registry` and holds nothing yet.
+    pub fn new(registry: Arc<WorkerRegistry<G>>) -> Self {
+        Self {
+            registry,
+            connector: None,
+            found: None,
+            found_clients: None,
+            http_clients: None,
+            breaker: None,
+            host_local_unchecked: false,
+            own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
+            model_aliases: HashMap::new(),
+            overload_defaults: None,
+            defaults_on: AtomicBool::new(true),
+            #[cfg(feature = "in-process")]
+            numbers_wires: false,
+            turn: Mutex::new(()),
+            held: RwLock::new(Held::default()),
+            leaving: AtomicU32::new(0),
+            #[cfg(feature = "in-process")]
+            unstated: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            rings: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host's watcher tells it")
+    )]
+    pub(crate) fn follow_as(&self, own: GatewayId) {
+        self.own_gateway.store(own.0, Release);
+    }
+
+    fn dials_row(&self, from: Reachability) -> bool {
+        match (from, self.own_gateway.load(Acquire)) {
+            (Reachability::Any, _) => true,
+            (Reachability::Gateway(only), own) => own == GatewayId::LOCAL.0 || own == only.0,
+        }
+    }
+
+    /// Read after a load of the store's world, a no says every row a holder's write took out of
+    /// that world has had its object's end return; a yes says nothing of it.
+    #[cfg_attr(
+        not(any(test, feature = "controller", feature = "follower")),
+        expect(
+            dead_code,
+            reason = "a controller's deciding thread and a follower's placing ask it"
+        )
+    )]
+    pub(crate) fn leaving(&self) -> bool {
+        self.leaving.load(Acquire) != 0
+    }
+
+    /// Give every object the holder builds `connector`, which makes the object's engine connection.
+    #[must_use]
+    pub fn with_connector(mut self, connector: Arc<dyn EngineConnector>) -> Self {
+        self.connector = Some(connector);
+        self
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "the stock controller's holder hands it")
+    )]
+    #[must_use]
+    pub(crate) fn with_found_credential(mut self, credential: String) -> Self {
+        self.found = Some(credential);
+        self
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "the stock controller's holder hands them")
+    )]
+    #[must_use]
+    pub(crate) fn with_found_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
+        self.found_clients = Some(clients);
+        self
+    }
+
+    /// An HTTP row dials with `clients` (a found row with its found client where handed), shown its
+    /// client certificate if any: a host that follows a list it did not write builds it with none.
+    #[must_use]
+    pub fn with_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
+        self.http_clients = Some(clients);
+        self
+    }
+
+    #[cfg(feature = "discovery")]
+    pub(crate) fn registration_clients(
+        &self,
+        found: bool,
+        own: impl FnOnce() -> WorkerHttpClientCache,
+    ) -> Arc<WorkerHttpClientCache> {
+        let handed = if found {
+            &self.found_clients
+        } else {
+            &self.http_clients
+        };
+        handed.as_ref().map_or_else(|| Arc::new(own()), Arc::clone)
+    }
+
+    #[cfg(feature = "discovery")]
+    pub(crate) fn registration_connector(&self) -> Arc<dyn EngineConnector> {
+        match &self.connector {
+            Some(handed) => Arc::clone(handed),
+            None => Arc::new(smg_grpc_client::engine_port::GrpcConnector),
+        }
+    }
+
+    /// Build each object with the host's own circuit breaker `settings`.
+    #[must_use]
+    pub fn with_circuit_breaker(mut self, settings: CircuitBreakerConfig) -> Self {
+        self.breaker = Some(settings);
+        self
+    }
+
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn breaker_settings(&self) -> CircuitBreakerConfig {
+        self.breaker.clone().unwrap_or_default()
+    }
+
+    /// Give the holder the KV tables it enters each laid row in and removes each ended row from.
+    #[must_use]
+    pub fn with_kv_tables(mut self, tables: Arc<KvTables>) -> Self {
+        self.held.get_mut().tables = Some(tables);
+        self
+    }
+
+    pub fn kv_tables(&self) -> Option<Arc<KvTables>> {
+        self.held.read().tables.clone()
+    }
+
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn with_sent_trees(mut self, trees: Arc<SentTrees>) -> Self {
+        self.held.get_mut().sent = Some(trees);
+        self
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn sent_trees(&self) -> Option<Arc<SentTrees>> {
+        self.held.read().sent.clone()
+    }
+
+    /// `leads` must take no read, write or status call of the holder; returns how many objects were
+    /// laid again.
+    pub fn state_overload_switch(
+        &self,
+        store: &MemoryStore,
+        on: bool,
+        leads: &dyn Fn() -> bool,
+    ) -> usize {
+        let _turn = self.turn.lock();
+        if self.defaults_on.swap(on, Relaxed) == on {
+            return 0;
+        }
+        let Some(defaults) = self.overload_defaults else {
+            return 0;
+        };
+        let changed: Vec<WorkerId> = {
+            let held = self.held.read();
+            let rows = held.rows.values().map(|laid| &laid.remainder);
+            rows.filter(|row| takes_default(row.overload, &row.engine_kind, defaults))
+                .map(|row| row.standing.row)
+                .collect()
+        };
+        let mut laid = 0;
+        for object in changed.into_iter().filter_map(|id| self.object(id)) {
+            let (Some(row), Some(stood)) = (self.row_of(&object), self.remainder(&object)) else {
+                continue;
+            };
+            let beside = RowRemainder {
+                models: stood.models.clone(),
+                ..RowRemainder::of(&row)
+            };
+            self.put_beside(&row, self.build_again(&row), beside, OldLife::Ends);
+            self.settle_row(store, row.id, row.revision, leads);
+            laid += 1;
+        }
+        laid
+    }
+
+    /// The registry the objects stand in.
+    pub fn registry(&self) -> &Arc<WorkerRegistry<G>> {
+        &self.registry
+    }
+
+    #[cfg(feature = "controller")]
+    fn judges_overload(&self, worker: &dyn Worker) -> bool {
+        worker.metadata().overload.is_enabled() && self.dials(worker)
+    }
+
+    pub(super) fn dials(&self, worker: &dyn Worker) -> bool {
+        if !self.host_local_unchecked {
+            return true;
+        }
+        let Some(object) = self.registry.get_id_by_url(worker.url()) else {
+            return true;
+        };
+        let held = self.held.read();
+        held.rows
+            .get(&object)
+            .is_none_or(|laid| laid.remainder.reachable_from == Reachability::Any)
+    }
+
+    /// The row the object under `object` stands for, with the revision it was built from; `None`
+    /// for an id the holder laid no object under, or one whose object ended.
+    pub fn standing(&self, object: &ObjectId) -> Option<RowRevision> {
+        let held = self.held.read();
+        held.rows.get(object).map(|laid| laid.remainder.standing)
+    }
+
+    pub(crate) fn remainder(&self, object: &ObjectId) -> Option<Arc<RowRemainder>> {
+        let held = self.held.read();
+        held.rows
+            .get(object)
+            .map(|laid| Arc::clone(&laid.remainder))
+    }
+
+    pub(crate) fn row_of(&self, object: &ObjectId) -> Option<WorkerRow> {
+        let held = self.held.read();
+        held.rows
+            .get(object)
+            .map(|laid| laid.remainder.row(laid.object.as_ref()))
+    }
+
+    fn row_before_of(&self, object: &ObjectId) -> Option<WorkerRow> {
+        let held = self.held.read();
+        held.rows
+            .get(object)
+            .map(|laid| laid.remainder.row_before(laid.object.as_ref()))
+    }
+
+    /// The row and revision `object` was built from; `None` unless it is held under `id`.
+    pub fn standing_of(&self, id: &ObjectId, object: &Arc<dyn Worker>) -> Option<RowRevision> {
+        self.held
+            .read()
+            .rows
+            .get(id)
+            .filter(|laid| Arc::ptr_eq(&laid.object, object))
+            .map(|laid| laid.remainder.standing)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn row_lent(&self, list: LentList<'_>, id: WorkerId, place: Option<u32>) -> RowLent {
+        let facts = list.facts.unwrap_or_default();
+        let lent = |fact: &FixedFacts| {
+            #[cfg(test)]
+            ROW_LENT_READS.with(|reads| reads.set(reads.get() + 1));
+            fact.id == Some(id)
+        };
+        let stated = place.map(|place| place as usize);
+        let stated = stated.filter(|&place| facts.get(place).is_some_and(lent));
+        let place = stated.or_else(|| facts.iter().position(lent));
+        let Some(worker) = place.and_then(|place| list.workers.get(place)) else {
+            return RowLent::Absent;
+        };
+        let held = self.held.read();
+        match held.objects.get(&id) {
+            Some((_, laid)) if Arc::ptr_eq(&laid.object, worker) => {
+                RowLent::At(laid.remainder.standing.revision)
+            }
+            _ => RowLent::Moved,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn row_standing(&self, object: &Arc<dyn Worker>) -> Option<WorkerId> {
+        self.held.read().by_object.get(&place_of(object)).copied()
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn reach_of(&self, row: WorkerId) -> Option<Reach> {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .map(|(_, laid)| Reach::of(&laid.remainder))
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn reach_standing(&self, object: &Arc<dyn Worker>) -> Option<(WorkerId, Reach)> {
+        let held = self.held.read();
+        let row = *held.by_object.get(&place_of(object))?;
+        let (_, laid) = held.objects.get(&row)?;
+        Some((row, Reach::of(&laid.remainder)))
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn read_by(&self, list: LentList<'_>, held: u32) -> HeldRows {
+        let Some(facts) = list.facts else {
+            return HeldRows::AsStated;
+        };
+        let entries = self.held.read();
+        let read_of = |worker: &Arc<dyn Worker>| {
+            let row = entries.by_object.get(&place_of(worker));
+            let (_, laid) = row.and_then(|row| entries.objects.get(row))?;
+            Some(match laid.remainder.demand_facts.runtime {
+                0 => (laid.remainder.wire_number, false),
+                stated => (stated, true),
+            })
+        };
+        let stated = || list.workers.iter().zip(facts);
+        let mut read = None;
+        let mut registered = false;
+        for (worker, _) in stated().filter(|(_, facts)| facts.demands.runtime == held) {
+            let Some((number, by_registration)) = read_of(worker) else {
+                return HeldRows::NoNumber;
+            };
+            if number == 0 || read.is_some_and(|read| read != number) {
+                return HeldRows::NoNumber;
+            }
+            read = Some(number);
+            registered |= by_registration;
+        }
+        let Some(number) = read else {
+            return HeldRows::NoNumber;
+        };
+        let mut others = stated().filter(|(_, facts)| facts.demands.runtime != held);
+        let named = |(worker, _)| read_of(worker).is_some_and(|(other, _)| other == number);
+        if registered && others.any(named) {
+            return HeldRows::NoNumber;
+        }
+        HeldRows::Number(number)
+    }
+
+    /// The registry's id of the object that stands for `row`.
+    pub fn object(&self, row: WorkerId) -> Option<ObjectId> {
+        let held = self.held.read();
+        held.objects.get(&row).map(|(id, _)| id.clone())
+    }
+
+    /// The row of rank `rank` of the engine whose rank 0 row is `row` (`row` itself for rank 0);
+    /// `None` if `row` is no held rank 0 row or no held row has that rank.
+    pub fn rank_row(&self, row: WorkerId, rank: u16) -> Option<WorkerId> {
+        let held = self.held.read();
+        let (_, laid) = held.objects.get(&row)?;
+        if laid.remainder.dp_rank != 0 {
+            return None;
+        }
+        if rank == 0 {
+            return Some(row);
+        }
+        held.ranks
+            .get(engine_of(laid.object.as_ref()))?
+            .iter()
+            .find(|&&(ranked, _)| ranked == rank)
+            .map(|&(_, row)| row)
+    }
+
+    pub(crate) fn rank_rows(&self, row: WorkerId) -> Vec<WorkerId> {
+        let held = self.held.read();
+        let lowest = held.objects.get(&row);
+        let lowest = lowest.filter(|(_, laid)| laid.remainder.dp_rank == 0);
+        let ranks = lowest.and_then(|(_, laid)| held.ranks.get(engine_of(laid.object.as_ref())));
+        let ranks = ranks.into_iter().flatten();
+        ranks.map(|&(_, ranked)| ranked).collect()
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's word to its engine asks it")
+    )]
+    pub(crate) fn lists_rank(&self, row: WorkerId, rank: u16) -> bool {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .is_some_and(|(_, laid)| laid.remainder.dp_rank == rank)
+    }
+
+    pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .map(|(_, laid)| Arc::clone(&laid.object))
+    }
+
+    pub fn len(&self) -> usize {
+        self.held.read().objects.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn dropped_by(&self, rows: &[WorkerRow]) -> Vec<WorkerId> {
+        let stand: HashSet<WorkerId> = rows.iter().map(|row| row.id).collect();
+        let held = self.held.read();
+        let gone = held.objects.keys().filter(|id| !stand.contains(id));
+        gone.copied().collect()
+    }
+
+    fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>, old: OldLife) {
+        let taken: HashSet<&str> = if gone.is_empty() {
+            HashSet::new()
+        } else {
+            rows.iter().map(|row| row.facts.key.as_str()).collect()
+        };
+        let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
+        self.registry.batch_membership(rows.len() + gone.len(), || {
+            let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
+
+            for id in gone {
+                self.end(id);
+            }
+            for row in rows {
+                if self.stands(row) {
+                    if self.remade(row) {
+                        self.restate(row);
+                    }
+                } else {
+                    self.lay(row, old);
+                }
+            }
+            for id in replaced {
+                self.end(id);
+            }
+        });
+    }
+
+    fn stands(&self, row: &WorkerRow) -> bool {
+        let held = self.held.read();
+        held.objects.get(&row.id).is_some_and(|(_, laid)| {
+            laid.remainder.standing.revision == row.revision
+                && laid.remainder.row(laid.object.as_ref()).facts == row.facts
+        })
+    }
+
+    fn remade(&self, row: &WorkerRow) -> bool {
+        let held = self.held.read();
+        held.objects.get(&row.id).is_some_and(|(_, laid)| {
+            laid.remainder.maker != row.maker
+                || laid.remainder.admitted_at != row.admitted_at
+                || *laid.remainder.models != *row.facts.models
+        })
+    }
+
+    /// The reservation is released only where the URL still names that id: otherwise it is one a
+    /// later put reserved for its own object.
+    fn end(&self, id: WorkerId) {
+        let Some(held) = self.object(id) else {
+            return;
+        };
+        // The registry first: the entry stands while its event is sent.
+        if self.registry.remove(&held).is_none() {
+            // The URL is copied out: nothing is taken under the entries' lock.
+            let url = {
+                let entries = self.held.read();
+                let laid = entries.rows.get(&held);
+                laid.map(|laid| laid.object.url().to_owned())
+            };
+            let own = |url: &String| {
+                let reserved = self.registry.get_id_by_url_or_reservation(url);
+                reserved.as_ref() == Some(&held)
+            };
+            if let Some(url) = url.filter(own) {
+                self.registry.release_reservation(&url);
+            }
+        }
+        self.held.write().end(id);
+    }
+
+    fn lay(&self, row: &WorkerRow, old: OldLife) {
+        self.put(row, self.build(row), old);
+    }
+
+    fn restate(&self, row: &WorkerRow) {
+        let dialed = self.dials_row(row.facts.reachable_from);
+        let held = &mut *self.held.write();
+        let standing = held.objects.get(&row.id);
+        let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
+            return;
+        };
+        let remainder = Arc::new(RowRemainder::of(row));
+        let laid = Laid {
+            remainder,
+            ..standing
+        };
+        held.replace(row.id, Some((id, laid)));
+        if dialed {
+            held.state(row);
+        }
+    }
+
+    fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
+        let standing = self.object_of(row.id);
+        let standing = standing
+            .as_deref()
+            .and_then(|object| object.as_any().downcast_ref::<BasicWorker>());
+        let Some(standing) = standing else {
+            return self.build(row);
+        };
+        let mut object = self.built(&as_built(row, standing));
+        object.share_kv_engine_state(standing);
+        Arc::new(object)
+    }
+
+    fn build_in_place(&self, row: &WorkerRow) -> Arc<dyn Worker> {
+        let standing = self.object_of(row.id);
+        let standing = standing
+            .as_deref()
+            .and_then(|object| object.as_any().downcast_ref::<BasicWorker>());
+        let Some(standing) = standing else {
+            return self.build(row);
+        };
+        let mut object = self.built(row);
+        let in_force = standing.kv_engine_id().filter(|id| !id.is_empty());
+        if object.kv_engine_id() == in_force {
+            object.share_kv_engine_state(standing);
+        } else {
+            let owed = !standing.kv_engine_id_confirmed() || untold_engine_id(standing).is_some();
+            object.set_kv_engine_id_confirmed(!owed);
+        }
+        Arc::new(object)
+    }
+
+    fn build(&self, row: &WorkerRow) -> Arc<dyn Worker> {
+        Arc::new(self.built(row))
+    }
+
+    fn built(&self, row: &WorkerRow) -> BasicWorker {
+        let reached = !self.host_local_unchecked || row.facts.reachable_from == Reachability::Any;
+        let mut worker = if reached {
+            builder(row, &self.model_aliases)
+        } else {
+            unchecked(row, &self.model_aliases)
+        };
+        if let Some(defaults) = self.overload_defaults {
+            worker = worker.overload(thresholds(&row.facts.overload));
+            if !external(&row.facts.engine_kind) && self.defaults_on.load(Relaxed) {
+                worker = worker.overload_defaults(defaults);
+            }
+        }
+        if let Some(settings) = &self.breaker {
+            worker = worker.circuit_breaker_config(settings.clone());
+        }
+        let mut worker = worker.connect_signal_tx(self.registry.connect_signal_sender());
+        if let Some(connector) = &self.connector {
+            worker = worker.engine_connector(Arc::clone(connector));
+        }
+        let found = match &row.maker {
+            Registrant::Provider(by) if by.provider() == DISCOVERY => Some(by.key()),
+            _ => None,
+        };
+        if let (Some(original), Some(credential)) = (found, &self.found) {
+            worker = worker.discovery_api_key(original, credential);
+        }
+        let found_clients = self.found_clients.as_ref().filter(|_| found.is_some());
+        let host_clients = || self.http_clients.as_ref().filter(|_| dials_http(row));
+        if let Some(clients) = found_clients.or_else(host_clients) {
+            let http2 = clients.upstream_http2() && answers_http2(row);
+            match clients.slot(&HttpPoolConfig::default(), http2) {
+                Ok(slot) => worker = worker.http_client_slot(Arc::new(slot)).http2(http2),
+                Err(reason) if found_clients.is_some() => warn!(
+                    worker = ?row.id,
+                    reason,
+                    "the HTTP client of a found worker was not built: its object dials with \
+                     the worker crate's own"
+                ),
+                Err(reason) => say_no_host_client(&reason),
+            }
+        }
+        worker.build()
+    }
+
+    fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>, old: OldLife) {
+        // Read off the object as built: behind the registry's write it
+        // reads the status it was handed.
+        let anew = old == OldLife::HandsOn && object.status() == ObjectStatus::Pending;
+        let old = if anew { OldLife::HandsOnAnew } else { old };
+        self.put_beside(row, object, RowRemainder::of(row), old);
+    }
+
+    fn put_beside(
+        &self,
+        row: &WorkerRow,
+        object: Arc<dyn Worker>,
+        beside: RowRemainder,
+        old: OldLife,
+    ) {
+        // The id first, then the entry, then the registry's write: its event finds the entry.
+        let mut id = self.registry.reserve_id_for_url(&row.facts.key);
+        let others = |other: &RowRevision| other.row != row.id;
+        let mut handed = false;
+        if let Some(other) = self.standing(&id).filter(others) {
+            if old == OldLife::Ends {
+                self.end(other.row);
+                id = self.registry.reserve_id_for_url(&row.facts.key);
+            } else {
+                handed = true;
+                let mut held = self.held.write();
+                #[cfg(feature = "controller")]
+                held.tell_a_list_left(other.row, &object, &row.facts);
+                held.leave(other.row);
+            }
+        }
+        if !self.dials_row(row.facts.reachable_from) {
+            self.put_alone(row, object, beside);
+            return;
+        }
+        if self.object(row.id).is_some_and(|own| own != id) {
+            self.end(row.id);
+        }
+        let since = {
+            let entries = self.held.read();
+            entries
+                .rows
+                .get(&id)
+                .map(|standing| &standing.since)
+                .cloned()
+        };
+        let since = since.unwrap_or_else(|| Arc::new(Since::new(object.status(), Instant::now())));
+        let laid = Laid {
+            remainder: Arc::new(beside),
+            object: Arc::clone(&object),
+            count: host_count::of(&object),
+            since,
+        };
+        // An object another writer left under the id has no entry: the registry is asked for it
+        // ahead of the entries' lock.
+        let left = if self.standing(&id).is_some() {
+            None
+        } else {
+            self.registry.get(&id).as_ref().map(host_count::of)
+        };
+        let standing = {
+            let mut entries = self.held.write();
+            // The ranks first: a row laid again leaves the rank its standing object dials.
+            entries.state(row);
+            // The object the registry's write replaces is the one that
+            // stands under the id: its count answers until that write.
+            let count = entries.rows.get(&id).map(|standing| &standing.count);
+            let first = Laid {
+                remainder: Arc::clone(&laid.remainder),
+                object: Arc::clone(&object),
+                count: Arc::clone(count.or(left.as_ref()).unwrap_or(&laid.count)),
+                since: Arc::clone(&laid.since),
+            };
+            entries.replace(row.id, Some((id.clone(), first)))
+        };
+        let told_draining = object.status() == ObjectStatus::Draining;
+        let clear_drain = handed && !told_draining;
+        #[cfg(feature = "controller")]
+        if let Some(old) = standing.as_ref().filter(|old| {
+            self.judges_overload(object.as_ref()) && same_thresholds(&old.object, &object)
+        }) {
+            let previous = &old.object;
+            // Read under the old object's mutation lock: a verdict being written on it lands first.
+            let carry = |worker: &Arc<dyn Worker>| {
+                if Arc::ptr_eq(worker, previous) && worker.is_overloaded() {
+                    if let Some(state) = object.runtime_state() {
+                        state.set_overloaded(true);
+                    }
+                }
+                ((), None)
+            };
+            self.registry
+                .apply_if_revision(&id, previous.revision(), carry);
+        }
+        let laid_over = Arc::clone(&object);
+        if old == OldLife::HandsOnAnew {
+            self.registry
+                .register_or_replace_starting_anew(laid_over, clear_drain);
+        } else if clear_drain {
+            self.registry.register_or_replace_clearing_drain(laid_over);
+        } else {
+            self.registry.register_or_replace(laid_over);
+        }
+        self.date_status(&id, object.revision(), Since::follow);
+        if standing.is_some() || left.is_some() {
+            self.held.write().replace(row.id, Some((id, laid)));
+        }
+    }
+
+    fn put_alone(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {
+        self.end(row.id);
+        let mut id = self.registry.reserve_id_for_url(&row.facts.key);
+        if self.registry.remove(&id).is_some() {
+            id = self.registry.reserve_id_for_url(&row.facts.key);
+        }
+        let laid = Laid {
+            remainder: Arc::new(beside),
+            count: host_count::of(&object),
+            since: Arc::new(Since::new(object.status(), Instant::now())),
+            object,
+        };
+        self.held.write().replace(row.id, Some((id, laid)));
+    }
+}
+
+#[cfg(feature = "controller")]
+fn same_thresholds(one: &Arc<dyn Worker>, other: &Arc<dyn Worker>) -> bool {
+    one.metadata().overload == other.metadata().overload
+}
+
+fn leave_whole(
+    store: &MemoryStore,
+    leaving: &AtomicU32,
+    id: WorkerId,
+    told: impl FnOnce() -> bool,
+    behind: impl Fn(),
+) -> bool {
+    leaving.fetch_add(1, Release);
+    let steps = || {
+        let taken = told();
+        if taken {
+            behind();
+        }
+        taken
+    };
+    match catch_unwind(AssertUnwindSafe(steps)) {
+        Ok(taken) => {
+            leaving.fetch_sub(1, Release);
+            taken
+        }
+        Err(unwinding) => {
+            contained(|| {
+                if !store.holds(id) {
+                    behind();
+                }
+                leaving.fetch_sub(1, Release);
+            });
+            resume_unwind(unwinding)
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+impl Objects<Members> {
+    /// The first ask takes no lock under the entry's read lock, and the holder asks no list and
+    /// calls nothing of the engine while writing it: no wait is a cycle.
+    #[must_use]
+    pub fn lent<'a>(&self, generation: &'a Members, role: Role) -> LentList<'a> {
+        generation.lent(role, |members| self.fixed_facts(members))
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's deciding thread asks it")
+    )]
+    pub(crate) fn reach<'a>(&self, generation: &'a Members, role: Role) -> &'a ListReach {
+        generation.reach(role, |members| self.fixed_facts(members))
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's deciding thread asks it")
+    )]
+    pub(crate) fn ring<'a>(&self, generation: &'a Members, model: &str) -> &'a MembersRing {
+        let mut laid: Option<Box<str>> = None;
+        let before = || {
+            let name = self.registry.resolve_model_alias(model);
+            let name: Box<str> = name.as_deref().unwrap_or(model).into();
+            let rings = self.rings.lock();
+            let kept = rings.iter().find(|(kept, _)| *kept == name);
+            let kept = kept.map(|(_, ring)| Arc::clone(ring));
+            laid = Some(name);
+            kept
+        };
+        let ring = generation.ring(|members| self.fixed_facts(members), before);
+        if let Some(name) = laid {
+            let mut rings = self.rings.lock();
+            rings.retain(|(kept, _)| *kept != name);
+            rings.insert(0, (name, Arc::clone(ring)));
+            rings.truncate(RINGS_KEPT);
+        }
+        ring
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn outside(&self, lists: &ViewLists) -> [u32; 2] {
+        let mut outside = [0_u32; 2];
+        if !lists.names_a_family_or_zone() {
+            return outside;
+        }
+        let names_a_family = lists.names_a_family();
+        for row in self.every_remainder() {
+            let family = if names_a_family {
+                runtime(&row.engine_kind)
+            } else {
+                ""
+            };
+            let (engine, zone) = lists.outside(family, row.zone.as_deref());
+            for (count, out) in outside.iter_mut().zip([engine, zone]) {
+                *count += u32::from(out);
+            }
+        }
+        outside
+    }
+
+    /// A writer of a row waits for this read lock, and so does a reader that comes after that
+    /// writer: the lock lets no reader pass a waiting writer.
+    #[cfg(feature = "controller")]
+    pub(crate) fn every_remainder(&self) -> Vec<Arc<RowRemainder>> {
+        let held = self.held.read();
+        let rows = held.objects.values();
+        rows.map(|(_, laid)| Arc::clone(&laid.remainder)).collect()
+    }
+
+    /// How many members have been left out of the lists: workers another writer registered, or
+    /// whose object was replaced or dropped before their generation's first ask.
+    pub fn unstated(&self) -> u64 {
+        self.unstated.load(Relaxed)
+    }
+
+    fn demands_of(&self, row: &RowRemainder, worker: &dyn Worker) -> DemandFacts {
+        let stated = row.demand_facts;
+        let runtime = match stated.runtime {
+            0 if self.numbers_wires => wire_number(&row.engine_kind, row.wire_modes),
+            runtime => runtime,
+        };
+        let blank = stated == DemandFacts::default();
+        let (cache_salt, extra_key) = labels::cache_partition_support(worker);
+        DemandFacts {
+            runtime,
+            references: stated.references || (blank && labels::accepts_media_refs(worker)),
+            host_pipeline: stated.host_pipeline || (blank && labels::runs_gateway_pipeline(worker)),
+            window: stated.window,
+            decoding: stated.decoding,
+            realtime: worker.is_realtime_capable(),
+            support: RouteSupport {
+                cache_salt,
+                extra_key,
+                stripped_decode: *worker.worker_type() == WorkerType::Decode
+                    && labels::worker_takes_stripped_refs_side(worker),
+                media_hints: labels::worker_applies_hints(worker),
+                media_detail: labels::worker_takes_item_detail(worker),
+            },
+        }
+    }
+
+    fn fixed_facts(&self, members: &[Arc<dyn Worker>]) -> Box<[Option<Stated>]> {
+        // The registry's ids first: the entry's lock is not held across a read of the registry.
+        let id_of = |member: &Arc<dyn Worker>| self.registry.get_id_by_url(member.url());
+        let ids: Vec<Option<ObjectId>> = members.iter().map(id_of).collect();
+        let held = self.held.read();
+        let stated = members.iter().zip(ids).map(|(member, id)| {
+            let laid = id.and_then(|id| held.rows.get(&id));
+            let laid = laid.filter(|laid| Arc::ptr_eq(&laid.object, member));
+            if laid.is_none() {
+                self.unstated.fetch_add(1, Relaxed);
+            }
+            laid.map(|laid| Stated {
+                facts: FixedFacts {
+                    vision: lends_images(
+                        *member.worker_type(),
+                        member.metadata().spec.runtime_type,
+                        laid.remainder.vision,
+                    ),
+                    id: Some(laid.remainder.standing.row),
+                    demands: self.demands_of(&laid.remainder, member.as_ref()),
+                },
+                reach: Reach::of(&laid.remainder),
+            })
+        });
+        stated.collect()
+    }
+}
+
+#[cfg(feature = "in-process")]
+impl Objects<Members> {
+    /// The pair classes of `generation`'s prefill and decode lists under `mode`: each worker's
+    /// class by its place in the list [`Self::lent`] gives, and which classes pair.
+    #[must_use]
+    pub fn pair_classes<'a>(&self, generation: &'a Members, mode: Pairing) -> &'a PartnerClasses {
+        let cut = generation.cut_or_init(|members| self.fixed_facts(members));
+        cut.pair_classes(mode, || self.derive_pairs(generation, mode))
+    }
+
+    fn derive_pairs(&self, generation: &Members, mode: Pairing) -> PartnerClasses {
+        fn member<'a>(
+            row: &'a Arc<RowRemainder>,
+            own: Option<&'a PairingDescriptor>,
+        ) -> Member<'a> {
+            let descriptor = own.or(row.pairing.as_deref());
+            Member::new(
+                row.standing.row,
+                row.wire_modes,
+                runtime(&row.engine_kind),
+                descriptor,
+            )
+        }
+        let lists = [Role::Prefill, Role::Decode].map(|role| self.lent(generation, role));
+        let stated = self.remainders(lists);
+        if stated.iter().any(|side| side.iter().all(Option::is_none)) {
+            let nobody = |side: usize| vec![0; stated[side].len()].into();
+            return PartnerClasses::derived(
+                nobody(0),
+                nobody(1),
+                Default::default(),
+                Default::default(),
+            );
+        }
+        let own = [0, 1].map(|side| {
+            let read = |(worker, row): (&Arc<dyn Worker>, &Option<Arc<RowRemainder>>)| {
+                left_to_object(row.as_ref()?.pairing.as_deref(), worker.as_ref())
+            };
+            let side = lists[side].workers.iter().zip(&stated[side]);
+            side.map(read).collect::<Vec<_>>()
+        });
+        let members = [0, 1].map(|side| {
+            let rows = stated[side].iter().zip(&own[side]);
+            rows.filter_map(|(row, own)| Some(member(row.as_ref()?, own.as_deref())))
+                .collect::<Vec<_>>()
+        });
+        let derived = PairClasses::derive(&members[0], &members[1], mode);
+        let stands = |side: usize| stated[side].iter().map(Option::is_some);
+        derived.by_place(stands(0), stands(1))
+    }
+
+    /// Each encoder's facts and each prefill's encode class in `generation`, by place in the lists
+    /// [`Self::lent`] gives, for a host to hand with an encode request's lists.
+    #[must_use]
+    pub fn encode_columns<'a>(&self, generation: &'a Members) -> &'a EncodeColumns {
+        let cut = generation.cut_or_init(|members| self.fixed_facts(members));
+        cut.encode_columns(|| self.derive_encode(generation))
+    }
+
+    fn derive_encode(&self, generation: &Members) -> EncodeColumns {
+        fn offer<'a>(row: Option<&'a Arc<RowRemainder>>, none: &'a EncodeOffer) -> &'a EncodeOffer {
+            row.map_or(none, |row| &row.encode)
+        }
+        fn member<'a>(
+            row: Option<&'a Arc<RowRemainder>>,
+            none: &'a EncodeOffer,
+        ) -> EncodeMember<'a> {
+            EncodeMember {
+                runtime: row.map_or("", |row| runtime(&row.engine_kind)),
+                offer: offer(row, none),
+            }
+        }
+        let lists = [Role::Encode, Role::Prefill].map(|role| self.lent(generation, role));
+        let [encoders, prefills] = self.remainders(lists);
+        let none = EncodeOffer::default();
+        let classes = EncodeClasses::derive(
+            encoders.iter().map(|row| member(row.as_ref(), &none)),
+            prefills.iter().map(|row| member(row.as_ref(), &none)),
+        );
+        let offers = encoders.iter().map(|row| offer(row.as_ref(), &none));
+        let prefill_classes = (0..prefills.len()).map(|at| classes.prefill_class(at));
+        EncodeColumns::new(classes.encoder_facts(offers), prefill_classes.collect())
+    }
+
+    fn remainders<const N: usize>(
+        &self,
+        lists: [LentList<'_>; N],
+    ) -> [Vec<Option<Arc<RowRemainder>>>; N] {
+        #[cfg(all(test, feature = "controller"))]
+        REMAINDERS_CALLS.with(|calls| calls.set(calls.get() + 1));
+        let held = self.held.read();
+        lists.map(|list| {
+            let facts = list.facts.unwrap_or_default();
+            let row = |(worker, fact): (&Arc<dyn Worker>, &FixedFacts)| {
+                let (_, laid) = held.objects.get(&fact.id?)?;
+                Arc::ptr_eq(&laid.object, worker).then(|| Arc::clone(&laid.remainder))
+            };
+            list.workers.iter().zip(facts).map(row).collect()
+        })
+    }
+}
+
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static ROW_LENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REMAINDERS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_row_lent_reads() -> usize {
+    ROW_LENT_READS.with(|reads| reads.replace(0))
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_remainders_calls() -> usize {
+    REMAINDERS_CALLS.with(|calls| calls.replace(0))
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/worker_host/objects/tests/mod.rs"]
+pub(super) mod tests;

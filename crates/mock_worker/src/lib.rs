@@ -4,6 +4,7 @@
 pub mod admin;
 pub mod admin_ops;
 pub mod bootstrap;
+pub mod calibrate;
 pub mod config;
 pub mod drain;
 pub mod engine;
@@ -13,5 +14,6 @@ pub mod kv_zmq;
 pub mod overrides;
 pub mod replay;
 pub mod script;
+mod stated_load;
 pub mod tls;
 pub mod zmq;

@@ -1,20 +1,28 @@
-//! Source geometry, pixel identity and lazy decode regressions.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
 use crate::{test_support::http_client_builder, ImageDetail, ImageSource};
-/// Exercise mutually exclusive branches, exact-cap equality and unaligned caps.
 #[test]
-fn branches_on_source_geometry_then_aligns_like_the_model() {
+fn aligned_sizes_match_the_model_processor() {
     for ((w, h, cap), expected) in [
-        ((2000, 100, 1000), (1008, 56)), // shrink only; do not raise short side
-        ((1000, 50, 1000), (2240, 112)), // equality takes the short-side branch
-        ((50, 1000, 1000), (112, 2240)),
-        ((1000, 500, 1000), (1008, 504)),
-        ((100, 50, 1000), (224, 112)),
+        ((1, 1, 2016), (168, 168)),
+        ((500, 400, 2016), (504, 420)),
+        ((512, 512, 2016), (532, 532)),
+        ((2000, 2000, 2016), (2016, 2016)),
+        ((2000, 1334, 2016), (2016, 1344)),
+        ((4284, 5712, 2016), (1512, 2016)),
+        ((224, 112, 2016), (336, 168)),
+        ((167, 168, 2016), (168, 196)),
+        // 153 * (168.0 / 153) lands above 168: one grid step more.
+        ((153, 153, 2016), (196, 196)),
+        ((1000, 50, 2016), (2016, 112)),
+        ((50, 1000, 1000), (56, 980)),
+        ((1000, 500, 1000), (980, 504)),
         ((1000, 500, 1009), (1008, 504)),
-        ((70, 112, 1000), (112, 168)),
-        ((1125, 500, 1022), (1008, 448)),
-        ((2067, 1000, 2030), (2016, 980)),
+        // 2016 * 2016 / 2044 = 1988.38 is cut to 1988, on the grid already.
+        ((2017, 2016, 2016), (2016, 1988)),
+        ((3600, 3600, 3600), (3584, 3584)),
+        ((33600, 168, 140), (140, 28)),
+        ((100, 100, 27), (28, 28)),
     ] {
         assert_eq!(
             dimensions(w, h, cap).unwrap(),
@@ -22,6 +30,9 @@ fn branches_on_source_geometry_then_aligns_like_the_model() {
             "{w}x{h} cap {cap}"
         );
     }
+    assert!(dimensions(0, 112, 1000).is_err());
+    assert!(dimensions(112, 0, 1000).is_err());
+    assert!(dimensions(u32::MAX, 1, u32::MAX).is_err());
     let error = dimensions(100, 100, 0).unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -30,7 +41,6 @@ fn branches_on_source_geometry_then_aligns_like_the_model() {
     assert_eq!(error.code(), crate::MediaErrorCode::InvalidRequest);
 }
 
-/// Ensure planned grids bypass legacy short-side staging and area shrinking.
 #[test]
 fn processor_does_not_repeat_resize_or_shrink_to_legacy_area_budget() {
     use crate::vision::{processors::minimax_m3::MiniMaxM3VisionProcessor, VisionPreProcessor};
@@ -53,7 +63,35 @@ fn processor_does_not_repeat_resize_or_shrink_to_legacy_area_budget() {
     }
 }
 
-/// Encode a small source fixture for lazy decode.
+#[test]
+fn a_planned_size_stays_within_the_processors_aspect_limit() {
+    use crate::vision::{processors::minimax_m3::MiniMaxM3VisionProcessor, VisionPreProcessor};
+    let mut config = crate::PreProcessorConfig::default();
+    config
+        .extra
+        .insert(RESIZED_KEY.into(), serde_json::json!(true));
+    let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
+    for ((w, h, cap), planned) in [
+        ((5572, 28, 5640), (22_288, 112)),
+        ((28, 5572, 5640), (112, 22_288)),
+        ((4095, 21, 5628), (21_840, 112)),
+        ((5600, 28, 5600), (5600, 28)),
+    ] {
+        let size = image(encoded(w, h), cap).unwrap().size();
+        assert_eq!((size.width, size.height), planned, "{w}x{h} cap {cap}");
+        let output = processor
+            .preprocess(&[&DynamicImage::new_rgb8(size.width, size.height)])
+            .unwrap_or_else(|err| panic!("{w}x{h} cap {cap}: {err}"));
+        assert_eq!(
+            output.feature_token_counts,
+            vec![(size.width as usize / 28) * (size.height as usize / 28)]
+        );
+    }
+    let size = image(encoded(1, 499), 2016).unwrap().size();
+    assert_eq!((size.width, size.height), (112, 55_888));
+    assert!(processor.calculate_num_tokens(112, 55_888).is_err());
+}
+
 fn encoded(w: u32, h: u32) -> Arc<ImageFrame> {
     let mut bytes = std::io::Cursor::new(Vec::new());
     DynamicImage::new_rgb8(w, h)
@@ -69,24 +107,22 @@ fn encoded(w: u32, h: u32) -> Arc<ImageFrame> {
     ))
 }
 
-/// Check lazy decode dimensions and cache identities for equivalent grids.
 #[test]
 fn lazy_pixels_match_header_and_cache_identity() {
     let original = encoded(2000, 100);
     let resized = image(original.clone(), 1000).unwrap();
-    assert_eq!(resized.size(), ImageSize::new(1008, 56));
+    assert_eq!(resized.size(), ImageSize::new(980, 56));
     assert_eq!(
         (
             resized.image().unwrap().width(),
             resized.image().unwrap().height()
         ),
-        (1008, 56)
+        (980, 56)
     );
     assert_ne!(resized.hash, original.hash);
-    assert_eq!(resized.hash, image(original, 1009).unwrap().hash);
+    assert_eq!(resized.hash, image(original, 1007).unwrap().hash);
 }
 
-/// Reject oversized headers before trying to decode an empty payload.
 #[test]
 fn rejects_image_budget_before_decoding_pixels() {
     let frame = Arc::new(ImageFrame::encoded(
@@ -107,11 +143,8 @@ fn rejects_image_budget_before_decoding_pixels() {
     assert!(budget(IMAGE_MAX_TOTAL_PIXELS, IMAGE_MAX_TOTAL_PIXELS, "image").is_ok());
 }
 
-/// Check source planning across shrink and enlargement half-grid ties.
 #[test]
 fn geometry_matrix_and_ties_obey_the_source_contract() {
-    // Calculate the branch's rational scale separately, including caps exactly
-    // halfway between grid points after shrinking and sub-patch inputs.
     let round_grid = |side: u64, numerator: u64, denominator: u64| {
         let n = side * numerator;
         let d = denominator * 28;
@@ -120,15 +153,34 @@ fn geometry_matrix_and_ties_obey_the_source_contract() {
         let rounded = q + u64::from(r * 2 > d || (r * 2 == d && q % 2 == 1));
         (rounded.max(1) * 28) as u32
     };
-    for w in [
-        1, 27, 28, 42, 70, 111, 112, 113, 999, 1000, 1008, 1125, 2067, 3584, 8192,
-    ] {
-        for h in [
-            1, 27, 28, 42, 70, 111, 112, 113, 999, 1000, 1008, 1125, 2067, 3584, 8192,
-        ] {
+    const SIDES: [u32; 17] = [
+        1, 27, 28, 42, 70, 111, 112, 113, 167, 168, 999, 1000, 1008, 1125, 2067, 3584, 8192,
+    ];
+    let mut nearest = 0;
+    for w in SIDES {
+        for h in SIDES {
+            // 3654 and 3682 are half-grid ties over the budget: one rounds
+            // down to an even cell count, one up.
             for cap in [
-                1, 27, 112, 150, 999, 1000, 1008, 1022, 2016, 2030, 3584, 8192,
+                1, 27, 112, 150, 999, 1000, 1008, 1022, 2016, 2030, 3584, 3640, 3654, 3682, 4004,
+                8192,
             ] {
+                let sides = dimensions(w, h, cap).unwrap();
+                let (aw, ah) = aligned(w, h, cap);
+                if u64::from(aw) * u64::from(ah) <= IMAGE_MAX_TOTAL_PIXELS
+                    && w.max(h) <= 200 * w.min(h)
+                    && aw.max(ah) <= 200 * aw.min(ah)
+                {
+                    assert_eq!(sides, (aw, ah), "{w}x{h}/{cap}");
+                    let limit = (cap - cap % 28).max(28);
+                    for side in [sides.0, sides.1] {
+                        assert!(
+                            side % 28 == 0 && (28..=limit).contains(&side),
+                            "{w}x{h}/{cap}: {sides:?}"
+                        );
+                    }
+                    continue;
+                }
                 let (num, den) = if w.max(h) > cap {
                     (cap, w.max(h))
                 } else if w.min(h) < 112 {
@@ -140,16 +192,15 @@ fn geometry_matrix_and_ties_obey_the_source_contract() {
                     round_grid(w.into(), num.into(), den.into()),
                     round_grid(h.into(), num.into(), den.into()),
                 );
-                assert_eq!(dimensions(w, h, cap).unwrap(), expected, "{w}x{h}/{cap}");
+                assert_eq!(sides, expected, "{w}x{h}/{cap}");
+                nearest += 1;
             }
         }
     }
-    assert!(dimensions(0, 112, 1000).is_err());
-    assert!(dimensions(112, 0, 1000).is_err());
-    assert!(dimensions(u32::MAX, 1, u32::MAX).is_err());
+    // 288 sources are over the aspect limit; nine sizes pass the budget.
+    assert_eq!(nearest, 297);
 }
 
-/// Check direct kernel pixels for each supported encoded format and alpha policy.
 #[tokio::test]
 async fn encoded_pixels_match_direct_resize_after_transparency() {
     use image::{ImageFormat, Rgba, RgbaImage};
@@ -206,7 +257,6 @@ async fn encoded_pixels_match_direct_resize_after_transparency() {
     }
 }
 
-/// Duplicate requests share fetching; equivalent grids share pixel-cache identities.
 #[tokio::test]
 async fn tracker_deduplicates_without_confusing_effective_sizes() {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -224,7 +274,7 @@ async fn tracker_deduplicates_without_confusing_effective_sizes() {
         STANDARD.encode(&source.raw_bytes)
     );
     let mut tracker = AsyncMultiModalTracker::new(connector).with_minimax_image_resize(true);
-    for cap in [1000, 1000, 1009, 2016] {
+    for cap in [1000, 1000, 1007, 2016] {
         tracker
             .push_part(MediaContentPart::ImageUrl {
                 url: url.clone().into(),
@@ -248,11 +298,10 @@ async fn tracker_deduplicates_without_confusing_effective_sizes() {
     assert!(Arc::ptr_eq(&frames[0], &frames[1]));
     assert_eq!(frames[0].hash, frames[2].hash);
     assert_ne!(frames[0].hash, frames[3].hash);
-    assert_eq!(frames[0].size(), ImageSize::new(1008, 56));
-    assert_eq!(frames[3].size(), ImageSize::new(2240, 112));
+    assert_eq!(frames[0].size(), ImageSize::new(980, 56));
+    assert_eq!(frames[3].size(), ImageSize::new(2016, 112));
 }
 
-/// A custom grid must not silently resize already planned source pixels again.
 #[test]
 fn source_policy_rejects_an_incompatible_processor_grid() {
     use crate::vision::processors::MiniMaxM3VisionProcessor;
@@ -262,23 +311,32 @@ fn source_policy_rejects_an_incompatible_processor_grid() {
     assert!(MiniMaxM3VisionProcessor::from_preprocessor_config(&config).is_err());
 }
 
-/// The exact fixed area is admitted using only headers; one grid step more is refused.
 #[test]
 fn image_budget_boundary_needs_no_decode() {
-    for (side, valid) in [(3584, true), (3612, false)] {
+    for ((w, h, cap), planned) in [
+        ((3584, 3584, 3584), Some((3584, 3584))),
+        ((3612, 3612, 3612), None),
+        ((3600, 3600, 3600), Some((3584, 3584))),
+        ((3590, 3590, 4000), Some((3584, 3584))),
+        ((3557, 3656, 3640), Some((3528, 3640))),
+        ((1, 499, 100_000), Some((112, 55_888))),
+    ] {
         let frame = Arc::new(ImageFrame::encoded(
             bytes::Bytes::new(),
             ImageDetail::Auto,
             ImageSource::InlineBytes,
             "boundary".into(),
-            ImageSize::new(side, side),
+            ImageSize::new(w, h),
             None,
         ));
-        assert_eq!(image(frame, side).is_ok(), valid);
+        assert_eq!(
+            image(frame, cap).ok().map(|frame| frame.size()),
+            planned.map(|(w, h)| ImageSize::new(w, h)),
+            "{w}x{h} cap {cap}"
+        );
     }
 }
 
-/// Day-0 clamps the short-side raise and keeps engine-specific pixel identities.
 #[test]
 fn sglang_day0_geometry_and_cache_identity() {
     for ((w, h, cap), expected) in [
@@ -293,28 +351,27 @@ fn sglang_day0_geometry_and_cache_identity() {
         assert!(sglang_dimensions(512, 512, cap).is_err());
     }
     assert!(sglang_dimensions(201, 1, 2016).is_err());
-    let frame = encoded(512, 512);
+    let frame = encoded(1008, 1008);
     let vllm = image(frame.clone(), 2016).unwrap();
     let sglang = image_for_runtime(frame, 2016, true).unwrap();
     assert_eq!(vllm.size(), sglang.size());
     assert_ne!(vllm.hash, sglang.hash);
 }
 
-/// Preserve vLLM's source geometry, exact cache key and Torch-AA pixels.
 #[test]
 fn vllm_source_contract_is_unchanged_by_sglang_opt_in() {
     let frame = encoded(1000, 50);
     let resized = image(frame.clone(), 1000).unwrap();
-    assert_eq!(resized.size(), ImageSize::new(2240, 112));
+    assert_eq!(resized.size(), ImageSize::new(980, 56));
     let mut hash = blake3::Hasher::new();
     hash.update(b"minimax-m3-source-resize-v1");
     hash.update(frame.hash.as_bytes());
-    hash.update(&2240u32.to_le_bytes());
-    hash.update(&112u32.to_le_bytes());
+    hash.update(&980u32.to_le_bytes());
+    hash.update(&56u32.to_le_bytes());
     assert_eq!(resized.hash, hash.finalize().to_hex().to_string());
     assert_eq!(
         resized.image().unwrap().to_rgb8(),
-        resize_image(frame.image().unwrap().clone(), 2240, 112).to_rgb8()
+        resize_image(frame.image().unwrap().clone(), 980, 56).to_rgb8()
     );
     let error = sglang_dimensions(512, 512, 1000).unwrap_err();
     assert!(error
@@ -322,10 +379,6 @@ fn vllm_source_contract_is_unchanged_by_sglang_opt_in() {
         .contains("multiple of 28 within 112..=3584"));
 }
 
-/// The frame holds the resized image, so the decoder's buffer is back in the
-/// pool when the resize returns, with or without an alpha channel; the pixels
-/// are the same as from a buffer the pool does not keep. A frame already at
-/// its planned size keeps its buffer.
 #[test]
 fn a_resized_frame_returns_the_decoders_buffer() {
     static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
@@ -361,4 +414,191 @@ fn a_resized_frame_returns_the_decoders_buffer() {
         assert!(same.as_bytes() == rgb.as_bytes());
         assert_eq!(MINE.held(), 0);
     });
+}
+
+#[test]
+fn a_clip_identity_carries_its_aligned_size() {
+    let identity = |cap: Option<u32>| {
+        let mut video = VideoClip::new(
+            vec![DynamicImage::new_rgb8(816, 720); 2],
+            bytes::Bytes::new(),
+            crate::VideoSource::InlineBytes,
+            "source".to_string(),
+        );
+        clip(&mut video, cap);
+        video.hash
+    };
+    assert_ne!(identity(None), "source");
+    assert_ne!(identity(None), identity(Some(1008)));
+    assert_eq!(identity(None), identity(Some(672)));
+    assert_eq!(identity(Some(1008)), identity(Some(2016)));
+    let frame = crate::types::DecodedRgbFrame {
+        width: 816,
+        height: 720,
+        offset: 0,
+        len: 816 * 720 * 3,
+    };
+    let mut shared = VideoClip::new_rgb(
+        crate::types::DecodedRgbVideo::new(vec![0; frame.len].into(), vec![frame]),
+        bytes::Bytes::new(),
+        crate::VideoSource::InlineBytes,
+        "source".to_string(),
+    );
+    clip(&mut shared, None);
+    assert_eq!(shared.hash, identity(None));
+}
+
+#[test]
+fn a_requests_size_words_give_each_modality_its_long_side() {
+    for (detail, cap, image, video) in [
+        (None, None, None, None),
+        (Some("auto"), None, None, None),
+        (Some("default"), None, None, None),
+        (Some(""), None, None, None),
+        (Some("low"), None, Some(672), Some(504)),
+        (Some("high"), None, Some(3584), Some(1288)),
+        (None, Some(1008), Some(1008), Some(1008)),
+        (Some("low"), Some(1008), Some(1008), Some(1008)),
+        (Some("low"), Some(2016), Some(672), Some(2016)),
+        (Some("high"), Some(672), Some(672), Some(1288)),
+        (None, Some(2016), None, Some(2016)),
+        (None, Some(672), Some(672), None),
+        (None, Some(1000), Some(1000), Some(980)),
+        (None, Some(690), Some(690), None),
+        (None, Some(0), None, None),
+        (None, Some(27), None, None),
+        (None, Some(140), Some(140), None),
+        (None, Some(3612), None, None),
+        (None, Some(u32::MAX), None, None),
+        (Some("LOW"), Some(1008), None, None),
+        (Some("medium"), None, None, None),
+    ] {
+        assert_eq!(
+            request_long_sides(detail, cap),
+            (image, video),
+            "{detail:?} {cap:?}"
+        );
+    }
+}
+
+#[test]
+fn per_item_detail_tiers_and_parse_match_minimax_rules() {
+    assert_eq!(ImageDetail::parse("auto"), Some(ImageDetail::Auto));
+    assert_eq!(ImageDetail::parse("default"), Some(ImageDetail::Auto));
+    assert_eq!(ImageDetail::parse("DEFAULT"), Some(ImageDetail::Auto));
+    assert_eq!(ImageDetail::parse("low"), Some(ImageDetail::Low));
+    assert_eq!(ImageDetail::parse("HIGH"), Some(ImageDetail::High));
+    assert_eq!(ImageDetail::parse("medium"), None);
+
+    assert_eq!(image_detail_long_side(ImageDetail::Low), 672);
+    assert_eq!(image_detail_long_side(ImageDetail::Auto), 2016);
+    assert_eq!(image_detail_long_side(ImageDetail::High), 3584);
+
+    assert_eq!(video_detail_long_side(ImageDetail::Low), 504);
+    assert_eq!(video_detail_long_side(ImageDetail::Auto), 672);
+    assert_eq!(video_detail_long_side(ImageDetail::High), 1288);
+
+    assert_eq!(video_detail_long_side_override(ImageDetail::Low), Some(504));
+    assert_eq!(video_detail_long_side_override(ImageDetail::Auto), None);
+    assert_eq!(
+        video_detail_long_side_override(ImageDetail::High),
+        Some(1288)
+    );
+}
+
+#[test]
+fn video_pixel_budget_uses_temporal_patch_divisor_and_rejects_excess() {
+    assert!(check_video_pixel_budget(896, 672, 1000).is_ok());
+    // 1001 and 1002 frames both require 501 temporal pairs (301,658,112 > 301,056,000).
+    for frames in [1001, 1002] {
+        assert!(
+            matches!(
+                check_video_pixel_budget(896, 672, frames),
+                Err(MediaConnectorError::PixelBudgetExceeded {
+                    modality: "video",
+                    pixels: 301_658_112,
+                    limit: VIDEO_MAX_TOTAL_PIXELS,
+                })
+            ),
+            "frames={frames}"
+        );
+    }
+    // Single-frame clip counts as one temporal group, not zero.
+    assert!(check_video_pixel_budget(672, 392, 1).is_ok());
+    assert!(check_video_pixel_budget(672, 392, 2280).is_ok());
+    assert!(check_video_pixel_budget(1288, 728, 600).is_ok());
+    assert!(check_video_pixel_budget(1288, 728, 644).is_err());
+
+    let frame = crate::types::DecodedRgbFrame {
+        width: 1288,
+        height: 1288,
+        offset: 0,
+        len: 0,
+    };
+    let mut clip_over_default = VideoClip::new_rgb(
+        crate::types::DecodedRgbVideo::new(bytes::Bytes::new(), vec![frame; 364]),
+        bytes::Bytes::new(),
+        crate::VideoSource::InlineBytes,
+        "over".to_string(),
+    );
+    clip(&mut clip_over_default, Some(1288));
+    assert_ne!(clip_over_default.hash, "over");
+}
+
+#[tokio::test]
+async fn tracker_applies_per_image_detail_tiers_for_minimax() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    use crate::{
+        AsyncMultiModalTracker, MediaConnector, MediaConnectorConfig, MediaContentPart, Modality,
+        TrackedMedia,
+    };
+
+    let connector = Arc::new(
+        MediaConnector::new(http_client_builder(), MediaConnectorConfig::default()).unwrap(),
+    );
+    let source = encoded(4000, 2000);
+    let url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(&source.raw_bytes)
+    );
+
+    for sglang in [false, true] {
+        let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&connector))
+            .with_minimax_image_resize(!sglang)
+            .with_minimax_sglang_resize(sglang);
+        for (detail, cap) in [
+            (Some(ImageDetail::Low), None),
+            (Some(ImageDetail::Auto), None),
+            (Some(ImageDetail::High), None),
+            (Some(ImageDetail::High), Some(1008)),
+        ] {
+            tracker
+                .push_part(MediaContentPart::ImageUrl {
+                    url: url.clone().into(),
+                    detail,
+                    uuid: None,
+                    max_long_side_pixel: cap,
+                })
+                .unwrap();
+        }
+        let mut result = tracker.finalize().await.unwrap();
+        let frames: Vec<_> = result
+            .data
+            .remove(&Modality::Image)
+            .unwrap()
+            .into_iter()
+            .map(|m| match m {
+                TrackedMedia::Image(f) => f,
+                _ => panic!("image expected"),
+            })
+            .collect();
+        assert_eq!(frames[0].size().width, 672, "sglang={sglang} low");
+        assert_eq!(frames[1].size().width, 2016, "sglang={sglang} auto");
+        assert_eq!(frames[2].size().width, 3584, "sglang={sglang} high");
+        assert_eq!(frames[3].size().width, 1008, "sglang={sglang} explicit cap");
+        assert_ne!(frames[0].hash, frames[1].hash);
+        assert_ne!(frames[1].hash, frames[2].hash);
+        assert_ne!(frames[2].hash, frames[3].hash);
+    }
 }

@@ -17,6 +17,7 @@ from infra.constants import (
     WorkerType,
     get_mock_wire,
 )
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker
 
 MODEL = "meta-llama/Llama-3.2-1B-Instruct"

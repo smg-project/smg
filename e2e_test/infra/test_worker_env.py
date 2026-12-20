@@ -15,6 +15,7 @@ from infra.constants import (
     ENV_VLLM_SERVICER_IMPL,
     ConnectionMode,
 )
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker
 
 ENGINES = [

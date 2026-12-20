@@ -1,0 +1,22 @@
+shows: Under an allowed override, a request that names another profile is decided by it, and a request that names none by the binding's own.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 3 and 4: a name left unread would put all 7 under own.
+  - send: { as: named, count: 3, headers: { x-smg-policy-profile: other } }
+  - send: { as: bare, count: 4 }
+
+expect:
+  - answers: { of: named, status: 200 }
+  - answers: { of: bare, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: other }
+      is: 3
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: own }
+      is: 4
+  - received: { a: 7 }

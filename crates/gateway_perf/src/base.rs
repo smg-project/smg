@@ -1,11 +1,5 @@
-//! `base`: the base revision's gateway binary for an A/B. A detached worktree of the
-//! revision is built with the SAME cargo line as the head (`cargo build --release -p smg
-//! --bin smg`: the gateway alone, so the shared dependencies get the same feature set on
-//! both sides; building it together with other packages changes the binary through
-//! feature unification) into a target directory of its own (default
-//! `target/gateway-perf/base-target`: a full release build, slower than sharing the
-//! checkout's target directory but never served another tree's artifacts), and the
-//! binary is copied to the output path with the commit beside it.
+//! The base revision's gateway is built with the same cargo line as the head (`-p smg --bin smg`),
+//! since building with other packages changes the binary through feature unification.
 
 use std::{
     fs,
@@ -15,7 +9,6 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 
-/// A detached worktree that is removed when dropped, however the build ended.
 struct Worktree {
     repo: PathBuf,
     dir: PathBuf,
@@ -57,7 +50,6 @@ fn absolute(repo: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// Builds `rev`'s gateway into `out` (`<out>.commit` beside it).
 pub fn build_base(repo: &Path, rev: &str, out: &Path, target: Option<&Path>) -> Result<()> {
     let out = absolute(repo, out);
     let target = absolute(
@@ -121,27 +113,5 @@ pub fn build_base(repo: &Path, rev: &str, out: &Path, target: Option<&Path>) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paths_resolve_against_the_repository() {
-        assert_eq!(
-            absolute(Path::new("/r"), Path::new("x/y")),
-            PathBuf::from("/r/x/y")
-        );
-        assert_eq!(
-            absolute(Path::new("/r"), Path::new("/x")),
-            PathBuf::from("/x")
-        );
-    }
-
-    #[test]
-    fn a_missing_revision_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = build_base(dir.path(), "nosuch", Path::new("out/smg"), None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("git rev-parse"), "{err}");
-    }
-}
+#[path = "../tests/unit/base/tests.rs"]
+mod tests;

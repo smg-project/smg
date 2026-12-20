@@ -1,0 +1,1988 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+use super::*;
+use crate::routers::{
+    common::snapshot::WorkerRegistry,
+    grpc::common::responses::utils::{
+        assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+    },
+};
+
+async fn transformed_chat_stream(
+    frames: Vec<String>,
+) -> mpsc::Receiver<Result<Bytes, std::io::Error>> {
+    let body = Body::from_stream(futures_util::stream::iter(
+        frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+    ));
+    let (tx, rx) = mpsc::channel(64);
+    process_and_transform_sse_stream(
+        body,
+        Arc::new(ResponsesRequest {
+            store: Some(false),
+            ..Default::default()
+        }),
+        None,
+        None,
+        Arc::new(smg_data_connector::MemoryResponseStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+        None,
+        None,
+        tx,
+    )
+    .await
+    .unwrap();
+    rx
+}
+
+#[tokio::test]
+async fn terminal_stream_preserves_cache_and_reasoning_usage() {
+    for cached in [Some(0), Some(6), None] {
+        let mut usage = Usage::from_counts(12, 7).with_reasoning_tokens(2);
+        if let Some(cached) = cached {
+            usage = usage.with_cached_tokens(cached);
+        }
+        let chunk = ChatCompletionStreamResponse::builder("chat_test", "test-model")
+            .usage(usage)
+            .build();
+        let frames = vec![
+            format!("data: {}\n\n", serde_json::to_string(&chunk).unwrap()),
+            "data: [DONE]\n\n".into(),
+        ];
+        let mut rx = transformed_chat_stream(frames).await;
+        let mut terminal = None;
+        while let Some(Ok(bytes)) = rx.recv().await {
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let data = text
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let event: Value = serde_json::from_str(data).unwrap();
+            if event["type"] == "response.completed" {
+                terminal = Some(event);
+            }
+        }
+        let terminal = terminal.expect("completed event must be emitted");
+        let usage = &terminal["response"]["usage"];
+        assert_eq!(usage["input_tokens"], 12);
+        assert_eq!(usage["output_tokens"], 7);
+        assert_eq!(usage["total_tokens"], 19);
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 2);
+        assert_eq!(
+            usage["input_tokens_details"]["cached_tokens"],
+            cached.unwrap_or(0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_error_closes_reasoning_and_emits_failed_response() {
+    let reasoning = json!({"id":"chat_test","object":"chat.completion.chunk","created":0,"model":"test-model",
+        "choices":[{"index":0,"delta":{"reasoning_content":"Partial reasoning"},"finish_reason":null}]});
+    let frames = vec![
+        format!("data: {reasoning}\n\n"),
+        "data: {\"error\":{\"message\":\"engine unavailable\",\"type\":\"internal_error\"}}\n\n"
+            .into(),
+        "data: [DONE]\n\n".into(),
+    ];
+    let mut rx = transformed_chat_stream(frames).await;
+    let mut events: Vec<Value> = Vec::new();
+    while let Some(Ok(bytes)) = rx.recv().await {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let data = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        events.push(serde_json::from_str(data).unwrap());
+    }
+    let added = events
+        .iter()
+        .find(|e| e["type"] == "response.content_part.added")
+        .unwrap();
+    let done = events
+        .iter()
+        .find(|e| e["type"] == "response.content_part.done")
+        .expect("open reasoning must close even on error");
+    assert_eq!(added["item_id"], done["item_id"]);
+    assert_eq!(done["part"]["text"], "Partial reasoning");
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.failed");
+    assert_eq!(terminal["response"]["status"], "failed");
+    assert_eq!(
+        terminal["response"]["error"]["message"],
+        "engine unavailable"
+    );
+    assert!(!events.iter().any(|e| e["type"] == "response.completed"));
+}
+
+#[tokio::test]
+async fn a_stream_cut_by_the_request_timeout_fails_the_response_with_the_timeouts_code() {
+    for (error, code) in [
+        (
+            json!({"message": "the request timed out", "type": "stream_error", "code": REQUEST_TIMEOUT_CODE}),
+            REQUEST_TIMEOUT_CODE,
+        ),
+        (
+            json!({"message": "the worker went away", "type": "stream_error"}),
+            "stream_error",
+        ),
+    ] {
+        let cut = json!({"error": error});
+        let frames = vec![format!("data: {cut}\n\n"), "data: [DONE]\n\n".into()];
+        let mut rx = transformed_chat_stream(frames).await;
+        let events = drained_events(&mut rx).await;
+        let terminal = events.last().expect("a terminal event");
+        assert_eq!(terminal["type"], "response.failed", "{cut}");
+        assert_eq!(terminal["response"]["error"]["code"], code, "{cut}");
+    }
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_streamed_turn_keeps_no_copy_of_its_input() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let message = "u".repeat(512);
+    let input: Vec<Value> = (0..256)
+        .map(|_| json!({"role": "user", "content": message}))
+        .collect();
+    let input_len = (input.len() * message.len()) as u64;
+    let request: ResponsesRequest =
+        serde_json::from_value(json!({"model": "test-model", "input": input, "store": false}))
+            .unwrap();
+    let request = Arc::new(request);
+    let frames = vec![
+        chat_event(
+            json!({"role": "assistant", "content": "Hello there."}),
+            None,
+        ),
+        chat_event(json!({}), Some("stop")),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let body = Body::from_stream(futures_util::stream::iter(
+        frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+    ));
+    let response_storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let conversation_storage = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+    let item_storage = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+    let (tx, mut rx) = mpsc::channel(64);
+
+    let bytes = bytes_allocated_during(|| {
+        futures::executor::block_on(process_and_transform_sse_stream(
+            body,
+            Arc::clone(&request),
+            None,
+            None,
+            response_storage,
+            conversation_storage,
+            item_storage,
+            None,
+            None,
+            tx,
+        ))
+        .unwrap();
+    });
+
+    let events = futures::executor::block_on(drained_events(&mut rx));
+    let terminal = events.last().expect("a terminal event");
+    assert_eq!(terminal["type"], "response.completed", "{terminal}");
+    assert!(
+        bytes < input_len,
+        "the turn allocated {bytes} B for an input of {input_len} B"
+    );
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn an_unstored_streamed_turn_builds_no_final_object() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let description = "d".repeat(512);
+    let properties: serde_json::Map<String, Value> = (0..256)
+        .map(|i| {
+            let property = json!({"type": "string", "description": description});
+            (format!("field_{i}"), property)
+        })
+        .collect();
+    let format_len = (properties.len() * description.len()) as u64;
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "input": "hi",
+        "store": false,
+        "text": {"format": {
+            "type": "json_schema",
+            "name": "answer",
+            "schema": {"type": "object", "properties": properties}
+        }}
+    }))
+    .unwrap();
+    let request = Arc::new(request);
+    let frames = vec![
+        chat_event(
+            json!({"role": "assistant", "content": "Hello there."}),
+            None,
+        ),
+        chat_event(json!({}), Some("stop")),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let body = Body::from_stream(futures_util::stream::iter(
+        frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+    ));
+    let response_storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let conversation_storage = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+    let item_storage = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+    let (tx, mut rx) = mpsc::channel(64);
+
+    let bytes = bytes_allocated_during(|| {
+        futures::executor::block_on(process_and_transform_sse_stream(
+            body,
+            request,
+            None,
+            None,
+            response_storage,
+            conversation_storage,
+            item_storage,
+            None,
+            None,
+            tx,
+        ))
+        .unwrap();
+    });
+
+    let events = futures::executor::block_on(drained_events(&mut rx));
+    let terminal = events.last().expect("a terminal event");
+    assert_eq!(terminal["type"], "response.completed", "{terminal}");
+    assert!(
+        bytes < format_len,
+        "the turn allocated {bytes} B for a text format of {format_len} B"
+    );
+}
+
+async fn drained_events(rx: &mut mpsc::Receiver<Result<Bytes, std::io::Error>>) -> Vec<Value> {
+    let mut events = Vec::new();
+    while let Some(Ok(bytes)) = rx.recv().await {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        events.extend(
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str::<Value>(data).unwrap()),
+        );
+    }
+    events
+}
+
+async fn transformed_and_stored(
+    frames: Vec<String>,
+    request: ResponsesRequest,
+) -> (Vec<Value>, Value) {
+    let body = Body::from_stream(futures_util::stream::iter(
+        frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+    ));
+    let storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let (tx, mut rx) = mpsc::channel(64);
+    process_and_transform_sse_stream(
+        body,
+        Arc::new(ResponsesRequest {
+            store: Some(true),
+            ..request
+        }),
+        None,
+        None,
+        storage.clone(),
+        Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+        None,
+        None,
+        tx,
+    )
+    .await
+    .unwrap();
+    let events = drained_events(&mut rx).await;
+    let id = events[0]["response"]["id"]
+        .as_str()
+        .expect("response.created names the id");
+    let stored = storage
+        .get_response(&smg_data_connector::ResponseId::from(id))
+        .await
+        .unwrap()
+        .expect("a stored request's record")
+        .raw_response;
+    (events, stored)
+}
+
+fn output_ids(response: &Value) -> Vec<String> {
+    response["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_stored_streamed_object_serializes_responses_api_usage() {
+    let chunk = ChatCompletionStreamResponse::builder("chat_test", "test-model")
+        .usage(responses_api_test_usage())
+        .build();
+    let frames = vec![
+        format!("data: {}\n\n", serde_json::to_string(&chunk).unwrap()),
+        "data: [DONE]\n\n".into(),
+    ];
+    let (events, stored) = transformed_and_stored(frames, ResponsesRequest::default()).await;
+    assert_responses_api_usage(&stored);
+    let terminal = events.last().expect("a terminal event");
+    assert_eq!(terminal["response"]["output"], json!([]), "{terminal}");
+    assert_eq!(terminal["response"]["output"], stored["output"]);
+}
+
+#[tokio::test]
+async fn the_stored_streamed_object_carries_the_items_the_events_announced() {
+    let frames = vec![
+        chat_event(json!({"reasoning_content":"think"}), None),
+        chat_event(json!({"content":"Hello"}), None),
+        chat_event(
+            json!({"tool_calls":[{"index":0,"id":"call_streamed","type":"function",
+                "function":{"name":"lookup","arguments":"{}"}}]}),
+            None,
+        ),
+        chat_event(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".into(),
+    ];
+    let (events, stored) = transformed_and_stored(frames, ResponsesRequest::default()).await;
+    let output = stored["output"].as_array().unwrap();
+    let kinds: Vec<&str> = output
+        .iter()
+        .map(|item| item["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["reasoning", "message", "function_call"], "{stored}");
+    assert_eq!(output[0]["content"][0]["text"], "think", "{stored}");
+    for (item, prefix) in output.iter().zip(["rs_", "msg_", "fc_"]) {
+        let id = item["id"].as_str().unwrap();
+        assert!(id.starts_with(prefix), "{item}");
+        for event_type in ["response.output_item.added", "response.output_item.done"] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e["type"] == event_type && e["item"]["id"] == id)
+                    .count(),
+                1,
+                "{event_type} of {id}"
+            );
+        }
+    }
+    let call = &output[2];
+    assert_eq!(call["call_id"], "call_streamed");
+    assert_ne!(call["id"], call["call_id"], "{call}");
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(output_ids(&terminal["response"]), output_ids(&stored));
+}
+
+#[tokio::test]
+async fn namespace_stored_streamed_call_keeps_its_structured_identity() {
+    let first = ChatCompletionStreamResponse::builder("chat_test", "test-model")
+        .add_choice_tool_name(0, "call_test", "weather.lookup")
+        .build();
+    let frames = vec![
+        format!("data: {}\n\n", serde_json::to_string(&first).unwrap()),
+        chat_event(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}),
+            Some("tool_calls"),
+        ),
+        "data: [DONE]\n\n".into(),
+    ];
+    let (_, stored) = transformed_and_stored(frames, namespace_test_request()).await;
+    assert_eq!(stored["output"][0]["name"], "lookup");
+    assert_eq!(stored["output"][0]["namespace"], "weather");
+    assert_eq!(stored["output"][0]["arguments"], "{}");
+    assert_eq!(stored["output"][0]["call_id"], "call_test");
+}
+
+#[tokio::test]
+async fn stored_streamed_tool_calls_have_terminal_status() {
+    for (finish_reason, expected_status) in [("tool_calls", "completed"), ("length", "incomplete")]
+    {
+        let frames = vec![
+            chat_event(
+                json!({"tool_calls":[{"index":0,"id":"call_weather","type":"function",
+                    "function":{"name":"weather","arguments":"{}"}}]}),
+                Some(finish_reason),
+            ),
+            "data: [DONE]\n\n".into(),
+        ];
+        let (_, stored) = transformed_and_stored(frames, ResponsesRequest::default()).await;
+        assert_eq!(stored["status"], expected_status);
+        assert_eq!(stored["output"][0]["status"], "completed");
+        assert_eq!(stored["output"][0]["call_id"], "call_weather");
+        assert_eq!(stored["output"][0]["arguments"], "{}");
+        if finish_reason == "length" {
+            assert_eq!(stored["incomplete_details"]["reason"], "max_output_tokens");
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_generation_does_not_complete_stored_partial_messages_or_tool_calls() {
+    for finish_reason in ["failed", "error"] {
+        let frames = vec![
+            chat_event(
+                json!({"content":"Partial reply","tool_calls":[{"index":0,"id":"call_weather",
+                    "type":"function","function":{"name":"weather","arguments":"{\"city\":"}}]}),
+                None,
+            ),
+            chat_event(json!({}), Some(finish_reason)),
+            "data: [DONE]\n\n".into(),
+        ];
+        let (_, stored) = transformed_and_stored(frames, ResponsesRequest::default()).await;
+        assert_eq!(stored["status"], "failed", "{finish_reason}");
+        assert_eq!(stored["output"].as_array().unwrap().len(), 2);
+        assert_eq!(stored["output"][0]["type"], "message");
+        assert_eq!(
+            stored["output"][0]["status"], "in_progress",
+            "{finish_reason}"
+        );
+        assert_eq!(stored["output"][0]["content"][0]["text"], "Partial reply");
+        let item = &stored["output"][1];
+        assert_eq!(item["status"], "in_progress", "{finish_reason}");
+        assert_eq!(item["call_id"], "call_weather");
+        assert_eq!(item["arguments"], "{\"city\":");
+    }
+}
+
+#[tokio::test]
+async fn length_truncated_stored_tool_call_preserves_earlier_completed_calls() {
+    let frames = vec![
+        chat_event(
+            json!({"tool_calls":[
+                {"index":0,"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{}"}},
+                {"index":1,"id":"call_time","type":"function","function":{"name":"time","arguments":"{\"tz\":"}}
+            ]}),
+            None,
+        ),
+        chat_event(json!({}), Some("length")),
+        "data: [DONE]\n\n".into(),
+    ];
+    let (_, stored) = transformed_and_stored(frames, ResponsesRequest::default()).await;
+    assert_eq!(stored["status"], "incomplete");
+    assert_eq!(stored["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(stored["output"].as_array().unwrap().len(), 2);
+    assert_eq!(stored["output"][0]["status"], "completed");
+    assert_eq!(stored["output"][0]["arguments"], "{}");
+    assert_eq!(stored["output"][1]["status"], "incomplete");
+    assert_eq!(stored["output"][1]["call_id"], "call_time");
+    assert_eq!(stored["output"][1]["arguments"], "{\"tz\":");
+}
+
+#[tokio::test]
+async fn a_stored_streamed_turn_whose_call_was_cut_reads_incomplete() {
+    for finish_reason in [Some("abort"), Some("stop"), None] {
+        let frames = vec![
+            chat_event(
+                json!({"tool_calls":[{"index":0,"id":"call_time","type":"function",
+                    "function":{"name":"time","arguments":"{\"tz\":"}}]}),
+                None,
+            ),
+            chat_event(json!({}), finish_reason),
+            "data: [DONE]\n\n".into(),
+        ];
+        let (_, stored) = transformed_and_stored(frames, ResponsesRequest::default()).await;
+        assert_eq!(stored["status"], "incomplete", "{finish_reason:?}");
+        assert!(stored["incomplete_details"].is_null(), "{finish_reason:?}");
+        assert_eq!(
+            stored["output"][0]["status"], "incomplete",
+            "{finish_reason:?}"
+        );
+        assert_eq!(
+            stored["output"][0]["arguments"], "{\"tz\":",
+            "{finish_reason:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stored_streamed_turn_whose_custom_call_was_cut_reads_incomplete_and_keeps_its_item() {
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model", "input": "hi",
+        "tools": [{"type": "custom", "name": "emit_command"}]
+    }))
+    .unwrap();
+    for finish_reason in [Some("abort"), Some("stop"), None] {
+        let frames = vec![
+            chat_event(
+                json!({"tool_calls":[{"index":0,"id":"call_c","type":"function",
+                    "function":{"name":"emit_command","arguments":"{\"input\": \"pw"}}]}),
+                None,
+            ),
+            chat_event(json!({}), finish_reason),
+            "data: [DONE]\n\n".into(),
+        ];
+        let (_, stored) = transformed_and_stored(frames, request.clone()).await;
+        assert_eq!(stored["status"], "incomplete", "{finish_reason:?}");
+        assert!(stored["incomplete_details"].is_null(), "{finish_reason:?}");
+        assert_eq!(
+            stored["output"][0]["type"], "custom_tool_call",
+            "{finish_reason:?}"
+        );
+        assert_eq!(
+            stored["output"][0]["call_id"], "call_c",
+            "{finish_reason:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_terminal_retains_and_closes_partial_message_and_function() {
+    for finish in [None, Some("failed"), Some("error")] {
+        let mut frames = vec![chat_event(
+            json!({"content":"Partial answer","tool_calls":[{"index":0,"id":"call_test",
+                "type":"function","function":{"name":"lookup","arguments":"{\"city\":"}}]}),
+            None,
+        )];
+        match finish {
+            Some(finish) => frames.push(chat_event(json!({}), Some(finish))),
+            None => frames.push(
+                "data: {\"error\":{\"code\":\"internal_error\",\"message\":\"engine stopped\"}}\n\n"
+                    .into(),
+            ),
+        }
+        frames.push("data: [DONE]\n\n".into());
+        let (events, stored) = transformed_and_stored(frames, ResponsesRequest::default()).await;
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["type"], "response.failed", "{finish:?}");
+        assert_eq!(terminal["response"]["output"].as_array().unwrap().len(), 2);
+        assert_eq!(stored["status"], "failed", "{finish:?}");
+        assert_eq!(stored["error"], terminal["response"]["error"], "{finish:?}");
+        if finish.is_some() {
+            assert_eq!(stored["error"]["code"], "server_error");
+            assert!(stored["error"]["message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()));
+        } else {
+            assert_eq!(stored["error"]["code"], "internal_error");
+            assert_eq!(stored["error"]["message"], "engine stopped");
+        }
+        for kind in ["message", "function_call"] {
+            let output = terminal["response"]["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == kind)
+                .unwrap();
+            let saved = stored["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == kind)
+                .unwrap();
+            assert_eq!(output["status"], "in_progress", "{output}");
+            assert_eq!(saved["id"], output["id"]);
+            assert_eq!(saved["status"], output["status"]);
+            assert_eq!(saved["arguments"], output["arguments"]);
+            assert_eq!(saved["content"][0]["text"], output["content"][0]["text"]);
+            for event_type in ["response.output_item.added", "response.output_item.done"] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e["type"] == event_type && e["item"]["id"] == output["id"])
+                        .count(),
+                    1
+                );
+            }
+        }
+        for kind in [
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.function_call_arguments.done",
+        ] {
+            assert_eq!(
+                events.iter().filter(|e| e["type"] == kind).count(),
+                1,
+                "{events:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_stream_preserves_structured_upstream_errors() {
+    for (error, expected_code) in [
+        (
+            json!({"code":"overloaded","type":"server_error","message":"busy"}),
+            "overloaded",
+        ),
+        (
+            json!({"type":"internal_error","message":"busy"}),
+            "internal_error",
+        ),
+        (
+            json!({"code":null,"type":"internal_error","message":"busy"}),
+            "internal_error",
+        ),
+        (json!({"message":"busy"}), "server_error"),
+    ] {
+        let frame = format!("data: {}\n\n", json!({"error":error}));
+        let body = Body::from(frame);
+        let mut emitter =
+            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+        let (tx, _rx) = mpsc::channel(64);
+        let error = convert_and_accumulate_stream(body, &mut emitter, &tx, |_| false)
+            .await
+            .unwrap_err();
+        let wire = serde_json::to_value(error).unwrap();
+        assert_eq!(wire["code"], expected_code, "{wire}");
+        assert_eq!(wire["message"], "busy");
+    }
+}
+
+#[tokio::test]
+async fn mcp_converter_hides_server_calls_but_streams_interleaved_client_calls() {
+    let chunks: Vec<ChatCompletionStreamResponse> = [
+        (json!({"tool_calls":[{"index":0,"id":"call_server","type":"function"},
+            {"index":1,"id":"call_client","type":"function"}]}), None),
+        (json!({"tool_calls":[{"index":0,"function":{"name":"server_tool","arguments":"{\"q\":"}},
+            {"index":1,"function":{"name":"client_tool","arguments":"{\"q\":"}}]}), None),
+        (json!({"tool_calls":[{"index":1,"function":{"arguments":"1}"}},
+            {"index":0,"function":{"arguments":"2}"}}]}), None),
+        (json!({}), Some("tool_calls")),
+    ].into_iter().map(|(delta, finish)| serde_json::from_value(json!({
+        "id":"chat_test","object":"chat.completion.chunk","created":0,"model":"test-model",
+        "choices":[{"index":0,"delta":delta,"finish_reason":finish}],
+    })).unwrap()).collect();
+    let frames = chunks.into_iter().map(|chunk| {
+        Ok::<_, std::convert::Infallible>(format!(
+            "data: {}\n\n",
+            serde_json::to_string(&chunk).unwrap()
+        ))
+    });
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, mut rx) = mpsc::channel(64);
+    let response = convert_and_accumulate_stream(
+        Body::from_stream(futures_util::stream::iter(frames)),
+        &mut emitter,
+        &tx,
+        |name| name == "server_tool",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.choices[0]
+            .message
+            .tool_calls
+            .as_ref()
+            .unwrap()
+            .len(),
+        2
+    );
+    emitter.emit_terminal(None, None, &tx).await.unwrap();
+    drop(tx);
+    let mut events: Vec<Value> = Vec::new();
+    while let Some(Ok(bytes)) = rx.recv().await {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        events.push(
+            serde_json::from_str(
+                text.lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    let output = events.last().unwrap()["response"]["output"]
+        .as_array()
+        .unwrap();
+    assert_eq!(output.len(), 1, "{events:?}");
+    assert_eq!(output[0]["call_id"], "call_client");
+    assert_eq!(output[0]["name"], "client_tool");
+    assert_eq!(output[0]["arguments"], "{\"q\":1}");
+    for kind in [
+        "response.output_item.added",
+        "response.output_item.done",
+        "response.function_call_arguments.done",
+    ] {
+        assert_eq!(events.iter().filter(|e| e["type"] == kind).count(), 1);
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "response.function_call_arguments.delta")
+            .map(|e| e["delta"].as_str().unwrap())
+            .collect::<String>(),
+        "{\"q\":1}"
+    );
+    assert!(!events.iter().any(|e| e["item"]["name"] == "server_tool"));
+}
+
+#[tokio::test]
+async fn mcp_transport_error_keeps_stream_error_code() {
+    let body = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+        std::io::Error::other("connection reset"),
+    )]));
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, _rx) = mpsc::channel(64);
+    let error = convert_and_accumulate_stream(body, &mut emitter, &tx, |_| false)
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], "stream_error");
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("connection reset"));
+}
+
+#[tokio::test]
+async fn a_stored_stream_whose_client_leaves_is_recorded_as_cancelled() {
+    for store in [true, false] {
+        let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let body = Body::from_stream(ReceiverStream::new(body_rx));
+        let storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+        let (tx, mut rx) = mpsc::channel(64);
+        let transform = process_and_transform_sse_stream(
+            body,
+            Arc::new(ResponsesRequest {
+                store: Some(store),
+                ..Default::default()
+            }),
+            None,
+            None,
+            storage.clone(),
+            Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+            Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+            None,
+            None,
+            tx,
+        );
+        let client = async move {
+            body_tx
+                .send(Ok(Bytes::from(chat_event(
+                    json!({"content":"Hello"}),
+                    None,
+                ))))
+                .await
+                .unwrap();
+            let mut id = None;
+            'read: while let Some(Ok(bytes)) = rx.recv().await {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                for data in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                    let event: Value = serde_json::from_str(data).unwrap();
+                    if event["type"] == "response.created" {
+                        id = event["response"]["id"].as_str().map(str::to_string);
+                    }
+                    if event["type"] == "response.output_text.delta" {
+                        break 'read;
+                    }
+                }
+            }
+            drop(rx);
+            (id.expect("response.created names the id"), body_tx)
+        };
+        // The joined futures are large; boxed, they stay off the test's stack.
+        let (outcome, (id, body_tx)) = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async { tokio::join!(transform, client) },
+        ))
+        .await
+        .expect("the body never ends; the client's leaving ends the read");
+        assert_eq!(outcome.unwrap_err(), "Client disconnected");
+        assert!(
+            body_tx.is_closed(),
+            "the chat body is dropped with the read"
+        );
+        let record = storage
+            .get_response(&smg_data_connector::ResponseId::from(id.as_str()))
+            .await
+            .unwrap();
+        if !store {
+            assert!(record.is_none(), "an unstored response records nothing");
+            continue;
+        }
+        let stored = record.expect("the stored stream's record").raw_response;
+        assert_eq!(stored["status"], "cancelled", "{stored}");
+        assert!(stored["error"].is_null(), "{stored}");
+        assert!(stored["incomplete_details"].is_null(), "{stored}");
+        assert_eq!(stored["output"][0]["type"], "message", "{stored}");
+        assert_eq!(stored["output"][0]["status"], "in_progress", "{stored}");
+        assert_eq!(stored["output"][0]["content"][0]["text"], "Hello");
+        assert!(
+            stored["output"][0]["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("msg_")),
+            "{stored}"
+        );
+    }
+}
+
+async fn read_until<E>(rx: &mut mpsc::Receiver<Result<Bytes, E>>, event_type: &str) -> String {
+    let mut id = None;
+    'read: while let Some(Ok(bytes)) = rx.recv().await {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for data in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            let event: Value = serde_json::from_str(data).unwrap();
+            if event["type"] == "response.created" {
+                id = event["response"]["id"].as_str().map(str::to_string);
+            }
+            if event["type"] == event_type {
+                break 'read;
+            }
+        }
+    }
+    id.expect("response.created names the id")
+}
+
+async fn stored_record(storage: &smg_data_connector::MemoryResponseStorage, id: &str) -> Value {
+    storage
+        .get_response(&smg_data_connector::ResponseId::from(id))
+        .await
+        .unwrap()
+        .expect("the stored stream's record")
+        .raw_response
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_during_the_closing_events_keeps_the_streamed_message() {
+    let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let body = Body::from_stream(ReceiverStream::new(body_rx));
+    let storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    // One slot, so the client's leaving meets a closing event's send, not the parked body read.
+    let (tx, mut rx) = mpsc::channel(1);
+    let transform = process_and_transform_sse_stream(
+        body,
+        Arc::new(ResponsesRequest {
+            store: Some(true),
+            ..Default::default()
+        }),
+        None,
+        None,
+        storage.clone(),
+        Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+        None,
+        None,
+        tx,
+    );
+    let client = async move {
+        for frame in [
+            chat_event(json!({"content":"Hello"}), None),
+            chat_event(json!({}), Some("stop")),
+        ] {
+            body_tx.send(Ok(Bytes::from(frame))).await.unwrap();
+        }
+        let id = read_until(&mut rx, "response.output_text.delta").await;
+        drop(rx);
+        (id, body_tx)
+    };
+    let (outcome, (id, _body_tx)) = Box::pin(tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        async { tokio::join!(transform, client) },
+    ))
+    .await
+    .expect("the client's leaving ends the read");
+    assert_eq!(outcome.unwrap_err(), "Client disconnected");
+    let stored = stored_record(&storage, &id).await;
+    assert_eq!(stored["status"], "completed", "{stored}");
+    assert_eq!(stored["output"][0]["type"], "message", "{stored}");
+    assert_eq!(stored["output"][0]["status"], "completed", "{stored}");
+    assert_eq!(
+        stored["output"][0]["content"][0]["text"], "Hello",
+        "{stored}"
+    );
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_after_the_finish_keeps_the_finish() {
+    let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let body = Body::from_stream(ReceiverStream::new(body_rx));
+    let storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let (tx, mut rx) = mpsc::channel(64);
+    let transform = process_and_transform_sse_stream(
+        body,
+        Arc::new(ResponsesRequest {
+            store: Some(true),
+            ..Default::default()
+        }),
+        None,
+        None,
+        storage.clone(),
+        Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+        None,
+        None,
+        tx,
+    );
+    let client = async move {
+        for frame in [
+            chat_event(json!({"content":"Hello"}), None),
+            chat_event(json!({}), Some("length")),
+        ] {
+            body_tx.send(Ok(Bytes::from(frame))).await.unwrap();
+        }
+        let id = read_until(&mut rx, "response.output_item.done").await;
+        drop(rx);
+        (id, body_tx)
+    };
+    let (outcome, (id, _body_tx)) = Box::pin(tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        async { tokio::join!(transform, client) },
+    ))
+    .await
+    .expect("the client's leaving ends the read");
+    assert_eq!(outcome.unwrap_err(), "Client disconnected");
+    let stored = stored_record(&storage, &id).await;
+    assert_eq!(stored["status"], "incomplete", "{stored}");
+    assert_eq!(
+        stored["incomplete_details"]["reason"], "max_output_tokens",
+        "{stored}"
+    );
+    assert_eq!(
+        stored["output"][0]["content"][0]["text"], "Hello",
+        "{stored}"
+    );
+    assert_ne!(stored["output"][0]["status"], "in_progress", "{stored}");
+}
+
+#[tokio::test]
+async fn a_cancelled_record_closes_the_open_reasoning_and_call_items_in_progress() {
+    for (delta, leave_at, item_type) in [
+        (
+            json!({"reasoning_content":"think"}),
+            "response.reasoning_text.delta",
+            "reasoning",
+        ),
+        (
+            json!({"tool_calls":[{"index":0,"id":"call_open","type":"function",
+                "function":{"name":"lookup","arguments":"{\"q\":"}}]}),
+            "response.function_call_arguments.delta",
+            "function_call",
+        ),
+    ] {
+        let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let body = Body::from_stream(ReceiverStream::new(body_rx));
+        let storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+        let (tx, mut rx) = mpsc::channel(64);
+        let transform = process_and_transform_sse_stream(
+            body,
+            Arc::new(ResponsesRequest {
+                store: Some(true),
+                ..Default::default()
+            }),
+            None,
+            None,
+            storage.clone(),
+            Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+            Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+            None,
+            None,
+            tx,
+        );
+        let client = async move {
+            body_tx
+                .send(Ok(Bytes::from(chat_event(delta, None))))
+                .await
+                .unwrap();
+            let id = read_until(&mut rx, leave_at).await;
+            drop(rx);
+            (id, body_tx)
+        };
+        let (outcome, (id, _body_tx)) = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async { tokio::join!(transform, client) },
+        ))
+        .await
+        .expect("the client's leaving ends the read");
+        assert_eq!(outcome.unwrap_err(), "Client disconnected");
+        let stored = stored_record(&storage, &id).await;
+        assert_eq!(stored["status"], "cancelled", "{item_type}: {stored}");
+        assert_eq!(stored["output"][0]["type"], item_type, "{stored}");
+        assert_eq!(stored["output"][0]["status"], "in_progress", "{stored}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_while_the_chat_body_is_stalled_ends_the_read_at_once() {
+    let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let body = Body::from_stream(ReceiverStream::new(body_rx));
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, rx) = mpsc::channel(64);
+    let read = convert_and_accumulate_stream(body, &mut emitter, &tx, |_| false);
+    let leave = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(rx);
+    };
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(read, leave)
+    })
+    .await
+    .expect("the body never yields; the client's leaving ends the read");
+    let error = outcome.unwrap_err();
+    assert_eq!(error["code"], "stream_error");
+    assert_eq!(error["message"], "Client disconnected");
+    assert!(
+        body_tx.is_closed(),
+        "the chat body is dropped with the read"
+    );
+}
+
+#[test]
+fn the_wait_a_parked_read_registered_wakes_the_reader_after_that_read() {
+    use std::{
+        cell::Cell,
+        future::Future,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct Wakes(AtomicUsize);
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+
+    let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let body = Body::from_stream(ReceiverStream::new(body_rx));
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, rx) = mpsc::channel(64);
+    let rx = Cell::new(Some(rx));
+    let mut read = std::pin::pin!(convert_and_accumulate_stream(
+        body,
+        &mut emitter,
+        &tx,
+        |_| {
+            drop(rx.take());
+            true
+        }
+    ));
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    let call = json!({"tool_calls":[{"index":0,"id":"call_server","type":"function",
+        "function":{"name":"server_tool","arguments":""}}]});
+    body_tx
+        .try_send(Ok(Bytes::from_static(b": keep-alive\n\n")))
+        .unwrap();
+    body_tx
+        .try_send(Ok(Bytes::from(chat_event(call, None))))
+        .unwrap();
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "the frames' one wake");
+    let Poll::Ready(Err(error)) = read.as_mut().poll(&mut cx) else {
+        panic!("the read ends at the first read after the client left");
+    };
+    assert_eq!(error["message"], "Client disconnected");
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        2,
+        "the client's leaving wakes the reader through the kept wait"
+    );
+}
+
+#[test]
+fn the_chat_sse_reader_sorts_a_frames_events() {
+    let frame = concat!(
+        ": keep-alive\n\n",
+        "data: {\"id\":\"chat_test\",\"object\":\"chat.completion.chunk\",\"created\":0,\
+             \"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\
+             \"finish_reason\":null}]}\n\n",
+        "data: {\"unexpected\":true}\n\n",
+        "data: {\"error\":{\"type\":\"internal_error\",\"message\":\"engine unavailable\"}}\n\n",
+        "data: {\"error\":{\"code\":\"rate_limited\"}}\n\n",
+        "data: [DONE]\n\n",
+        "data: {\"after\":\"done\"}\n\n",
+    );
+    let read: Vec<String> = chat_sse_events::<ChatCompletionStreamResponse>(frame)
+        .map(|event| match event {
+            ChatSseEvent::Chunk(chunk) => format!(
+                "chunk:{}",
+                chunk.choices[0].delta.content.as_deref().unwrap_or("")
+            ),
+            ChatSseEvent::UpstreamError(error) => format!("error:{error}"),
+            ChatSseEvent::Done => "done".to_string(),
+            ChatSseEvent::Other(event) => format!("other:{event}"),
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "chunk:hi",
+            "other:data: {\"unexpected\":true}",
+            "error:{\"code\":\"internal_error\",\"message\":\"engine unavailable\"}",
+            "error:{\"code\":\"rate_limited\",\"message\":\"Upstream generation failed\"}",
+            "done",
+            "other:data: {\"after\":\"done\"}",
+        ]
+    );
+}
+
+fn chunk_reads<'a, C: Deserialize<'a> + ChatChunkParts>(
+    body: &'a str,
+    usage: impl Fn(&C) -> Option<&Usage>,
+) -> Vec<String> {
+    chat_sse_events::<C>(body)
+        .map(|event| match event {
+            ChatSseEvent::Chunk(chunk) => {
+                let calls: Vec<_> = (0..)
+                    .map_while(|at| chunk.tool_call(at))
+                    .map(|call| (call.index, call.id, call.name, call.arguments))
+                    .collect();
+                format!(
+                    "chunk: {:?} {:?} {calls:?} {:?} {:?}",
+                    chunk.reasoning(),
+                    chunk.content(),
+                    chunk.finish_reason(),
+                    usage(&chunk).map(|usage| json!(usage))
+                )
+            }
+            ChatSseEvent::UpstreamError(error) => format!("error: {error}"),
+            ChatSseEvent::Done => "done".to_string(),
+            ChatSseEvent::Other(event) => format!("other: {event}"),
+        })
+        .collect()
+}
+
+#[test]
+fn the_borrowed_chunk_view_reads_what_the_owned_chunk_reads() {
+    let body = [
+        ": keep-alive\n\n".to_string(),
+        chat_event(json!({"role": "assistant", "content": ""}), None),
+        chat_event(json!({"reasoning_content": "th\u{e9} \"why\"\n"}), None),
+        chat_event(json!({"content": "Hello"}), None),
+        chat_event(json!({"content": " \"quoted\"\n\ttab \u{1F600}"}), None),
+        "data: {\"id\":\"chat_test\",\"object\":\"chat.completion.chunk\",\"created\":0,\
+             \"model\":\"test-model\",\"choices\":[\
+             {\"index\":0,\"delta\":{\"content\":\"first\"},\"finish_reason\":null},\
+             {\"index\":1,\"delta\":{\"content\":\"second\"},\"logprobs\":null,\
+             \"finish_reason\":null}]}\n\n"
+            .to_string(),
+        chat_event(
+            json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":"}}]}),
+            None,
+        ),
+        chat_event(
+            json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"Paris\"}"}},
+                {"index": 1, "id": "call_2", "function": {"name": "get_time"}}]}),
+            None,
+        ),
+        "data: {\"unexpected\":true}\n\n".to_string(),
+        chat_event(json!({}), Some("tool_calls")),
+        "data: {\"id\":\"chat_test\",\"object\":\"chat.completion.chunk\",\"created\":0,\
+             \"model\":\"test-model\",\"choices\":[],\
+             \"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5,\"total_tokens\":8}}\n\n"
+            .to_string(),
+        "data: {\"error\":{\"type\":\"internal_error\",\"message\":\"engine unavailable\"}}\n\n"
+            .to_string(),
+        "data: [DONE]\n\n".to_string(),
+        "data: {\"after\":\"done\"}\n\n".to_string(),
+    ]
+    .concat();
+    let owned = chunk_reads::<ChatCompletionStreamResponse>(&body, |chunk| chunk.usage.as_ref());
+    let view = chunk_reads::<ChatChunkView<'_>>(&body, |chunk| chunk.usage.as_ref());
+    assert_eq!(view, owned);
+    assert_eq!(owned.len(), 13);
+    let chunks = owned.iter().filter(|read| read.starts_with("chunk: "));
+    assert_eq!(chunks.count(), 9);
+    assert!(owned[4].contains("first") && !owned[4].contains("second"));
+    assert_eq!(owned[7], "other: data: {\"unexpected\":true}");
+    assert_eq!(
+        owned[10],
+        "error: {\"code\":\"internal_error\",\"message\":\"engine unavailable\"}"
+    );
+    assert_eq!(owned[11], "done");
+    assert_eq!(owned[12], "other: data: {\"after\":\"done\"}");
+
+    let read = |event: &str| -> bool {
+        let data = event.trim().strip_prefix("data: ").unwrap();
+        let view: ChatChunkView<'_> = serde_json::from_str(data).unwrap();
+        let content = view
+            .choices
+            .0
+            .as_ref()
+            .and_then(|choice| choice.delta.content.as_ref());
+        matches!(content, Some(JsonText(Cow::Borrowed(_))))
+    };
+    assert!(read(&chat_event(json!({"content": "Hello"}), None)));
+    assert!(!read(&chat_event(json!({"content": "a\"b"}), None)));
+}
+
+fn chat_event(delta: Value, finish_reason: Option<&str>) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({
+            "id":"chat_test","object":"chat.completion.chunk","created":0,"model":"test-model",
+            "choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]
+        })
+    )
+}
+
+#[tokio::test]
+async fn drained_frame_feeds_every_chat_chunk_to_the_responses_stream() {
+    let frames = vec![
+        [
+            chat_event(json!({"role":"assistant","content":""}), None),
+            chat_event(json!({"content":"Hel"}), None),
+            chat_event(json!({"content":"lo"}), None),
+        ]
+        .concat(),
+        [
+            chat_event(json!({}), Some("stop")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat(),
+    ];
+    let mut rx = transformed_chat_stream(frames).await;
+    let mut events: Vec<Value> = Vec::new();
+    while let Some(Ok(bytes)) = rx.recv().await {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for data in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            events.push(serde_json::from_str(data).unwrap_or(Value::String(data.to_string())));
+        }
+    }
+    assert!(
+        events.iter().all(|e| e["sequence_number"].is_u64()),
+        "a chat frame reached the client unconverted: {events:?}"
+    );
+    let text: String = events
+        .iter()
+        .filter(|e| e["type"] == "response.output_text.delta")
+        .map(|e| e["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(text, "Hello");
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(
+        terminal["response"]["output"][0]["content"][0]["text"],
+        "Hello"
+    );
+}
+
+#[tokio::test]
+async fn drained_frame_feeds_every_chat_chunk_to_the_mcp_converter() {
+    let frame = [
+        chat_event(
+            json!({"tool_calls":[{"index":0,"id":"call_server","type":"function",
+                "function":{"name":"server_tool","arguments":""}}]}),
+            None,
+        ),
+        chat_event(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":1}"}}]}),
+            None,
+        ),
+        chat_event(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, _rx) = mpsc::channel(64);
+    let response = convert_and_accumulate_stream(Body::from(frame), &mut emitter, &tx, |name| {
+        name == "server_tool"
+    })
+    .await
+    .unwrap();
+    let choice = &response.choices[0];
+    assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
+    let calls = choice
+        .message
+        .tool_calls
+        .as_ref()
+        .expect("the server call of the frame is accumulated");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "call_server");
+    assert_eq!(calls[0].function.name, "server_tool");
+    assert_eq!(calls[0].function.arguments.as_deref(), Some("{\"q\":1}"));
+}
+
+#[tokio::test]
+async fn drained_frame_error_fails_the_mcp_stream() {
+    let frame = [
+        chat_event(json!({"role":"assistant","content":"Part"}), None),
+        "data: {\"error\":{\"message\":\"engine unavailable\",\"type\":\"internal_error\"}}\n\n"
+            .to_string(),
+    ]
+    .concat();
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, _rx) = mpsc::channel(64);
+    let error = convert_and_accumulate_stream(Body::from(frame), &mut emitter, &tx, |_| false)
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], "internal_error");
+    assert_eq!(error["message"], "engine unavailable");
+}
+
+#[tokio::test]
+async fn a_body_read_error_fails_the_responses_stream_and_its_record() {
+    let frames: Vec<Result<String, std::io::Error>> = vec![
+        Ok(chat_event(
+            json!({"role":"assistant","content":"Part"}),
+            None,
+        )),
+        Err(std::io::Error::other("the engine reset the connection")),
+    ];
+    let body = Body::from_stream(futures_util::stream::iter(frames));
+    let response_storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let (tx, mut rx) = mpsc::channel(64);
+    process_and_transform_sse_stream(
+        body,
+        Arc::new(ResponsesRequest {
+            store: Some(true),
+            ..Default::default()
+        }),
+        None,
+        None,
+        response_storage.clone(),
+        Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+        None,
+        None,
+        tx,
+    )
+    .await
+    .unwrap();
+    let mut events: Vec<Value> = Vec::new();
+    while let Some(Ok(bytes)) = rx.recv().await {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for data in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            events.push(serde_json::from_str(data).unwrap());
+        }
+    }
+    let text: String = events
+        .iter()
+        .filter(|e| e["type"] == "response.output_text.delta")
+        .map(|e| e["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(text, "Part", "the text before the cut reaches the client");
+    let terminal = events.last().expect("a terminal event");
+    assert_eq!(terminal["type"], "response.failed", "{terminal}");
+    assert_eq!(terminal["response"]["status"], "failed");
+    assert_eq!(terminal["response"]["error"]["code"], "stream_error");
+    let message = terminal["response"]["error"]["message"]
+        .as_str()
+        .expect("the error's message");
+    assert!(
+        message.starts_with("Stream read error: ")
+            && message.contains("the engine reset the connection"),
+        "{message}"
+    );
+    assert!(!events.iter().any(|e| e["type"] == "response.completed"));
+    let id = terminal["response"]["id"]
+        .as_str()
+        .expect("the response id");
+    let stored = response_storage
+        .get_response(&smg_data_connector::ResponseId::from(id))
+        .await
+        .unwrap()
+        .expect("the failed response is stored");
+    assert_eq!(stored.raw_response["status"], "failed");
+    assert_eq!(
+        stored.raw_response["error"], terminal["response"]["error"],
+        "the record carries the error the client saw"
+    );
+}
+
+#[test]
+fn the_events_of_a_frame_are_split_at_the_blank_line_as_before() {
+    let frame = "data: {\"a\":1}\n\ndata: {\"b\":2}\n\n\n\n: keep-alive\n\ndata: [DONE]\n\n";
+    let events: Vec<&str> = sse_events(frame).collect();
+    let split: Vec<&str> = frame
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|event| !event.is_empty())
+        .collect();
+    assert_eq!(events, split);
+    assert_eq!(
+        events,
+        [
+            "data: {\"a\":1}",
+            "data: {\"b\":2}",
+            ": keep-alive",
+            "data: [DONE]"
+        ]
+    );
+    assert_eq!(sse_events("").count(), 0);
+    assert_eq!(sse_events("\n\n").count(), 0);
+    assert_eq!(sse_events("data: x").collect::<Vec<_>>(), ["data: x"]);
+}
+
+#[test]
+fn a_frame_of_valid_bytes_is_borrowed_and_an_invalid_one_is_replaced() {
+    let valid = b"data: {\"id\":\"chatcmpl-1\"}\n\n";
+    let frame = frame_text(valid);
+    assert!(matches!(frame, Cow::Borrowed(_)));
+    assert_eq!(frame.as_ref(), std::str::from_utf8(valid).unwrap());
+
+    let invalid = b"data: \xff\n\n";
+    let frame = frame_text(invalid);
+    assert!(matches!(frame, Cow::Owned(_)));
+    assert_eq!(frame.as_ref(), "data: \u{FFFD}\n\n");
+}
+
+/// The figure is for a test build on x86_64 Linux, and the case runs nowhere else.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn a_streams_future_stays_within_its_measured_size() {
+    let (tx, _rx) = mpsc::channel(1);
+    let request = Arc::new(ResponsesRequest::default());
+    let responses = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let conversations = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+    let items = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+    let departure = record_departure(
+        ResponseStreamEventEmitter::new("resp_1".to_string(), request.model.clone(), 0),
+        None,
+        &request,
+        responses.clone(),
+        conversations.clone(),
+        items.clone(),
+        None,
+        None,
+        &tx,
+    );
+    let stream = process_and_transform_sse_stream(
+        Body::empty(),
+        request.clone(),
+        None,
+        None,
+        responses,
+        conversations,
+        items,
+        None,
+        None,
+        tx.clone(),
+    );
+    // Pinned at 6,832 B in a test build; awaited in place, the departure's future (5,504 B) would
+    // fit in the room of the stream's other states, so the size does not show its box.
+    let held = size_of_val(&stream);
+    let departure = size_of_val(&departure);
+    assert!(
+        held <= 6832,
+        "a stream's future is {held} B, over its 6832 B; its departure's future is {departure} B"
+    );
+}
+
+fn tool_turn_frame() -> String {
+    [
+        chat_event(json!({"role":"assistant","reasoning_content":"why "}), None),
+        chat_event(json!({"reasoning_content":"so"}), None),
+        chat_event(json!({"content":"Looking"}), None),
+        chat_event(json!({"content":" up"}), None),
+        chat_event(
+            json!({"tool_calls":[{"index":0,"id":"call_server","type":"function",
+                "function":{"name":"server_tool","arguments":"{\"q\":"}}]}),
+            None,
+        ),
+        chat_event(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}),
+            None,
+        ),
+        chat_event(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat()
+}
+
+#[tokio::test]
+async fn a_streamed_tool_turn_reaches_the_client_whole_and_its_answer_keeps_no_text() {
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, mut rx) = mpsc::channel(64);
+    let answer =
+        convert_and_accumulate_stream(Body::from(tool_turn_frame()), &mut emitter, &tx, |name| {
+            name == "server_tool"
+        })
+        .await
+        .unwrap();
+    emitter.emit_terminal(None, None, &tx).await.unwrap();
+    drop(tx);
+    let events = drained_events(&mut rx).await;
+    let deltas: String = events
+        .iter()
+        .filter(|e| e["type"].as_str().is_some_and(|t| t.ends_with(".delta")))
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    assert_eq!(deltas, "why soLooking up");
+    let output = &events.last().unwrap()["response"]["output"];
+    let kinds: Vec<&str> = output
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["reasoning", "message"], "{output}");
+    let stored = output.to_string();
+    assert!(
+        stored.contains("\"why so\"") && stored.contains("\"Looking up\""),
+        "{stored}"
+    );
+
+    let message = &answer.choices[0].message;
+    assert_eq!(message.reasoning_content.as_deref(), Some("why so"));
+    let calls = message.tool_calls.as_deref().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "call_server");
+    assert_eq!(calls[0].function.name, "server_tool");
+    assert_eq!(calls[0].function.arguments.as_deref(), Some("{\"q\":1}"));
+    assert_eq!(message.content, None, "the emitter alone holds the text");
+}
+
+#[tokio::test]
+async fn the_next_request_carries_the_thought_and_the_call_of_a_streamed_turn() {
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, _rx) = mpsc::channel(64);
+    let mut answer =
+        convert_and_accumulate_stream(Body::from(tool_turn_frame()), &mut emitter, &tx, |name| {
+            name == "server_tool"
+        })
+        .await
+        .unwrap();
+    let mut state = ToolLoopState::default();
+    let thought = answer
+        .choices
+        .first_mut()
+        .and_then(|choice| choice.message.reasoning_content.take());
+    state.keep_turn_thought(thought, || Some("reasoning_content"));
+    let call = take_all_tool_calls_from_chat(answer).remove(0);
+    state.record_call(
+        None,
+        call.call_id,
+        call.name,
+        call.arguments,
+        "found".to_string(),
+        openai_protocol::responses::ResponseOutputItem::new_function_tool_call(
+            "fc_server".to_string(),
+            "call_server".to_string(),
+            "server_tool".to_string(),
+            "{\"q\":1}".to_string(),
+            None,
+            "completed".to_string(),
+        ),
+    );
+    let carry = serde_json::to_value(&state.calls_to_carry).unwrap();
+    assert_eq!(carry[0]["type"], "reasoning", "{carry}");
+    assert!(carry[0].to_string().contains("\"why so\""), "{carry}");
+    assert_eq!(carry[1]["type"], "function_call", "{carry}");
+    assert_eq!(carry[1]["call_id"], "call_server");
+    assert_eq!(carry[1]["name"], "server_tool");
+    assert_eq!(carry[1]["arguments"], "{\"q\":1}");
+    assert_eq!(carry.as_array().unwrap().len(), 2, "{carry}");
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[tokio::test]
+async fn a_stored_streamed_turn_gives_its_text_to_the_record_not_a_copy() {
+    const ID: &str = "resp_stored_turn";
+
+    // Counts bytes this thread allocated while a turn ran, via the allocator's thread counter;
+    // frees do not subtract.
+    async fn allocated_by_turn(
+        frames: Vec<String>,
+        store: bool,
+    ) -> (u64, Arc<smg_data_connector::MemoryResponseStorage>) {
+        let counter = tikv_jemalloc_ctl::thread::allocatedp::read().expect("thread.allocatedp");
+        let body = Body::from_stream(futures_util::stream::iter(
+            frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+        ));
+        let responses = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+        let conversations = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+        let items = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+        let request = Arc::new(ResponsesRequest {
+            store: Some(store),
+            ..Default::default()
+        });
+        let id = Some(ID.to_string());
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+        let before = counter.get();
+        let drain = async move { while rx.recv().await.is_some() {} };
+        let run = process_and_transform_sse_stream(
+            body,
+            request,
+            None,
+            id,
+            responses.clone(),
+            conversations,
+            items,
+            None,
+            None,
+            tx,
+        );
+        let (result, ()) = tokio::join!(run, drain);
+        let allocated = counter.get() - before;
+        result.expect("the turn streams to its end");
+        (allocated, responses)
+    }
+
+    let delta = format!("{} ", "x".repeat(63));
+    let mut events: Vec<String> = (0..2000)
+        .map(|_| chat_event(json!({ "content": delta }), None))
+        .collect();
+    events.push(chat_event(json!({}), Some("stop")));
+    events.push("data: [DONE]\n\n".to_string());
+    let frames: Vec<String> = events.chunks(50).map(|chunk| chunk.concat()).collect();
+    let text = 2000 * delta.len() as u64;
+
+    // Warm-up turns of each kind run first so what a process builds once counts on neither side.
+    allocated_by_turn(frames.clone(), true).await;
+    allocated_by_turn(frames.clone(), false).await;
+    let (stored, storage) = allocated_by_turn(frames.clone(), true).await;
+    let (unstored, _) = allocated_by_turn(frames, false).await;
+
+    let record = stored_record(&storage, ID).await;
+    assert!(
+        record["output"][0]["content"][0]["text"] == delta.repeat(2000),
+        "the record does not read the 2,000 deltas as its message text"
+    );
+    let cost = stored.saturating_sub(unstored);
+    assert!(
+        cost < 2 * text,
+        "storing the turn allocated {cost} B above the unstored turn; its text is {text} B"
+    );
+}
+
+struct TurnOneToolCallTokenizer {
+    base: llm_tokenizer::MockTokenizer,
+    fired: AtomicBool,
+    on_first_decode: Box<dyn Fn() + Send + Sync>,
+}
+
+impl llm_tokenizer::traits::Encoder for TurnOneToolCallTokenizer {
+    fn encode(
+        &self,
+        text: &str,
+        add_special: bool,
+    ) -> anyhow::Result<llm_tokenizer::traits::Encoding> {
+        self.base.encode(text, add_special)
+    }
+
+    fn encode_batch(
+        &self,
+        texts: &[&str],
+        add_special: bool,
+    ) -> anyhow::Result<Vec<llm_tokenizer::traits::Encoding>> {
+        self.base.encode_batch(texts, add_special)
+    }
+}
+
+impl llm_tokenizer::traits::Decoder for TurnOneToolCallTokenizer {
+    fn decode(&self, ids: &[u32], _skip_special: bool) -> anyhow::Result<String> {
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            (self.on_first_decode)();
+        }
+        Ok(r#"<tool_call>{"name":"echo","arguments":{}}</tool_call>"#.to_string())
+    }
+}
+
+impl llm_tokenizer::traits::Tokenizer for TurnOneToolCallTokenizer {
+    fn vocab_size(&self) -> usize {
+        self.base.vocab_size()
+    }
+
+    fn get_special_tokens(&self) -> &llm_tokenizer::traits::SpecialTokens {
+        self.base.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.base.token_to_id(token)
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        self.base.id_to_token(id)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn apply_chat_template(
+        &self,
+        messages: &[Value],
+        params: llm_tokenizer::chat_template::ChatTemplateParams,
+    ) -> anyhow::Result<String> {
+        self.base.apply_chat_template(messages, params)
+    }
+}
+
+async fn run_two_turn_streaming_mcp_loop(
+    model: &str,
+    break_turn_two: impl FnOnce(
+        Arc<WorkerRegistry>,
+        smg_worker::registry::WorkerId,
+        Arc<llm_tokenizer::TokenizerRegistry>,
+    ) -> Box<dyn Fn() + Send + Sync>,
+) -> (http::StatusCode, String) {
+    use std::time::Duration;
+
+    use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
+    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use smg_mcp::{McpConfig, McpOrchestrator, Tool};
+    use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
+
+    use crate::{
+        config::PolicyConfig,
+        middleware::TenantRequestMeta,
+        policies::PolicyRegistry,
+        routers::grpc::{
+            backend_client::BasicWorkerBuilder,
+            common::responses::BackgroundResponses,
+            context::SharedComponents,
+            mode::Mode,
+            pipeline::{Endpoint, PipelineDeps, RequestPipeline},
+            regular::symphony::template::Templates,
+            utils::ParserResolver,
+        },
+        tenant::TenantKey,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock worker");
+    let port = listener.local_addr().expect("mock worker address").port();
+    let mock_cfg = Arc::new(mock_worker::config::Config {
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_wire: mock_worker::config::SchedulerWire::TokenSpeed,
+        model_id: model.to_string(),
+        tokenizer_path: model.to_string(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 1,
+        realistic: false,
+        ..mock_worker::config::Config::default()
+    });
+    mock_worker::overrides::fresh_for_port(port);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded test fixture; server task is explicitly aborted"
+    )]
+    let server = tokio::spawn(mock_worker::grpc::serve_with_listener(mock_cfg, listener));
+    let url = format!("http://127.0.0.1:{port}");
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(model))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let worker_id = worker_registry
+        .register(worker)
+        .expect("register test worker");
+
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    let on_first_decode = break_turn_two(
+        Arc::clone(&worker_registry),
+        worker_id,
+        Arc::clone(&tokenizer_registry),
+    );
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(TurnOneToolCallTokenizer {
+        base: MockTokenizer::new(),
+        fired: AtomicBool::new(false),
+        on_first_decode,
+    });
+    tokenizer_registry
+        .load("tok", model, "test", || async move { Ok(tokenizer) })
+        .await
+        .expect("load test tokenizer");
+
+    let deps = PipelineDeps::new(
+        Arc::clone(&worker_registry),
+        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = Arc::new(
+        RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).expect("chat pipeline"),
+    );
+    let components = Arc::new(SharedComponents {
+        templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+        tokenizer_registry,
+        worker_registry: Arc::clone(&worker_registry),
+        parser_resolver: ParserResolver::with_flags(
+            worker_registry,
+            Some("qwen3".to_string()),
+            None,
+        ),
+        multimodal: None,
+        tokenizer_autoload: false,
+        tokenizer_load_failures: Arc::default(),
+    });
+
+    let mcp_orchestrator = Arc::new(
+        McpOrchestrator::new(McpConfig::default())
+            .await
+            .expect("mcp orchestrator"),
+    );
+    mcp_orchestrator.tool_inventory().insert_tool(
+        "echo".to_string(),
+        "test-mcp".to_string(),
+        Tool::new(
+            Cow::Borrowed("echo"),
+            Cow::Borrowed("test tool"),
+            Arc::new(serde_json::Map::new()),
+        ),
+    );
+
+    let ctx = ResponsesContext::new(
+        pipeline,
+        components,
+        Arc::new(smg_data_connector::MemoryResponseStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+        mcp_orchestrator,
+        FormatRegistry::new(),
+        None,
+        Arc::new(BackgroundResponses::new(0)),
+    );
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "input": "hi",
+        "stream": true,
+        "store": false,
+        "max_output_tokens": 2,
+    }))
+    .expect("responses request");
+    let original = Arc::new(request.clone());
+    let params = ResponsesCallContext {
+        headers: None,
+        model_id: model.to_string(),
+        response_id: None,
+        tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
+    };
+    let bindings = vec![McpServerBinding {
+        label: "test".to_string(),
+        server_key: "test-mcp".to_string(),
+        allowed_tools: None,
+        list_error: None,
+        pool_key: None,
+    }];
+
+    let response =
+        execute_tool_loop_streaming(&ctx, request, &original, params, bindings, None).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read stream body");
+    server.abort();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn later_turn_reported_refusal_logs_at_debug_not_warn() {
+    use smg_worker::worker::WorkerStatus;
+    use tracing::Level;
+
+    use crate::observability::logging::test_support::{
+        every_line, test_subscriber, LinesAtWarnOrAbove,
+    };
+
+    const MODEL: &str = "streaming-mcp-later-turn-refusal-model";
+
+    let lines = LinesAtWarnOrAbove::default();
+    let subscriber = test_subscriber(lines.clone());
+    let (status, body) = run_two_turn_streaming_mcp_loop(MODEL, |registry, worker_id, _| {
+        Box::new(move || {
+            registry.transition_status(&worker_id, WorkerStatus::NotReady);
+        })
+    })
+    .await;
+    drop(subscriber);
+
+    assert_eq!(status, http::StatusCode::OK, "{body}");
+    assert!(
+        body.contains("event: response.failed")
+            && body.contains("\"code\":\"no_available_workers\""),
+        "expected terminal response.failed event for refused second turn, got: {body}"
+    );
+    let loop_warns: Vec<_> = lines
+        .lines()
+        .into_iter()
+        .filter(|(level, msg)| {
+            *level == Level::ERROR || msg.starts_with("Streaming tool loop error:")
+        })
+        .collect();
+    assert!(
+        loop_warns.is_empty(),
+        "reported refusal on a later streaming MCP turn must not emit WARN/ERROR: {loop_warns:?}"
+    );
+
+    let all_lines = every_line();
+    let (status, body) = run_two_turn_streaming_mcp_loop(MODEL, |registry, worker_id, _| {
+        Box::new(move || {
+            registry.transition_status(&worker_id, WorkerStatus::NotReady);
+        })
+    })
+    .await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert!(
+        body.contains("event: response.failed")
+            && body.contains("\"code\":\"no_available_workers\""),
+        "{body}"
+    );
+    all_lines.assert(|captured| {
+        let has_debug = captured.iter().any(|line| {
+            line.contains("DEBUG")
+                && line.contains(
+                    "Streaming tool loop error: Pipeline execution failed with status 503 Service Unavailable",
+                )
+        });
+        let has_warn = captured.iter().any(|line| {
+            line.contains("WARN") && line.contains("Streaming tool loop error:")
+        });
+        if has_debug && !has_warn {
+            Ok(())
+        } else {
+            Err(format!("expected DEBUG and no WARN for Streaming tool loop error; got {captured:?}"))
+        }
+    });
+}
+
+#[tokio::test]
+async fn later_turn_unreported_error_keeps_warn_line() {
+    use tracing::Level;
+
+    use crate::observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove};
+
+    const MODEL: &str = "streaming-mcp-later-turn-unreported-error-model";
+
+    let lines = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(lines.clone());
+    let (status, body) = run_two_turn_streaming_mcp_loop(MODEL, |_, _, tokenizers| {
+        Box::new(move || {
+            tokenizers.clear();
+        })
+    })
+    .await;
+
+    assert_eq!(status, http::StatusCode::OK, "{body}");
+    assert!(
+        body.contains("event: response.failed")
+            && body.contains("\"code\":\"tokenizer_not_found\""),
+        "expected terminal response.failed event for failed second turn, got: {body}"
+    );
+    assert!(
+        lines.lines().iter().any(|(level, msg)| {
+            *level == Level::WARN
+                && msg == "Streaming tool loop error: Pipeline execution failed with status 500 Internal Server Error"
+        }),
+        "unreported error on a later streaming MCP turn must keep WARN: {:?}",
+        lines.lines()
+    );
+}

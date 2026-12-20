@@ -1,0 +1,996 @@
+//! The admission step of the engine over worker lists: a request is charged in its admission's
+//! limits and judged against its load limits, once, at its call's first decision.
+
+use std::{
+    num::NonZeroU32,
+    sync::{
+        atomic::Ordering::{Acquire, Relaxed, Release},
+        Arc,
+    },
+    time::Instant,
+};
+
+use smg_worker::load::state::LoadSnapshot;
+
+use super::{
+    document::InForce,
+    hold,
+    made::{first_ask, Made},
+    pair::PairLists,
+    request::PlaceRequest,
+    tickets::{Rooms, TRUED_UP},
+    Asker, InProcess, Loaded, PoolMembers,
+};
+use crate::{
+    engine::{
+        decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
+        framework::{
+            admission::{
+                AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts, DECODES,
+                ENCODERS, FIRST,
+            },
+            limits::{self, Charged, Held, Limit, NoRoom},
+            ADMISSIONS,
+        },
+        view::{Phase, RequestFacts, WireModes},
+        HeldDecision,
+    },
+    tracking::lease::{Said, Side},
+};
+
+/// `None` where no binding of the model names an admission that is on.
+pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
+
+#[cold]
+#[inline(never)]
+pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: &str) {
+    let word = members.load_limits.get(LoadLimits::ENCODERS);
+    if word.is_some_and(|word| word.get().is_some()) {
+        return;
+    }
+    let newest = own.loads.newest_if(own.document.reads_loads);
+    let read = super::task::LoadsRead::Kept(newest);
+    let place = (model, Phase::Prefill);
+    encoders_asked_over(own, members, place, read.snapshot(), Instant::now());
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn encoders_asked_over(
+    own: Loaded<'_, '_>,
+    members: &PoolMembers,
+    place: (&str, Phase),
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) {
+    let loads = loads.map(|loads| &**loads);
+    let _word = members.load_limits(own, place, LoadLimits::ENCODERS, loads, now);
+}
+
+impl PoolMembers {
+    #[inline]
+    pub(super) fn listed(&self, own: Loaded<'_, '_>) -> bool {
+        let word = self.listed.load(Relaxed);
+        word & 1 != 0 || self.listed_since(own, word)
+    }
+
+    /// A no under a number that the set of no admission reaches.
+    pub(super) const LISTED_UNASKED: u64 = u64::MAX << 1;
+
+    #[inline]
+    fn listed_since(&self, own: Loaded<'_, '_>, word: u64) -> bool {
+        let Some(admitted) = own.document.spec.engine().admitted() else {
+            return true;
+        };
+        let born = admitted.listed_born();
+        word >> 1 != born && self.listed_anew(own, born)
+    }
+
+    /// A set that moves between the two reads is read again at the list's next ask: a no never
+    /// stands under a number later than its set's.
+    #[cold]
+    #[inline(never)]
+    fn listed_anew(&self, own: Loaded<'_, '_>, born: u64) -> bool {
+        let spec = &own.document.spec;
+        let Some(admitted) = spec.engine().admitted() else {
+            return true;
+        };
+        let listed = admitted.lists_one(self.records(spec, &own.clock).ids());
+        let word = born << 1 | u64::from(listed);
+        self.listed.store(word, Relaxed);
+        listed
+    }
+
+    /// The load limits are found once per list and pool, for the model of its first ask; a request
+    /// of another model reads `None`.
+    fn load_limits(
+        &self,
+        own: Loaded<'_, '_>,
+        (model, phase): (&str, Phase),
+        pool: usize,
+        loads: Option<&LoadSnapshot>,
+        now: Instant,
+    ) -> Option<(&Arc<LoadLimits>, bool)> {
+        let mut reopened = false;
+        let mut find = || {
+            let (found, woke) = self.load_limits_found(own, (model, phase), pool, loads, now);
+            reopened = woke;
+            // An empty list may return before the lookup, so its answer is not kept.
+            if !self.workers.is_empty() {
+                self.keep_encoders_load_limit(&found);
+            }
+            found
+        };
+        let (named, word) = self
+            .load_limits
+            .get(pool)?
+            .get_or_init(|| (model.into(), find()));
+        if reopened {
+            own.object.tickets.reported(own.document, now);
+        }
+        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
+        Some((load_limits, *every))
+    }
+
+    fn load_limits_found(
+        &self,
+        own: Loaded<'_, '_>,
+        (model, phase): (&str, Phase),
+        pool: usize,
+        loads: Option<&LoadSnapshot>,
+        now: Instant,
+    ) -> (LoadLimitsWord, bool) {
+        let spec = &own.document.spec;
+        let engine = spec.engine();
+        let Some(admitted) = engine.admitted() else {
+            return (None, false);
+        };
+        let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
+            return (None, false);
+        };
+        // An empty pool has no verdicts. Only a scheduler needs its membership.
+        if self.workers.is_empty() && !admitted.schedules(admission) {
+            return (None, false);
+        }
+        let Some(load_limits) = admitted.load_limits(admission, model) else {
+            return (None, false);
+        };
+        let records = self.records(spec, &own.clock);
+        let cut = records.carrying(labels);
+        let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
+        let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
+        (Some((load_limits, every)), reopened)
+    }
+
+    /// The byte is of the list's first model: a gateway's list is one model's.
+    pub(super) fn may_gate_encoders(&self) -> bool {
+        self.encoders_load_limit.load(Relaxed) != NOT_LOAD_LIMITED
+    }
+
+    pub(super) fn may_size(&self, pool: usize) -> bool {
+        let Some((_, word)) = self.load_limits.get(pool).and_then(|kept| kept.get()) else {
+            return true;
+        };
+        word.as_ref()
+            .is_some_and(|(load_limits, _)| load_limits.sized())
+    }
+
+    /// A yes stands for good, since one list may stand in two pools and be asked first in each.
+    #[cold]
+    #[inline(never)]
+    fn keep_encoders_load_limit(&self, found: &LoadLimitsWord) {
+        let load_limited = found
+            .as_ref()
+            .is_some_and(|(load_limits, _)| load_limits.reads_encoders());
+        if load_limited {
+            self.encoders_load_limit.store(LOAD_LIMITED, Relaxed);
+        } else {
+            let _first = self.encoders_load_limit.compare_exchange(
+                UNASKED,
+                NOT_LOAD_LIMITED,
+                Relaxed,
+                Relaxed,
+            );
+        }
+    }
+}
+
+pub(super) const UNASKED: u8 = 0;
+const LOAD_LIMITED: u8 = 1;
+const NOT_LOAD_LIMITED: u8 = 2;
+
+#[cold]
+#[inline(never)]
+pub(super) fn judge<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers; N],
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<&'m Arc<LoadLimits>> {
+    let load_limits = own.holding_limits(facts, pools, loads, now)?;
+    if load_limits.hold().keeps() || (N == 1 && load_limits.sized()) {
+        return Some(load_limits);
+    }
+    let booked_on = road::<N>();
+    drop(hold::step(
+        own,
+        load_limits,
+        facts,
+        booked_on,
+        late,
+        None,
+        now,
+        false,
+    ));
+    None
+}
+
+const fn road<const N: usize>() -> u8 {
+    match N {
+        1 => FIRST,
+        2 => FIRST | DECODES,
+        _ => FIRST | DECODES | ENCODERS,
+    }
+}
+
+impl<'d> Loaded<'_, 'd> {
+    #[inline]
+    pub(super) fn holding_limits<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        pools: &[&'m PoolMembers],
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Option<&'m Arc<LoadLimits>> {
+        let (_, limits) = self.worker_limits(facts, pools, loads, now)?;
+        limits.holds(facts.priority).then_some(limits)
+    }
+
+    #[inline]
+    pub(super) fn worker_verdicts<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        pools: &[&'m PoolMembers],
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Option<Verdicts<'m>> {
+        let spec = &self.document.spec;
+        if spec.engine().seat_flags() & ADMISSIONS == 0
+            || !pools.first()?.admits_ahead(spec, facts.model, facts.phase)
+        {
+            return None;
+        }
+        let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
+        let reserved = facts.attempt == 0 && self.reserved(limits.number());
+        let band = (!reserved).then_some(facts.priority);
+        Some(admitted.verdicts(limits, band))
+    }
+
+    fn worker_limits<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        pools: &[&'m PoolMembers],
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Option<(&'d Arc<Admitted>, &'m Arc<LoadLimits>)> {
+        let engine = self.document.spec.engine();
+        let admitted = engine.admitted()?;
+        let loads = loads.map(|loads| &**loads);
+        let place = (facts.model, facts.phase);
+        // Every list is asked: a list's first ask enters its workers.
+        let mut found = None;
+        for (pool, members) in pools.iter().enumerate() {
+            if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
+                break;
+            }
+            let word = members.load_limits(self, place, pool, loads, now);
+            found = found.or(word);
+        }
+        let (limits, every) = found?;
+        if !every {
+            let at = engine.binding_position_of(facts, facts.phase)?;
+            admitted.of_binding(at)?;
+        }
+        if admitted.refresh(&self.clock, now) {
+            self.object.tickets.reported(self.document, now);
+        }
+        if limits.needs_unobservable_recheck()
+            && (admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed())
+        {
+            self.object.tickets.reported(self.document, now);
+        }
+        Some((admitted, limits))
+    }
+}
+
+#[inline(always)]
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
+)]
+pub(super) fn pair<'m>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    lists: &PairLists<'m>,
+    wires: WireModes,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Result<Option<&'m Arc<LoadLimits>>, Decision> {
+    if first_ask(late) {
+        let Some(sides) = pair_sides(own, lists, wires) else {
+            return Ok(None);
+        };
+        if let Some(refused) = charged_first(own, facts, late, None, now) {
+            return Err(refused);
+        }
+        let Some(sized) = hold::pair_inside(own, facts, sides, late, loads, now) else {
+            let _judged = judge(own, facts, &sides, late, loads, now);
+            return Ok(None);
+        };
+        return Ok(Some(sized));
+    }
+    Ok(None)
+}
+
+#[inline(always)]
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
+)]
+pub(super) fn pair_keeping<'m>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    lists: &PairLists<'m>,
+    wires: WireModes,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Result<(Charged, Option<&'m Arc<LoadLimits>>), Decision> {
+    let Some(sides) = pair_sides(own, lists, wires) else {
+        return Ok((Charged::NONE, None));
+    };
+    let (stated, pools) = (super::made::body_tokens(late), FIRST | DECODES);
+    let word = charge_keeping(own, facts, stated, pools, late, None, now)?;
+    let Some(sized) = hold::pair_inside(own, facts, sides, late, loads, now) else {
+        if first_ask(late) {
+            let _judged = judge(own, facts, &sides, late, loads, now);
+        }
+        return Ok((word, None));
+    };
+    Ok((word, Some(sized)))
+}
+
+/// The hold takes the ticket after this step reads it, so a request that hands its ticket back
+/// ahead of its turn may be charged twice; two requests handing one turned ticket back at once
+/// both pass uncharged.
+#[cold]
+#[inline(never)]
+pub(super) fn charge(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    body_tokens: u32,
+    pools: u8,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+) -> Option<Decision> {
+    let told = |amount| would_refuse(requested(late), asker, amount);
+    charge_telling(own, facts, body_tokens, pools, late, asker, now, told)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn charge_unmade(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    request: &PlaceRequest<'_>,
+    now: Instant,
+) -> Option<Decision> {
+    let told = |amount| would_refuse(Some(request), None, amount);
+    charge_telling(
+        own,
+        facts,
+        request.body_tokens,
+        FIRST,
+        None,
+        None,
+        now,
+        told,
+    )
+}
+
+#[inline(always)]
+fn requested<'m, 'a>(late: Option<&'m Made<'_, 'a>>) -> Option<&'m PlaceRequest<'a>> {
+    late.map(|made| made.request)
+}
+
+#[cold]
+#[inline(never)]
+fn would_refuse(request: Option<&PlaceRequest<'_>>, asker: Option<&Asker>, amount: LimitAmount) {
+    match (asker, request) {
+        (Some(_), _) => hold::would_refuse_unfiled(amount),
+        (None, Some(request)) => request.would_refuse(amount),
+        (None, None) => {}
+    }
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the limits' step reads of a request, and who is told of a limit that lacks"
+)]
+fn charge_telling(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    body_tokens: u32,
+    pools: u8,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+    told: impl Fn(LimitAmount),
+) -> Option<Decision> {
+    if facts.attempt != 0 || !first_ask(late) {
+        return None;
+    }
+    let engine = own.document.spec.engine();
+    let admitted = engine.admitted()?;
+    let at = engine.binding_position_of(facts, facts.phase)?;
+    let (list, enforces, named) = admitted.limited_of(at)?;
+    let (tickets, model) = (&own.tickets, facts.model);
+    let charged = match asker {
+        Some(asker) => asker
+            .ticket
+            .is_some_and(|id| tickets.own_for(id, asker.gateway, named, model, pools)),
+        None => {
+            let carried = late.and_then(Made::ticket);
+            carried.is_some_and(|ticket| tickets.turned_for(ticket.id, model, pools))
+        }
+    };
+    if charged {
+        return None;
+    }
+    let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
+    hold::would_refuse_begins(asker);
+    let no_room = limits::judge(list, enforces, tenant, body_tokens, now_micros, told)?;
+    Some(limited_at(own, facts, no_room, late, at))
+}
+
+#[inline(never)]
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
+)]
+pub(super) fn charge_keeping(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    body_tokens: u32,
+    pools: u8,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+) -> Result<Charged, Decision> {
+    let engine = own.document.spec.engine();
+    let listed = engine.admitted().and_then(|admitted| {
+        let at = engine.binding_position_of(facts, facts.phase)?;
+        let (list, enforces, place) = admitted.kept_of(at)?;
+        Some((admitted, at, list, enforces, place))
+    });
+    let Some(listed) = listed else {
+        return Ok(Charged::NONE);
+    };
+    charge_at(own, listed, facts, body_tokens, pools, late, asker, now)
+}
+
+type Listed<'d> = (&'d Arc<Admitted>, u32, &'d [Limit], bool, Option<usize>);
+
+#[inline(always)]
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the limits' step reads of a request, and what its caller looked up"
+)]
+fn charge_at(
+    own: Loaded<'_, '_>,
+    (admitted, at, list, enforces, place): Listed<'_>,
+    facts: &RequestFacts<'_>,
+    body_tokens: u32,
+    pools: u8,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+) -> Result<Charged, Decision> {
+    let tenant = facts.tenant.hash;
+    let again = |gives| {
+        let word = |place| Charged::again(list, place, tenant, body_tokens, gives);
+        place.map_or(Charged::NONE, word)
+    };
+    if facts.attempt != 0 || !first_ask(late) {
+        if late.is_some_and(Made::passed) {
+            return Ok(Charged::NONE);
+        }
+        let placed = facts.attempt == 0 || !facts.tried.is_empty();
+        let gives = facts.attempt == 0 && late.is_some_and(Made::arrived);
+        return Ok(if placed { again(gives) } else { Charged::NONE });
+    }
+    let issued = match asker {
+        Some(asker) => asker.ticket.and_then(|id| {
+            let (.., named) = admitted.limited_of(at)?;
+            let (tickets, model) = (&own.tickets, facts.model);
+            let (under, filed_under) = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            // No refund under a later term: a copy may have replaced the counters that charged it.
+            Some((under, filed_under == asker.minted_under))
+        }),
+        None => {
+            let carried = late.and_then(Made::ticket);
+            let under =
+                carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools));
+            under.map(|under| (under, true))
+        }
+    };
+    if let Some((under, this_term)) = issued {
+        let again = |gives| again(gives && this_term);
+        return Ok(turned(under, Rooms::number(own.document), again));
+    }
+    let now_micros = own.clock.micros(now);
+    hold::would_refuse_begins(asker);
+    let told = |amount| would_refuse(requested(late), asker, amount);
+    let no_room = match place {
+        Some(place) => match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
+            Ok(charged) => return Ok(Charged::first(list, place, charged, tenant, body_tokens)),
+            Err(no_room) => no_room,
+        },
+        None => match limits::judge(list, enforces, tenant, body_tokens, now_micros, told) {
+            None => return Ok(Charged::NONE),
+            Some(no_room) => no_room,
+        },
+    };
+    Err(limited_at(own, facts, no_room, late, at))
+}
+
+/// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
+/// takes no word, so the request is charged what the trued-up run used.
+fn turned(under: u64, in_force: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
+    if under == TRUED_UP {
+        return Charged::NONE;
+    }
+    again(under == in_force)
+}
+
+pub(super) enum Looked<'d> {
+    Kept(Charged),
+    Owed(Owed<'d>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Owed<'d> {
+    at: u32,
+    list: &'d [Limit],
+    place: usize,
+    tenant: u64,
+    body_tokens: u32,
+    now_micros: u64,
+}
+
+impl Owed<'_> {
+    pub(super) const fn body_tokens(&self) -> u32 {
+        self.body_tokens
+    }
+}
+
+/// [`limits::look_ahead`] can settle a refusal but cannot charge the request.
+#[inline(never)]
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
+)]
+pub(super) fn charge_looking<'d>(
+    own: Loaded<'_, 'd>,
+    facts: &RequestFacts<'_>,
+    body_tokens: u32,
+    pools: u8,
+    late: Option<&Made<'_, '_>>,
+    now: Instant,
+) -> Result<Looked<'d>, Decision> {
+    let engine = own.document.spec.engine();
+    let listed = engine.admitted().and_then(|admitted| {
+        let at = engine.binding_position_of(facts, facts.phase)?;
+        let (list, enforces, place) = admitted.kept_of(at)?;
+        Some((admitted, at, list, enforces, place))
+    });
+    let Some(listed) = listed else {
+        return Ok(Looked::Kept(Charged::NONE));
+    };
+    let (admitted, at, list, enforces, place) = listed;
+    let estimated = place.filter(|&place| admitted.estimates_at(place));
+    let reads = || engine.profile_reads_affinity(facts.model, facts.phase);
+    let first = || facts.attempt == 0 && first_ask(late);
+    let sized = estimated.filter(|_| body_tokens != 0);
+    let tenant = facts.tenant.hash;
+    // The part is read ahead of the profile's word: a spec pushed since may have turned the
+    // profile, and the part still stands in the cached budget.
+    let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
+    let turn = turn.and_then(|(place, ticket)| {
+        let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+        let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
+        Some(turned(under, Rooms::number(own.document), again).holding(cached))
+    });
+    if let Some(word) = turn {
+        return Ok(Looked::Kept(word));
+    }
+    let Some(place) = sized.filter(|_| reads() && first()) else {
+        let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
+        return word.map(Looked::Kept);
+    };
+    let now_micros = own.clock.micros(now);
+    if enforces {
+        if let Some(no_room) = limits::look_ahead(list, tenant, body_tokens, now_micros) {
+            return Err(limited_at(own, facts, no_room, late, at));
+        }
+    }
+    Ok(Looked::Owed(Owed {
+        at,
+        list,
+        place,
+        tenant,
+        body_tokens,
+        now_micros,
+    }))
+}
+
+/// A request that passed the look may still be refused here, where another request took the room
+/// since.
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
+)]
+pub(super) fn charge_owed(
+    own: Loaded<'_, '_>,
+    owed: &Owed<'_>,
+    facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
+    cached: u32,
+) -> Result<Charged, Decision> {
+    let held = Held::of(owed.body_tokens, cached);
+    let told = |amount| would_refuse(requested(late), None, amount);
+    match limits::judge_estimated(owed.list, owed.tenant, held, owed.now_micros, told) {
+        Ok(charged) => {
+            let (list, tokens) = (owed.list, owed.body_tokens);
+            let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);
+            Ok(word.holding(held.cached()))
+        }
+        Err(no_room) => Err(limited_at(own, facts, no_room, late, owed.at)),
+    }
+}
+
+/// The retry hint is the seconds until every limit that refused has room, zero where no retry
+/// helps.
+fn limited(no_room: NoRoom, seed: u64, generation: u64) -> Decision {
+    Decision::Shed(Shed {
+        reason: ShedReason::FlowLimit,
+        emptied_by: ADMISSION_LIMIT,
+        retry_after_secs: no_room.retry_after_secs,
+        wait_allowed: false,
+        amount: no_room.amount,
+        side: None,
+        trace: Trace {
+            seed,
+            generation,
+            ..Trace::default()
+        },
+    })
+}
+
+/// A placing call's typed refusal has no field for the amount, so it is also written in the cell
+/// that request lends ([`Made::refused_for`]).
+fn limited_at(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    no_room: NoRoom,
+    late: Option<&Made<'_, '_>>,
+    at: u32,
+) -> Decision {
+    if let Some(made) = late {
+        made.refused_for(own, at, no_room.amount);
+    }
+    limited(no_room, facts.seed, own.document.spec.generation())
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn pair_unleased(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    lists: &PairLists<'_>,
+    wires: WireModes,
+    asker: Option<&Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<Decision> {
+    let sides = pair_sides(own, lists, wires)?;
+    unleased(own, facts, &sides, None, asker, loads, now)
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
+)]
+pub(super) fn pair_unleased_keeping(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    lists: &PairLists<'_>,
+    wires: WireModes,
+    asker: &Asker,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Result<Charged, Decision> {
+    let Some(sides) = pair_sides(own, lists, wires) else {
+        return Ok(Charged::NONE);
+    };
+    let stated = asker.body_tokens;
+    let word = charge_keeping(own, facts, stated, FIRST | DECODES, None, Some(asker), now)?;
+    let load_limits = judge(own, facts, &sides, None, loads, now);
+    if let Some(load_limits) = load_limits.filter(|load_limits| !load_limits.hold().enforce) {
+        drop(hold::step(
+            own,
+            load_limits,
+            facts,
+            road::<2>(),
+            None,
+            None,
+            now,
+            true,
+        ));
+    }
+    Ok(word)
+}
+
+#[inline(always)]
+fn pair_sides<'m>(
+    own: Loaded<'_, '_>,
+    lists: &PairLists<'m>,
+    wires: WireModes,
+) -> Option<[&'m PoolMembers; 2]> {
+    let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
+    let dialed = sides[0].wires().union(sides[1].wires());
+    (wires.is_empty() || wires.contains(dialed)).then_some(sides)
+}
+
+#[inline(always)]
+fn judged<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers; N],
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> (Option<Decision>, Option<&'m Arc<LoadLimits>>) {
+    let refused = charged_first(own, facts, late, asker, now);
+    if refused.is_some() {
+        return (refused, None);
+    }
+    (None, judge(own, facts, pools, late, loads, now))
+}
+
+#[inline(always)]
+pub(super) fn charged_first(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+) -> Option<Decision> {
+    if !own.document.charges {
+        return None;
+    }
+    let own_size = || super::made::body_tokens(late);
+    let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
+    let on = FIRST | DECODES;
+    charge(own, facts, stated, on, late, asker, now)
+}
+
+#[inline(always)]
+pub(super) fn unleased<const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&PoolMembers; N],
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<Decision> {
+    let (refused, load_limits) = judged(own, facts, pools, late, asker, loads, now);
+    if let Some(load_limits) = load_limits.filter(|load_limits| !load_limits.hold().enforce) {
+        // The booking ends at this value's drop.
+        let road = road::<N>();
+        drop(hold::step(
+            own,
+            load_limits,
+            facts,
+            road,
+            late,
+            None,
+            now,
+            true,
+        ));
+    }
+    refused
+}
+
+#[inline(always)]
+pub(super) fn leased<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers; N],
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> hold::Step<'m> {
+    let (refused, load_limits) = judged(own, facts, pools, late, asker, loads, now);
+    if let Some(refused) = refused {
+        return hold::Step::Answer(refused);
+    }
+    stepped::<N>(own, facts, load_limits, late, asker, now)
+}
+
+#[inline(always)]
+pub(super) fn leased_charged<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers; N],
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> hold::Step<'m> {
+    let load_limits = judge(own, facts, pools, late, loads, now);
+    stepped::<N>(own, facts, load_limits, late, asker, now)
+}
+
+#[inline(always)]
+fn stepped<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    load_limits: Option<&'m Arc<LoadLimits>>,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+) -> hold::Step<'m> {
+    let epd = || own.document.spec.engine().binds_epd(facts);
+    match load_limits {
+        Some(load_limits) if epd() => {
+            hold::step(own, load_limits, facts, road::<N>(), late, asker, now, true)
+        }
+        Some(load_limits) if !load_limits.hold().enforce => {
+            let road = road::<N>();
+            drop(hold::step(
+                own,
+                load_limits,
+                facts,
+                road,
+                late,
+                None,
+                now,
+                true,
+            ));
+            hold::Step::Go
+        }
+        _ => hold::Step::Go,
+    }
+}
+
+impl InProcess {
+    /// A count never goes down while its name stands in the document in force; a name that leaves a
+    /// document and comes back later starts at zero.
+    pub fn admission_counts(&self, each: impl FnMut(AdmissionCount<'_>)) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.counts(each);
+        }
+    }
+
+    /// It takes the lock the load limits are restated under: `each` must not ask the engine a
+    /// decision.
+    pub fn admission_load_limits(&self, each: impl FnMut(AdmissionLoadLimitUse<'_>)) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.uses(each);
+        }
+    }
+
+    /// The engine's task calls it at each snapshot it takes; a host that runs no such task calls it
+    /// at each snapshot it reads itself, or its load limits get no report.
+    pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
+        let document = self.in_force();
+        if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.reported(loads, &self.clock, now);
+            self.tickets.reported(&*document, now);
+        }
+    }
+
+    pub(super) fn admitted_swept(&self, now: Instant) {
+        let document = self.in_force();
+        self.follow_hosts(&document, now);
+        if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.swept(&self.clock, now);
+        }
+    }
+
+    /// Call once ahead of the first request and at each change of the count. The engine states the
+    /// amounts anew at its next upkeep; until the one behind the first count, `auto` reads as 0.
+    pub fn set_hosts(&self, hosts: NonZeroU32) {
+        self.hosts.store(hosts.get(), Release);
+    }
+
+    /// The answer turns `false` at the engine's next upkeep after the first count, not at the call.
+    #[must_use]
+    pub fn awaits_hosts(&self) -> bool {
+        let document = self.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.is_some_and(|admitted| admitted.awaits_hosts())
+    }
+
+    pub(super) fn follow_hosts(&self, document: &InForce, now: Instant) {
+        if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.share_first(&self.first);
+            admitted.turn(|| self.hosts.load(Acquire), &self.clock, now);
+        }
+    }
+
+    pub(super) fn hosts_stated(&self) -> u32 {
+        self.hosts.load(Relaxed)
+    }
+
+    /// Call in line behind each call of `document` that, while a ticket waited, ended a turn at a
+    /// pick, gave one up or took a part off a worker that has room again.
+    #[inline(always)]
+    pub(super) fn wake_owed(&self, document: &InForce) {
+        let admitted = document.spec.engine().admitted();
+        if admitted.is_some_and(|admitted| admitted.takes_owed()) {
+            self.woken(document);
+        }
+    }
+
+    /// A release, a prefill ending before decode, or a dispatch that revises a
+    /// booking can give a worker room. Wake the next ticket in that same call.
+    #[inline(always)]
+    pub(super) fn told_in_line(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        let sends = document.spec.engine();
+        self.told_of(sends, sends, held, said);
+        let frees = match said {
+            Said::Released(..) => true,
+            Said::Completed(ended) => ended.side == Side::Prefill,
+            Said::Dispatched(..) => sends.admitted().is_some_and(|admitted| admitted.holds()),
+        };
+        if frees {
+            self.wake_owed(document);
+        }
+    }
+
+    /// Wakes read the instant of the clock the upkeep's pass reads, so under a host whose clock
+    /// stands still, a wake behind a release reads the age the next pass reads.
+    #[cold]
+    #[inline(never)]
+    fn woken(&self, document: &InForce) {
+        let now = tokio::time::Instant::now().into_std();
+        self.tickets.reported(document, now);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
+        let now = tokio::time::Instant::now().into_std();
+        self.tickets.wake_one((room, model), document, now);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/admitted/tests.rs"]
+mod tests;

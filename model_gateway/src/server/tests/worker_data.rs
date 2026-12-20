@@ -1,0 +1,500 @@
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+
+use axum::http::{header::CONTENT_TYPE, StatusCode};
+use openai_protocol::{
+    generate::GenerateRequest, model_card::ModelCard, worker::HealthCheckConfig,
+};
+use smg_grand_central::{
+    document::{OverloadSpec, PolicySpec},
+    engine::{Candidate, Picker, RequestFacts, Scorer, Targets, TieBand, WorkerId},
+    stages::{Best, Lifecycle, StageRegistry},
+    tracking::{EventKind, EventSet, Membership},
+};
+use smg_grpc_client::common_proto::{
+    kv_cache_event::Data, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
+};
+use smg_worker::identity::basic::{ConnectionMode, Worker, WorkerType};
+
+use super::super::{build_app_context, Extensions, ServerConfig};
+use crate::{
+    app_context::AppContext,
+    config::{PolicyConfig, RouterConfig},
+    policies::kv_index::{event_monitor::bench_support::IndexFeed, index_backend::KvIndex},
+    routers::{
+        common::{
+            placement::{select_single, PlacementInputs, Stated},
+            snapshot::{RoutingPool, WorkerRegistry},
+        },
+        error,
+        grpc::backend_client::BasicWorkerBuilder,
+        http::router::Router,
+    },
+};
+
+const MODEL: &str = "sample-model";
+const WORKERS: [&str; 3] = [
+    "grpc://worker-1.invalid:9000",
+    "grpc://worker-2.invalid:9000",
+    "grpc://worker-3.invalid:9000",
+];
+const HOLDER: &str = WORKERS[1];
+/// The index's block size in tokens. The stock document states another.
+const BLOCK: usize = 32;
+const BLOCKS: usize = 32;
+const PROMPTS: u32 = 32;
+const STAGE: &str = "hears-workers";
+const TOLD_WITHIN: Duration = Duration::from_secs(10);
+
+fn register(app: &AppContext, url: &str) {
+    let worker = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new(MODEL))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    app.worker_registry
+        .register(Arc::new(worker))
+        .expect("the worker registers");
+}
+
+type Told = Arc<Mutex<Vec<(&'static str, WorkerId)>>>;
+
+#[derive(Debug)]
+struct HearsWorkers(Told);
+
+impl Lifecycle for HearsWorkers {
+    fn hears(&self) -> EventSet {
+        EventSet::NONE.with(EventKind::Membership)
+    }
+
+    fn on_membership(&self, change: &Membership<'_>) {
+        let word = match change {
+            Membership::Added(id) => ("joined", *id),
+            Membership::Removed(id) => ("left", *id),
+            _ => return,
+        };
+        self.0.lock().expect("the stage was told").push(word);
+    }
+}
+
+impl Scorer for HearsWorkers {
+    fn name(&self) -> &'static str {
+        STAGE
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(0.0);
+        TieBand::NORMALIZED
+    }
+}
+
+async fn told_of(told: &Told, words: usize) -> Vec<(&'static str, WorkerId)> {
+    let asked = Instant::now();
+    loop {
+        let said = told.lock().expect("the stage was told").clone();
+        if said.len() >= words || asked.elapsed() > TOLD_WITHIN {
+            return said;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_started_engine_tells_a_stage_a_worker_that_joins_and_one_that_leaves() {
+    let told = Told::default();
+    let kept = Arc::clone(&told);
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer(STAGE, move || Box::new(HearsWorkers(Arc::clone(&kept))))
+        .expect("a free name");
+    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "default": { "score": [STAGE], "pick": "best" } },
+    }))
+    .expect("a policy document");
+    let config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(document),
+        ..RouterConfig::default()
+    };
+    let host = Extensions::new().policy_stages(stages);
+    let app = build_app_context(&ServerConfig::minimal(config), host)
+        .await
+        .expect("the gateway starts");
+    let worker = WorkerId::from_address(WORKERS[0]);
+
+    register(&app, WORKERS[0]);
+    assert_eq!(told_of(&told, 1).await, [("joined", worker)]);
+
+    app.worker_registry
+        .remove_by_url(WORKERS[0])
+        .expect("the worker stood");
+    assert_eq!(
+        told_of(&told, 2).await,
+        [("joined", worker), ("left", worker)]
+    );
+}
+
+/// Under Grand Central workers carry no threshold of their own: the document's load limits judge
+/// overload. A threshold off its default beside a supplied document ends the start.
+#[tokio::test]
+async fn the_started_gateway_builds_its_workers_with_no_overload_threshold() {
+    for supplied in [true, false] {
+        let config = RouterConfig {
+            grand_central: true,
+            policy_spec: supplied
+                .then(|| PolicySpec::preset("round_robin").expect("a stock policy")),
+            policy: PolicyConfig::RoundRobin,
+            ..RouterConfig::default()
+        };
+        let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+            .await
+            .expect("the gateway starts");
+        assert_eq!(
+            app.registration_settings.overload_defaults, None,
+            "{supplied}"
+        );
+    }
+    let raised = under(bound(&[said(true, false)]), Some(32), Some(0.9));
+    let refused = build_app_context(&raised, Extensions::new()).await.err();
+    assert!(
+        refused.is_some_and(|refusal| refusal.contains("worker_overload_waiting_requests = 32"))
+    );
+}
+
+fn bound(blocks: &[OverloadSpec]) -> PolicySpec {
+    let mut document = PolicySpec::preset("round_robin").expect("a stock policy");
+    let stock = document.bindings.remove(0);
+    let ahead = blocks.len().saturating_sub(1);
+    document.bindings = blocks
+        .iter()
+        .enumerate()
+        .map(|(at, block)| {
+            let mut binding = stock.clone();
+            if at < ahead {
+                binding.matcher.model = format!("model-{at}");
+            }
+            binding.overload = Some(block.clone());
+            binding
+        })
+        .collect();
+    document
+}
+
+fn under(document: PolicySpec, waiting: Option<usize>, usage: Option<f64>) -> ServerConfig {
+    ServerConfig::minimal(RouterConfig {
+        grand_central: true,
+        policy_spec: Some(document),
+        worker_overload_waiting_requests: waiting,
+        worker_overload_token_usage: usage,
+        ..RouterConfig::default()
+    })
+}
+
+fn said(enabled: bool, shed: bool) -> OverloadSpec {
+    let mut overload = OverloadSpec::default();
+    overload.enabled = enabled;
+    overload.shed_when_all_vetoed = shed;
+    overload
+}
+
+const DEFAULTS: (Option<usize>, Option<f64>) = (Some(8), Some(0.8));
+
+#[tokio::test]
+async fn the_started_gateway_reads_its_documents_shed_word() {
+    for (enabled, shed) in [(false, true), (true, false), (true, true), (false, false)] {
+        let (waiting, usage) = DEFAULTS;
+        let app = build_app_context(
+            &under(bound(&[said(enabled, shed)]), waiting, usage),
+            Extensions::new(),
+        )
+        .await
+        .expect("the gateway starts");
+        assert_eq!(app.registration_settings.overload_defaults, None);
+        assert_eq!(
+            app.worker_registry.overload_shed_enabled(),
+            shed,
+            "{enabled}, {shed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_document_whose_overload_words_this_gateway_refuses_ends_the_start() {
+    let (waiting, usage) = DEFAULTS;
+    let mut unfiltered = bound(&[said(true, false)]);
+    for profile in unfiltered.profiles.values_mut() {
+        profile
+            .filter
+            .retain(|stage| stage.name() != "not-overloaded");
+    }
+    let lacking = "Grand Central: bindings[0].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.round_robin.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false";
+    for (document, refusal) in [
+        (
+            bound(&[said(true, false), said(true, true)]),
+            "Grand Central: bindings[1].overload.shed_when_all_vetoed = true is not the false bindings[0] says, by its block or the block's default: a gateway's routes read one shed word for the process, so the bindings of its document say one word",
+        ),
+        (unfiltered, lacking),
+    ] {
+        let refused = build_app_context(&under(document, waiting, usage), Extensions::new())
+            .await
+            .err();
+        assert_eq!(refused.as_deref(), Some(refusal));
+    }
+    let switched = bound(&[said(true, false), said(false, false)]);
+    let started = build_app_context(&under(switched, waiting, usage), Extensions::new()).await;
+    assert!(started.is_ok());
+}
+
+fn prompt(number: u32) -> Vec<u32> {
+    let length = u32::try_from(BLOCK * BLOCKS).expect("a prompt's length");
+    (0..length)
+        .map(|token| 1 + number * 100_000 + token)
+        .collect()
+}
+
+fn stored(event_id: u64, tokens: &[u32]) -> KvCacheEvent {
+    let first = i64::try_from(event_id).expect("an event's number") * 1_000;
+    let blocks = tokens
+        .chunks(BLOCK)
+        .zip(first..)
+        .map(|(block, block_hash)| KvBlock {
+            block_hash,
+            token_ids: block.to_vec(),
+            block_size: i32::try_from(BLOCK).expect("a block's size"),
+            ..Default::default()
+        })
+        .collect();
+    KvCacheEvent {
+        event_id,
+        data: Some(Data::Stored(KvBlocksStored {
+            blocks,
+            ..Default::default()
+        })),
+    }
+}
+
+#[tokio::test]
+async fn the_started_engine_places_by_the_cache_events_the_monitor_applied() {
+    let config = RouterConfig {
+        grand_central: true,
+        policy: PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864),
+        ..RouterConfig::default()
+    };
+    let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+        .await
+        .expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("the cache-event monitor");
+    let index = Arc::new(KvIndex::chain());
+    monitor.set_index(MODEL, Arc::clone(&index));
+    monitor.set_block_size(MODEL, BLOCK);
+    for url in WORKERS {
+        register(&app, url);
+    }
+
+    let prompts: Vec<Vec<u32>> = (0..PROMPTS).map(prompt).collect();
+    let batch = KvEventBatch {
+        events: prompts
+            .iter()
+            .zip(1..)
+            .map(|(tokens, event_id)| stored(event_id, tokens))
+            .collect(),
+        ..Default::default()
+    };
+    let mut feed = IndexFeed::new(&index, HOLDER).expect("a free worker number");
+    feed.apply(&index, &batch);
+
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("the gateway started the engine");
+    assert_eq!(
+        engine.affinity().block_size(MODEL),
+        u32::try_from(BLOCK).ok(),
+        "the engine reads the monitor's block size"
+    );
+    for tokens in &prompts {
+        let placed = select_single(
+            &app.worker_registry,
+            &app.policy_registry,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            PlacementInputs {
+                tokens: Some(tokens),
+                ..Default::default()
+            },
+            Stated::nothing,
+        )
+        .expect("a worker is selectable");
+        assert_eq!(placed.worker().url(), HOLDER);
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn counting_worker() -> (String, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let answers = axum::Router::new().route(
+        "/generate",
+        axum::routing::post(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { ([(CONTENT_TYPE, "application/json")], r#"{"text":"ok"}"#) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move {
+        axum::serve(listener, answers)
+            .await
+            .expect("the stub serves");
+    });
+    (format!("http://{address}"), count)
+}
+
+type GoingOver = Arc<OnceLock<(Arc<WorkerRegistry>, Arc<dyn Worker>)>>;
+
+#[derive(Debug)]
+struct GoesOver {
+    first: GoingOver,
+    marked: AtomicBool,
+}
+
+impl Lifecycle for GoesOver {}
+
+impl Picker for GoesOver {
+    fn name(&self) -> &'static str {
+        "goes-over"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        let Some((registry, first)) = self.first.get() else {
+            return;
+        };
+        let id = WorkerId::from_address(first.url());
+        let is_first = |&row: &u32| candidates.get(row as usize).is_some_and(|c| c.id == id);
+        let found = kept.iter().position(is_first);
+        let at = found.unwrap_or(0);
+        let (Some(row), Some(score)) = (kept.get(at..=at), scores.get(at..=at)) else {
+            return;
+        };
+        Best.pick(facts, candidates, row, score, band, out);
+        if found.is_some() && !self.marked.swap(true, Ordering::SeqCst) {
+            registry.set_worker_overloaded(first, true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pick_overloaded_at_dispatch_is_shed_under_a_documents_shed_word() {
+    for shed in [true, false] {
+        let first = GoingOver::default();
+        let handed = Arc::clone(&first);
+        let mut stages = StageRegistry::builtin();
+        stages
+            .picker("goes-over", move || {
+                Box::new(GoesOver {
+                    first: Arc::clone(&handed),
+                    marked: AtomicBool::new(false),
+                })
+            })
+            .expect("a free name");
+        let mut document = bound(&[said(true, shed)]);
+        for profile in document.profiles.values_mut() {
+            profile.pick = "goes-over".into();
+        }
+        let host = Extensions::new().policy_stages(stages);
+        let app = build_app_context(&under(document, DEFAULTS.0, DEFAULTS.1), host)
+            .await
+            .expect("the gateway starts");
+        assert_eq!(app.worker_registry.overload_shed_enabled(), shed);
+
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let (url, count) = counting_worker().await;
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(&url)
+                    .model(ModelCard::new(MODEL))
+                    .worker_type(WorkerType::Regular)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            app.worker_registry
+                .register(Arc::clone(&worker))
+                .expect("the worker registers");
+            if sent.is_empty() {
+                let registry = Arc::clone(&app.worker_registry);
+                assert!(first.set((registry, worker)).is_ok(), "one first worker");
+            }
+            sent.push(count);
+        }
+
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let request: GenerateRequest =
+                serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
+                    .expect("a generate request");
+            let response = router
+                .route_typed_request(None, None, request, "/generate", MODEL)
+                .await;
+            let code = response
+                .headers()
+                .get(error::HEADER_X_SMG_ERROR_CODE)
+                .and_then(|code| code.to_str().ok())
+                .map(str::to_owned);
+            answers.push((response.status(), code));
+        }
+        answers.sort();
+        let sent: Vec<usize> = sent
+            .iter()
+            .map(|count| count.load(Ordering::SeqCst))
+            .collect();
+        if shed {
+            assert_eq!(
+                answers,
+                [
+                    (StatusCode::OK, None),
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some("worker_overload_protection_shed".to_owned())
+                    ),
+                ]
+            );
+            // The overloaded worker was sent nothing, and its request went to no other worker.
+            assert_eq!(sent, [0, 1]);
+        } else {
+            assert_eq!(answers, [(StatusCode::OK, None), (StatusCode::OK, None)]);
+            assert_eq!(sent, [1, 1]);
+        }
+    }
+}

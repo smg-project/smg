@@ -47,8 +47,6 @@ fn tokens(pairs: &[(&str, u32)], eos: Option<u32>) -> AddedTokens {
     AddedTokens::new(pairs.iter().map(|(text, id)| (text.to_string(), *id)), eos)
 }
 
-/// The spellings below are the reference texts of the design's lowering, each read through the
-/// backend's own compiler on the recorded outputs of the tables they stand for.
 const PLAIN_TAG: &str = r#"%llguidance {}
 start: ("<a>" h1 "")
 l2[lazy]: T1 "</a>"
@@ -101,7 +99,6 @@ T4: /(?s:.*)/ & ~/(?s:.*)(?:"|<\|open\|>)(?s:.*)/
 T5: /(?s:.*)/ & ~/(?s:.*)(?:"|<\|open\|>)(?s:.*)/ & ~/(?s:.*)(?:<\|open\|>end)/
 "#;
 
-/// A token node after free text: the text ends at the token alone, with no byte spelling of it.
 const TOKEN_AFTER_TEXT: &str = r#"%llguidance {}
 start: ("[" h1 "" "]")
 k2: T1 <X>
@@ -109,8 +106,6 @@ h1: k2
 T1: /(?s:.*)/
 "#;
 
-/// A word around a token node: the bytes before the token end the text's lexeme, the token is
-/// required, the bytes after it stay bytes.
 const TOKEN_INSIDE_WORD: &str = r#"%llguidance {}
 start: (h1 ())
 k2: T2 <X> "b"
@@ -119,8 +114,6 @@ T1: /(?s:.*)/
 T2: /(?s:.*)a/
 "#;
 
-/// `<X>` begins the forbidden word `<X>b` and ends `a<X>`: every state of the text names it in
-/// one transition, after a text not ending with `a` and into a text not starting with `b`.
 const PREFIX_AND_SUFFIX: &str = r#"%llguidance {}
 start: ("[" h1 "")
 l3[lazy]: T1 "]"
@@ -133,9 +126,6 @@ T3: /(?s:.*)/ & ~/(?s:.*)(?:a<X>|<X>b)(?s:.*)/ & ~/(?:b)(?s:.*)/
 T4: /(?s:.*)/ & ~/(?s:.*)(?:a<X>|<X>b)(?s:.*)/ & ~/(?:b)(?s:.*)/ & ~/(?s:.*)(?:a)/
 "#;
 
-/// `<|x|>` stands inside `a<|x|>b` between bytes, so the text leaves it out; `<|x|>q<|y|>` is
-/// then read as bytes up to `<|y|>`, which follows a text not ending with them, in the start
-/// state: the left-out token names no state.
 const LEFT_OUT_TOKEN: &str = r#"%llguidance {}
 start: ("[" h1 "")
 l2[lazy]: T1 "]"
@@ -153,6 +143,152 @@ fn free_text_before_a_closing_word_ends_at_the_word_through_a_lazy_head() {
     assert_eq!(lark.text, PLAIN_TAG);
     assert!(lark.notes.is_empty(), "{:?}", lark.notes);
     well_formed(&lark.text).expect("the reference text reads");
+}
+
+#[test]
+fn an_optional_word_a_text_may_not_hold_stays_writable_in_the_text() {
+    let spelled = |elements: Vec<Grammar>| {
+        let lark = Grammar::Sequence(elements)
+            .to_lark(&AddedTokens::default())
+            .expect("free text before a call is spelled");
+        well_formed(&lark.text).expect("the text reads");
+        lark.text
+    };
+    let call = || Grammar::Tag(tag("<call>", any(&["</call>"]), ends("</call>")));
+    let today = spelled(vec![any(&["<call>"]), text("\n\n"), call()]);
+    let one = Grammar::Optional(Box::new(text("</think>")));
+    assert_eq!(
+        spelled(vec![
+            any(&["<call>", "</think>"]),
+            one.clone(),
+            text("\n\n"),
+            call()
+        ]),
+        today,
+        "one close"
+    );
+    let either = Grammar::Optional(Box::new(Grammar::Or(vec![text("</think>"), text("</t>")])));
+    assert_eq!(
+        spelled(vec![
+            any(&["<call>", "</think>", "</t>"]),
+            either,
+            text("\n\n"),
+            call()
+        ]),
+        today,
+        "a choice of closes"
+    );
+    assert_ne!(
+        spelled(vec![any(&["<call>"]), one, text("\n\n"), call()]),
+        today,
+        "a word the text may hold"
+    );
+}
+
+#[test]
+fn an_optional_token_a_text_may_not_hold_is_one_the_vocabulary_must_have() {
+    let call = || Grammar::Tag(tag("<call>", any(&["</call>"]), ends("</call>")));
+    let token = || Grammar::Token("<X>".to_string());
+    let alone = || {
+        Grammar::Sequence(vec![
+            any(&["<call>", "<X>"]),
+            Grammar::Optional(Box::new(token())),
+            text("\n\n"),
+            call(),
+        ])
+    };
+    let chosen = || {
+        Grammar::Sequence(vec![
+            any(&["<call>", "</think>", "<X>"]),
+            Grammar::Optional(Box::new(Grammar::Or(vec![text("</think>"), token()]))),
+            text("\n\n"),
+            call(),
+        ])
+    };
+    for vocabulary in [AddedTokens::default(), tokens(&[("<Y>", 5)], None)] {
+        for grammar in [alone(), chosen()] {
+            let missing = grammar
+                .to_lark(&vocabulary)
+                .expect_err("a token the vocabulary lacks is refused");
+            assert!(missing.to_string().contains("<X>"), "{missing}");
+        }
+    }
+    let vocabulary = tokens(&[("<X>", 5)], None);
+    let today = Grammar::Sequence(vec![any(&["<call>"]), text("\n\n"), call()])
+        .to_lark(&vocabulary)
+        .expect("free text before a call is spelled");
+    for grammar in [alone(), chosen()] {
+        let lark = grammar
+            .to_lark(&vocabulary)
+            .expect("a token the vocabulary has is spelled");
+        well_formed(&lark.text).expect("the text reads");
+        assert_eq!(lark.text, today.text);
+    }
+}
+
+#[test]
+fn on_every_table_an_owed_calls_optional_close_is_spelled_as_the_text_that_may_hold_it() {
+    use crate::{
+        formats::registry::Table,
+        grammar::{GrammarStart, Options},
+    };
+    let tools = crate::testing::weather_tools();
+    let spelled = |grammar: Grammar| {
+        grammar
+            .to_lark(&AddedTokens::default())
+            .map(|lark| lark.text)
+            .map_err(|refusal| format!("{refusal:?}"))
+    };
+    let (mut led, mut read) = (0, 0);
+    for table in Table::ALL {
+        let format = table.format();
+        for (one_call, start) in [
+            (false, GrammarStart::Unknown),
+            (true, GrammarStart::Unknown),
+            (false, GrammarStart::Either),
+        ] {
+            let options = Options {
+                at_least_one: true,
+                reasoning_open: true,
+                thought_closed: false,
+                one_call,
+                start,
+            };
+            let Some(Grammar::Sequence(elements)) = format.grammar_for(&tools, options) else {
+                continue;
+            };
+            let [Grammar::AnyText { excludes }, Grammar::Optional(close), rest @ ..] =
+                elements.as_slice()
+            else {
+                continue;
+            };
+            let closes: Vec<&String> = match &**close {
+                Grammar::ConstString(close) => vec![close],
+                Grammar::Or(closes) => closes
+                    .iter()
+                    .filter_map(|close| match close {
+                        Grammar::ConstString(close) => Some(close),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => continue,
+            };
+            let mut before = vec![Grammar::AnyText {
+                excludes: excludes
+                    .iter()
+                    .filter(|excluded| !closes.contains(excluded))
+                    .cloned()
+                    .collect(),
+            }];
+            before.extend(rest.iter().cloned());
+            let now = spelled(Grammar::Sequence(elements.clone()));
+            assert_eq!(now, spelled(Grammar::Sequence(before)), "{}", table.name());
+            led += 1;
+            read += usize::from(now.is_ok());
+        }
+    }
+    assert!(led > 0, "no table leads an owed call with free text");
+    assert!(read > 0, "no such tag has a Lark spelling");
 }
 
 #[test]
@@ -189,7 +325,6 @@ fn a_triggered_call_names_the_tokens_its_free_text_may_hold_and_the_trigger_toke
         .to_lark(&vocabulary)
         .expect("a triggered call is spelled");
     assert_eq!(lark.text, TRIGGERED_CALL);
-    // the schema's excluded words are a loosening the spelling names
     assert_eq!(lark.notes.len(), 1, "{:?}", lark.notes);
     assert!(lark.notes[0].contains("excluded words"), "{:?}", lark.notes);
 }
@@ -340,7 +475,6 @@ fn a_token_node_after_free_text_is_reached_by_the_token_alone() {
     .expect("a token after free text is spelled");
     assert_eq!(lark.text, TOKEN_AFTER_TEXT);
     well_formed(&lark.text).expect("reads");
-    // bytes around the token node stay bytes; the token alone stands between them
     let lark = Grammar::Sequence(vec![
         any(&[]),
         Grammar::Sequence(vec![
@@ -353,7 +487,6 @@ fn a_token_node_after_free_text_is_reached_by_the_token_alone() {
     .expect("a word around a token node is spelled");
     assert_eq!(lark.text, TOKEN_INSIDE_WORD);
     well_formed(&lark.text).expect("reads");
-    // a vocabulary without the token refuses the grammar, as it refuses the lone token
     for vocabulary in [AddedTokens::default(), tokens(&[("<Y>", 5)], None)] {
         let missing = Grammar::Sequence(vec![any(&[]), Grammar::Token("<X>".to_string())])
             .to_lark(&vocabulary)
@@ -369,7 +502,6 @@ fn a_token_that_begins_one_forbidden_word_and_ends_another_has_one_transition_pe
         .expect("spelled");
     assert_eq!(lark.text, PREFIX_AND_SUFFIX);
     well_formed(&lark.text).expect("reads");
-    // every state of the text names the token once, in a transition that holds both sides
     for rule in lark.text.lines().filter(|line| line.starts_with('h')) {
         assert_eq!(rule.matches(" <X> ").count(), 1, "{rule}");
     }
@@ -489,9 +621,6 @@ fn every_registry_grammar_is_spelled_or_names_its_schema_style() {
     assert!(refused > 0, "the XML schema styles are refused by name");
 }
 
-/// The tables' grammars with the markers spelled as tokens ([`crate::Format::marker_tokens`]),
-/// in a vocabulary that has every terminal as an added token: the spelling the gateway sends a
-/// worker whose vocabulary has them.
 #[test]
 fn every_tokened_table_grammar_is_spelled_in_its_vocabulary() {
     let tools = tools();
@@ -530,11 +659,6 @@ fn every_tokened_table_grammar_is_spelled_in_its_vocabulary() {
     assert!(spelled > Table::ALL.len() * 3, "{spelled} spelled");
 }
 
-/// A reading of a Lark text's structure, backend-independent, for the sweeps: the header, then
-/// one definition per line, `name: body` for a rule (`name[lazy]: body` for a lazy one) or
-/// `T<n>: body` for a terminal; every rule and terminal a body names is defined exactly once;
-/// parentheses balance outside literals and regexes; every literal, regex, token reference and
-/// `%json` value closes; `start` is defined.
 fn well_formed(text: &str) -> Result<(), String> {
     let mut lines = text.lines();
     if lines.next() != Some("%llguidance {}") {
@@ -569,7 +693,6 @@ fn well_formed(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A rule name (`[a-z][a-z0-9_]*`) or a terminal name (`T<n>`).
 fn is_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
@@ -581,8 +704,6 @@ fn is_name(name: &str) -> bool {
     }
 }
 
-/// The names a body refers to collected into `named`; an error names what does not close or
-/// balance.
 fn read_body<'a>(body: &'a str, named: &mut BTreeSet<&'a str>) -> Result<(), String> {
     let bytes = body.as_bytes();
     let mut depth = 0usize;
@@ -639,8 +760,6 @@ fn read_body<'a>(body: &'a str, named: &mut BTreeSet<&'a str>) -> Result<(), Str
     Ok(())
 }
 
-/// The index of the `end` byte that closes a literal or regex opened before `from`, backslash
-/// escapes skipped.
 fn closing(bytes: &[u8], from: usize, end: u8) -> Option<usize> {
     let mut i = from;
     while i < bytes.len() {
@@ -653,9 +772,6 @@ fn closing(bytes: &[u8], from: usize, end: u8) -> Option<usize> {
     None
 }
 
-/// The end-of-sequence token (`<|im_end|>`) heads a forbidden word that goes on with bytes and
-/// another token: it never stands in free text, so the word is read as bytes across it (the lead
-/// `<|im_end|>\n` is held out before `<|sep|>` in every state) and it names no state.
 const EOS_WORD: &str = r#"%llguidance {}
 start: ("[" h1 "")
 l2[lazy]: T1 "]"
@@ -678,10 +794,6 @@ fn the_end_of_sequence_token_never_stands_in_free_text() {
     );
 }
 
-/// Free text that may not hold `a`, then the word `a<X>` with a token node: the head's lead lexeme
-/// holds `a` out of the text BEFORE the lead only (`& ~/(?s:.*)(?:a)(?s:.*)a/`), never out of the
-/// lead itself; the empty text followed by `a` and the token is valid, and a text ending in `a`
-/// before the lead is not.
 const LEAD_WITH_EXCLUDE: &str = r#"%llguidance {}
 start: ("[" h1 () "]")
 k2: T2 <X>
@@ -703,7 +815,6 @@ fn an_excluded_word_is_held_out_of_the_text_before_a_lead_not_of_the_lead() {
     .expect("spelled");
     assert_eq!(lark.text, LEAD_WITH_EXCLUDE);
     well_formed(&lark.text).expect("reads");
-    // the lead lexeme is satisfiable: `a` alone (the empty text) matches it
     let lead = lark
         .text
         .lines()
@@ -712,10 +823,6 @@ fn an_excluded_word_is_held_out_of_the_text_before_a_lead_not_of_the_lead() {
     assert!(lead.ends_with("(?s:.*)a/"), "{lead}");
 }
 
-/// Free text that may not hold `<X>ab` (a word a token begins), then the word `b<Y>` (a byte lead
-/// and a token): in the state after `<X>` the head's lead lexeme binds its start ban to the text
-/// BEFORE the lead (`& ~/(?:ab)(?s:.*)b/`), as its exclusion ban does, so the text `a` followed by
-/// the word is taken by the token path as it is by the byte path; the text `ab` is not.
 const LEAD_WITH_START_BAN: &str = r#"%llguidance {}
 start: (h1 "")
 l3[lazy]: T1 "b<Y>"
@@ -739,7 +846,6 @@ fn a_start_ban_binds_the_text_before_a_lead_not_the_lead() {
         .expect("spelled");
     assert_eq!(lark.text, LEAD_WITH_START_BAN);
     well_formed(&lark.text).expect("reads");
-    // the token path's lead lexeme in the state after <X> ends its start ban with the lead
     let lead = lark
         .text
         .lines()

@@ -1,0 +1,877 @@
+use std::{
+    collections::{vec_deque, VecDeque},
+    fmt, mem,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+#[cfg(feature = "controller")]
+use std::{
+    sync::OnceLock,
+    thread::{self, ThreadId},
+};
+
+use parking_lot::Mutex;
+#[cfg(feature = "controller")]
+use parking_lot::RwLock;
+
+use crate::{
+    engine::view::WorkerId,
+    store::{Journal, MembershipChange, Position, WorkerRow, WorkerStatus},
+};
+
+/// One replicated write, as the store told it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Event {
+    Member {
+        epoch: u64,
+        change: MembershipChange,
+        row: Option<Arc<WorkerRow>>,
+        left: Option<Arc<WorkerRow>>,
+    },
+    Status {
+        epoch: u64,
+        id: WorkerId,
+        from: WorkerStatus,
+        to: WorkerStatus,
+        overloaded: bool,
+        models: Arc<[String]>,
+    },
+    /// The first position of a term (no row): a follower learns the term before the leader's
+    /// next write. A standby journals one for an older leader's load row ([`AdoptionGuard::mark`]).
+    Term,
+    /// A generation applied, by its number only (never its spec); told to no watch.
+    Generation { generation: u64 },
+    RateLimits {
+        generation: u64,
+        /// Zero-based across admissions, in policy order.
+        limit: usize,
+    },
+}
+
+/// An event at its place in the history.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Entry {
+    pub at: Position,
+    pub event: Event,
+}
+
+/// A reader's place is not one the log holds: the reader starts again from a snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
+pub struct LogPositionLost;
+
+/// Why a store does not lead a term its replica took ([`Log::leads`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotLeading {
+    NotYet,
+    Follows(u64),
+    Past(u64),
+}
+
+/// What one reader of the watched kinds keeps between its reads ([`Log::read_if_moved`]): the state
+/// its last read reached the end of, or none.
+#[derive(Debug, Default)]
+pub struct ReadStamp(Option<u64>);
+
+struct Kept {
+    events: VecDeque<Entry>,
+    floor: Position,
+    #[cfg(feature = "controller")]
+    since: u64,
+    /// Last copy or policy since limits first applied or a snapshot's cut, even if removed before
+    /// sampling; a policy after the removal counts too (only the latest carries a document).
+    #[cfg(feature = "controller")]
+    spending: Option<u64>,
+    #[cfg(feature = "controller")]
+    limited: Option<u64>,
+}
+
+impl Kept {
+    fn of(capacity: usize) -> Self {
+        Self {
+            events: VecDeque::with_capacity(capacity),
+            floor: Position::default(),
+            #[cfg(feature = "controller")]
+            since: 0,
+            #[cfg(feature = "controller")]
+            spending: None,
+            #[cfg(feature = "controller")]
+            limited: None,
+        }
+    }
+
+    fn has_at(&self, at: Position, until: usize) -> bool {
+        at == self.floor
+            || until
+                .checked_sub(1)
+                .and_then(|last| self.events.get(last))
+                .is_some_and(|entry| entry.at == at)
+    }
+
+    fn events_from(&self, from: usize) -> vec_deque::Iter<'_, Entry> {
+        self.events.range(from..)
+    }
+
+    fn until(&self, seq: u64) -> usize {
+        first_after(self.events.len(), |index| {
+            self.events
+                .get(index)
+                .is_some_and(|entry| entry.at.seq <= seq)
+        })
+    }
+
+    #[cfg(feature = "controller")]
+    fn record_spending(&mut self, entry: &Entry, limited: impl FnOnce(u64) -> bool) {
+        let limits = match entry.event {
+            Event::RateLimits { .. } => true,
+            Event::Generation { generation } => limited(generation),
+            _ => return,
+        };
+        if limits {
+            self.limited = Some(entry.at.seq);
+        }
+        if limits || self.spending.is_some() {
+            self.spending = Some(entry.at.seq);
+        }
+    }
+
+    fn push(&mut self, capacity: usize, entry: Entry) {
+        if self.events.len() >= capacity {
+            if let Some(gone) = self.events.pop_front() {
+                self.floor = gone.at;
+            }
+        }
+        self.events.push_back(entry);
+    }
+
+    fn start(&mut self, at: Position) {
+        self.events.clear();
+        self.floor = at;
+        #[cfg(feature = "controller")]
+        {
+            self.since = at.seq;
+            self.spending = None;
+            self.limited = None;
+        }
+    }
+
+    /// Limits may have stood before the cut in entries this ring never held.
+    fn restart(&mut self, at: Position) {
+        self.start(at);
+        #[cfg(feature = "controller")]
+        {
+            self.spending = Some(at.seq);
+        }
+    }
+}
+
+/// Requires every true index to come ahead of every false one; returns `len` where none is false.
+fn first_after(len: usize, mut before: impl FnMut(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, len);
+    let mut back = 1;
+    while lo < hi {
+        let look = len.saturating_sub(back);
+        if before(look) {
+            lo = look + 1;
+            break;
+        }
+        hi = look;
+        back *= 2;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if before(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+struct Ring {
+    watched: Kept,
+    // The door writes synchronously, one call at a time. A probe on another
+    // thread can evict its entry before the call returns.
+    #[cfg(feature = "controller")]
+    reply: Option<(ThreadId, Option<Entry>)>,
+    head: Position,
+    adopting: Option<Position>,
+    /// Wrapping count: a guard gives up the pending place only while its own was the last.
+    adoptions: u32,
+    leads: bool,
+    alone: bool,
+    /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
+    /// a restart lowered the head, so such a number names one write while the log lives.
+    unnamed: u64,
+    first: Position,
+}
+
+impl Ring {
+    fn continues(&self, at: Position) -> bool {
+        self.after(at).is_some()
+    }
+
+    fn after(&self, at: Position) -> Option<vec_deque::Iter<'_, Entry>> {
+        if at.seq < self.watched.floor.seq {
+            return None;
+        }
+        let from = self.watched.until(at.seq);
+        self.watched
+            .has_at(at, from)
+            .then(|| self.watched.events_from(from))
+    }
+
+    fn fresh(&mut self, seq: u64) -> u64 {
+        self.unnamed = seq.max(self.unnamed + 1);
+        self.unnamed
+    }
+
+    fn start_after(&mut self, first: u64) {
+        let at = Position {
+            seq: first,
+            term: 0,
+        };
+        self.watched.start(at);
+        self.head = at;
+        self.first = at;
+        self.unnamed = self.unnamed.max(first);
+    }
+}
+
+#[cfg(feature = "controller")]
+type LimitReader = Box<dyn Fn(u64) -> bool + Send + Sync>;
+
+/// The last replicated writes of one store ([`Event`]s), each at its position and under its term.
+#[repr(C)]
+pub struct Log {
+    ring: Mutex<Ring>,
+    term: AtomicU64,
+    watched: usize,
+    told: Option<Box<dyn Fn() + Send + Sync>>,
+    moves: AtomicU64,
+    told_at: AtomicU64,
+    led: AtomicU64,
+    #[cfg(feature = "controller")]
+    promotion: RwLock<()>,
+    #[cfg(feature = "controller")]
+    has_limits: OnceLock<LimitReader>,
+}
+
+const _: () = {
+    assert!(mem::offset_of!(Log, ring) == 0);
+    #[cfg(target_pointer_width = "64")]
+    {
+        let fields = size_of::<Mutex<Ring>>()
+            + 4 * size_of::<AtomicU64>()
+            + size_of::<usize>()
+            + size_of::<Option<Box<dyn Fn() + Send + Sync>>>();
+        #[cfg(feature = "controller")]
+        let fields = fields + size_of::<RwLock<()>>() + size_of::<OnceLock<LimitReader>>();
+        assert!(size_of::<Log>() == fields);
+    }
+};
+
+impl fmt::Debug for Log {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Log")
+            .field("head", &self.head())
+            .field("floor", &self.floor())
+            .field("watched", &self.watched)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Log {
+    /// The most entries one read copies out, whatever its reader asks: the longest a reader holds
+    /// the log's lock.
+    pub const BATCH: usize = 256;
+
+    /// A log that retains the last `watched` writes (at least one).
+    pub fn new(watched: usize) -> Self {
+        let watched = watched.max(1);
+        Self {
+            ring: Mutex::new(Ring {
+                watched: Kept::of(watched),
+                #[cfg(feature = "controller")]
+                reply: None,
+                head: Position::default(),
+                adopting: None,
+                adoptions: 0,
+                leads: false,
+                alone: false,
+                unnamed: 0,
+                first: Position::default(),
+            }),
+            term: AtomicU64::new(0),
+            watched,
+            told: None,
+            moves: AtomicU64::new(0),
+            told_at: AtomicU64::new(0),
+            led: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            promotion: RwLock::new(()),
+            #[cfg(feature = "controller")]
+            has_limits: OnceLock::new(),
+        }
+    }
+
+    /// Writes that landed together may be told once: `told`'s reader reads the head, not a count.
+    #[must_use]
+    pub fn on_watched(mut self, told: impl Fn() + Send + Sync + 'static) -> Self {
+        self.told = Some(Box::new(told));
+        self
+    }
+
+    /// The log whose first write comes after place `first`, a number drawn per run, so a place of
+    /// another run names no write of this one.
+    #[must_use]
+    pub fn starting_after(mut self, first: u64) -> Self {
+        self.ring.get_mut().start_after(first);
+        self
+    }
+
+    /// The log of a replica whose lease lives in its own process.
+    #[must_use]
+    pub fn kept_alone(mut self) -> Self {
+        self.ring.get_mut().alone = true;
+        self
+    }
+
+    /// Whether no standby can follow the log ([`Log::kept_alone`]).
+    pub fn alone(&self) -> bool {
+        self.ring.lock().alone
+    }
+
+    /// The last write, with its term; the default before any.
+    pub fn head(&self) -> Position {
+        self.ring.lock().head
+    }
+
+    /// Bind one store. The reader runs under the ring lock and must take no other lock.
+    #[cfg(feature = "controller")]
+    pub(crate) fn track_limits(&self, has_limits: impl Fn(u64) -> bool + Send + Sync + 'static) {
+        let _ = self.has_limits.set(Box::new(has_limits));
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn spending_through(&self) -> Option<u64> {
+        self.ring.lock().watched.spending
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn limited_through(&self) -> Option<u64> {
+        self.ring.lock().watched.limited
+    }
+
+    /// The earliest place a reader continues from: every event after it is retained.
+    pub fn floor(&self) -> Position {
+        self.ring.lock().watched.floor
+    }
+
+    /// The place before the store's first write; `None` once the ring let that write go, or after
+    /// a restart at another place: a reader that holds nothing then starts from a snapshot.
+    pub fn first(&self) -> Option<Position> {
+        let ring = self.ring.lock();
+        let first = ring.first;
+        (ring.watched.floor == first).then_some(first)
+    }
+
+    /// The highest term the log has seen: the store's last take, or a later term it applied an
+    /// event of or restarted at.
+    pub fn term(&self) -> u64 {
+        self.term.load(Ordering::Relaxed)
+    }
+
+    /// The term the store followed, `None` while the store leads the log's term and its own writes
+    /// stand under it.
+    pub fn followed(&self) -> Option<u64> {
+        let ring = self.ring.lock();
+        (!ring.leads).then(|| self.term.load(Ordering::Relaxed))
+    }
+
+    /// May be asked under an object's lock and the store's membership lock: no holder of the log's
+    /// lock takes either of those.
+    pub fn leads(&self, term: u64) -> Result<(), NotLeading> {
+        let ring = self.ring.lock();
+        self.leads_in(&ring, term)
+    }
+
+    fn leads_in(&self, ring: &Ring, term: u64) -> Result<(), NotLeading> {
+        let seen = self.term.load(Ordering::Relaxed);
+        if seen < term {
+            Err(NotLeading::NotYet)
+        } else if !ring.leads {
+            Err(NotLeading::Follows(seen))
+        } else if seen == term {
+            Ok(())
+        } else {
+            Err(NotLeading::Past(seen))
+        }
+    }
+
+    /// Whether a reader that another store's history left at `at` can continue here: the log holds
+    /// that position under that term and retains every event after it.
+    pub fn holds(&self, at: Position) -> bool {
+        (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn behind(&self, at: Position) -> bool {
+        let head = self.ring.lock().head;
+        at.term != 0
+            && at.term >= head.term
+            && at
+                .seq
+                .checked_sub(head.seq)
+                .and_then(|ahead| usize::try_from(ahead).ok())
+                .is_some_and(|ahead| (1..=self.watched).contains(&ahead))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn passed(&self, at: Position) -> bool {
+        let ring = self.ring.lock();
+        at.term != 0 && (ring.watched.since..ring.watched.floor.seq).contains(&at.seq)
+    }
+
+    /// The writes after `after`, oldest first, into `out` (cleared first): at most `at_most` and
+    /// never more than [`Log::BATCH`], all under one term, so a batch splits where the term
+    /// changed.
+    pub fn read(
+        &self,
+        after: Position,
+        at_most: usize,
+        out: &mut Vec<Entry>,
+    ) -> Result<(), LogPositionLost> {
+        self.batch(after, at_most, out)?;
+        Ok(())
+    }
+
+    /// [`Log::read`] for a reader that comes back whether or not the log moved (a watch's stream).
+    pub fn read_if_moved(
+        &self,
+        stamp: &mut ReadStamp,
+        after: Position,
+        at_most: usize,
+        out: &mut Vec<Entry>,
+    ) -> Result<(), LogPositionLost> {
+        if stamp.0 == Some(self.moves.load(Ordering::Acquire)) {
+            out.clear();
+            return Ok(());
+        }
+        stamp.0 = self.batch(after, at_most, out)?;
+        Ok(())
+    }
+
+    fn batch(
+        &self,
+        after: Position,
+        at_most: usize,
+        out: &mut Vec<Entry>,
+    ) -> Result<Option<u64>, LogPositionLost> {
+        out.clear();
+        let at_most = at_most.min(Self::BATCH);
+        let ring = self.ring.lock();
+        let Some(mut events) = ring.after(after) else {
+            return Err(LogPositionLost);
+        };
+        let mut batch_term = None;
+        let mut ended = false;
+        while out.len() < at_most {
+            let Some(entry) = events.next() else {
+                ended = true;
+                break;
+            };
+            if batch_term.is_some_and(|of_batch| of_batch != entry.at.term) {
+                break;
+            }
+            batch_term = Some(entry.at.term);
+            out.push(entry.clone());
+        }
+        // Loaded under the lock still, which every move takes: the count
+        // names the state this batch read.
+        Ok(ended.then(|| self.moves.load(Ordering::Relaxed)))
+    }
+
+    /// Where the store does not lead `under`, nothing is appended, no hold ends, and the answer is
+    /// false; every other write answers true, even one let go.
+    fn push(&self, by: Option<Position>, under: Option<u64>, event: Event) -> bool {
+        debug_assert!(
+            by.is_none() || under.is_none(),
+            "a write names an applier's place or a term, never both"
+        );
+        let mut ring = self.ring.lock();
+        if under.is_some_and(|term| self.leads_in(&ring, term).is_err()) {
+            return false;
+        }
+        let held = ring.adopting.take();
+        let lands = by.filter(|at| held == Some(*at));
+        // A term's start wrote no row and is let go either way.
+        if let (Some(at), None) = (by, lands) {
+            if !self.took_since(&ring, at) || matches!(event, Event::Term) {
+                return true;
+            }
+        }
+        let at = match lands {
+            Some(at) => {
+                self.follow(&mut ring, at);
+                at
+            }
+            // The log lock keeps a leader's terms in position order.
+            None => {
+                let term = self.own(&ring);
+                let mut seq = ring.head.seq + 1;
+                if term == 0 {
+                    // A generation applied under no term takes no place:
+                    // the take that starts a term tells the standing one.
+                    if matches!(event, Event::Generation { .. }) {
+                        return true;
+                    }
+                    seq = ring.fresh(seq);
+                }
+                Position { seq, term }
+            }
+        };
+        #[cfg(feature = "controller")]
+        if let Some((writer, reply)) = &mut ring.reply {
+            if under.is_some() && reply.is_none() && *writer == thread::current().id() {
+                *reply = Some(Entry {
+                    at,
+                    event: event.clone(),
+                });
+            }
+        }
+        self.append(&mut ring, at, event);
+        true
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn recorded<T>(&self, write: impl FnOnce() -> Option<T>) -> Option<(T, Entry)> {
+        self.ring.lock().reply = Some((thread::current().id(), None));
+        let result = write();
+        let (_, entry) = self.ring.lock().reply.take()?;
+        Some((result?, entry?))
+    }
+
+    fn own(&self, ring: &Ring) -> u64 {
+        if ring.leads {
+            self.term.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    fn took_since(&self, ring: &Ring, at: Position) -> bool {
+        ring.leads && at.term < self.term.load(Ordering::Relaxed)
+    }
+
+    fn follow(&self, ring: &mut Ring, at: Position) {
+        ring.leads = false;
+        self.term.fetch_max(at.term, Ordering::Relaxed);
+    }
+
+    fn append(&self, ring: &mut Ring, at: Position, event: Event) {
+        ring.head = at;
+        let entry = Entry { at, event };
+        #[cfg(feature = "controller")]
+        ring.watched.record_spending(&entry, |generation| {
+            self.has_limits.get().is_some_and(|read| read(generation))
+        });
+        ring.watched.push(self.watched, entry);
+        self.moved(ring);
+    }
+
+    /// The count moves under the log's lock, so a batch read under that lock names the state it
+    /// read.
+    fn moved(&self, _held: &Ring) {
+        self.moves.fetch_add(1, Ordering::Release);
+    }
+
+    /// `moves` is loaded first, so the reader a telling wakes finds the log past its [`ReadStamp`]
+    /// unless it already read past that move.
+    fn tell(&self) {
+        let Some(told) = &self.told else {
+            return;
+        };
+        let moves = self.moves.load(Ordering::Acquire);
+        if self.told_at.fetch_max(moves, Ordering::AcqRel) < moves {
+            told();
+        }
+    }
+
+    /// Publish a sample in one turn so no reader sees a head inside its baseline.
+    /// `leads` reads the fence under the lock: a release leaves the log leading.
+    #[cfg(feature = "controller")]
+    pub(crate) fn publish_limits(
+        &self,
+        term: u64,
+        generation: u64,
+        limits: &[usize],
+        leads: impl FnOnce() -> bool,
+    ) -> Option<u64> {
+        let mut ring = self.ring.lock();
+        self.leads_in(&ring, term).ok()?;
+        if !leads() {
+            return None;
+        }
+        ring.adopting = None;
+        let first = ring.head.seq + 1;
+        for (&limit, seq) in limits.iter().zip(first..) {
+            self.append(
+                &mut ring,
+                Position { seq, term },
+                Event::RateLimits { generation, limit },
+            );
+        }
+        drop(ring);
+        self.tell();
+        Some(first)
+    }
+
+    /// A take holds every lease file, so cleanup may only try those locks.
+    #[cfg(feature = "controller")]
+    pub(crate) fn finish_before_take(&self, led: u64, finish: impl FnOnce() -> bool) -> bool {
+        let _guard = self.promotion.read();
+        self.led.load(Ordering::Relaxed) == led && finish()
+    }
+
+    /// A take between restoring the rows and installing the counters wins.
+    #[cfg(feature = "controller")]
+    pub(crate) fn restore_limits(&self, at: Position, install: impl FnOnce() -> bool) -> bool {
+        let ring = self.ring.lock();
+        !ring.leads && ring.head == at && install()
+    }
+
+    /// Starts a standby's application of the leader's event at `at`: while the returned guard
+    /// stands, the applier's write is journaled at `at` under the leader's term.
+    pub fn adopt(&self, at: Position) -> Result<AdoptionGuard<'_>, LogPositionLost> {
+        let mut ring = self.ring.lock();
+        let unled = ring.head.term == 0 && ring.head.seq != 0;
+        let term = self.term.load(Ordering::Relaxed);
+        let own = ring.leads && at.term == term;
+        if unled || own || at.term == 0 || at.seq != ring.head.seq + 1 || at.term < term {
+            return Err(LogPositionLost);
+        }
+        ring.adopting = Some(at);
+        ring.adoptions = ring.adoptions.wrapping_add(1);
+        Ok(AdoptionGuard {
+            log: self,
+            at,
+            nth: ring.adoptions,
+        })
+    }
+
+    /// Joins the history of the leader this store follows from its start: `at` is that history's
+    /// first position, the start of the leader's first term.
+    pub fn join(&self, at: Position) -> Result<(), LogPositionLost> {
+        let mut ring = self.ring.lock();
+        let Some(first) = at.seq.checked_sub(1) else {
+            return Err(LogPositionLost);
+        };
+        if ring.head != ring.first || at.term == 0 {
+            return Err(LogPositionLost);
+        }
+        ring.start_after(first);
+        ring.adopting = None;
+        self.follow(&mut ring, at);
+        self.append(&mut ring, at, Event::Term);
+        drop(ring);
+        self.tell();
+        Ok(())
+    }
+
+    /// Starts again at `at`, the position of a snapshot this store was restored from: nothing is
+    /// retained, the head is `at`, and the listener is told.
+    pub fn restart(&self, at: Position) -> Result<(), LogPositionLost> {
+        self.restart_untold(at)?;
+        self.tell();
+        Ok(())
+    }
+
+    fn restart_untold(&self, at: Position) -> Result<(), LogPositionLost> {
+        let mut ring = self.ring.lock();
+        let term = self.term.load(Ordering::Relaxed);
+        if at.term == 0 || at.term < term || (ring.leads && at.term == term) {
+            return Err(LogPositionLost);
+        }
+        ring.watched.restart(at);
+        ring.head = at;
+        ring.adopting = None;
+        self.follow(&mut ring, at);
+        self.moved(&ring);
+        Ok(())
+    }
+}
+
+/// An applier that keeps one binding for its guards makes the next guard before the last one drops,
+/// and the last one leaves the next one's place.
+#[derive(Debug)]
+#[must_use = "the place is given up when the guard drops"]
+pub struct AdoptionGuard<'a> {
+    log: &'a Log,
+    at: Position,
+    nth: u32,
+}
+
+impl AdoptionGuard<'_> {
+    /// Whether the applier's write landed: the head is the adopted position.
+    pub fn landed(&self) -> bool {
+        self.log.head() == self.at
+    }
+
+    /// Applies a leader's event that writes nothing to this store, the first position of a term:
+    /// the place alone is journaled.
+    pub fn mark(&self) {
+        self.record(Event::Term, || true);
+    }
+
+    #[cfg(any(feature = "controller", test))]
+    pub(crate) fn rate_limits(
+        &self,
+        generation: u64,
+        limit: usize,
+        install: impl FnOnce() -> bool,
+    ) -> bool {
+        self.record(Event::RateLimits { generation, limit }, install)
+    }
+
+    fn record(&self, event: Event, install: impl FnOnce() -> bool) -> bool {
+        let mut ring = self.log.ring.lock();
+        let Some(at) = self.pending(&mut ring) else {
+            return false;
+        };
+        if !install() {
+            return false;
+        }
+        self.log.follow(&mut ring, at);
+        self.log.append(&mut ring, at, event);
+        drop(ring);
+        self.log.tell();
+        true
+    }
+
+    fn pending(&self, ring: &mut Ring) -> Option<Position> {
+        if ring.adoptions == self.nth {
+            ring.adopting.take()
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AdoptionGuard<'_> {
+    fn drop(&mut self) {
+        let mut ring = self.log.ring.lock();
+        self.pending(&mut ring);
+    }
+}
+
+impl Journal for Log {
+    fn member(
+        &self,
+        at: Option<Position>,
+        term: Option<u64>,
+        epoch: u64,
+        change: MembershipChange,
+        row: Option<&WorkerRow>,
+        left: Option<&WorkerRow>,
+    ) -> bool {
+        // A status as a membership entry would have no wire form (no watch is told one, and a
+        // standby sent one stops).
+        if matches!(change, MembershipChange::StatusChanged { .. }) {
+            return false;
+        }
+        // The rows are copied before the log's lock is taken.
+        let copy = |row: &WorkerRow| Arc::new(row.clone());
+        self.push(
+            at,
+            term,
+            Event::Member {
+                epoch,
+                change,
+                row: row.map(copy),
+                left: left.map(copy),
+            },
+        )
+    }
+
+    fn status(
+        &self,
+        at: Option<Position>,
+        term: Option<u64>,
+        epoch: u64,
+        id: WorkerId,
+        from: WorkerStatus,
+        to: WorkerStatus,
+        overloaded: bool,
+        models: Arc<[String]>,
+    ) -> bool {
+        self.push(
+            at,
+            term,
+            Event::Status {
+                epoch,
+                id,
+                from,
+                to,
+                overloaded,
+                models,
+            },
+        )
+    }
+
+    fn generation(&self, at: Option<Position>, generation: u64) {
+        self.push(at, None, Event::Generation { generation });
+    }
+
+    fn term_rose(&self, term: u64) {
+        #[cfg(feature = "controller")]
+        let _guard = self.promotion.write();
+        let mut ring = self.ring.lock();
+        if term <= self.term.load(Ordering::Relaxed) {
+            return;
+        }
+        self.term.store(term, Ordering::Relaxed);
+        self.led.store(term, Ordering::Relaxed);
+        ring.adopting = None;
+        ring.leads = true;
+        let at = Position {
+            seq: ring.head.seq + 1,
+            term,
+        };
+        self.append(&mut ring, at, Event::Term);
+    }
+
+    fn term_followed(&self, at: Position) {
+        self.push(Some(at), None, Event::Term);
+    }
+
+    fn head(&self) -> Position {
+        Log::head(self)
+    }
+
+    fn followed(&self) -> Option<u64> {
+        Log::followed(self)
+    }
+
+    fn led(&self) -> Option<u64> {
+        Some(self.led.load(Ordering::Relaxed))
+    }
+
+    fn released(&self) {
+        self.tell();
+    }
+
+    fn restart(&self, at: Position) -> bool {
+        self.restart_untold(at).is_ok()
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/service/replication/log/tests.rs"]
+mod tests;

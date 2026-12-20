@@ -1,15 +1,11 @@
-//! Approval manager for MCP tool execution.
-//!
-//! Provides a dual-mode approval system:
-//! - **Interactive mode**: Returns approval requests to the caller for user confirmation
-//! - **Policy-only mode**: Auto-decides using the PolicyEngine
-
 use std::{
+    collections::VecDeque,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tracing::info;
@@ -26,6 +22,8 @@ use crate::{
 };
 
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+const QUEUE_KEPT: usize = 64;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct ApprovalKey {
@@ -139,6 +137,9 @@ pub enum ApprovalOutcome {
 pub struct ApprovalManager {
     policy_engine: Arc<PolicyEngine>,
     pending: DashMap<ApprovalKey, PendingApproval>,
+    /// One timeout holds for all entries, so creation order is expiry order and eviction reads the
+    /// heads alone; a decided or cancelled approval leaves only as the head.
+    creation_order: Mutex<VecDeque<(Instant, ApprovalKey)>>,
     audit_log: Arc<AuditLog>,
     approval_timeout: Duration,
 }
@@ -148,6 +149,7 @@ impl ApprovalManager {
         Self {
             policy_engine,
             pending: DashMap::new(),
+            creation_order: Mutex::new(VecDeque::new()),
             audit_log,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
         }
@@ -159,13 +161,13 @@ impl ApprovalManager {
         self
     }
 
-    /// Evicts expired pending approvals on each call.
+    /// Handle a tool call's approval in `mode`, by asking the user or applying the policy, after
+    /// evicting expired pending approvals.
     pub async fn handle_approval(
         &self,
         mode: ApprovalMode,
         params: ApprovalParams<'_>,
     ) -> McpResult<ApprovalOutcome> {
-        // Lazy cleanup of expired approvals
         self.evict_expired();
 
         match mode {
@@ -191,12 +193,12 @@ impl ApprovalManager {
         let key = ApprovalKey::new(params.request_id, params.server_key, params.elicitation_id);
 
         if self.pending.contains_key(&key) {
-            return Err(ApprovalError::AlreadyPending(key.to_string()).into());
+            return Err(ApprovalError::AlreadyPending(key.elicitation_id).into());
         }
 
         let (tx, rx) = oneshot::channel();
 
-        let pending = PendingApproval {
+        let mut pending = PendingApproval {
             key: key.clone(),
             tool_name: params.tool_name.to_string(),
             hints: params.hints.clone(),
@@ -213,7 +215,15 @@ impl ApprovalManager {
             DecisionSource::UserInteractive,
         );
 
-        self.pending.insert(key.clone(), pending);
+        // The time is read and the entry laid under the lock of the queue,
+        // so the queue stands in creation order.
+        let (queue_key, map_key) = (key.clone(), key.clone());
+        {
+            let mut order = self.creation_order.lock();
+            pending.created_at = Instant::now();
+            order.push_back((pending.created_at, queue_key));
+            self.pending.insert(map_key, pending);
+        }
 
         let approval_request = McpApprovalRequest {
             server_key: params.server_key.to_string(),
@@ -272,7 +282,6 @@ impl ApprovalManager {
             DecisionSource::UserInteractive,
         );
 
-        // Send response to waiting handler
         pending
             .response_tx
             .send(decision)
@@ -290,10 +299,37 @@ impl ApprovalManager {
     }
 
     pub fn evict_expired(&self) {
+        self.evict_expired_heads();
+    }
+
+    /// Drops the expired pending approvals and answers how many heads of the creation queue it
+    /// read.
+    fn evict_expired_heads(&self) -> usize {
         let now = Instant::now();
         let timeout = self.approval_timeout;
-        self.pending
-            .retain(|_, pending| now.duration_since(pending.created_at) < timeout);
+        let mut order = self.creation_order.lock();
+        let mut read = 0;
+        while let Some((created_at, key)) = order.front() {
+            read += 1;
+            if now.duration_since(*created_at) < timeout {
+                // Not expired: where its approval is gone (decided or cancelled) the head leaves
+                // all the same.
+                if self.pending.contains_key(key) {
+                    break;
+                }
+            } else {
+                // The entry under this key may be a later one: it goes
+                // only where it is expired itself.
+                self.pending.remove_if(key, |_, pending| {
+                    now.duration_since(pending.created_at) >= timeout
+                });
+            }
+            order.pop_front();
+        }
+        if order.is_empty() && order.capacity() > QUEUE_KEPT {
+            order.shrink_to(QUEUE_KEPT);
+        }
+        read
     }
 
     pub fn policy_engine(&self) -> &Arc<PolicyEngine> {
@@ -325,145 +361,5 @@ impl ApprovalManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_manager() -> ApprovalManager {
-        let audit_log = Arc::new(AuditLog::new());
-        let policy_engine = Arc::new(PolicyEngine::new(audit_log.clone()));
-        ApprovalManager::new(policy_engine, audit_log)
-    }
-
-    /// The approval parameters of the request `req-1` for `tool_name` on
-    /// `server` (the elicitation `elicit-1`), with `message` for the user,
-    /// under `hints` and `tenant`.
-    fn approval_params<'a>(
-        tool_name: &'a str,
-        message: &'a str,
-        hints: &'a ToolAnnotations,
-        tenant: &'a TenantContext,
-    ) -> ApprovalParams<'a> {
-        ApprovalParams {
-            request_id: "req-1",
-            server_key: "server",
-            elicitation_id: "elicit-1",
-            tool_name,
-            hints,
-            message,
-            tenant_ctx: tenant,
-        }
-    }
-
-    #[tokio::test]
-    async fn test_policy_only_mode() {
-        let manager = test_manager();
-        let tenant = TenantContext::new("test");
-        let hints = ToolAnnotations::new().with_read_only(true);
-
-        let params = approval_params("read_tool", "Allow read?", &hints, &tenant);
-
-        let outcome = manager
-            .handle_approval(ApprovalMode::PolicyOnly, params)
-            .await
-            .unwrap();
-
-        match outcome {
-            ApprovalOutcome::Decided(decision) => assert!(decision.is_allowed()),
-            ApprovalOutcome::Pending { .. } => panic!("Expected decided outcome"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_interactive_mode_pending() {
-        let manager = test_manager();
-        let tenant = TenantContext::new("test");
-        let hints = ToolAnnotations::new().with_destructive(true);
-
-        let params = approval_params("delete_tool", "Allow delete?", &hints, &tenant);
-
-        let outcome = manager
-            .handle_approval(ApprovalMode::Interactive, params)
-            .await
-            .unwrap();
-
-        match outcome {
-            ApprovalOutcome::Pending {
-                key,
-                approval_request,
-                ..
-            } => {
-                assert_eq!(key.request_id, "req-1");
-                assert_eq!(approval_request.tool_name, "delete_tool");
-                assert!(manager.has_pending(&key));
-            }
-            ApprovalOutcome::Decided(_) => panic!("Expected pending outcome"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_interactive_resolve() {
-        let manager = test_manager();
-        let tenant = TenantContext::new("test");
-        let hints = ToolAnnotations::new();
-
-        let params = approval_params("tool", "Allow?", &hints, &tenant);
-
-        let outcome = manager
-            .handle_approval(ApprovalMode::Interactive, params)
-            .await
-            .unwrap();
-
-        let rx = match outcome {
-            ApprovalOutcome::Pending { rx, .. } => rx,
-            ApprovalOutcome::Decided(_) => panic!("Expected pending"),
-        };
-
-        manager
-            .resolve("req-1", "server", "elicit-1", true, None, &tenant)
-            .await
-            .unwrap();
-
-        let decision = rx.await.unwrap();
-        assert!(decision.is_approved());
-        assert_eq!(manager.pending_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_resolve_not_found() {
-        let manager = test_manager();
-        let tenant = TenantContext::new("test");
-
-        let result = manager
-            .resolve("nonexistent", "server", "elicit", true, None, &tenant)
-            .await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_duplicate_pending() {
-        let manager = test_manager();
-        let tenant = TenantContext::new("test");
-        let hints = ToolAnnotations::new();
-
-        let params = approval_params("tool", "Allow?", &hints, &tenant);
-
-        manager
-            .handle_approval(ApprovalMode::Interactive, params)
-            .await
-            .unwrap();
-
-        let params2 = approval_params("tool", "Allow?", &hints, &tenant);
-
-        let result = manager
-            .handle_approval(ApprovalMode::Interactive, params2)
-            .await;
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_evict_expired() {
-        let manager = test_manager().with_timeout(Duration::from_millis(1));
-        manager.evict_expired();
-        assert_eq!(manager.pending_count(), 0);
-    }
-}
+#[path = "../../tests/unit/approval/manager/tests.rs"]
+mod tests;

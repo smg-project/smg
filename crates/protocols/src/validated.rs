@@ -1,11 +1,4 @@
-// Validated JSON extractor for automatic request validation
-//
-// This module provides a ValidatedJson extractor that automatically validates
-// requests using the validator crate's Validate trait.
-
-/// Trait for request types that need post-deserialization normalization
 pub trait Normalizable {
-    /// Normalize the request by applying defaults and transformations
     fn normalize(&mut self) {
         // Default: no-op
     }
@@ -16,7 +9,7 @@ use std::borrow::Cow;
 
 #[cfg(feature = "axum")]
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{
         path::ErrorKind,
         rejection::{
@@ -25,12 +18,12 @@ use axum::{
         FromRequest, FromRequestParts, Path, Query, Request,
     },
     http::{
-        header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
+        header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
         request::Parts,
         HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
-    Json,
+    BoxError, Json,
 };
 #[cfg(feature = "axum")]
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
@@ -64,12 +57,6 @@ use crate::{
 #[cfg(feature = "axum")]
 pub struct ValidatedJson<T>(pub T);
 
-/// A body a route reads as a JSON value and checks itself (the Conversations
-/// routes): it rides the validated extractor for the envelope its refusals
-/// take, with nothing to validate or normalize before the handler sees it.
-/// A repeated key is refused as a typed body's is, at the body's own keys
-/// and at any depth below them; the keys of `metadata` keep the last value,
-/// as that map's do in a typed body.
 #[cfg(feature = "axum")]
 #[derive(Debug)]
 pub struct ValueBody(pub Value);
@@ -81,9 +68,6 @@ impl<'de> serde::Deserialize<'de> for ValueBody {
     }
 }
 
-/// [`ValueBody`]'s reader. The `metadata` member of the body's own object is
-/// left to [`Value`]'s own reader, as a typed body's `metadata` map is read:
-/// a repeated key of that map answers the same on every route.
 #[cfg(feature = "axum")]
 struct BodyVisitor;
 
@@ -145,19 +129,11 @@ impl Validate for ValueBody {
 #[cfg(feature = "axum")]
 impl Normalizable for ValueBody {}
 
-/// The `error.code` of a body this extractor refused, carried as a response
-/// extension: the gateway's HTTP metrics read it when a response did not come
-/// from the gateway's own error builder, so the `error_code` label records the
-/// code the client sees (`json_parse_error`, `integer_below_min_value`, ...).
 /// The codes are the extractor's own fixed set, never client input.
 #[cfg(feature = "axum")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectionCode(pub String);
 
-/// The gateway's JSON error envelope for a rejected request body: the public
-/// API's shape (`message`, `type`, `param`, `code`), `code` a string and
-/// `param` the offending field when one is known; the code also rides on the
-/// response as a [`RejectionCode`] extension.
 #[cfg(feature = "axum")]
 pub(crate) fn rejection(
     status: StatusCode,
@@ -183,21 +159,10 @@ pub(crate) fn rejection(
     response
 }
 
-/// The axum prefix of a body that deserialized into the wrong shape; the rest
-/// is serde's message, with the path to the offending value in front when the
-/// value is nested (`messages[0].content: invalid type ...`).
 #[cfg(feature = "axum")]
 const DESERIALIZE_PREFIX: &str = "Failed to deserialize the JSON body into the target type: ";
 
-/// The words serde opens a reason with, in the order the public API's `code`
-/// is read from them (the longer `invalid value: integer `-` before `invalid
-/// value`): `missing_required_parameter` for a field that is not there,
-/// `unknown_parameter` for one the type does not know, `invalid_value` for a
-/// value outside an enumeration, `integer_below_min_value` for a negative
-/// integer where the field cannot be negative, `invalid_type` for a value of
-/// the wrong shape (a body that is not an object included; a JSON array
-/// where an object was expected is a wrong type too, whether serde reports
-/// the type or the length of the sequence).
+/// Order matters: the longer ``invalid value: integer `-`` must come before `invalid value`.
 #[cfg(feature = "axum")]
 const SERDE_REASONS: &[(&str, &str)] = &[
     ("missing field `", "missing_required_parameter"),
@@ -210,7 +175,6 @@ const SERDE_REASONS: &[(&str, &str)] = &[
     ("data did not match any variant", "invalid_type"),
 ];
 
-/// Whether `text` opens with one of serde's reasons.
 #[cfg(feature = "axum")]
 fn opens_a_reason(text: &str) -> bool {
     SERDE_REASONS
@@ -218,21 +182,8 @@ fn opens_a_reason(text: &str) -> bool {
         .any(|(words, _)| text.starts_with(words))
 }
 
-/// Serde's message without axum's prefix (split at the prefix's first copy:
-/// axum's comes before serde's text, a client's value after it), as the path
-/// serde puts in front of a nested value (`messages[0].content`) and the
-/// reason. The path is the first `: ` split's head when that head reads as a
-/// path (field names and indexes); the reason is the rest, serde's own words
-/// or a custom error's, and a value a custom error repeats cannot move the
-/// split, whatever it says. A key that is no plain path (a space, a colon, a
-/// letter outside ASCII) is a path all the same: the reason is then found by
-/// serde's own words, at the first split whose remainder opens with one
-/// (serde quotes the value it refused after its words, never before). This
-/// order cuts a key with a colon and a space in it at the colon and folds
-/// its parts into a path (`a: b` reads as `a.b`); serde's words then name
-/// the key whole and the param reads it back from them. One case it reads
-/// wrong: a key that is no plain path, in front of a custom error, keeps no
-/// path.
+/// Split at the prefix's first copy, since a client's value comes after axum's prefix. A key that
+/// is no plain path, in front of a custom error, keeps no path.
 #[cfg(feature = "axum")]
 fn deserialize_detail(message: &str) -> (Option<Cow<'_, str>>, &str) {
     let detail = message
@@ -252,14 +203,13 @@ fn deserialize_detail(message: &str) -> (Option<Cow<'_, str>>, &str) {
     };
     match splits.next() {
         Some((head, mut reason)) if is_path(head) => {
-            // A reader that read a buffered value itself (an item's message,
-            // a message's part) puts the path it tracked in front of the
-            // reason, under serde's: the two fold into one path.
             let mut path = Cow::Borrowed(head);
             while !opens_a_reason(reason) {
                 match reason.split_once(": ") {
                     Some((inner, rest)) if is_path(inner) => {
-                        path = Cow::Owned(format!("{path}.{inner}"));
+                        let folded = path.to_mut();
+                        folded.push('.');
+                        folded.push_str(inner);
                         reason = rest;
                     }
                     _ => break,
@@ -277,9 +227,6 @@ fn deserialize_detail(message: &str) -> (Option<Cow<'_, str>>, &str) {
     }
 }
 
-/// The public API's `code` for a body the deserializer refused: the code of
-/// the first of [`SERDE_REASONS`] its reason opens with (see
-/// [`deserialize_detail`]), `json_parse_error` for anything else.
 #[cfg(feature = "axum")]
 fn deserialize_code(message: &str) -> &'static str {
     let (_, reason) = deserialize_detail(message);
@@ -289,9 +236,6 @@ fn deserialize_code(message: &str) -> &'static str {
         .map_or("json_parse_error", |(_, code)| code)
 }
 
-/// The field a deserialization error is about, as the public API's `param`:
-/// the path serde recorded, the field a `missing field` / `unknown field`
-/// reason names, or both (`items[0].role`); None for a syntax error.
 #[cfg(feature = "axum")]
 fn param_from_deserialize_message(message: &str) -> Option<String> {
     let (path, reason) = deserialize_detail(message);
@@ -301,12 +245,9 @@ fn param_from_deserialize_message(message: &str) -> Option<String> {
         .and_then(|rest| rest.split_once('`'))
         .map(|(field, _)| field);
     match (path.as_deref(), field) {
-        // A refused unknown key is already the last segment of serde's path.
         (Some(path), Some(field)) if path == field || path.ends_with(&format!(".{field}")) => {
             Some(path.to_string())
         }
-        // A key with a colon and a space in it folded into the path; serde's
-        // words name it whole.
         (Some(path), Some(field)) if field.contains(": ") && path == field.replace(": ", ".") => {
             Some(field.to_string())
         }
@@ -317,14 +258,10 @@ fn param_from_deserialize_message(message: &str) -> Option<String> {
     }
 }
 
-/// The key the validator crate files a rule over the whole request under
-/// (and a rule over one nested value, under that value's path). It is the
-/// crate's own and names no field of the public API: it is never printed
-/// and never a `param`.
+/// The validator crate's own key; it is never printed and never a `param`.
 #[cfg(feature = "axum")]
 const WHOLE_REQUEST_KEY: &str = "__all__";
 
-/// `key` under `prefix`: the key alone at the top, else `prefix.key`.
 #[cfg(feature = "axum")]
 fn join(prefix: &str, key: &str) -> String {
     if prefix.is_empty() {
@@ -334,8 +271,6 @@ fn join(prefix: &str, key: &str) -> String {
     }
 }
 
-/// The path of a report entry: a field's key under its prefix; the prefix
-/// itself for a rule over the whole value.
 #[cfg(feature = "axum")]
 fn path_of(prefix: &str, key: &str) -> String {
     if key == WHOLE_REQUEST_KEY {
@@ -345,8 +280,6 @@ fn path_of(prefix: &str, key: &str) -> String {
     }
 }
 
-/// The report's entries in sorted key order, so that the same report always
-/// reads the same way.
 #[cfg(feature = "axum")]
 fn sorted_entries(errors: &ValidationErrors) -> Vec<(&Cow<'static, str>, &ValidationErrorsKind)> {
     let mut entries: Vec<_> = errors.errors().iter().collect();
@@ -354,13 +287,6 @@ fn sorted_entries(errors: &ValidationErrors) -> Vec<(&Cow<'static, str>, &Valida
     entries
 }
 
-/// The first violation of a validation report, as the public API's
-/// (`param`, `code`): the path of the field (`items[1].role`; the field a
-/// rule checked across fields names for itself, `FIELD_PARAM`; None for a
-/// rule over the whole request that names none) and the code of the rule,
-/// validator's built-in rules named the way the public API names them. Keys
-/// are visited in sorted order, so the same report always yields the same
-/// pair.
 #[cfg(feature = "axum")]
 fn first_violation(errors: &ValidationErrors) -> (Option<String>, String) {
     fn walk(errors: &ValidationErrors, prefix: &str) -> Option<(Option<String>, String)> {
@@ -395,15 +321,6 @@ fn first_violation(errors: &ValidationErrors) -> (Option<String>, String) {
     walk(errors, "").unwrap_or_else(|| (None, "invalid_value".to_string()))
 }
 
-/// The refusal's message for a validation report: the violations each on a
-/// line of their own, in the order [`first_violation`] visits them (the
-/// first line is the violation whose `param` and `code` the envelope
-/// carries); `field: message` for a field's rule with a message of its own,
-/// a nested field by its path (`items[1].role: ...`), the sentence alone for
-/// a built-in rule without one (it names the field itself, [`sentence_of`]),
-/// and the message alone for a rule over the whole
-/// request, whose key in the report is the validator crate's own
-/// (`WHOLE_REQUEST_KEY`) and no field of the public API.
 #[cfg(feature = "axum")]
 fn message_of(errors: &ValidationErrors) -> String {
     fn walk(out: &mut String, errors: &ValidationErrors, prefix: &str) {
@@ -414,9 +331,6 @@ fn message_of(errors: &ValidationErrors) -> String {
                     if !out.is_empty() {
                         out.push('\n');
                     }
-                    // A built-in rule's sentence names the field itself; a
-                    // message of a rule's own (or the library's rendering of
-                    // a rule the sentence cannot read) stands under the path.
                     let sentences: Vec<Option<String>> = field_errors
                         .iter()
                         .map(|error| sentence_of(&path, error))
@@ -450,13 +364,6 @@ fn message_of(errors: &ValidationErrors) -> String {
     out
 }
 
-/// The sentence for a built-in `range` or `length` rule that carries no
-/// message of its own, in the form the routes' own rules use (`Invalid
-/// 'top_p': decimal above maximum value. Expected a value <= 1, but got 2
-/// instead.`) instead of the validator crate's rendering of the rule's name
-/// and parameters (`Validation error: range [{"min": Number(1), "value":
-/// Number(0)}]`); `None` for a rule with a message of its own, or one whose
-/// value or bound the report does not carry, which print as before.
 #[cfg(feature = "axum")]
 fn sentence_of(path: &str, error: &ValidationError) -> Option<String> {
     if error.message.is_some() {
@@ -470,10 +377,8 @@ fn sentence_of(path: &str, error: &ValidationError) -> Option<String> {
             let (what, got) = match value {
                 Some(v) if v.is_i64() || v.is_u64() => ("an integer", v.to_string()),
                 Some(v) => match v.as_f64() {
-                    // A decimal field (an `f32` throughout the crate) reaches
-                    // the report widened to `f64` (`2.1` as
-                    // `2.0999999046325684`): a value that round-trips through
-                    // `f32` prints as one.
+                    // A decimal field (`f32`) reaches the report widened to `f64`, so a value that
+                    // round-trips through `f32` prints as one.
                     Some(f) if f64::from(f as f32) == f => ("a value", (f as f32).to_string()),
                     Some(f) => ("a value", f.to_string()),
                     None => return None,
@@ -517,7 +422,6 @@ fn sentence_of(path: &str, error: &ValidationError) -> Option<String> {
                 ("maximum", "too long")
             };
             Some(if kind == "object" {
-                // The routes' form for a property count.
                 let words = if below { "too few" } else { "too many" };
                 let noun = if len == 1 { "property" } else { "properties" };
                 format!("Invalid '{field}': {words} properties. The object has {len} {noun}, but the {bound_word} is {limit}.")
@@ -531,9 +435,6 @@ fn sentence_of(path: &str, error: &ValidationError) -> Option<String> {
     }
 }
 
-/// The public API's code for a validation error: a custom rule's own code
-/// passes through (`tool_choice_requires_tools`), validator's built-in rules
-/// get the public API's names for the same conditions.
 #[cfg(feature = "axum")]
 fn public_code(error: &ValidationError) -> String {
     match error.code.as_ref() {
@@ -562,8 +463,6 @@ fn bound(error: &ValidationError, name: &str) -> Option<f64> {
     error.params.get(name).and_then(Value::as_f64)
 }
 
-/// `integer_below_min_value`, `decimal_above_max_value`, ...: the kind of the
-/// value and the bound it crossed.
 #[cfg(feature = "axum")]
 fn range_code(error: &ValidationError) -> String {
     let value = error.params.get("value");
@@ -588,8 +487,6 @@ fn range_code(error: &ValidationError) -> String {
     }
 }
 
-/// `string_above_max_length`, `empty_array`, `object_above_max_properties`,
-/// ...: the kind of the value and the bound its length crossed.
 #[cfg(feature = "axum")]
 fn length_code(error: &ValidationError) -> String {
     let (kind, unit, len) = match error.params.get("value") {
@@ -614,13 +511,7 @@ fn length_code(error: &ValidationError) -> String {
     }
 }
 
-/// Whether the request declares the plain `application/json` content type,
-/// bare or with well-formed `name=value` parameters (a token name; a token
-/// or a non-empty quoted string as the value; a parameter may follow its `;`
-/// after spaces, nothing else): a strict subset of what axum's extractor
-/// accepts, parsed directly. A `+json` suffix, a parameter the check doubts,
-/// whitespace where the MIME grammar has none, or anything else is left to
-/// axum's extractor, which decides as before.
+/// A strict subset of what axum's extractor accepts; anything else is left to that extractor.
 #[cfg(feature = "axum")]
 fn has_plain_json_content_type(req: &Request) -> bool {
     let Some(value) = req
@@ -635,8 +526,6 @@ fn has_plain_json_content_type(req: &Request) -> bool {
     mime.eq_ignore_ascii_case("application/json") && parts.all(is_mime_parameter)
 }
 
-/// `name=value` after the spaces that may follow the `;`: a token name and a
-/// token or non-empty quoted-string value, with no whitespace of its own.
 #[cfg(feature = "axum")]
 fn is_mime_parameter(part: &str) -> bool {
     fn is_token(text: &str) -> bool {
@@ -648,9 +537,6 @@ fn is_mime_parameter(part: &str) -> bool {
     let Some((name, value)) = part.trim_start_matches(' ').split_once('=') else {
         return false;
     };
-    // A quoted value: non-empty, printable ASCII and spaces only (no tab, no
-    // control character, no inner quote, no backslash escape), the part of
-    // the grammar axum's parser and this check read alike.
     let quoted = value.len() >= 3
         && value.starts_with('"')
         && value.ends_with('"')
@@ -660,13 +546,8 @@ fn is_mime_parameter(part: &str) -> bool {
     is_token(name) && (is_token(value) || quoted)
 }
 
-/// The `Content-Encoding` of a request whose body a JSON extractor cannot
-/// read: any but `identity`, in whichever field of a repeated header or
-/// position of a comma-separated list it stands (a list is read coding by
-/// coding, as a combined field is one; the first coding the gateway does
-/// not decode is the one named). The gateway decodes no content encoding,
-/// so a compressed body would be parsed as JSON and refused as one; the
-/// header is answered first, as 415, by both JSON extractors.
+/// The first `Content-Encoding` that is not `identity`, `gzip` included: a JSON extractor reads a
+/// body under `gzip` alone through [`gunzipped`].
 #[cfg(feature = "axum")]
 pub fn undecodable_content_encoding(req: &Request) -> Option<String> {
     req.headers()
@@ -681,14 +562,9 @@ pub fn undecodable_content_encoding(req: &Request) -> Option<String> {
         .find(|encoding| !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity"))
 }
 
-/// The most of a client's header value a refusal's message echoes: the
-/// value is the client's own text, cut here so that the message stays one
-/// line.
 #[cfg(feature = "axum")]
 const HEADER_ECHO_CHARS: usize = 64;
 
-/// A header value as a refusal's message echoes it: a value longer than the
-/// echo bound, counted in characters, is cut there and the cut marked.
 #[cfg(feature = "axum")]
 pub fn header_echo(value: &str) -> String {
     let mut chars = value.chars();
@@ -699,18 +575,12 @@ pub fn header_echo(value: &str) -> String {
     shown
 }
 
-/// The message of the 415 a JSON body under an encoding the gateway does
-/// not decode is answered with; the coding is echoed as [`header_echo`]
-/// shows it.
 #[cfg(feature = "axum")]
 pub fn content_encoding_message(encoding: &str) -> String {
     let echo = header_echo(encoding);
     format!("Content-Encoding `{echo}` is not decoded: send the JSON body unencoded")
 }
 
-/// The 415 with its `Accept-Encoding: identity`, the header by which a
-/// client that compresses its requests tells an encoding refusal from a
-/// media-type one (RFC 9110, sections 12.5.3 and 15.5.16).
 #[cfg(feature = "axum")]
 pub fn with_accept_encoding_identity(mut response: Response) -> Response {
     response
@@ -719,15 +589,227 @@ pub fn with_accept_encoding_identity(mut response: Response) -> Response {
     response
 }
 
-/// The gateway's answer to a body axum's extractor refused.
+#[cfg(feature = "axum")]
+fn content_codings(req: &Request) -> impl Iterator<Item = String> + '_ {
+    req.headers()
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .flat_map(|value| {
+            String::from_utf8_lossy(value.as_bytes())
+                .split(',')
+                .map(|coding| coding.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+}
+
+#[cfg(feature = "axum")]
+const MORE_THAN_ONE_CODING: &str =
+    "A body under more than one Content-Encoding is not decoded: send the JSON body unencoded";
+
+#[cfg(feature = "axum")]
+fn gzip_codings(req: &Request) -> Result<usize, String> {
+    let mut gzips = 0_usize;
+    for coding in content_codings(req) {
+        if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
+            return Err(content_encoding_message(&coding));
+        }
+        gzips += 1;
+    }
+    Ok(gzips)
+}
+
+/// A caller that passes a body on unread asks this before handing the request to a JSON extractor.
+#[cfg(feature = "axum")]
+pub fn under_gzip_alone(req: &Request) -> bool {
+    matches!(gzip_codings(req), Ok(1))
+}
+
+#[cfg(feature = "axum")]
+#[derive(Debug)]
+struct BrokenGzip(std::io::Error);
+
+#[cfg(feature = "axum")]
+impl std::fmt::Display for BrokenGzip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not a valid gzip stream: {}", self.0)
+    }
+}
+
+#[cfg(feature = "axum")]
+impl std::error::Error for BrokenGzip {}
+
+/// Each member costs a decoder of its own however few bytes it holds, a cost no byte limit counts,
+/// so a body of more members is refused as a broken stream.
+#[cfg(feature = "axum")]
+const MOST_GZIP_MEMBERS: usize = 64;
+
+/// Deflate makes about a thousand bytes of one, so the body limit alone would let a small upload be
+/// held as a large body.
+#[cfg(feature = "axum")]
+const MOST_INFLATE_RATIO: usize = 200;
+
+#[cfg(feature = "axum")]
+const INFLATE_SLACK: usize = 1024 * 1024;
+
+/// A body, not a stream for `Body::from_stream`: the framework boxes a stream's error twice, and
+/// its extractors look for the payload limit's error at the depth of a body.
+#[cfg(feature = "axum")]
+struct Gunzipped {
+    wire: Body,
+    read: Bytes,
+    decoder: Option<flate2::write::GzDecoder<Vec<u8>>>,
+    /// The members that ended with bytes behind them.
+    members: usize,
+    sent: usize,
+    decoded: usize,
+}
+
+#[cfg(feature = "axum")]
+impl Gunzipped {
+    fn frame(&mut self, chunk: Vec<u8>) -> Result<http_body::Frame<Bytes>, BoxError> {
+        self.decoded = self.decoded.saturating_add(chunk.len());
+        let most = self
+            .sent
+            .saturating_mul(MOST_INFLATE_RATIO)
+            .saturating_add(INFLATE_SLACK);
+        if self.decoded > most {
+            self.decoder = None;
+            let bound = format!("it decodes to more than {MOST_INFLATE_RATIO} times its size");
+            return Err(BrokenGzip(std::io::Error::other(bound)).into());
+        }
+        Ok(http_body::Frame::data(Bytes::from(chunk)))
+    }
+}
+
+#[cfg(feature = "axum")]
+impl http_body::Body for Gunzipped {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        use std::task::Poll;
+
+        let this = &mut *self;
+        loop {
+            let Some(decoder) = this.decoder.as_mut() else {
+                return Poll::Ready(None);
+            };
+            if this.read.is_empty() {
+                let wire = std::pin::Pin::new(&mut this.wire);
+                match std::task::ready!(http_body::Body::poll_frame(wire, cx)) {
+                    Some(Ok(frame)) => {
+                        if let Ok(read) = frame.into_data() {
+                            this.sent = this.sent.saturating_add(read.len());
+                            this.read = read;
+                        }
+                        continue;
+                    }
+                    // Boxed once, as the wire's was, so a wire over the payload limit reads as a
+                    // plain body over it does.
+                    Some(Err(err)) => {
+                        this.decoder = None;
+                        return Poll::Ready(Some(Err(err.into_inner())));
+                    }
+                    // A request with no body is not a broken stream, whatever its header names.
+                    None if this.sent == 0 => {
+                        this.decoder = None;
+                        return Poll::Ready(None);
+                    }
+                    None => {
+                        let ended = decoder.try_finish();
+                        let rest = std::mem::take(decoder.get_mut());
+                        this.decoder = None;
+                        return Poll::Ready(match ended {
+                            Err(err) => Some(Err(BrokenGzip(err).into())),
+                            Ok(()) if rest.is_empty() => None,
+                            Ok(()) => Some(this.frame(rest)),
+                        });
+                    }
+                }
+            }
+            match std::io::Write::write(decoder, &this.read) {
+                // Once a member has ended, the decoder takes no byte of a non-empty read; the bytes
+                // left belong to the next member.
+                Ok(0) => {
+                    let ended = decoder.try_finish();
+                    let chunk = std::mem::take(decoder.get_mut());
+                    this.members += 1;
+                    let ended = match ended {
+                        Ok(()) if this.members >= MOST_GZIP_MEMBERS => {
+                            let bound = format!("more than {MOST_GZIP_MEMBERS} members");
+                            Err(std::io::Error::other(bound))
+                        }
+                        ended => ended,
+                    };
+                    if let Err(err) = ended {
+                        this.decoder = None;
+                        return Poll::Ready(Some(Err(BrokenGzip(err).into())));
+                    }
+                    *decoder = flate2::write::GzDecoder::new(Vec::new());
+                    if !chunk.is_empty() {
+                        return Poll::Ready(Some(this.frame(chunk)));
+                    }
+                }
+                Ok(taken) => {
+                    bytes::Buf::advance(&mut this.read, taken);
+                    let chunk = std::mem::take(decoder.get_mut());
+                    if !chunk.is_empty() {
+                        return Poll::Ready(Some(this.frame(chunk)));
+                    }
+                }
+                Err(err) => {
+                    this.decoder = None;
+                    return Poll::Ready(Some(Err(BrokenGzip(err).into())));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+pub fn gunzipped(req: Request) -> Result<Request, String> {
+    match gzip_codings(&req)? {
+        0 => return Ok(req),
+        1 => {}
+        _ => return Err(MORE_THAN_ONE_CODING.to_string()),
+    }
+    let (mut parts, body) = req.into_parts();
+    parts.headers.remove(CONTENT_ENCODING);
+    parts.headers.remove(CONTENT_LENGTH);
+    let decoded = Gunzipped {
+        wire: body,
+        read: Bytes::new(),
+        decoder: Some(flate2::write::GzDecoder::new(Vec::new())),
+        members: 0,
+        sent: 0,
+        decoded: 0,
+    };
+    Ok(Request::from_parts(parts, Body::new(decoded)))
+}
+
+#[cfg(feature = "axum")]
+pub fn broken_gzip_message(mut error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    loop {
+        if let Some(BrokenGzip(reason)) = error.downcast_ref::<BrokenGzip>() {
+            return Some(format!(
+                "Content-Encoding `gzip`: the body is not a valid gzip stream ({reason})"
+            ));
+        }
+        error = error.source()?;
+    }
+}
+
 #[cfg(feature = "axum")]
 fn json_rejection(err: JsonRejection) -> Response {
-    // A body that crosses the payload limit is a size error,
-    // not a client JSON error: a declared Content-Length over
-    // the limit is already refused with 413 before the body,
-    // and a chunked upload must get the same answer the moment
-    // it crosses the limit (reading stops there; the frames
-    // after it are never pulled in).
+    if let Some(message) = broken_gzip_message(&err) {
+        return rejection(StatusCode::BAD_REQUEST, "json_parse_error", None, message);
+    }
+    // A chunked upload that crosses the payload limit gets the same 413 a declared Content-Length
+    // over it gets.
     if let JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
         FailedToBufferBody::LengthLimitError(_),
     )) = &err
@@ -742,7 +824,6 @@ fn json_rejection(err: JsonRejection) -> Response {
     let (code, error_message) = match err {
         JsonRejection::JsonDataError(e) => {
             let mut message = format!("Invalid JSON data: {e}");
-            // A path a reader tracked under serde's reads as one path.
             if let (Some(Cow::Owned(path)), reason) = deserialize_detail(&message) {
                 message = format!("Invalid JSON data: {DESERIALIZE_PREFIX}{path}: {reason}");
             }
@@ -762,61 +843,231 @@ fn json_rejection(err: JsonRejection) -> Response {
 #[cfg(feature = "axum")]
 impl<S, T> FromRequest<S> for ValidatedJson<T>
 where
-    T: DeserializeOwned + Validate + Normalizable + Send,
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
     S: Send + Sync,
 {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        if let Some(encoding) = undecodable_content_encoding(&req) {
-            return Err(with_accept_encoding_identity(rejection(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "json_parse_error",
-                None,
-                content_encoding_message(&encoding),
-            )));
-        }
-        // A body under the plain `application/json` content type is read and
-        // parsed once, directly; axum's extractor parses it a second time only
-        // when that fails, so that the rejection names the path of the failing
-        // field as before. (axum's extractor always parses with path tracking,
-        // a chain of allocations per nested value: 118 of a tool-heavy chat
-        // request's 2,652 allocation calls, measured 2026-10-21.) Any other
-        // content type goes to axum's extractor as a whole, which decides what
-        // it accepts and how it refuses.
-        let Json(mut data) = if has_plain_json_content_type(&req) {
-            let bytes = Bytes::from_request(req, state)
-                .await
-                .map_err(|err| json_rejection(JsonRejection::from(err)))?;
-            match serde_json::from_slice::<T>(&bytes) {
-                Ok(data) => Json(data),
-                Err(_) => Json::<T>::from_bytes(&bytes).map_err(json_rejection)?,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "an async fn keeps a by-value argument twice in its state machine (the captured argument and the rebound local); the async move block holds each once"
+    )]
+    fn from_request(
+        mut req: Request,
+        _state: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        async move {
+            if undecodable_content_encoding(&req).is_some() {
+                req = gunzipped(req).map_err(|message| {
+                    with_accept_encoding_identity(rejection(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "json_parse_error",
+                        None,
+                        message,
+                    ))
+                })?;
             }
-        } else {
-            Json::<T>::from_request(req, state)
-                .await
-                .map_err(json_rejection)?
-        };
-
-        // Normalize the request (apply defaults based on other fields)
-        data.normalize();
-
-        // Then, automatically validate the data
-        data.validate().map_err(|validation_errors| {
-            let (param, code) = first_violation(&validation_errors);
-            rejection(
-                StatusCode::BAD_REQUEST,
-                &code,
-                param,
-                message_of(&validation_errors),
-            )
-        })?;
-
-        Ok(ValidatedJson(data))
+            // Parsed once directly; axum's extractor parses again only on failure, so the rejection
+            // names the failing field's path.
+            let data = if has_plain_json_content_type(&req) {
+                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
+                    .await
+                    .map_err(json_rejection)?;
+                if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+                    return read_on_pool(bytes, typed::<T>).await;
+                }
+                typed(&bytes)?
+            } else {
+                Box::pin(json_type_taken(req.headers().get(CONTENT_TYPE).cloned()))
+                    .await
+                    .map_err(json_rejection)?;
+                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
+                    .await
+                    .map_err(json_rejection)?;
+                if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+                    return read_on_pool(bytes, stock::<T>).await;
+                }
+                stock(&bytes)?
+            };
+            checked(data)
+        }
     }
 }
 
-// Implement Deref to allow transparent access to the inner value
+/// Delegates rejection classification to axum's `Bytes` extractor without copying `axum-core`'s
+/// private downcasting, keeping the source chain (including `BrokenGzip`).
+#[cfg(feature = "axum")]
+struct FailedBody(Option<BoxError>);
+
+#[cfg(feature = "axum")]
+impl http_body::Body for FailedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.0.take().map(Err))
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+async fn body_error_rejection(err: axum::Error) -> Result<Bytes, JsonRejection> {
+    let mut failed = Request::new(Body::new(FailedBody(Some(err.into_inner()))));
+    axum::extract::DefaultBodyLimit::disable().apply(&mut failed);
+    Bytes::from_request(failed, &())
+        .await
+        .map_err(JsonRejection::from)
+}
+
+/// Callers convert with `axum::RequestExt::into_limited_body` before awaiting, so the extractor
+/// future holds no second `Request`.
+#[cfg(feature = "axum")]
+async fn read_body_bytes(mut body: Body) -> Result<Bytes, JsonRejection> {
+    let mut first: Option<Bytes> = None;
+    let mut rest: Vec<Bytes> = Vec::new();
+    let mut total: usize = 0;
+
+    let read = std::future::poll_fn(|cx| loop {
+        match std::task::ready!(http_body::Body::poll_frame(
+            std::pin::Pin::new(&mut body),
+            cx
+        )) {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    total = total.saturating_add(data.len());
+                    if first.is_none() {
+                        first = Some(data);
+                    } else {
+                        rest.push(data);
+                    }
+                }
+            }
+            Some(Err(err)) => return std::task::Poll::Ready(Err(err)),
+            None => return std::task::Poll::Ready(Ok(())),
+        }
+    })
+    .await;
+    // Dropped where axum's `collect` dropped it: the gateway counts upload
+    // wait until the body is dropped, and the copy below is its own work.
+    drop(body);
+
+    if let Err(err) = read {
+        return Box::pin(body_error_rejection(err)).await;
+    }
+
+    if rest.is_empty() {
+        return Ok(first.unwrap_or_default());
+    }
+
+    let mut buf = bytes::BytesMut::with_capacity(total);
+    if let Some(chunk) = first {
+        buf.extend_from_slice(&chunk);
+    }
+    for chunk in rest {
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
+#[cfg(feature = "axum")]
+const PARSE_OFFLOAD_MIN_BYTES: usize = 8 * 1024 * 1024;
+
+/// The blocking pool grows to hundreds of threads; bound to host parallelism so a burst of parses
+/// does not starve the runtime threads.
+#[cfg(feature = "axum")]
+fn parse_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let jobs = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        tokio::sync::Semaphore::new(jobs)
+    })
+}
+
+#[cfg(feature = "axum")]
+fn typed<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, Response> {
+    let direct = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| crate::kind_read::direct::<T, _>(|| serde_json::from_str::<T>(text)).ok());
+    match direct {
+        Some(data) => Ok(data),
+        None => Json::<T>::from_bytes(bytes)
+            .map(|Json(data)| data)
+            .map_err(json_rejection),
+    }
+}
+
+/// Axum's extractor decides by this header alone before it reads a body, so the probe needs no
+/// body.
+#[cfg(feature = "axum")]
+async fn json_type_taken(content_type: Option<HeaderValue>) -> Result<(), JsonRejection> {
+    let mut probe = Request::new(Body::empty());
+    if let Some(value) = content_type {
+        probe.headers_mut().insert(CONTENT_TYPE, value);
+    }
+    match Json::<serde::de::IgnoredAny>::from_request(probe, &()).await {
+        Err(refused @ JsonRejection::MissingJsonContentType(_)) => Err(refused),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(feature = "axum")]
+fn stock<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Response> {
+    Json::<T>::from_bytes(bytes)
+        .map(|Json(data)| data)
+        .map_err(json_rejection)
+}
+
+#[cfg(feature = "axum")]
+fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, Response> {
+    data.normalize();
+
+    data.validate().map_err(|validation_errors| {
+        let (param, code) = first_violation(&validation_errors);
+        rejection(
+            StatusCode::BAD_REQUEST,
+            &code,
+            param,
+            message_of(&validation_errors),
+        )
+    })?;
+
+    Ok(ValidatedJson(data))
+}
+
+/// The permit rides in the job, so a dropped request still counts its running parse; a job the pool
+/// ends before it ran is read in place.
+#[cfg(feature = "axum")]
+async fn read_on_pool<T>(
+    bytes: Bytes,
+    parse: fn(&[u8]) -> Result<T, Response>,
+) -> Result<ValidatedJson<T>, Response>
+where
+    T: Validate + Normalizable + Send + 'static,
+{
+    // The semaphore is never closed, so a permit is always handed.
+    let permit = parse_permits().acquire().await.ok();
+    let shared = bytes.clone();
+    let span = tracing::Span::current();
+    let job = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let _permit = permit;
+        parse(&shared).and_then(checked)
+    });
+    match job.await {
+        Ok(read) => read,
+        Err(failed) => match failed.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => parse(&bytes).and_then(checked),
+        },
+    }
+}
+
 #[cfg(feature = "axum")]
 impl<T> std::ops::Deref for ValidatedJson<T> {
     type Target = T;
@@ -833,11 +1084,6 @@ impl<T> std::ops::DerefMut for ValidatedJson<T> {
     }
 }
 
-/// A query string a route reads as `T` (the Conversations list route, the
-/// realtime routes): a value the type does not take is refused in the
-/// envelope, with the code the body extractor gives the same serde reason
-/// (`unknown_parameter`, `invalid_type`, ...) and `invalid_value` for a
-/// value that does not parse, where the framework answers text/plain.
 #[cfg(feature = "axum")]
 pub struct ValidatedQuery<T>(pub T);
 
@@ -857,13 +1103,7 @@ where
     }
 }
 
-/// A path segment a route reads as `T` (`/v1/models/{*id}`, the
-/// Conversations and Responses ids): a segment that is not UTF-8 or does not
-/// parse as the type is refused in the envelope as `invalid_value`, `param`
-/// the segment's name, where the framework answers text/plain. A rejection
-/// the route itself causes (no such parameter, a shape the extractor cannot
-/// fill) keeps the framework's answer: a 500 of the route's making, never a
-/// client's.
+/// A rejection the route itself causes keeps the framework's answer: a 500 of the route's making.
 #[cfg(feature = "axum")]
 pub struct ValidatedPath<T>(pub T);
 
@@ -883,7 +1123,6 @@ where
     }
 }
 
-/// The framework's prefix on a query string the type did not take.
 #[cfg(feature = "axum")]
 const QUERY_PREFIX: &str = "Failed to deserialize query string: ";
 
@@ -891,9 +1130,6 @@ const QUERY_PREFIX: &str = "Failed to deserialize query string: ";
 fn query_rejection(err: &QueryRejection) -> Response {
     let message = err.body_text();
     let reason = message.strip_prefix(QUERY_PREFIX).unwrap_or(&message);
-    // The body extractor's code for the same serde reason; its fallback
-    // names JSON parsing, which a query string never had: a value that does
-    // not parse is `invalid_value`.
     let code = match deserialize_code(reason) {
         "json_parse_error" => "invalid_value",
         code => code,
@@ -950,9 +1186,27 @@ mod tests {
         // Use default no-op implementation
     }
 
+    #[test]
+    fn the_extractor_future_is_smaller_than_the_axum_json_future_it_falls_back_to() {
+        let request = || {
+            Request::builder()
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .expect("the request builds")
+        };
+        let ours = size_of_val(&ValidatedJson::<ChatCompletionRequest>::from_request(
+            request(),
+            &(),
+        ));
+        let axums = size_of_val(&Json::<ChatCompletionRequest>::from_request(request(), &()));
+        assert!(
+            ours < axums,
+            "the extractor future holds {ours} bytes, the axum Json future {axums}"
+        );
+    }
+
     #[tokio::test]
     async fn test_validated_json_valid() {
-        // This test is conceptual - actual testing would require Axum test harness
         let request = TestRequest {
             value: 0.5,
             name: "test".to_string(),
@@ -978,16 +1232,12 @@ mod tests {
         assert!(request.validate().is_err());
     }
 
-    // The envelope of a rejected body, through the extractor itself.
-
     #[derive(Debug, Deserialize, Serialize, Validate)]
     struct Item {
         #[validate(length(min = 1))]
         role: String,
     }
 
-    /// A plain field whose type refuses unknown keys: serde's path to such a
-    /// key already ends with it, so the param must not repeat it.
     #[derive(Debug, Deserialize, Serialize, Validate)]
     #[serde(deny_unknown_fields)]
     struct Dependency {
@@ -1052,19 +1302,19 @@ mod tests {
 
     impl Normalizable for BodyRequest {}
 
-    /// The status and body of a rejected body; an accepted body shows up as
-    /// a 200 with a null body (and fails the caller's assertions).
     async fn reject(body: &str) -> (StatusCode, Value) {
         rejected::<BodyRequest>(body).await
     }
 
-    /// The body of a request under `content_type`, through the extractor.
-    async fn extract(content_type: &str, body: &str) -> Result<BodyRequest, (StatusCode, Value)> {
+    async fn extract(
+        content_type: &str,
+        body: impl AsRef<[u8]>,
+    ) -> Result<BodyRequest, (StatusCode, Value)> {
         let request = Request::builder()
             .method("POST")
             .uri("/")
             .header("content-type", content_type)
-            .body(Body::from(body.to_string()))
+            .body(Body::from(body.as_ref().to_vec()))
             .unwrap_or_default();
         match ValidatedJson::<BodyRequest>::from_request(request, &()).await {
             Ok(ValidatedJson(body)) => Ok(body),
@@ -1081,10 +1331,6 @@ mod tests {
         }
     }
 
-    /// A good body under `application/json` is parsed once, directly; one that
-    /// fails is parsed again by axum's extractor, whose rejection names the
-    /// failing field as before; a content type that is not the plain one goes
-    /// to axum's extractor as a whole.
     #[tokio::test]
     async fn bodies_parse_once_and_a_failure_keeps_its_named_path() {
         let good = r#"{"value":0.5,"name":"x"}"#;
@@ -1134,25 +1380,34 @@ mod tests {
             .unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.to_string().contains("syntax"), "{body}");
+        let skipped = b"{\"value\":0.5,\"name\":\"x\",\"extra\":\"\xff\"}";
+        for content_type in ["application/json", "application/vnd.api+json"] {
+            assert!(
+                extract(content_type, skipped).await.is_ok(),
+                "a byte that is not UTF-8 inside a string the type skips does not refuse the body: {content_type}"
+            );
+        }
     }
 
-    /// A body under a `Content-Encoding` the gateway does not decode is a
-    /// 415 in the envelope (`json_parse_error`, the header in the message,
-    /// `Accept-Encoding: identity` on the answer) before the body is read, in
-    /// whichever field of a repeated header or position of a comma-separated
-    /// list the encoding stands (the first undecoded coding is the one named);
-    /// `identity`, the one encoding that is none, alone or repeated in a list,
-    /// is read as the plain body it is.
     #[tokio::test]
     async fn a_content_encoding_the_gateway_does_not_decode_is_a_415_before_the_body_is_read() {
-        for (fields, accepted, named) in [
-            (&["gzip"][..], false, "gzip"),
-            (&["br, gzip"][..], false, "br"),
-            (&["identity", "gzip"][..], false, "gzip"),
-            (&["identity, gzip"][..], false, "gzip"),
-            (&["identity"][..], true, ""),
-            (&["identity, identity"][..], true, ""),
-            (&["Identity , identity"][..], true, ""),
+        let names = |coding: &str| {
+            format!("Content-Encoding `{coding}` is not decoded: send the JSON body unencoded")
+        };
+        let more_than_one =
+            "A body under more than one Content-Encoding is not decoded: send the JSON body unencoded";
+        for (fields, accepted, message) in [
+            (&["br"][..], false, names("br")),
+            (&["br, gzip"][..], false, names("br")),
+            (&["gzip, br"][..], false, names("br")),
+            (&["x-gzip", "deflate, br"][..], false, names("deflate")),
+            (&["gzip", "gzip"][..], false, more_than_one.to_string()),
+            (&["gzip, x-gzip"][..], false, more_than_one.to_string()),
+            (&["identity", "br"][..], false, names("br")),
+            (&["identity, br"][..], false, names("br")),
+            (&["identity"][..], true, String::new()),
+            (&["identity, identity"][..], true, String::new()),
+            (&["Identity , identity"][..], true, String::new()),
         ] {
             let encoding = fields.join(" + ");
             let mut request = Request::builder()
@@ -1197,19 +1452,309 @@ mod tests {
                 body["error"]["code"], "json_parse_error",
                 "{encoding}: {body}"
             );
-            assert!(
-                body["error"]["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains(named),
+            assert_eq!(
+                body["error"]["message"].as_str().unwrap_or(""),
+                message,
                 "{encoding}: {body}"
             );
         }
     }
 
-    /// The 415 message echoes at most the echo bound of a refused coding,
-    /// counted in characters, and marks the cut: a header value is the
-    /// client's text, not the message's.
+    fn gzip(text: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text).unwrap_or_default();
+        encoder.finish().unwrap_or_default()
+    }
+
+    async fn extract_encoded(
+        encodings: &[&str],
+        body: Vec<u8>,
+    ) -> Result<BodyRequest, (StatusCode, Value)> {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json");
+        for encoding in encodings {
+            request = request.header("content-encoding", *encoding);
+        }
+        let request = request.body(Body::from(body)).unwrap_or_default();
+        extracted(request).await
+    }
+
+    async fn extracted(request: Request) -> Result<BodyRequest, (StatusCode, Value)> {
+        match ValidatedJson::<BodyRequest>::from_request(request, &()).await {
+            Ok(ValidatedJson(body)) => Ok(body),
+            Err(response) => {
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                Err((
+                    status,
+                    serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                ))
+            }
+        }
+    }
+
+    #[test]
+    fn under_gzip_alone_is_true_where_the_body_is_decoded_and_nowhere_else() {
+        for (encodings, decoded) in [
+            (&["gzip"][..], true),
+            (&["x-gzip"][..], true),
+            (&["identity", "gzip"][..], true),
+            (&["gzip, identity"][..], true),
+            (&[][..], false),
+            (&["identity"][..], false),
+            (&["br"][..], false),
+            (&["gzip, br"][..], false),
+            (&["br, gzip"][..], false),
+            (&["gzip", "gzip"][..], false),
+            (&["gzip, x-gzip"][..], false),
+        ] {
+            let mut request = Request::builder().uri("/");
+            for encoding in encodings {
+                request = request.header("content-encoding", *encoding);
+            }
+            let request = request.body(Body::empty()).unwrap_or_default();
+            assert_eq!(under_gzip_alone(&request), decoded, "{encodings:?}");
+            let read_decoded = gunzipped(request).is_ok_and(|read| {
+                !encodings.is_empty() && !read.headers().contains_key("content-encoding")
+            });
+            assert_eq!(
+                read_decoded, decoded,
+                "{encodings:?}: as gunzipped reads it"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gzip_body_is_read_as_the_json_it_holds() {
+        let good = br#"{"value":0.5,"name":"x"}"#;
+        for encodings in [
+            &["gzip"][..],
+            &["x-gzip"][..],
+            &["GZip"][..],
+            &["identity", "gzip"][..],
+            &["gzip, identity"][..],
+        ] {
+            let name = extract_encoded(encodings, gzip(good))
+                .await
+                .map(|body| body.name)
+                .map_err(|(status, body)| format!("{status}: {body}"));
+            assert_eq!(name, Ok("x".to_string()), "{encodings:?}");
+        }
+        let mut members = gzip(br#"{"value":0.5,"#);
+        members.extend(gzip(br#""name":"x"}"#));
+        assert!(extract_encoded(&["gzip"], members).await.is_ok());
+
+        let invalid = br#"{"value":2.0,"name":"x"}"#;
+        let decoded = extract_encoded(&["gzip"], gzip(invalid)).await.err();
+        assert_eq!(
+            decoded.as_ref().map(|(status, _)| *status),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(decoded, extract("application/json", invalid).await.err());
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_the_gzip_stream_its_header_names_is_a_400_that_says_so() {
+        let whole = gzip(br#"{"value":0.5,"name":"x"}"#);
+        let mut wrong_sum = whole.clone();
+        if let Some(byte) = wrong_sum.iter_mut().rev().nth(7) {
+            *byte ^= 0xff;
+        }
+        for (what, body) in [
+            ("cut in its trailer", whole[..whole.len() - 6].to_vec()),
+            ("cut in its data", whole[..whole.len() / 2].to_vec()),
+            ("plain text", br#"{"value":0.5,"name":"x"}"#.to_vec()),
+            ("a wrong checksum", wrong_sum),
+            ("a few bytes behind its end", [&whole[..], b"abc"].concat()),
+            (
+                "more bytes than a head behind its end",
+                [&whole[..], b"0123456789abcdef"].concat(),
+            ),
+        ] {
+            let (status, body) = extract_encoded(&["gzip"], body)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
+            assert_eq!(body["error"]["code"], "json_parse_error", "{what}: {body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("Content-Encoding `gzip`: the body is not a valid gzip stream ("),
+                "{what}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gzip_body_of_no_byte_reads_the_answer_of_an_empty_plain_body() {
+        let plain = extract("application/json", "").await.err();
+        let (status, body) = plain.clone().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_json", "{body}");
+        assert_eq!(extract_encoded(&["gzip"], Vec::new()).await.err(), plain);
+    }
+
+    #[tokio::test]
+    async fn a_gzip_body_of_more_members_than_the_bound_is_a_400_that_says_so() {
+        let empty = gzip(b"");
+        let mut members = gzip(br#"{"value":0.5,"name":"x"}"#);
+        members.extend(empty.repeat(MOST_GZIP_MEMBERS - 1));
+        assert!(extract_encoded(&["gzip"], members.clone()).await.is_ok());
+
+        members.extend(empty);
+        let (status, body) = extract_encoded(&["gzip"], members)
+            .await
+            .err()
+            .unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "json_parse_error", "{body}");
+        let bound = format!("more than {MOST_GZIP_MEMBERS} members");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Content-Encoding `gzip`: the body is not a valid gzip stream ({bound})"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gzip_body_that_decodes_past_the_ratio_bound_is_a_400_that_says_so() {
+        let text = format!(
+            r#"{{"value":0.5,"name":"x","tags":["{}"]}}"#,
+            " ".repeat(3 * 512 * 1024)
+        );
+        let wire = gzip(text.as_bytes());
+        assert!(
+            wire.len() * MOST_INFLATE_RATIO + INFLATE_SLACK < text.len(),
+            "{} bytes on the wire",
+            wire.len()
+        );
+        assert!(extract("application/json", text.as_bytes()).await.is_ok());
+
+        let (status, body) = extract_encoded(&["gzip"], wire)
+            .await
+            .err()
+            .unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "json_parse_error", "{body}");
+        let bound = format!("it decodes to more than {MOST_INFLATE_RATIO} times its size");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Content-Encoding `gzip`: the body is not a valid gzip stream ({bound})"),
+            "{body}"
+        );
+    }
+
+    fn numbered_tags(tags: usize) -> (Vec<String>, String) {
+        let tags: Vec<String> = (0..tags).map(|tag| format!("tag-{tag:07}")).collect();
+        let text = serde_json::json!({"value": 0.5, "name": "x", "tags": tags}).to_string();
+        (tags, text)
+    }
+
+    #[tokio::test]
+    async fn a_gzip_body_of_ordinary_json_far_over_the_slack_is_read() {
+        let (tags, text) = numbered_tags(400_000);
+        assert!(
+            text.len() > 5 * INFLATE_SLACK,
+            "{} bytes of text",
+            text.len()
+        );
+        let wire = gzip(text.as_bytes());
+        assert!(
+            wire.len() * 2 < text.len(),
+            "{} bytes on the wire",
+            wire.len()
+        );
+
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(Body::from(wire))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * text.len()).apply(&mut request);
+        let read = ValidatedJson::<BodyRequest>::from_request(request, &()).await;
+        assert_eq!(
+            read.ok().and_then(|ValidatedJson(body)| body.tags),
+            Some(tags)
+        );
+    }
+
+    struct Reads(std::collections::VecDeque<Bytes>);
+
+    impl http_body::Body for Reads {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            let read = self.0.pop_front();
+            std::task::Poll::Ready(read.map(|read| Ok(http_body::Frame::data(read))))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gzip_body_within_the_ratio_bound_is_a_400_where_its_first_reads_decode_past_it() {
+        let (mut tags, _) = numbered_tags(40_000);
+        tags.insert(0, " ".repeat(4 * INFLATE_SLACK));
+        let text = serde_json::json!({"value": 0.5, "name": "x", "tags": tags}).to_string();
+        let wire = gzip(text.as_bytes());
+        assert!(
+            text.len() <= wire.len() * MOST_INFLATE_RATIO + INFLATE_SLACK,
+            "{} bytes on the wire",
+            wire.len()
+        );
+
+        let reads = wire.chunks(1024).map(Bytes::copy_from_slice).collect();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(Body::new(Reads(reads)))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * text.len()).apply(&mut request);
+        let (status, body) = extracted(request).await.err().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "json_parse_error", "{body}");
+        let bound = format!("it decodes to more than {MOST_INFLATE_RATIO} times its size");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Content-Encoding `gzip`: the body is not a valid gzip stream ({bound})"),
+            "{body}"
+        );
+    }
+
+    /// No limit is set on these requests, so the framework's default of 2 MiB is the limit.
+    #[tokio::test]
+    async fn a_gzip_body_that_decodes_past_the_body_limit_is_the_413_of_a_plain_body() {
+        let (_, over) = numbered_tags(220_000);
+        let wire = gzip(over.as_bytes());
+        assert!(wire.len() < 1024 * 1024, "{} bytes on the wire", wire.len());
+        let plain = extract("application/json", over.as_bytes()).await.err();
+        assert_eq!(
+            plain.as_ref().map(|(status, _)| *status),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+        assert_eq!(extract_encoded(&["gzip"], wire).await.err(), plain);
+
+        let within = format!(
+            r#"{{"value":0.5,"name":"x","tags":["{}"]}}"#,
+            " ".repeat(1024 * 1024)
+        );
+        let within = gzip(within.as_bytes());
+        assert!(extract_encoded(&["gzip"], within).await.is_ok());
+    }
+
     #[test]
     fn the_415_message_cuts_a_long_coding() {
         assert_eq!(
@@ -1229,8 +1774,6 @@ mod tests {
                 "x".repeat(HEADER_ECHO_CHARS)
             )
         );
-        // The bound counts characters, not bytes: an obs-text byte of the header
-        // reaches the helper as the three-byte replacement character.
         let accented = "é".repeat(HEADER_ECHO_CHARS + 1);
         assert_eq!(
             content_encoding_message(&accented),
@@ -1242,8 +1785,6 @@ mod tests {
         );
     }
 
-    /// A rejection carries its code as the `RejectionCode` extension (the
-    /// gateway's metrics read it), the same code the envelope shows.
     #[tokio::test]
     async fn rejections_carry_their_code_as_an_extension() {
         for (body, code) in [
@@ -1268,10 +1809,6 @@ mod tests {
         }
     }
 
-    /// A Messages body whose `thinking.display` is outside the documented
-    /// set is refused in place: `code` `invalid_value`, `param` the path
-    /// serde recorded, a message that names the field and lists the set.
-    /// One with a documented value goes through.
     #[tokio::test]
     async fn a_thinking_display_outside_its_set_is_refused_by_name() {
         use crate::messages::{CreateMessageRequest, ThinkingConfig, ThinkingDisplay};
@@ -1319,10 +1856,6 @@ mod tests {
         );
     }
 
-    /// (status, type, code, param) of a rejection; `code` must be a string
-    /// and `param` present (a string or null), as in the public API. A
-    /// field of the wrong shape is reported in place, so the assertion that
-    /// follows names it.
     async fn envelope(body: &str) -> (StatusCode, String, String, Option<String>) {
         let (status, json) = reject(body).await;
         let error = json["error"].as_object().cloned().unwrap_or_default();
@@ -1470,9 +2003,6 @@ mod tests {
         }
     }
 
-    /// The code names the deserializer's reason, as the public API's does:
-    /// a wrong type, a value outside an enumeration, a negative integer
-    /// where the field cannot be negative, a body that is not an object.
     #[tokio::test]
     async fn deserialization_errors_carry_the_public_api_code() {
         for (body, code, param) in [
@@ -1501,8 +2031,6 @@ mod tests {
         }
     }
 
-    /// `Dependency` refuses unknown keys, and serde's path to such a key
-    /// already ends with it (`dependency.nope`): the param names it once.
     #[tokio::test]
     async fn an_unknown_key_of_a_nested_object_is_named_once() {
         let body = r#"{"value": 0.5, "name": "x", "dependency": {"version": "1", "nope": true}}"#;
@@ -1513,11 +2041,6 @@ mod tests {
         assert_eq!(param.as_deref(), Some("dependency.nope"));
     }
 
-    /// A Messages content block the gateway cannot read is refused by its
-    /// position and its own reason, which the envelope's `param` and `code`
-    /// follow: the `param` is serde's path, ending in the tag's key or the
-    /// missing field, as the module names fields (the unknown `type` is a
-    /// value, not a shape).
     #[tokio::test]
     async fn an_unreadable_messages_block_is_named_by_position() {
         use crate::messages::CreateMessageRequest;
@@ -1600,8 +2123,28 @@ mod tests {
         );
     }
 
-    /// A request whose rule checked across fields names its field
-    /// (`invalid_at`), and one whose rule over the whole request names none.
+    #[tokio::test]
+    async fn a_body_nested_past_the_parser_depth_limit_is_a_400() {
+        // The request object and the `chat_template_kwargs` map are two of the `depth` levels.
+        let body = |depth: usize| -> String {
+            let (open, close) = ("[".repeat(depth - 2), "]".repeat(depth - 2));
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"chat_template_kwargs":{{"k":{open}{close}}}}}"#
+            )
+        };
+        let (status, json) = rejected::<ChatCompletionRequest>(&body(127)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let (status, json) = rejected::<ChatCompletionRequest>(&body(128)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"]["code"], "invalid_json", "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("recursion limit exceeded")),
+            "{json}"
+        );
+    }
+
     #[derive(Debug, Deserialize, Serialize, Validate)]
     #[validate(schema(function = "crossed"))]
     struct CrossRequest {
@@ -1635,10 +2178,9 @@ mod tests {
         Ok(())
     }
 
-    /// The status and body of a rejected body of type `T`.
     async fn rejected<T>(body: &str) -> (StatusCode, Value)
     where
-        T: DeserializeOwned + Validate + Normalizable + Send,
+        T: DeserializeOwned + Validate + Normalizable + Send + 'static,
     {
         let request = Request::builder()
             .method("POST")
@@ -1660,13 +2202,6 @@ mod tests {
         )
     }
 
-    /// A rule checked across fields names its field, which the envelope
-    /// reports as `param`; a rule over the whole request that names none
-    /// keeps `param` null; neither prints the key the validator crate files
-    /// them under. A field's rule with a message of its own prints
-    /// `field: message` as before, a nested one by its path, a built-in rule's
-    /// sentence names the field itself; several violations each on a line in
-    /// key order.
     #[tokio::test]
     async fn request_level_refusals_name_their_field_and_print_no_internal_key() {
         let (status, json) = rejected::<CrossRequest>(r#"{"top": true}"#).await;
@@ -1709,11 +2244,6 @@ mod tests {
         assert_eq!(json["error"]["param"], "name", "{json}");
     }
 
-    /// A content part whose `type` the gateway knows but whose body does not
-    /// fit it is refused at serde's reason for the field: the code is the
-    /// reason's, the param the message serde's path stops at, with the part's
-    /// place and the missing field under it when a field is the one missing;
-    /// never the gRPC routes' `unsupported_content_part`.
     #[tokio::test]
     async fn a_malformed_known_content_part_is_refused_at_its_field() {
         use crate::chat::ChatCompletionRequest;
@@ -1750,11 +2280,6 @@ mod tests {
         }
     }
 
-    /// A key repeated inside a chat content part is refused with serde's
-    /// words: the param is the message serde's path stops at and the part's
-    /// place is in the words, as for any part refusal that is no missing
-    /// field; the legacy `function_call` object answers at its own path. The
-    /// code is `json_parse_error`: the reason table names no duplicate field.
     #[tokio::test]
     async fn a_repeated_key_inside_a_chat_content_part_is_refused() {
         use crate::chat::ChatCompletionRequest;
@@ -1788,10 +2313,6 @@ mod tests {
         }
     }
 
-    /// A repeated key below an input item's own keys is refused at its
-    /// place: serde's words, the path the extractor's tracker recorded
-    /// through the nested read; the item's own keys answer `input[0]`. The
-    /// code is `json_parse_error`: the reason table names no duplicate field.
     #[tokio::test]
     async fn a_repeated_key_below_an_input_items_own_keys_is_refused_at_its_place() {
         for (body, param, message) in [
@@ -1828,12 +2349,6 @@ mod tests {
         }
     }
 
-    /// A Conversations body refuses a repeated key as the Responses door
-    /// refuses one: at the body's own keys (no place to name, as for a typed
-    /// body's own), at an item's keys and at any depth below them (the place
-    /// the extractor's tracker recorded). The keys of `metadata` keep the
-    /// last value, as that map's do on every door, and a body that is no
-    /// object is read whole for the handler to refuse.
     #[tokio::test]
     async fn a_value_body_refuses_a_repeated_key_outside_metadata_at_its_place() {
         for (body, param, message) in [
@@ -1884,9 +2399,6 @@ mod tests {
         }
     }
 
-    /// The Chat Completions rules checked across fields name their field;
-    /// a provider profile's rule keeps its code and message with nothing in
-    /// front; the Messages rules print the public API's words alone.
     #[tokio::test]
     async fn the_public_requests_refusals_name_the_field_without_the_internal_key() {
         use crate::{
@@ -1931,7 +2443,6 @@ mod tests {
                 "tools[1].function.name",
                 "Invalid 'tools[1].function.name': empty string. Expected a string with minimum length 1, but got an empty string instead.",
             ),
-            // The deprecated `functions` list is judged where its migration put it.
             (
                 r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"functions":[{"name":""}]}"#,
                 "empty_string",
@@ -1980,8 +2491,6 @@ mod tests {
             "{json}"
         );
 
-        // A function declared with an empty name on the two surfaces that name it flat: the
-        // refusal is the `tools` field's, and its message says which tool.
         let body = r#"{"model":"m","input":"hi","tools":[{"type":"function","name":"f"},{"type":"function","name":""}]}"#;
         for (surface, (status, json)) in [
             ("responses", rejected::<ResponsesRequest>(body).await),
@@ -2013,14 +2522,6 @@ mod tests {
         );
     }
 
-    /// A refusal inside a Responses `input` item names the item, the part
-    /// and the field under the route's own code, as every other field's
-    /// refusal on this door does: a message with or without its `type` or
-    /// its `id`, a part inside a typed item, a field inside a part's own
-    /// array, a typed item's own field or the element of one of its arrays,
-    /// a field sent an array it does not take (the field, not the array's
-    /// first element), the kind of a typed item; the accepted shapes are
-    /// unchanged.
     #[tokio::test]
     async fn a_responses_input_part_refusal_names_the_part_and_its_field() {
         let image = |part: &str| {
@@ -2047,8 +2548,6 @@ mod tests {
                 "input[0].content[1].image_url",
                 "input[0].content[1].image_url: invalid type: map, expected a string",
             ),
-            // A part's field that takes no array, sent one, is refused
-            // itself, not at the array's first element.
             (
                 r#"{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":["describe"]}]}],"max_output_tokens":2}"#.to_string(),
                 "invalid_type",
@@ -2103,10 +2602,6 @@ mod tests {
                 "input[0].output[0].text",
                 "input[0].output[0]: missing field `text`",
             ),
-            // A typed item's own field: a missing one by serde's words at the
-            // item, an invalid one at the field, a kind the door has no
-            // variant for at `type`, a field inside one of the item's arrays
-            // at the element.
             (
                 r#"{"model":"m","input":[{"type":"function_call","id":"fc_1","name":"lookup","arguments":"{}"}],"max_output_tokens":2}"#.to_string(),
                 "missing_required_parameter",
@@ -2119,8 +2614,6 @@ mod tests {
                 "input[0].arguments",
                 "input[0].arguments: invalid type: integer `7`, expected a string",
             ),
-            // The same for an item's field: `arguments` takes a string, so
-            // an array there is the field's refusal.
             (
                 r#"{"model":"m","input":[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":["{}"]}],"max_output_tokens":2}"#.to_string(),
                 "invalid_type",
@@ -2145,17 +2638,12 @@ mod tests {
                 "input[0].tools[0].input_schema",
                 "input[0].tools[0]: missing field `input_schema`",
             ),
-            // A field missing inside an array element whose name is an
-            // optional field of the item too (the safety check's `id`, the
-            // output's own `id`) is named at the element.
             (
                 r#"{"model":"m","input":[{"type":"computer_call_output","call_id":"call_1","output":{"type":"computer_screenshot"},"acknowledged_safety_checks":[{}]}],"max_output_tokens":2}"#.to_string(),
                 "missing_required_parameter",
                 "input[0].acknowledged_safety_checks[0].id",
                 "input[0].acknowledged_safety_checks[0]: missing field `id`",
             ),
-            // An item reference is refused for its `id` alone, never for its
-            // kind, which the door takes.
             (
                 r#"{"model":"m","input":[{"type":"item_reference"}],"max_output_tokens":2}"#.to_string(),
                 "missing_required_parameter",
@@ -2168,9 +2656,6 @@ mod tests {
                 "input[0].id",
                 "input[0].id: invalid type: integer `7`, expected a string",
             ),
-            // A `message` with an `id` and a string `content` is the untagged
-            // shape (the `id` dropped); a refused field beside them is named,
-            // not the `content` the shape takes.
             (
                 r#"{"model":"m","input":[{"type":"message","id":"msg_1","content":"hi","role":7}],"max_output_tokens":2}"#.to_string(),
                 "invalid_type",
@@ -2232,13 +2717,10 @@ mod tests {
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: include[0]: unknown variant `bogus.field`, expected one of `code_interpreter_call.outputs` at line 1 column 60",
                 "invalid_value",
             ),
-            // A custom error that opens with serde's words takes their code:
-            // a `thinking.display` outside its set is refused as a value.
             (
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: thinking: unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates` at line 1 column 71",
                 "invalid_value",
             ),
-            // Both reasoning keys with different text are refused as a value too.
             (
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: messages[1]: invalid value: `reasoning_content` and `reasoning` disagree; send one of them, or the same text in both at line 1 column 312",
                 "invalid_value",
@@ -2264,8 +2746,6 @@ mod tests {
                 "invalid_type",
             ),
             ("Missing Content-Type: application/json header", "json_parse_error"),
-            // A value that repeats serde's words does not steer the code: the
-            // reason is read at its start, after the path.
             (
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: reasoning_effort: unknown variant `missing field `x`, expected one of `low`, `medium`, `high` at line 1 column 60",
                 "invalid_value",
@@ -2278,14 +2758,10 @@ mod tests {
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: invalid type: string \"unknown field `x`\", expected struct ChatCompletionRequest at line 1 column 20",
                 "invalid_type",
             ),
-            // Nor does a value that repeats axum's prefix: the prefix is split
-            // at its first copy.
             (
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: truncation: unknown variant `Failed to deserialize the JSON body into the target type: missing field `x``, expected `auto` or `disabled` at line 1 column 110",
                 "invalid_value",
             ),
-            // A key with a space, a colon or a letter outside ASCII is a path
-            // like any other: the reason is found by serde's words.
             (
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: max tokens: unknown field `max tokens`, expected one of `model`, `input` at line 1 column 19",
                 "unknown_parameter",
@@ -2298,14 +2774,10 @@ mod tests {
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: metadata.user id: invalid type: integer `5`, expected a string at line 1 column 40",
                 "invalid_type",
             ),
-            // A custom error opens with none of serde's words: no code of
-            // the table, as before.
             (
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: reasoning_effort: reasoning_effort must be a string, number, or null at line 1 column 42",
                 "json_parse_error",
             ),
-            // A custom error that repeats the client's value does not hand
-            // the value the code: the reason starts after the path.
             (
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: function_call: unknown function_call value: \"x: invalid type\" at line 1 column 44",
                 "json_parse_error",
@@ -2314,8 +2786,6 @@ mod tests {
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: function_call: unknown function_call value: \"x: missing field `y`\" at line 1 column 48",
                 "json_parse_error",
             ),
-            // A key with a colon and a space in it is cut at the colon and its
-            // parts fold into the path; serde's words after them keep their code.
             (
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: a: b: unknown field `a: b`, expected one of `model`, `input` at line 1 column 12",
                 "unknown_parameter",
@@ -2348,13 +2818,10 @@ mod tests {
                 "Failed to deserialize the JSON body into the target type: messages[0].content: data did not match any variant of untagged enum Content at line 1 column 60",
                 Some("messages[0].content"),
             ),
-            // A field inside a tagged enum keeps the enum's path: the message
-            // names the field, the param is the path serde recorded.
             (
                 "Failed to deserialize the JSON body into the target type: thinking: unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates` at line 1 column 71",
                 Some("thinking"),
             ),
-            // A custom error inside a message keeps the message's path as the param.
             (
                 "Failed to deserialize the JSON body into the target type: messages[1]: invalid value: `reasoning_content` and `reasoning` disagree; send one of them, or the same text in both at line 1 column 312",
                 Some("messages[1]"),
@@ -2363,17 +2830,14 @@ mod tests {
                 "Failed to deserialize the JSON body into the target type: invalid type: integer `5`, expected a string at line 1 column 10",
                 None,
             ),
-            // A value that repeats a field marker does not steer the param.
             (
                 "Failed to deserialize the JSON body into the target type: reasoning_effort: unknown variant `missing field `x`, expected one of `low`, `medium`, `high` at line 1 column 60",
                 Some("reasoning_effort"),
             ),
-            // Nor one that repeats axum's prefix.
             (
                 "Invalid JSON data: Failed to deserialize the JSON body into the target type: truncation: unknown variant `Failed to deserialize the JSON body into the target type: missing field `x``, expected `auto` or `disabled` at line 1 column 110",
                 Some("truncation"),
             ),
-            // Keys with a space, a colon or a letter outside ASCII.
             (
                 "Failed to deserialize the JSON body into the target type: max tokens: unknown field `max tokens`, expected one of `model`, `input` at line 1 column 19",
                 Some("max tokens"),
@@ -2386,8 +2850,6 @@ mod tests {
                 "Failed to deserialize the JSON body into the target type: metadata.user id: invalid type: integer `5`, expected a string at line 1 column 40",
                 Some("metadata.user id"),
             ),
-            // A custom error keeps its path, and a value it repeats cannot
-            // move the split that reads the path.
             (
                 "Failed to deserialize the JSON body into the target type: reasoning_effort: reasoning_effort must be a string, number, or null at line 1 column 42",
                 Some("reasoning_effort"),
@@ -2400,9 +2862,6 @@ mod tests {
                 "Failed to deserialize the JSON body into the target type: function_call: unknown function_call value: \"x: missing field `y`\" at line 1 column 48",
                 Some("function_call"),
             ),
-            // A key with a colon and a space in it is cut at the colon and folds
-            // into the path; serde's words name it whole, and the param reads it
-            // back from them.
             (
                 "Failed to deserialize the JSON body into the target type: a: b: unknown field `a: b`, expected one of `model`, `input` at line 1 column 12",
                 Some("a: b"),
@@ -2414,8 +2873,6 @@ mod tests {
         }
     }
 
-    /// The request of issue #5092: an agent client's second request, with the
-    /// model's reasoning under both keys.
     fn replayed_turn(reasoning: &str) -> String {
         json!({
             "model": "zai-org/GLM-5.3",
@@ -2446,7 +2903,6 @@ mod tests {
         .to_string()
     }
 
-    /// Reads a chat completion body through the extractor, as the gateway does.
     async fn chat_request(body: &str) -> Result<ChatCompletionRequest, (StatusCode, Value)> {
         let request = Request::builder()
             .method("POST")
@@ -2469,7 +2925,6 @@ mod tests {
         }
     }
 
-    /// Omitted, null and true all keep Flash's sampling defaults and explicit values.
     #[tokio::test]
     async fn glm_flash_sampling_defaults_and_explicit_values() {
         for do_sample in [None, Some(Value::Null), Some(json!(true))] {
@@ -2504,7 +2959,6 @@ mod tests {
         }
     }
 
-    /// A registered Flash alias takes the same greedy override and validation as its model.
     #[tokio::test]
     async fn glm_flash_sampling_validates_effective_values_for_the_model_and_its_alias() {
         use crate::profile::ProviderProfile;
@@ -2555,7 +3009,6 @@ mod tests {
         }
     }
 
-    /// Flash-specific sampling rules leave neighboring models and their extensions alone.
     #[tokio::test]
     async fn glm_flash_sampling_rules_do_not_reach_other_models() {
         for model in [
@@ -2584,8 +3037,10 @@ mod tests {
         }
     }
 
-    /// The Chat Completions extractor applies the Flash budget to model names
-    /// and registered aliases, preserving both wire fields and their precedence.
+    /// The Chat Completions extractor leaves a Flash budget past z.ai's hosted
+    /// maximum (131,072) to the backend, under a model name and a registered
+    /// alias alike, preserving both wire fields and their precedence. The shared
+    /// lower bound still applies to each field.
     #[tokio::test]
     async fn glm53_flash_chat_output_budget() {
         use serde_json::json;
@@ -2635,11 +3090,12 @@ mod tests {
 
             for fields in [
                 json!({"max_tokens": 1}),
-                json!({"max_tokens": 131_072}),
+                json!({"max_tokens": 131_073}),
+                json!({"max_tokens": 262_144}),
                 json!({"max_completion_tokens": 1}),
-                json!({"max_completion_tokens": 131_072}),
-                json!({"max_tokens": 131_072, "max_completion_tokens": 1}),
-                json!({"max_tokens": 1, "max_completion_tokens": 131_072}),
+                json!({"max_completion_tokens": 1_048_576}),
+                json!({"max_tokens": 262_144, "max_completion_tokens": 1}),
+                json!({"max_tokens": 1, "max_completion_tokens": 262_144}),
             ] {
                 let mut input = body.clone();
                 input
@@ -2662,30 +3118,25 @@ mod tests {
                 );
             }
 
-            for (value, code) in [
-                (0, "integer_below_min_value"),
-                (131_073, "max_tokens_out_of_range"),
+            for (field, other) in [
+                ("max_tokens", "max_completion_tokens"),
+                ("max_completion_tokens", "max_tokens"),
             ] {
-                for (field, other) in [
-                    ("max_tokens", "max_completion_tokens"),
-                    ("max_completion_tokens", "max_tokens"),
-                ] {
-                    for other_value in [Value::Null, json!(1)] {
-                        body[field] = json!(value);
-                        body[other] = other_value;
-                        let (status, error) = chat_request(&body.to_string()).await.unwrap_err();
-                        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-                        assert_eq!(error["error"]["code"], code, "{body}: {error}");
-                        assert_eq!(error["error"]["param"], field, "{body}: {error}");
-                    }
+                for other_value in [Value::Null, json!(1)] {
+                    body[field] = json!(0);
+                    body[other] = other_value;
+                    let (status, error) = chat_request(&body.to_string()).await.unwrap_err();
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                    assert_eq!(
+                        error["error"]["code"], "integer_below_min_value",
+                        "{body}: {error}"
+                    );
+                    assert_eq!(error["error"]["param"], field, "{body}: {error}");
                 }
             }
         }
     }
 
-    /// Both keys with the same text make a request, as before the alias. Both
-    /// keys with different text are refused as a value, and the param names
-    /// the message.
     #[tokio::test]
     async fn an_assistant_turn_spelling_its_reasoning_both_ways_is_a_request() {
         let request = chat_request(&replayed_turn("I should run ls."))
@@ -2711,10 +3162,6 @@ mod tests {
         );
     }
 
-    /// A built-in `range` or `length` rule without a message of its own
-    /// answers a sentence in the routes' form, naming the field itself (no
-    /// `field: ` prefix), the code and param as before; a rule with its own
-    /// message keeps it under the field's path.
     #[tokio::test]
     async fn a_built_in_rule_without_a_message_answers_a_sentence() {
         for (body, code, param, sentence) in [
@@ -2768,6 +3215,276 @@ mod tests {
             assert_eq!(json["error"]["message"], sentence, "{body}: {json}");
         }
     }
+
+    enum ScriptedStep {
+        Pending,
+        Data(Bytes),
+        Trailers(axum::http::HeaderMap),
+        Error(std::io::Error),
+    }
+
+    struct ScriptedBody(std::collections::VecDeque<ScriptedStep>);
+
+    impl http_body::Body for ScriptedBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            match self.0.pop_front() {
+                Some(ScriptedStep::Pending) => {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+                Some(ScriptedStep::Data(data)) => {
+                    std::task::Poll::Ready(Some(Ok(http_body::Frame::data(data))))
+                }
+                Some(ScriptedStep::Trailers(headers)) => {
+                    std::task::Poll::Ready(Some(Ok(http_body::Frame::trailers(headers))))
+                }
+                Some(ScriptedStep::Error(err)) => std::task::Poll::Ready(Some(Err(err))),
+                None => std::task::Poll::Ready(None),
+            }
+        }
+    }
+
+    async fn rejection_status_and_body(response: Response) -> (StatusCode, Bytes) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn read_body_bytes_reads_empty_and_zero_length_frame_bodies() {
+        let empty = read_body_bytes(Body::empty()).await;
+        assert_eq!(empty.ok(), Some(Bytes::new()));
+
+        let make_zeros = || {
+            Body::new(ScriptedBody(
+                [
+                    ScriptedStep::Data(Bytes::new()),
+                    ScriptedStep::Pending,
+                    ScriptedStep::Data(Bytes::new()),
+                ]
+                .into(),
+            ))
+        };
+        let read = read_body_bytes(make_zeros()).await;
+        assert_eq!(read.ok(), Some(Bytes::new()));
+
+        let mut refusals = Vec::with_capacity(2);
+        for body in [Body::empty(), make_zeros()] {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap_or_default();
+            let Err(refused) = ValidatedJson::<TestRequest>::from_request(req, &()).await else {
+                panic!("an empty body is not valid JSON");
+            };
+            let (status, bytes) = rejection_status_and_body(refused).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            refusals.push((status, bytes));
+        }
+        assert_eq!(refusals[0], refusals[1]);
+    }
+
+    #[tokio::test]
+    async fn read_body_bytes_returns_single_frame_body_without_copying() {
+        let payload = Bytes::from_static(br#"{"value":0.5,"name":"single"}"#);
+        let expected_ptr = payload.as_ptr();
+        let body = ScriptedBody(
+            [
+                ScriptedStep::Data(Bytes::new()),
+                ScriptedStep::Data(payload.clone()),
+                ScriptedStep::Data(Bytes::new()),
+            ]
+            .into(),
+        );
+        let Ok(read) = read_body_bytes(Body::new(body)).await else {
+            panic!("single-frame body reads");
+        };
+        assert_eq!(read, payload);
+        assert_eq!(
+            read.as_ptr(),
+            expected_ptr,
+            "single-frame body returns the original buffer without copying"
+        );
+
+        for (content_type, expect_plain) in [
+            ("application/json", true),
+            ("application/vnd.api+json", false),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, content_type)
+                .body(Body::from(payload.clone()))
+                .unwrap_or_default();
+            assert_eq!(has_plain_json_content_type(&req), expect_plain);
+            let Ok(ValidatedJson(parsed)) =
+                ValidatedJson::<TestRequest>::from_request(req, &()).await
+            else {
+                panic!("single-frame request parses under {content_type}");
+            };
+            assert_eq!(parsed.name, "single");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_bytes_coalesces_multi_frame_body_across_pending_polls() {
+        let make_body = || {
+            Body::new(ScriptedBody(
+                [
+                    ScriptedStep::Data(Bytes::from_static(br#"{"value":0."#)),
+                    ScriptedStep::Pending,
+                    ScriptedStep::Data(Bytes::new()),
+                    ScriptedStep::Data(Bytes::from_static(br#"25,"name":"#)),
+                    ScriptedStep::Pending,
+                    ScriptedStep::Data(Bytes::from_static(br#""multi"}"#)),
+                ]
+                .into(),
+            ))
+        };
+
+        let Ok(read) = read_body_bytes(make_body()).await else {
+            panic!("multi-frame body reads");
+        };
+        assert_eq!(read.as_ref(), br#"{"value":0.25,"name":"multi"}"#);
+
+        let req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(make_body())
+            .unwrap_or_default();
+        let Ok(ValidatedJson(parsed)) = ValidatedJson::<TestRequest>::from_request(req, &()).await
+        else {
+            panic!("multi-frame request parses");
+        };
+        assert_eq!(parsed.name, "multi");
+    }
+
+    #[tokio::test]
+    async fn read_body_bytes_ignores_interleaved_and_trailing_trailer_frames() {
+        let mut trailers = axum::http::HeaderMap::new();
+        trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+
+        let body = ScriptedBody(
+            [
+                ScriptedStep::Data(Bytes::from_static(br#"{"value":0.5,"#)),
+                ScriptedStep::Trailers(trailers.clone()),
+                ScriptedStep::Data(Bytes::from_static(br#""name":"trailers"}"#)),
+                ScriptedStep::Trailers(trailers.clone()),
+            ]
+            .into(),
+        );
+        let req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(body))
+            .unwrap_or_default();
+        let Ok(ValidatedJson(parsed)) = ValidatedJson::<TestRequest>::from_request(req, &()).await
+        else {
+            panic!("trailer-interleaved body parses");
+        };
+        assert_eq!(parsed.name, "trailers");
+
+        let trailer_only = ScriptedBody([ScriptedStep::Trailers(trailers)].into());
+        let read = read_body_bytes(Body::new(trailer_only)).await;
+        assert_eq!(read.ok(), Some(Bytes::new()));
+    }
+
+    #[tokio::test]
+    async fn read_body_bytes_over_limit_matches_bytes_from_request_413() {
+        let make_over_limit = |content_type: &'static str, multi: bool, stacked: bool| {
+            let body = if multi {
+                Body::new(ScriptedBody(
+                    [
+                        ScriptedStep::Data(Bytes::from_static(b"123456")),
+                        ScriptedStep::Data(Bytes::from_static(b"789012")),
+                    ]
+                    .into(),
+                ))
+            } else {
+                Body::from("123456789012")
+            };
+            let mut req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, content_type)
+                .body(body)
+                .unwrap_or_default();
+            axum::extract::DefaultBodyLimit::max(8).apply(&mut req);
+            if stacked {
+                axum::RequestExt::with_limited_body(req)
+            } else {
+                req
+            }
+        };
+
+        for content_type in ["application/json", "application/vnd.api+json"] {
+            for multi in [false, true] {
+                for stacked in [false, true] {
+                    let Err(stock_err) =
+                        Bytes::from_request(make_over_limit(content_type, multi, stacked), &())
+                            .await
+                    else {
+                        panic!("axum Bytes rejects over-limit body");
+                    };
+                    let expected =
+                        rejection_status_and_body(json_rejection(stock_err.into())).await;
+
+                    let Err(refused) = ValidatedJson::<TestRequest>::from_request(
+                        make_over_limit(content_type, multi, stacked),
+                        &(),
+                    )
+                    .await
+                    else {
+                        panic!("ValidatedJson rejects over-limit body under {content_type}");
+                    };
+                    let actual = rejection_status_and_body(refused).await;
+                    assert_eq!(actual.0, StatusCode::PAYLOAD_TOO_LARGE, "{content_type}");
+                    assert_eq!(actual, expected, "{content_type}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_bytes_stream_error_matches_bytes_from_request_rejection() {
+        let make_failing = || {
+            let body = ScriptedBody(
+                [
+                    ScriptedStep::Data(Bytes::from_static(br#"{"value":0.5,"#)),
+                    ScriptedStep::Error(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "connection reset",
+                    )),
+                ]
+                .into(),
+            );
+            Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::new(body))
+                .unwrap_or_default()
+        };
+
+        let Err(stock_err) = Bytes::from_request(make_failing(), &()).await else {
+            panic!("axum Bytes rejects failing stream");
+        };
+        let expected = rejection_status_and_body(json_rejection(stock_err.into())).await;
+
+        let Err(refused) = ValidatedJson::<TestRequest>::from_request(make_failing(), &()).await
+        else {
+            panic!("ValidatedJson rejects failing stream");
+        };
+        let actual = rejection_status_and_body(refused).await;
+        assert_eq!(actual.0, StatusCode::BAD_REQUEST);
+        assert_eq!(actual, expected);
+    }
 }
 
 #[cfg(all(test, feature = "axum"))]
@@ -2781,8 +3498,6 @@ mod query_tests {
         limit: Option<usize>,
     }
 
-    /// The limit the extractor read from `uri`, or the status and the body of
-    /// its refusal.
     async fn extract(uri: &str) -> Result<Option<usize>, (StatusCode, Value)> {
         let request = Request::builder().uri(uri).body(()).unwrap_or_default();
         let (mut parts, ()) = request.into_parts();
@@ -2798,9 +3513,6 @@ mod query_tests {
         }
     }
 
-    /// A query string the type takes reaches the handler; a value the type
-    /// does not take is a 400 in the envelope, `invalid_value`, with the
-    /// framework's message.
     #[tokio::test]
     async fn a_query_string_the_type_does_not_take_is_refused_in_the_envelope() {
         assert_eq!(extract("/list?limit=5").await, Ok(Some(5)));
@@ -2824,9 +3536,6 @@ mod query_tests {
 mod path_tests {
     use super::*;
 
-    /// A path parameter the route did not declare is a rejection of the
-    /// route's own making: the framework's answer (a 500, text/plain)
-    /// reaches the client as it is, not as a 400 in the envelope.
     #[tokio::test]
     async fn a_rejection_of_the_routes_own_making_keeps_the_frameworks_answer() {
         let request = Request::builder()
@@ -2844,5 +3553,424 @@ mod path_tests {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         assert!(content_type.starts_with("text/plain"), "{content_type}");
+    }
+}
+
+#[cfg(all(test, feature = "axum"))]
+mod pool_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde::Deserialize;
+
+    use super::*;
+
+    #[derive(Debug, Deserialize, Validate)]
+    struct ReadOn {
+        #[serde(deserialize_with = "this_thread")]
+        parsed: Option<std::thread::ThreadId>,
+        #[serde(skip)]
+        normalized: Option<std::thread::ThreadId>,
+        #[validate(length(max = 3))]
+        tag: String,
+        pad: String,
+    }
+
+    fn this_thread<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<std::thread::ThreadId>, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Some(std::thread::current().id()))
+    }
+
+    impl Normalizable for ReadOn {
+        fn normalize(&mut self) {
+            self.normalized = Some(std::thread::current().id());
+        }
+    }
+
+    fn padded(head: &str, len: usize) -> String {
+        let open = format!(r#"{{{head},"pad":""#);
+        let pad = "a".repeat(len - open.len() - 2);
+        format!(r#"{open}{pad}"}}"#)
+    }
+
+    async fn read_on(body: String) -> Result<ReadOn, (StatusCode, Vec<u8>)> {
+        read_as(body).await
+    }
+
+    async fn read_as<T>(body: String) -> Result<T, (StatusCode, Vec<u8>)>
+    where
+        T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+    {
+        read_under("application/json", body).await
+    }
+
+    async fn read_under<T>(content_type: &str, body: String) -> Result<T, (StatusCode, Vec<u8>)>
+    where
+        T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+    {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
+        match ValidatedJson::<T>::from_request(request, &()).await {
+            Ok(ValidatedJson(read)) => Ok(read),
+            Err(response) => {
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                Err((status, bytes.to_vec()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_is_read_on_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
+        let here = std::thread::current().id();
+        let (under, at) = (PARSE_OFFLOAD_MIN_BYTES - 1, PARSE_OFFLOAD_MIN_BYTES);
+        let valid = r#""parsed":0,"tag":"ok""#;
+
+        let Ok(read) = read_on(padded(valid, under)).await else {
+            panic!("a body under the bound is read");
+        };
+        assert_eq!((read.parsed, read.normalized), (Some(here), Some(here)));
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", under - valid.len() - 11)
+        );
+
+        let Ok(read) = read_on(padded(valid, at)).await else {
+            panic!("a body at the bound is read");
+        };
+        assert!(read.parsed.is_some_and(|thread| thread != here));
+        assert_eq!(read.normalized, read.parsed, "one job reads the body");
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", at - valid.len() - 11)
+        );
+
+        for refused in [r#""parsed":0,"tag":7"#, r#""parsed":0,"tag":"long""#] {
+            let (Err(in_place), Err(pooled)) = (
+                read_on(padded(refused, under)).await,
+                read_on(padded(refused, at)).await,
+            ) else {
+                panic!("{refused} is refused on both sides of the bound");
+            };
+            assert_eq!(in_place.0, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(in_place, pooled, "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_of_another_json_type_is_read_on_the_blocking_pool_from_the_bound_on() {
+        const SUFFIXED: &str = "application/vnd.api+json";
+        let here = std::thread::current().id();
+        let (under, at) = (PARSE_OFFLOAD_MIN_BYTES - 1, PARSE_OFFLOAD_MIN_BYTES);
+        let valid = r#""parsed":0,"tag":"ok""#;
+
+        let Ok(read) = read_under::<ReadOn>(SUFFIXED, padded(valid, under)).await else {
+            panic!("a body under the bound is read");
+        };
+        assert_eq!((read.parsed, read.normalized), (Some(here), Some(here)));
+
+        let Ok(read) = read_under::<ReadOn>(SUFFIXED, padded(valid, at)).await else {
+            panic!("a body at the bound is read");
+        };
+        assert!(read.parsed.is_some_and(|thread| thread != here));
+        assert_eq!(read.normalized, read.parsed, "one job reads the body");
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", at - valid.len() - 11)
+        );
+
+        for refused in [r#""parsed":0,"tag":7"#, r#""parsed":0,"tag":"long""#] {
+            let (Err(in_place), Err(pooled)) = (
+                read_under::<ReadOn>(SUFFIXED, padded(refused, under)).await,
+                read_under::<ReadOn>(SUFFIXED, padded(refused, at)).await,
+            ) else {
+                panic!("{refused} is refused on both sides of the bound");
+            };
+            assert_eq!(in_place.0, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(in_place, pooled, "{refused}");
+        }
+
+        let past_the_limit = padded(valid, 2 * PARSE_OFFLOAD_MIN_BYTES + 1);
+        let Err((status, body)) = read_under::<ReadOn>("text/plain", past_the_limit).await else {
+            panic!("a type the extractor refuses is refused");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&body).contains("Missing Content-Type"));
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    struct FreePermits {
+        #[serde(deserialize_with = "free_permits")]
+        free: usize,
+        pad: String,
+    }
+
+    fn free_permits<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(parse_permits().available_permits())
+    }
+
+    impl Normalizable for FreePermits {}
+
+    /// Two cases that each took all permits but one would wait for each other.
+    static PERMIT_CASES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn a_read_on_the_blocking_pool_holds_a_permit_while_it_runs() {
+        let _alone = PERMIT_CASES.lock().await;
+        let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let Ok(others) = u32::try_from(all - 1) else {
+            panic!("the permits are counted in 32 bits");
+        };
+        let Ok(_others) = parse_permits().acquire_many(others).await else {
+            panic!("the permits are never closed");
+        };
+        let head = r#""free":7"#;
+        let Ok(read) = read_as::<FreePermits>(padded(head, PARSE_OFFLOAD_MIN_BYTES)).await else {
+            panic!("a body at the bound is read");
+        };
+        assert_eq!(read.free, 0, "the job holds the one permit left");
+        assert_eq!(read.pad.len(), PARSE_OFFLOAD_MIN_BYTES - head.len() - 11);
+    }
+
+    #[test]
+    fn a_body_at_the_bound_waits_while_every_permit_is_taken() {
+        let _alone = PERMIT_CASES.blocking_lock();
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+        else {
+            panic!("a runtime is built");
+        };
+        runtime.block_on(async {
+            let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+            let Ok(all) = u32::try_from(all) else {
+                panic!("the permits are counted in 32 bits");
+            };
+            let Ok(taken) = parse_permits().acquire_many(all).await else {
+                panic!("the permits are never closed");
+            };
+            let head = r#""free":7"#;
+            let mut read = std::pin::pin!(read_as::<FreePermits>(padded(
+                head,
+                PARSE_OFFLOAD_MIN_BYTES
+            )));
+            for _ in 0..2 {
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(read.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(pending, "no job reads the body while every permit is taken");
+                assert!(tokio::task::spawn_blocking(|| ()).await.is_ok());
+            }
+            drop(taken);
+            let Ok(read) = read.await else {
+                panic!("a body at the bound is read once a permit is free");
+            };
+            assert_eq!(read.pad.len(), PARSE_OFFLOAD_MIN_BYTES - head.len() - 11);
+        });
+    }
+
+    static PARKED_BEGAN: AtomicBool = AtomicBool::new(false);
+    static PARKED_GOES: AtomicBool = AtomicBool::new(false);
+
+    fn parked<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        PARKED_BEGAN.store(true, Ordering::SeqCst);
+        let waits = std::time::Instant::now();
+        while !PARKED_GOES.load(Ordering::SeqCst)
+            && waits.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(true)
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    #[expect(dead_code, reason = "the case drops the read before it answers")]
+    struct Parked {
+        #[serde(deserialize_with = "parked")]
+        parked: bool,
+        pad: String,
+    }
+
+    impl Normalizable for Parked {}
+
+    #[tokio::test]
+    async fn a_request_dropped_while_its_body_is_parsed_holds_its_permit_until_the_parse_ends() {
+        let _alone = PERMIT_CASES.lock().await;
+        let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let Ok(others) = u32::try_from(all - 1) else {
+            panic!("the permits are counted in 32 bits");
+        };
+        let Ok(_others) = parse_permits().acquire_many(others).await else {
+            panic!("the permits are never closed");
+        };
+        let began = {
+            let mut read = std::pin::pin!(read_as::<Parked>(padded(
+                r#""parked":0"#,
+                PARSE_OFFLOAD_MIN_BYTES
+            )));
+            let waits = std::time::Instant::now();
+            while !PARKED_BEGAN.load(Ordering::SeqCst)
+                && waits.elapsed() < std::time::Duration::from_secs(10)
+            {
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(read.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(pending, "the read waits for its parked parse");
+                tokio::task::yield_now().await;
+            }
+            PARKED_BEGAN.load(Ordering::SeqCst)
+        };
+        let free_behind_the_drop = parse_permits().available_permits();
+        PARKED_GOES.store(true, Ordering::SeqCst);
+        assert!(began, "the parse began");
+        assert_eq!(
+            free_behind_the_drop, 0,
+            "the permit came back before the parse ended"
+        );
+    }
+
+    static PROBE_ANSWERED: AtomicBool = AtomicBool::new(false);
+
+    fn probe_answered<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        let waits = std::time::Instant::now();
+        while !PROBE_ANSWERED.load(Ordering::SeqCst)
+            && waits.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(PROBE_ANSWERED.load(Ordering::SeqCst))
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    struct Stalls {
+        #[serde(deserialize_with = "probe_answered")]
+        answered: bool,
+        pad: String,
+    }
+
+    impl Normalizable for Stalls {}
+
+    #[tokio::test]
+    async fn a_probe_is_answered_while_a_route_parses_a_long_body_on_one_runtime_thread() {
+        async fn route(ValidatedJson(body): ValidatedJson<Stalls>) -> String {
+            format!("{} {}", body.answered, body.pad.len())
+        }
+
+        let body = padded(r#""answered":0"#, PARSE_OFFLOAD_MIN_BYTES);
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
+        let probe = async { PROBE_ANSWERED.store(true, Ordering::SeqCst) };
+        let (response, ()) = tokio::join!(axum::handler::Handler::call(route, request, ()), probe);
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        assert_eq!(
+            String::from_utf8_lossy(&answer),
+            format!("true {}", PARSE_OFFLOAD_MIN_BYTES - 23),
+            "the probe waited for the parse"
+        );
+    }
+
+    #[derive(Deserialize, Validate)]
+    struct Panics {
+        pad: String,
+    }
+
+    impl Normalizable for Panics {
+        fn normalize(&mut self) {
+            std::panic::resume_unwind(Box::new(format!(
+                "the read of {} bytes of pad panics on {:?}",
+                self.pad.len(),
+                std::thread::current().id()
+            )));
+        }
+    }
+
+    #[test]
+    fn a_read_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_bound() {
+        let here = std::thread::current().id();
+        for (len, pooled) in [
+            (PARSE_OFFLOAD_MIN_BYTES - 1, false),
+            (PARSE_OFFLOAD_MIN_BYTES, true),
+        ] {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                panic!("a runtime is built");
+            };
+            let pad = len - r#"{"pad":""}"#.len();
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"pad":"{}"}}"#, "a".repeat(pad))))
+                .unwrap_or_default();
+            axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
+            let Err(raised) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime
+                    .block_on(ValidatedJson::<Panics>::from_request(request, &()))
+                    .is_ok()
+            })) else {
+                panic!("a read of {len} bytes that panics ends its task");
+            };
+            let message = raised.downcast_ref::<String>().map_or("", String::as_str);
+            let in_place = format!("the read of {pad} bytes of pad panics on {here:?}");
+            assert!(
+                message.starts_with(&format!("the read of {pad} bytes of pad panics on ")),
+                "{len} bytes: {message}"
+            );
+            assert_eq!(message != in_place, pooled, "{len} bytes: {message}");
+        }
+    }
+
+    #[test]
+    fn a_body_the_pool_never_ran_is_read_in_place() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        };
+        let (Ok(ended), Ok(serves)) = (runtime(), runtime()) else {
+            panic!("two runtimes are built");
+        };
+        let pool_of_the_ended = ended.handle().clone();
+        drop(ended);
+        let here = std::thread::current().id();
+        let valid = r#""parsed":0,"tag":"ok""#;
+        let read = serves.block_on(async {
+            let _entered = pool_of_the_ended.enter();
+            read_on(padded(valid, PARSE_OFFLOAD_MIN_BYTES)).await
+        });
+        let Ok(read) = read else {
+            panic!("a body the pool never ran is read");
+        };
+        assert_eq!((read.parsed, read.normalized), (Some(here), Some(here)));
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", PARSE_OFFLOAD_MIN_BYTES - valid.len() - 11)
+        );
     }
 }

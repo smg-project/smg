@@ -1,6 +1,5 @@
-//! OpenTelemetry tracing integration.
-
 use std::{
+    borrow::Cow,
     sync::{
         atomic::{AtomicBool, Ordering},
         OnceLock,
@@ -29,11 +28,8 @@ use tracing_subscriber::{
 
 use super::events::get_module_path as events_module_path;
 
-/// Whether OpenTelemetry tracing is enabled.
-///
-/// This flag guards access to TRACER and PROVIDER. We use Release/Acquire
-/// ordering to ensure proper synchronization: writes to TRACER/PROVIDER
-/// happen-before the Release store, and Acquire loads happen-before reads.
+/// Initialize `TRACER` and `PROVIDER` before publishing `true` with Release. Readers use
+/// Acquire. At shutdown, publish `false` only after the provider shutdown attempt.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static TRACER: OnceLock<SdkTracer> = OnceLock::new();
 static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
@@ -50,16 +46,12 @@ fn get_allowed_targets() -> &'static [&'static str; 3] {
     })
 }
 
-/// The trace layer's own filter: the trace targets alone, at the layer's own level, so the
-/// log filter never gates what the layer exports.
 #[derive(Clone, Copy)]
 pub(crate) struct CustomOtelFilter {
     level: LevelFilter,
 }
 
 impl CustomOtelFilter {
-    /// The filter beside a log filter at `log_level`: the spans at INFO whatever the log level
-    /// is, and the finer events of the trace targets when the log level asks for them.
     #[inline]
     pub fn with_log_level(log_level: LevelFilter) -> Self {
         Self {
@@ -101,7 +93,6 @@ where
 
 pub fn otel_tracing_init(enable: bool, otlp_endpoint: Option<&str>) -> Result<()> {
     if !enable {
-        // Use Release to ensure any prior OTEL state changes are visible
         ENABLED.store(false, Ordering::Release);
         return Ok(());
     }
@@ -161,8 +152,6 @@ pub fn otel_tracing_init(enable: bool, otlp_endpoint: Option<&str>) -> Result<()
 
     global::set_tracer_provider(provider);
 
-    // Use Release ordering: all writes to TRACER/PROVIDER happen-before this store,
-    // so any thread that loads ENABLED with Acquire will see the initialized state.
     ENABLED.store(true, Ordering::Release);
 
     #[expect(
@@ -183,8 +172,8 @@ where
     get_otel_layer_at(LevelFilter::INFO)
 }
 
-/// The layer beside a log filter at `log_level`, behind its own filter (the trace targets, at
-/// INFO and whatever more the log level asks for): the log level never gates the spans.
+/// The OpenTelemetry layer, an error unless `otel_tracing_init` ran: trace targets keep INFO spans
+/// at any log level and add finer events as `log_level` permits.
 pub fn get_otel_layer_at<S>(
     log_level: LevelFilter,
 ) -> Result<Box<dyn Layer<S> + Send + Sync + 'static>>
@@ -207,10 +196,7 @@ where
     Ok(Box::new(layer))
 }
 
-/// Check if OpenTelemetry tracing is enabled.
-///
-/// Uses Acquire ordering to synchronize with the Release store in `otel_tracing_init`,
-/// ensuring that if this returns true, TRACER and PROVIDER are fully initialized.
+/// A `true` result guarantees both tracer and provider have been initialized.
 #[inline]
 pub fn is_otel_enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
@@ -234,23 +220,14 @@ pub async fn flush_spans_async() -> Result<()> {
     Ok(())
 }
 
-/// The longest [`shutdown_otel`] waits for the spans still queued in the
-/// batch exporter to reach the collector (the SDK's own default, written
-/// here so the bound is known where it is paid). A collector that answers
-/// costs a round trip; one that does not costs this much, once, and the
-/// spans are lost as they would have been without the wait.
+/// If the collector never answers, shutdown waits up to this limit once and loses the queued spans.
 pub const OTEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Flush the spans still queued and shut the tracer down, within
-/// [`OTEL_SHUTDOWN_TIMEOUT`]; a no-op when tracing is off or already shut
-/// down. Called on every exit of the process that initialised the tracer, a
-/// clean stop and a failed start-up alike, while the runtime the exporter's
-/// connection lives on is still up.
+/// Call on every exit after initialization, including failed startup, while the exporter's runtime
+/// is still running.
 pub fn shutdown_otel() {
-    // Use Acquire to ensure we see any prior OTEL operations
     if ENABLED.load(Ordering::Acquire) {
-        // 0.32 removed `global::shutdown_tracer_provider`; shut down the stored
-        // provider directly (its inner state is shared with the global provider).
+        // The stored provider shares its state with the global provider.
         if let Some(provider) = PROVIDER.get() {
             if let Err(e) = provider.shutdown_with_timeout(OTEL_SHUTDOWN_TIMEOUT) {
                 #[expect(clippy::print_stderr, reason = "the logger may be gone at teardown")]
@@ -259,7 +236,6 @@ pub fn shutdown_otel() {
                 }
             }
         }
-        // Use Release to ensure shutdown completes before flag is cleared
         ENABLED.store(false, Ordering::Release);
         #[expect(clippy::print_stderr, reason = "the logger may be gone at teardown")]
         {
@@ -268,14 +244,8 @@ pub fn shutdown_otel() {
     }
 }
 
-/// Extract W3C trace context from incoming HTTP request headers.
-///
-/// Returns an [`opentelemetry::Context`] that can be set as the parent of a
-/// `tracing::Span` via [`OpenTelemetrySpanExt::set_parent`], linking
-/// server-side spans into the caller's distributed trace.
-///
-/// When OTel is disabled or no `traceparent` header is present the returned
-/// context is empty, which is a no-op when passed to `set_parent`.
+/// The caller's W3C trace context in `headers`, empty when tracing is off; pass it to
+/// [`OpenTelemetrySpanExt::set_parent`] to link server spans.
 #[inline]
 pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context {
     if !is_otel_enabled() {
@@ -299,7 +269,7 @@ pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context
     global::get_text_map_propagator(|propagator| propagator.extract(&HeaderExtractor(headers)))
 }
 
-/// Inject W3C trace context headers into an HTTP request.
+/// Inject the current span's W3C trace context into HTTP headers; nothing when tracing is off.
 #[inline]
 pub fn inject_trace_context_http(headers: &mut HeaderMap) {
     if !is_otel_enabled() {
@@ -326,7 +296,18 @@ pub fn inject_trace_context_http(headers: &mut HeaderMap) {
     });
 }
 
-/// Inject W3C trace context into gRPC metadata.
+pub(crate) fn with_trace_context_http(headers: Option<&HeaderMap>) -> Cow<'_, HeaderMap> {
+    match headers {
+        Some(headers) if !is_otel_enabled() => Cow::Borrowed(headers),
+        _ => {
+            let mut traced = headers.cloned().unwrap_or_default();
+            inject_trace_context_http(&mut traced);
+            Cow::Owned(traced)
+        }
+    }
+}
+
+/// Inject the current span's W3C trace context into gRPC metadata; nothing when tracing is off.
 #[inline]
 pub fn inject_trace_context_grpc(metadata: &mut MetadataMap) {
     if !is_otel_enabled() {
@@ -353,10 +334,6 @@ pub fn inject_trace_context_grpc(metadata: &mut MetadataMap) {
     });
 }
 
-/// OpenTelemetry-based trace injector for gRPC clients.
-///
-/// This implements the `TraceInjector` trait from `smg_grpc_client`,
-/// enabling distributed tracing across gRPC calls.
 #[derive(Clone, Default)]
 pub struct OtelTraceInjector;
 
@@ -371,65 +348,5 @@ impl smg_grpc_client::TraceInjector for OtelTraceInjector {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use tracing::{Level, Subscriber};
-    use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt, Layer};
-
-    use super::CustomOtelFilter;
-
-    /// The trace layer's level is the more verbose of INFO and the log level: the spans export
-    /// at `--log-level warn` and `error`, and a finer log level reaches the trace targets' events.
-    #[test]
-    fn the_trace_filter_sits_at_info_or_finer_with_the_log_level() {
-        for (log_level, expected) in [
-            (LevelFilter::ERROR, LevelFilter::INFO),
-            (LevelFilter::WARN, LevelFilter::INFO),
-            (LevelFilter::INFO, LevelFilter::INFO),
-            (LevelFilter::DEBUG, LevelFilter::DEBUG),
-            (LevelFilter::TRACE, LevelFilter::TRACE),
-        ] {
-            assert_eq!(
-                CustomOtelFilter::with_log_level(log_level).level,
-                expected,
-                "log level {log_level}"
-            );
-        }
-    }
-
-    /// A layer that records the level of every event it is handed.
-    struct Recorder(Arc<Mutex<Vec<Level>>>);
-
-    impl<S: Subscriber> Layer<S> for Recorder {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            self.0.lock().unwrap().push(*event.metadata().level());
-        }
-    }
-
-    /// Behind the filter at `--log-level warn`, an INFO event of a trace target reaches the
-    /// layer and a DEBUG one does not; at `--log-level debug` the DEBUG one does too.
-    #[test]
-    fn the_filter_admits_the_trace_targets_at_its_own_level() {
-        let seen = |log_level: LevelFilter| {
-            let levels = Arc::new(Mutex::new(Vec::new()));
-            let subscriber = tracing_subscriber::registry().with(
-                Recorder(Arc::clone(&levels))
-                    .with_filter(CustomOtelFilter::with_log_level(log_level)),
-            );
-            tracing::subscriber::with_default(subscriber, || {
-                tracing::info!(target: "smg::otel-trace", "an info event of a trace target");
-                tracing::debug!(target: "smg::otel-trace", "a debug event of a trace target");
-                tracing::info!(target: "smg::elsewhere", "an info event of another target");
-            });
-            let levels = levels.lock().unwrap().clone();
-            levels
-        };
-        assert_eq!(seen(LevelFilter::WARN), vec![Level::INFO]);
-        assert_eq!(seen(LevelFilter::DEBUG), vec![Level::INFO, Level::DEBUG]);
-    }
-}
+#[path = "../../tests/unit/observability/otel_trace/tests.rs"]
+mod tests;

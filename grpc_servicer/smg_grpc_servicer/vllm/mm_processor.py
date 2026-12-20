@@ -11,15 +11,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import errno
 import inspect
 import json
 import logging
 import os
 import re
+import socket
 import time
 import uuid
-from collections.abc import Awaitable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 from smg_grpc_servicer.mm_sidecar_protocol import (
     CLIENT_ERROR_CODES,
@@ -59,7 +62,6 @@ from smg_grpc_servicer.vllm.media_refs import (
     advertised_schemes,
     parse_scheme_list,
 )
-from smg_grpc_servicer.vllm.short_side_floor import FloorRule, floor_rule, raise_to_floor_off_loop
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +73,9 @@ ENV_MAX_ITEMS = "SMG_VLLM_MM_MAX_ITEMS"
 ENV_TURBOJPEG = "SMG_VLLM_MM_TURBOJPEG"
 ENV_FETCH_TIMEOUT_MS = "SMG_VLLM_MM_FETCH_TIMEOUT_MS"
 ENV_VIDEO_FETCH_TIMEOUT_MS = "SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS"
+ENV_FETCH_MAX_RETRIES = "SMG_VLLM_MM_FETCH_MAX_RETRIES"
+ENV_FETCH_INITIAL_BACKOFF_MS = "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS"
+ENV_FETCH_MAX_BACKOFF_MS = "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS"
 ENV_ALLOW_PRIVATE_MEDIA_HOSTS = "SMG_MM_ALLOW_PRIVATE_MEDIA_HOSTS"
 TURBOJPEG_FLAG = "--mm-turbojpeg"
 
@@ -129,6 +134,102 @@ def _raised_from(exc: BaseException | None):
         # As the traceback reads it: the explicit cause (`from`), else the
         # exception being handled when this one was raised.
         exc = exc.__cause__ if exc.__suppress_context__ else exc.__context__
+
+
+# The gateway's media-fault kinds, as the media-fault trailer names them.
+MEDIA_FAULT_CLIENT = "client"
+MEDIA_FAULT_TRANSIENT = "transient"
+
+
+class MmMediaFetchFault(MmProcessorUnavailable):
+    """A reference's fetch that failed for the reference's own reason, with
+    its media-fault kind. Still an `MmProcessorUnavailable`: a caller that
+    does not read the kind keeps the retryable answer."""
+
+    def __init__(self, fault: str, message: str) -> None:
+        super().__init__(message)
+        self.fault = fault
+
+
+# Connect errors that name this worker, not the reference's host: its
+# limits, its route, its egress rules. Another worker may connect.
+_LOCAL_CONNECT_ERRNOS = frozenset(
+    {
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.ENOBUFS,
+        errno.ENOMEM,
+        errno.EADDRNOTAVAIL,
+        errno.ENETDOWN,
+        errno.ENETUNREACH,
+        errno.EHOSTUNREACH,
+        errno.EACCES,
+        errno.EPERM,
+    }
+)
+
+# A resolver's codes for a name that does not exist or has no address. Any
+# other resolver failure may be this worker's resolver.
+_UNRESOLVED_NAME_CODES = frozenset(
+    {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)}
+)
+
+
+def fetch_fault_classifier(http: Any) -> Callable[[BaseException, str], str | None]:
+    """The media-fault kind of a fetch failure, read from its type and the
+    reference's URL, or None for one that stays the worker's and retryable.
+    `http` is the fetcher's HTTP client library: its exception classes. An
+    allow-list: only a failure that names the reference's host or origin is
+    typed."""
+    # Resolved here: a client library without these classes fails where the
+    # classifier is built, not inside a request's failure arm.
+    proxy = (http.ClientProxyConnectionError, http.ClientHttpProxyError)
+    connector = http.ClientConnectorError
+    dns = http.ClientConnectorDNSError
+    tls = http.ClientSSLError
+    response = http.ClientResponseError
+    timeouts = (TimeoutError, asyncio.TimeoutError)
+
+    def classify(error: BaseException, url: str) -> str | None:
+        # The proxy's failures are connector and response errors too.
+        if isinstance(error, proxy):
+            return None
+        if isinstance(error, timeouts):
+            return MEDIA_FAULT_TRANSIENT
+        if isinstance(error, connector):
+            os_error = getattr(error, "os_error", None)
+            # The kernel's connect timeout arrives inside a connector error.
+            if isinstance(os_error, timeouts):
+                return MEDIA_FAULT_TRANSIENT
+            # The error names the host the connection was for. Any other
+            # host than the reference's is the worker's proxy or a
+            # redirect's target.
+            try:
+                reference_host = urlsplit(url).hostname
+            except ValueError:
+                return None
+            host = getattr(error, "host", None)
+            if host is None or host != reference_host:
+                return None
+            code = getattr(os_error, "errno", None)
+            # A name is the reference's only when the resolver says it does
+            # not exist.
+            if isinstance(error, dns):
+                return MEDIA_FAULT_CLIENT if code in _UNRESOLVED_NAME_CODES else None
+            # Read by its class: the TLS library's codes share numbers with
+            # the system's (its generic error is 1, as EPERM is).
+            if isinstance(error, tls):
+                return MEDIA_FAULT_CLIENT
+            # A reset during an HTTPS handshake may be the worker's proxy
+            # dropping a tunnel it opened.
+            if isinstance(os_error, ConnectionResetError) or code in _LOCAL_CONNECT_ERRNOS:
+                return None
+            return MEDIA_FAULT_CLIENT
+        if isinstance(error, response) and error.status >= 500:
+            return MEDIA_FAULT_TRANSIENT
+        return None
+
+    return classify
 
 
 def resolve_mm_processor_mode(env: Mapping[str, str] = os.environ) -> str:
@@ -328,11 +429,11 @@ class InProcessMediaProcessor:
     """Fetch with vLLM's MediaConnector and process with the engine's own renderer."""
 
     name = MODE_INPROCESS
-    # The served family's short-side floor (`floor_rule`), applied to a
-    # fetched image before the engine's processor sees it; None raises nothing.
-    _short_side_floor: FloorRule | None = None
     # vLLM's download size caps, the releases that have them.
     _download_too_large: tuple[type[BaseException], ...] = ()
+    # The media-fault kind of a fetch failure (`fetch_fault_classifier`),
+    # bound at construction; this default types nothing.
+    _fetch_fault: Callable[[BaseException, str], str | None] = staticmethod(lambda error, url: None)
 
     def __init__(
         self,
@@ -378,6 +479,14 @@ class InProcessMediaProcessor:
         connector_kwargs = media_connector_kwargs(
             model_config.allowed_media_domains, allow_private_media_hosts
         )
+        # Without the fetcher's HTTP client, or with one that lacks the
+        # exception types, nothing is typed and every failure stays retryable.
+        try:
+            import aiohttp
+
+            self._fetch_fault = fetch_fault_classifier(aiohttp)
+        except (ImportError, AttributeError) as e:
+            logger.warning("Media fetch failures are not typed and stay retryable: %s", e)
         # Same construction as vLLM's OpenAI frontend, so the engine-level
         # allowlists and media_io_kwargs apply to refs fetched here.
         self._connector = MEDIA_CONNECTOR_REGISTRY.load(
@@ -391,13 +500,6 @@ class InProcessMediaProcessor:
         self._video_processor = get_video_processor_cls_name(model_config)
         self.schemes = advertised_schemes(model_config.allowed_local_media_path)
         self.accepted_schemes = parse_scheme_list(self.schemes)
-        self._short_side_floor = floor_rule(model_config)
-        if self._short_side_floor is not None:
-            logger.info(
-                "images below a %d px short side are raised to it before the engine's "
-                "processor, as the router's own pipeline does for this model family",
-                self._short_side_floor.floor,
-            )
         if not connector_kwargs["allowed_media_domains"]:
             logger.warning(
                 "%s=inprocess with no --allowed-media-domains: this worker will fetch media "
@@ -449,15 +551,16 @@ class InProcessMediaProcessor:
         which it refuses as not implemented): no other worker takes it either.
         Each leaves marked as the request's own media (`mark_client_media`)
         under the code the router answers it with (`_client_media_code`). A
-        timeout, a refused connection, an origin 5xx or a loader the worker
-        lacks (whatever the reference, a base64 data URL included) is not: the
-        same request can succeed elsewhere or later, so it leaves here as
-        retryable.
+        loader the worker lacks (whatever the reference, a base64 data URL
+        included) is not: the same request can succeed elsewhere, so it leaves
+        here as retryable. A refused connection, a name that does not resolve,
+        a timeout or an origin 5xx names the reference's host or origin: it
+        leaves as `MmMediaFetchFault`, which a servicer that reads its kind
+        reports as the media's and one that does not keeps retryable.
         """
         try:
             if item.modality == "image":
-                image = await self._connector.fetch_image_async(item.url)
-                return await raise_to_floor_off_loop(image, self._short_side_floor)
+                return await self._connector.fetch_image_async(item.url)
             if item.modality == "audio":
                 return await self._connector.fetch_audio_async(item.url)
             if item.modality == "video":
@@ -480,6 +583,11 @@ class InProcessMediaProcessor:
                     ValueError(f"media_refs[{index}]: {e}"), INVALID_MULTIMODAL_REQUEST
                 ) from e
             logger.warning("media_refs[%d]: fetch failed for %s: %s", index, item.modality, e)
+            fault = self._fetch_fault(e, item.url)
+            if fault is not None:
+                # A timeout carries no words of its own.
+                words = str(e) or "timed out"
+                raise MmMediaFetchFault(fault, f"media_refs[{index}]: fetch failed: {words}") from e
             raise MmProcessorUnavailable(f"media_refs[{index}]: fetch failed: {e}") from e
         raise ValueError(f"unsupported media modality {item.modality!r}")
 
@@ -531,21 +639,55 @@ def _limit_options(options) -> dict[str, Any]:
     return {key: value for key, value in data.items() if value is not None}
 
 
+def _option_defaults(options) -> dict[str, Any]:
+    """The declared default of each field of a dataclass limit options object
+    (pydantic or stdlib); other shapes declare none."""
+    if not dataclasses.is_dataclass(options) or isinstance(options, type):
+        return {}
+    pydantic_fields = getattr(type(options), "__pydantic_fields__", None)
+    if pydantic_fields is not None:
+        return {
+            name: field.get_default(call_default_factory=True)
+            for name, field in pydantic_fields.items()
+            if not field.is_required()
+        }
+    defaults: dict[str, Any] = {}
+    for field in dataclasses.fields(options):
+        if field.default is not dataclasses.MISSING:
+            defaults[field.name] = field.default
+        elif field.default_factory is not dataclasses.MISSING:
+            defaults[field.name] = field.default_factory()
+    return defaults
+
+
 def resolved_mm_limits(mm_config) -> dict[str, dict[str, Any]]:
-    """Per-modality prompt limits as vLLM validated them: the unset default under
-    "*", then each configured modality's effective count (get_limit_per_prompt)
-    plus its sibling options, omitting entries that only spell out the default,
-    so equivalent --limit-mm-per-prompt spellings match and a real skew fails
-    closed."""
-    unset = {"count": mm_config.get_limit_per_prompt(_UNSET_MODALITY)}
-    limits: dict[str, dict[str, Any]] = {"*": unset}
+    """Per-modality prompt limits as vLLM validated them, so equivalent
+    --limit-mm-per-prompt spellings match and a real skew fails closed.
+
+    "*" holds the unset count. A configured modality is kept when it sets an
+    option, the count included, away from its declared default; it then holds
+    those options and its count as get_limit_per_prompt resolves it, unless the
+    count is left at a declared default of None. vLLM 0.35 declares the video
+    count None and caps it by the model's default_mm_limits, so a count set even
+    to 999 is a setting. A shape that declares no defaults takes the unset count
+    as its count's default.
+    """
+    unset_count = mm_config.get_limit_per_prompt(_UNSET_MODALITY)
+    limits: dict[str, dict[str, Any]] = {"*": {"count": unset_count}}
     configured = getattr(mm_config, "limit_per_prompt", None) or {}
     for modality in sorted(configured):
-        extra = _limit_options(configured[modality])
-        extra.pop("count", None)
-        entry = {"count": mm_config.get_limit_per_prompt(modality), **extra}
-        if entry != unset:
-            limits[modality] = entry
+        options = configured[modality]
+        defaults = {"count": unset_count, **_option_defaults(options)}
+        entry = {
+            name: value
+            for name, value in _limit_options(options).items()
+            if name not in defaults or value != defaults[name]
+        }
+        if not entry:
+            continue
+        if "count" in entry or defaults["count"] is not None:
+            entry["count"] = mm_config.get_limit_per_prompt(modality)
+        limits[modality] = entry
     return limits
 
 
@@ -833,6 +975,13 @@ _MM_SETTING_SPECS: dict[str, tuple[str, str, Any]] = {
     "turbojpeg": (TURBOJPEG_FLAG, ENV_TURBOJPEG, TURBOJPEG_PREFER),
     "fetch_timeout_ms": ("--mm-fetch-timeout-ms", ENV_FETCH_TIMEOUT_MS, 10_000),
     "video_fetch_timeout_ms": ("--mm-video-fetch-timeout-ms", ENV_VIDEO_FETCH_TIMEOUT_MS, 30_000),
+    "fetch_max_retries": ("--mm-fetch-max-retries", ENV_FETCH_MAX_RETRIES, 0),
+    "fetch_initial_backoff_ms": (
+        "--mm-fetch-initial-backoff-ms",
+        ENV_FETCH_INITIAL_BACKOFF_MS,
+        50,
+    ),
+    "fetch_max_backoff_ms": ("--mm-fetch-max-backoff-ms", ENV_FETCH_MAX_BACKOFF_MS, 5_000),
     "allow_private_media_hosts": (
         "--mm-allow-private-media-hosts",
         ENV_ALLOW_PRIVATE_MEDIA_HOSTS,
@@ -848,13 +997,24 @@ _MM_INT_SETTINGS = frozenset(
         "sidecar_max_queue",
         "fetch_timeout_ms",
         "video_fetch_timeout_ms",
+        "fetch_initial_backoff_ms",
+        "fetch_max_backoff_ms",
     }
 )
+_MM_NON_NEGATIVE_INT_SETTINGS = frozenset({"fetch_max_retries"})
 # The variables that are not legacy spellings of their flag: documented beside
 # it as a supported way to set the value (as the router's SMG_MM_TURBOJPEG
 # is), so no deprecation line when the launcher defines the flag.
 _ENV_NOT_LEGACY = frozenset(
-    {"turbojpeg", "fetch_timeout_ms", "video_fetch_timeout_ms", "allow_private_media_hosts"}
+    {
+        "turbojpeg",
+        "fetch_timeout_ms",
+        "video_fetch_timeout_ms",
+        "fetch_max_retries",
+        "fetch_initial_backoff_ms",
+        "fetch_max_backoff_ms",
+        "allow_private_media_hosts",
+    }
 )
 _MM_BOOL_SETTINGS = frozenset({"allow_private_media_hosts"})
 
@@ -878,6 +1038,9 @@ class MmSettings:
     turbojpeg: str | None = None
     fetch_timeout_ms: int | None = None
     video_fetch_timeout_ms: int | None = None
+    fetch_max_retries: int | None = None
+    fetch_initial_backoff_ms: int | None = None
+    fetch_max_backoff_ms: int | None = None
     allow_private_media_hosts: bool | None = None
     sources: Mapping[str, str] = dataclasses.field(default_factory=dict, compare=False)
     # The settings whose flag the launcher defines (`from_args`), set or not.
@@ -952,6 +1115,31 @@ class MmSettings:
                 continue
             values[name] = default
             sources[name] = SOURCE_DEFAULT
+        if (
+            "fetch_initial_backoff_ms" in values
+            and "fetch_max_backoff_ms" in values
+            and values["fetch_max_backoff_ms"] < values["fetch_initial_backoff_ms"]
+        ):
+            initial_label = (
+                ENV_FETCH_INITIAL_BACKOFF_MS
+                if sources["fetch_initial_backoff_ms"] == SOURCE_ENV
+                else (flags or {}).get(
+                    "fetch_initial_backoff_ms",
+                    _MM_SETTING_SPECS["fetch_initial_backoff_ms"][0],
+                )
+            )
+            max_label = (
+                ENV_FETCH_MAX_BACKOFF_MS
+                if sources["fetch_max_backoff_ms"] == SOURCE_ENV
+                else (flags or {}).get(
+                    "fetch_max_backoff_ms",
+                    _MM_SETTING_SPECS["fetch_max_backoff_ms"][0],
+                )
+            )
+            raise ValueError(
+                f"{max_label} ({values['fetch_max_backoff_ms']}) must be >= "
+                f"{initial_label} ({values['fetch_initial_backoff_ms']})"
+            )
         return MmSettings(**values, sources=sources, flags_defined=self.flags_defined)
 
 
@@ -962,6 +1150,18 @@ _MM_FLAG_HELP: dict[str, str] = {
     ),
     "fetch_timeout_ms": "Image/audio download timeout in milliseconds (--mm-processor smg; default 10000).",
     "video_fetch_timeout_ms": "Video download timeout in milliseconds (--mm-processor smg; default 30000).",
+    "fetch_max_retries": (
+        "Maximum retries for transient media URL fetch failures (--mm-processor smg; 0 disables "
+        "retries, default 0)."
+    ),
+    "fetch_initial_backoff_ms": (
+        "Initial exponential backoff delay before the first media URL fetch retry, in "
+        "milliseconds (--mm-processor smg; positive, default 50)."
+    ),
+    "fetch_max_backoff_ms": (
+        "Maximum exponential backoff delay between media URL fetch retries, in milliseconds "
+        "(--mm-processor smg; positive and >= initial backoff, default 5000)."
+    ),
     "allow_private_media_hosts": (
         "Let worker-side media fetches (--mm-processor inprocess|redis) reach loopback, "
         "link-local and private addresses, which they refuse by default as the router does."
@@ -1009,7 +1209,7 @@ def add_mm_arguments(parser: argparse.ArgumentParser) -> list[str]:
         elif name == "turbojpeg":
             kwargs["type"] = _choice
             kwargs["choices"] = list(VALID_TURBOJPEG)
-        elif name in _MM_INT_SETTINGS:
+        elif name in _MM_INT_SETTINGS or name in _MM_NON_NEGATIVE_INT_SETTINGS:
             kwargs["type"] = int
         elif name in _MM_BOOL_SETTINGS:
             kwargs["action"] = "store_const"
@@ -1097,6 +1297,10 @@ def _validate_flag(name: str, flag: str, value: Any) -> Any:
         if int(value) <= 0:
             raise ValueError(f"{flag}={value} must be positive")
         return int(value)
+    if name in _MM_NON_NEGATIVE_INT_SETTINGS:
+        if int(value) < 0:
+            raise ValueError(f"{flag}={value} must be non-negative")
+        return int(value)
     if name in _MM_BOOL_SETTINGS:
         return _parse_bool(flag, value)
     return value
@@ -1123,6 +1327,9 @@ def _read_env(name: str, env: Mapping[str, str], env_name: str) -> Any:
         return resolve_mm_turbojpeg(env) if raw is not None and raw.strip() else None
     if name in _MM_INT_SETTINGS:
         return env_int_opt(env, env_name)
+    if name in _MM_NON_NEGATIVE_INT_SETTINGS:
+        raw = env.get(env_name)
+        return env_int(env, env_name, 0, minimum=0) if raw is not None and raw.strip() else None
     if name in _MM_BOOL_SETTINGS:
         raw = env.get(env_name)
         return _parse_bool(env_name, raw) if raw is not None and raw.strip() else None

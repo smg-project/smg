@@ -17,10 +17,6 @@ use validator;
 
 use crate::strict_value::StrictValue;
 
-// ============================================================================
-// Default value helpers
-// ============================================================================
-
 /// A typed request as a `Value` whose `f32` fields print as the shortest
 /// decimal that round-trips the parsed value. `serde_json::to_value` stores
 /// an `f32` widened to `f64`, so a client's `"top_p": 0.95` would go
@@ -87,6 +83,30 @@ pub fn is_true(v: &bool) -> bool {
     *v
 }
 
+/// Serializes a request's map with its keys sorted. A standard map iterates in an order of its
+/// own for every map built, so two equal requests would go upstream as two different bodies.
+/// Every `HashMap` field of a request type the typed route writes upstream must name this.
+#[expect(
+    clippy::ref_option,
+    reason = "serde's `serialize_with` hands the field to its serializer by reference"
+)]
+pub(crate) fn serialize_with_sorted_keys<K, V, S>(
+    map: &Option<HashMap<K, V>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    K: Ord + Serialize,
+    V: Serialize,
+    S: serde::Serializer,
+{
+    let Some(map) = map else {
+        return serializer.serialize_none();
+    };
+    let mut entries: Vec<(&K, &V)> = map.iter().collect();
+    entries.sort_unstable_by_key(|&(key, _)| key);
+    serializer.collect_map(entries)
+}
+
 /// Deserialize a bool that also accepts JSON `null` (mapped to `false`).
 ///
 /// Use with `#[serde(default, deserialize_with = "deserialize_null_as_false")]`
@@ -137,10 +157,6 @@ where
     Option::<bool>::deserialize(deserializer).map(|opt| opt.unwrap_or(true))
 }
 
-// ============================================================================
-// GenerationRequest Trait
-// ============================================================================
-
 /// The request fields that partition a backend's prefix cache.
 ///
 /// Engines namespace their prefix (KV) caches by client-supplied values: a
@@ -179,6 +195,18 @@ pub trait GenerationRequest: Send + Sync {
     /// Extract text content for routing decisions
     fn extract_text_for_routing(&self) -> String;
 
+    /// The text the routing policies key on: by default the text of
+    /// [`Self::extract_text_for_routing`]. A protocol whose content holds
+    /// parts that are no text (an image, a clip, a file) writes a marker at
+    /// the place of each, so two requests part where a backend's prefix
+    /// cache parts them. Every reader of the routing text sees the markers:
+    /// a reader of the prompt's size counts each as one word of 256
+    /// characters. A reader that must count the words of the text alone
+    /// reads `extract_text_for_routing`.
+    fn routing_text(&self) -> String {
+        self.extract_text_for_routing()
+    }
+
     /// Token IDs for routing when the request is already tokenized.
     /// Some(_) routes on the token radix tree instead of the decimal-string
     /// rendering of the same IDs.
@@ -192,16 +220,20 @@ pub trait GenerationRequest: Send + Sync {
         None
     }
 
+    /// The most tokens the answer may hold, as the request states the
+    /// limit. `None` where the body states none, and for a protocol that
+    /// generates no text. A request states one limit, whatever its count of
+    /// samples or prompts: the limit of one answer.
+    fn max_output_tokens(&self) -> Option<u32> {
+        None
+    }
+
     /// The fields that partition the backend's prefix cache for this request.
     /// Protocols without such fields are unpartitioned.
     fn cache_partition(&self) -> CachePartition<'_> {
         CachePartition::default()
     }
 }
-
-// ============================================================================
-// String/Array Utilities
-// ============================================================================
 
 /// A type that can be either a single string or an array of strings
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
@@ -302,10 +334,6 @@ impl<'a> Iterator for StringOrArrayIter<'a> {
 
 impl<'a> ExactSizeIterator for StringOrArrayIter<'a> {}
 
-// ============================================================================
-// Validation helpers
-// ============================================================================
-
 /// A validation error with the public API's `code` and message.
 pub(crate) fn invalid(
     code: &'static str,
@@ -314,6 +342,34 @@ pub(crate) fn invalid(
     let mut e = validator::ValidationError::new(code);
     e.message = Some(message.into());
     e
+}
+
+/// The most prompts one batch may hold: a completion's `prompt`, or the
+/// `input` of an embeddings or a classify request, given as an array of
+/// prompts, or a generate request's `input_ids` or `input_embeds` given as a
+/// batch. Each prompt of a batch is one more prompt the workers serve (on
+/// the gRPC router its own request to a worker), so the bound settles how
+/// many prompts one batch can ask of the workers. The public API states the
+/// same bound for an embedding's input. The questions of a decisions request
+/// are held to it too: each is scored as a prompt of its own.
+pub(crate) const MAX_BATCH_PROMPTS: usize = 2048;
+
+/// Refuses a batch of more than [`MAX_BATCH_PROMPTS`] prompts; `field` is the
+/// request field the message names.
+pub(crate) fn validate_batch_len(
+    field: &str,
+    len: usize,
+) -> Result<(), validator::ValidationError> {
+    if len > MAX_BATCH_PROMPTS {
+        return Err(invalid(
+            "array_above_max_length",
+            format!(
+                "Invalid '{field}': array too long. Expected an array with maximum length \
+                 {MAX_BATCH_PROMPTS}, but got an array with length {len} instead."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The parameter under which a validation error of a rule checked across
@@ -375,7 +431,6 @@ pub fn json_type_name(value: &Value) -> &'static str {
 /// the chat and the completion request; the serving path bounds the ids by
 /// the model's vocabulary before the map reaches an engine.
 pub fn validate_logit_bias(bias: &HashMap<String, f32>) -> Result<(), validator::ValidationError> {
-    // The key first seen for each token id.
     let mut keys_by_id = HashMap::with_capacity(bias.len());
     for (key, bias) in bias {
         let Some(id) = key.parse::<i32>().ok().filter(|id| *id >= 0) else {
@@ -417,7 +472,35 @@ pub fn validate_logit_bias(bias: &HashMap<String, f32>) -> Result<(), validator:
     Ok(())
 }
 
-/// Validates stop sequences (max 4, non-empty strings)
+/// The longest stop sequence, in bytes, any form of the API takes. Every
+/// stop sequence of a request is compiled into its stop matcher, and the
+/// output that may still begin one is matched against it, so the bound
+/// settles the memory and the work one stop sequence can ask of that
+/// matcher, and with the count bound of a form what one request can ask.
+pub(crate) const MAX_STOP_SEQUENCE_BYTES: usize = 1024;
+
+/// Refuses a stop sequence longer than [`MAX_STOP_SEQUENCE_BYTES`]; `field`
+/// is the request field the message names. Every form checks its stop
+/// sequences here.
+pub(crate) fn validate_stop_sequence_len(
+    field: &str,
+    stop: &str,
+) -> Result<(), validator::ValidationError> {
+    if stop.len() > MAX_STOP_SEQUENCE_BYTES {
+        return Err(invalid(
+            "stop_sequence_too_long",
+            format!(
+                "Invalid '{field}': each stop sequence must be at most \
+                 {MAX_STOP_SEQUENCE_BYTES} bytes, but one is {} bytes.",
+                stop.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates stop sequences (max 4, non-empty strings, each at most
+/// `MAX_STOP_SEQUENCE_BYTES` bytes)
 /// Used by both ChatCompletionRequest and ResponsesRequest
 pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationError> {
     match stop {
@@ -427,6 +510,7 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
                     "stop sequences cannot be empty",
                 ));
             }
+            validate_stop_sequence_len("stop", s)?;
         }
         StringOrArray::Array(arr) => {
             if arr.len() > 4 {
@@ -444,15 +528,12 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
                         "stop sequences cannot be empty",
                     ));
                 }
+                validate_stop_sequence_len("stop", s)?;
             }
         }
     }
     Ok(())
 }
-
-// ============================================================================
-// Content Parts (for multimodal messages)
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "type")]
@@ -575,12 +656,19 @@ pub struct ImageUrl {
     /// The image's URL or `data:` URL, shared with every reader of the
     /// request (the media plan among them) instead of copied.
     pub url: Arc<String>,
+    /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>, // "auto", "low", or "high"
+    pub detail: Option<String>,
     /// MiniMax-M3 extension: cap the image's long side before preprocessing.
     ///
     /// For M3 router preprocessing, any positive cap is accepted (default 2016).
-    /// Branch on the source size: shrink if its long side exceeds the cap;
+    /// The image takes the model processor's aligned size: a source under
+    /// 168 x 168 in area, or under 168 on its short side, is enlarged; both
+    /// sides are rounded up to a multiple of 28; and a side over the cap,
+    /// which is first rounded down to a multiple of 28, scales both sides
+    /// back, each keeping 28 at least. Where the source or that size passes
+    /// an aspect ratio of 200:1, or that size 12,845,056 pixels, branch on
+    /// the source size instead: shrink if its long side exceeds the cap;
     /// otherwise raise a short side below 112. Then round both sides to the
     /// nearest multiple of 28, so the aligned long side can exceed the cap.
     /// Outputs above 12,845,056 pixels are rejected; the legacy `max_pixels`
@@ -608,6 +696,15 @@ pub struct InputAudio {
 pub struct VideoUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
     pub url: Arc<String>,
+    /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
+    ///
+    /// For MiniMax-M3 video clips without an explicit `max_long_side_pixel`,
+    /// `"low"` and `"high"` map to per-frame long-side caps of 504 and 1288
+    /// respectively. `"auto"` / `"default"` (or unset) defer to request-level
+    /// `mm_processor_kwargs` sizing (`request_long_sides`) when configured,
+    /// falling back to the 672 modality default otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// MiniMax-M3 extension: frames per second to sample the clip at.
     ///
     /// Valid range is 0.2 to 5.0 inclusive.
@@ -620,10 +717,6 @@ pub struct VideoUrl {
     pub max_long_side_pixel: Option<u32>,
 }
 
-// ============================================================================
-// Response Format (for structured outputs)
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum ResponseFormat {
@@ -631,13 +724,8 @@ pub enum ResponseFormat {
     Text,
     #[serde(rename = "json_object")]
     JsonObject,
-    // The schema rides behind a pointer, as the tag's object below does: a
-    // format is then two words wherever a request or a route task holds one.
-    // Inline, the schema's 128 bytes had put the Gateway's chat route task,
-    // which holds a request's format three times over its awaits, over the
-    // allocator's 3,584-byte class edge on every chat request. A text or
-    // json_object format allocates nothing. No `///` here: the variant's doc
-    // would become its description in the generated OpenAPI document.
+    // Boxed so a format is two words wherever a request or route task holds one. No `///` here: the
+    // variant's doc would become its description in the generated OpenAPI document.
     #[serde(rename = "json_schema")]
     JsonSchema { json_schema: Box<JsonSchemaFormat> },
     /// A structural tag: JSON held to a schema between the tags it names, free
@@ -648,7 +736,6 @@ pub enum ResponseFormat {
     StructuralTag {
         /// Every key but `type`, in the order they arrived; written back the
         /// same.
-        // Behind a pointer, as the schema above is.
         #[serde(flatten)]
         spec: Box<Map<String, Value>>,
     },
@@ -837,8 +924,7 @@ impl<'de> Deserialize<'de> for ResponseFormat {
                 let mut kind: Option<ResponseFormatKind> = None;
                 let mut schema: Option<Schema> = None;
                 let mut schema_twice = false;
-                // the other keys, a structural tag's object: kept while the
-                // kind may still be one
+                // The other keys, a structural tag's object: kept while the kind may still be one.
                 let mut spec = Map::new();
                 while let Some(field) = map.next_key::<Field>()? {
                     match field {
@@ -852,16 +938,14 @@ impl<'de> Deserialize<'de> for ResponseFormat {
                             }
                         }
                         Field::JsonSchema if kind == Some(ResponseFormatKind::StructuralTag) => {
-                            // a repeat of one read before the kind: the last
-                            // value, in the first one's place
                             schema_twice |= schema.is_some();
                             spec.insert("json_schema".to_owned(), map.next_value()?);
                         }
                         Field::JsonSchema => {
                             if schema.is_some() {
-                                // the derive reports the duplicate once the
-                                // object is read, whatever the second value;
-                                // a tag keeps the last, in the first one's place
+                                // The derive reports the duplicate once the object is read,
+                                // whatever the second value; a tag keeps the last, in the first
+                                // one's place.
                                 schema_twice = true;
                                 if kind.is_none() {
                                     spec.insert("json_schema".to_owned(), map.next_value()?);
@@ -901,8 +985,6 @@ impl<'de> Deserialize<'de> for ResponseFormat {
                     ResponseFormatKind::Text => ResponseFormat::Text,
                     ResponseFormatKind::JsonObject => ResponseFormat::JsonObject,
                     ResponseFormatKind::StructuralTag => {
-                        // the place kept before the kind takes its value; a
-                        // repeat of the key already took it
                         if let Some(Schema::Kept(kept)) = schema.filter(|_| !schema_twice) {
                             spec.insert("json_schema".to_owned(), Value::from(kept));
                         }
@@ -1117,10 +1199,6 @@ pub fn validate_json_schema_shape(
     Err(invalid(code, message))
 }
 
-// ============================================================================
-// Streaming
-// ============================================================================
-
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct StreamOptions {
     /// Chat Completions / Completions: include usage block at end of stream.
@@ -1160,10 +1238,6 @@ pub struct FunctionCallDelta {
     pub name: Option<String>,
     pub arguments: Option<String>,
 }
-
-// ============================================================================
-// Tools and Function Calling
-// ============================================================================
 
 /// Tool choice value for simple string options
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -1662,7 +1736,6 @@ impl schemars::JsonSchema for FunctionCall {
         "FunctionCall".into()
     }
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        // FunctionCall is either "none", "auto", or {"name": "..."}
         let name_schema = generator.subschema_for::<String>();
         schemars::json_schema!({
             "anyOf": [
@@ -1718,9 +1791,6 @@ fn deserialize_arguments_text<'de, D: Deserializer<'de>>(
     }
 }
 
-// ============================================================================
-// Usage and Logging
-// ============================================================================
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Usage {
@@ -1745,9 +1815,8 @@ impl Usage {
 
     /// Add cached token details to this Usage
     pub fn with_cached_tokens(mut self, cached_tokens: u32) -> Self {
-        // Calling this builder means the backend supplied cache accounting.
-        // Zero is therefore evidence of a cold miss, not absence of support,
-        // and must remain distinguishable from `prompt_tokens_details: None`.
+        // Zero is evidence of a cold miss, not absence of support, and must remain distinguishable
+        // from `prompt_tokens_details: None`.
         self.prompt_tokens_details = Some(PromptTokenUsageInfo {
             cached_tokens,
             audio_tokens: None,
@@ -1923,10 +1992,6 @@ pub struct TopLogProb {
     pub bytes: Option<Vec<u8>>,
 }
 
-// ============================================================================
-// Error Types
-// ============================================================================
-
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ErrorResponse {
     pub error: ErrorDetail,
@@ -1941,10 +2006,6 @@ pub struct ErrorDetail {
     pub param: Option<String>,
     pub code: Option<String>,
 }
-
-// ============================================================================
-// Input Types
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
@@ -2066,9 +2127,6 @@ pub enum LoRAPath {
     Batch(Vec<Option<String>>),
 }
 
-// ============================================================================
-// Redacted Types
-// ============================================================================
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Redacted(pub String);
 
@@ -2078,15 +2136,12 @@ impl std::fmt::Debug for Redacted {
     }
 }
 
-// ============================================================================
-// Response Prompt
-// ============================================================================
-
 /// Reference to a prompt template and its variables.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ResponsePrompt {
     pub id: String,
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub variables: Option<HashMap<String, PromptVariable>>,
     pub version: Option<String>,
 }
@@ -2143,10 +2198,6 @@ pub enum Detail {
     Original,
 }
 
-// ============================================================================
-// Responses API: prompt-cache retention & context management
-// ============================================================================
-
 /// Retention policy for prompt-cache entries on the Responses API.
 ///
 /// Spec: `prompt_cache_retention: "in_memory" | "24h"` (`PromptCacheRetentionEnum`).
@@ -2179,10 +2230,6 @@ pub struct ContextManagementEntry {
 pub enum ContextManagementType {
     Compaction,
 }
-
-// ============================================================================
-// Responses API: conversation reference
-// ============================================================================
 
 /// Reference to a conversation the response belongs to.
 ///
@@ -2218,6 +2265,63 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Equal requests are written as one body: a request's map goes upstream with its keys
+    /// sorted, where a standard map gave every parse an order of its own.
+    #[test]
+    fn equal_requests_are_written_as_one_body_with_sorted_map_keys() {
+        fn check<T: de::DeserializeOwned + Serialize>(body: &str, sorted: &[&str]) {
+            let written: HashSet<String> = (0..8)
+                .map(|_| serde_json::to_string(&serde_json::from_str::<T>(body).unwrap()).unwrap())
+                .collect();
+            assert_eq!(
+                written.len(),
+                1,
+                "equal requests are written as one body: {body}"
+            );
+            let written = written.iter().next().unwrap();
+            for map in sorted {
+                assert!(written.contains(map), "{map} is not in {written}");
+            }
+        }
+        check::<crate::chat::ChatCompletionRequest>(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"logit_bias":{"9":1.0,"1":-1.0,"5":2.0,"3":0.5},"metadata":{"zone":"c","tenant":"a","trace":"b","app":"d"},"session_params":{"zone":"c","tenant":"a","trace":"b","app":"d"},"chat_template_kwargs":{"zone":"c","tenant":"a","trace":"b","app":"d"}}"#,
+            &[
+                r#""logit_bias":{"1":-1.0,"3":0.5,"5":2.0,"9":1.0}"#,
+                r#""metadata":{"app":"d","tenant":"a","trace":"b","zone":"c"}"#,
+                r#""session_params":{"app":"d","tenant":"a","trace":"b","zone":"c"}"#,
+                r#""chat_template_kwargs":{"app":"d","tenant":"a","trace":"b","zone":"c"}"#,
+            ],
+        );
+        check::<crate::completion::CompletionRequest>(
+            r#"{"model":"m","prompt":"hi","logit_bias":{"9":1.0,"1":-1.0,"5":2.0,"3":0.5},"session_params":{"zone":"c","tenant":"a","trace":"b","app":"d"}}"#,
+            &[
+                r#""logit_bias":{"1":-1.0,"3":0.5,"5":2.0,"9":1.0}"#,
+                r#""session_params":{"app":"d","tenant":"a","trace":"b","zone":"c"}"#,
+            ],
+        );
+        check::<crate::generate::GenerateRequest>(
+            r#"{"text":"hi","session_params":{"zone":"c","tenant":"a","trace":"b","app":"d"},"custom_labels":{"zone":"c","tenant":"a","trace":"b","app":"d"}}"#,
+            &[
+                r#""session_params":{"app":"d","tenant":"a","trace":"b","zone":"c"}"#,
+                r#""custom_labels":{"app":"d","tenant":"a","trace":"b","zone":"c"}"#,
+            ],
+        );
+        check::<crate::responses::ResponsesRequest>(
+            r#"{"model":"m","input":"hi","metadata":{"zone":"c","tenant":"a","trace":"b","app":"d"},"prompt":{"id":"p","variables":{"zone":"c","tenant":"a","trace":"b","app":"d"}},"tools":[{"type":"mcp","server_label":"docs","server_url":"https://mcp.example/sse","headers":{"zone":"c","tenant":"a","trace":"b","app":"d"}}]}"#,
+            &[
+                r#""metadata":{"app":"d","tenant":"a","trace":"b","zone":"c"}"#,
+                r#""variables":{"app":"d","tenant":"a","trace":"b","zone":"c"}"#,
+                r#""headers":{"app":"d","tenant":"a","trace":"b","zone":"c"}"#,
+            ],
+        );
+        check::<crate::messages::CreateMessageRequest>(
+            r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"mcp_toolset","mcp_server_name":"docs","configs":{"zone":{"enabled":true},"tenant":{"enabled":true},"trace":{"enabled":true},"app":{"enabled":true}}}]}"#,
+            &[
+                r#""configs":{"app":{"enabled":true},"tenant":{"enabled":true},"trace":{"enabled":true},"zone":{"enabled":true}}"#,
+            ],
+        );
+    }
 
     /// A history tool call's `arguments`: the JSON text the API documents,
     /// or the JSON object itself, kept as its text so every reader and a
@@ -2271,8 +2375,6 @@ mod tests {
 
     #[test]
     fn the_logprobs_object_carries_content_and_refusal() {
-        // Parsed as an engine reports it (content only), the object leaves
-        // with both of the public API's properties, `refusal` null.
         let logprobs: ChatLogProbs = serde_json::from_value(json!({
             "content": [{"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}]
         }))
@@ -2368,8 +2470,6 @@ mod tests {
         assert_eq!(opts.continuous_usage_stats, Some(true));
         assert_eq!(opts.other.get("step_usage_chunks"), Some(&json!("all")));
 
-        // Re-serializing must round-trip the engine-specific keys, otherwise the
-        // gateway would strip them on the way to the backend.
         assert_eq!(serde_json::to_value(&opts).unwrap(), raw);
     }
 
@@ -2560,6 +2660,7 @@ mod tests {
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
                     url: "u".to_string().into(),
+                    detail: Some("high".to_string()),
                     fps: None,
                     max_long_side_pixel: None,
                 },
@@ -2655,7 +2756,6 @@ mod tests {
         let r: ConversationRef = serde_json::from_value(v).expect("string form");
         assert!(matches!(r, ConversationRef::Id(ref s) if s == "conv_abc"));
         assert_eq!(r.as_id(), "conv_abc");
-        // Bare string round-trips back to a JSON string.
         assert_eq!(serde_json::to_value(&r).unwrap(), json!("conv_abc"));
     }
 
@@ -2665,7 +2765,6 @@ mod tests {
         let r: ConversationRef = serde_json::from_value(v).expect("object form");
         assert!(matches!(r, ConversationRef::Object { ref id } if id == "conv_xyz"));
         assert_eq!(r.as_id(), "conv_xyz");
-        // Object round-trips back to an object.
         assert_eq!(serde_json::to_value(&r).unwrap(), json!({"id": "conv_xyz"}));
     }
 
@@ -2723,23 +2822,16 @@ mod tests {
 
     #[test]
     fn function_deserializes_without_parameters() {
-        // Per the OpenAI spec, omitting `parameters` defines a function with
-        // an empty parameter list: no schema was given, and a consumer that
-        // needs one reads the empty schema.
         let value = json!({"name": "web_search", "description": ""});
         let function: Function = serde_json::from_value(value).expect("parameterless function");
         assert_eq!(function.parameters, None);
         assert_eq!(function.parameters_schema(), &json!({}));
 
-        // An explicit null is the same thing: `Value::Null` is not a JSON
-        // Schema and must not reach the constraint builders as one.
         let value = json!({"name": "web_search", "parameters": null});
         let function: Function = serde_json::from_value(value).expect("null parameters");
         assert_eq!(function.parameters, None);
         assert_eq!(function.parameters_schema(), &json!({}));
 
-        // Serialized, such a function leaves the field out, as the client
-        // did; a client's own `{}` stays apart from it.
         assert_eq!(
             serde_json::to_value(&function).unwrap(),
             json!({"name": "web_search"})
@@ -2748,7 +2840,6 @@ mod tests {
             serde_json::from_value(json!({"name": "web_search", "parameters": {}})).unwrap();
         assert_eq!(empty.parameters, Some(json!({})));
 
-        // A real schema passes through untouched.
         let schema = json!({"type": "object", "properties": {"q": {"type": "string"}}});
         let value = json!({"name": "web_search", "parameters": schema});
         let function: Function = serde_json::from_value(value).expect("schema");
@@ -2920,7 +3011,6 @@ mod tests {
                 ),
                 Some("/properties/a/items/anyOf/1/properties/b"),
             ),
-            // First is depth first: the node under the first name, not its nearer sibling.
             (
                 pinned(
                     "properties",
@@ -2989,7 +3079,6 @@ mod tests {
                 }),
                 Some("/allOf/0"),
             ),
-            // First in a list is its first element.
             (pinned("anyOf", json!([open(), open()])), Some("/anyOf/0")),
             (
                 pinned(
@@ -3293,7 +3382,6 @@ mod tests {
         ] {
             assert_eq!(err(text), message, "{text}");
         }
-        // the sequence form the derive read is still read
         assert!(matches!(
             serde_json::from_str::<ResponseFormat>(r#"["text"]"#).expect("text"),
             ResponseFormat::Text
@@ -3309,7 +3397,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // inside a request: the field's end, and the one moved column
         let request_err = |format: &str| {
             let text = format!(
                 r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"response_format":{format},"max_tokens":8}}"#
@@ -3403,7 +3490,6 @@ mod tests {
             spec_of(&read(structures)).keys().collect::<Vec<_>>(),
             ["structures", "triggers"]
         );
-        // `type` last: the keys before it are kept, a `json_schema` among them
         let late = read(
             r#"{"triggers":["<w>"],"json_schema":{"name":"n","name":"m"},"structures":[],"type":"structural_tag"}"#,
         );
@@ -3422,7 +3508,6 @@ mod tests {
             serde_json::to_string(&read(ordered)).expect("writes"),
             r#"{"type":"structural_tag","triggers":["<w>"],"json_schema":{"name":"m"},"structures":[]}"#
         );
-        // a repeated `json_schema`: the last value, in the first one's place
         for text in [
             r#"{"json_schema":1,"triggers":[],"json_schema":2,"type":"structural_tag"}"#,
             r#"{"type":"structural_tag","json_schema":1,"triggers":[],"json_schema":2}"#,
@@ -3434,7 +3519,6 @@ mod tests {
                 "{text}"
             );
         }
-        // inside a request: the field reads and writes back as sent
         let body = format!(
             r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"response_format":{structures}}}"#
         );
@@ -3444,7 +3528,6 @@ mod tests {
             serde_json::to_value(&request).expect("writes")["response_format"],
             serde_json::from_str::<Value>(structures).expect("json")
         );
-        // the sequence form: the kind, then the object
         assert_eq!(
             spec_of(&read(r#"["structural_tag",{"triggers":[]}]"#)),
             serde_json::from_str::<Map<String, Value>>(r#"{"triggers":[]}"#).expect("an object")
@@ -3550,8 +3633,6 @@ mod tests {
                 r#"{"json_schema":{"name":1,"name":"b","schema":{}},"type":"json_schema"}"#,
                 "invalid type: integer `1`, expected a string at line 1 column 70",
             ),
-            // the field repeated at the top level: the first value is read
-            // before the repeat is raised, as the derive's visitor does
             (
                 r#"{"json_schema":{"name":1},"json_schema":{"name":"a","schema":{}},"type":"json_schema"}"#,
                 "invalid type: integer `1`, expected a string at line 1 column 86",
@@ -3564,9 +3645,8 @@ mod tests {
                 r#"{"json_schema":{"name":"a","schema":{}},"json_schema":{},"type":"json_schema"}"#,
                 "duplicate field `json_schema` at line 1 column 78",
             ),
-            // the eager read's one difference in text: a repeated `type` after
-            // a malformed schema reads the schema's error here and
-            // `duplicate field `type`` under the derive; both refuse the body
+            // Unlike the derive, a repeated `type` after a malformed schema reports the schema's
+            // error, not `duplicate field `type``; both refuse the body.
             (
                 r#"{"type":"json_schema","json_schema":{"name":1},"type":"text"}"#,
                 "invalid type: integer `1`, expected a string at line 1 column 45",
@@ -3585,8 +3665,6 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // a kept object with a repeated unknown key is as the derive read it:
-        // the key ignored, no error
         assert!(matches!(
             serde_json::from_str::<ResponseFormat>(
                 r#"{"json_schema":{"name":"a","schema":{},"note":1,"note":2},"type":"json_schema"}"#
@@ -3705,6 +3783,53 @@ mod tests {
         assert_eq!(routing_text_of_input(&json!([[1, 2], [3]])), "");
         assert_eq!(routing_text_of_input(&json!({"text": "x"})), "");
         assert_eq!(routing_text_of_input(&json!(7)), "");
+    }
+
+    /// Each body states its output limit under its own field's name, and
+    /// one reader answers them all. A chat body's current field stands
+    /// ahead of its deprecated one. A body that names no limit states none,
+    /// and so does a protocol that generates no text.
+    #[test]
+    fn a_body_states_its_output_limit_through_one_reader() {
+        use crate::{
+            chat::ChatCompletionRequest, completion::CompletionRequest,
+            embedding::EmbeddingRequest, generate::GenerateRequest, messages::CreateMessageRequest,
+            responses::ResponsesRequest,
+        };
+
+        fn limit<T: GenerationRequest + de::DeserializeOwned>(body: Value) -> Option<u32> {
+            let request: T = serde_json::from_value(body).expect("a body of its protocol");
+            request.max_output_tokens()
+        }
+        let chat = |fields: Value| {
+            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            let extra = fields.as_object().expect("an object").clone();
+            body.as_object_mut().expect("an object").extend(extra);
+            limit::<ChatCompletionRequest>(body)
+        };
+        assert_eq!(chat(json!({"max_completion_tokens": 64})), Some(64));
+        assert_eq!(chat(json!({"max_tokens": 32})), Some(32));
+        assert_eq!(
+            chat(json!({"max_completion_tokens": 64, "max_tokens": 32})),
+            Some(64),
+            "the current field ahead of the deprecated one"
+        );
+        assert_eq!(chat(json!({})), None);
+
+        let completion = json!({"model": "m", "prompt": "hi", "max_tokens": 16});
+        assert_eq!(limit::<CompletionRequest>(completion), Some(16));
+        let messages = json!({"model": "m", "max_tokens": 8, "messages": []});
+        assert_eq!(limit::<CreateMessageRequest>(messages), Some(8));
+        let responses = json!({"model": "m", "input": "hi", "max_output_tokens": 128});
+        assert_eq!(limit::<ResponsesRequest>(responses), Some(128));
+        let generate =
+            json!({"model": "m", "text": "hi", "sampling_params": {"max_new_tokens": 4}});
+        assert_eq!(limit::<GenerateRequest>(generate), Some(4));
+        let unbounded = json!({"model": "m", "text": "hi"});
+        assert_eq!(limit::<GenerateRequest>(unbounded), None);
+
+        let embedding = json!({"model": "m", "input": "hi"});
+        assert_eq!(limit::<EmbeddingRequest>(embedding), None);
     }
 
     /// The type names the validation messages print, one per JSON shape.

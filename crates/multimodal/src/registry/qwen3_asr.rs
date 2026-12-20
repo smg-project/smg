@@ -13,17 +13,12 @@ use crate::{
     vision::PreProcessorConfig,
 };
 
-/// Qwen3-ASR's transcription-side knowledge: the family's implementation of
-/// the contract in [`crate::registry::transcription`], plus the identifiers,
-/// language set, prompt sanitation, and output framing behind it. The
-/// contract itself (trait, family registry, error data) lives in that
-/// neutral module so nothing model-named leaks into generic callers.
+/// Qwen3-ASR's implementation of [`crate::registry::transcription`]: its model names, languages,
+/// prompt sanitizing and output framing.
 pub mod transcription {
     use crate::registry::transcription::{PromptTooLong, TranscriptionFamily, UnsupportedLanguage};
 
-    /// Qwen3-ASR: transcript forced via a `language {name}<asr_text>`
-    /// assistant continuation; `<asr_text>` framing stripped from the output.
-    pub struct Qwen3Asr;
+    pub(crate) struct Qwen3Asr;
 
     impl TranscriptionFamily for Qwen3Asr {
         fn name(&self) -> &'static str {
@@ -52,13 +47,12 @@ pub mod transcription {
 
     /// The tag Qwen3-ASR emits (and the continuation prompt pre-seeds)
     /// between the language header and the transcript body.
-    pub const ASR_TEXT_TAG: &str = "<asr_text>";
+    pub(crate) const ASR_TEXT_TAG: &str = "<asr_text>";
 
-    /// Byte cap on caller prompts, applied before sanitization.
+    /// Most bytes a caller's prompt may have, checked before sanitizing; a longer one is refused.
     pub const MAX_PROMPT_BYTES: usize = 4096;
 
-    /// `(code, name)` pairs of the languages the checkpoint transcribes.
-    pub const SUPPORTED_LANGUAGES: &[(&str, &str)] = &[
+    pub(crate) const SUPPORTED_LANGUAGES: &[(&str, &str)] = &[
         ("ar", "Arabic"),
         ("yue", "Cantonese"),
         ("zh", "Chinese"),
@@ -91,16 +85,14 @@ pub mod transcription {
         ("vi", "Vietnamese"),
     ];
 
-    /// Whether a model id, path, or label value names this family.
-    pub fn is_qwen3_asr_identifier(value: &str) -> bool {
+    pub(crate) fn is_qwen3_asr_identifier(value: &str) -> bool {
         let value = value.to_ascii_lowercase();
         value.contains("qwen3-asr") || value.contains("qwen3_asr")
     }
 
-    /// Sanitize a caller prompt: cap its size, then strip ChatML-like
-    /// control tokens and the [`ASR_TEXT_TAG`] to a fixpoint, so a prompt
-    /// cannot smuggle framing the output parser would misread.
-    pub fn sanitize_prompt(mut text: String) -> Result<String, PromptTooLong> {
+    /// Strip control tokens and the [`ASR_TEXT_TAG`] to a fixpoint, so a prompt cannot smuggle
+    /// framing the output parser would misread; the size cap applies before sanitization.
+    pub(crate) fn sanitize_prompt(mut text: String) -> Result<String, PromptTooLong> {
         if text.len() > MAX_PROMPT_BYTES {
             return Err(PromptTooLong {
                 max_bytes: MAX_PROMPT_BYTES,
@@ -116,29 +108,34 @@ pub mod transcription {
         }
     }
 
+    /// Drops every `<|token|>` whose token is non-empty and holds no `|`; the first closer found is
+    /// reused by later openers whose body does not pass it, so a pass reads the text once.
     fn strip_chatml_like_tokens(text: &str) -> String {
-        let mut remaining = text;
         let mut output = String::with_capacity(text.len());
-        while let Some(start) = remaining.find("<|") {
-            output.push_str(&remaining[..start]);
-            let candidate = &remaining[start + 2..];
-            if let Some(end) = candidate.find("|>") {
-                let token = &candidate[..end];
-                if !token.is_empty() && !token.contains('|') {
-                    remaining = &candidate[end + 2..];
-                    continue;
-                }
+        let mut read = 0;
+        // Where the last search for a closer ended: at a closer, or at the end
+        // of the text where the rest holds none.
+        let mut closer = 0;
+        while let Some(found) = text[read..].find("<|") {
+            let start = read + found;
+            output.push_str(&text[read..start]);
+            let body = start + 2;
+            if closer < body {
+                closer = text[body..].find("|>").map_or(text.len(), |at| body + at);
             }
-            output.push_str("<|");
-            remaining = candidate;
+            let token = &text[body..closer];
+            if closer < text.len() && !token.is_empty() && !token.contains('|') {
+                read = closer + 2;
+            } else {
+                output.push_str("<|");
+                read = body;
+            }
         }
-        output.push_str(remaining);
+        output.push_str(&text[read..]);
         output
     }
 
-    /// Resolve a language code or English name to the checkpoint's canonical
-    /// language name; `None` in and blank map to `None` out.
-    pub fn normalize_language(
+    pub(crate) fn normalize_language(
         language: Option<&str>,
     ) -> Result<Option<String>, UnsupportedLanguage> {
         let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -153,9 +150,7 @@ pub mod transcription {
             .ok_or_else(|| UnsupportedLanguage(language.to_string()))
     }
 
-    /// Strip the model's framing from raw chat content: drop `<|im_end|>`,
-    /// keep everything after the [`ASR_TEXT_TAG`] when present.
-    pub fn parse_transcript(raw: &str) -> String {
+    pub(crate) fn parse_transcript(raw: &str) -> String {
         let cleaned = raw.replace("<|im_end|>", "");
         let cleaned = cleaned.trim();
         cleaned
@@ -185,17 +180,14 @@ pub mod transcription {
                 .find(|f| f.is_identifier("Qwen/Qwen3-ASR-1.7B"))
                 .expect("Qwen3-ASR family resolves");
             assert_eq!(family.name(), "Qwen3-ASR");
-            // Language → forced-transcript continuation; absent → no prefill.
             assert_eq!(
                 family.assistant_prefill(Some("english")).unwrap(),
                 Some("language English<asr_text>".to_string())
             );
             assert_eq!(family.assistant_prefill(None).unwrap(), None);
             assert!(family.assistant_prefill(Some("xx")).is_err());
-            // Capability limits are family-owned and default-closed.
             assert!(!family.supports_streaming());
             assert!(!family.supports_timestamps());
-            // Delegates to the shared free functions.
             assert_eq!(
                 family.parse_transcript("language Chinese<asr_text>hi<|im_end|>"),
                 "hi"
@@ -251,6 +243,93 @@ pub mod transcription {
             assert_eq!(sanitize_prompt(adversarial).unwrap(), "");
         }
 
+        /// The pass as it stood while every opener searched its own closer: the
+        /// answers a pass must keep.
+        fn strip_by_a_search_an_opener(text: &str) -> String {
+            let mut remaining = text;
+            let mut output = String::with_capacity(text.len());
+            while let Some(start) = remaining.find("<|") {
+                output.push_str(&remaining[..start]);
+                let candidate = &remaining[start + 2..];
+                if let Some(end) = candidate.find("|>") {
+                    let token = &candidate[..end];
+                    if !token.is_empty() && !token.contains('|') {
+                        remaining = &candidate[end + 2..];
+                        continue;
+                    }
+                }
+                output.push_str("<|");
+                remaining = candidate;
+            }
+            output.push_str(remaining);
+            output
+        }
+
+        fn clean_by_a_search_an_opener(mut text: String) -> String {
+            loop {
+                let cleaned = strip_by_a_search_an_opener(&text).replace(ASR_TEXT_TAG, "");
+                if cleaned == text {
+                    return text;
+                }
+                text = cleaned;
+            }
+        }
+
+        fn assert_cleans_alike(text: &str) {
+            assert_eq!(
+                strip_chatml_like_tokens(text),
+                strip_by_a_search_an_opener(text),
+                "one pass over {text:?}"
+            );
+            assert_eq!(
+                sanitize_prompt(text.to_string()).unwrap(),
+                clean_by_a_search_an_opener(text.to_string()),
+                "the fixpoint of {text:?}"
+            );
+        }
+
+        #[test]
+        fn a_pass_that_keeps_the_closer_cleans_as_a_search_an_opener_did() {
+            for len in 0..=8_u32 {
+                for code in 0..4_usize.pow(len) {
+                    let text: String = (0..len)
+                        .map(|place| match (code >> (2 * place)) & 3 {
+                            0 => '<',
+                            1 => '|',
+                            2 => '>',
+                            _ => 'a',
+                        })
+                        .collect();
+                    assert_cleans_alike(&text);
+                }
+            }
+
+            let pieces = [
+                "<|",
+                "|>",
+                "a",
+                "|",
+                "<",
+                ">",
+                ASR_TEXT_TAG,
+                "\u{e9}",
+                "<|a",
+                "b|>",
+            ];
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+            for _ in 0..2_000 {
+                let mut text = String::new();
+                for _ in 0..40 {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let pick = usize::try_from(state >> 33).unwrap_or(0) % pieces.len();
+                    text.push_str(pieces.get(pick).copied().unwrap_or_default());
+                }
+                assert_cleans_alike(&text);
+            }
+        }
+
         #[test]
         fn parses_tagged_and_plain_transcripts() {
             assert_eq!(
@@ -279,9 +358,8 @@ impl ModelProcessorSpec for Qwen3AsrSpec {
         "qwen3_asr"
     }
 
-    /// `<|audio_pad|>` (the thinker config's `audio_token_id`) is the single
-    /// token the serving engine's prompt updates target, so a worker can
-    /// expand it itself.
+    /// `<|audio_pad|>` (the thinker config's `audio_token_id`) is the single token the serving
+    /// engine's prompt updates target, so a worker can expand it itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(modality, Modality::Audio)
     }
@@ -336,25 +414,8 @@ impl ModelProcessorSpec for Qwen3AsrSpec {
         }
     }
 
-    /// The family sets no per-request audio count of its own: its serving
-    /// engines read the count as unlimited (the family's processing info
-    /// declares `audio: None`), the checkpoint's feature extractor bounds a
-    /// clip's length, not how many clips, and the context length is the
-    /// practical bound. Audio stays declared (an undeclared modality is
-    /// refused as unsupported) without a bound of the spec's, so the
-    /// effective limit is the engine's advertised one, else the deployment's
-    /// `SMG_AUDIO_MAX_COUNT`.
-    ///
-    /// What still bounds such a request, and where it lives. Before any
-    /// fetch: the per-request limit the model's workers advertise for their
-    /// engine, which caps the router's own limit in the gateway's limit
-    /// resolution, and the deployment's `SMG_IMAGE_MAX_COUNT` /
-    /// `SMG_VIDEO_MAX_COUNT` / `SMG_AUDIO_MAX_COUNT` (and
-    /// `--mm-per-request-image-limit` for images), read in the same
-    /// resolution. At or after the fetch: the gateway's cap on media bytes
-    /// in flight (`multimodal_max_inflight_bytes`), the engine's advertised
-    /// encoder budget and the context length. A number of the spec's own
-    /// would be a declared default again, not a bound of the family's.
+    /// Serving engines read the audio count as unlimited; audio stays declared because an
+    /// undeclared modality is refused as unsupported.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -475,11 +536,6 @@ mod tests {
         );
     }
 
-    /// The family bounds its audio by context and clip length, not by count:
-    /// the spec declares the modality without a limit of its own (the ten it
-    /// carried was a declared default, never a count of the family's), so a
-    /// deployment's `SMG_AUDIO_MAX_COUNT` or the engine's advertised limit is
-    /// the only router-side bound.
     #[test]
     fn asr_declares_audio_without_a_count_of_its_own() {
         let tokenizer = TestTokenizer::new(&[(AUDIO_PAD_TOKEN, 151676)]);
@@ -502,8 +558,6 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Audio, count)])
                 .unwrap_or_else(|error| panic!("{count} clips: {error}"));
         }
-        // A deployment's own cap (the environment override, or the engine's
-        // advertised limit the gateway passes in) still binds.
         let capped = HashMap::from([(Modality::Audio, 10)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Audio, 11)], &capped),
@@ -516,9 +570,6 @@ mod tests {
         );
     }
 
-    /// The audio anchor is the one token the serving engine expands, so audio
-    /// may be forwarded to a worker that processes media itself; the spec
-    /// serves no other modality.
     #[test]
     fn asr_audio_can_be_expanded_by_a_worker() {
         assert!(Qwen3AsrSpec.worker_expandable(Modality::Audio));
@@ -568,5 +619,49 @@ mod tests {
         ));
         let result = processor.preprocess(&[clip]).unwrap();
         assert_eq!(result.encoder_input.shape(), &[1, 16, 5]);
+    }
+
+    #[test]
+    fn asr_audio_keeps_the_frames_of_the_clip_alone() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+
+        use crate::{
+            audio::DecodedAudio,
+            types::{AudioClip, AudioSource},
+        };
+
+        let tokenizer = TestTokenizer::new(&[(AUDIO_PAD_TOKEN, 151676)]);
+        let config = json!({"model_type": "qwen3_asr"});
+        let metadata = ModelMetadata {
+            model_id: "Qwen/Qwen3-ASR-1.7B",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let registry = ModelRegistry::new();
+        let preprocessor_config = PreProcessorConfig::from_json(
+            r#"{"feature_size": 16, "sampling_rate": 16000, "n_fft": 400, "hop_length": 160}"#,
+        )
+        .unwrap();
+        let processor = registry
+            .lookup(&metadata)
+            .unwrap()
+            .audio_processor(&config, &preprocessor_config)
+            .unwrap()
+            .expect("qwen3_asr spec must provide an audio processor");
+
+        let clip = Arc::new(AudioClip::new(
+            Bytes::from_static(b"audio"),
+            DecodedAudio {
+                samples: vec![0.25; 16_001],
+                sample_rate: 16_000,
+            },
+            AudioSource::InlineBytes,
+            "audio-hash".to_string(),
+        ));
+        let result = processor.preprocess(&[clip]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[1, 16, 100]);
+        assert_eq!(result.feature_token_counts, [13]);
     }
 }

@@ -1,23 +1,5 @@
-//! A single-threaded reference model of what [`ChainIndex`](crate::ChainIndex) promises, for
-//! the exactness guardrail.
-//!
-//! Nothing here is meant to be fast. Every structure is the most literal one that states the
-//! contract:
-//!
-//! - a worker holds a set of blocks; each block is identified by the engine's sequence hash and
-//!   sits at a position with a content hash and a prefix hash (the router's chain hash over the
-//!   content hashes up to and including that position);
-//! - a store places its blocks after the parent block of the same worker (position 0 when there
-//!   is no parent) and fails exactly like the production indexer when the parent is unknown;
-//! - a removal forgets the named blocks of that worker; a clear or a worker removal forgets all
-//!   of them;
-//! - a lookup scores a worker with the length of the longest prefix of the request for which the
-//!   worker holds, at every position `i`, a block whose content hash and prefix hash equal the
-//!   request's at `i`; the first position without such a block ends the prefix; workers with an
-//!   empty prefix are not reported.
-//!
-//! The chain hash is the crate's own [`chain_prefix_hash`], not a copy of it, so the index and
-//! the reference always agree on what a prefix hash is.
+//! A single-threaded, deliberately literal reference model of what
+//! [`ChainIndex`](crate::ChainIndex) promises, for the exactness guardrail.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,8 +24,8 @@ impl WorkerBlocks {
         content: ContentHash,
         prefix: SequenceHash,
     ) {
-        // A hash stored again at another place (a store without its parent followed by the
-        // whole chain) is held at the new place only, as the production indexers hold it.
+        // A hash stored again at another place (a store without its parent, then the whole
+        // chain) is held at the new place only, as the production indexers hold it.
         if let Some(old) = self
             .by_engine_hash
             .insert(engine_hash, (position, content, prefix))
@@ -69,7 +51,7 @@ impl WorkerBlocks {
             return;
         };
         // Another block of this worker may reach the same (position, content) through the same
-        // chain only if it has the same engine hash, so the prefix is gone with this block.
+        // chain only with the same engine hash, so the prefix goes with this block.
         if let Some(prefixes) = self.by_position.get_mut(&(position, content)) {
             prefixes.remove(&prefix);
             if prefixes.is_empty() {
@@ -85,7 +67,6 @@ impl WorkerBlocks {
     }
 }
 
-/// The reference indexer. Workers are the `u32` ids the production indexer interns.
 #[derive(Default, Clone)]
 pub struct ReferenceIndexer {
     workers: BTreeMap<u32, WorkerBlocks>,
@@ -201,7 +182,6 @@ impl ReferenceIndexer {
             .collect()
     }
 
-    /// Number of blocks held by `worker`.
     pub fn worker_block_count(&self, worker: u32) -> usize {
         self.workers
             .get(&worker)
@@ -210,67 +190,5 @@ impl ReferenceIndexer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn chain(contents: &[u64]) -> Vec<StoredBlock> {
-        let hashes: Vec<ContentHash> = contents.iter().map(|&c| ContentHash(c)).collect();
-        let prefixes = request_prefix_hashes(&hashes);
-        hashes
-            .iter()
-            .zip(prefixes)
-            .map(|(&content_hash, prefix)| StoredBlock {
-                seq_hash: prefix,
-                content_hash,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn scores_the_longest_exact_prefix_only() {
-        let mut reference = ReferenceIndexer::new();
-        let blocks = chain(&[1, 2, 3, 4]);
-        reference.apply_stored(7, &blocks, None).expect("store");
-        let query: Vec<ContentHash> = [1, 2, 3, 4].iter().map(|&c| ContentHash(c)).collect();
-        assert_eq!(reference.find_matches(&query).get(&7), Some(&4));
-        let diverged: Vec<ContentHash> = [1, 9, 3, 4].iter().map(|&c| ContentHash(c)).collect();
-        assert_eq!(reference.find_matches(&diverged).get(&7), Some(&1));
-        let other: Vec<ContentHash> = [5, 2, 3].iter().map(|&c| ContentHash(c)).collect();
-        assert!(reference.find_matches(&other).is_empty());
-    }
-
-    #[test]
-    fn stores_after_the_parent_and_rejects_unknown_parents() {
-        let mut reference = ReferenceIndexer::new();
-        let head = chain(&[1, 2]);
-        reference.apply_stored(1, &head, None).expect("head");
-        let tail = chain(&[1, 2, 3, 4]);
-        reference
-            .apply_stored(1, &tail[2..], Some(head[1].seq_hash))
-            .expect("tail after parent");
-        let query: Vec<ContentHash> = [1, 2, 3, 4].iter().map(|&c| ContentHash(c)).collect();
-        assert_eq!(reference.find_matches(&query).get(&1), Some(&4));
-        assert!(matches!(
-            reference.apply_stored(1, &tail[2..], Some(SequenceHash(0xdead))),
-            Err(ApplyError::ParentBlockNotFound)
-        ));
-        assert!(matches!(
-            reference.apply_stored(2, &tail[2..], Some(head[1].seq_hash)),
-            Err(ApplyError::WorkerNotTracked)
-        ));
-    }
-
-    #[test]
-    fn removals_truncate_the_match() {
-        let mut reference = ReferenceIndexer::new();
-        let blocks = chain(&[1, 2, 3, 4]);
-        reference.apply_stored(3, &blocks, None).expect("store");
-        reference.apply_removed(3, &[blocks[3].seq_hash, blocks[2].seq_hash]);
-        let query: Vec<ContentHash> = [1, 2, 3, 4].iter().map(|&c| ContentHash(c)).collect();
-        assert_eq!(reference.find_matches(&query).get(&3), Some(&2));
-        assert_eq!(reference.blocks().len(), 2);
-        reference.apply_cleared(3);
-        assert!(reference.find_matches(&query).is_empty());
-        assert!(reference.blocks().is_empty());
-    }
-}
+#[path = "../tests/unit/reference/tests.rs"]
+mod tests;

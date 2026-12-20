@@ -11,11 +11,10 @@ use super::{
     common::*,
     sampling_params::{validate_top_k_value, validate_top_p_value},
 };
-use crate::{common::invalid, validated::Normalizable};
-
-// ============================================================================
-// Completions API (v1/completions) - DEPRECATED but still supported
-// ============================================================================
+use crate::{
+    common::{invalid, validate_batch_len},
+    validated::Normalizable,
+};
 
 /// A request to the completions route: the model, the prompt (a text, texts,
 /// token ids or lists of them) and the sampling and streaming parameters,
@@ -48,6 +47,7 @@ pub struct CompletionRequest {
     /// Modify the likelihood of specified tokens appearing in the completion:
     /// token id to a bias in -100..=100, applied by the engine's sampler
     #[validate(custom(function = "validate_logit_bias"))]
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub logit_bias: Option<HashMap<String, f32>>,
 
     /// Include the log probabilities on the `logprobs` most likely tokens
@@ -100,9 +100,6 @@ pub struct CompletionRequest {
     /// A unique identifier representing your end-user
     pub user: Option<String>,
 
-    // =============================================================================
-    // Engine-Specific Sampling Parameters
-    // =============================================================================
     /// Top-k sampling parameter (-1 to disable)
     #[validate(custom(function = "validate_top_k_value"))]
     pub top_k: Option<i32>,
@@ -160,6 +157,7 @@ pub struct CompletionRequest {
     pub lora_path: Option<String>,
 
     /// Session parameters for continual prompting
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub session_params: Option<HashMap<String, Value>>,
 
     /// Return model hidden states
@@ -184,6 +182,7 @@ pub struct CompletionRequest {
 impl Normalizable for CompletionRequest {}
 
 fn validate_completion_prompt(prompt: &CompletionPrompt) -> Result<(), validator::ValidationError> {
+    validate_batch_len("prompt", prompt.len())?;
     let message = match prompt {
         CompletionPrompt::Text(_) => None,
         CompletionPrompt::Texts(texts) => {
@@ -267,6 +266,10 @@ impl GenerationRequest for CompletionRequest {
         self.rid.as_deref()
     }
 
+    fn max_output_tokens(&self) -> Option<u32> {
+        self.max_tokens
+    }
+
     fn is_stream(&self) -> bool {
         self.stream
     }
@@ -295,10 +298,6 @@ impl GenerationRequest for CompletionRequest {
         }
     }
 }
-
-// ============================================================================
-// Prompt
-// ============================================================================
 
 /// The `prompt` of a completion request, in the four shapes of the public
 /// API: one text, a batch of texts, one prompt of token ids, or a batch of
@@ -443,10 +442,6 @@ impl<'de> Deserialize<'de> for CompletionPrompt {
         deserializer.deserialize_any(CompletionPromptVisitor)
     }
 }
-
-// ============================================================================
-// Response Types
-// ============================================================================
 
 /// The complete (non-streamed) answer of the completions route, object
 /// `text_completion`: the choices with their texts, and the usage.
@@ -846,6 +841,37 @@ mod tests {
         assert!(req(serde_json::json!({"prompt": [1, 2]}))
             .validate()
             .is_ok());
+    }
+
+    /// A batch holds at most `MAX_BATCH_PROMPTS` prompts, as texts or as token
+    /// id arrays; one prompt of token ids is no batch, whatever its length.
+    #[test]
+    fn a_batch_of_prompts_is_bounded_in_count() {
+        let bound = MAX_BATCH_PROMPTS;
+        for prompt in [
+            serde_json::json!(vec!["a"; bound]),
+            serde_json::json!(vec![vec![1]; bound]),
+            serde_json::json!(vec![1; bound + 1]),
+        ] {
+            assert!(req(serde_json::json!({"prompt": prompt}))
+                .validate()
+                .is_ok());
+        }
+        for prompt in [
+            serde_json::json!(vec!["a"; bound + 1]),
+            serde_json::json!(vec![vec![1]; bound + 1]),
+        ] {
+            let error = req(serde_json::json!({"prompt": prompt}))
+                .validate()
+                .expect_err("a batch past the bound must be refused");
+            assert!(
+                error.to_string().contains(
+                    "Invalid 'prompt': array too long. Expected an array with maximum length \
+                     2048, but got an array with length 2049 instead."
+                ),
+                "{error}"
+            );
+        }
     }
 
     /// A prompt of ids routes on their decimal rendering, as `/generate`'s

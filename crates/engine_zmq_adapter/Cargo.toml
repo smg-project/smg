@@ -1,12 +1,13 @@
 [package]
 name = "engine-zmq-adapter"
-version = "0.3.0"
+version = "0.6.0"
 edition = "2021"
 description = "Each engine's own gRPC-proto surface over the same-host ZMQ engine wire"
 license = "Apache-2.0"
 repository = "https://github.com/smg-project/smg"
 
 [dependencies]
+prost.workspace = true
 prost-types.workspace = true
 engine-zmq-client.workspace = true
 smg-grpc-client.workspace = true
@@ -15,8 +16,10 @@ openai-protocol.workspace = true
 
 bytes.workspace = true
 half.workspace = true
+lru.workspace = true
 rustix = { version = "1", features = ["fs", "process"] }
 futures.workspace = true
+regex = "1.12"
 serde_json.workspace = true
 sha2 = "0.11"
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time", "net", "macros"] }

@@ -1,36 +1,11 @@
-//! Shared, immutable worker-load snapshots.
-//!
-//! `WorkerMonitor` publishes per-worker load reports here (a group's poll
-//! tick, a window of pushed records) and the routing hot paths read them:
-//! this is the one feed the load-aware policies score on, next to the
-//! dispatch credit they book themselves. The publication contract:
-//!
-//! - **Readers** grab the current snapshot as one `Arc` clone and scan
-//!   immutable data: no channel lock is held while scanning, and no map is
-//!   copied per request.
-//! - **Publishers** rebuild by copy-on-write. The copy is shallow — `Arc`
-//!   pointer bumps for keys and values, never a deep `WorkerLoadResponse` or
-//!   `String` clone — so a full-fleet rebuild is O(fleet) pointer work at
-//!   polling cadence (seconds). That is why one global map is used instead of
-//!   per-group shards: the per-publish cost that sharding would save is
-//!   pointer-width, and a flat map keeps every reader trivial.
-//! - **Provenance fences staleness.** Every entry records the exact worker
-//!   incarnation that produced it, and a publish admits a report only while
-//!   the registry still holds that incarnation as Ready. A poll that raced a
-//!   removal, replacement, or readiness flip is dropped here instead of
-//!   resurrecting a dead worker's load; an eviction removes only its own
-//!   incarnation's entry, so a same-URL replacement never loses (or
-//!   inherits) the predecessor's state.
-//! - **Evictions batch.** They queue here and the monitor's debounced
-//!   flusher applies the whole backlog in a single rebuild, so removing N
-//!   workers costs one publish, not N.
-//! - **Every report carries its sample instant.** An entry records when the
-//!   engine's state behind it was sampled (the report's own instant, else
-//!   the publish instant), so a policy that books dispatches locally can
-//!   release the ones a report already reflects when it reads the report.
+//! Shared, immutable worker-load snapshots: readers clone one `Arc` and look up a worker by URL and
+//! identity, and a publish admits a report only while the registry holds that incarnation as Ready.
 
+#[cfg(any(test, feature = "test-util"))]
+use std::collections::HashMap;
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    num::NonZeroU32,
+    ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Weak,
@@ -39,48 +14,394 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
 use tokio::sync::{watch, Notify};
 
+use super::{
+    gauges::{EngineGauges, GaugeUpdate},
+    map::PersistentMap,
+    monitor::KEPT_REPORT_LIFE,
+};
 #[cfg(any(test, feature = "test-util"))]
 use crate::identity::basic::BasicWorker;
 use crate::{
     identity::basic::Worker,
     registry::{Generation, WorkerRegistry},
-    worker::{WorkerLoadResponse, WorkerStatus},
+    value_bounds::MAX_RANKS,
+    worker::{
+        LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType,
+    },
 };
 
-/// Subscription handle to the published load snapshots. `borrow().clone()`
-/// yields an `Arc<LoadSnapshot>`; the watch guard must not be held across a
-/// scan.
+/// The watch guard must not be held across a scan.
 pub type LoadReceiver = watch::Receiver<Arc<LoadSnapshot>>;
 
-/// A worker of an eviction batch's sentinel set, with the load of its own
-/// entry where the batch removed it.
-pub(crate) type Evicted = (Arc<dyn Worker>, Option<Arc<WorkerLoadResponse>>);
+#[cfg_attr(test, derive(Clone, Debug))]
+pub(super) enum LoadOutcome {
+    Start,
+    Report(Reading),
+    Empty,
+    Failed,
+}
 
-/// A row a publish took away where no fresh row of the same worker stands
-/// at the URL behind it, with that worker.
-pub(crate) type Replaced = (Arc<dyn Worker>, Arc<WorkerLoadResponse>);
+impl LoadOutcome {
+    pub(super) fn report(load: Arc<WorkerLoadResponse>) -> Self {
+        let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
+        Self::Report(Reading::new(load, sampled_at, SampleState::Live))
+    }
 
-/// One worker's published load and the incarnation that produced it.
+    pub(super) fn replayed(mut self) -> Self {
+        if let Self::Report(sample) = &mut self {
+            sample.replayed = true;
+        }
+        self
+    }
+
+    /// A failure can reach the publisher ahead of a buffered report.
+    pub(super) fn retired(mut self) -> Self {
+        if let Self::Report(sample) = &mut self {
+            sample.replayed = false;
+            sample.retain(Some(Instant::now()));
+        }
+        self
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleState {
+    Starting,
+    Live,
+    KeptForScoring,
+    AdmissionOnly,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+pub(super) struct Reading {
+    load: Arc<WorkerLoadResponse>,
+    sampled_at: Instant,
+    /// `None` when unknown or built from synthetic test fixtures without live workers.
+    local_at_sample: Option<usize>,
+    state: SampleState,
+    busy: bool,
+    replayed: bool,
+    decode_slot: Option<NonZeroU32>,
+    unmeasured_decode: bool,
+}
+
+impl Reading {
+    fn new(load: Arc<WorkerLoadResponse>, sampled_at: Instant, state: SampleState) -> Self {
+        // A gateway rollup can hold a whole fleet. Classify it once before publication.
+        let busy = state == SampleState::Live
+            && load
+                .current_ranks()
+                .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
+        Self {
+            load,
+            sampled_at,
+            local_at_sample: None,
+            state,
+            busy,
+            replayed: false,
+            decode_slot: None,
+            unmeasured_decode: false,
+        }
+    }
+
+    fn measure_decode(&mut self, worker: &dyn Worker, counts: &mut DecodeCounts) {
+        if worker.worker_type() == &WorkerType::Decode {
+            self.decode_slot = self
+                .load
+                .decode_active_kv_tokens(&worker.metadata().spec)
+                .and_then(|tokens| counts.insert(tokens));
+            self.unmeasured_decode = self.decode_slot.is_none();
+            counts.unmeasured += usize::from(self.unmeasured_decode);
+        }
+    }
+
+    fn scored(&self) -> bool {
+        matches!(self.state, SampleState::Live | SampleState::KeptForScoring)
+    }
+
+    fn retained_state(&self, failed_at: Option<Instant>) -> Option<SampleState> {
+        if !self.scored() {
+            return None;
+        }
+        let recent = failed_at
+            .is_some_and(|now| now.saturating_duration_since(self.sampled_at) < KEPT_REPORT_LIFE);
+        let next = if recent && self.busy {
+            SampleState::KeptForScoring
+        } else {
+            SampleState::AdmissionOnly
+        };
+        (next != self.state).then_some(next)
+    }
+
+    // Rebuilds stop scoring every report. A failed poll keeps recent busy
+    // reports eligible, but cannot bring back a report already set aside.
+    fn retain(&mut self, failed_at: Option<Instant>) -> bool {
+        let Some(next) = self.retained_state(failed_at) else {
+            return false;
+        };
+        self.state = next;
+        true
+    }
+}
+
+/// One publication per URL. A withdrawal keeps its owner and sequence
+/// number so an older snapshot cannot restore the withdrawn sample.
 #[derive(Clone)]
 struct LoadEntry {
-    load: Arc<WorkerLoadResponse>,
-    /// When the engine's state behind the report was sampled, on this
-    /// process's clock: the report's own instant, else the publish instant
-    /// (the latest the sample can have been taken).
-    sampled_at: Instant,
-    /// The exact worker the report came from, so an eviction removes only
-    /// its own incarnation's entry and never a same-URL replacement's fresh
-    /// one.
     source: Weak<dyn Worker>,
+    publication: u64,
+    sample: Option<Reading>,
+}
+
+impl LoadEntry {
+    fn came_from(&self, worker: &Arc<dyn Worker>) -> bool {
+        ptr::addr_eq(self.source.as_ptr(), Arc::as_ptr(worker))
+    }
+
+    fn matches_worker(&self, worker: &dyn Worker) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        if Weak::ptr_eq(&self.source, &LoadSnapshot::no_source()) {
+            return true;
+        }
+        ptr::addr_eq(self.source.as_ptr(), worker)
+    }
+
+    fn update(&self) -> LoadUpdate<'_> {
+        let Some(sample) = &self.sample else {
+            return LoadUpdate::Withdrawn(self.publication);
+        };
+        LoadUpdate::Sample(LoadSample {
+            load: &sample.load,
+            sampled_at: sample.sampled_at,
+            publication: self.publication,
+            starting: sample.state == SampleState::Starting,
+        })
+    }
+
+    fn live(&self) -> Option<&Reading> {
+        self.sample
+            .as_ref()
+            .filter(|s| s.state == SampleState::Live)
+    }
+
+    fn is_scored(&self) -> bool {
+        self.sample.as_ref().is_some_and(Reading::scored)
+    }
+}
+
+// A late rank can move the sample time back. Keep publication order across monitor changes.
+fn next_publication() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A worker's latest publication: its sample, or the publication number of an empty answer that
+/// withdrew its sample.
+#[derive(Clone, Copy, Debug)]
+pub enum LoadUpdate<'a> {
+    Sample(LoadSample<'a>),
+    Withdrawn(u64),
+}
+
+impl<'a> LoadUpdate<'a> {
+    pub fn publication(&self) -> u64 {
+        match self {
+            Self::Sample(sample) => sample.publication,
+            Self::Withdrawn(publication) => *publication,
+        }
+    }
+
+    pub fn sample(self) -> Option<LoadSample<'a>> {
+        match self {
+            Self::Sample(sample) => Some(sample),
+            Self::Withdrawn(_) => None,
+        }
+    }
+}
+
+/// One worker's sample as admission reads it ([`LoadSnapshot::sample_for`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LoadSample<'a> {
+    pub load: &'a WorkerLoadResponse,
+    pub sampled_at: Instant,
+    /// Orders samples across monitor runs. Retained samples and exact push replays keep it.
+    pub publication: u64,
+    /// A starting record says the worker is idle, but not which sends its engine has seen.
+    pub starting: bool,
+}
+
+/// Vacant positions link to the next vacant position (zero ends the list).
+#[derive(Clone, Default)]
+struct DecodeCounts {
+    pages: Arc<Vec<Arc<[u32; 256]>>>,
+    used: u32,
+    free: Option<NonZeroU32>,
+    unmeasured: usize,
+}
+
+impl DecodeCounts {
+    fn cell(&mut self, slot: NonZeroU32) -> &mut u32 {
+        let i = (slot.get() - 1) as usize;
+        let pages = Arc::make_mut(&mut self.pages);
+        if i / 256 == pages.len() {
+            pages.push(Arc::new([0; 256]));
+        }
+        &mut Arc::make_mut(&mut pages[i / 256])[i % 256]
+    }
+
+    fn insert(&mut self, tokens: u32) -> Option<NonZeroU32> {
+        let slot = if let Some(slot) = self.free {
+            self.free = NonZeroU32::new(*self.cell(slot));
+            slot
+        } else {
+            self.used = self.used.checked_add(1)?;
+            NonZeroU32::new(self.used)?
+        };
+        *self.cell(slot) = tokens;
+        Some(slot)
+    }
+
+    /// Every replacement and eviction retires the old sample's position.
+    fn remove(&mut self, entry: &LoadEntry) {
+        let Some(sample) = &entry.sample else { return };
+        self.unmeasured -= usize::from(sample.unmeasured_decode);
+        if let Some(slot) = sample.decode_slot {
+            *self.cell(slot) = self.free.map_or(0, NonZeroU32::get);
+            self.free = Some(slot);
+        }
+    }
+}
+
+/// Must be a power of two.
+const DELTA_HISTORY: usize = 8;
+
+const MAX_CHANGED_KEYS: usize = 1024;
+
+fn next_stream_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Position of a [`LoadSnapshot`] in its publisher's stream, passed to
+/// [`LoadSnapshot::changed_since`] to read only the workers that changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadCursor {
+    stream: u64,
+    sequence: u64,
+}
+
+#[derive(Clone, Default)]
+enum ChangedKeys {
+    #[default]
+    All,
+    One(Arc<str>),
+    Many(Arc<[Arc<str>]>),
+}
+
+impl ChangedKeys {
+    fn as_slice(&self) -> &[Arc<str>] {
+        match self {
+            Self::All => &[],
+            Self::One(key) => std::slice::from_ref(key),
+            Self::Many(keys) => keys,
+        }
+    }
+}
+
+enum ChangedBuilder {
+    Empty,
+    One(Arc<str>),
+    Many(Vec<Arc<str>>),
+    All,
+}
+
+impl ChangedBuilder {
+    fn record(&mut self, key: Arc<str>) {
+        match self {
+            Self::Empty => *self = Self::One(key),
+            Self::One(first) => {
+                if **first != *key {
+                    let first = Arc::clone(first);
+                    *self = Self::Many(vec![first, key]);
+                }
+            }
+            Self::Many(keys) => {
+                if keys.len() >= MAX_CHANGED_KEYS {
+                    *self = Self::All;
+                } else {
+                    keys.push(key);
+                }
+            }
+            Self::All => {}
+        }
+    }
+
+    fn record_all(&mut self) {
+        *self = Self::All;
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn finish(self) -> ChangedKeys {
+        match self {
+            Self::Empty | Self::All => ChangedKeys::All,
+            Self::One(key) => ChangedKeys::One(key),
+            Self::Many(mut keys) => {
+                keys.sort_unstable();
+                keys.dedup();
+                if keys.len() == 1 {
+                    ChangedKeys::One(keys.swap_remove(0))
+                } else {
+                    ChangedKeys::Many(Arc::from(keys))
+                }
+            }
+        }
+    }
+}
+
+/// Iterator over worker URLs that changed between snapshots.
+pub struct ChangedKeysIter<'a> {
+    deltas: &'a [ChangedKeys; DELTA_HISTORY],
+    next_seq: u64,
+    remaining: u8,
+    current: std::slice::Iter<'a, Arc<str>>,
+}
+
+impl<'a> Iterator for ChangedKeysIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(key) = self.current.next() {
+                return Some(key.as_ref());
+            }
+            if self.remaining == 0 {
+                return None;
+            }
+            let slot = &self.deltas[(self.next_seq as usize) & (DELTA_HISTORY - 1)];
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.remaining -= 1;
+            self.current = slot.as_slice().iter();
+        }
+    }
 }
 
 /// An immutable point-in-time view of every published worker load.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LoadSnapshot {
-    entries: HashMap<Arc<str>, LoadEntry>,
+    entries: PersistentMap<LoadEntry>,
+    counts: DecodeCounts,
+    stream: u64,
+    sequence: u64,
+    delta_len: u8,
+    deltas: [ChangedKeys; DELTA_HISTORY],
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -93,19 +414,128 @@ impl std::fmt::Debug for LoadSnapshot {
 
 impl LoadSnapshot {
     pub fn get(&self, url: &str) -> Option<&WorkerLoadResponse> {
-        self.entries.get(url).map(|entry| &*entry.load)
+        Some(self.entries.get(url)?.live()?.load.as_ref())
     }
 
     /// A worker's report with the instant its sample was taken.
     pub fn report(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
+        let sample = self.entries.get(url)?.live()?;
+        Some((sample.load.as_ref(), sample.sampled_at))
+    }
+
+    /// The live or retained report of `worker`, only if `worker` produced it; a failed poll retains
+    /// any report, idle or not.
+    pub fn report_for(&self, worker: &Arc<dyn Worker>) -> Option<(&WorkerLoadResponse, Instant)> {
+        self.sample_for(worker)
+            .map(|sample| (sample.load, sample.sampled_at))
+    }
+
+    /// Live report of `worker` with its sample instant and reconciled local in-flight baseline,
+    /// verified against `worker`'s incarnation.
+    #[inline]
+    pub fn report_for_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<(&WorkerLoadResponse, Instant, Option<usize>)> {
+        let entry = self.entries.get(worker.url())?;
+        let sample = entry
+            .live()
+            .filter(|_| entry.matches_worker(worker.as_ref()))?;
+        Some((
+            sample.load.as_ref(),
+            sample.sampled_at,
+            sample.local_at_sample,
+        ))
+    }
+
+    /// After a failed poll, only a report with running or waiting work remains eligible, until an
+    /// answer, departure, rebuild or a poll finding it 30 seconds old.
+    pub fn report_or_kept(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
+        let sample = self.entries.get(url)?.sample.as_ref()?;
+        sample
+            .scored()
+            .then_some((sample.load.as_ref(), sample.sampled_at))
+    }
+
+    /// Borrow the column once. Positions returned by [`Self::decode_report`]
+    /// are one-based offsets into this snapshot's pages.
+    pub fn decode_pages(&self) -> &[Arc<[u32; 256]>] {
+        &self.counts.pages
+    }
+
+    /// A sufficient condition for any subset to have comparable decoder
+    /// reports. Retired reports awaiting eviction can only make this conservative.
+    pub fn all_decodes_measured(&self) -> bool {
+        self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
+    }
+
+    /// `worker`'s live or retained report for scoring, with its sample instant and its one-based
+    /// position in [`Self::decode_pages`].
+    pub fn decode_report(
+        &self,
+        worker: &dyn Worker,
+    ) -> Option<(&WorkerLoadResponse, Instant, Option<NonZeroU32>)> {
+        let (sample, slot) = self.scored_for(worker)?;
+        Some((sample.load, sample.sampled_at, slot))
+    }
+
+    /// The registry can replace a worker at the same URL before its report is evicted.
+    pub fn report_or_kept_for(&self, worker: &Arc<dyn Worker>) -> Option<&WorkerLoadResponse> {
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|e| e.came_from(worker))?;
+        let sample = entry.sample.as_ref()?;
+        sample.scored().then_some(sample.load.as_ref())
+    }
+
+    /// The live or retained report available for scoring with its sample instant, verified against
+    /// `worker`'s incarnation.
+    #[inline]
+    pub fn report_or_kept_for_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<(&WorkerLoadResponse, Instant)> {
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|e| e.matches_worker(worker.as_ref()))?;
+        let sample = entry.sample.as_ref()?;
+        sample
+            .scored()
+            .then_some((sample.load.as_ref(), sample.sampled_at))
+    }
+
+    /// The live or kept-for-scoring report, only if `worker` produced it, with its publication
+    /// number and its decode position in [`Self::decode_pages`].
+    #[inline]
+    pub fn scored_for(&self, worker: &dyn Worker) -> Option<(LoadSample<'_>, Option<NonZeroU32>)> {
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|entry| entry.matches_worker(worker))?;
+        let scored = entry.sample.as_ref().filter(|s| s.scored())?;
+        Some((entry.update().sample()?, scored.decode_slot))
+    }
+
+    /// [`Self::report_for`] with the report's publication number and whether
+    /// it is a starting record.
+    pub fn sample_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadSample<'_>> {
+        self.update_for(worker)?.sample()
+    }
+
+    /// The latest publication for `worker`'s registration, a withdrawal by an answer that omitted
+    /// its rank included; `None` when the snapshot holds nothing from that registration.
+    pub fn update_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadUpdate<'_>> {
         self.entries
-            .get(url)
-            .map(|entry| (&*entry.load, entry.sampled_at))
+            .get(worker.url())
+            .filter(|entry| entry.matches_worker(worker.as_ref()))
+            .map(LoadEntry::update)
     }
 
     #[cfg(test)]
     pub(crate) fn contains(&self, url: &str) -> bool {
-        self.entries.contains_key(url)
+        self.get(url).is_some()
     }
 
     #[cfg(test)]
@@ -113,35 +543,129 @@ impl LoadSnapshot {
         self.entries.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Test-only: a snapshot with the given loads and no live sources, each
-    /// report sampled now unless it says otherwise.
+    fn for_stream(stream: u64) -> Self {
+        Self {
+            stream,
+            ..Self::default()
+        }
+    }
+
+    fn record_change(&mut self, changed: ChangedKeys) {
+        self.sequence = self.sequence.wrapping_add(1);
+        match changed {
+            ChangedKeys::All => {
+                self.delta_len = 0;
+                self.deltas = Default::default();
+            }
+            keys => {
+                let slot = (self.sequence as usize) & (DELTA_HISTORY - 1);
+                self.deltas[slot] = keys;
+                self.delta_len = self.delta_len.saturating_add(1).min(DELTA_HISTORY as u8);
+            }
+        }
+    }
+
+    /// Position of this snapshot in its publisher's stream, for incremental reads through
+    /// [`Self::changed_since`].
+    #[inline]
+    pub fn cursor(&self) -> LoadCursor {
+        LoadCursor {
+            stream: self.stream,
+            sequence: self.sequence,
+        }
+    }
+
+    /// `None` for initial, reset, or unbounded snapshots.
+    #[inline]
+    pub fn changed(&self) -> Option<ChangedKeysIter<'_>> {
+        if self.delta_len == 0 {
+            return None;
+        }
+        Some(ChangedKeysIter {
+            deltas: &self.deltas,
+            next_seq: self.sequence,
+            remaining: 1,
+            current: [].iter(),
+        })
+    }
+
+    /// `None` when the reader must scan every worker; may yield a URL more than once if multiple
+    /// publishes coalesced.
+    #[inline]
+    pub fn changed_since(&self, since: LoadCursor) -> Option<ChangedKeysIter<'_>> {
+        if self.stream == 0 || since.stream != self.stream {
+            return None;
+        }
+        let missed = self.sequence.checked_sub(since.sequence)?;
+        if missed > u64::from(self.delta_len) {
+            return None;
+        }
+        Some(ChangedKeysIter {
+            deltas: &self.deltas,
+            next_seq: since.sequence.wrapping_add(1),
+            remaining: missed as u8,
+            current: [].iter(),
+        })
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn no_source() -> Weak<dyn Worker> {
+        Weak::<BasicWorker>::new()
+    }
+
+    /// A test snapshot of `loads` with no worker behind any report, so `sample_for` matches by URL.
     #[cfg(any(test, feature = "test-util"))]
     pub fn from_loads_for_test(loads: Vec<(String, WorkerLoadResponse)>) -> Arc<Self> {
+        Self::from_loads_with_sources_for_test(loads, |_| None)
+    }
+
+    /// A test snapshot that records the worker behind each report at publication.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_loads_with_sources_for_test(
+        loads: Vec<(String, WorkerLoadResponse)>,
+        source: impl Fn(&str) -> Option<Arc<dyn Worker>>,
+    ) -> Arc<Self> {
         let published_at = Instant::now();
+        let publication = next_publication();
+        let mut counts = DecodeCounts::default();
         let entries = loads
             .into_iter()
             .map(|(url, load)| {
-                let dangling: Weak<BasicWorker> = Weak::new();
+                let source: Weak<dyn Worker> = match source(&url) {
+                    Some(worker) => Arc::downgrade(&worker),
+                    None => Self::no_source(),
+                };
+                let at = load.sampled_at.unwrap_or(published_at);
+                let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
+                if let Some(worker) = source.upgrade() {
+                    sample.measure_decode(worker.as_ref(), &mut counts);
+                } else {
+                    sample.unmeasured_decode = true;
+                    counts.unmeasured += 1;
+                }
                 let entry = LoadEntry {
-                    sampled_at: load.sampled_at.unwrap_or(published_at),
-                    load: Arc::new(load),
-                    source: dangling,
+                    source,
+                    publication,
+                    sample: Some(sample),
                 };
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        Arc::new(Self { entries })
+        Arc::new(Self {
+            entries,
+            counts,
+            ..Self::default()
+        })
     }
 }
 
-/// Publisher standing in for the monitor in tests and benchmarks: hands the
-/// feed to a reader through `attach` and publishes each map of reports as the
-/// whole snapshot.
+/// Publisher standing in for the monitor in tests and benchmarks: hands the feed to a reader
+/// through `attach` and publishes each map of reports as the whole snapshot.
 #[cfg(any(test, feature = "test-util"))]
 pub struct TestFeed(watch::Sender<Arc<LoadSnapshot>>);
 
@@ -153,8 +677,7 @@ impl TestFeed {
         Self(tx)
     }
 
-    /// Publish `loads` as the current snapshot; a report without a sample
-    /// instant is sampled now.
+    /// Publish `loads` as the current snapshot; a report without a sample instant is sampled now.
     pub fn publish(&self, loads: &HashMap<String, WorkerLoadResponse>) {
         let loads = loads
             .iter()
@@ -163,10 +686,96 @@ impl TestFeed {
         self.0
             .send_replace(LoadSnapshot::from_loads_for_test(loads));
     }
+
+    /// Publish `loads`, and a starting record for each of `joined`: the snapshot of a monitor whose
+    /// workers in `joined` have not reported yet.
+    pub fn publish_with_starting(
+        &self,
+        loads: &HashMap<String, WorkerLoadResponse>,
+        joined: &[&str],
+    ) {
+        let now = Instant::now();
+        let publication = next_publication();
+        let idle = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            loads: vec![SchedulerLoadSnapshot {
+                num_resident_tokens: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let reported = loads.iter().map(|(url, load)| {
+            let at = load.sampled_at.unwrap_or(now);
+            let sample = Reading::new(Arc::new(load.clone()), at, SampleState::Live);
+            (url.as_str(), sample)
+        });
+        let starting = joined
+            .iter()
+            .filter(|url| !loads.contains_key(**url))
+            .map(|url| {
+                (
+                    *url,
+                    Reading::new(Arc::clone(&idle), now, SampleState::Starting),
+                )
+            });
+        let entries = reported
+            .chain(starting)
+            .map(|(url, sample)| {
+                let entry = LoadEntry {
+                    source: LoadSnapshot::no_source(),
+                    publication,
+                    sample: Some(sample),
+                };
+                (Arc::<str>::from(url), entry)
+            })
+            .collect();
+        self.0.send_replace(Arc::new(LoadSnapshot {
+            entries,
+            ..LoadSnapshot::default()
+        }));
+    }
+
+    /// Publish `loads` while reconciling each worker's `local_at_sample` against its load timeline,
+    /// matching `LoadState::publish`.
+    pub fn publish_with_workers(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        loads: &HashMap<String, WorkerLoadResponse>,
+    ) {
+        let by_url: HashMap<&str, &Arc<dyn Worker>> = workers
+            .iter()
+            .inspect(|w| w.enable_load_timeline())
+            .map(|w| (w.url(), w))
+            .collect();
+        let published_at = Instant::now();
+        let publication = next_publication();
+        let entries = loads
+            .iter()
+            .map(|(url, load)| {
+                let sampled_at = load.sampled_at.unwrap_or(published_at);
+                let mut sample =
+                    Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
+                sample.local_at_sample = by_url
+                    .get(url.as_str())
+                    .and_then(|w| reconcile_local_at_sample(w, load, sampled_at));
+                let entry = LoadEntry {
+                    source: LoadSnapshot::no_source(),
+                    publication,
+                    sample: Some(sample),
+                };
+                (Arc::<str>::from(url.as_str()), entry)
+            })
+            .collect();
+        self.0.send_replace(Arc::new(LoadSnapshot {
+            entries,
+            ..LoadSnapshot::default()
+        }));
+    }
 }
 
-/// One DP rank with the given queued uncached tokens, KV utilization and
-/// live throughput; one request is running, so a rate gauge counts.
+/// One DP rank with the given queued uncached tokens, KV utilization and live throughput; one
+/// request is running, so a rate gauge counts.
 #[cfg(any(test, feature = "test-util"))]
 pub fn one_rank_load(
     num_waiting_uncached_tokens: i32,
@@ -176,7 +785,7 @@ pub fn one_rank_load(
     WorkerLoadResponse {
         timestamp: String::new(),
         dp_rank_count: 1,
-        loads: vec![crate::worker::SchedulerLoadSnapshot {
+        loads: vec![SchedulerLoadSnapshot {
             dp_rank: 0,
             num_running_reqs: 1,
             num_waiting_uncached_tokens,
@@ -188,9 +797,8 @@ pub fn one_rank_load(
     }
 }
 
-/// One DP rank reporting a queue depth with no token count for it: the shape
-/// of a backend scored from Prometheus gauges, which have no waiting-token
-/// equivalent.
+/// One DP rank reporting a queue depth with no token count for it: the shape of a backend scored
+/// from Prometheus gauges, which have no waiting-token equivalent.
 #[cfg(any(test, feature = "test-util"))]
 pub fn one_rank_load_reqs_only(
     num_waiting_reqs: i32,
@@ -202,24 +810,43 @@ pub fn one_rank_load_reqs_only(
     load
 }
 
-/// Publication side of the shared load view. Owned by `WorkerMonitor`.
+fn idle_load(worker: &dyn Worker) -> WorkerLoadResponse {
+    let ranks = match (worker.dp_rank(), worker.dp_size()) {
+        (Some(rank), _) => rank..=rank,
+        (None, size) => 0..=size.unwrap_or(1).clamp(1, MAX_RANKS) - 1,
+    };
+    let loads: Vec<SchedulerLoadSnapshot> = ranks
+        .map(|rank| SchedulerLoadSnapshot {
+            dp_rank: i32::try_from(rank).unwrap_or(i32::MAX),
+            num_resident_tokens: Some(0),
+            ..Default::default()
+        })
+        .collect();
+    WorkerLoadResponse {
+        dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+        dp_rank_count_unverified: true,
+        source: LoadReportSource::None,
+        loads,
+        ..Default::default()
+    }
+}
+
 pub(crate) struct LoadState<G> {
     registry: Arc<WorkerRegistry<G>>,
     tx: watch::Sender<Arc<LoadSnapshot>>,
+    gauges: Mutex<EngineGauges>,
     pending_evictions: Mutex<Vec<Arc<dyn Worker>>>,
-    /// Wakes the monitor's debounced eviction flusher.
     eviction_notify: Notify,
-    /// Snapshot publications, so tests can assert eviction batching stays
-    /// bounded.
     publishes: AtomicU64,
 }
 
 impl<G: Generation> LoadState<G> {
     pub(crate) fn new(registry: Arc<WorkerRegistry<G>>) -> Self {
-        let (tx, _rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+        let (tx, _rx) = watch::channel(Arc::new(LoadSnapshot::for_stream(next_stream_id())));
         Self {
             registry,
             tx,
+            gauges: Mutex::new(EngineGauges::default()),
             pending_evictions: Mutex::new(Vec::new()),
             eviction_notify: Notify::new(),
             publishes: AtomicU64::new(0),
@@ -230,229 +857,300 @@ impl<G: Generation> LoadState<G> {
         self.tx.subscribe()
     }
 
-    /// The current snapshot — one `Arc` clone, no lock held afterwards.
     pub(crate) fn snapshot(&self) -> Arc<LoadSnapshot> {
         self.tx.borrow().clone()
     }
 
-    /// Publish one group's polling tick: prune every entry for the group's
-    /// URLs, then insert the fresh reports that pass the incarnation fence.
-    ///
-    /// The fence admits a report only while the registry still holds the
-    /// exact worker (`Arc` identity) that produced it, and holds it Ready. A
-    /// report from a worker that was removed, replaced, or marked unready
-    /// between poll start and publish is dropped; entries that were already
-    /// published stay the eviction path's responsibility, which always runs
-    /// after the registry mutation and therefore after this fence would have
-    /// started failing.
-    ///
-    /// Returns each row the publish took away where no fresh row of the
-    /// same worker stands at the URL behind it, with that worker while it
-    /// lives: a row that went under its successor's, and a row pruned with
-    /// no fresh one. Whether such a row's worker has left is the caller's
-    /// to ask the registry: the read here is by pointer alone.
-    #[must_use = "a returned row's series end only where the caller ends them"]
-    pub(crate) fn publish_group(
-        &self,
-        group_urls: &[String],
-        fresh: Vec<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)>,
-    ) -> Vec<Replaced> {
-        let published_at = Instant::now();
-        let admitted: Vec<(Arc<str>, LoadEntry)> = fresh
-            .into_iter()
-            .filter(|(worker, _)| self.is_current_incarnation(worker))
-            .map(|(worker, load)| {
-                let entry = LoadEntry {
-                    sampled_at: load.sampled_at.unwrap_or(published_at),
-                    load,
-                    source: Arc::downgrade(&worker),
-                };
-                (Arc::<str>::from(worker.url()), entry)
-            })
-            .collect();
+    /// Only the current Ready registration may change a URL's load, checked under the writer lock;
+    /// mirror scored changes to the engine gauges once the watch lock is released. Returns the
+    /// rank rows of exact push replays it left unpublished.
+    pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
+        if outcomes.is_empty() {
+            return 0;
+        }
+        Self::read_baselines(&mut outcomes);
+        let mut gauges = self.gauges.lock();
+        let mut touched = Vec::new();
+        let mut skipped = 0;
+        self.rebuild(|s, changed| skipped = self.apply(s, outcomes, &mut touched, changed));
+        if !touched.is_empty() {
+            // Every writer holds `gauges` across its rebuild: this is the snapshot it published.
+            let mut updates = Vec::new();
+            collect_gauge_updates(&self.snapshot(), touched, &mut updates);
+            gauges.sync(&self.registry, updates);
+        }
+        skipped
+    }
 
-        let mut replaced = Vec::new();
-        let ended = &mut replaced;
-        self.rebuild(move |entries| {
-            let mut changed = false;
-            {
-                // A URL with a fresh row keeps its entry for the insert
-                // below, which reads whose row it replaces. The fresh rows
-                // come in the URLs' order, less the ones that failed, so
-                // one cursor finds a URL's. Where the cursor misses, the
-                // set of the fresh URLs says whether the rows are out of
-                // that order (an engine's ranks are gathered) or the URL
-                // has none.
-                let mut next = 0;
-                let mut out_of_order: Option<FxHashSet<&str>> = None;
-                for url in group_urls {
-                    if admitted
-                        .get(next)
-                        .is_some_and(|(fresh, _)| **fresh == **url)
-                    {
-                        next += 1;
-                        continue;
-                    }
-                    let fresh_urls = out_of_order.get_or_insert_with(|| {
-                        admitted.iter().map(|(fresh, _)| &**fresh).collect()
-                    });
-                    if fresh_urls.contains(url.as_str()) {
-                        continue;
-                    }
-                    if let Some(old) = entries.remove(url.as_str()) {
-                        changed = true;
-                        ended.extend(old.source.upgrade().map(|worker| (worker, old.load)));
-                    }
-                }
+    /// Runs outside the writer lock.
+    fn read_baselines(outcomes: &mut [(Arc<dyn Worker>, LoadOutcome)]) {
+        for (worker, outcome) in outcomes {
+            if let LoadOutcome::Report(report) = outcome {
+                worker.enable_load_timeline();
+                report.local_at_sample =
+                    reconcile_local_at_sample(worker, &report.load, report.sampled_at);
             }
-            for (url, entry) in admitted {
-                match entries.entry(url) {
-                    Entry::Occupied(mut slot) => {
-                        let old = slot.insert(entry);
-                        if !Weak::ptr_eq(&old.source, &slot.get().source) {
-                            ended.extend(old.source.upgrade().map(|worker| (worker, old.load)));
+        }
+    }
+
+    fn apply(
+        &self,
+        snapshot: &mut LoadSnapshot,
+        outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>,
+        touched: &mut Vec<Arc<str>>,
+        changed: &mut ChangedBuilder,
+    ) -> usize {
+        let now = Instant::now();
+        let publication = next_publication();
+        let mut skipped = 0;
+        for (worker, outcome) in outcomes {
+            if !self.is_current_incarnation(&worker) {
+                continue;
+            }
+            let url = worker.url();
+            let sample = match outcome {
+                LoadOutcome::Start => {
+                    if snapshot.update_for(&worker).is_some() {
+                        continue;
+                    }
+                    let idle = Arc::new(idle_load(worker.as_ref()));
+                    Some(Reading::new(idle, now, SampleState::Starting))
+                }
+                LoadOutcome::Report(mut report) => {
+                    let earlier = snapshot
+                        .entries
+                        .get(url)
+                        .filter(|old| old.came_from(&worker))
+                        .and_then(|old| old.sample.as_ref());
+                    if report.replayed
+                        && earlier.is_some_and(|old| same_published_push(old, &report))
+                    {
+                        skipped += report.load.loads.len();
+                        continue;
+                    }
+                    report.measure_decode(worker.as_ref(), &mut snapshot.counts);
+                    worker.record_running_window(&report.load);
+                    if let Some(earlier) = earlier {
+                        report.local_at_sample =
+                            resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
+                    }
+                    Some(report)
+                }
+                LoadOutcome::Empty => {
+                    if matches!(snapshot.update_for(&worker), Some(LoadUpdate::Withdrawn(_))) {
+                        continue;
+                    }
+                    None
+                }
+                LoadOutcome::Failed => {
+                    let Some(old) = snapshot.entries.get(url) else {
+                        continue;
+                    };
+                    if old.came_from(&worker) {
+                        if old
+                            .sample
+                            .as_ref()
+                            .is_some_and(|s| s.retained_state(Some(now)).is_some())
+                        {
+                            let was_scored = old.is_scored();
+                            let key = snapshot.entries.key(url);
+                            if let Some(slot) = snapshot.entries.get_mut(url) {
+                                if slot.sample.as_mut().is_some_and(|s| s.retain(Some(now))) {
+                                    if let Some(key) = key {
+                                        if was_scored && !slot.is_scored() {
+                                            touched.push(Arc::clone(&key));
+                                        }
+                                        changed.record(key);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let was_scored = old.is_scored();
+                        if let Some(key) = snapshot.entries.key(url) {
+                            snapshot.counts.remove(old);
+                            snapshot.entries.remove(url);
+                            if was_scored {
+                                touched.push(Arc::clone(&key));
+                            }
+                            changed.record(key);
                         }
                     }
-                    Entry::Vacant(slot) => {
-                        slot.insert(entry);
-                    }
+                    continue;
                 }
-                changed = true;
+            };
+            let now_scored = sample.as_ref().is_some_and(Reading::scored);
+            let entry = LoadEntry {
+                source: Arc::downgrade(&worker),
+                publication,
+                sample,
+            };
+            let mut was_scored = false;
+            snapshot.entries.upsert(url, entry, |old| {
+                snapshot.counts.remove(old);
+                was_scored = old.is_scored();
+            });
+            if let Some(key) = snapshot.entries.key(url) {
+                if now_scored || was_scored {
+                    touched.push(Arc::clone(&key));
+                }
+                changed.record(key);
             }
-            changed
-        });
-        replaced
+        }
+        skipped
     }
 
-    /// Whether `worker` is the `Ready` worker the registry holds at its URL
-    /// now, by pointer. One test for every place that asks it: the publish
-    /// fence and a tick's series, the pushers a reset keeps, the eviction
-    /// batch, the leave a status event tells, a held report's flush and
-    /// the sentinel's guard.
     pub(crate) fn is_current_incarnation(&self, worker: &Arc<dyn Worker>) -> bool {
-        self.registry
-            .get_by_url(worker.url())
-            .is_some_and(|current| {
-                Arc::ptr_eq(&current, worker) && current.status() == WorkerStatus::Ready
-            })
+        self.registry.is_current_handle(worker) && worker.status() == WorkerStatus::Ready
     }
 
-    /// The row at `worker`'s URL, where it came from another worker that
-    /// is the registry's `Ready` worker now: that worker and its row's
-    /// load. Such a worker is a live writer of the engine series that load
-    /// carries, under its own models: a poll writes them with the row it
-    /// publishes, and a pushed record ahead of its row.
-    pub(crate) fn another_live_workers_row(
-        &self,
-        worker: &Arc<dyn Worker>,
-    ) -> Option<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)> {
-        let (source, load) = self
-            .tx
-            .borrow()
-            .entries
-            .get(worker.url())
-            .and_then(|entry| {
-                let source = entry.source.upgrade()?;
-                Some((source, Arc::clone(&entry.load)))
-            })?;
-        (!Arc::ptr_eq(&source, worker) && self.is_current_incarnation(&source))
-            .then_some((source, load))
-    }
-
-    /// Queue a worker's eviction and wake the flusher. The snapshot changes
-    /// on the next [`Self::apply_pending_evictions`] batch.
     pub(crate) fn enqueue_eviction(&self, worker: Arc<dyn Worker>) {
         self.pending_evictions.lock().push(worker);
         self.eviction_notify.notify_one();
     }
 
-    /// Resolves once at least one eviction has been queued since the last
-    /// [`Self::apply_pending_evictions`].
     pub(crate) async fn eviction_wakeup(&self) {
         self.eviction_notify.notified().await;
     }
 
-    /// Apply every queued eviction in one rebuild. Returns the metrics
-    /// sentinel set: the workers whose own entry was removed, each with
-    /// that entry's load, whose ranks the sentinel covers, and those whose
-    /// URL holds another worker's entry, with none. A same-URL replacement
-    /// that already republished keeps its fresh entry. The entry of the
-    /// worker it replaced went under it, so that worker's series end here
-    /// too, but for the ones the replacement writes (the collector's
-    /// guard). A worker that is the registry's `Ready` worker again is not
-    /// evicted: it left and came back ahead of the batch. Its row stands
-    /// until what it publishes next replaces it, and it is not in the
-    /// sentinel set.
-    pub(crate) fn apply_pending_evictions(&self) -> Vec<Evicted> {
+    /// A same-URL replacement that already published keeps its fresh entry and gauges; a worker
+    /// back in `Ready` ahead of the batch is not evicted.
+    pub(crate) fn apply_pending_evictions(&self) {
         let pending: Vec<Arc<dyn Worker>> = std::mem::take(&mut *self.pending_evictions.lock());
         if pending.is_empty() {
-            return Vec::new();
+            return;
         }
 
-        let mut ended = Vec::new();
-        self.rebuild(|entries| {
-            let mut changed = false;
+        let mut gauges = self.gauges.lock();
+        let mut cleared = Vec::new();
+        self.rebuild(|snapshot, changed| {
             for worker in &pending {
-                // Read under the publishers' lock. A worker that leaves
-                // behind this read queues an eviction of its own.
                 if self.is_current_incarnation(worker) {
                     continue;
                 }
-                let own = entries.get(worker.url()).map(|entry| {
-                    match entry.source.upgrade() {
-                        // The entry belongs to the evicted incarnation.
-                        Some(source) => Arc::ptr_eq(&source, worker),
-                        // The producer is gone entirely; nothing live owns
-                        // this entry.
-                        None => true,
+                let url = worker.url();
+                let Some(entry) = snapshot.entries.get(url) else {
+                    continue;
+                };
+                if !entry.came_from(worker) && entry.source.strong_count() != 0 {
+                    continue;
+                }
+                let was_scored = entry.is_scored();
+                if let Some(key) = snapshot.entries.key(url) {
+                    snapshot.counts.remove(entry);
+                    if snapshot.entries.remove(url) {
+                        if was_scored {
+                            cleared.push(Arc::clone(&key));
+                        }
+                        changed.record(key);
                     }
-                });
-                match own {
-                    Some(true) => {
-                        let row = entries.remove(worker.url()).map(|entry| entry.load);
-                        ended.push((Arc::clone(worker), row));
-                        changed = true;
-                    }
-                    // Another worker's entry stands at the URL: this
-                    // worker's own went under it. The entry stays, and
-                    // the worker joins the sentinel set.
-                    Some(false) => ended.push((Arc::clone(worker), None)),
-                    None => {}
                 }
             }
-            changed
         });
-        ended
+        for url in &cleared {
+            gauges.clear_url(&self.registry, url);
+        }
     }
 
-    /// Drop every published entry and any queued evictions (monitor
-    /// shutdown and lag-recovery rebuilds).
-    pub(crate) fn clear(&self) {
+    /// The registry read can precede a replacement's first publication.
+    /// Use that list only for starts. Check ownership again under the writer lock.
+    pub(super) fn recover(&self, mut starts: Vec<(Arc<dyn Worker>, LoadOutcome)>) {
+        Self::read_baselines(&mut starts);
+        let mut gauges = self.gauges.lock();
+        let mut touched = Vec::new();
+        self.rebuild(|snapshot, changed| {
+            snapshot.entries.retain(|key, entry| {
+                let current = entry
+                    .source
+                    .upgrade()
+                    .is_some_and(|w| self.is_current_incarnation(&w));
+                if current {
+                    let was_scored = entry.is_scored();
+                    if entry.sample.as_mut().is_some_and(|s| s.retain(None)) {
+                        if was_scored && !entry.is_scored() {
+                            touched.push(Arc::clone(key));
+                        }
+                        changed.record(Arc::clone(key));
+                    }
+                } else {
+                    snapshot.counts.remove(entry);
+                    if entry.is_scored() {
+                        touched.push(Arc::clone(key));
+                    }
+                    changed.record(Arc::clone(key));
+                }
+                current
+            });
+            self.apply(snapshot, starts, &mut touched, changed);
+        });
+        if !touched.is_empty() {
+            let mut updates = Vec::new();
+            collect_gauge_updates(&self.snapshot(), touched, &mut updates);
+            gauges.sync(&self.registry, updates);
+        }
+    }
+
+    pub(super) fn clear(&self) {
         self.pending_evictions.lock().clear();
-        self.rebuild(|entries| {
-            let changed = !entries.is_empty();
-            entries.clear();
-            changed
+        let mut gauges = self.gauges.lock();
+        self.rebuild(|snapshot, changed| {
+            if !snapshot.entries.is_empty() {
+                snapshot.entries = PersistentMap::default();
+                snapshot.counts = DecodeCounts::default();
+                changed.record_all();
+            }
+        });
+        gauges.clear_all(&self.registry);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdate_sample_for_test(&self, url: &str, by: std::time::Duration) {
+        self.rebuild(|snapshot, changed| {
+            let Some(key) = snapshot.entries.key(url) else {
+                return;
+            };
+            let Some(sample) = snapshot
+                .entries
+                .get_mut(url)
+                .and_then(|entry| entry.sample.as_mut())
+            else {
+                return;
+            };
+            sample.sampled_at -= by;
+            changed.record(key);
         });
     }
 
-    /// Snapshot publications so far. Test observability for the batching
-    /// guarantees.
     #[cfg(test)]
     pub(crate) fn publish_count(&self) -> u64 {
         self.publishes.load(Ordering::Relaxed)
     }
 
-    /// Copy-on-write rebuild: clone the entry map shallowly (pointer bumps),
-    /// let `mutate` edit it, and publish a fresh `Arc` only when something
-    /// changed. Publishers serialize on the watch channel's internal lock;
-    /// readers holding older `Arc`s are unaffected.
-    fn rebuild(&self, mutate: impl FnOnce(&mut HashMap<Arc<str>, LoadEntry>) -> bool) {
+    /// Publishers serialize on the watch channel's internal lock; a snapshot no reader holds is
+    /// edited in place, one a reader holds copies only the changed paths.
+    fn rebuild(&self, mutate: impl FnOnce(&mut LoadSnapshot, &mut ChangedBuilder)) {
         self.tx.send_if_modified(|snapshot| {
-            let mut entries = snapshot.entries.clone();
-            let changed = mutate(&mut entries);
+            let mut builder = ChangedBuilder::Empty;
+            let changed = if let Some(alone) = Arc::get_mut(snapshot) {
+                mutate(alone, &mut builder);
+                if builder.is_empty() {
+                    false
+                } else {
+                    alone.record_change(builder.finish());
+                    true
+                }
+            } else {
+                let mut next = (**snapshot).clone();
+                mutate(&mut next, &mut builder);
+                if builder.is_empty() {
+                    false
+                } else {
+                    next.record_change(builder.finish());
+                    *snapshot = Arc::new(next);
+                    true
+                }
+            };
             if changed {
-                *snapshot = Arc::new(LoadSnapshot { entries });
                 self.publishes.fetch_add(1, Ordering::Relaxed);
             }
             changed
@@ -460,28 +1158,154 @@ impl<G: Generation> LoadState<G> {
     }
 }
 
+fn collect_gauge_updates(
+    snapshot: &LoadSnapshot,
+    mut touched: Vec<Arc<str>>,
+    out: &mut Vec<GaugeUpdate>,
+) {
+    if touched.len() > 1 {
+        touched.sort_unstable();
+        touched.dedup();
+    }
+    out.reserve(touched.len());
+    for url in touched {
+        let next = snapshot.entries.get(&url).and_then(|entry| {
+            let sample = entry.sample.as_ref().filter(|s| s.scored())?;
+            let worker = entry.source.upgrade()?;
+            Some((worker, Arc::clone(&sample.load)))
+        });
+        out.push((url, next));
+    }
+}
+
+/// Whether a replayed push repeats the live report: rows pair one-to-one by
+/// `dp_rank` in any order, so a rank listed twice on file never matches.
+fn same_published_push(old: &Reading, new: &Reading) -> bool {
+    let (ol, nl) = (&old.load, &new.load);
+    old.state == SampleState::Live
+        && new.state == SampleState::Live
+        && old.sampled_at == new.sampled_at
+        && ol.source == nl.source
+        && ol.dp_rank_count == nl.dp_rank_count
+        && ol.dp_rank_count_unverified == nl.dp_rank_count_unverified
+        && ol.loads.len() == nl.loads.len()
+        && ol.loads.iter().enumerate().all(|(i, o)| {
+            ol.loads[..i].iter().all(|p| p.dp_rank != o.dp_rank)
+                && nl.loads.iter().any(|n| {
+                    n.dp_rank == o.dp_rank
+                        && o.sampled_at == n.sampled_at
+                        && o.verdict_excluded == n.verdict_excluded
+                        && o.is_placeholder == n.is_placeholder
+                        && o.num_running_reqs == n.num_running_reqs
+                        && o.num_waiting_reqs == n.num_waiting_reqs
+                        && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens
+                })
+        })
+}
+
+fn row_is_busy(row: &SchedulerLoadSnapshot) -> bool {
+    !row.verdict_excluded
+        && (row.num_running_reqs > 0
+            || row.num_waiting_reqs > 0
+            || row.num_waiting_uncached_tokens > 0)
+}
+
+fn reconcile_local_at_sample(
+    worker: &Arc<dyn Worker>,
+    load: &WorkerLoadResponse,
+    sampled_at: Instant,
+) -> Option<usize> {
+    let mut busy_window: Option<(Instant, Instant)> = None;
+    let mut all_busy_zero = true;
+    if load.ranks_are_dp_ranks() {
+        for row in load.loads.iter().filter(|r| row_is_busy(r)) {
+            let at = row.sampled_at.unwrap_or(sampled_at);
+            busy_window = Some(match busy_window {
+                Some((lo, hi)) => (lo.min(at), hi.max(at)),
+                None => (at, at),
+            });
+            if all_busy_zero && worker.load_at_window(at, at) != Some(0) {
+                all_busy_zero = false;
+            }
+        }
+    }
+    let (start, end) = busy_window.unwrap_or((sampled_at, sampled_at));
+    worker
+        .load_at_window(start, end)
+        .or_else(|| (busy_window.is_some() && all_busy_zero).then_some(0))
+}
+
+fn resolve_local_at_sample(
+    old: &Reading,
+    new: &WorkerLoadResponse,
+    fresh: Option<usize>,
+) -> Option<usize> {
+    if old.load.loads.is_empty()
+        || new.loads.is_empty()
+        || !new.ranks_are_dp_ranks()
+        || !old.load.ranks_are_dp_ranks()
+    {
+        return fresh;
+    }
+    if old
+        .load
+        .loads
+        .iter()
+        .any(|or| row_is_busy(or) && !new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank))
+    {
+        return fresh;
+    }
+    let mut kept_older = false;
+    for nr in &new.loads {
+        match old.load.loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
+            Some(or)
+                if nr.sampled_at.is_some()
+                    && nr.sampled_at == or.sampled_at
+                    && nr.verdict_excluded == or.verdict_excluded =>
+            {
+                kept_older = true;
+            }
+            Some(or) if row_is_busy(nr) || row_is_busy(or) => return fresh,
+            None if row_is_busy(nr) => return fresh,
+            _ => {}
+        }
+    }
+    if kept_older {
+        old.local_at_sample
+    } else {
+        fresh
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
 
-    use super::*;
-    use crate::{
-        test_support::{ready_worker, Members, WorkerRegistry},
-        worker::SchedulerLoadSnapshot,
+    use tokio::time;
+
+    use super::{
+        LoadOutcome::{Empty, Failed, Start},
+        *,
+    };
+    use crate::test_support::{
+        no_health_check, ready_worker, render_with_recorder, BasicWorkerBuilder, Members,
+        WorkerRegistry,
     };
 
-    /// The load state over the gateway's registry.
     type LoadState = super::LoadState<Members>;
 
-    /// A load report distinguishable by its waiting-token count.
-    fn load(waiting: i32) -> Arc<WorkerLoadResponse> {
-        Arc::new(WorkerLoadResponse {
+    fn start_idle(state: &LoadState, worker: &Arc<dyn Worker>) {
+        state.publish(vec![(Arc::clone(worker), Start)]);
+    }
+
+    fn load(waiting: i32) -> LoadOutcome {
+        LoadOutcome::report(Arc::new(WorkerLoadResponse {
             loads: vec![SchedulerLoadSnapshot {
                 num_waiting_uncached_tokens: waiting,
                 ..Default::default()
             }],
             ..Default::default()
-        })
+        }))
     }
 
     fn waiting_of(snapshot: &LoadSnapshot, url: &str) -> Option<i64> {
@@ -494,21 +1318,520 @@ mod tests {
         (registry, state)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn failed_polls_use_the_activity_recorded_at_ingestion() {
+        let at = time::Instant::now().into_std();
+        for (running, waiting, busy) in [(1, 0, true), (0, 1, true), (0, 0, false)] {
+            let mut load = WorkerLoadResponse::default();
+            load.loads.resize(512, SchedulerLoadSnapshot::default());
+            let last = load.loads.last_mut().expect("last downstream worker");
+            last.num_running_reqs = running;
+            last.num_waiting_reqs = waiting;
+            let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
+            sample.load = Arc::default();
+            assert!(sample.retain(Some(at)));
+            assert_eq!(sample.scored(), busy);
+            assert!(!sample.retain(Some(at)));
+            assert_eq!(sample.scored(), busy);
+            assert_eq!(sample.retain(Some(at + KEPT_REPORT_LIFE)), busy);
+            assert!(!sample.scored());
+        }
+    }
+
+    #[test]
+    fn a_failed_poll_keeps_idle_and_kv_samples_for_their_worker() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        for usage in [0.0, 0.8] {
+            let mut report = one_rank_load_reqs_only(0, usage, 0.0);
+            report.loads[0].num_running_reqs = 0;
+            let sample = LoadOutcome::report(Arc::new(report));
+            state.publish(vec![(Arc::clone(&worker), sample)]);
+            let fresh = state.snapshot();
+            let at = fresh.report_for(&worker).expect("published").1;
+            let replacement = ready_worker(worker.url(), "m");
+            assert!(fresh.report_for(&replacement).is_none());
+            for _ in 0..2 {
+                state.publish(vec![(Arc::clone(&worker), Failed)]);
+                let snapshot = state.snapshot();
+                assert!(snapshot.report_or_kept(worker.url()).is_none());
+                let (report, time) = snapshot.report_for(&worker).expect("same worker");
+                assert_eq!((report.loads[0].token_usage, time), (usage, at));
+                assert!(snapshot.report_for(&replacement).is_none());
+            }
+            state.publish(vec![(Arc::clone(&worker), Empty)]);
+            assert!(state.snapshot().report_for(&worker).is_none());
+        }
+    }
+
+    #[test]
+    fn scored_for_preserves_publication_and_decode_slot_across_retained_failures() {
+        let (registry, state) = setup();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://d1:8080")
+                .worker_type(WorkerType::Decode)
+                .model(crate::model_card::ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("registered");
+
+        // Starting and withdrawn entries are not eligible for scoring.
+        start_idle(&state, &worker);
+        assert!(state.snapshot().scored_for(worker.as_ref()).is_none());
+
+        let report = |running, active| {
+            let mut load = one_rank_load_reqs_only(0, 0.5, 10.0);
+            load.loads[0].num_running_reqs = running;
+            load.loads[0].active_token_usage = active;
+            load.loads[0].max_total_num_tokens = 128_000;
+            LoadOutcome::report(Arc::new(load))
+        };
+        let read = |snapshot: &LoadSnapshot| {
+            let (sample, slot) = snapshot.scored_for(worker.as_ref())?;
+            assert!(!sample.starting);
+            Some((sample.publication, sample.sampled_at, slot))
+        };
+
+        state.publish(vec![(Arc::clone(&worker), report(1, Some(0.5)))]);
+        let live = read(&state.snapshot()).expect("live decode report");
+        assert!(live.2.is_some(), "measured decode carries a slot");
+
+        // A failed fetch retains a busy report under the same publication and slot.
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let kept = state.snapshot();
+        assert!(kept.report(worker.url()).is_none(), "no live report");
+        assert_eq!(read(&kept), Some(live));
+        let replacement = ready_worker(worker.url(), "m");
+        assert!(kept.scored_for(replacement.as_ref()).is_none());
+
+        // A new idle report advances publication; a failed fetch drops it from scoring.
+        state.publish(vec![(Arc::clone(&worker), report(0, None))]);
+        let idle = read(&state.snapshot()).expect("live idle report");
+        assert!(idle.0 > live.0, "fresh report advances publication");
+        assert_eq!(idle.2, None);
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert_eq!(read(&state.snapshot()), None);
+
+        // An empty answer withdraws the entry from scoring.
+        state.publish(vec![(Arc::clone(&worker), report(1, None))]);
+        assert!(read(&state.snapshot()).is_some());
+        state.publish(vec![(Arc::clone(&worker), Empty)]);
+        assert_eq!(read(&state.snapshot()), None);
+    }
+
+    #[test]
+    fn replayed_outcome_skips_exact_live_duplicate_and_publishes_any_change() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let at = Instant::now();
+        let make = |running, waiting, ranks, unverified| {
+            let mut load = one_rank_load_reqs_only(waiting, 0.2, 10.0);
+            load.source = LoadReportSource::Events;
+            load.dp_rank_count = ranks;
+            load.dp_rank_count_unverified = unverified;
+            load.sampled_at = Some(at);
+            load.loads[0].sampled_at = Some(at);
+            load.loads[0].num_running_reqs = running;
+            Arc::new(load)
+        };
+        let pub_of =
+            |s: &LoadSnapshot| s.scored_for(worker.as_ref()).expect("scored").0.publication;
+
+        let base = make(2, 1, 1, false);
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::clone(&base)),
+        )]);
+        let p1 = pub_of(&state.snapshot());
+        let count1 = state.publish_count();
+
+        // Exact replay leaves publication and snapshot publish_count unchanged.
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::clone(&base)).replayed(),
+        )]);
+        assert_eq!(pub_of(&state.snapshot()), p1);
+        assert_eq!(state.publish_count(), count1);
+
+        // Each case starts from `base` so only its own field differs.
+        for (changed, expected_unverified, expected_waiting) in [
+            (LoadOutcome::report(make(2, 1, 1, true)).replayed(), true, 1),
+            (
+                LoadOutcome::report(make(2, 2, 1, false)).replayed(),
+                false,
+                2,
+            ),
+            (
+                LoadOutcome::report(Arc::clone(&base)).replayed().retired(),
+                false,
+                1,
+            ),
+        ] {
+            state.publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::report(Arc::clone(&base)),
+            )]);
+            let before = pub_of(&state.snapshot());
+            state.publish(vec![(Arc::clone(&worker), changed)]);
+            let snap = state.snapshot();
+            let (sample, _) = snap.scored_for(worker.as_ref()).expect("scored");
+            assert!(sample.publication > before);
+            assert_eq!(sample.load.dp_rank_count_unverified, expected_unverified);
+            assert_eq!(sample.load.loads[0].num_waiting_reqs, expected_waiting);
+        }
+    }
+
+    #[test]
+    fn a_failed_poll_does_not_keep_an_excluded_busy_rank_for_scoring() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let withdrawn = SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_reqs: 8,
+            verdict_excluded: true,
+            ..Default::default()
+        };
+        let idle = SchedulerLoadSnapshot {
+            dp_rank: 1,
+            ..Default::default()
+        };
+        let report = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![withdrawn, idle],
+            ..Default::default()
+        };
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(report)),
+        )]);
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let snapshot = state.snapshot();
+        assert!(snapshot.report_or_kept(worker.url()).is_none());
+        assert!(snapshot.report_for(&worker).is_some());
+    }
+
+    fn starts_idle(sample: &LoadSample<'_>) -> bool {
+        let load = sample.load;
+        sample.starting
+            && load.lists_every_rank()
+            && load.total_running_reqs() == 0
+            && load.total_waiting_reqs() == 0
+            && load.total_waiting_uncached_tokens() == 0
+            && load.total_resident_tokens() == Some(0)
+            && load.loads.iter().all(|rank| rank.token_usage == 0.0)
+    }
+
+    #[test]
+    fn a_starting_record_stands_until_its_engine_answers_or_it_leaves() {
+        #[derive(Debug)]
+        enum Then {
+            Poll(LoadOutcome),
+            StartsAgain,
+            Leaves,
+        }
+        let url = "http://w1:8080";
+        for (history, had_report) in [
+            (vec![], false),
+            (vec![Start], false),
+            (vec![load(7)], true),
+            (vec![load(7), Failed], true),
+            (
+                vec![
+                    LoadOutcome::report(Arc::new(one_rank_load(7, 0.0, 0.0))),
+                    Failed,
+                ],
+                true,
+            ),
+            (vec![Empty], false),
+        ] {
+            for (then, waiting) in [
+                (Then::Poll(Failed), Some(0)),
+                (Then::StartsAgain, Some(0)),
+                (Then::Poll(load(3)), Some(3)),
+                (Then::Poll(Empty), None),
+                (Then::Leaves, None),
+            ] {
+                let case = format!("{then:?}, predecessor: {history:?}");
+                let (registry, state) = setup();
+                let (old, worker) = (ready_worker(url, "m"), ready_worker(url, "m"));
+                let rendered = render_with_recorder(|| {
+                    if history.is_empty() {
+                        registry.register(Arc::clone(&worker)).expect("registered");
+                    } else {
+                        let id = registry.register(Arc::clone(&old)).expect("registered");
+                        for outcome in &history {
+                            state.publish(vec![(Arc::clone(&old), outcome.clone())]);
+                        }
+                        assert!(state.snapshot().update_for(&old).is_some(), "{case}");
+                        assert!(registry.replace(&id, Arc::clone(&worker)));
+                        state.enqueue_eviction(Arc::clone(&old));
+                    }
+                    state.publish(vec![(Arc::clone(&worker), Start)]);
+                });
+                let joined = state.snapshot();
+                let start = joined.sample_for(&worker).expect(&case);
+                assert!(starts_idle(&start), "{case}");
+                assert!(joined.report_or_kept_for(&worker).is_none(), "{case}");
+                assert!(joined.report(url).is_none(), "{case}");
+                assert!(joined.report_or_kept(url).is_none(), "{case}");
+                assert!(joined.update_for(&old).is_none(), "{case}");
+                let line = rendered
+                    .lines()
+                    .find(|l| l.starts_with("smg_engine_running_requests{") && l.contains(url));
+                if had_report {
+                    assert!(
+                        line.is_some_and(|l| l.ends_with(" -1")),
+                        "{case}:\n{rendered}"
+                    );
+                } else {
+                    assert!(line.is_none(), "{case}:\n{rendered}");
+                }
+
+                let leaves = matches!(then, Then::Leaves);
+                match then {
+                    Then::StartsAgain => start_idle(&state, &worker),
+                    Then::Leaves => {
+                        worker.set_status(WorkerStatus::NotReady);
+                        state.enqueue_eviction(Arc::clone(&worker));
+                    }
+                    Then::Poll(outcome) => {
+                        state.publish(vec![(Arc::clone(&worker), outcome)]);
+                    }
+                }
+                state.apply_pending_evictions();
+                let after = state.snapshot();
+                let sample = after.sample_for(&worker);
+                let stated = sample.map(|sample| sample.load.total_waiting_uncached_tokens());
+                assert_eq!(stated, waiting, "{case}");
+                if let Some(kept) = sample.filter(|_| waiting == Some(0)) {
+                    let at = |sample: LoadSample<'_>| (sample.sampled_at, sample.publication);
+                    assert!(starts_idle(&kept) && at(kept) == at(start), "{case}");
+                }
+                assert!(after.sample_for(&old).is_none(), "{case}");
+                assert_eq!(after.get(url).is_some(), waiting == Some(3), "{case}");
+                if leaves {
+                    start_idle(&state, &worker);
+                    assert!(state.snapshot().sample_for(&worker).is_none(), "not Ready");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_poll_cannot_change_its_successors_sample() {
+        for polls in [vec![], vec![load(3)], vec![load(3), Failed], vec![Empty]] {
+            for late in [Failed, Empty, load(8)] {
+                let (registry, state) = setup();
+                let old = ready_worker("http://w1:8080", "m");
+                let id = registry.register(Arc::clone(&old)).expect("registered");
+                state.publish(vec![(Arc::clone(&old), load(7))]);
+                let next = ready_worker(old.url(), "m");
+                assert!(registry.replace(&id, Arc::clone(&next)));
+                state.enqueue_eviction(Arc::clone(&old));
+                start_idle(&state, &next);
+                for poll in &polls {
+                    state.publish(vec![(Arc::clone(&next), poll.clone())]);
+                }
+                let before = state.snapshot();
+                let original = before.update_for(&next).expect("successor's publication");
+                state.publish(vec![(Arc::clone(&old), late)]);
+                assert!(
+                    Arc::ptr_eq(&state.snapshot(), &before),
+                    "late poll after {polls:?}"
+                );
+                state.apply_pending_evictions();
+                let after = state.snapshot();
+                let kept = after
+                    .update_for(&next)
+                    .expect("successor survives eviction");
+                assert_eq!(kept.publication(), original.publication());
+            }
+        }
+    }
+
+    #[test]
+    fn a_rebuild_keeps_publications_made_after_the_registry_read() {
+        for polls in [vec![load(7)], vec![load(7), Failed], vec![Empty], vec![]] {
+            let (registry, state) = setup();
+            let old = ready_worker("http://w1:8080", "m");
+            let id = registry.register(Arc::clone(&old)).expect("registered");
+            state.publish(vec![(Arc::clone(&old), load(2))]);
+            let ready = registry.get_all();
+            let next = ready_worker(old.url(), "m");
+            assert!(registry.replace(&id, Arc::clone(&next)));
+            start_idle(&state, &next);
+            for poll in &polls {
+                state.publish(vec![(Arc::clone(&next), poll.clone())]);
+            }
+            let before = state.snapshot();
+            let last = before.update_for(&next).expect("successor's publication");
+            state.recover(ready.into_iter().map(|w| (w, Start)).collect());
+            start_idle(&state, &next);
+            let after = state.snapshot();
+            let kept = after.update_for(&next).expect("still registered");
+            assert_eq!(
+                kept.sample()
+                    .map(|s| (s.sampled_at, s.load.total_waiting_uncached_tokens())),
+                last.sample()
+                    .map(|s| (s.sampled_at, s.load.total_waiting_uncached_tokens())),
+                "{polls:?}"
+            );
+            assert_eq!(kept.publication(), last.publication(), "{polls:?}");
+            assert!(after.update_for(&old).is_none());
+            assert!(after.report_or_kept(next.url()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_repeat_join_or_rebuild_preserves_the_last_poll_outcome() {
+        for (polls, expected) in [
+            (vec![], Some((true, 0))),
+            (vec![Failed], Some((true, 0))),
+            (vec![load(0)], Some((false, 0))),
+            (vec![load(3)], Some((false, 3))),
+            (vec![load(3), Failed], Some((false, 3))),
+            (vec![Empty], None),
+            (vec![Empty, Failed], None),
+            (vec![Empty, Empty], None),
+            (vec![load(3), Empty, Failed], None),
+            (vec![load(3), Failed, Empty], None),
+            (vec![Empty, load(5)], Some((false, 5))),
+        ] {
+            let (registry, state) = setup();
+            let worker = ready_worker("http://w1:8080", "m");
+            registry.register(Arc::clone(&worker)).expect("registered");
+            start_idle(&state, &worker);
+            for poll in &polls {
+                state.publish(vec![(Arc::clone(&worker), poll.clone())]);
+            }
+            let read = || {
+                let snapshot = state.snapshot();
+                let update = snapshot.update_for(&worker).expect("last publication");
+                let sample = update.sample().map(|s| {
+                    let waiting = s.load.total_waiting_uncached_tokens();
+                    ((s.starting, waiting), s.sampled_at)
+                });
+                (update.publication(), sample)
+            };
+            let before = read();
+            assert_eq!(before.1.map(|s| s.0), expected, "{polls:?}");
+            start_idle(&state, &worker);
+            assert_eq!(read(), before, "repeat join after {polls:?}");
+            state.recover(vec![(Arc::clone(&worker), Start)]);
+            assert_eq!(read(), before, "rebuild after {polls:?}");
+            let other = ready_worker(worker.url(), "m");
+            assert!(state.snapshot().update_for(&other).is_none(), "{polls:?}");
+        }
+    }
+
+    #[test]
+    fn a_starting_record_lists_the_ranks_a_report_of_its_worker_can() {
+        let bound: Vec<i32> = (0..).take(MAX_RANKS).collect();
+        for (pinned, width, ranks) in [
+            (None, MAX_RANKS + 1000, bound),
+            (Some(2), 4, vec![2]),
+            (None, 4, (0..4).collect()),
+            (None, 1, vec![0]),
+        ] {
+            let (registry, state) = setup();
+            let builder =
+                BasicWorkerBuilder::new("http://dp:8080").health_config(no_health_check());
+            let builder = match pinned {
+                Some(rank) => builder.dp_config(rank, width),
+                None => builder.zmq_engine_group(width),
+            };
+            let worker: Arc<dyn Worker> = Arc::new(builder.build());
+            worker.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&worker)).expect("registered");
+            start_idle(&state, &worker);
+            let snapshot = state.snapshot();
+            let start = snapshot.sample_for(&worker).expect("a starting record");
+            let listed: Vec<i32> = start.load.loads.iter().map(|rank| rank.dp_rank).collect();
+            assert_eq!(listed, ranks, "{pinned:?} of {width}");
+            assert!(starts_idle(&start), "{pinned:?} of {width}");
+        }
+    }
+
+    #[test]
+    fn decode_slots_survive_reuse_in_a_newer_snapshot() {
+        let (registry, state) = setup();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://decode:1")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let publish = |usage| {
+            let mut load = one_rank_load(0, usage, 0.0);
+            load.loads[0].max_total_num_tokens = 128_000;
+            state.publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::report(Arc::new(load)),
+            )]);
+            let snapshot = state.snapshot();
+            let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
+            (snapshot, slot.unwrap())
+        };
+        state.publish(vec![(Arc::clone(&worker), load(1))]);
+        assert!(!state.snapshot().all_decodes_measured());
+        let (old, before) = publish(0.75);
+        assert!(old.all_decodes_measured());
+        let unknown = LoadSnapshot::from_loads_for_test(vec![(
+            "http://unknown".into(),
+            one_rank_load(0, 0.5, 0.0),
+        )]);
+        assert!(!unknown.all_decodes_measured());
+        state.publish(vec![(Arc::clone(&worker), Empty)]);
+        let (new, after) = publish(0.25);
+        assert_eq!(before, after);
+        assert_eq!(before.get(), 1);
+        assert_eq!(old.decode_pages()[0][0], 96_000);
+        assert_eq!(new.decode_pages()[0][0], 32_000);
+        let other = ready_worker(worker.url(), "m");
+        assert!(old.decode_report(other.as_ref()).is_none());
+        state.clear();
+        assert!(state.snapshot().decode_pages().is_empty());
+        assert_eq!(new.decode_pages()[0][0], 32_000);
+    }
+
     #[test]
     fn readers_scan_an_old_snapshot_while_a_new_one_publishes() {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
 
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        state.publish(vec![(Arc::clone(&worker), load(1))]);
         let held = state.snapshot();
 
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(2))]);
+        state.publish(vec![(Arc::clone(&worker), load(2))]);
 
-        // The held snapshot is immutable and stays scannable as-is...
         assert_eq!(waiting_of(&held, "http://w1:8080"), Some(1));
-        // ...while a fresh grab observes the newer publication.
         assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(2));
+    }
+
+    #[test]
+    fn a_publication_no_reader_holds_edits_the_snapshot_in_place() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        state.publish(vec![(Arc::clone(&worker), load(1))]);
+        let mut rx = state.subscribe();
+        rx.borrow_and_update();
+        let published = Arc::as_ptr(&state.snapshot());
+
+        state.publish(vec![(Arc::clone(&worker), load(2))]);
+
+        assert_eq!(Arc::as_ptr(&state.snapshot()), published);
+        assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(2));
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(state.publish_count(), 2);
     }
 
     #[test]
@@ -527,11 +1850,9 @@ mod tests {
                 let state = Arc::clone(&state);
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
-                    let group_urls = vec![worker.url().to_string()];
                     barrier.wait();
                     for round in 0..100 {
-                        let _ = state
-                            .publish_group(&group_urls, vec![(Arc::clone(&worker), load(round))]);
+                        state.publish(vec![(Arc::clone(&worker), load(round))]);
                     }
                 })
             })
@@ -540,7 +1861,6 @@ mod tests {
             thread.join().unwrap();
         }
 
-        // Neither group's stream of publications lost the other's entry.
         let snapshot = state.snapshot();
         assert_eq!(waiting_of(&snapshot, "http://w1:8080"), Some(99));
         assert_eq!(waiting_of(&snapshot, "http://w2:8080"), Some(99));
@@ -551,16 +1871,18 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        let rendered = render_with_recorder(|| {
+            state.publish(vec![(Arc::clone(&worker), load(1))]);
 
-        worker.set_status(WorkerStatus::NotReady);
-        state.enqueue_eviction(Arc::clone(&worker));
-        let removed = state.apply_pending_evictions();
+            worker.set_status(WorkerStatus::NotReady);
+            state.enqueue_eviction(Arc::clone(&worker));
+            state.apply_pending_evictions();
+        });
 
-        assert_eq!(removed.len(), 1);
-        assert!(Arc::ptr_eq(&removed[0].0, &worker));
-        assert!(removed[0].1.is_some(), "with the row the batch removed");
         assert!(state.snapshot().is_empty());
+        assert!(rendered
+            .lines()
+            .any(|l| l.starts_with("smg_engine_running_requests{") && l.ends_with(" -1")));
     }
 
     #[test]
@@ -568,18 +1890,14 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         let id = registry.register(Arc::clone(&worker)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        state.publish(vec![(Arc::clone(&worker), load(1))]);
 
         registry.remove(&id);
         state.enqueue_eviction(Arc::clone(&worker));
         state.apply_pending_evictions();
         assert!(state.snapshot().is_empty());
 
-        // An in-flight poll that started before the removal lands late: the
-        // incarnation fence drops it instead of re-inserting the dead worker
-        // (which the pre-snapshot code did, permanently — the group's next
-        // tick no longer listed the URL to prune).
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(2))]);
+        state.publish(vec![(Arc::clone(&worker), load(2))]);
         assert!(state.snapshot().is_empty());
     }
 
@@ -590,7 +1908,7 @@ mod tests {
         registry.register(Arc::clone(&worker)).unwrap();
 
         worker.set_status(WorkerStatus::NotReady);
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        state.publish(vec![(Arc::clone(&worker), load(1))]);
 
         assert!(state.snapshot().is_empty());
     }
@@ -600,34 +1918,99 @@ mod tests {
         let (registry, state) = setup();
         let old = ready_worker("http://w1:8080", "m");
         let old_id = registry.register(Arc::clone(&old)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&old), load(1))]);
+        state.publish(vec![(Arc::clone(&old), load(1))]);
+        let before = state.snapshot();
 
-        // Replace: same URL, new incarnation.
         registry.remove(&old_id);
         let new = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&new)).unwrap();
 
-        // The old incarnation's eviction flushes and its entry vanishes —
-        // the replacement starts with no inherited load...
         state.enqueue_eviction(Arc::clone(&old));
         state.apply_pending_evictions();
         assert!(state.snapshot().is_empty());
 
-        // ...and once the replacement has republished, a LATE flush of the
-        // old incarnation's eviction must not tear down the fresh entry.
-        let _ = state.publish_group(&[], vec![(Arc::clone(&new), load(2))]);
+        state.publish(vec![(Arc::clone(&new), load(2))]);
         state.enqueue_eviction(Arc::clone(&old));
-        let ended = state.apply_pending_evictions();
-        assert!(
-            ended.len() == 1 && Arc::ptr_eq(&ended[0].0, &old) && ended[0].1.is_none(),
-            "the old worker's entry went under the replacement's: its series end"
-        );
-        assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(2));
+        state.apply_pending_evictions();
+        let after = state.snapshot();
+        assert_eq!(waiting_of(&after, "http://w1:8080"), Some(2));
+        for (snapshot, source, other) in [(before, &old, &new), (after, &new, &old)] {
+            let expected = snapshot.report_or_kept(source.url()).map(|(_, at)| at);
+            assert!(expected.is_some());
+            let report: &WorkerLoadResponse = snapshot
+                .report_or_kept_for(source)
+                .expect("source worker keeps its report");
+            assert_eq!(report.loads.len(), 1);
+            assert!(snapshot.report_or_kept_for(other).is_none());
+            assert_eq!(
+                snapshot.report_or_kept_for_worker(source).map(|(_, at)| at),
+                expected
+            );
+            assert!(snapshot.report_or_kept_for_worker(other).is_none());
+            assert_eq!(
+                snapshot.sample_for(source).map(|sample| sample.sampled_at),
+                expected
+            );
+            assert!(snapshot.sample_for(other).is_none());
+        }
     }
 
-    /// A group publish checks the incarnation by identity, not by URL: a
-    /// late poll of a worker that was replaced under its own URL publishes
-    /// nothing, and the replacement's poll publishes its own.
+    fn windows(windows: &[i32], ranks: i32) -> LoadOutcome {
+        LoadOutcome::report(Arc::new(WorkerLoadResponse {
+            dp_rank_count: ranks,
+            loads: (0..)
+                .zip(windows)
+                .map(|(dp_rank, &max_running_requests)| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_running_requests,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn a_worker_with_no_window_label_answers_the_window_its_record_states() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        state.publish(vec![(Arc::clone(&worker), windows(&[4, 4], 2))]);
+        assert_eq!(worker.max_running_requests(), Some(8));
+    }
+
+    #[test]
+    fn a_window_label_stands_over_the_window_a_record_states() {
+        let (registry, state) = setup();
+        let worker = BasicWorkerBuilder::new("http://w1:8080")
+            .labels(HashMap::from([(
+                "max_num_seqs".to_string(),
+                "16".to_string(),
+            )]))
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        let worker: Arc<dyn Worker> = Arc::new(worker);
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        state.publish(vec![(Arc::clone(&worker), windows(&[2, 2], 2))]);
+        assert_eq!(worker.max_running_requests(), Some(16));
+    }
+
+    #[test]
+    fn a_replacement_at_the_same_url_does_not_answer_its_predecessors_window() {
+        let (registry, state) = setup();
+        let old = ready_worker("http://w1:8080", "m");
+        let old_id = registry.register(Arc::clone(&old)).unwrap();
+        state.publish(vec![(Arc::clone(&old), windows(&[4, 4], 2))]);
+
+        let new: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&old).build());
+        assert!(registry.replace(&old_id, Arc::clone(&new)));
+        assert_eq!(old.max_running_requests(), Some(8));
+        assert_eq!(new.max_running_requests(), None);
+    }
+
     #[test]
     fn a_late_poll_of_a_replaced_worker_is_fenced_by_its_identity() {
         let (registry, state) = setup();
@@ -637,63 +2020,46 @@ mod tests {
         let new = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&new)).unwrap();
 
-        let _ = state.publish_group(&[], vec![(Arc::clone(&old), load(1))]);
+        state.publish(vec![(Arc::clone(&old), load(1))]);
         assert!(state.snapshot().is_empty(), "the old worker's poll is late");
 
-        let _ = state.publish_group(&[], vec![(Arc::clone(&new), load(2))]);
+        state.publish(vec![(Arc::clone(&new), load(2))]);
         assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(2));
     }
 
-    /// A publish hands back the row it took from a worker whose fresh row
-    /// does not stand at the URL behind it: one a successor's row replaced,
-    /// by a publish that prunes or by one that prunes nothing, and one
-    /// pruned with no fresh row. A worker's own row, refreshed, is not
-    /// handed back.
     #[test]
-    fn a_publish_hands_back_the_rows_it_took_from_other_workers() {
+    fn a_publish_updates_and_clears_engine_series_across_replacements_and_withdrawal() {
         let (registry, state) = setup();
-        let urls = ["http://w1:8080".to_string()];
         let old = ready_worker("http://w1:8080", "m");
         let old_id = registry.register(Arc::clone(&old)).unwrap();
-        assert!(state
-            .publish_group(&urls, vec![(Arc::clone(&old), load(1))])
-            .is_empty());
-        assert!(
-            state
-                .publish_group(&urls, vec![(Arc::clone(&old), load(2))])
-                .is_empty(),
-            "its own row, refreshed"
-        );
-
-        registry.remove(&old_id);
         let new = ready_worker("http://w1:8080", "m");
-        let new_id = registry.register(Arc::clone(&new)).unwrap();
-        let replaced = state.publish_group(&urls, vec![(Arc::clone(&new), load(3))]);
-        assert!(replaced.len() == 1 && Arc::ptr_eq(&replaced[0].0, &old));
-        assert_eq!(replaced[0].1.total_waiting_uncached_tokens(), 2);
-
-        registry.remove(&new_id);
         let third = ready_worker("http://w1:8080", "m");
-        registry.register(Arc::clone(&third)).unwrap();
-        let replaced = state.publish_group(&[], vec![(Arc::clone(&third), load(4))]);
-        assert!(
-            replaced.len() == 1 && Arc::ptr_eq(&replaced[0].0, &new),
-            "a publish that prunes nothing overwrote it"
-        );
+        let rendered = render_with_recorder(|| {
+            state.publish(vec![(Arc::clone(&old), load(1))]);
+            state.publish(vec![(Arc::clone(&old), load(2))]);
 
-        let pruned = state.publish_group(&urls, Vec::new());
-        assert!(
-            pruned.len() == 1 && Arc::ptr_eq(&pruned[0].0, &third),
-            "pruned with no fresh row"
-        );
-        assert!(state.snapshot().is_empty());
+            registry.remove(&old_id);
+            let new_id = registry.register(Arc::clone(&new)).unwrap();
+            state.publish(vec![(Arc::clone(&new), load(3))]);
+
+            registry.remove(&new_id);
+            registry.register(Arc::clone(&third)).unwrap();
+            state.publish(vec![(Arc::clone(&third), load(4))]);
+            state.publish(vec![(Arc::clone(&third), Empty)]);
+        });
+        let snapshot = state.snapshot();
+        assert!(snapshot.get(third.url()).is_none());
+        assert!(matches!(
+            snapshot.update_for(&third),
+            Some(LoadUpdate::Withdrawn(_))
+        ));
+        assert!(rendered
+            .lines()
+            .any(|l| l.starts_with("smg_engine_running_requests{") && l.ends_with(" -1")));
     }
 
-    /// The fresh rows can come out of the order of the group's URLs: the
-    /// ranks of one engine are gathered. Each worker's own row is still its
-    /// own, and a URL with no fresh row is still pruned.
     #[test]
-    fn fresh_rows_out_of_the_urls_order_hand_back_no_row_of_their_own() {
+    fn a_mixed_batch_prunes_only_the_worker_that_answered_empty() {
         let (registry, state) = setup();
         let workers: Vec<Arc<dyn Worker>> = (0..4)
             .map(|i| {
@@ -702,24 +2068,27 @@ mod tests {
                 worker
             })
             .collect();
-        let urls: Vec<String> = workers.iter().map(|w| w.url().to_string()).collect();
-        let rows = |order: &[usize]| -> Vec<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)> {
-            order
-                .iter()
-                .map(|&i| (Arc::clone(&workers[i]), load(1)))
-                .collect()
-        };
-        assert!(state.publish_group(&urls, rows(&[0, 1, 2, 3])).is_empty());
-        assert!(state.publish_group(&urls, rows(&[2, 0, 3, 1])).is_empty());
+        let row = |i: usize| (Arc::clone(&workers[i]), load(1));
+        let rendered = render_with_recorder(|| {
+            state.publish(vec![row(0), row(1), row(2), row(3)]);
+            state.publish(vec![row(2), row(0), row(3), row(1)]);
 
-        let pruned = state.publish_group(&urls, rows(&[3, 0, 1]));
-        assert!(
-            pruned.len() == 1 && Arc::ptr_eq(&pruned[0].0, &workers[2]),
-            "the one URL with no fresh row"
-        );
-        for (i, url) in urls.iter().enumerate() {
+            let empty = (Arc::clone(&workers[2]), Empty);
+            state.publish(vec![row(3), empty, row(0), row(1)]);
+        });
+        for (i, worker) in workers.iter().enumerate() {
+            let url = worker.url();
             let waiting = waiting_of(&state.snapshot(), url);
             assert_eq!(waiting, (i != 2).then_some(1), "{url}");
+            let expected = if i == 2 { " -1" } else { " 0" };
+            assert!(
+                rendered.lines().any(|l| {
+                    l.starts_with("smg_engine_running_requests{")
+                        && l.contains(url)
+                        && l.ends_with(expected)
+                }),
+                "{url}:\n{rendered}"
+            );
         }
     }
 
@@ -737,7 +2106,7 @@ mod tests {
             .iter()
             .map(|w| (Arc::clone(w), load(1)))
             .collect::<Vec<_>>();
-        let _ = state.publish_group(&[], fresh);
+        state.publish(fresh);
         assert_eq!(state.snapshot().len(), 50);
 
         for worker in &workers {
@@ -745,9 +2114,8 @@ mod tests {
             state.enqueue_eviction(Arc::clone(worker));
         }
         let before = state.publish_count();
-        let removed = state.apply_pending_evictions();
+        state.apply_pending_evictions();
 
-        assert_eq!(removed.len(), 50);
         assert!(state.snapshot().is_empty());
         assert_eq!(
             state.publish_count(),
@@ -761,31 +2129,382 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        state.publish(vec![(Arc::clone(&worker), load(1))]);
         state.enqueue_eviction(Arc::clone(&worker));
 
         state.clear();
 
+        let before = state.publish_count();
+        state.apply_pending_evictions();
         assert!(state.snapshot().is_empty());
-        assert!(state.apply_pending_evictions().is_empty());
+        assert_eq!(state.publish_count(), before);
     }
 
-    /// The batch evicts no worker that is the registry's `Ready` worker
-    /// again: one that left and came back ahead of the batch keeps its row,
-    /// and is not in the sentinel set.
     #[test]
     fn the_batch_evicts_no_worker_that_is_ready_again() {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
-        worker.set_status(WorkerStatus::NotReady);
-        state.enqueue_eviction(Arc::clone(&worker));
-        worker.set_status(WorkerStatus::Ready);
+        let rendered = render_with_recorder(|| {
+            state.publish(vec![(Arc::clone(&worker), load(1))]);
+            worker.set_status(WorkerStatus::NotReady);
+            state.enqueue_eviction(Arc::clone(&worker));
+            worker.set_status(WorkerStatus::Ready);
 
-        let removed = state.apply_pending_evictions();
+            state.apply_pending_evictions();
+        });
 
-        assert!(removed.is_empty(), "the worker is current again");
         assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(1));
+        assert!(rendered
+            .lines()
+            .any(|l| l.starts_with("smg_engine_running_requests{") && l.ends_with(" 0")));
+    }
+
+    fn dp_report(
+        sampled_at: Option<Instant>,
+        ranks: &[(i32, i32, Option<Instant>)],
+    ) -> Arc<WorkerLoadResponse> {
+        Arc::new(WorkerLoadResponse {
+            dp_rank_count: ranks.len() as i32,
+            sampled_at,
+            loads: ranks
+                .iter()
+                .map(
+                    |&(dp_rank, num_running_reqs, row_at)| SchedulerLoadSnapshot {
+                        dp_rank,
+                        num_running_reqs,
+                        sampled_at: row_at,
+                        ..Default::default()
+                    },
+                )
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn adjust_load(worker: &Arc<dyn Worker>, delta: isize) {
+        for _ in 0..delta.unsigned_abs() {
+            if delta > 0 {
+                worker.increment_load();
+            } else {
+                worker.decrement_load();
+            }
+        }
+    }
+
+    fn publish_baseline(
+        state: &LoadState,
+        worker: &Arc<dyn Worker>,
+        report: Arc<WorkerLoadResponse>,
+    ) -> Option<Option<usize>> {
+        state.publish(vec![(Arc::clone(worker), LoadOutcome::report(report))]);
+        state.snapshot().report_for_worker(worker).map(|r| r.2)
+    }
+
+    fn setup_timeline_worker(url: &str) -> (Arc<WorkerRegistry>, LoadState, Arc<dyn Worker>) {
+        let (registry, state) = setup();
+        let worker = ready_worker(url, "m");
+        worker.enable_load_timeline();
+        registry.register(Arc::clone(&worker)).unwrap();
+        (registry, state, worker)
+    }
+
+    fn tick() -> Instant {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        Instant::now()
+    }
+
+    #[test]
+    fn idle_rank_heartbeat_preserves_local_at_sample_while_busy_update_refreshes_it() {
+        let (_registry, state, worker) = setup_timeline_worker("http://w1:8080");
+        let t0 = Instant::now();
+        let ms = |n| t0 + std::time::Duration::from_millis(n);
+        let pub_bl = |at, ranks: &[(i32, i32, Option<Instant>)]| {
+            publish_baseline(&state, &worker, dp_report(at, ranks))
+        };
+
+        assert_eq!(
+            pub_bl(Some(t0), &[(0, 10, Some(t0)), (1, 0, Some(t0))]),
+            Some(Some(0))
+        );
+
+        adjust_load(&worker, 10);
+        let swapped = dp_report(Some(ms(150)), &[(0, 10, Some(t0)), (2, 0, Some(ms(150)))]);
+        assert_eq!(
+            pub_bl(Some(ms(100)), &[(0, 10, Some(t0)), (1, 0, Some(ms(100)))]),
+            Some(Some(0))
+        );
+        assert_eq!(
+            publish_baseline(&state, &worker, swapped.clone()),
+            Some(Some(0))
+        );
+        assert_eq!(
+            publish_baseline(&state, &worker, Arc::new((*swapped).clone())),
+            Some(Some(0))
+        );
+
+        let t2 = ms(200);
+        assert_eq!(
+            pub_bl(Some(t2), &[(0, 20, Some(t2)), (2, 0, Some(ms(150)))]),
+            Some(Some(10))
+        );
+
+        adjust_load(&worker, -10);
+        assert_eq!(
+            pub_bl(Some(ms(220)), &[(0, 20, Some(t2)), (2, 0, Some(ms(220)))]),
+            Some(Some(10))
+        );
+        assert_eq!(pub_bl(Some(t2), &[(0, 20, Some(t2))]), Some(Some(10)));
+
+        adjust_load(&worker, 5);
+        let t2b = ms(250);
+        assert_eq!(
+            pub_bl(Some(t2b), &[(0, 10, Some(t2b)), (1, 0, Some(t2b))]),
+            Some(Some(5))
+        );
+        adjust_load(&worker, 3);
+        assert_eq!(
+            pub_bl(Some(ms(300)), &[(1, 0, Some(t2b)), (2, 0, Some(ms(300)))]),
+            Some(Some(8))
+        );
+        adjust_load(&worker, -8);
+
+        let _ = pub_bl(None, &[(0, 0, None)]);
+        adjust_load(&worker, 5);
+        assert_eq!(pub_bl(None, &[(0, 5, None), (1, 0, None)]), Some(Some(5)));
+    }
+
+    #[test]
+    fn kept_entry_preserves_local_at_sample_across_failed_poll_and_timeline_wrap() {
+        let (_registry, state, worker) = setup_timeline_worker("http://w1:8080");
+        adjust_load(&worker, 5);
+        let t0 = tick();
+        let _ = tick();
+        assert_eq!(
+            publish_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t0), &[(0, 10, Some(t0)), (1, 0, Some(t0))])
+            ),
+            Some(Some(5))
+        );
+
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert!(state.snapshot().report_for_worker(&worker).is_none());
+
+        // Wrap the 512-entry load timeline so `t0` is evicted (`fresh == None`).
+        adjust_load(&worker, -5);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while worker.load_at_window(t0, t0).is_some() && Instant::now() < deadline {
+            worker.increment_load();
+            worker.decrement_load();
+        }
+        assert_eq!(worker.load_at_window(t0, t0), None);
+        let t1 = tick();
+        assert_eq!(
+            publish_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t1), &[(0, 10, Some(t0)), (1, 0, Some(t1))])
+            ),
+            Some(Some(5)),
+            "idle sibling push after failed poll must recover kept local_at_sample"
+        );
+    }
+
+    #[test]
+    fn report_for_worker_ignores_replaced_incarnation_at_same_url() {
+        let (registry, state) = setup();
+        let old_worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&old_worker)).unwrap();
+        state.publish(vec![(Arc::clone(&old_worker), load(5))]);
+
+        let new_worker = ready_worker("http://w1:8080", "m");
+        let snap = state.snapshot();
+        assert!(snap.report_for_worker(&old_worker).is_some());
+        assert!(
+            snap.report_for_worker(&new_worker).is_none(),
+            "a replacement worker at the same URL must not inherit the old incarnation's report"
+        );
+    }
+
+    #[test]
+    fn delayed_publish_reconciles_local_at_sample_at_sample_instant() {
+        let (_registry, state, worker) = setup_timeline_worker("http://w1:8080");
+
+        adjust_load(&worker, 10);
+        let sampled_at = tick();
+        let _ = tick();
+        adjust_load(&worker, -10);
+        assert_eq!(
+            publish_baseline(
+                &state,
+                &worker,
+                dp_report(Some(sampled_at), &[(0, 10, Some(sampled_at))])
+            ),
+            Some(Some(10)),
+            "completions after sampled_at must not lower local_at_sample"
+        );
+
+        let sampled_at2 = tick();
+        let _ = tick();
+        adjust_load(&worker, 8);
+        assert_eq!(
+            publish_baseline(
+                &state,
+                &worker,
+                dp_report(Some(sampled_at2), &[(0, 10, Some(sampled_at2))])
+            ),
+            Some(Some(0)),
+            "arrivals after sampled_at must not inflate local_at_sample"
+        );
+    }
+
+    #[test]
+    fn merged_push_and_poll_reconciles_against_busy_rank_sample() {
+        let (_r1, s1, w1) = setup_timeline_worker("http://w1:8080");
+        let t_push = tick();
+        let _ = tick();
+        adjust_load(&w1, 10);
+        let t_poll = tick();
+        assert_eq!(
+            publish_baseline(
+                &s1,
+                &w1,
+                dp_report(Some(t_push), &[(0, 0, Some(t_push)), (1, 10, Some(t_poll))])
+            ),
+            Some(Some(10)),
+            "merged earlier idle push + newer busy poll reconciles at busy rank"
+        );
+
+        let (_r2, s2, w2) = setup_timeline_worker("http://w2:8080");
+        let t2_a = tick();
+        let _ = tick();
+        adjust_load(&w2, 10);
+        let t2_b = tick();
+        assert_eq!(
+            publish_baseline(
+                &s2,
+                &w2,
+                dp_report(Some(t2_a), &[(0, 5, Some(t2_a)), (1, 10, Some(t2_b))])
+            ),
+            Some(None),
+            "merged busy ranks spanning load change yield unknown baseline"
+        );
+
+        let (_r3, s3, w3) = setup_timeline_worker("http://w3:8080");
+        let t3_a = tick();
+        let _ = tick();
+        w3.increment_load();
+        w3.decrement_load();
+        let t3_b = tick();
+        assert_eq!(
+            publish_baseline(
+                &s3,
+                &w3,
+                dp_report(Some(t3_a), &[(0, 5, Some(t3_a)), (1, 5, Some(t3_b))])
+            ),
+            Some(Some(0)),
+            "zero local load at every busy rank preserves 0 across transient request"
+        );
+    }
+
+    #[test]
+    fn snapshots_name_changed_workers_across_publishes_evictions_and_resets() {
+        let (registry, state) = setup();
+        let workers: Vec<Arc<dyn Worker>> = (0..12)
+            .map(|i| {
+                let w = ready_worker(&format!("http://w{i}:8080"), "m");
+                registry.register(Arc::clone(&w)).expect("registered");
+                w
+            })
+            .collect();
+
+        let empty = state.snapshot();
+        assert!(empty.changed().is_none());
+        let c0 = empty.cursor();
+
+        state.publish(vec![(Arc::clone(&workers[0]), load(1))]);
+        let s1 = state.snapshot();
+        assert_eq!(
+            s1.changed().map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w0:8080"])
+        );
+        assert_eq!(
+            s1.changed_since(c0).map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w0:8080"])
+        );
+        assert_eq!(
+            s1.changed_since(s1.cursor())
+                .map(|it| it.collect::<Vec<_>>()),
+            Some(Vec::<&str>::new())
+        );
+        let c1 = s1.cursor();
+        drop(empty);
+        drop(s1);
+
+        state.publish(vec![
+            (Arc::clone(&workers[2]), load(2)),
+            (Arc::clone(&workers[1]), load(3)),
+            (Arc::clone(&workers[2]), load(4)),
+        ]);
+        let s2 = state.snapshot();
+        assert_eq!(
+            s2.changed().map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w1:8080", "http://w2:8080"])
+        );
+        let c2 = s2.cursor();
+
+        state.publish(vec![(Arc::clone(&workers[3]), load(5))]);
+        state.publish(vec![(Arc::clone(&workers[4]), load(6))]);
+        workers[1].set_status(WorkerStatus::NotReady);
+        state.enqueue_eviction(Arc::clone(&workers[1]));
+        state.apply_pending_evictions();
+        let s5 = state.snapshot();
+        assert_eq!(
+            s5.changed_since(c2).map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w3:8080", "http://w4:8080", "http://w1:8080",])
+        );
+        let c5 = s5.cursor();
+
+        for i in 0..=DELTA_HISTORY {
+            state.publish(vec![(Arc::clone(&workers[5]), load(i as i32 + 10))]);
+        }
+        let s_far = state.snapshot();
+        assert!(s_far.changed_since(c5).is_none());
+        assert_eq!(
+            s_far.changed().map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w5:8080"])
+        );
+
+        let before_clear = s_far.cursor();
+        state.clear();
+        let cleared = state.snapshot();
+        assert!(cleared.changed().is_none());
+        assert!(cleared.changed_since(before_clear).is_none());
+        assert_eq!(
+            cleared
+                .changed_since(cleared.cursor())
+                .map(|it| it.collect::<Vec<_>>()),
+            Some(Vec::<&str>::new())
+        );
+        let at_clear = cleared.cursor();
+        state.publish(vec![(Arc::clone(&workers[6]), load(7))]);
+        let after_clear = state.snapshot();
+        assert!(after_clear.changed_since(before_clear).is_none());
+        assert_eq!(
+            after_clear
+                .changed_since(at_clear)
+                .map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w6:8080"])
+        );
+
+        let (_, other_state) = setup();
+        assert!(after_clear
+            .changed_since(other_state.snapshot().cursor())
+            .is_none());
+        let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
+        assert!(synthetic.changed().is_none());
+        assert!(synthetic.changed_since(c1).is_none());
     }
 }

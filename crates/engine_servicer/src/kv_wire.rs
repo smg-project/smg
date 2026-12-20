@@ -1,53 +1,10 @@
-//! The engines' KV-cache event wire format and its normalization into the
-//! proto the gateway indexes.
-//!
-//! Both vLLM (`vllm/distributed/kv_events.py`) and SGLang
-//! (`sglang/srt/disaggregation/kv_events.py`) publish one msgspec batch per
-//! scheduler step: a positional array `[ts, events, dp_rank]` whose events
-//! are tagged maps (`{"type": "BlockStored", ...}`, defaulted fields
-//! omitted). Older publishers emit events as positional arrays with the tag
-//! first; both layouts decode here.
-//!
-//! Normalization applies, per stream, what a per-worker prefix index needs
-//! and nothing else:
-//! - only local blocks (`locality` absent or `LOCAL`); remote ones describe a
-//!   shared pool and are dropped;
-//! - only blocks the engine manages itself (`ownership` other than a
-//!   residency agent);
-//! - the storage tier from `medium`, unknown media dropped;
-//! - the KV cache groups by their kind: the main-attention group's stores
-//!   carry their tokens and feed the prefix index; the other groups' events
-//!   on a rank that has a main group (hybrid models publish one group per
-//!   attention kind under the same hashes) are forwarded with their hashes
-//!   and group fields and no tokens, what a consumer needs to bound a prefix
-//!   hit by the blocks a sliding-window or state group retains; a rank that
-//!   publishes only sliding-window groups forwards their stores, the hashes
-//!   aligned to the tail of the tokens, as its only signal (see
-//!   [`Normalizer`]);
-//! - whole blocks only (hash count × block size == token count, or the
-//!   tail of a longer span), no self-referencing hash chains, no offload
-//!   placeholders (a chunk key with no tokens);
-//! - speculative-decoding bigram pages folded to their tokens, so an Eagle
-//!   engine's blocks hash like a plain engine's;
-//! - the cache namespace (LoRA name, cache salt) carried on every store and
-//!   inherited down the parent chain when a child store omits it.
-//!
-//! Stores and removals are forwarded one for one. vLLM keeps up to two
-//! physical copies of one hash and removes them one at a time, so a removal
-//! can arrive while another copy is still cached: every copy's store and
-//! every removal go through, and the gateway counts copies per worker, tier
-//! and hash (capped), as the relay's own live-block record and the hash
-//! check's parent memory do.
-//!
-//! Hash identity: an integer hash is used as is (vLLM sends the low 64 bits
-//! of the digest as an unsigned integer, SGLang the high 64 bits as a signed
-//! one; both are 64-bit patterns the proto carries as `int64`); a raw digest
-//! folds to its last eight bytes big-endian, the integer vLLM would have sent
-//! for it.
+//! Normalizes the engines' KV-cache event wire format (vLLM and SGLang msgspec batches, tagged maps
+//! or legacy positional arrays) into the proto the gateway's per-worker prefix index reads.
 
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    sync::Arc,
 };
 
 use serde::{
@@ -64,17 +21,16 @@ use crate::{
     kv_state::COPIES_CAP,
 };
 
-/// `int.from_bytes(bytes, "big")` kept to 64 bits: the whole value for the
-/// publisher's eight-byte sequence frame, the low 64 bits of a longer hash.
+/// `int.from_bytes(bytes, "big")` kept to 64 bits: the whole value for the publisher's
+/// eight-byte sequence frame, the low 64 bits of a longer hash.
 pub(crate) fn low64_big_endian(bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .fold(0, |value, &byte| (value << 8) | u64::from(byte))
 }
 
-/// A publisher batch: msgspec `array_like`, `[ts, events, dp_rank]`, the
-/// rank named `data_parallel_rank` by vLLM and `attn_dp_rank` by SGLang and
-/// omittable by both; later fields are tolerated by the caller's codec.
+/// A positional `[ts, events, dp_rank]` batch. vLLM calls the optional rank `data_parallel_rank`
+/// and SGLang `attn_dp_rank`. The caller's codec tolerates later fields.
 #[derive(Deserialize)]
 pub struct WireBatch {
     pub ts: f64,
@@ -83,8 +39,8 @@ pub struct WireBatch {
     pub dp_rank: Option<i32>,
 }
 
-/// A block hash as the proto's signed 64-bit identity: sha256 bytes keep
-/// their low 64 bits read big-endian; an int is already 64 bits wide.
+/// vLLM sends the low 64 bits of its digest unsigned, SGLang the high 64 bits signed; a raw digest
+/// folds to its last eight bytes big-endian, the integer vLLM would have sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlockHash(pub i64);
 
@@ -116,7 +72,6 @@ impl<'de> Deserialize<'de> for BlockHash {
     }
 }
 
-/// The fields a store and a removal share beyond hashes and tokens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EventTail {
     pub medium: Option<String>,
@@ -126,16 +81,10 @@ pub struct EventTail {
     pub locality: Option<String>,
     pub ownership: Option<String>,
     pub session_id: Option<String>,
-    /// The cache groups the event is about, bit i for the engine's group i:
-    /// on a store the groups that hold the boundary after it, on a removal
-    /// the groups that dropped it. Written by a publisher that reports a
-    /// boundary once for every group (after the reference layout's last
-    /// slot); absent from one that reports each group on its own.
     pub group_mask: Option<u64>,
 }
 
-/// Token ids of a store: plain ids, or the (token, next token) bigrams a
-/// speculative-decoding (Eagle) publisher emits.
+/// Eagle publishers can send `(token, next token)` pairs instead of plain IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireTokens {
     Ids(Vec<u32>),
@@ -152,8 +101,7 @@ pub enum ExtraKey {
         identifier: String,
         offset: i64,
     },
-    /// An item of a shape this relay does not model; kept as a marker so the
-    /// per-block key count stays truthful.
+    /// Keep an unmodeled item as a marker to preserve the per-block key count.
     Opaque,
 }
 
@@ -166,7 +114,6 @@ pub struct WireStored {
     pub lora_id: Option<i64>,
     pub lora_name: Option<String>,
     pub cache_salt: Option<String>,
-    /// One entry per block, `None` for a block without extra keys.
     pub extra_keys: Option<Vec<Option<Vec<ExtraKey>>>>,
     pub tail: EventTail,
 }
@@ -184,21 +131,12 @@ pub enum WireEvent {
     AllBlocksCleared {
         ownership: Option<String>,
     },
-    /// An event type this relay does not convert (one a newer engine added):
-    /// skipped on its own so the batch's other events still go through.
+    /// Skip an unsupported type without losing the batch's other events.
     Unknown,
-    /// A known event whose named field is missing or of a shape this relay
-    /// cannot read: skipped on its own, the rest of the batch still goes
-    /// through.
+    /// Skip just this event when the named field is missing or unreadable.
     Malformed(&'static str),
 }
 
-// ---------------------------------------------------------------------------
-// Decoding: tagged maps and tag-first arrays
-// ---------------------------------------------------------------------------
-
-/// A loosely typed scalar for the optional tail slots of the array layout and
-/// for `extra_keys` items.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Loose {
     Nil,
@@ -386,7 +324,6 @@ impl Loose {
         }
     }
 
-    /// `extra_keys`: one list (or nil) per block.
     fn extra_keys(self) -> Option<Vec<Option<Vec<ExtraKey>>>> {
         match self {
             Loose::Seq(per_block) => Some(
@@ -413,8 +350,7 @@ impl Loose {
     }
 }
 
-/// Everything a map-layout event may carry, collected before dispatch on
-/// `type` so key order does not matter.
+/// Collect fields before dispatch because `type` can appear anywhere in a map.
 #[derive(Default)]
 struct Fields {
     event_type: Option<String>,
@@ -500,6 +436,61 @@ impl Fields {
     }
 }
 
+enum MapKey {
+    Type,
+    BlockHashes,
+    ParentBlockHash,
+    TokenIds,
+    BlockSize,
+    LoraId,
+    LoraName,
+    CacheSalt,
+    ExtraKeys,
+    Tail(usize),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for MapKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl Visitor<'_> for KeyVisitor {
+            type Value = MapKey;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: de::Error>(self, key: &str) -> Result<MapKey, E> {
+                Ok(match key {
+                    "type" => MapKey::Type,
+                    "block_hashes" => MapKey::BlockHashes,
+                    "parent_block_hash" => MapKey::ParentBlockHash,
+                    "token_ids" => MapKey::TokenIds,
+                    "block_size" => MapKey::BlockSize,
+                    "lora_id" => MapKey::LoraId,
+                    "lora_name" => MapKey::LoraName,
+                    "cache_salt" => MapKey::CacheSalt,
+                    "extra_keys" => MapKey::ExtraKeys,
+                    other => TAIL_KEYS
+                        .iter()
+                        .position(|name| *name == other)
+                        .map_or(MapKey::Other, MapKey::Tail),
+                })
+            }
+
+            fn visit_bytes<E: de::Error>(self, key: &[u8]) -> Result<MapKey, E> {
+                match std::str::from_utf8(key) {
+                    Ok(key) => self.visit_str(key),
+                    Err(_) => Err(E::invalid_value(de::Unexpected::Bytes(key), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_string(KeyVisitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for WireEvent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct EventVisitor;
@@ -513,40 +504,30 @@ impl<'de> Deserialize<'de> for WireEvent {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireEvent, A::Error> {
                 let mut fields = Fields::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "type" => fields.event_type = map.next_value::<Loose>()?.text(),
-                        "block_hashes" => fields.block_hashes = Some(map.next_value()?),
-                        "parent_block_hash" => fields.parent_block_hash = Some(map.next_value()?),
-                        "token_ids" => fields.token_ids = Some(map.next_value()?),
-                        "block_size" => fields.block_size = Some(map.next_value()?),
-                        "lora_id" => fields.lora_id = Some(map.next_value()?),
-                        "lora_name" => fields.lora_name = Some(map.next_value()?),
-                        "cache_salt" => fields.cache_salt = Some(map.next_value()?),
-                        "extra_keys" => fields.extra_keys = Some(map.next_value()?),
-                        other => match TAIL_KEYS.iter().position(|name| *name == other) {
-                            Some(slot) => fields.tail[slot] = Some(map.next_value()?),
-                            None => {
-                                map.next_value::<IgnoredAny>()?;
-                            }
-                        },
+                while let Some(key) = map.next_key::<MapKey>()? {
+                    match key {
+                        MapKey::Type => fields.event_type = map.next_value::<Loose>()?.text(),
+                        MapKey::BlockHashes => fields.block_hashes = Some(map.next_value()?),
+                        MapKey::ParentBlockHash => {
+                            fields.parent_block_hash = Some(map.next_value()?);
+                        }
+                        MapKey::TokenIds => fields.token_ids = Some(map.next_value()?),
+                        MapKey::BlockSize => fields.block_size = Some(map.next_value()?),
+                        MapKey::LoraId => fields.lora_id = Some(map.next_value()?),
+                        MapKey::LoraName => fields.lora_name = Some(map.next_value()?),
+                        MapKey::CacheSalt => fields.cache_salt = Some(map.next_value()?),
+                        MapKey::ExtraKeys => fields.extra_keys = Some(map.next_value()?),
+                        MapKey::Tail(slot) => fields.tail[slot] = Some(map.next_value()?),
+                        MapKey::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
                     }
                 }
                 Ok(fields.into_event())
             }
 
-            /// The tag-first array layout, slots in the order vLLM's msgspec
-            /// structs declare their fields: a store is `[tag, block_hashes,
-            /// parent, token_ids, block_size, lora_id, medium, lora_name,
-            /// extra_keys, group_idx, kind, sliding_window, locality,
-            /// ownership, session_id]`, a removal `[tag, block_hashes,
-            /// medium, group_idx, locality, ownership]`, a clear `[tag]`;
-            /// trailing defaults are omitted. A publisher that reports a
-            /// boundary once for every group appends `group_mask` after the
-            /// layout's last slot of a store and of a removal. SGLang's legacy arrays put
-            /// `cache_salt` where vLLM has `lora_name`; the two are not
-            /// distinguishable there, and SGLang has published maps since it
-            /// added the field.
+            /// Follows vLLM's msgspec field order; legacy SGLang arrays put `cache_salt` in vLLM's
+            /// `lora_name` slot, where the two are indistinguishable.
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WireEvent, A::Error> {
                 let tag: String = seq
                     .next_element()?
@@ -596,11 +577,6 @@ impl<'de> Deserialize<'de> for WireEvent {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Normalization
-// ---------------------------------------------------------------------------
-
-/// Why the relay dropped an event instead of forwarding it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DropReason {
     UnknownType,
@@ -609,10 +585,8 @@ pub enum DropReason {
     UnknownMedium,
     UnalignedBlocks,
     SelfReferencingHashes,
-    /// A store with nothing to index: an offload chunk placeholder (a chunk
-    /// key with no tokens) or an empty hash list.
+    /// An empty store hash list or, on a lane expecting tokens, a tokenless offload chunk key.
     Placeholder,
-    /// A known event with a field missing or unreadable.
     Malformed,
 }
 
@@ -637,30 +611,13 @@ pub struct Counts {
     pub forwarded_stored: u64,
     pub forwarded_removed: u64,
     pub forwarded_cleared: u64,
-    /// Forwarded stores whose every hash this stream had already seen on that
-    /// rank and tier: vLLM's second physical copy, or a replayed batch.
     pub duplicate_stores: u64,
-    /// Forwarded stores whose tokens arrived as speculative-decoding bigrams.
     pub bigram_stores: u64,
-    /// Blocks rehashed the worker's way under the opt-in engine-hash check.
     pub hash_checked: u64,
-    /// Checked blocks whose published hash differs from the recomputed one.
     pub hash_mismatch: u64,
-    /// Blocks the check could not rehash: an unknown parent, a LoRA block
-    /// (the adapter path is not in the event), or a key shape it does not
-    /// model.
     pub hash_unverifiable: u64,
-    /// Forwarded stores of a sliding-window group on a rank that showed no
-    /// main-attention group (a window-only model): the rank's only signal,
-    /// see the group policy on [`Normalizer`].
     pub window_only_stores: u64,
-    /// Forwarded stores that named fewer blocks than their tokens spanned,
-    /// the hashes aligned to the tail of the tokens.
     pub tail_aligned_stores: u64,
-    /// Forwarded stores and removals of a cache group other than main
-    /// attention on a rank that has a main group (a hybrid model's
-    /// sliding-window and state groups): hashes and group fields, no
-    /// tokens, see the group policy on [`Normalizer`].
     pub group_stores: u64,
     pub group_removals: u64,
     pub dropped: HashMap<DropReason, u64>,
@@ -671,7 +628,6 @@ impl Counts {
         self.dropped.get(&reason).copied().unwrap_or(0)
     }
 
-    /// `other` added to this tally: several streams' counters summed.
     pub fn add(&mut self, other: &Counts) {
         self.forwarded_stored += other.forwarded_stored;
         self.forwarded_removed += other.forwarded_removed;
@@ -691,7 +647,6 @@ impl Counts {
     }
 }
 
-/// The cache namespace block hashes were computed under.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Namespace {
     pub lora_name: Option<String>,
@@ -704,33 +659,22 @@ impl Namespace {
     }
 }
 
-/// What this stream remembers about a stored engine hash, kept until the
-/// last of its physical copies is removed: the engines keep up to two
-/// copies of a block and remove them one at a time, and the gateway counts
-/// them the same way, so a child stored after one copy went still has its
-/// parent here.
-#[derive(Clone, Debug, Default)]
-struct BlockRecord {
-    /// The namespace it was stored under, for children that omit theirs.
-    namespace: Option<Namespace>,
-    /// Physical copies stored and not yet removed, capped as the gateway
-    /// caps them.
-    copies: u32,
-    /// Its recomputed full digest when the hash check ran: what a child
-    /// chains on.
-    digest: Option<Digest32>,
+#[derive(Default)]
+struct TierState {
+    copies: HashMap<i64, u8>,
+    namespaces: HashMap<i64, Arc<Namespace>>,
+    digests: HashMap<i64, Digest32>,
 }
+
+const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
+const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 
 #[derive(Default)]
 struct RankState {
-    /// Per tier: the engine hashes this stream has seen stored and not yet
-    /// removed, with what it remembers about each.
-    tiers: HashMap<i32, HashMap<i64, BlockRecord>>,
-    /// KV cache groups seen on stores: whether each is a main-attention group.
+    tiers: HashMap<i32, TierState>,
     groups: HashMap<u32, bool>,
-    /// Hashes forwarded from a sliding-window group while the rank had no
-    /// main-attention group: the record holds them as main-lane blocks, so
-    /// their removals reach it once the rank has a main group too.
+    /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
+    /// reach the record once the rank has a main group.
     window_forwarded: HashSet<i64>,
 }
 
@@ -740,75 +684,38 @@ impl RankState {
     }
 }
 
-/// Which lane of the stream an admitted event belongs to: the group policy's
-/// answer for it (see [`Normalizer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
-    /// The main-attention group, or an event with no group at all: whole
-    /// blocks with their tokens, what the prefix index is built from.
     Main,
-    /// A sliding-window group's event on a rank without a main-attention
-    /// group, forwarded as the rank's only signal.
     WindowOnly,
-    /// A cache group other than main attention on a rank that has a main
-    /// group: forwarded with its hashes and group fields, no tokens.
     Group,
 }
 
-/// What the shared gates let through, and on which lane.
 struct Admitted {
     tier: KvCacheTier,
     locality: KvCacheLocality,
     lane: Lane,
 }
 
-/// Per-stream normalization state (one engine endpoint, all its DP ranks).
-///
-/// KV-cache groups: an event names its group (`group_idx`) and, on stores,
-/// the group's attention kind. A model with full attention alongside sliding
-/// windows or state-space layers (vLLM's hybrid KV-cache manager) publishes
-/// a block under the same hash once per group that keeps it: the
-/// full-attention group holds the whole prefix, which is what a prefix hit
-/// starts from, while a window group names only the window's blocks against
-/// the whole computed span and a state group the one block ending at a
-/// boundary, and each removes its own as it moves on. The engine's own hit
-/// is bounded by every group: the prefix it reuses ends where the window
-/// group's tail or the state group's boundary block is gone, however long
-/// the full-attention chain runs. So on a rank with a main-attention group
-/// the main group's events are forwarded whole and every other group's
-/// events, stores and removals alike, are forwarded on their own lane
-/// (`Lane::Group`): the hashes, the parent and the group fields, no
-/// tokens (a sparse group's token span is the step's whole range, not a
-/// token list per hash, and a consumer keys the group's blocks by their
-/// hash). The gateway keeps those memberships apart from its prefix index,
-/// so a window group's removal never takes a full-attention copy out of its
-/// count. A rank that shows only sliding-window groups (a window-only model)
-/// would otherwise give the gateway nothing: its window stores are forwarded
-/// with their group identity, the hashes aligned to the tail of the tokens,
-/// and counted ([`Counts::window_only_stores`]). The groups are learned for
-/// the rank's life: an `AllBlocksCleared` empties the block records, not
-/// them, so the stores that share a batch with the clear (an engine that
-/// resets its prefix cache and stores the next prompt in one step) are
-/// judged like every other step's.
+/// Hybrid models publish a block under the same hash once per cache group; non-main groups go on
+/// `Lane::Group` so their removals never lower the gateway's full-attention count.
 #[derive(Default)]
 pub struct Normalizer {
     ranks: HashMap<i32, RankState>,
     counts: Counts,
-    /// The engine hash to recompute per store, when verification is on.
     hash_check: Option<EngineHash>,
 }
 
-/// The environment variable that turns the engine-hash check on for every
-/// relay in the process: `sglang` or `vllm-sha256-cbor`.
+/// The environment variable that turns the engine-hash check on for every relay in the process:
+/// `sglang` or `vllm-sha256-cbor`.
 pub const HASH_CHECK_ENV: &str = "SMG_KV_EVENT_HASH_CHECK";
 
-/// Cache-group kinds whose blocks hold the main attention KV: the lane the
-/// prefix index is built from. The gateway keeps the same list.
+/// Main attention feeds the prefix index. This list must match the gateway's.
 pub(crate) const MAIN_ATTENTION_KINDS: [&str; 3] =
     ["full_attention", "mla_attention", "sink_full_attention"];
 
-/// The tier an engine medium names: the device when the medium is absent,
-/// `None` for a medium this relay does not know.
+/// The cache tier an event's `medium` names, the device when absent; `None` for a medium not
+/// known.
 pub fn tier_of(medium: Option<&str>) -> Option<KvCacheTier> {
     let Some(medium) = medium else {
         return Some(KvCacheTier::Device);
@@ -823,8 +730,7 @@ pub fn tier_of(medium: Option<&str>) -> Option<KvCacheTier> {
     }
 }
 
-/// `KvBlock.cache_level` for a tier: `None` on the device (older consumers
-/// read an absent level as the device), the tier's rank otherwise.
+/// Omit the level for `Device` and `Unspecified`. Older consumers read absence as device.
 pub(crate) fn cache_level_of(tier: KvCacheTier) -> Option<i32> {
     match tier {
         KvCacheTier::Unspecified | KvCacheTier::Device => None,
@@ -846,6 +752,24 @@ fn is_residency_agent(ownership: Option<&str>) -> bool {
     ownership.is_some_and(|owner| owner.eq_ignore_ascii_case("kvcr"))
 }
 
+/// Must match the restart-clear gate in `smg_worker::kv_events::subscription::batch_facts`.
+pub(crate) fn is_unowned_clear(event: &WireEvent) -> bool {
+    matches!(event, WireEvent::AllBlocksCleared { ownership: None })
+}
+
+pub(crate) fn is_owned_clear(event: &WireEvent) -> bool {
+    matches!(event, WireEvent::AllBlocksCleared { ownership: Some(_) })
+}
+
+pub(crate) fn is_residency_agent_event(event: &WireEvent) -> bool {
+    match event {
+        WireEvent::AllBlocksCleared { ownership } => is_residency_agent(ownership.as_deref()),
+        WireEvent::BlockStored(stored) => is_residency_agent(stored.tail.ownership.as_deref()),
+        WireEvent::BlockRemoved(removed) => is_residency_agent(removed.tail.ownership.as_deref()),
+        WireEvent::Unknown | WireEvent::Malformed(_) => false,
+    }
+}
+
 fn extra_key_proto(key: ExtraKey) -> Option<common::KvBlockExtraKey> {
     let key = match key {
         ExtraKey::Text(text) => kv_block_extra_key::Key::Text(text),
@@ -859,8 +783,6 @@ fn extra_key_proto(key: ExtraKey) -> Option<common::KvBlockExtraKey> {
     Some(common::KvBlockExtraKey { key: Some(key) })
 }
 
-/// vLLM's cache salt rides inside `extra_keys`: the first text item of the
-/// first block's keys that is not the LoRA name.
 fn salt_from_extra_keys(
     extra_keys: Option<&[Option<Vec<ExtraKey>>]>,
     lora_name: Option<&str>,
@@ -879,9 +801,8 @@ impl Normalizer {
         Self::default()
     }
 
-    /// A normalizer that also rehashes every verifiable store with `check`
-    /// and counts mismatches; nothing is dropped for it. See
-    /// [`crate::engine_hash`].
+    /// A normalizer that also rehashes every verifiable store outside the group lane with `check`
+    /// and counts mismatches; nothing is dropped for it.
     pub fn with_hash_check(check: EngineHash) -> Self {
         Self {
             hash_check: Some(check),
@@ -889,8 +810,8 @@ impl Normalizer {
         }
     }
 
-    /// [`Self::new`], or [`Self::with_hash_check`] when [`HASH_CHECK_ENV`]
-    /// names an algorithm; an unknown value is logged and the check stays off.
+    /// [`Self::new`], or [`Self::with_hash_check`] when [`HASH_CHECK_ENV`] names an algorithm; an
+    /// unknown value is logged and the check stays off.
     pub fn from_env() -> Self {
         match std::env::var(HASH_CHECK_ENV) {
             Ok(value) if !value.trim().is_empty() => match EngineHash::parse(&value) {
@@ -921,18 +842,15 @@ impl Normalizer {
         reason
     }
 
-    /// A whole publisher batch as its proto, `event_id` advancing once per
-    /// event whether or not it is forwarded, so ids stay monotonic.
+    /// `event_id` advances once per event whether or not it is forwarded, so ids stay monotonic.
     pub fn normalize_batch(
         &mut self,
         batch: WireBatch,
         sequence_number: u64,
         event_id: &mut u64,
     ) -> common::KvEventBatch {
-        // Learn the batch's groups before normalizing any of its events: the
-        // engine lists a sliding-window group's store before the
-        // full-attention group's in the same step, and what to do with the
-        // window group depends on whether the rank has a main group at all.
+        // Learn the batch's group kinds first. A window store can precede the rank's first
+        // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
         for event in &batch.events {
             if let WireEvent::BlockStored(stored) = event {
@@ -965,7 +883,14 @@ impl Normalizer {
         }
     }
 
-    /// One event as the proto the gateway should index, or why not.
+    pub(crate) fn clear_blocks(&mut self, dp_rank: Option<i32>) {
+        let rank = dp_rank.unwrap_or(-1);
+        if let Some(state) = self.ranks.get_mut(&rank) {
+            state.tiers.clear();
+            state.window_forwarded.clear();
+        }
+    }
+
     pub fn normalize(
         &mut self,
         event: WireEvent,
@@ -983,18 +908,9 @@ impl Normalizer {
                 if is_residency_agent(ownership.as_deref()) {
                     return Err(self.drop(DropReason::UnsupportedOwnership, event_id));
                 }
-                // The cache is empty: the block records go, and the hashes
-                // forwarded while the rank was window-only with them. The
-                // groups stay: they describe the model, not the cache, and
-                // the stores that share this batch with the clear (an engine
-                // resets its prefix cache and stores the next prompt in one
-                // step) are judged under them, so the window groups' copies
-                // of the prompt are dropped as on every other step instead
-                // of forwarded as window-only ahead of the main group's.
-                if let Some(state) = self.ranks.get_mut(&rank) {
-                    state.tiers.clear();
-                    state.window_forwarded.clear();
-                }
+                // Groups describe the model and persist for the rank's life. A clear can share
+                // this batch with new stores that still need the same group policy.
+                self.clear_blocks(dp_rank);
                 self.counts.forwarded_cleared += 1;
                 kv_cache_event::Data::Cleared(common::KvCacheCleared { ownership })
             }
@@ -1007,8 +923,6 @@ impl Normalizer {
         })
     }
 
-    /// The shared gates: ownership, locality, medium, and the lane the
-    /// event's cache group puts it on.
     fn admit(
         &mut self,
         tail: &EventTail,
@@ -1034,9 +948,7 @@ impl Normalizer {
                     }
                     main
                 }
-                // A kind-less event on a group we learned follows the group;
-                // an unknown group is treated as main, as legacy publishers
-                // with a single group are.
+                // Unknown groups default to main for compatibility with single-group publishers.
                 None => state.groups.get(&group).copied().unwrap_or(true),
             };
             if !main {
@@ -1054,9 +966,6 @@ impl Normalizer {
         })
     }
 
-    /// The forwarded store once a lane has shaped its blocks: the event's
-    /// tail and the namespace the lane settled on go through as they are,
-    /// and the store counts as forwarded.
     fn forward_stored(
         &mut self,
         blocks: Vec<common::KvBlock>,
@@ -1094,12 +1003,6 @@ impl Normalizer {
         })
     }
 
-    /// A non-main group's store on a rank with a main group: its hashes,
-    /// parent and group fields go through, its tokens do not. The engine
-    /// writes such a store with the step's whole token span and only the
-    /// hashes the group retains, so the tokens are not a per-block list, and
-    /// the consumer keys the group's blocks by hash. The relay's own record
-    /// of the main lane (namespaces, copies, the hash check) is not touched.
     fn forward_group_stored(
         &mut self,
         stored: WireStored,
@@ -1163,9 +1066,6 @@ impl Normalizer {
             return self.forward_group_stored(stored, tier, locality, event_id);
         }
         let window_only = lane == Lane::WindowOnly;
-        // A bigram page lists (token, next token) per position; its tokens
-        // are the first elements and the page grid is unchanged. The pairs
-        // stay around for the engine-hash check, which hashes both words.
         let (mut token_ids, mut bigram_words): (Vec<u32>, Option<Vec<u32>>) = match stored.token_ids
         {
             WireTokens::Ids(ids) => (ids, None),
@@ -1183,11 +1083,8 @@ impl Normalizer {
         if stored.block_hashes.is_empty() || token_ids.is_empty() {
             return Err(self.drop(DropReason::Placeholder, event_id));
         }
-        // The hashes name block_size tokens each, normally the whole span. A
-        // sliding-window group's store spans the whole range the step
-        // computed while naming only the window's blocks, the newest ones,
-        // so fewer hashes than blocks take the tail of the tokens, never the
-        // head; a span that is not whole blocks is unreadable.
+        // A sliding window can name only the newest blocks of a full step. Align fewer hashes
+        // to the tail of the tokens, never the head; a span that is not whole blocks is dropped.
         let width = usize::try_from(stored.block_size)
             .ok()
             .filter(|&width| width > 0 && i32::try_from(width).is_ok());
@@ -1215,7 +1112,6 @@ impl Normalizer {
             }
         }
 
-        // Namespace: what the event says, else what the parent was stored under.
         let lora_name = stored.lora_name.filter(|name| !name.is_empty());
         let cache_salt = stored
             .cache_salt
@@ -1232,43 +1128,41 @@ impl Normalizer {
             .tiers
             .entry(tier as i32)
             .or_default();
-        // vLLM names the salt on block 0 only and SGLang repeats it; a chain
-        // hashed under a namespace stays in it, so a child fills what it
-        // omits from its parent.
-        if namespace.lora_name.is_none() || namespace.cache_salt.is_none() {
+        // A chain stays in one namespace, so a child fills what it omits from its parent:
+        // vLLM names the salt on block 0 only, while SGLang repeats it.
+        if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
+            && !blocks_state.namespaces.is_empty()
+        {
             if let Some(parent) = stored
                 .parent_block_hash
-                .and_then(|parent| blocks_state.get(&parent.0))
-                .and_then(|record| record.namespace.clone())
+                .and_then(|parent| blocks_state.namespaces.get(&parent.0))
             {
                 if namespace.lora_name.is_none() {
-                    namespace.lora_name = parent.lora_name;
+                    namespace.lora_name.clone_from(&parent.lora_name);
                 }
                 if namespace.cache_salt.is_none() {
-                    namespace.cache_salt = parent.cache_salt;
+                    namespace.cache_salt.clone_from(&parent.cache_salt);
                 }
             }
         }
-        let stored_namespace = (!namespace.is_empty()).then(|| namespace.clone());
+        let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
         let mut all_seen = true;
         for hash in &stored.block_hashes {
-            match blocks_state.get_mut(&hash.0) {
-                // A second physical copy: the record stays, its digest with
-                // it, with one more copy counted.
-                Some(record) => {
-                    record.copies = record.copies.saturating_add(1).min(COPIES_CAP);
-                    record.namespace.clone_from(&stored_namespace);
+            match blocks_state.copies.get_mut(&hash.0) {
+                Some(copies) => {
+                    *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
+                    if let Some(ns) = &stored_namespace {
+                        blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
+                    } else if !blocks_state.namespaces.is_empty() {
+                        blocks_state.namespaces.remove(&hash.0);
+                    }
                 }
                 None => {
                     all_seen = false;
-                    blocks_state.insert(
-                        hash.0,
-                        BlockRecord {
-                            namespace: stored_namespace.clone(),
-                            copies: 1,
-                            digest: None,
-                        },
-                    );
+                    blocks_state.copies.insert(hash.0, 1);
+                    if let Some(ns) = &stored_namespace {
+                        blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
+                    }
                 }
             }
         }
@@ -1350,31 +1244,49 @@ impl Normalizer {
         } = self.admit(&removed.tail, rank, event_id, false)?;
         let block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
         if let Some(state) = self.ranks.get_mut(&rank) {
-            // The relay's record follows the main lane. A window-only rank's
-            // removal names blocks forwarded as its main signal; once the rank
-            // has a main group, a group's removal touches the record only for
-            // the blocks forwarded while it had none.
-            let recorded: Vec<i64> = match lane {
-                Lane::Main => block_hashes.clone(),
-                Lane::WindowOnly => {
-                    for hash in &block_hashes {
-                        state.window_forwarded.remove(hash);
+            let drop_copy = |blocks_state: &mut TierState, hash: i64| {
+                if let Some(copies) = blocks_state.copies.get_mut(&hash) {
+                    *copies = copies.saturating_sub(1);
+                    if *copies == 0 {
+                        blocks_state.copies.remove(&hash);
+                        if !blocks_state.namespaces.is_empty() {
+                            blocks_state.namespaces.remove(&hash);
+                        }
+                        if !blocks_state.digests.is_empty() {
+                            blocks_state.digests.remove(&hash);
+                        }
                     }
-                    block_hashes.clone()
                 }
-                Lane::Group => block_hashes
-                    .iter()
-                    .copied()
-                    .filter(|hash| state.window_forwarded.remove(hash))
-                    .collect(),
             };
-            if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
-                // One physical copy goes; the record goes with the last.
-                for hash in &recorded {
-                    if let Some(record) = blocks_state.get_mut(hash) {
-                        record.copies = record.copies.saturating_sub(1);
-                        if record.copies == 0 {
-                            blocks_state.remove(hash);
+            match lane {
+                Lane::Main => {
+                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
+                        for &hash in &block_hashes {
+                            drop_copy(blocks_state, hash);
+                        }
+                    }
+                }
+                Lane::WindowOnly => {
+                    for &hash in &block_hashes {
+                        state.window_forwarded.remove(&hash);
+                    }
+                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
+                        for &hash in &block_hashes {
+                            drop_copy(blocks_state, hash);
+                        }
+                    }
+                }
+                Lane::Group => {
+                    let blocks_state = state.tiers.get_mut(&(tier as i32));
+                    if let Some(blocks_state) = blocks_state {
+                        for &hash in &block_hashes {
+                            if state.window_forwarded.remove(&hash) {
+                                drop_copy(blocks_state, hash);
+                            }
+                        }
+                    } else {
+                        for &hash in &block_hashes {
+                            state.window_forwarded.remove(&hash);
                         }
                     }
                 }
@@ -1404,33 +1316,27 @@ impl Normalizer {
     }
 }
 
-/// The engine-hash check's view of one admitted store.
 struct HashInput<'a> {
     hashes: &'a [BlockHash],
     parent: Option<BlockHash>,
     tokens: &'a [u32],
     width: usize,
-    /// Both words of every bigram, when the page came as bigrams.
     bigram_words: Option<&'a [u32]>,
     extra_keys: Option<&'a [Option<Vec<ExtraKey>>]>,
-    /// The store belongs to a LoRA request (vLLM folds the adapter path into
-    /// the hash and does not publish it).
+    /// A LoRA request: vLLM folds the adapter path into the hash and does not publish it.
     lora: bool,
     cache_salt: Option<&'a str>,
 }
 
-/// Rehash a store's blocks the way `check` says the worker did and count the
-/// outcome; what is forwarded never changes. Digests are kept on the records
-/// so children can chain on them.
 fn verify_hashes(
     check: EngineHash,
-    records: &mut HashMap<i64, BlockRecord>,
+    records: &mut TierState,
     counts: &mut Counts,
     input: HashInput<'_>,
 ) {
     let blocks = input.hashes.len() as u64;
     let mut prior: Option<Digest32> = match input.parent {
-        Some(parent) => match records.get(&parent.0).and_then(|record| record.digest) {
+        Some(parent) => match records.digests.get(&parent.0).copied() {
             Some(digest) => Some(digest),
             None => {
                 counts.hash_unverifiable += blocks;
@@ -1477,17 +1383,13 @@ fn verify_hashes(
         if expected != hash.0 {
             counts.hash_mismatch += 1;
         }
-        if let Some(record) = records.get_mut(&hash.0) {
-            record.digest = Some(digest);
+        if records.copies.contains_key(&hash.0) {
+            records.digests.insert(hash.0, digest);
         }
         prior = Some(digest);
     }
 }
 
-/// vLLM's untagged event keys as the tagged keys inside the hash: block 0's
-/// text is the cache salt (a LoRA request was excluded before), a pair is a
-/// multimodal item, bytes are a prompt-embeddings digest. `Err` for a shape
-/// the hash input cannot be rebuilt from.
 fn vllm_keys(keys: Option<&[ExtraKey]>, index: usize) -> Result<Option<Vec<VllmExtraKey>>, ()> {
     let Some(keys) = keys.filter(|keys| !keys.is_empty()) else {
         return Ok(None);
@@ -1507,4 +1409,5 @@ fn vllm_keys(keys: Option<&[ExtraKey]>, index: usize) -> Result<Option<Vec<VllmE
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/kv_wire/tests/mod.rs"]
 mod tests;

@@ -1,41 +1,7 @@
-//! The recorder of the gateway's answer to a request of the encode, prefill
-//! and decode form. Each row is a fleet (encoders, prefill workers and decode
-//! workers, with what the gateway reads of each from its registration and the
-//! requests it holds on each), the policies the fleet runs under and a list
-//! of requests. The row records what the gateway's own worker selection
-//! answered at each request: the pair it picked, the encoders it offered the
-//! request's items, the key each item was placed by and the encoder that took
-//! it, or the name of its refusal. The policy controller crate replays the
-//! rows through its own decision.
-//!
-//! A worker is named by its place in its list. An encoder's `handoff` is the
-//! form its runtime hands an encoded item to a prefill worker in, as the
-//! gateway's table has it: a push to the prefill worker, a meeting at a
-//! rendezvous, or none. `offered` and `keys` are written down by a wrapper
-//! around the encode policy, which passes every call on unchanged: they are
-//! what the selection handed that policy, in its order.
-//!
-//! No row draws. Each side of the pair is picked by `power_of_two` under its
-//! `least_requests` metric (the metric follows the policy's name after a
-//! colon), and no row leaves that policy more than two workers to pick from,
-//! or two that hold the same number of requests: of two workers it takes the
-//! one that holds fewer. An item's encoder is picked the same way, or by
-//! `consistent_hashing`, the gateway's own choice for encode items when none
-//! is configured. The selection holds no request on a worker, so the numbers
-//! a row states stand through its requests. Every row is recorded twenty
-//! times, each time from a fresh fleet and fresh policies, and the recorder
-//! stops if two recordings differ.
-//!
-//! This file is an ignored test of the gateway crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the policy controller crate replays are in
-//! `crates/policy_controller/tests/classic/sheets`; to record this one again:
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib worker_selection::classic_encode_pair_rows -- --ignored --nocapture
-//! ```
+//! Records the gateway's worker selection answers to encode, prefill and decode requests as rows
+//! the Grand Central crate replays through its own decision. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib worker_selection::classic_encode_pair_rows
+//! -- --ignored --nocapture`.
 
 use std::{
     fs,
@@ -43,37 +9,43 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use axum::http::HeaderMap;
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde::{Serialize, Serializer};
+use smg_grand_central::policies::consistent_hashing::LentRing;
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
+    config::types::{ManualAssignmentMode, PolicyConfig, RoutingKeyOverrideConfig},
     policies::PolicyFactory,
     routers::{common::snapshot::WorkerRegistryExt, grpc::backend_client::BasicWorkerBuilder},
 };
 
 const MODEL: &str = "m";
 
-/// The runtime whose encoder pushes an encoded item to the prefill worker.
 const PUSH: RuntimeType = RuntimeType::Vllm;
-/// The runtime whose encoder and prefill worker meet at a rendezvous.
 const MEET: RuntimeType = RuntimeType::TokenSpeed;
-/// A runtime that serves a prefill and decode pair and states no encode
-/// handoff.
+/// Registered without the `sglang_prepared` capability, this runtime serves no prepared-input
+/// encode item, so its `handoff` records as `null`.
 const BARE: RuntimeType = RuntimeType::Sglang;
 
-/// The policies, in their configuration spelling; the load metric follows
-/// `power_of_two` after a colon.
 const BY_COUNT: &str = "power_of_two:least_requests";
 const RING: &str = "consistent_hashing";
 
 const C1: &str = "c1";
 const C2: &str = "c2";
 
-/// The policy's configuration, as the gateway's own configuration file
-/// spells it.
+const PAIRS: &str = "one-prepared-pair";
+
+/// The two contracts differ in the embedding's backend alone, which the pair rule reads of no
+/// decode.
+const ENCODER_A: &str = r#"{"version":1,"role":"encoder","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"a","topology_contract":"single-host-tp1","tp_size":1}"#;
+const ENCODER_B: &str = r#"{"version":1,"role":"encoder","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"b","topology_contract":"single-host-tp1","tp_size":1}"#;
+const PREFILL_A: &str = r#"{"version":1,"role":"prefill","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"a","topology_contract":"single-host-tp1","tp_size":1}"#;
+const PREFILL_B: &str = r#"{"version":1,"role":"prefill","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"b","topology_contract":"single-host-tp1","tp_size":1}"#;
+const DECODE: &str = r#"{"version":1,"role":"decode","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"a","topology_contract":"single-host-tp1","tp_size":1}"#;
+
 fn config_of(policy: &str) -> PolicyConfig {
     let text = match policy.split_once(':') {
         Some((kind, metric)) => format!(r#"{{"type":"{kind}","load_metric":"{metric}"}}"#),
@@ -82,9 +54,6 @@ fn config_of(policy: &str) -> PolicyConfig {
     serde_json::from_str(&text).expect("the policy's configuration")
 }
 
-/// What a worker's registration says of it (its runtime and the labels the
-/// selection reads), whether the worker is ready and the requests the router
-/// holds on it.
 #[derive(Clone)]
 struct Reg {
     runtime: RuntimeType,
@@ -103,34 +72,28 @@ impl Reg {
         }
     }
 
-    /// The same worker with `label` set to `value`.
     fn with(mut self, label: &'static str, value: &'static str) -> Self {
         self.labels.retain(|(name, _)| *name != label);
         self.labels.push((label, value));
         self
     }
 
-    /// The same worker without `label`.
     fn without(mut self, label: &'static str) -> Self {
         self.labels.retain(|(name, _)| *name != label);
         self
     }
 
-    /// The same worker, not ready.
     fn closed(mut self) -> Self {
         self.open = false;
         self
     }
 
-    /// The same worker, holding `in_flight` requests.
     fn holding(mut self, in_flight: u32) -> Self {
         self.in_flight = in_flight;
         self
     }
 }
 
-/// An encoder of the pushing runtime: a producer on `connector` that takes
-/// images and processes references itself.
 fn push_encoder(connector: &'static str) -> Reg {
     Reg::of(
         PUSH,
@@ -144,7 +107,6 @@ fn push_encoder(connector: &'static str) -> Reg {
     )
 }
 
-/// A prefill worker of the pushing runtime: a consumer on `connector`.
 fn push_prefill(connector: &'static str) -> Reg {
     Reg::of(
         PUSH,
@@ -157,19 +119,39 @@ fn push_prefill(connector: &'static str) -> Reg {
     )
 }
 
-/// A decode worker of the pushing runtime.
 fn push_decode() -> Reg {
     Reg::of(PUSH, &[("kv_connector", "NixlConnector")])
 }
 
-/// A worker of the rendezvous runtime, in any role: it reports no label.
 fn meet() -> Reg {
     Reg::of(MEET, &[])
 }
 
-/// A worker of the runtime with no encode handoff, in any role.
 fn bare() -> Reg {
     Reg::of(BARE, &[])
+}
+
+fn prepared_encoder(capability: &'static str) -> Reg {
+    Reg::of(
+        BARE,
+        &[
+            ("sglang_prepared", capability),
+            ("mm_processor", "smg"),
+            ("mm_media_ref_schemes", "http,https,data"),
+            ("supports_vision", "true"),
+        ],
+    )
+}
+
+fn prepared_side(capability: &'static str) -> Reg {
+    Reg::of(
+        BARE,
+        &[
+            ("sglang_prepared", capability),
+            ("sglang_prepared_key", PAIRS),
+            ("supports_vision", "true"),
+        ],
+    )
 }
 
 #[derive(Clone)]
@@ -187,7 +169,6 @@ fn fleet(encoders: &[Reg], prefills: &[Reg], decodes: &[Reg]) -> Fleet {
     }
 }
 
-/// `fleet` with the listed encoders not ready.
 fn closing(fleet: &Fleet, encoders: &[usize]) -> Fleet {
     let mut fleet = fleet.clone();
     for &at in encoders {
@@ -196,74 +177,62 @@ fn closing(fleet: &Fleet, encoders: &[usize]) -> Fleet {
     fleet
 }
 
-/// What the gateway reads of an encoder.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Encoder {
     runtime: &'static str,
-    /// The form the runtime hands an encoded item over in: `push`,
-    /// `rendezvous`, or nothing.
     handoff: Option<&'static str>,
-    /// The registration states the producer role of a connector.
     ec_producer: bool,
     connector: Option<String>,
-    /// The encoder takes images.
     images: bool,
-    /// The encoder fetches and processes references itself.
     references: bool,
-    /// The worker is ready.
     open: bool,
-    /// The requests the router holds on the worker.
     in_flight: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u16>,
 }
 
-/// What the gateway reads of a prefill worker.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Prefill {
     runtime: &'static str,
-    /// The registration states the consumer role of a connector.
     ec_consumer: bool,
     connector: Option<String>,
     open: bool,
     in_flight: usize,
-    /// The decode workers the gateway pairs it with, by their places.
     partners: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<String>,
 }
 
-/// What the gateway reads of a decode worker.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Decode {
     runtime: &'static str,
-    /// The registration does not say the worker runs without a vision
-    /// encoder.
+    /// True unless the registration says the worker runs without a vision encoder.
     images: bool,
     open: bool,
     in_flight: usize,
 }
 
-/// One request: its encode items by their keys and what it asks of the
-/// workers.
 #[derive(Clone, Serialize)]
 struct Request {
-    /// The key of each encode item (its content hash), in hexadecimal.
     #[serde(serialize_with = "in_hex")]
     items: Vec<Vec<u8>>,
-    /// The items are references an encoder fetches and processes itself.
     references: bool,
-    /// The items carry images.
     images: bool,
-    /// The decode side must take images.
     decode_images: bool,
-    /// Each item is encoded on its own. Without it a pushing runtime takes
-    /// the request's items as one.
+    /// Without it a pushing runtime takes the request's items as one.
     fanout: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loads: Option<[Vec<u32>; 2]>,
 }
 
 fn in_hex<S: Serializer>(items: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(items.iter().map(|item| hex_encode(item)))
 }
 
-/// A request whose items have the one-byte `keys`: it carries images, each
-/// item encoded on its own.
 fn items(keys: &[u8]) -> Request {
     Request {
         items: keys.iter().map(|&key| vec![key]).collect(),
@@ -271,10 +240,22 @@ fn items(keys: &[u8]) -> Request {
         images: true,
         decode_images: false,
         fanout: true,
+        key: None,
+        loads: None,
     }
 }
 
 impl Request {
+    fn keyed(mut self, key: &'static str) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    fn behind_loads(mut self, prefills: &[u32], decodes: &[u32]) -> Self {
+        self.loads = Some([prefills.to_vec(), decodes.to_vec()]);
+        self
+    }
+
     fn references(mut self) -> Self {
         self.references = true;
         self
@@ -300,27 +281,24 @@ impl Request {
     }
 }
 
-/// What the gateway answered a request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Answer {
     Placed {
         prefill: usize,
         decode: usize,
-        /// The encoders the items were placed over, in the order the encode
-        /// policy was handed them.
         offered: Vec<usize>,
-        /// The key each item was placed by, in hexadecimal.
         keys: Vec<String>,
-        /// The encoder each key was placed on.
         encoders: Vec<usize>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        places: Vec<u64>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        walks: Vec<Vec<usize>>,
     },
     Refused {
         name: &'static str,
-        /// The side of the pair a refused placement names.
         #[serde(skip_serializing_if = "Option::is_none")]
         role: Option<String>,
-        /// Why that side was refused.
         #[serde(skip_serializing_if = "Option::is_none")]
         why: Option<&'static str>,
     },
@@ -338,6 +316,9 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
         EpdSelectionFailure::DecodeVisionUnsupported => named("decode_vision_unsupported"),
         EpdSelectionFailure::EncodeNotSupported => named("encode_not_supported"),
         EpdSelectionFailure::EncodeVisionUnsupported => named("encode_vision_unsupported"),
+        EpdSelectionFailure::HintsNotApplied => named("hints_not_applied"),
+        EpdSelectionFailure::DetailNotApplied => named("detail_not_applied"),
+        EpdSelectionFailure::CachePartitionUnsupported(_) => named("cache_partition_not_supported"),
         EpdSelectionFailure::Placement(failure) => Answer::Refused {
             name: "placement",
             role: Some(format!("{:?}", failure.role).to_lowercase()),
@@ -348,61 +329,99 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
                 PlacementFailure::PolicyDeclined(_) => "declined",
                 PlacementFailure::NoCompatiblePair { .. } => "no_compatible_pair",
                 PlacementFailure::PrefillAtCapacity => "at_capacity",
+                PlacementFailure::NoPlanBound(_) => "no_plan_bound",
+                PlacementFailure::DecisionFailed(_) => "decision_failed",
+                PlacementFailure::Refused(_) => "refused",
+                PlacementFailure::ShedUnder(_) => "shed_under",
             }),
         },
     }
 }
 
-/// What a row recorded: the answer to each of its requests, in order. Every
-/// row of this sheet is a sequence row.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
     Sequence(Vec<Answer>),
 }
 
-/// One call of the encode policy as the selection made it.
 #[derive(Debug)]
 struct Call {
-    /// The encoders it was handed, by address.
     offered: Vec<String>,
-    /// The routing key it was handed.
     key: String,
-    /// The place it answered in `offered`.
     picked: Option<usize>,
+    walk: Option<(u64, Vec<String>)>,
 }
 
-/// The encode policy behind a wrapper that writes down each call and passes
-/// it on unchanged.
+/// The selection reads a policy's type to choose what it hands it, the hash ring among it; under a
+/// type of its own the ring's policy would get no ring and use its fallback.
 #[derive(Debug)]
 struct Watched {
     inner: Arc<dyn LoadBalancingPolicy>,
     calls: Mutex<Vec<Call>>,
 }
 
-impl LoadBalancingPolicy for Watched {
-    fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+impl Watched {
+    fn told(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+        picked: Option<usize>,
+    ) -> Option<usize> {
         let key = info
             .headers
             .and_then(|headers| headers.get("x-smg-routing-key"))
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let picked = self.inner.select_worker(workers, info);
+        let walk = info.hash_ring.as_ref().map(|ring| {
+            let place = LentRing::position(ring.as_ref(), &key);
+            let mut reached: Vec<String> = Vec::new();
+            LentRing::walk(ring.as_ref(), place, &mut |url| {
+                let offered = workers.iter().any(|worker| worker.url() == url);
+                if offered && !reached.iter().any(|seen| seen == url) {
+                    reached.push(url.to_string());
+                }
+                reached.len() == workers.len()
+            });
+            (place, reached)
+        });
         self.calls.lock().expect("the calls").push(Call {
             offered: workers.iter().map(|w| w.url().to_string()).collect(),
             key,
             picked,
+            walk,
         });
         picked
+    }
+}
+
+impl LoadBalancingPolicy for Watched {
+    fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+        self.told(workers, info, self.inner.select_worker(workers, info))
+    }
+
+    fn select_worker_bounded(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        self.told(
+            workers,
+            info,
+            self.inner.select_worker_bounded(workers, info),
+        )
     }
 
     fn name(&self) -> &'static str {
         self.inner.name()
     }
 
+    fn honors_routing_key(&self) -> bool {
+        self.inner.honors_routing_key()
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
-        self
+        self.inner.as_any()
     }
 }
 
@@ -422,7 +441,6 @@ fn place_of(workers: &[Arc<dyn Worker>], url: &str) -> usize {
         .expect("a worker of the row")
 }
 
-/// A fresh registry holding a row's fleet, under fresh policies.
 struct Bed {
     stage: WorkerSelectionStage,
     watched: Arc<Watched>,
@@ -433,6 +451,10 @@ struct Bed {
 
 impl Bed {
     fn new(encode_policy: &str, fleet: &Fleet) -> Self {
+        Self::under(encode_policy, fleet, None)
+    }
+
+    fn under(encode_policy: &str, fleet: &Fleet, assignment: Option<&str>) -> Self {
         let registry = Arc::new(WorkerRegistry::new());
         let pool = |role: WorkerType, workers: &[Reg]| -> Vec<Arc<dyn Worker>> {
             workers
@@ -470,7 +492,24 @@ impl Bed {
             inner: PolicyFactory::create_from_config(&config_of(encode_policy)),
             calls: Mutex::new(Vec::new()),
         });
-        let policies = PolicyRegistry::new(config_of("random"));
+        let policies = match assignment {
+            None => PolicyRegistry::new(config_of("random")),
+            // No eviction task: a row runs far inside any idle time.
+            Some(mode) => PolicyRegistry::with_override(
+                config_of("random"),
+                RoutingKeyOverrideConfig {
+                    enabled: true,
+                    eviction_interval_secs: 0,
+                    max_idle_secs: 0,
+                    assignment_mode: match mode {
+                        "delegate" => ManualAssignmentMode::Delegate,
+                        "min_load" => ManualAssignmentMode::MinLoad,
+                        other => panic!("no row records the assignment mode {other}"),
+                    },
+                    ..RoutingKeyOverrideConfig::default()
+                },
+            ),
+        };
         policies.set_prefill_policy(PolicyFactory::create_from_config(&config_of(BY_COUNT)));
         policies.set_decode_policy(PolicyFactory::create_from_config(&config_of(BY_COUNT)));
         policies.set_encode_policy(Arc::clone(&watched) as Arc<dyn LoadBalancingPolicy>);
@@ -489,7 +528,6 @@ impl Bed {
         }
     }
 
-    /// What the gateway reads of each worker of the fleet.
     fn facts(&self) -> (Vec<Encoder>, Vec<Prefill>, Vec<Decode>) {
         let runtime = |worker: &Arc<dyn Worker>| worker.metadata().spec.runtime_type;
         let connector = |worker: &Arc<dyn Worker>| {
@@ -512,6 +550,9 @@ impl Bed {
             .map(|worker| Encoder {
                 runtime: runtime(worker).as_str(),
                 handoff: match PdProtocol::encode_handoff(runtime(worker)) {
+                    Some(EncodeHandoff::PreparedInput) => {
+                        worker.prepared_input().map(|_| "prepared_input")
+                    }
                     Some(EncodeHandoff::Push) => Some("push"),
                     Some(EncodeHandoff::Rendezvous) => Some("rendezvous"),
                     None => None,
@@ -522,6 +563,10 @@ impl Bed {
                 references: accepts_media_refs(worker.as_ref()),
                 open: worker.is_available(),
                 in_flight: worker.load(),
+                contract: prepared_contract(worker.as_ref()),
+                limit: worker
+                    .prepared_input()
+                    .and_then(|_| worker.max_running_requests()),
             })
             .collect();
         let prefills = self
@@ -544,6 +589,7 @@ impl Bed {
                             .collect()
                     })
                     .unwrap_or_default(),
+                contract: prepared_contract(worker.as_ref()),
             })
             .collect();
         let decodes = self
@@ -559,13 +605,30 @@ impl Bed {
         (encoders, prefills, decodes)
     }
 
-    /// One request through the gateway's selection of an encode, prefill and
-    /// decode set.
     fn answer(&self, request: &Request) -> Answer {
         self.watched.calls.lock().expect("the calls").clear();
+        if let Some([prefills, decodes]) = &request.loads {
+            for (pool, loads) in [(&self.prefills, prefills), (&self.decodes, decodes)] {
+                for (worker, &want) in pool.iter().zip(loads) {
+                    while worker.load() < want as usize {
+                        worker.increment_load();
+                    }
+                    while worker.load() > want as usize {
+                        worker.decrement_load();
+                    }
+                }
+            }
+        }
+        let mut headers = HeaderMap::new();
+        if let Some(key) = request.key {
+            headers.insert("x-smg-routing-key", key.parse().expect("the key's text"));
+        }
         let picked = self.stage.select_encode_prefill_decode_workers(
             MODEL,
-            PlacementInputs::default(),
+            PlacementInputs {
+                headers: request.key.map(|_| &headers),
+                ..PlacementInputs::default()
+            },
             &request.items,
             EpdDemands {
                 wire: None,
@@ -573,17 +636,22 @@ impl Bed {
                     media_refs: request.references,
                     vision: request.images,
                     pipeline: PipelinePin::Any,
+                    refs_stripped_decode: false,
+                    hints: false,
+                    detail: false,
                 },
                 decode_vision: request.decode_images,
                 image_fanout: request.fanout,
+                partition: CachePartitionDemand::default(),
             },
             None,
         );
         let calls = std::mem::take(&mut *self.watched.calls.lock().expect("the calls"));
-        let (assignments, prefill, decode, _runtime) = match picked {
+        let (assignments, prefill, decode, runtime) = match picked {
             Ok(picked) => picked,
             Err(failure) => return refusal(failure),
         };
+        let prepared = PdProtocol::encode_handoff(runtime) == Some(EncodeHandoff::PreparedInput);
         let offered = calls
             .first()
             .map(|call| call.offered.clone())
@@ -595,9 +663,17 @@ impl Bed {
         );
         let mut keys = Vec::with_capacity(calls.len());
         let mut encoders = Vec::with_capacity(calls.len());
+        let mut places = Vec::new();
+        let mut walks = Vec::new();
+        // A spread's chunk is handed the list less the encoders the earlier
+        // chunks took, and any other key the whole list.
+        let mut left = offered.clone();
         for (at, (call, assignment)) in calls.iter().zip(&assignments).enumerate() {
             assert_eq!(assignment.item_index, at, "the keys are placed in order");
-            assert_eq!(call.offered, offered, "one request, one list of encoders");
+            assert_eq!(call.offered, left, "one request, one list of encoders");
+            if prepared {
+                left.retain(|url| url != assignment.worker.url());
+            }
             assert_eq!(
                 call.picked.map(|picked| call.offered[picked].as_str()),
                 Some(assignment.worker.url()),
@@ -605,6 +681,15 @@ impl Bed {
             );
             keys.push(call.key.clone());
             encoders.push(place_of(&self.encoders, assignment.worker.url()));
+            if let Some((place, reached)) = call.walk.as_ref().filter(|_| prepared) {
+                places.push(*place);
+                walks.push(
+                    reached
+                        .iter()
+                        .map(|url| place_of(&self.encoders, url))
+                        .collect(),
+                );
+            }
         }
         Answer::Placed {
             prefill: place_of(&self.prefills, prefill.url()),
@@ -615,6 +700,8 @@ impl Bed {
                 .collect(),
             keys,
             encoders,
+            places,
+            walks,
         }
     }
 }
@@ -622,12 +709,11 @@ impl Bed {
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// The policy each side of the pair is picked by, in its configuration
-    /// spelling.
     prefill_policy: &'static str,
     decode_policy: &'static str,
-    /// The policy an item's encoder is picked by.
     encode_policy: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assignment: Option<&'static str>,
     encoders: Vec<Encoder>,
     prefills: Vec<Prefill>,
     decodes: Vec<Decode>,
@@ -648,8 +734,18 @@ fn row(
     fleet: &Fleet,
     requests: Vec<Request>,
 ) -> Row {
+    row_under(name, encode_policy, None, fleet, requests)
+}
+
+fn row_under(
+    name: &'static str,
+    encode_policy: &'static str,
+    assignment: Option<&'static str>,
+    fleet: &Fleet,
+    requests: Vec<Request>,
+) -> Row {
     let record = || {
-        let bed = Bed::new(encode_policy, fleet);
+        let bed = Bed::under(encode_policy, fleet, assignment);
         let facts = bed.facts();
         let outcome: Vec<Answer> = requests.iter().map(|request| bed.answer(request)).collect();
         (facts, outcome)
@@ -668,6 +764,7 @@ fn row(
         prefill_policy: BY_COUNT,
         decode_policy: BY_COUNT,
         encode_policy,
+        assignment,
         encoders,
         prefills,
         decodes,
@@ -676,7 +773,6 @@ fn row(
     }
 }
 
-/// The encoder the ring gives the one item of key `key` in `fleet`.
 fn owner_of(fleet: &Fleet, key: u8) -> usize {
     match Bed::new(RING, fleet).answer(&items(&[key])) {
         Answer::Placed { encoders, .. } => encoders[0],
@@ -684,8 +780,6 @@ fn owner_of(fleet: &Fleet, key: u8) -> usize {
     }
 }
 
-/// The first `n` one-byte keys the ring gives `n` different encoders of
-/// `fleet`.
 fn keys_of_different_owners(fleet: &Fleet, n: usize) -> Vec<u8> {
     let mut owners = Vec::new();
     let mut keys = Vec::new();
@@ -705,9 +799,6 @@ fn keys_of_different_owners(fleet: &Fleet, n: usize) -> Vec<u8> {
 fn rows() -> Vec<Row> {
     let mut rows = Vec::new();
 
-    // A pair on each of two runtimes. The pair is picked where an encoder is
-    // ready, and the items go to the encoders of the runtime it was picked
-    // on, whatever the other runtime's encoders hold.
     let two = |prefills: [u32; 2], encoders: [u32; 4]| {
         fleet(
             &[
@@ -786,7 +877,6 @@ fn rows() -> Vec<Row> {
         vec![items(&[1, 2, 3]).as_one()],
     ));
 
-    // A push: the producer and the consumer roles and their connector.
     let one = fleet(&[push_encoder(C1)], &[push_prefill(C1)], &[push_decode()]);
     rows.push(row(
         "push-a-producer-and-a-consumer-on-one-connector-pair",
@@ -932,7 +1022,6 @@ fn rows() -> Vec<Row> {
         vec![items(&[1])],
     ));
 
-    // A rendezvous, and references.
     let meeting = fleet(
         &[meet().holding(2), meet().holding(1)],
         &[meet()],
@@ -987,7 +1076,6 @@ fn rows() -> Vec<Row> {
         vec![items(&[1]).references()],
     ));
 
-    // Images: an encoder that takes them, and a decode that takes them.
     let blind = || push_encoder(C1).with("supports_vision", "false");
     let text_decode = || push_decode().with("supports_vision", "false");
     rows.push(row(
@@ -1050,7 +1138,6 @@ fn rows() -> Vec<Row> {
         vec![items(&[1]).decode_images()],
     ));
 
-    // What is ready against what is registered.
     rows.push(row(
         "no-ready-encoder-beside-a-registered-one-is-unavailable",
         BY_COUNT,
@@ -1102,8 +1189,6 @@ fn rows() -> Vec<Row> {
         vec![items(&[1]), items(&[1]).no_images(), items(&[])],
     ));
 
-    // The items and their keys: one item, three ring owners, the items as
-    // one key.
     let three = fleet(
         &[push_encoder(C1), push_encoder(C1), push_encoder(C1)],
         &[push_prefill(C1)],
@@ -1168,7 +1253,299 @@ fn rows() -> Vec<Row> {
         ),
         vec![items(&[1, 2, 3]).as_one(), items(&[1, 2, 3])],
     ));
+
+    // The ceiling is 1 while the encoders' requests sum under their number, else
+    // 5 * (sum + 1) / (4 * number), rounded up; a cap is the lesser of it and the limit.
+    let prepared = |encoders: [&'static str; 3], prefill: &'static str| {
+        let encoders = encoders.map(prepared_encoder);
+        fleet(
+            &encoders,
+            &[prepared_side(prefill)],
+            &[prepared_side(DECODE)],
+        )
+    };
+    let idle = prepared([ENCODER_A; 3], PREFILL_A);
+    let keys = keys_of_different_owners(&idle, 3);
+    let owners = keys.clone().into_iter().map(|key| owner_of(&idle, key));
+    let owners: Vec<usize> = owners.collect();
+    let one_each = || {
+        keys.iter()
+            .map(|&key| items(&[key]))
+            .collect::<Vec<Request>>()
+    };
+    let loaded = |held: [u32; 3], limits: [Option<&'static str>; 3]| {
+        let mut fleet = idle.clone();
+        for (at, &owner) in owners.iter().enumerate() {
+            let mut encoder = fleet.encoders[owner].clone().holding(held[at]);
+            if let Some(limit) = limits[at] {
+                encoder = encoder.with("max_running_requests", limit);
+            }
+            fleet.encoders[owner] = encoder;
+        }
+        fleet
+    };
+    let none = [None; 3];
+    rows.push(row(
+        "prepared-one-item-goes-to-its-key-s-owner-while-every-encoder-is-idle",
+        RING,
+        &idle,
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-an-owner-that-holds-a-request-beside-idle-encoders-is-passed",
+        RING,
+        &loaded([1, 0, 0], none),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-an-owner-under-the-ceiling-keeps-its-key",
+        RING,
+        &loaded([4, 3, 3], none),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-an-owner-at-the-ceiling-is-passed",
+        RING,
+        &loaded([5, 3, 3], none),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-an-owner-at-its-own-limit-is-passed",
+        RING,
+        &loaded([2, 2, 2], [Some("2"), None, None]),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-no-encoder-under-its-cap-the-least-loaded-takes-the-key",
+        RING,
+        &loaded([2, 1, 1], [Some("2"), Some("1"), Some("1")]),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-no-encoder-under-its-cap-one-under-its-limit-takes-the-key",
+        RING,
+        &loaded([9, 1, 1], [None, Some("1"), Some("1")]),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-every-encoder-at-its-limit-the-key-s-place-says-which",
+        RING,
+        &loaded([1, 1, 1], [Some("1"); 3]),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-a-prefill-is-offered-the-encoders-of-its-contract",
+        RING,
+        &prepared([ENCODER_A, ENCODER_B, ENCODER_A], PREFILL_A),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-a-prefill-of-the-other-contract-is-offered-its-one-encoder",
+        RING,
+        &prepared([ENCODER_A, ENCODER_B, ENCODER_A], PREFILL_B),
+        one_each(),
+    ));
+    let by_count = fleet(
+        &[
+            prepared_encoder(ENCODER_A).holding(2),
+            prepared_encoder(ENCODER_A)
+                .holding(1)
+                .with("max_running_requests", "1"),
+        ],
+        &[prepared_side(PREFILL_A)],
+        &[prepared_side(DECODE)],
+    );
+    rows.push(row(
+        "prepared-by-count-the-encoder-that-holds-fewer-takes-the-item-at-its-limit",
+        BY_COUNT,
+        &by_count,
+        vec![items(&[1]), items(&[2])],
+    ));
+
+    // Light encoders hold fewer than two requests and fewer than their limit; a chunk is placed by
+    // its first item, over the light encoders no earlier chunk took.
+    let fresh = |key: &u8| !keys.contains(key);
+    let twin = (1..=u8::MAX).find(|key| fresh(key) && owner_of(&idle, *key) == owners[0]);
+    let twin = twin.expect("a second key of the first owner");
+    let fifth = (1..=u8::MAX).find(|key| fresh(key) && *key != twin);
+    let fifth = fifth.expect("a fifth key");
+    let several = || {
+        vec![
+            items(&keys[..2]),
+            items(&[keys[0], twin]),
+            items(&keys),
+            items(&[keys[0], twin, keys[1], fifth, keys[2]]),
+        ]
+    };
+    rows.push(row(
+        "prepared-several-items-take-a-chunk-each-while-every-encoder-is-idle",
+        RING,
+        &idle,
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-the-ceiling-is-counted-over-the-light-encoders-left",
+        RING,
+        &loaded([1, 1, 0], none),
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-two-light-encoders-take-two-chunks",
+        RING,
+        &loaded([2, 0, 1], none),
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-an-encoder-at-its-own-limit-is-not-light",
+        RING,
+        &loaded([1, 0, 0], [Some("1"), None, None]),
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-one-light-encoder-takes-the-whole-request",
+        RING,
+        &loaded([2, 1, 2], none),
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-no-light-encoder-one-of-all-takes-the-whole-request",
+        RING,
+        &loaded([2, 2, 3], none),
+        several(),
+    ));
+    // The second encoder stands at its limit, and is not light.
+    let light_by_count = |held: [u32; 2]| {
+        fleet(
+            &[
+                prepared_encoder(ENCODER_A).holding(held[0]),
+                prepared_encoder(ENCODER_A)
+                    .holding(1)
+                    .with("max_running_requests", "1"),
+                prepared_encoder(ENCODER_A).holding(held[1]),
+                prepared_encoder(ENCODER_A).holding(3),
+            ],
+            &[prepared_side(PREFILL_A)],
+            &[prepared_side(DECODE)],
+        )
+    };
+    rows.push(row(
+        "prepared-by-count-several-items-take-the-two-light-encoders-the-one-that-holds-fewer-first",
+        BY_COUNT,
+        &light_by_count([1, 0]),
+        vec![items(&[1, 2]), items(&[1, 2, 3])],
+    ));
+    rows.push(row(
+        "prepared-by-count-several-items-take-the-one-light-encoder",
+        BY_COUNT,
+        &light_by_count([1, 2]),
+        vec![items(&[1, 2, 3])],
+    ));
+    rows.push(row(
+        "prepared-by-count-several-items-with-no-light-encoder-take-the-one-that-holds-fewer",
+        BY_COUNT,
+        &fleet(
+            &[
+                prepared_encoder(ENCODER_A).holding(3),
+                prepared_encoder(ENCODER_A).holding(2),
+            ],
+            &[prepared_side(PREFILL_A)],
+            &[prepared_side(DECODE)],
+        ),
+        vec![items(&[1, 2, 3])],
+    ));
+
+    let pinned = fleet(
+        &[push_encoder(C1), push_encoder(C1).holding(2)],
+        &[push_prefill(C1), push_prefill(C1).holding(1)],
+        &[push_decode().holding(1), push_decode()],
+    );
+    rows.push(row_under(
+        "sticky-a-key-keeps-its-pair-past-the-loads-with-items-and-without",
+        BY_COUNT,
+        Some("delegate"),
+        &pinned,
+        vec![
+            items(&[1]).keyed("k1"),
+            items(&[2]).keyed("k1").behind_loads(&[3, 1], &[1, 3]),
+            items(&[3]).keyed("k2"),
+            items(&[4]),
+            items(&[]).keyed("k1"),
+            items(&[5]).keyed("k2").behind_loads(&[1, 3], &[3, 1]),
+            items(&[6]).keyed("k1"),
+            items(&[7]),
+        ],
+    ));
+    rows.push(row_under(
+        "sticky-min-load-a-new-key-takes-each-sides-least-load-and-keeps-it",
+        BY_COUNT,
+        Some("min_load"),
+        &pinned,
+        vec![
+            items(&[1]).keyed("k1"),
+            items(&[2]).keyed("k1").behind_loads(&[3, 1], &[1, 3]),
+            items(&[3]).keyed("k2"),
+            items(&[4]).keyed("k1"),
+        ],
+    ));
+    let ringed = fleet(
+        &[push_encoder(C1), push_encoder(C1), push_encoder(C1)],
+        &[push_prefill(C1), push_prefill(C1).holding(1)],
+        &[push_decode().holding(1), push_decode()],
+    );
+    let of_items = keys_of_different_owners(&ringed, 3);
+    rows.push(row_under(
+        "sticky-an-item-goes-by-its-content-whatever-key-its-request-carries",
+        RING,
+        Some("delegate"),
+        &ringed,
+        vec![
+            items(&of_items).keyed("k1"),
+            items(&of_items).keyed("k2"),
+            items(&of_items[..2]),
+            items(&[of_items[2], of_items[0]]).keyed("k1"),
+        ],
+    ));
     rows
+}
+
+fn sheet_under(commit: String) -> (Sheet, String) {
+    let sheet = Sheet {
+        recorded_from: commit,
+        policy: "encode_pair",
+        rows: rows(),
+    };
+    let text = serde_json::to_string_pretty(&sheet).expect("the sheet serializes");
+    (sheet, text + "\n")
+}
+
+#[test]
+fn the_recorder_writes_the_sheet_the_crate_replays() {
+    let kept = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/grand_central/tests/classic/sheets/encode_pair.json"
+    ))
+    .expect("the checked-in sheet");
+    let rows_of = |text: &str| {
+        let sheet: serde_json::Value = serde_json::from_str(text).expect("a sheet");
+        let rows = sheet["rows"].as_array().cloned().unwrap_or_default();
+        (sheet["recorded_from"].as_str().map(str::to_string), rows)
+    };
+    let (commit, was) = rows_of(&kept);
+    let (_, text) = sheet_under(commit.expect("the commit the sheet was recorded from"));
+    if text != kept {
+        let (_, now) = rows_of(&text);
+        let differing: Vec<_> = now
+            .iter()
+            .zip(&was)
+            .filter(|(now, was)| now != was)
+            .map(|(now, _)| now["name"].clone())
+            .collect();
+        panic!(
+            "the recorder writes {} rows and the sheet holds {}; the rows that differ: {differing:?}",
+            now.len(),
+            was.len()
+        );
+    }
 }
 
 #[test]
@@ -1179,15 +1556,10 @@ fn record_the_classic_encode_pair_rows() {
     );
     let commit =
         std::env::var("CLASSIC_ROWS_COMMIT").expect("CLASSIC_ROWS_COMMIT names the commit");
-    let sheet = Sheet {
-        recorded_from: commit,
-        policy: "encode_pair",
-        rows: rows(),
-    };
+    let (sheet, text) = sheet_under(commit);
     fs::create_dir_all(&out).expect("the output directory");
     let path = out.join("encode_pair.json");
-    let text = serde_json::to_string_pretty(&sheet).expect("the sheet serializes");
-    fs::write(&path, text + "\n").expect("the sheet is written");
+    fs::write(&path, text).expect("the sheet is written");
     for row in &sheet.rows {
         println!(
             "ROW {}: {}",

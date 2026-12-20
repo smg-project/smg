@@ -1,0 +1,127 @@
+//! Only the deepest matching node supplies tenants, so a stale or ineligible worker can hide
+//! another worker's shorter match.
+//! A same-address replacement queues its address too where it leaves a list or moves a fact other
+//! than its models (`Held::tell_a_list_left`).
+
+use std::{
+    collections::HashMap,
+    mem,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use kv_index::{TenantId, TokenTree};
+use parking_lot::Mutex;
+
+use crate::document::AppliedSpec;
+
+struct Kept {
+    tree: Arc<TokenTree>,
+    met: Instant,
+}
+
+#[derive(Default)]
+struct Standing {
+    models: HashMap<Box<str>, Kept>,
+    left: Vec<TenantId>,
+}
+
+#[derive(Default)]
+pub(crate) struct SentTrees {
+    standing: Mutex<Standing>,
+    passing: Arc<AtomicBool>,
+}
+
+impl SentTrees {
+    /// IDs per page. Matching must stop at a whole hash (two halves).
+    pub(crate) const PAGE: usize = 2;
+
+    pub(crate) fn token_tree(&self, model: &str) -> Arc<TokenTree> {
+        let mut standing = self.standing.lock();
+        if let Some(kept) = standing.models.get(model) {
+            return Arc::clone(&kept.tree);
+        }
+        let tree = Arc::new(TokenTree::with_config(Self::PAGE, Default::default()));
+        let kept = Kept {
+            tree: Arc::clone(&tree),
+            met: Instant::now(),
+        };
+        standing.models.insert(model.into(), kept);
+        tree
+    }
+
+    /// Queue only the address in the holder's turn. The next pass removes it from every tree,
+    /// including entries sent to a new worker at that address before the pass.
+    pub(crate) fn left(&self, address: &str) {
+        self.standing.lock().left.push(TenantId::from(address));
+    }
+
+    /// `None` if nothing is due or a pass is outstanding; `u32::MAX` for `sweep_s` disables sizing.
+    pub(crate) fn due(&self, spec: &AppliedSpec, now: Instant) -> Option<Pass> {
+        if self.passing.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut standing = self.standing.lock();
+        let left = mem::take(&mut standing.left);
+        let mut trees = Vec::new();
+        let mut sized = Vec::new();
+        let block = u64::from(spec.block_size().max(1));
+        for (model, kept) in &mut standing.models {
+            if !left.is_empty() {
+                trees.push(Arc::clone(&kept.tree));
+            }
+            let entry = spec.index_for(model);
+            let every = Duration::from_secs(u64::from(entry.sweep_s));
+            if entry.sweep_s != u32::MAX && now.saturating_duration_since(kept.met) >= every {
+                kept.met = now;
+                let pages = usize::try_from((entry.max_size / block).max(1)).unwrap_or(usize::MAX);
+                sized.push((Arc::clone(&kept.tree), pages.saturating_mul(Self::PAGE)));
+            }
+        }
+        if trees.is_empty() && sized.is_empty() {
+            return None;
+        }
+        self.passing.store(true, Ordering::Release);
+        Some(Pass {
+            left,
+            trees,
+            sized,
+            passing: Arc::clone(&self.passing),
+        })
+    }
+}
+
+/// Run on a thread that may block: it walks whole trees.
+pub(crate) struct Pass {
+    left: Vec<TenantId>,
+    trees: Vec<Arc<TokenTree>>,
+    sized: Vec<(Arc<TokenTree>, usize)>,
+    passing: Arc<AtomicBool>,
+}
+
+impl Pass {
+    pub(crate) fn run(self) {
+        for tree in &self.trees {
+            for worker in &self.left {
+                tree.remove_tenant_all(worker);
+            }
+        }
+        for (tree, size) in &self.sized {
+            tree.evict_tenant_by_size(*size);
+        }
+    }
+}
+
+impl Drop for Pass {
+    /// Even an unrun pass must release the next tick.
+    fn drop(&mut self) {
+        self.passing.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/worker_host/sent_trees/tests.rs"]
+mod tests;

@@ -1,4 +1,3 @@
-//! MiniMax-M3 image source-size policy, shared by router and Rust worker fetching.
 use std::sync::Arc;
 
 use image::{
@@ -8,28 +7,83 @@ use image::{
 
 use crate::{
     buffer_pool,
-    types::{ImageFrame, ImageSize},
+    tracker::{MAX_VIDEO_LONG_SIDE, MIN_VIDEO_LONG_SIDE, VIDEO_LONG_SIDE_FACTOR},
+    types::{ImageDetail, ImageFrame, ImageSize, VideoClip},
     vision::transforms::{resize_bicubic_torch_aa, round_half_to_even},
     MediaConnectorError,
 };
 
-/// Short-side floor, applied only when the source does not exceed the long-side cap.
+/// Short side an image is scaled up to when its aligned size is refused and its long side is
+/// within the cap.
 pub const MIN_SHORT_SIDE: u32 = 112;
+const ALIGNED_FLOOR: u32 = 168;
 /// Hard limit on aligned image pixels, checked before decoding.
 pub const IMAGE_MAX_TOTAL_PIXELS: u64 = 12_845_056;
-/// Default image long-side cap.
+/// Hard limit on temporal-merged video pixels per request (MiniMax-M3 / M3.1-Flash API spec):
+/// `scaled_width * scaled_height * ceil(frames / 2)`, as `temporal_patch_size = 2` merges pairs.
+pub const VIDEO_MAX_TOTAL_PIXELS: u64 = 301_056_000;
 pub const IMAGE_DEFAULT_LONG_SIDE: u32 = 2016;
-/// Internal processor marker for images whose source geometry was already planned.
+pub(crate) const VIDEO_DEFAULT_LONG_SIDE: u32 = 672;
+/// Preprocessor-config key whose `true` says the images were already resized to MiniMax's grid.
 pub const RESIZED_KEY: &str = "minimax_media_resized";
-/// Internal selector for the SGLang MiniMax M3.1 day-0 resize contract.
+/// Preprocessor-config key whose `true` selects SGLang's MiniMax M3.1 resize rules.
 pub const SGLANG_RESIZE_KEY: &str = "minimax_sglang_resize";
+const IMAGE_DETAIL_LONG_SIDE: [u32; 3] = [672, IMAGE_DEFAULT_LONG_SIDE, 3584];
+const VIDEO_DETAIL_LONG_SIDE: [u32; 3] = [504, VIDEO_DEFAULT_LONG_SIDE, 1288];
+
+/// Long-side pixel cap of an image [`ImageDetail`] tier.
+pub const fn image_detail_long_side(detail: ImageDetail) -> u32 {
+    match detail {
+        ImageDetail::Low => IMAGE_DETAIL_LONG_SIDE[0],
+        ImageDetail::Auto => IMAGE_DETAIL_LONG_SIDE[1],
+        ImageDetail::High => IMAGE_DETAIL_LONG_SIDE[2],
+    }
+}
+
+/// Per-frame long-side pixel cap of a video [`ImageDetail`] tier.
+pub const fn video_detail_long_side(detail: ImageDetail) -> u32 {
+    match detail {
+        ImageDetail::Low => VIDEO_DETAIL_LONG_SIDE[0],
+        ImageDetail::Auto => VIDEO_DETAIL_LONG_SIDE[1],
+        ImageDetail::High => VIDEO_DETAIL_LONG_SIDE[2],
+    }
+}
+
+pub(crate) const fn video_detail_long_side_override(detail: ImageDetail) -> Option<u32> {
+    match detail {
+        ImageDetail::Low => Some(VIDEO_DETAIL_LONG_SIDE[0]),
+        ImageDetail::Auto => None,
+        ImageDetail::High => Some(VIDEO_DETAIL_LONG_SIDE[2]),
+    }
+}
+
+/// A stated `cap` equal to a modality's default counts as unstated there, as the model's processor
+/// reads it. `None` leaves that modality's parts sized as without the words.
+pub fn request_long_sides(detail: Option<&str>, cap: Option<u32>) -> (Option<u32>, Option<u32>) {
+    let tier = match detail {
+        None | Some("" | "auto" | "default") => 1,
+        Some("low") => 0,
+        Some("high") => 2,
+        Some(_) => return (None, None),
+    };
+    let stated = |tiers: [u32; 3]| cap.filter(|cap| *cap != tiers[1]).unwrap_or(tiers[tier]);
+    let image = stated(IMAGE_DETAIL_LONG_SIDE);
+    let video = stated(VIDEO_DETAIL_LONG_SIDE);
+    let video = video - video % VIDEO_LONG_SIDE_FACTOR;
+    (
+        (image != IMAGE_DEFAULT_LONG_SIDE
+            && (VIDEO_LONG_SIDE_FACTOR..=IMAGE_DETAIL_LONG_SIDE[2]).contains(&image))
+        .then_some(image),
+        (video != VIDEO_DEFAULT_LONG_SIDE
+            && (MIN_VIDEO_LONG_SIDE..=MAX_VIDEO_LONG_SIDE).contains(&video))
+        .then_some(video),
+    )
+}
 
 #[cfg(test)]
 #[path = "minimax_resize_tests.rs"]
 mod tests;
 
-/// Branch on original dimensions, then use the model's nearest patch-grid
-/// alignment (ties to even, like Python round). Never round the input cap.
 pub(crate) fn dimensions(
     width: u32,
     height: u32,
@@ -43,6 +97,14 @@ pub(crate) fn dimensions(
             ParameterError::from_kind(ParameterErrorKind::DimensionMismatch),
         )));
     }
+    let (w, h) = aligned(width, height, cap);
+    let within = |long: u32, short: u32| f64::from(long) / f64::from(short) <= 200.0;
+    if u64::from(w) * u64::from(h) <= IMAGE_MAX_TOTAL_PIXELS
+        && within(width.max(height), width.min(height))
+        && within(w.max(h), w.min(h))
+    {
+        return Ok((w, h));
+    }
     let long = width.max(height);
     let short = width.min(height);
     let (numerator, denominator) = if long > cap {
@@ -52,8 +114,7 @@ pub(crate) fn dimensions(
     } else {
         (1, 1)
     };
-    // A float scale can move an exact half-grid tie above or below the tie.
-    // u32 * u32 fits u64, including the largest positive source and cap.
+    // A float scale can move an exact half-grid tie above or below the tie; u32 * u32 fits u64.
     let align = |side: u32| {
         let n = u64::from(side) * u64::from(numerator);
         let d = u64::from(denominator) * 28;
@@ -74,7 +135,40 @@ pub(crate) fn dimensions(
     Ok((w as u32, h as u32))
 }
 
-/// Match SGLang day-0 nearest-grid alignment with a bounded short-side floor.
+pub(crate) fn aligned(width: u32, height: u32, cap: u32) -> (u32, u32) {
+    // The floors follow the processor's float arithmetic operation for operation: 153 * (168.0 /
+    // 153) lands above 168 and rounds up to 169.
+    let floor = f64::from(ALIGNED_FLOOR);
+    let enlarged = |(w, h): (f64, f64), scale: f64| ((w * scale).ceil(), (h * scale).ceil());
+    let mut sides = (f64::from(width), f64::from(height));
+    if sides.0 * sides.1 < floor * floor {
+        sides = enlarged(sides, (floor * floor / (sides.0 * sides.1)).sqrt());
+    }
+    let short = sides.0.min(sides.1);
+    if short < floor {
+        sides = enlarged(sides, floor / short);
+    }
+    let w = (sides.0 as u64).next_multiple_of(28);
+    let h = (sides.1 as u64).next_multiple_of(28);
+    let (long, cap) = (w.max(h), u64::from(cap - cap % 28));
+    let fit = |side: u64| {
+        let side = if long > cap {
+            // The product of the largest enlarged side and cap passes 64 bits.
+            (u128::from(side) * u128::from(cap) / u128::from(long)) as u64
+        } else {
+            side
+        };
+        // A cap under one cell, or a ratio the cap cannot hold, scales a side
+        // to nothing: it keeps one cell. No side is above the u32 cap.
+        side.next_multiple_of(28).max(28) as u32
+    };
+    (fit(w), fit(h))
+}
+
+pub(crate) fn clip_dimensions(width: u32, height: u32, cap: Option<u32>) -> (u32, u32) {
+    aligned(width, height, cap.unwrap_or(VIDEO_DEFAULT_LONG_SIDE))
+}
+
 pub(crate) fn sglang_dimensions(
     width: u32,
     height: u32,
@@ -104,7 +198,18 @@ pub(crate) fn sglang_dimensions(
     Ok((align(width), align(height)))
 }
 
-/// Reject oversized output before allocating pixels.
+pub(crate) fn check_video_pixel_budget(
+    width: u32,
+    height: u32,
+    frame_count: usize,
+) -> Result<(), MediaConnectorError> {
+    let temporal_groups = (frame_count as u64).div_ceil(2);
+    let pixels = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(temporal_groups);
+    budget(pixels, VIDEO_MAX_TOTAL_PIXELS, "video")
+}
+
 fn budget(pixels: u64, limit: u64, modality: &'static str) -> Result<(), MediaConnectorError> {
     if pixels > limit {
         return Err(MediaConnectorError::PixelBudgetExceeded {
@@ -116,7 +221,6 @@ fn budget(pixels: u64, limit: u64, modality: &'static str) -> Result<(), MediaCo
     Ok(())
 }
 
-/// Resize directly to the planned patch grid with the M3 uint8 bicubic kernel.
 pub(crate) fn resize_image(image: DynamicImage, width: u32, height: u32) -> DynamicImage {
     if (image.width(), image.height()) == (width, height) {
         return image;
@@ -144,7 +248,6 @@ pub(crate) fn resize_image(image: DynamicImage, width: u32, height: u32) -> Dyna
     resized
 }
 
-/// Include effective geometry in the pixel-cache identity.
 fn resized_hash(hash: &str, width: u32, height: u32, sglang: bool) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"minimax-m3-source-resize-v1");
@@ -157,7 +260,23 @@ fn resized_hash(hash: &str, width: u32, height: u32, sglang: bool) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Plan from the original header while retaining lazy decode and transparency.
+/// Pixel-budget admission is left to [`MiniMaxM3VisionProcessor`], which knows explicit
+/// `max_pixels` / `min_pixels` overrides.
+pub(crate) fn clip(clip: &mut VideoClip, cap: Option<u32>) {
+    let frame = clip
+        .frames
+        .first()
+        .map(|frame| (frame.width(), frame.height()))
+        .or_else(|| {
+            let frame = clip.rgb_video.as_ref()?.frames.first()?;
+            Some((frame.width, frame.height))
+        });
+    if let Some((width, height)) = frame.filter(|&(width, height)| width > 0 && height > 0) {
+        let (width, height) = clip_dimensions(width, height, cap);
+        clip.hash = resized_hash(&clip.hash, width, height, false);
+    }
+}
+
 pub(crate) fn image(
     frame: Arc<ImageFrame>,
     cap: u32,
@@ -165,7 +284,6 @@ pub(crate) fn image(
     image_for_runtime(frame, cap, false)
 }
 
-/// Plan the engine's source geometry while retaining lazy image decoding.
 pub(crate) fn image_for_runtime(
     frame: Arc<ImageFrame>,
     cap: u32,
@@ -188,6 +306,7 @@ pub(crate) fn image_for_runtime(
             None,
         )
         .with_transparency(frame.transparency())
+        .with_header_orientation(frame.header_orientation)
         .with_minimax_resize()
         .with_minimax_sglang_resize(sglang),
     ))

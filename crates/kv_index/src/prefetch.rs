@@ -1,18 +1,6 @@
-//! A read-prefetch hint, so a batch of hash-table probes can have its cache misses overlap: call
-//! it on the home slots of the keys a few steps ahead, then probe.
-//!
-//! A prefetch is advice to the cache, never a load: it cannot fault, cannot change program state,
-//! and may be ignored by the hardware. That is why [`prefetch_read`] is a safe function for any
-//! pointer, aligned or not, mapped or not, dangling or null. The function is a no-op on targets
-//! without a prefetch instruction.
-//!
-//! This is the crate's one unsafe line, behind a safe function; the workspace denies unsafe code
-//! and the exception is scoped to that function, not to a crate of its own.
-
 #![deny(unsafe_op_in_unsafe_fn)]
 
-/// Hint that the cache line at `pointer` will be read soon (first-level cache, keep). Sound for
-/// any pointer: a prefetch instruction never faults and has no effect on program state.
+/// Sound for any pointer: a prefetch instruction never faults and has no effect on program state.
 #[inline(always)]
 #[cfg_attr(
     any(target_arch = "aarch64", target_arch = "x86_64"),
@@ -49,22 +37,5 @@ pub fn prefetch_read<T>(pointer: *const T) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::prefetch_read;
-
-    #[test]
-    fn prefetching_a_stack_value_is_harmless() {
-        let value = [7u64; 16];
-        prefetch_read(value.as_ptr());
-        prefetch_read(&value[15]);
-        assert_eq!(value[3], 7);
-    }
-
-    #[test]
-    fn prefetching_dangling_and_null_pointers_does_not_fault() {
-        let dangling = 0x7f00_0000_0000usize as *const u64;
-        prefetch_read(dangling);
-        prefetch_read(core::ptr::null::<u64>());
-        prefetch_read(usize::MAX as *const u8);
-    }
-}
+#[path = "../tests/unit/prefetch/tests.rs"]
+mod tests;

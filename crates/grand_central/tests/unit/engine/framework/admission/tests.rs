@@ -1,0 +1,3148 @@
+use std::{
+    cell::RefCell,
+    cmp::Reverse,
+    rc::Rc,
+    sync::{atomic::Ordering::Relaxed, Arc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use smg_worker::{
+    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    load::{
+        port::{LoadSink, PollMode, PolledMember, PolledRanks},
+        state::{one_rank_load_reqs_only, LoadSnapshot},
+    },
+    test_support::{
+        counting_url_reads, no_health_check, ready_worker, WorkerMonitor, WorkerRegistry,
+    },
+    worker::{
+        LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse,
+        WorkerSpec, WorkerStatus,
+    },
+};
+
+use super::{
+    booked::Key, percent_of, AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, TicketEnd, DECODES, ENDS, FIRST,
+};
+use crate::{
+    engine::{
+        decision::Target,
+        records::{worker_id, DecisionClock, WorkerVerdict},
+        view::{Candidate, RequestFacts, Role, WorkerId},
+    },
+    stages::cost_terms::{Coefficients, CostTerm, LoadField},
+    tracking::{
+        dispatch_credit::{DispatchCredit, SentSettings},
+        lease::{Lease, Membership, Side},
+    },
+};
+
+mod charged;
+mod drift;
+mod follows;
+mod interleaved;
+mod limited;
+mod load_gates;
+pub(super) mod load_panics;
+pub(super) mod look;
+mod measure;
+mod ranks;
+mod reserved;
+mod shared;
+mod signals;
+mod starting;
+mod window;
+pub(super) use interleaved::run_the_crossing_step;
+
+const MODEL: &str = "model-a";
+const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
+const MAX_AGE: Duration = Duration::from_secs(15);
+const COUNT_ONLY: Hold = Hold::NONE;
+
+impl Admitted {
+    pub(crate) fn untold_counts(&self) -> usize {
+        self.untold.len()
+    }
+
+    pub(crate) fn untold_sent(&self, pool: usize, row: &Candidate) -> u32 {
+        let facts = RequestFacts::default();
+        let counts = self.untold.iter().filter(|(of, _)| *of == pool);
+        counts
+            .map(|(_, count)| count.read(&facts, row).requests)
+            .sum()
+    }
+
+    pub(crate) fn untold_holds(&self) -> bool {
+        let facts = RequestFacts::default();
+        let mut counts = self.untold.iter();
+        counts.any(|(_, count)| count.pass(&facts).holds_any())
+    }
+}
+
+fn load_limit(
+    terms: &[(CostTerm, f64)],
+    capacity: f64,
+    sent: Option<&Arc<DispatchCredit>>,
+) -> LoadLimitRule {
+    LoadLimitRule {
+        role: "single",
+        index: 0,
+        pool: 0,
+        terms: Coefficients::of(terms),
+        loads: terms.iter().any(|(term, _)| term.reads_load()),
+        bound: capacity,
+        rest: 100,
+        reopen: 50,
+        sent: sent.cloned(),
+        untold: None,
+        uncached: 0.0,
+        left: None,
+        signals: Box::default(),
+        capacity: None,
+    }
+}
+
+fn queued_and_sent(limit: f64) -> LoadLimitRule {
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    load_limit(&terms, limit, Some(&tally))
+}
+
+struct Room {
+    admitted: Admitted,
+    load_limits: Arc<LoadLimits>,
+    clock: DecisionClock,
+    workers: Arc<[Arc<dyn Worker>]>,
+    ids: Vec<WorkerId>,
+}
+
+fn list(from: usize, workers: usize) -> Arc<[Arc<dyn Worker>]> {
+    let urls = (from..from + workers).map(|at| format!("http://worker-{at}:8000"));
+    urls.map(|url| ready_worker(&url, MODEL)).collect()
+}
+
+fn room(rules: Vec<LoadLimitRule>, workers: usize) -> Room {
+    room_of(|_| rules, workers)
+}
+
+fn room_of(rules: impl FnOnce(&mut Admitted) -> Vec<LoadLimitRule>, workers: usize) -> Room {
+    room_holding(COUNT_ONLY, rules, workers)
+}
+
+fn room_holding(
+    hold: Hold,
+    rules: impl FnOnce(&mut Admitted) -> Vec<LoadLimitRule>,
+    workers: usize,
+) -> Room {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    let rules = rules(&mut admitted);
+    admitted.admit("batch", (i32::MIN, -1), rules, hold, [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("the admission is on");
+    let workers = list(0, workers);
+    let ids = workers.iter().map(|worker| worker_id(&**worker)).collect();
+    Room {
+        admitted,
+        load_limits,
+        clock: DecisionClock::new(),
+        workers,
+        ids,
+    }
+}
+
+impl Room {
+    fn overloaded(&self, worker: usize) -> bool {
+        let verdicts = self.admitted.verdicts(&self.load_limits, Some(-100));
+        verdicts
+            .overloaded(Role::Single, (self.ids[worker], 0))
+            .expect("a worker with a limit")
+    }
+
+    fn loads(&self, queued: &[(usize, i32)], at: Instant) -> Arc<LoadSnapshot> {
+        let each: Vec<_> = queued
+            .iter()
+            .map(|&(worker, queued)| (worker, queued, at))
+            .collect();
+        self.loads_each(&each)
+    }
+
+    fn loads_each(&self, reports: &[(usize, i32, Instant)]) -> Arc<LoadSnapshot> {
+        let reports = reports.iter().map(|&(worker, queued, at)| {
+            let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+            report.sampled_at = Some(at);
+            (self.workers[worker].url().to_owned(), report)
+        });
+        LoadSnapshot::from_loads_for_test(reports.collect())
+    }
+
+    fn staffed(&self, loads: &LoadSnapshot, now: Instant) {
+        self.staffed_among(None, loads, now);
+    }
+
+    /// The room's list is asked first, under bindings that hold their
+    /// workers to labels: the workers at the places of `cut` carry them.
+    fn staffed_among(&self, cut: Option<&[u32]>, loads: &LoadSnapshot, now: Instant) {
+        let list = (&self.workers, &*self.ids, cut);
+        let (admitted, clock) = (&self.admitted, &self.clock);
+        admitted.staffed(&self.load_limits, 0, list, Some(loads), clock, now);
+    }
+
+    fn first(&self) -> (f64, f64, u32) {
+        let mut first = None;
+        self.admitted.uses(|load_limit| {
+            first = first.or(Some((
+                load_limit.used,
+                load_limit.ceiling,
+                load_limit.workers,
+            )));
+        });
+        first.expect("a load limit of a model that was asked")
+    }
+
+    fn pick(&self, seed: u64, worker: usize, part: Part) -> bool {
+        let target = Target {
+            id: self.ids[worker],
+            ..Target::default()
+        };
+        let load_limits = &self.load_limits;
+        self.admitted
+            .record(Key::Seed(seed), load_limits, part, FIRST, &target)
+    }
+
+    fn send(&self, tally: &DispatchCredit, worker: usize, tokens: u32, at: Instant) {
+        let lease = Lease {
+            issued_micros: self.clock.micros(at),
+            tokens,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: self.ids[worker],
+            ..Target::default()
+        };
+        tally.dispatched(&lease, &target, Side::Single, 0, || true);
+        let part = Part {
+            tokens,
+            uncached: 0,
+        };
+        self.admitted.sent(self.ids[worker], 0, part);
+    }
+
+    fn send_untold(&self, worker: usize, tokens: u32, at: Instant) {
+        let lease = Lease {
+            issued_micros: self.clock.micros(at),
+            tokens,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: self.ids[worker],
+            ..Target::default()
+        };
+        self.admitted
+            .dispatched_untold(&lease, &target, Side::Single, 0, &|| true);
+        let part = Part {
+            tokens,
+            uncached: 0,
+        };
+        self.admitted.sent(self.ids[worker], 0, part);
+    }
+}
+
+fn keeping(
+    terms: &[(CostTerm, f64)],
+    capacity: f64,
+    tally: &Arc<DispatchCredit>,
+    workers: usize,
+) -> Room {
+    let rules = |admitted: &mut Admitted| {
+        let untold = Some(admitted.untold_count(0, tally));
+        vec![LoadLimitRule {
+            untold,
+            ..load_limit(terms, capacity, Some(tally))
+        }]
+    };
+    room_of(rules, workers)
+}
+
+fn request(priority: i32) -> RequestFacts<'static> {
+    RequestFacts {
+        model: MODEL,
+        priority,
+        prompt_tokens: 100,
+        ..RequestFacts::default()
+    }
+}
+
+fn judge(load_limits: &LoadLimits, facts: &RequestFacts<'_>) -> Option<Judged> {
+    if !load_limits.holds(facts.priority) || facts.attempt != 0 {
+        return None;
+    }
+    let judged = if load_limits.open() {
+        Judged::Passed
+    } else {
+        Judged::WouldHold
+    };
+    load_limits.count(facts.priority, judged);
+    Some(judged)
+}
+
+#[test]
+fn a_load_limit_tells_its_workers_together_and_a_report_restates_its_own_workers_part() {
+    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1), (1, 2)], start), start);
+    assert_eq!(
+        room.first(),
+        (3.0, 8.0, 2),
+        "what the two workers hold together, and two capacities"
+    );
+    let later = start + Duration::from_secs(1);
+    let next = room.loads_each(&[(0, 5, later), (1, 9, start)]);
+    room.admitted.reported(&next, &room.clock, later);
+    assert_eq!(room.first(), (7.0, 8.0, 2), "one worker's part moved");
+}
+
+#[test]
+fn a_worker_is_overloaded_at_its_limit_and_has_room_again_at_its_reopen_mark() {
+    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
+    let start = Instant::now();
+    let judged = |queued, second| {
+        let at = start + Duration::from_secs(second);
+        room.admitted
+            .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+        room.overloaded(0)
+    };
+    room.staffed(&room.loads(&[(0, 1)], start), start);
+    assert!(!room.overloaded(0));
+    assert!(!judged(3, 1), "over its reopen mark, never crossed");
+    assert!(judged(4, 2), "at its limit");
+    assert!(judged(3, 3), "over its reopen mark");
+    assert!(!judged(2, 4), "at its reopen mark");
+    assert!(
+        !judged(3, 5),
+        "over its reopen mark again, open until the next crossing"
+    );
+}
+
+#[test]
+fn a_crossed_load_limit_is_back_at_its_mark_and_under_its_ceiling() {
+    for (reopen, stays, back) in [(29_u8, 30, 29), (100, 100, 99)] {
+        let rule = LoadLimitRule {
+            reopen,
+            ..load_limit(&[(QUEUED, 1.0)], 100.0, None)
+        };
+        let room = room(vec![rule], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 1)], start), start);
+        let mut second = 0;
+        let mut open_at = |queued: i32| {
+            second += 1;
+            let at = start + Duration::from_secs(second);
+            room.admitted
+                .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+            !room.overloaded(0)
+        };
+        assert!(!open_at(100), "{reopen}: crossed at its ceiling");
+        assert!(!open_at(stays), "{reopen}: crossed at {stays}");
+        assert!(!open_at(stays), "{reopen}: and at its next report");
+        assert!(open_at(back), "{reopen}: back at {back}");
+    }
+}
+
+/// 0.007 at 100 percent keeps its bits; 29 percent of 100 is 29, where 0.29 times 100 is not.
+#[test]
+fn a_percent_of_a_value_reads_a_whole_true_number_exactly() {
+    let limit = 0.007_f64;
+    assert_eq!(percent_of(limit, 100).to_bits(), limit.to_bits());
+    for (value, percent, result) in [
+        (100.0, 85, 85.0),
+        (625.0, 64, 400.0),
+        (4.0, 25, 1.0),
+        (100.0, 29, 29.0),
+        (90.0, 70, 63.0),
+        (50.0, 58, 29.0),
+        (85.0, 90, 76.5),
+        (400_000_000_000_100.0, 99, 396_000_000_000_099.0),
+        (5e293, 50, 2.5e293),
+        (1e307, 50, 5e306),
+    ] {
+        assert_eq!(percent_of(value, percent), result, "{percent} of {value}");
+    }
+}
+
+/// The slack is one part in two to the 40th of the bound; a size beside a bound takes none.
+#[test]
+fn a_use_within_the_slack_of_a_bound_is_at_it() {
+    let pool = (0..10).fold(0.0, |sum, _| sum + percent_of(3.0, 80));
+    let weighted = 3.0 * 0.99;
+    let ceiling = percent_of(3.0, 99);
+    let level = percent_of(0.31, 60);
+    assert!(pool < 24.0 && weighted < ceiling && level > 0.186);
+    for (used, bound) in [(24.0, pool), (weighted, ceiling), (0.186, level)] {
+        assert!(super::fits(used, bound, 0.0), "{used} fits {bound}");
+        assert!(super::reaches(used, bound, 0.0), "{used} reaches {bound}");
+        assert!(!super::under(used, bound, 0.0), "{used} is at {bound}");
+    }
+    let bound = 2_000_000.0;
+    let near = bound * (1.0 - 1e-9);
+    assert!(super::fits(near, bound, 0.0) && super::under(near, bound, 0.0));
+    assert!(
+        !super::reaches(near, bound, 0.0),
+        "{near} is not at {bound}"
+    );
+    let over = bound * (1.0 + 1e-9);
+    assert!(super::reaches(over, bound, 0.0) && !super::under(over, bound, 0.0));
+    assert!(!super::fits(over, bound, 0.0), "{over} is not at {bound}");
+    assert!(super::fits(0.0, 0.0, 0.0) && super::reaches(0.0, 0.0, 0.0));
+    assert!(!super::under(0.0, 0.0, 0.0) && !super::fits(f64::MIN_POSITIVE, 0.0, 0.0));
+
+    let large = 2.0_f64.powi(41);
+    assert!(!super::reaches(large, 1.0, large) && super::under(large, 1.0, large));
+    assert!(super::fits(large + 1.0, 1.0, large) && !super::fits(large + 2.0, 1.0, large));
+}
+
+#[test]
+fn the_tests_of_a_bound_read_sums_and_weighted_uses_as_whole_numbers_do() {
+    for limit in 1..=400_u32 {
+        for rest in 1..=100_u8 {
+            let bound = percent_of(f64::from(limit) / 100.0, rest);
+            for workers in [1_u32, 2, 3, 7, 10, 64, 512] {
+                let ceiling = (0..workers).fold(0.0, |sum, _| sum + bound);
+                let truth = limit * u32::from(rest) * workers;
+                for weight in [1_u32, 7, 25, 62, 99, 100, 150, 240] {
+                    let unit = weight * 100;
+                    let at = truth / unit;
+                    for count in at.saturating_sub(1)..=at + 1 {
+                        let used = f64::from(count) * (f64::from(weight) / 100.0);
+                        let whole = count * unit;
+                        let told = (
+                            super::fits(used, ceiling, 0.0),
+                            super::reaches(used, ceiling, 0.0),
+                            super::under(used, ceiling, 0.0),
+                        );
+                        assert_eq!(
+                            told,
+                            (whole <= truth, whole >= truth, whole < truth),
+                            "{count} at {weight} on {workers} workers, {rest} of {limit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_load_a_step_under_its_mark_is_at_the_mark() {
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(QUEUED, 0.99)], 2.97, None)
+    };
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    let judged = |queued, second| {
+        let at = start + Duration::from_secs(second);
+        room.admitted
+            .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+        room.overloaded(0)
+    };
+    room.staffed(&room.loads(&[(0, 3)], start), start);
+    let picked = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, picked);
+    let member = member.expect("a counted worker");
+    let ((load, _), bound) = member.load.stated[0].read();
+    assert!(load < bound, "{load} reads under {bound}");
+    assert!(room.overloaded(0), "three requests of 0.99 are at 2.97");
+    assert!(!judged(2, 1), "under its mark");
+    assert!(judged(3, 2), "at it again");
+}
+
+#[test]
+fn a_load_a_step_under_its_mark_is_at_the_mark_under_a_share() {
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(QUEUED, 0.99)], 2.97, None)
+    };
+    let half = Hold {
+        share: 0.5,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(half, |_| vec![rule], 1);
+    let start = Instant::now();
+    let judged = |queued, second| {
+        let at = start + Duration::from_secs(second);
+        room.admitted
+            .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+        room.overloaded(0)
+    };
+    room.staffed(&room.loads(&[(0, 3)], start), start);
+    assert!(
+        room.overloaded(0),
+        "three requests of 0.99 are at 2.97, whatever the share"
+    );
+    assert!(!judged(2, 1), "under its mark");
+    assert!(judged(3, 2), "at it again");
+}
+
+#[test]
+fn own_sends_a_step_under_a_share_of_the_mark_are_at_it() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 0.99)], 5.94, Some(&tally));
+    let half = Hold {
+        share: 0.5,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(half, |_| vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    for _ in 0..2 {
+        room.send(&tally, 0, 0, start);
+    }
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed),
+        "two sends of 0.99 stand under 2.97"
+    );
+    room.send(&tally, 0, 0, start);
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::WouldHold),
+        "three sends of 0.99 are at the host's share"
+    );
+}
+
+#[test]
+fn a_send_counts_at_once_and_ends_at_the_report_that_states_it() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(CostTerm::SentRequests, 1.0), (CostTerm::SentTokens, 0.5)];
+    let room = room(vec![load_limit(&terms, 1000.0, Some(&tally))], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert_eq!(room.first(), (0.0, 1000.0, 1));
+    let sent = start + Duration::from_secs(1);
+    room.send(&tally, 0, 300, sent);
+    assert_eq!(
+        room.first().0,
+        151.0,
+        "one request and 300 tokens, with no restate"
+    );
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(room.first().0, 151.0, "counted once behind a restate");
+    let reported = sent + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 0)], reported);
+    room.admitted.reported(&loads, &room.clock, reported);
+    assert_eq!(room.first().0, 0.0, "ended by the report");
+}
+
+#[test]
+fn a_request_of_a_held_band_is_judged_and_any_other_reads_its_band_alone() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = room(
+        vec![load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            2.0,
+            Some(&tally),
+        )],
+        1,
+    );
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert_eq!(
+        judge(&room.load_limits, &request(0)),
+        None,
+        "band 0 is not held"
+    );
+    let again = RequestFacts {
+        attempt: 1,
+        ..request(-100)
+    };
+    assert_eq!(
+        judge(&room.load_limits, &again),
+        None,
+        "a later attempt passes the step"
+    );
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
+    room.send(&tally, 0, 100, start);
+    assert_eq!(
+        judge(&room.load_limits, &request(-50)),
+        Some(Judged::Passed),
+        "it fits the ceiling"
+    );
+    room.send(&tally, 0, 100, start);
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::WouldHold)
+    );
+    let mut counts = Vec::new();
+    room.admitted
+        .counts(|count| counts.push((count.band, count.result, count.count)));
+    let (passed, held) = (AdmissionResult::Passed, AdmissionResult::WouldHold);
+    let told = [
+        (Some(-100), passed, 1),
+        (Some(-100), held, 1),
+        (None, passed, 1),
+        (None, held, 0),
+    ];
+    assert_eq!(counts, told, "each band the range holds, a zero too");
+}
+
+#[test]
+fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
+    let table = [
+        (0, 499, true),
+        (0, 5000, true),
+        (500, 5000, true),
+        (501, 5000, true),
+        (999, 5000, true),
+        (1000, 1, false),
+    ];
+    for (sent, tokens, passes) in table {
+        let judged = |way: u8| {
+            let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+            let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+            let room = room(vec![rule], 1);
+            let start = Instant::now();
+            room.staffed(&room.loads(&[(0, 0)], start), start);
+            if sent != 0 {
+                room.send(&tally, 0, sent, start);
+            }
+            let part = Part {
+                tokens,
+                uncached: 0,
+            };
+            let answer = match way {
+                0 => {
+                    let booked = room.load_limits.book(part, FIRST);
+                    if booked {
+                        room.load_limits.unbook(FIRST);
+                    }
+                    booked
+                }
+                1 => room.load_limits.open(),
+                _ => room.load_limits.candidate(part),
+            };
+            let judged = if answer {
+                Judged::Passed
+            } else {
+                Judged::WouldHold
+            };
+            room.load_limits.count(-100, judged);
+            let mut counts = Vec::new();
+            room.admitted
+                .counts(|count| counts.push((count.band, count.result, count.count)));
+            (answer, room.load_limits.open(), room.first(), counts)
+        };
+        let (booked, free, looked) = (judged(0), judged(1), judged(2));
+        assert_eq!(booked, free, "{sent} sent, {tokens} asked");
+        assert_eq!(booked, looked, "{sent} sent, {tokens} asked: the look");
+        assert_eq!(free.0, passes, "{sent} sent, {tokens} asked");
+    }
+}
+
+#[test]
+fn a_look_judges_beside_every_turn_out_and_writes_no_count() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+    let room = room(vec![rule], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    let part = Part {
+        tokens: 600,
+        uncached: 0,
+    };
+    let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
+    assert!(room.load_limits.book(part, FIRST), "the first turn");
+    for _ in 0..3 {
+        assert!(room.load_limits.candidate(part), "one out, two with room");
+    }
+    assert_eq!(out(), 1, "no look wrote");
+    assert!(room.load_limits.book(part, FIRST), "the second turn");
+    assert!(!room.load_limits.candidate(part), "two out, two with room");
+    assert!(!room.load_limits.book(part, FIRST), "and no third turn");
+    assert_eq!(out(), 2, "a turn that does not stand is taken back");
+    assert_eq!(room.first(), (0.0, 2000.0, 2), "a turn is no load");
+}
+
+#[test]
+fn a_part_over_the_whole_cap_fits_a_worker_at_its_reopen_mark() {
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    let waited = |rule: LoadLimitRule, queued: i32| {
+        let room = room_holding(measure::sizing(COUNT_ONLY), |_| vec![rule], 1);
+        room.load_limits.waits(true);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, queued)], start), start);
+        room
+    };
+    for (reopen, holds) in [(50_u8, true), (49, false)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = LoadLimitRule {
+            reopen,
+            ..load_limit(&[(CostTerm::SentTokens, 0.1)], 0.2, Some(&tally))
+        };
+        let room = waited(rule, 0);
+        assert!(room.pick(1, 0, of(1)), "{reopen}: one token");
+        let fits = room.load_limits.fits(of(40_960), FIRST);
+        assert_eq!(fits, holds, "{reopen}: the worker at 0.1");
+    }
+    for (queued, holds) in [(3, false), (2, true)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let terms = [(QUEUED, 0.25), (CostTerm::SentTokens, 1000.0)];
+        let room = waited(load_limit(&terms, 1.0, Some(&tally)), queued);
+        let large = of(1_000_000_000);
+        let fits = room.load_limits.fits(large, FIRST);
+        assert_eq!(fits, holds, "{queued} in the queue: the sized look");
+        assert!(
+            room.load_limits.candidate(large),
+            "{queued}: a turn sizes nothing"
+        );
+    }
+}
+
+#[test]
+fn a_host_at_its_share_of_a_worker_is_overloaded_there() {
+    let shared = |share: f64, weight: f64, limit: f64| {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let sends = Arc::clone(&tally);
+        let hold = Hold {
+            share,
+            ..COUNT_ONLY
+        };
+        let rules = move |_: &mut Admitted| {
+            let terms = [(CostTerm::SentRequests, weight)];
+            vec![load_limit(&terms, limit, Some(&tally))]
+        };
+        let room = room_holding(hold, rules, 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        (room, sends, start)
+    };
+    let (room, sends, start) = shared(0.75, 0.99, 6.6);
+    let at = start + Duration::from_secs(1);
+    for _ in 0..4 {
+        room.send(&sends, 0, 1, at);
+    }
+    room.admitted.swept(&room.clock, at);
+    assert!(room.load_limits.open(), "four sends, under its share");
+    room.send(&sends, 0, 1, at);
+    assert!(!room.load_limits.open(), "the fifth reaches it");
+    room.admitted.swept(&room.clock, at);
+    assert!(!room.load_limits.open(), "and restated, it stands there");
+
+    let (room, _, _) = shared(0.5, 0.1, 0.6);
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+    };
+    assert!(room.pick(1, 0, part) && room.pick(2, 0, part));
+    assert!(room.load_limits.open(), "two tenths, under its share");
+    assert!(room.pick(3, 0, part));
+    assert!(room.first().0 > 0.3, "their sum reads a step over");
+    assert!(!room.load_limits.open(), "three tenths reach it");
+}
+
+#[test]
+fn a_stale_report_and_a_worker_that_is_not_ready_are_counted_no_more() {
+    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    assert_eq!(room.first(), (2.0, 8.0, 2));
+    room.workers[1].set_status(WorkerStatus::NotReady);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert!(!room.overloaded(1), "health is independent of load");
+    assert_eq!(
+        room.first(),
+        (1.0, 4.0, 1),
+        "the worker that is not ready is counted no more"
+    );
+    room.admitted
+        .swept(&room.clock, start + MAX_AGE + Duration::from_secs(1));
+    assert_eq!(room.first(), (0.0, 0.0, 0), "a stale report counts nobody");
+    assert!(room.overloaded(0));
+    assert!(room.overloaded(1));
+    assert!(room.load_limits.open());
+}
+
+#[test]
+fn a_pool_is_the_workers_of_its_lists_that_stand() {
+    let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 3);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 1), (1, 1), (2, 1)], start);
+    let next = Arc::from(&room.workers[1..]);
+    room.workers = Arc::from(&room.workers[..2]);
+    room.ids.truncate(2);
+    room.staffed(&loads, start);
+    assert_eq!(room.first().2, 2);
+    let first = std::mem::replace(&mut room.workers, next);
+    room.ids = room
+        .workers
+        .iter()
+        .map(|worker| worker_id(&**worker))
+        .collect();
+    room.staffed(&loads, start);
+    assert_eq!(
+        room.first(),
+        (3.0, 12.0, 3),
+        "three workers, the first one's report kept"
+    );
+    drop(first);
+    room.admitted.swept(&room.clock, start);
+    assert_eq!(room.first(), (2.0, 8.0, 2));
+}
+
+fn ranked(url: &str, rank: Option<usize>, ranks: Option<usize>) -> Arc<dyn Worker> {
+    let mut spec = WorkerSpec::new(url.to_owned());
+    (spec.dp_rank, spec.dp_size) = (rank, ranks);
+    let worker = <BasicWorkerBuilder>::from_spec(spec)
+        .health_config(no_health_check())
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+#[test]
+fn a_worker_object_is_known_by_its_address_and_its_first_rank() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut room = room(
+        vec![load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            4.0,
+            Some(&tally),
+        )],
+        0,
+    );
+    let (by_rank, wide) = ("http://by-rank:8000", "http://wide:8000");
+    room.workers = [
+        ranked(by_rank, Some(0), None),
+        ranked(by_rank, Some(1), None),
+        ranked(wide, None, Some(4)),
+    ]
+    .into();
+    room.ids = room
+        .workers
+        .iter()
+        .map(|worker| worker_id(&**worker))
+        .collect();
+    let start = Instant::now();
+    room.staffed(&room.loads(&[], start), start);
+    assert_eq!(room.first(), (0.0, 12.0, 3), "three objects, two addresses");
+    let send = |worker: usize, dp_rank: u16| {
+        let lease = Lease {
+            issued_micros: room.clock.micros(start),
+            ..Lease::default()
+        };
+        let target = Target {
+            id: room.ids[worker],
+            dp_rank,
+            ..Target::default()
+        };
+        tally.dispatched(&lease, &target, Side::Single, 0, || true);
+        let part = Part {
+            tokens: 0,
+            uncached: 0,
+        };
+        room.admitted.sent(room.ids[worker], dp_rank, part);
+    };
+    send(1, 1);
+    send(2, 3);
+    assert_eq!(room.first().0, 2.0, "each send is counted at once");
+    room.admitted.swept(&room.clock, start);
+    assert_eq!(room.first(), (2.0, 12.0, 3), "and stays behind a restate");
+}
+
+#[test]
+fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rules = || {
+        vec![load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            2.0,
+            Some(&tally),
+        )]
+    };
+    let standing = room(rules(), 1);
+    let start = Instant::now();
+    standing.staffed(&standing.loads(&[(0, 0)], start), start);
+    assert_eq!(
+        judge(&standing.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
+    let passed = |admitted: &Admitted| {
+        let mut told = Vec::new();
+        admitted.counts(|count: AdmissionCount<'_>| {
+            if count.result == AdmissionResult::Passed && count.band == Some(-100) {
+                told.push((count.admission.to_owned(), count.count));
+            }
+        });
+        told
+    };
+    let later = room(rules(), 1);
+    later.admitted.succeed(&standing.admitted);
+    assert_eq!(
+        passed(&later.admitted),
+        [("batch".to_owned(), 1)],
+        "the name stands"
+    );
+    assert_eq!(
+        judge(&standing.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
+    assert_eq!(passed(&later.admitted), [("batch".to_owned(), 2)]);
+    let mut other = Admitted::new(1, 0);
+    other.admit("other", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
+    other.succeed(&later.admitted);
+    let mut back = Admitted::new(1, 0);
+    back.admit("batch", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
+    back.succeed(&other);
+    assert_eq!(passed(&back), [("batch".to_owned(), 0)]);
+}
+
+#[test]
+fn an_admissions_tickets_are_told_by_band_and_by_end_with_their_waits() {
+    let rules = || vec![load_limit(&[(QUEUED, 1.0)], 2.0, None)];
+    let standing = room(rules(), 1);
+    let told = |admitted: &Admitted| {
+        let mut told = Vec::new();
+        admitted.tickets(|tickets| {
+            let name = tickets.admission.to_owned();
+            told.push((name, tickets.ended, tickets.waits, tickets.waited_micros));
+        });
+        told
+    };
+    let zero = [0; ENDS];
+    let held = [
+        None,
+        None,
+        None,
+        Some((Some(-100), zero)),
+        Some((None, zero)),
+    ];
+    assert_eq!(
+        told(&standing.admitted),
+        [("batch".to_owned(), held, [0; 13], 0)],
+        "each band the range holds, at zero, under count-only too"
+    );
+
+    let load_limits = &standing.load_limits;
+    let ended = |band, end, micros| load_limits.ended(band, end, Duration::from_micros(micros));
+    ended(-100, TicketEnd::Turn, 10_000);
+    ended(-100, TicketEnd::Waited, 30_000_000);
+    ended(-50, TicketEnd::Client, 10_001);
+    ended(0, TicketEnd::Abandoned, 7_200_000_000);
+    ended(0, TicketEnd::Closed, 0);
+    ended(0, TicketEnd::Closed, 50_000);
+    let counted = [
+        None,
+        None,
+        Some((Some(0), [0, 0, 2, 0, 1, 0])),
+        Some((Some(-100), [1, 1, 0, 0, 0, 0])),
+        Some((None, [0, 0, 0, 1, 0, 0])),
+    ];
+    let waits = [2, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    let sum = 10_000 + 30_000_000 + 10_001 + 7_200_000_000 + 50_000;
+    let all = [("batch".to_owned(), counted, waits, sum)];
+    assert_eq!(told(&standing.admitted), all);
+    let ends: u64 = counted.iter().flatten().flat_map(|(_, ends)| ends).sum();
+    assert_eq!(ends, waits.iter().sum::<u64>(), "one wait an end");
+
+    let later = room(rules(), 1);
+    later.admitted.succeed(&standing.admitted);
+    assert_eq!(told(&later.admitted), all, "the name stands");
+}
+
+#[test]
+fn a_ticket_the_document_holds_no_more_counts_under_its_admissions_name() {
+    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 2.0, None)], 1);
+    let waited = Duration::from_secs(2);
+    let (batch, other) = ("batch", "other");
+    room.admitted
+        .ticket_ended(batch, -100, TicketEnd::Turn, waited);
+    room.admitted
+        .ticket_ended(other, -100, TicketEnd::Turn, waited);
+    let mut told = Vec::new();
+    room.admitted.tickets(|tickets| {
+        let name = tickets.admission.to_owned();
+        told.push((name, tickets.ended[3], tickets.waits, tickets.waited_micros));
+    });
+    let waits = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    let turn = Some((Some(-100), [1, 0, 0, 0, 0, 0]));
+    assert_eq!(told, [(batch.to_owned(), turn, waits, 2_000_000)]);
+}
+
+#[test]
+fn a_worker_registered_again_at_its_address_is_counted_by_its_new_object() {
+    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)], 1);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 2)], start);
+    room.staffed(&loads, start);
+    assert_eq!(room.first(), (2.0, 10.0, 1));
+    room.workers[0].set_status(WorkerStatus::NotReady);
+    let again = list(0, 1);
+    let (admitted, load_limits) = (&room.admitted, &room.load_limits);
+    admitted.staffed(
+        load_limits,
+        0,
+        (&again, &room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    assert_eq!(room.first(), (2.0, 10.0, 1), "the object that stands");
+}
+
+#[test]
+fn a_list_asked_behind_its_successor_holds_its_object_only_while_it_stands() {
+    let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)], 1);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 2)], start);
+    let left = std::mem::replace(&mut room.workers, list(0, 1));
+    left[0].set_status(WorkerStatus::NotReady);
+    room.staffed(&loads, start);
+    assert_eq!(room.first(), (2.0, 10.0, 1));
+    let (admitted, load_limits) = (&room.admitted, &room.load_limits);
+    admitted.staffed(
+        load_limits,
+        0,
+        (&left, &room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    assert_eq!(room.first().2, 0, "the list asked last, while it stands");
+    drop(left);
+    admitted.swept(&room.clock, start);
+    admitted.reported(&loads, &room.clock, start);
+    assert_eq!(
+        room.first(),
+        (2.0, 10.0, 1),
+        "the object of the list that stands"
+    );
+}
+
+#[test]
+fn a_list_asked_under_a_cut_enters_the_workers_of_the_cut_alone() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
+    let room = room(vec![load_limit(&terms, 4.0, Some(&tally))], 3);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 1), (1, 3), (2, 2)], start);
+    room.staffed_among(Some(&[0, 2]), &loads, start);
+    assert_eq!(room.first(), (3.0, 8.0, 2), "the two of the cut");
+    let later = start + Duration::from_secs(1);
+    room.send(&tally, 1, 100, later);
+    let next = room.loads_each(&[(0, 1, start), (1, 9, later), (2, 2, start)]);
+    room.admitted.reported(&next, &room.clock, later);
+    assert_eq!(room.first(), (3.0, 8.0, 2), "the second moves nothing");
+    room.send(&tally, 2, 100, later);
+    assert_eq!(room.first().0, 4.0, "a send to a worker of the cut");
+    room.admitted.swept(&room.clock, later);
+    assert_eq!(room.first(), (4.0, 8.0, 2));
+}
+
+#[test]
+fn an_entry_takes_the_object_at_its_members_place_in_a_list_under_a_cut() {
+    let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)], 3);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 1), (1, 7), (2, 2)], start);
+    let cut = Some(&[0, 2][..]);
+    let left = std::mem::replace(&mut room.workers, list(0, 3));
+    for worker in left.iter() {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    room.staffed_among(cut, &loads, start);
+    assert_eq!(room.first(), (3.0, 20.0, 2));
+    let (admitted, load_limits, clock) = (&room.admitted, &room.load_limits, &room.clock);
+    let behind = (&left, &*room.ids, cut);
+    admitted.staffed(load_limits, 0, behind, Some(&loads), clock, start);
+    assert_eq!(room.first().2, 0, "the list asked last, while it stands");
+    drop(left);
+    admitted.swept(clock, start);
+    admitted.reported(&loads, clock, start);
+    assert_eq!(room.first(), (3.0, 20.0, 2), "each member's own object");
+}
+
+#[test]
+fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
+    let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)], 2);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 2), (1, 5)], start);
+    let other = room
+        .admitted
+        .load_limits(0, "model-b")
+        .expect("the admission");
+    let both = Arc::clone(&room.workers);
+    let beside = (&both, &*room.ids, Some(&[1][..]));
+    let (admitted, clock) = (&room.admitted, &room.clock);
+    admitted.staffed(&other, 0, beside, Some(&loads), clock, start);
+    // The first worker registers again. Its model's next list holds the
+    // new object and is asked first. The list of the object that left is
+    // asked behind it, and falls.
+    let left: Arc<[Arc<dyn Worker>]> = room.workers[..1].iter().cloned().collect();
+    left[0].set_status(WorkerStatus::NotReady);
+    room.workers = list(0, 1);
+    room.ids.truncate(1);
+    room.staffed(&loads, start);
+    assert_eq!(room.first(), (2.0, 10.0, 1));
+    let (admitted, load_limits, clock) = (&room.admitted, &room.load_limits, &room.clock);
+    let behind = (&left, &*room.ids, None);
+    admitted.staffed(load_limits, 0, behind, Some(&loads), clock, start);
+    assert_eq!(room.first().2, 0, "the list asked last, while it stands");
+    drop(left);
+    admitted.swept(clock, start);
+    admitted.reported(&loads, clock, start);
+    assert_eq!(both.len(), 2);
+    assert_eq!(room.first(), (2.0, 10.0, 1), "the object a list counts");
+}
+
+thread_local! {
+    static BETWEEN: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_the_set_step() {
+    if let Some(mut step) = BETWEEN.with(RefCell::take) {
+        step();
+        BETWEEN.with(|between| *between.borrow_mut() = Some(step));
+    }
+}
+
+fn between(step: impl FnMut() + 'static) {
+    BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
+}
+
+#[test]
+fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
+    let mut room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 2);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 5), (1, 2)], start);
+    room.staffed(&loads, start);
+    assert_eq!(room.first(), (7.0, 20.0, 2));
+    let second = room.ids[1];
+    let stays: Arc<[Arc<dyn Worker>]> = room.workers[..1].iter().cloned().collect();
+    drop(std::mem::replace(&mut room.workers, stays));
+    room.ids.truncate(1);
+    let room = Rc::new(room);
+    let (inside, mut leaves) = (Rc::clone(&room), Some(loads));
+    between(move || {
+        if let Some(loads) = leaves.take() {
+            inside.staffed(&loads, start);
+            assert_eq!(inside.first(), (5.0, 10.0, 1), "the second worker left");
+            inside.admitted.swept(&inside.clock, start);
+        }
+    });
+    let part = Part {
+        tokens: 100,
+        uncached: 0,
+    };
+    room.admitted.sent(second, 0, part);
+    drop(BETWEEN.with(RefCell::take));
+    assert_eq!(room.first(), (5.0, 10.0, 1), "no send behind its member");
+    room.admitted.swept(&room.clock, start);
+    assert_eq!(room.first(), (5.0, 10.0, 1));
+}
+
+#[test]
+fn a_judgment_inside_a_restate_reads_the_worker_as_it_stood() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
+    let running = [(CostTerm::Load(LoadField::Running), 1.0)];
+    let first = load_limit(&terms, 20.0, Some(&tally));
+    let room = room(vec![first, load_limit(&running, 20.0, None)], 1);
+    let report = |queued, running, at| {
+        let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+        report.loads[0].num_running_reqs = running;
+        report.sampled_at = Some(at);
+        let url = room.workers[0].url().to_owned();
+        LoadSnapshot::from_loads_for_test(vec![(url, report)])
+    };
+    let start = Instant::now();
+    room.staffed(&report(20, 12, start), start);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("the worker is a member of its pool");
+    assert_eq!(member.load.over.load(Relaxed), super::over_bit(0, 0));
+    let held = Some(Judged::WouldHold);
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        held,
+        "the first, at 20"
+    );
+    let part = Part::of(&request(-100));
+    let judged = Rc::new(RefCell::new(Vec::new()));
+    let (load_limits, inside) = (Arc::clone(&room.load_limits), Rc::clone(&judged));
+    between(move || {
+        let looked = load_limits.candidate(part);
+        let answer = judge(&load_limits, &request(-100));
+        inside.borrow_mut().push((answer, looked));
+    });
+    let next = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&report(7, 20, next), &room.clock, next);
+    drop(BETWEEN.with(RefCell::take));
+    assert_eq!(
+        *judged.borrow(),
+        [(held, false), (held, false)],
+        "inside the restate the worker reads as it stood"
+    );
+    assert_eq!(
+        member.load.over.load(Relaxed),
+        super::over_bit(1, 0),
+        "the word, written once"
+    );
+    assert!(room.overloaded(0), "the second, at 20");
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed),
+        "only the report-only limit is closed"
+    );
+}
+
+#[test]
+fn a_send_inside_a_restate_is_read_by_it_and_marks_its_worker() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 8.0)];
+    let room = Rc::new(room(vec![load_limit(&terms, 20.0, Some(&tally))], 1));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 12)], start), start);
+    let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
+    assert_eq!(judge(&room.load_limits, &request(-100)), passed, "12 of 20");
+    let (inside, sender, mut steps) = (Rc::clone(&room), Arc::clone(&tally), 0);
+    between(move || {
+        steps += 1;
+        if steps == 1 {
+            inside.send(&sender, 0, 0, start);
+            assert_eq!(judge(&inside.load_limits, &request(-100)), held, "20 of 20");
+        }
+    });
+    room.admitted.swept(&room.clock, start);
+    drop(BETWEEN.with(RefCell::take));
+    assert_eq!(room.first(), (20.0, 20.0, 1), "the restate read the send");
+    let judged = judge(&room.load_limits, &request(-100));
+    assert_eq!(judged, held, "the worker stands at its mark");
+    let later = start + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 12)], later);
+    room.admitted.reported(&loads, &room.clock, later);
+    assert_eq!(room.first(), (12.0, 20.0, 1));
+    let judged = judge(&room.load_limits, &request(-100));
+    assert_eq!(judged, held, "12, over the reopen mark of 10");
+}
+
+#[test]
+fn a_restate_writes_its_word_over_no_mark_that_a_send_set_inside_it() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 8.0)];
+    let first = load_limit(&terms, 20.0, Some(&tally));
+    let room = Rc::new(room(
+        vec![first, load_limit(&[(QUEUED, 1.0)], 100.0, None)],
+        1,
+    ));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 12)], start), start);
+    assert_eq!(room.first(), (12.0, 20.0, 1));
+    let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
+    assert_eq!(judge(&room.load_limits, &request(-100)), passed, "12 of 20");
+    let (inside, sender, mut steps) = (Rc::clone(&room), Arc::clone(&tally), 0);
+    between(move || {
+        steps += 1;
+        if steps == 2 {
+            inside.send(&sender, 0, 0, start);
+            assert_eq!(judge(&inside.load_limits, &request(-100)), held, "20 of 20");
+        }
+    });
+    room.admitted.swept(&room.clock, start);
+    drop(BETWEEN.with(RefCell::take));
+    assert_eq!(room.first(), (20.0, 20.0, 1), "the send is on the worker");
+    let judged = judge(&room.load_limits, &request(-100));
+    assert_eq!(judged, held, "the mark stands beside the restate's word");
+    let later = start + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 12)], later);
+    room.admitted.reported(&loads, &room.clock, later);
+    assert_eq!(room.first(), (12.0, 20.0, 1));
+    let judged = judge(&room.load_limits, &request(-100));
+    assert_eq!(judged, held, "12, over the reopen mark of 10");
+}
+
+#[test]
+fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
+    let room = room(vec![queued_and_sent(4.0)], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1)], start), start);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("the worker is a member of its pool");
+    let free = || room.load_limits.pools[0].free[0].load(Relaxed);
+    assert_eq!(
+        (member.load.over.load(Relaxed), free()),
+        (0, 1),
+        "under its mark"
+    );
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
+    let later = start + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 4)], later);
+    room.admitted.reported(&loads, &room.clock, later);
+    assert_eq!(
+        (member.load.over.load(Relaxed), free()),
+        (super::over_bit(0, 0), 0),
+        "the worker's word, and nobody has room"
+    );
+    let ((used, _), cap) = member.load.stated[0].read();
+    assert_eq!((used, cap), (4.0, 4.0), "what the restate stated");
+    assert!(!room.load_limits.open(), "the pass closed the latch");
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::WouldHold)
+    );
+}
+
+#[test]
+fn a_request_that_finds_its_pool_emptied_has_no_room() {
+    let room = room(vec![queued_and_sent(4.0)], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1)], start), start);
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("the worker is a member of its pool");
+    room.workers[0].set_status(WorkerStatus::NotReady);
+    room.admitted.swept(&room.clock, start);
+    assert_eq!(member.load.over.load(Relaxed), super::NOT_READY);
+    assert!(!room.overloaded(0));
+    assert_eq!(room.load_limits.pools[0].free[0].load(Relaxed), 0);
+    assert_eq!(room.first(), (0.0, 0.0, 0), "nobody is counted");
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::WouldHold)
+    );
+}
+
+#[test]
+fn a_pools_first_worker_has_room_under_its_limit_though_over_its_reopen_mark() {
+    // The limit is 4 and the reopen mark 2.
+    let room = room(vec![queued_and_sent(4.0)], 1);
+    let start = Instant::now();
+    let judged = || judge(&room.load_limits, &request(-100));
+    assert_eq!(judged(), Some(Judged::WouldHold), "nobody is counted");
+    room.staffed(&room.loads(&[(0, 3)], start), start);
+    assert_eq!(room.first(), (3.0, 4.0, 1));
+    assert_eq!(judged(), Some(Judged::Passed), "under its limit");
+    let stale = start + MAX_AGE + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, stale);
+    assert_eq!(room.first(), (0.0, 0.0, 0));
+    assert_eq!(judged(), Some(Judged::WouldHold), "nobody is counted");
+    let fresh = room.loads(&[(0, 3)], stale);
+    room.admitted.reported(&fresh, &room.clock, stale);
+    assert_eq!(judged(), Some(Judged::Passed), "under its limit again");
+}
+
+#[test]
+fn a_request_that_finds_a_load_limit_at_its_ceiling_takes_no_turn() {
+    let room = room(vec![queued_and_sent(4.0)], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1)], start), start);
+    let part = Part::of(&request(-100));
+    let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
+    assert!(room.load_limits.book(part, FIRST), "under its mark");
+    assert_eq!(out(), 1, "its turn is out");
+    room.load_limits.unbook(FIRST);
+    assert_eq!(out(), 0, "the turn ended");
+    let later = start + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 4)], later);
+    room.admitted.reported(&loads, &room.clock, later);
+    assert!(
+        !room.load_limits.book(part, FIRST),
+        "the worker is at its mark"
+    );
+    assert_eq!(out(), 0, "no turn stays out");
+    assert_eq!(room.first(), (4.0, 4.0, 1), "nothing stays on the worker");
+}
+
+#[test]
+fn a_request_that_finds_its_pool_emptied_takes_no_turn() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let load_limits = vec![
+        load_limit(&[(QUEUED, 1.0)], 4.0, None),
+        load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally)),
+    ];
+    let room = room(load_limits, 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1)], start), start);
+    let part = Part::of(&request(-100));
+    let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
+    assert!(room.load_limits.book(part, FIRST), "under both marks");
+    room.load_limits.unbook(FIRST);
+    room.workers[0].set_status(WorkerStatus::NotReady);
+    room.admitted.swept(&room.clock, start);
+    assert!(!room.load_limits.book(part, FIRST), "nobody is counted");
+    assert_eq!(out(), 0, "no turn stays out");
+    let mut used = Vec::new();
+    room.admitted.uses(|load_limit| used.push(load_limit.used));
+    assert_eq!(used, [0.0, 0.0], "nothing stays on either load limit");
+}
+
+#[test]
+fn two_turns_asked_at_once_take_the_one_worker_with_room_once() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
+    let room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 5), (1, 10)], start), start);
+    assert_eq!(room.first(), (15.0, 20.0, 2));
+    let free = || room.load_limits.pools[0].free[0].load(Relaxed);
+    let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
+    assert_eq!((free(), out()), (1, 0), "one worker has room");
+    assert!(room.load_limits.open());
+    let part = Part::of(&request(-100));
+    let booked = Rc::new(RefCell::new(Vec::new()));
+    let (load_limits, inside) = (Arc::clone(&room.load_limits), Rc::clone(&booked));
+    between(move || inside.borrow_mut().push(load_limits.book(part, FIRST)));
+    assert!(room.load_limits.book(part, FIRST), "the first turn stands");
+    drop(BETWEEN.with(RefCell::take));
+    assert_eq!(*booked.borrow(), [false], "the second reads both counts");
+    assert_eq!((free(), out()), (1, 1), "one turn out, no mark set");
+    assert!(!room.load_limits.open(), "nobody is left");
+    assert_eq!(room.first(), (15.0, 20.0, 2), "a turn is no load");
+    room.load_limits.unbook(FIRST);
+    assert!(room.load_limits.open(), "the turn ended");
+}
+
+/// A pool between two lists of its host is no pool with no worker. The
+/// list that was asked falls, the pass finds no list of the pool, and the
+/// load limits count nobody. The pool keeps the count its last list left, and
+/// says once a pass that no list stands. A list that stands empty is the
+/// pool with no worker.
+#[test]
+fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
+    let mut room = room(vec![queued_and_sent(4.0)], 2);
+    let start = Instant::now();
+    assert!(
+        !room.load_limits.unstaffed() && !room.load_limits.unlisted(),
+        "not asked"
+    );
+    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    assert_eq!(room.first(), (2.0, 8.0, 2));
+    assert!(!room.load_limits.unstaffed() && !room.load_limits.unlisted());
+
+    let next = list(2, 2);
+    drop(std::mem::replace(&mut room.workers, Arc::clone(&next)));
+    room.admitted.swept(&room.clock, start);
+    assert_eq!(room.first(), (0.0, 0.0, 0), "the load limits count nobody");
+    assert!(!room.load_limits.unstaffed(), "no pool with no worker");
+    assert!(room.load_limits.unlisted(), "no list stands");
+    assert!(!room.load_limits.unlisted(), "said once");
+    room.admitted.swept(&room.clock, start);
+    assert!(room.load_limits.unlisted(), "and again by the next pass");
+
+    room.ids = next.iter().map(|worker| worker_id(&**worker)).collect();
+    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    assert_eq!(room.first(), (2.0, 8.0, 2));
+    assert!(!room.load_limits.unstaffed() && !room.load_limits.unlisted());
+
+    let empty = list(4, 0);
+    drop(std::mem::replace(&mut room.workers, Arc::clone(&empty)));
+    drop(next);
+    room.ids.clear();
+    room.staffed(&room.loads(&[], start), start);
+    assert!(room.load_limits.unstaffed(), "its list stands empty");
+    assert!(!room.load_limits.unlisted());
+
+    drop(empty);
+    drop(std::mem::replace(&mut room.workers, list(6, 2)));
+    room.admitted.swept(&room.clock, start);
+    assert!(room.load_limits.unstaffed(), "the last list stood empty");
+    assert!(room.load_limits.unlisted(), "and no list stands");
+    assert!(
+        room.load_limits.unstaffed(),
+        "the word taken, the count stays"
+    );
+}
+
+/// Load limits no request asked count no worker: a ticket that waits across
+/// a pushed document stands on such load limits. A whole pass says of them
+/// what it says of a pool between two lists, once: one ticket's turn has a
+/// list asked. The word ends where a list is asked. A pool never asked
+/// beside one that was says none: no request of its model asks it.
+#[test]
+fn load_limits_no_request_asked_say_once_a_pass_that_no_list_stands() {
+    let room = room(vec![queued_and_sent(4.0)], 2);
+    let start = Instant::now();
+    assert!(!room.load_limits.unlisted(), "no pass ran");
+    room.admitted.swept(&room.clock, start);
+    assert!(!room.load_limits.unstaffed(), "no pool with no worker");
+    assert!(room.load_limits.unlisted(), "no list was asked");
+    assert!(!room.load_limits.unlisted(), "said once");
+    room.admitted.swept(&room.clock, start);
+    assert!(room.load_limits.unlisted(), "and again by the next pass");
+
+    room.admitted.swept(&room.clock, start);
+    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    assert_eq!(room.first(), (2.0, 8.0, 2));
+    assert!(!room.load_limits.unstaffed() && !room.load_limits.unlisted());
+
+    let other = LoadLimitRule {
+        pool: 1,
+        ..queued_and_sent(4.0)
+    };
+    let room = self::room(vec![queued_and_sent(4.0), other], 2);
+    room.admitted.swept(&room.clock, start);
+    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    assert!(
+        !room.load_limits.unlisted(),
+        "the word of load limits not asked ended"
+    );
+    room.admitted.swept(&room.clock, start);
+    assert!(
+        !room.load_limits.unlisted(),
+        "the pool never asked says none"
+    );
+}
+
+#[test]
+fn a_send_kept_from_its_profile_counts_until_the_report_that_states_it() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(CostTerm::SentRequests, 1.0), (CostTerm::SentTokens, 0.5)];
+    let room = keeping(&terms, 1000.0, &tally, 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+    room.send_untold(0, 300, sent);
+    assert_eq!(
+        room.first().0,
+        151.0,
+        "one request and 300 tokens, with no restate"
+    );
+    let facts = RequestFacts::default();
+    assert!(!tally.pass(&facts).holds_any(), "no count of sends took it");
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(room.first().0, 151.0, "behind a restate");
+    room.admitted
+        .swept(&room.clock, sent + Duration::from_millis(500));
+    assert_eq!(room.first().0, 151.0, "and behind the next");
+    room.send(&tally, 0, 100, sent);
+    room.admitted
+        .swept(&room.clock, sent + Duration::from_millis(600));
+    assert_eq!(room.first().0, 202.0, "the two counts, one sum");
+    let reported = sent + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 0)], reported);
+    room.admitted.reported(&loads, &room.clock, reported);
+    assert_eq!(room.first().0, 0.0, "ended by the report");
+}
+
+#[test]
+fn a_later_engine_goes_on_from_the_admissions_own_count_of_sends() {
+    let terms = [(CostTerm::SentRequests, 1.0)];
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let standing = keeping(&terms, 4.0, &tally, 1);
+    let start = Instant::now();
+    standing.staffed(&standing.loads(&[(0, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+    standing.send_untold(0, 0, sent);
+    let limited = SentSettings {
+        ttl_ms: Some(9_000),
+        ..SentSettings::default()
+    };
+    for settings in [SentSettings::default(), limited] {
+        let tally = Arc::new(DispatchCredit::new(settings));
+        let later = keeping(&terms, 4.0, &tally, 1);
+        let stood = Some(&standing.admitted);
+        later.admitted.succeed_untold(stood, |_, _| {});
+        later.staffed(&later.loads(&[(0, 0)], start), sent);
+        assert_eq!(later.first().0, 1.0, "{settings:?}");
+    }
+}
+
+fn kept_send(room: &Room, at: Instant) -> Lease {
+    let lease = Lease {
+        issued_micros: room.clock.micros(at),
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    room.admitted
+        .dispatched_untold(&lease, &target, Side::Single, 0, &|| true);
+    let part = Part {
+        tokens: 0,
+        uncached: 0,
+    };
+    room.admitted.sent(room.ids[0], 0, part);
+    lease
+}
+
+#[test]
+fn a_kept_send_told_to_the_standing_engine_behind_the_take_over_ends_in_its_own_row() {
+    let terms = [(CostTerm::SentRequests, 1.0)];
+    let own = || Arc::new(DispatchCredit::new(SentSettings::default()));
+    let standing = keeping(&terms, 4.0, &own(), 1);
+    let later = keeping(&terms, 4.0, &own(), 1);
+    let stood = Some(&standing.admitted);
+    later.admitted.succeed_untold(stood, |_, _| {});
+    let start = Instant::now();
+    later.staffed(&later.loads(&[(0, 0)], start), start);
+    let second = |after: u64| start + Duration::from_secs(after);
+    let early = kept_send(&standing, second(1));
+    kept_send(&later, second(2));
+    later.admitted.swept(&later.clock, second(2));
+    assert_eq!(later.first().0, 2.0, "a send told to either engine");
+    let went = (later.ids[0], 0);
+    later.admitted.untold_ended(&early, went, Side::Single);
+    later.admitted.swept(&later.clock, second(3));
+    assert_eq!(later.first().0, 1.0, "the early send's end finds its row");
+}
+
+#[test]
+fn an_own_count_follows_the_count_its_standing_one_follows() {
+    let terms = [(CostTerm::SentRequests, 1.0)];
+    let own = |settings| Arc::new(DispatchCredit::new(settings));
+    let plain = SentSettings::default();
+    let rooms = [(); 3].map(|()| keeping(&terms, 4.0, &own(plain), 1));
+    for at in [1, 2] {
+        for _ in 0..2 {
+            let stood = Some(&rooms[at - 1].admitted);
+            rooms[at].admitted.succeed_untold(stood, |_, _| {});
+        }
+    }
+    let last = &rooms[2];
+    let start = Instant::now();
+    last.staffed(&last.loads(&[(0, 0)], start), start);
+    let second = |after: u64| start + Duration::from_secs(after);
+    let first = kept_send(&rooms[0], second(1));
+    last.admitted.swept(&last.clock, second(1));
+    assert_eq!(last.first().0, 1.0, "a send told to the first engine");
+    let limited = SentSettings {
+        ttl_ms: Some(9_000),
+        ..plain
+    };
+    let copied = keeping(&terms, 4.0, &own(limited), 1);
+    let stood = Some(&last.admitted);
+    copied.admitted.succeed_untold(stood, |_, _| {});
+    copied.staffed(&copied.loads(&[(0, 0)], start), second(1));
+    assert_eq!(copied.first().0, 1.0, "a copy of the followed count");
+    let went = (last.ids[0], 0);
+    last.admitted.untold_ended(&first, went, Side::Single);
+    last.admitted.swept(&last.clock, second(2));
+    assert_eq!(last.first().0, 0.0, "and its end, told to the last");
+}
+
+#[test]
+fn a_worker_that_leaves_takes_its_sends_out_of_the_admissions_own_count() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = keeping(&[(CostTerm::SentRequests, 1.0)], 4.0, &tally, 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+    room.send_untold(0, 0, sent);
+    room.send_untold(1, 0, sent);
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(room.first().0, 2.0, "a send to each worker");
+    room.admitted.membership(&Membership::Removed(room.ids[0]));
+    room.admitted
+        .swept(&room.clock, sent + Duration::from_millis(100));
+    assert_eq!(room.first().0, 1.0, "the leaver's send left with its row");
+}
+
+#[test]
+fn an_encoder_limit_never_holds_a_ticket() {
+    let encoders = LoadLimitRule {
+        pool: LoadLimits::ENCODERS,
+        ..load_limit(&[(QUEUED, 1.0)], 4.0, None)
+    };
+    let room = room(vec![queued_and_sent(4.0), encoders], 2);
+    let start = Instant::now();
+    let part = Part::of(&request(-100));
+    let reports = |encoders: &[(&Arc<dyn Worker>, i32)]| {
+        let stated = |url: &str, queued: i32| {
+            let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+            report.sampled_at = Some(start);
+            (url.to_owned(), report)
+        };
+        let prefills = room.workers.iter().map(|worker| stated(worker.url(), 1));
+        let encoders = encoders.iter();
+        let encoders = encoders.map(|(worker, queued)| stated(worker.url(), *queued));
+        LoadSnapshot::from_loads_for_test(prefills.chain(encoders).collect())
+    };
+    let asked = |list: &Arc<[Arc<dyn Worker>]>, loads: &LoadSnapshot| {
+        let ids: Vec<WorkerId> = list.iter().map(|worker| worker_id(&**worker)).collect();
+        let (admitted, clock, pool) = (&room.admitted, &room.clock, LoadLimits::ENCODERS);
+        admitted.staffed(
+            &room.load_limits,
+            pool,
+            (list, &ids, None),
+            Some(loads),
+            clock,
+            start,
+        );
+    };
+    let closes_nothing = |why: &str| {
+        assert!(
+            room.load_limits.open() && room.load_limits.candidate(part),
+            "{why}"
+        );
+        let (unstaffed, unlisted) = (room.load_limits.unstaffed(), room.load_limits.unlisted());
+        assert!(!unstaffed && !unlisted, "{why}: no word for a ticket");
+    };
+
+    room.staffed(&reports(&[]), start);
+    closes_nothing("no list of the encoders was asked");
+
+    let empty = list(10, 0);
+    asked(&empty, &reports(&[]));
+    closes_nothing("the encoders' list stands empty");
+
+    let one = list(10, 1);
+    asked(&one, &reports(&[(&one[0], 4)]));
+    closes_nothing("a report-only limit cannot hold a ticket");
+
+    drop((empty, one));
+    room.admitted.swept(&room.clock, start);
+    closes_nothing("between two lists of the encoders");
+    room.admitted.swept(&room.clock, start);
+    closes_nothing("and at each later pass");
+
+    let next = list(20, 1);
+    asked(&next, &reports(&[(&next[0], 3)]));
+    assert!(
+        room.load_limits.open() && room.load_limits.candidate(part),
+        "under its limit the next list's encoder has room"
+    );
+}
+
+#[test]
+fn a_worker_that_leaves_is_among_the_workers_a_pool_took_no_more() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = keeping(&[(CostTerm::SentRequests, 1.0)], 4.0, &tally, 4);
+    let one = |id: &WorkerId| room.admitted.lists_one(&[*id]);
+    let listed = || room.ids.iter().map(one).collect::<Vec<_>>();
+    assert_eq!(listed(), [false; 4], "no pool took a list");
+    let unasked = room.admitted.listed_born();
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert_eq!(listed(), [true; 4], "the pool's first list");
+    let took = room.admitted.listed_born();
+    assert!(took > unasked, "the pool took four workers");
+    room.admitted.membership(&Membership::Removed(room.ids[0]));
+    let replaced = Membership::Replaced {
+        old: room.ids[1],
+        new: WorkerId(9_001),
+    };
+    room.admitted.membership(&replaced);
+    assert_eq!(listed(), [false, false, true, true]);
+    room.admitted
+        .membership(&Membership::Snapshot(&room.ids[3..]));
+    assert_eq!(listed(), [false, false, false, true], "the one that stands");
+    assert_eq!(room.admitted.listed_born(), took, "nobody was taken since");
+}
+
+fn heard_under_the_lock(admitted: &Admitted, changes: &[Membership<'_>], wait: Duration) -> bool {
+    thread::scope(|scope| {
+        let held = admitted.kept.lock();
+        let teller = scope.spawn(|| {
+            for change in changes {
+                admitted.membership(change);
+            }
+        });
+        let until = Instant::now() + wait;
+        while !teller.is_finished() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let heard = teller.is_finished();
+        drop(held);
+        heard
+    })
+}
+
+#[test]
+fn a_change_that_takes_no_listed_worker_asks_no_lock() {
+    const LONG: Duration = Duration::from_secs(5);
+    const SHORT: Duration = Duration::from_millis(100);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = keeping(&[(CostTerm::SentRequests, 1.0)], 4.0, &tally, 4);
+    let (admitted, ids) = (&room.admitted, &room.ids);
+    let unasked = [Membership::Snapshot(&ids[3..]), Membership::Removed(ids[0])];
+    assert!(
+        heard_under_the_lock(admitted, &unasked, LONG),
+        "no pool took a list: the set is empty"
+    );
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let (models, stranger) = ([MODEL.to_owned()], WorkerId(9_001));
+    let nobody_leaves = [
+        Membership::Added(stranger),
+        Membership::Relabelled(ids[0]),
+        Membership::Resized(ids[0]),
+        Membership::left(ids[0], &models),
+        Membership::Removed(stranger),
+        Membership::replaced(stranger, WorkerId(9_002)),
+    ];
+    assert!(
+        heard_under_the_lock(admitted, &nobody_leaves, LONG),
+        "no listed worker leaves"
+    );
+    assert!(admitted.lists_one(&ids[..1]), "the first worker stands");
+    let leaves = [Membership::Removed(ids[0])];
+    assert!(
+        !heard_under_the_lock(admitted, &leaves, SHORT),
+        "a listed worker's leave waits for the lock"
+    );
+    assert!(!admitted.lists_one(&ids[..1]), "and is written behind it");
+}
+
+#[test]
+fn a_snapshot_in_any_order_keeps_the_listed_workers_it_names() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = keeping(&[(CostTerm::SentRequests, 1.0)], 4.0, &tally, 6);
+    let one = |id: &WorkerId| room.admitted.lists_one(&[*id]);
+    let listed = || room.ids.iter().map(one).collect::<Vec<_>>();
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert_eq!(listed(), [true; 6], "the pool's first list");
+    let took = room.admitted.listed_born();
+    // The greatest id comes first, an order that a search of ascending ids misses.
+    let mut all = room.ids.clone();
+    all.extend([WorkerId(0), WorkerId(u64::MAX)]);
+    all.sort_unstable_by_key(|id| Reverse(id.0));
+    room.admitted.membership(&Membership::Snapshot(&all));
+    assert_eq!(listed(), [true; 6], "each listed worker is named");
+    let some = [room.ids[4], WorkerId(9_001), room.ids[0], room.ids[2]];
+    room.admitted.membership(&Membership::Snapshot(&some));
+    assert_eq!(listed(), [true, false, true, false, true, false]);
+    assert_eq!(room.admitted.listed_born(), took, "nobody was taken since");
+}
+
+#[test]
+fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rules = || {
+        vec![load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            4.0,
+            Some(&tally),
+        )]
+    };
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit("batch", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
+    admitted.admit("other", (i32::MIN, -1), rules(), COUNT_ONLY, [1]);
+    let rooms = [0, 1].map(|admission| admitted.load_limits(admission, MODEL));
+    let rooms = rooms.map(|room| room.expect("the admission is on"));
+    let workers = list(0, 1);
+    let ids: Vec<_> = workers.iter().map(|worker| worker_id(&**worker)).collect();
+    let (clock, now) = (DecisionClock::new(), Instant::now());
+    let staff = |room: &Arc<LoadLimits>| {
+        admitted.staffed(room, 0, (&workers, &*ids, None), None, &clock, now);
+    };
+    staff(&rooms[0]);
+    let loads = || super::booked::tests::on_workers(&admitted).0;
+    let part = Part {
+        tokens: 100,
+        uncached: 0,
+    };
+    let picked = Target {
+        id: ids[0],
+        ..Target::default()
+    };
+    let key = Key::Seed(7);
+    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
+    staff(&rooms[1]);
+    assert_eq!(
+        loads(),
+        [[1.0], [0.0]],
+        "the pick stands on its own admission's member"
+    );
+    assert!(admitted.sent_booked(key, FIRST, (ids[0], 0), (part, None)));
+    assert_eq!(
+        loads(),
+        [[1.0], [1.0]],
+        "the other admission's member takes the send"
+    );
+    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
+    assert!(admitted.sent_booked(key, FIRST, (ids[0], 0), (part, None)));
+    assert_eq!(loads(), [[2.0], [2.0]], "both memberships predate the pick");
+    admitted.sent(ids[0], 0, part);
+    assert_eq!(loads(), [[3.0], [3.0]], "an unbooked send reaches both");
+}
+
+struct IncrementalSink;
+
+impl LoadSink for IncrementalSink {
+    fn record(&self, _: &Arc<dyn Worker>, _: i32, _: &WorkerLoadResponse, _: Instant, _: Instant) {}
+    fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
+        PollMode::Suppressed
+    }
+    fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+        PolledRanks::default()
+    }
+    fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+        Vec::new()
+    }
+    fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+    fn forget(&self, _: &Arc<dyn Worker>) {}
+    fn reset(&self) {}
+}
+
+struct QueuedSample(i32);
+
+impl LoadRecord for QueuedSample {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_reqs: self.0,
+            ..Default::default()
+        }
+    }
+    fn values_sent(&self) -> usize {
+        0
+    }
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
+    use std::sync::atomic::AtomicUsize;
+
+    const FLEET: usize = 64;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(FLEET);
+    let mut reads: Vec<Arc<AtomicUsize>> = Vec::with_capacity(FLEET);
+    for at in 0..FLEET {
+        let count = Arc::new(AtomicUsize::new(0));
+        let w = counting_url_reads(
+            ready_worker(&format!("http://worker-{at}:8000"), MODEL),
+            Arc::clone(&count),
+        );
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        workers.push(w);
+        reads.push(count);
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), now);
+    }
+    monitor.flush_pushed_for_test();
+    let initial = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let list: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&list, &*ids, None),
+        Some(&initial),
+        &clock,
+        now,
+    );
+    admitted.reported(&initial, &clock, now);
+
+    let later = now + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(6), later);
+    monitor.flush_pushed_for_test();
+    let next = monitor.load_snapshot();
+    for count in &reads {
+        count.store(0, Relaxed);
+    }
+
+    admitted.reported(&next, &clock, later);
+
+    let verdicts = admitted.verdicts(&load_limits, Some(-100));
+    assert_eq!(verdicts.overloaded(Role::Single, (ids[0], 0)), Some(true));
+    assert_eq!(verdicts.overloaded(Role::Single, (ids[1], 0)), Some(false));
+    let unchanged_reads: usize = reads[1..].iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(
+        unchanged_reads, 0,
+        "unchanged workers must not be re-read on a single-worker load publish"
+    );
+
+    let t2 = later + Duration::from_millis(10);
+    for idx in [2, 3, 4] {
+        monitor.apply_pushed_load(&workers[idx], 0, &QueuedSample(6), t2);
+        monitor.flush_pushed_for_test();
+    }
+    let coalesced = monitor.load_snapshot();
+    for count in &reads {
+        count.store(0, Relaxed);
+    }
+    admitted.reported(&coalesced, &clock, t2);
+    let verdicts = admitted.verdicts(&load_limits, Some(-100));
+    for idx in [2, 3, 4] {
+        assert_eq!(verdicts.overloaded(Role::Single, (ids[idx], 0)), Some(true));
+    }
+    let untouched: usize = reads
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| ![2, 3, 4].contains(&i))
+        .map(|(_, c)| c.load(Relaxed))
+        .sum();
+    assert_eq!(
+        untouched, 0,
+        "coalesced publish must skip unchanged workers"
+    );
+
+    let t3 = t2 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[1], 0, &QueuedSample(1), t3);
+    monitor.flush_pushed_for_test();
+    for worker in &workers[5..15] {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(6), t3);
+        monitor.flush_pushed_for_test();
+    }
+    let gapped = monitor.load_snapshot();
+    admitted.reported(&gapped, &clock, t3);
+    let verdicts = admitted.verdicts(&load_limits, Some(-100));
+    for &id in &ids[5..15] {
+        assert_eq!(verdicts.overloaded(Role::Single, (id, 0)), Some(true));
+    }
+
+    // Publish worker 0's fresh sample well before t3's reports expire (accounting for the 20 ms
+    // HTTP pushed-sample margin), then assert refresh() expires worker 1 without restating 0.
+    let t4 = t3 + MAX_AGE - Duration::from_millis(50);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t4);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t4);
+    let verdicts = admitted.verdicts(&load_limits, Some(-100));
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (ids[1], 0)),
+        Some(false),
+        "worker 1 must still be fresh before refresh"
+    );
+    let restates_0 = admitted
+        .member_of(&load_limits, 0, (ids[0], 0))
+        .expect("member 0")
+        .load
+        .restating
+        .load(Relaxed);
+    let restates_1 = admitted
+        .member_of(&load_limits, 0, (ids[1], 0))
+        .expect("member 1")
+        .load
+        .restating
+        .load(Relaxed);
+    let after_expiry = t3 + MAX_AGE + Duration::from_millis(1);
+    for count in &reads {
+        count.store(0, Relaxed);
+    }
+    admitted.refresh(&clock, after_expiry);
+    let verdicts = admitted.verdicts(&load_limits, Some(-100));
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (ids[1], 0)),
+        Some(true),
+        "expired worker must become overloaded across refresh"
+    );
+    assert_eq!(verdicts.overloaded(Role::Single, (ids[0], 0)), Some(false));
+    assert!(
+        admitted
+            .member_of(&load_limits, 0, (ids[1], 0))
+            .expect("member 1")
+            .load
+            .restating
+            .load(Relaxed)
+            > restates_1,
+        "expired worker must be restated by refresh"
+    );
+    assert_eq!(
+        admitted
+            .member_of(&load_limits, 0, (ids[0], 0))
+            .expect("member 0")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_0,
+        "fresh worker must not be restated by refresh"
+    );
+    assert_eq!(reads[0].load(Relaxed), 0);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_worker_restored_by_a_sweep_reads_its_report_at_the_next_unrelated_publish() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let a2 = ready_worker("http://restore-0:8000", MODEL);
+    let other = ready_worker("http://restore-1:8000", MODEL);
+    let a1 = ready_worker("http://restore-0:8000", MODEL);
+    assert!(registry.register(Arc::clone(&a2)).is_some());
+    assert!(registry.register(Arc::clone(&other)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&a2, 0, &QueuedSample(6), t0);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let current_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2), Arc::clone(&other)]);
+    let current_ids = [worker_id(&*a2), worker_id(&*other)];
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&current_list, &current_ids, None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
+    admitted.reported(&s0, &clock, t0);
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, Some(-100))
+            .overloaded(Role::Single, (current_ids[0], 0)),
+        Some(true)
+    );
+
+    let t1 = t0 + Duration::from_millis(10);
+    let old_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a1)]);
+    let old_ids = [worker_id(&*a1)];
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&old_list, &old_ids, None),
+        None,
+        &clock,
+        t1,
+    );
+    drop(old_list);
+    admitted.swept(&clock, t1);
+
+    let t2 = t1 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(2), t2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t2);
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, Some(-100))
+            .overloaded(Role::Single, (current_ids[0], 0)),
+        Some(true),
+        "restored worker must recover its report on the next unrelated publish"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn joining_an_empty_or_new_list_does_not_rebuild_existing_workers_url_index() {
+    use std::sync::atomic::AtomicUsize;
+
+    const EXISTING: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(EXISTING);
+    let mut reads: Vec<Arc<AtomicUsize>> = Vec::with_capacity(EXISTING);
+    for at in 0..EXISTING {
+        let count = Arc::new(AtomicUsize::new(0));
+        let w = counting_url_reads(
+            ready_worker(&format!("http://join-existing-{at}:8000"), MODEL),
+            Arc::clone(&count),
+        );
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        workers.push(w);
+        reads.push(count);
+    }
+    let extra = ready_worker("http://join-extra:8000", "model-b");
+    assert!(registry.register(Arc::clone(&extra)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), now);
+    }
+    monitor.flush_pushed_for_test();
+    let initial = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "batch-a",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "batch-b",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_a, &*ids_a, None),
+        Some(&initial),
+        &clock,
+        now,
+    );
+
+    for count in &reads {
+        count.store(0, Relaxed);
+    }
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, now);
+    let empty_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(
+        empty_reads, 0,
+        "joining an empty list must not rebuild the URL index for existing workers"
+    );
+
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&extra)]);
+    let ids_b = [worker_id(&*extra)];
+    admitted.staffed(&lim_b, 0, (&list_b, &ids_b, None), None, &clock, now);
+    let new_list_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(
+        new_list_reads, 0,
+        "joining a new list must not rebuild the URL index for existing workers"
+    );
+
+    admitted.reported(&initial, &clock, now);
+    let later = now + Duration::from_millis(10);
+    monitor.apply_pushed_load(&extra, 0, &QueuedSample(6), later);
+    monitor.flush_pushed_for_test();
+    for count in &reads {
+        count.store(0, Relaxed);
+    }
+    admitted.reported(&monitor.load_snapshot(), &clock, later);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[0], 0)),
+        Some(true)
+    );
+    let incremental_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(incremental_reads, 0);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker = ready_worker("http://flip-0:8000", MODEL);
+    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "adm-0",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "adm-1",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim0 = admitted.load_limits(0, MODEL).expect("adm-0");
+    let lim1 = admitted.load_limits(1, "model-b").expect("adm-1");
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    admitted.staffed(&lim0, 0, (&list, &ids, None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim1, 0, (&list, &ids, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(2), t1);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let flipped = Arc::clone(&worker);
+    let mut once = true;
+    between(move || {
+        if once {
+            once = false;
+            flipped.set_status(WorkerStatus::NotReady);
+        }
+    });
+    admitted.reported(&s1, &clock, t1);
+    BETWEEN.with(|slot| *slot.borrow_mut() = None);
+
+    admitted.swept(&clock, t1 + Duration::from_secs(1));
+    let m0 = admitted
+        .member_of(&lim0, 0, (ids[0], 0))
+        .expect("member in adm-0");
+    let m1 = admitted
+        .member_of(&lim1, 0, (ids[0], 0))
+        .expect("member in adm-1");
+    assert_ne!(
+        m0.load.over.load(Relaxed) & super::NOT_READY,
+        0,
+        "first membership must observe NotReady after sweep"
+    );
+    assert_ne!(
+        m1.load.over.load(Relaxed) & super::NOT_READY,
+        0,
+        "second membership must observe NotReady after sweep"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
+    use std::sync::atomic::AtomicUsize;
+
+    const EXISTING: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(EXISTING);
+    let mut reads: Vec<Arc<AtomicUsize>> = Vec::with_capacity(EXISTING);
+    for at in 0..EXISTING {
+        let count = Arc::new(AtomicUsize::new(0));
+        let w = counting_url_reads(
+            ready_worker(&format!("http://depart-{at}:8000"), MODEL),
+            Arc::clone(&count),
+        );
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        workers.push(w);
+        reads.push(count);
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "batch-a",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "batch-b",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+
+    for count in &reads {
+        count.store(0, Relaxed);
+    }
+    drop(list_a);
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    let empty_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(
+        empty_reads, 0,
+        "joining an empty list after a pool drops must not read departing workers' URLs"
+    );
+
+    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune departed entries
+    // and the old deadline while keeping worker 0's current binding and deadline.
+    let t1 = t0 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t1);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let list_rejoin: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[0])]);
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_rejoin, &ids_a[..1], None),
+        Some(&s1),
+        &clock,
+        t1,
+    );
+
+    let t2 = t1 + Duration::from_secs(1);
+    admitted.swept(&clock, t2);
+    {
+        let kept = admitted.kept.lock();
+        assert_eq!(kept.by_url.len(), 1, "sweep must prune departed URLs");
+        assert_eq!(
+            kept.expiries.len(),
+            1,
+            "sweep must prune departed and superseded deadlines"
+        );
+    }
+
+    let restates_0 = admitted
+        .member_of(&lim_a, 0, (ids_a[0], 0))
+        .expect("rejoined member")
+        .load
+        .restating
+        .load(Relaxed);
+    admitted.refresh(&clock, t0 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(false),
+        "pruned old deadline must not expire rejoined worker"
+    );
+    assert_eq!(
+        admitted
+            .member_of(&lim_a, 0, (ids_a[0], 0))
+            .expect("rejoined member")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_0
+    );
+
+    admitted.refresh(&clock, t1 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(true),
+        "rejoined worker's new deadline must survive sweep"
+    );
+
+    let t3 = t1 + MAX_AGE + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t3);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t3);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(false)
+    );
+
+    let t4 = t3 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(6), t4);
+    monitor.apply_pushed_load(&workers[1], 0, &QueuedSample(6), t4);
+    monitor.flush_pushed_for_test();
+    for count in &reads[1..] {
+        count.store(0, Relaxed);
+    }
+    admitted.reported(&monitor.load_snapshot(), &clock, t4);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(true),
+        "rejoined worker must remain indexed in by_url after sweep"
+    );
+    let departed_reads: usize = reads[1..].iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(departed_reads, 0);
+
+    let t5 = t4 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t5);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t5);
+    drop(list_rejoin);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t5);
+
+    let t6 = t5 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t6);
+    monitor.flush_pushed_for_test();
+    let s6 = monitor.load_snapshot();
+    let list_rejoin2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[0])]);
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_rejoin2, &ids_a[..1], None),
+        Some(&s6),
+        &clock,
+        t6,
+    );
+    let restates_before = admitted
+        .member_of(&lim_a, 0, (ids_a[0], 0))
+        .expect("rejoined member")
+        .load
+        .restating
+        .load(Relaxed);
+    admitted.refresh(&clock, t5 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(false)
+    );
+    assert_eq!(
+        admitted
+            .member_of(&lim_a, 0, (ids_a[0], 0))
+            .expect("rejoined member")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_before,
+        "stale expiry from before rejoin must not restate rejoined worker"
+    );
+    admitted.refresh(&clock, t6 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(true)
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
+    const EXISTING: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(EXISTING);
+    for at in 0..EXISTING {
+        let w = ready_worker(&format!("http://retire-{at}:8000"), MODEL);
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        workers.push(w);
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "batch-a",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "batch-b",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+
+    drop(list_a);
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    assert_eq!(
+        admitted.valid_through.load(Relaxed),
+        u64::MAX,
+        "retiring the only pool must not leave retired deadlines in valid_through"
+    );
+
+    let t1 = t0 + Duration::from_secs(1);
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t1);
+    }
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let list_rejoin: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_rejoin, &*ids_a, None),
+        Some(&s1),
+        &clock,
+        t1,
+    );
+
+    let t_old = t0 + MAX_AGE + Duration::from_millis(1);
+    assert!(
+        admitted.valid_through.load(Relaxed) > clock.micros(t_old),
+        "valid_through must reflect live deadlines, not retired pool deadlines"
+    );
+    admitted.refresh(&clock, t_old);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        EXISTING * 2,
+        "refresh at a retired deadline must not run restate_expired or pop obsolete entries"
+    );
+
+    let t2 = t1 + MAX_AGE + Duration::from_secs(1);
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t2);
+    }
+    monitor.flush_pushed_for_test();
+    let s2 = monitor.load_snapshot();
+    admitted.reported(&s2, &clock, t2);
+    admitted.swept(&clock, t2);
+
+    drop(list_rejoin);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t2);
+    let t3 = t2 + Duration::from_secs(1);
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t3);
+    }
+    monitor.flush_pushed_for_test();
+    let s3 = monitor.load_snapshot();
+    let list_rejoin2: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_rejoin2, &*ids_a, None),
+        Some(&s3),
+        &clock,
+        t3,
+    );
+
+    let t_pub = t3 + Duration::from_millis(100);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t_pub);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_pub);
+
+    let t_old2 = t2 + MAX_AGE + Duration::from_millis(1);
+    assert!(
+        admitted.valid_through.load(Relaxed) > clock.micros(t_old2),
+        "incremental publish must not republish retired pool deadlines"
+    );
+    admitted.refresh(&clock, t_old2);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[1], 0)),
+        Some(false)
+    );
+
+    admitted.refresh(&clock, t3 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[1], 0)),
+        Some(true),
+        "live deadline must still fire after t3 + MAX_AGE"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(false),
+        "worker refreshed at t_pub must stay fresh until t_pub + MAX_AGE"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() {
+    const RETIRED: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut retired: Vec<Arc<dyn Worker>> = Vec::with_capacity(RETIRED);
+    for at in 0..RETIRED {
+        let w = ready_worker(&format!("http://retire-batch-{at}:8000"), MODEL);
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        retired.push(w);
+    }
+    let live: [Arc<dyn Worker>; 2] = [
+        ready_worker("http://live-early:8000", "model-b"),
+        ready_worker("http://live-late:8000", "model-b"),
+    ];
+    for w in &live {
+        assert!(registry.register(Arc::clone(w)).is_some());
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let t2 = t1 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&live[0], 0, &QueuedSample(1), t0);
+    for worker in &retired {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t1);
+    }
+    monitor.apply_pushed_load(&live[1], 0, &QueuedSample(1), t2);
+    monitor.flush_pushed_for_test();
+    let snapshot = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(3, max_age);
+    for (idx, name) in [(0, "batch-a"), (1, "batch-b"), (2, "batch-c")] {
+        admitted.admit(
+            name,
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [idx],
+        );
+    }
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let lim_c = admitted.load_limits(2, "model-c").expect("admission c");
+    let list_a: Arc<[Arc<dyn Worker>]> = retired.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from(live.clone());
+    let ids_b: Vec<_> = list_b.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_a, &*ids_a, None),
+        Some(&snapshot),
+        &clock,
+        t2,
+    );
+    admitted.staffed(
+        &lim_b,
+        0,
+        (&list_b, &*ids_b, None),
+        Some(&snapshot),
+        &clock,
+        t2,
+    );
+    admitted.reported(&snapshot, &clock, t2);
+
+    drop(list_a);
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&lim_c, 0, (&empty, &[], None), None, &clock, t2);
+    assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
+    assert!(admitted.valid_through.load(Relaxed) < clock.micros(t1 + MAX_AGE));
+
+    let restates_live1 = admitted
+        .member_of(&lim_b, 0, (ids_b[1], 0))
+        .expect("live[1]")
+        .load
+        .restating
+        .load(Relaxed);
+    admitted.refresh(&clock, t0 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[0], 0)),
+        Some(true),
+        "live[0] must expire at its deadline"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[1], 0)),
+        Some(false)
+    );
+    assert_eq!(
+        admitted
+            .member_of(&lim_b, 0, (ids_b[1], 0))
+            .expect("live[1]")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_live1,
+        "fresh live[1] must not be restated by refresh"
+    );
+    assert!(
+        admitted.valid_through.load(Relaxed)
+            > clock.micros(t1 + MAX_AGE + Duration::from_millis(1)),
+        "valid_through must advance to live[1]'s deadline, skipping retired deadlines"
+    );
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        RETIRED + 2,
+        "refreshing a live expiry must not drain retired future deadlines from expiries"
+    );
+
+    admitted.refresh(&clock, t1 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[1], 0)),
+        Some(false)
+    );
+
+    admitted.refresh(&clock, t2 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[1], 0)),
+        Some(true),
+        "live[1] must expire at its deadline"
+    );
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        RETIRED + 2,
+        "second live expiry before sweep must still leave retired entries for sweep"
+    );
+
+    admitted.swept(&clock, t2 + MAX_AGE + Duration::from_millis(10));
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        0,
+        "sweep must prune retired and expired deadlines off the request path"
+    );
+}
+
+struct SignalSample(i32, f64);
+
+impl LoadRecord for SignalSample {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_reqs: self.0,
+            values: vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value: self.1,
+                age_ms: None,
+            }],
+            ..Default::default()
+        }
+    }
+    fn values_sent(&self) -> usize {
+        1
+    }
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn mixed_age_signal_expiry_does_not_grow_expiries_during_refresh() {
+    use crate::load::signals::SignalColumn;
+
+    const FLEET: usize = 16;
+    const SIGNAL_AGE: Duration = Duration::from_secs(2);
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut fleet: Vec<Arc<dyn Worker>> = Vec::with_capacity(FLEET);
+    for at in 0..FLEET {
+        let w = ready_worker(&format!("http://mixed-age-{at}:8000"), MODEL);
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        fleet.push(w);
+    }
+    let other = ready_worker("http://mixed-age-other:8000", "model-b");
+    assert!(registry.register(Arc::clone(&other)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let held_col = SignalColumn::new("held", "tokens", 0, Some(2_000));
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.name_signals(std::slice::from_ref(&held_col));
+    let signal_rule = LoadLimitRule {
+        signals: [(held_col, 1.0)].into_iter().collect(),
+        ..load_limit(&[], 10.0, None)
+    };
+    admitted.admit(
+        "mixed",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 10.0, None), signal_rule],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "other",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let list_a: Arc<[Arc<dyn Worker>]> = fleet.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+    let ids_b: Vec<_> = list_b.iter().map(|w| worker_id(&**w)).collect();
+
+    let counts = |a: &Admitted| -> Vec<u32> {
+        let mut out = Vec::new();
+        a.uses(|u| out.push(u.workers));
+        out
+    };
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &fleet {
+        monitor.apply_pushed_load(worker, 0, &SignalSample(1, 2.0), t0);
+    }
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim_b, 0, (&list_b, &*ids_b, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+    assert_eq!(counts(&admitted), [16, 16, 1]);
+    assert_eq!(admitted.kept.lock().expiries.len(), FLEET + 1);
+
+    let t1 = t0 + SIGNAL_AGE + Duration::from_millis(1);
+    admitted.refresh(&clock, t1);
+    assert_eq!(counts(&admitted), [16, 0, 1]);
+    assert!(admitted.valid_through.load(Relaxed) > clock.micros(t1));
+    assert!(admitted.valid_through.load(Relaxed) <= clock.micros(t0 + MAX_AGE));
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        FLEET + 1,
+        "synchronous refresh must not insert successor deadlines into expiries"
+    );
+
+    let restates_before_pub = admitted
+        .member_of(&lim_a, 0, (ids_a[0], 0))
+        .expect("fleet[0]")
+        .load
+        .restating
+        .load(Relaxed);
+    let t_pub = t0 + Duration::from_secs(3);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t_pub);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_pub);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        FLEET + 1,
+        "background publish must promote successor deadlines in place without growing expiries"
+    );
+    assert_eq!(
+        admitted
+            .member_of(&lim_a, 0, (ids_a[0], 0))
+            .expect("fleet[0]")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_before_pub,
+        "promoting a future successor deadline must not restate the worker again"
+    );
+    assert!(admitted.valid_through.load(Relaxed) <= clock.micros(t0 + MAX_AGE));
+
+    let t_exp = t0 + MAX_AGE + Duration::from_millis(1);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t_exp);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_exp);
+    assert_eq!(
+        counts(&admitted),
+        [0, 0, 1],
+        "promoted report deadline must fire on incremental publication"
+    );
+
+    let t2 = t_exp + Duration::from_secs(1);
+    for worker in &fleet {
+        monitor.apply_pushed_load(worker, 0, &SignalSample(1, 2.0), t2);
+    }
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t2);
+    admitted.swept(&clock, t2);
+    assert_eq!(counts(&admitted), [16, 16, 1]);
+    assert_eq!(admitted.kept.lock().expiries.len(), FLEET + 1);
+
+    let t3 = t2 + SIGNAL_AGE + Duration::from_millis(1);
+    admitted.refresh(&clock, t3);
+    assert_eq!(counts(&admitted), [16, 0, 1]);
+    assert_eq!(admitted.kept.lock().expiries.len(), FLEET + 1);
+
+    let t_sweep = t2 + Duration::from_secs(3);
+    admitted.swept(&clock, t_sweep);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        FLEET + 1,
+        "sweep must index successor deadlines after pruning expired refresh entries"
+    );
+
+    let t_pub2 = t2 + Duration::from_secs(4);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t_pub2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_pub2);
+    assert!(
+        admitted.valid_through.load(Relaxed) <= clock.micros(t2 + MAX_AGE),
+        "sweep-promoted deadlines must stay visible to subsequent incremental publishes"
+    );
+
+    let t_exp2 = t2 + MAX_AGE + Duration::from_millis(1);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t_exp2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_exp2);
+    assert_eq!(
+        counts(&admitted),
+        [0, 0, 1],
+        "sweep-promoted report deadline must fire on incremental publication"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn follower_publication_drains_forgotten_expiries_without_walking_workers() {
+    const FLEET: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(FLEET);
+    for at in 0..FLEET {
+        let w = ready_worker(&format!("http://follower-{at}:8000"), MODEL);
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        workers.push(w);
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    admitted.admit(
+        "follower",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("admission");
+    let list: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(&lim, 0, (&list, &*ids, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+
+    admitted.hear_no_report();
+    assert_eq!(admitted.kept.lock().expiries.len(), FLEET);
+
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(2), t1);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t1);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        0,
+        "follower publication must drain forgotten (0, key) entries via restate_expired"
+    );
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+    let restates = admitted
+        .member_of(&lim, 0, (ids[0], 0))
+        .expect("worker 0")
+        .load
+        .restating
+        .load(Relaxed);
+    let t2 = t1 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(3), t2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t2);
+    assert_eq!(admitted.kept.lock().expiries.len(), 0);
+    assert_eq!(
+        admitted
+            .member_of(&lim, 0, (ids[0], 0))
+            .expect("worker 0")
+            .load
+            .restating
+            .load(Relaxed),
+        restates
+    );
+}

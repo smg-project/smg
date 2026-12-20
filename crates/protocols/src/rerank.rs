@@ -17,10 +17,6 @@ fn current_timestamp() -> i64 {
         .as_secs() as i64
 }
 
-// ============================================================================
-// Rerank API
-// ============================================================================
-
 /// A request to the rerank route: the query, the documents to rank against it,
 /// the model, how many of the best to return and whether to return the
 /// documents' text.
@@ -51,7 +47,6 @@ pub struct RerankRequest {
     #[serde(default = "default_true")]
     pub return_documents: bool,
 
-    // Engine-specific extensions
     /// Request ID for tracking; absent from the body when unset, so the
     /// forwarded bytes carry no `rid` key to strip.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,10 +80,6 @@ impl super::validated::Normalizable for RerankRequest {
     // Use default no-op normalization
 }
 
-// ============================================================================
-// Validation Functions
-// ============================================================================
-
 /// Validates that the query is not empty
 fn validate_query(query: &str) -> Result<(), validator::ValidationError> {
     if query.trim().is_empty() {
@@ -113,7 +104,6 @@ fn validate_documents(documents: &[String]) -> Result<(), validator::ValidationE
     reason = "validator crate requires Result return type"
 )]
 fn validate_rerank_request(req: &RerankRequest) -> Result<(), validator::ValidationError> {
-    // Validate top_k if specified
     if let Some(k) = req.top_k {
         if k > req.documents.len() {
             tracing::warn!(
@@ -168,6 +158,15 @@ where
 {
     struct DocumentVisitor;
 
+    /// A key of the `{text}` object, told in place: no owned copy of a key.
+    #[derive(Deserialize)]
+    #[serde(field_identifier, rename_all = "lowercase")]
+    enum DocumentKey {
+        Text,
+        #[serde(other)]
+        Other,
+    }
+
     impl<'de> de::Visitor<'de> for DocumentVisitor {
         type Value = Option<String>;
 
@@ -200,11 +199,12 @@ where
 
         fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut text = None;
-            while let Some(key) = map.next_key::<String>()? {
-                if key == "text" {
-                    text = map.next_value::<Option<String>>()?;
-                } else {
-                    map.next_value::<de::IgnoredAny>()?;
+            while let Some(key) = map.next_key::<DocumentKey>()? {
+                match key {
+                    DocumentKey::Text => text = map.next_value::<Option<String>>()?,
+                    DocumentKey::Other => {
+                        map.next_value::<de::IgnoredAny>()?;
+                    }
                 }
             }
             Ok(text)
@@ -244,6 +244,17 @@ impl<'de> Deserialize<'de> for RerankWorkerResponse {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct ResponseVisitor;
 
+        /// A key of the object form, told in place: no owned copy of a key.
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum ResponseKey {
+            Results,
+            Usage,
+            Id,
+            #[serde(other)]
+            Other,
+        }
+
         impl<'de> de::Visitor<'de> for ResponseVisitor {
             type Value = RerankWorkerResponse;
 
@@ -265,20 +276,20 @@ impl<'de> Deserialize<'de> for RerankWorkerResponse {
                 let mut results = None;
                 let mut usage = None;
                 let mut id = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "results" => results = Some(map.next_value()?),
-                        "usage" => {
+                while let Some(key) = map.next_key::<ResponseKey>()? {
+                    match key {
+                        ResponseKey::Results => results = Some(map.next_value()?),
+                        ResponseKey::Usage => {
                             usage = map
                                 .next_value::<Option<Value>>()?
                                 .and_then(|usage| serde_json::from_value::<UsageInfo>(usage).ok());
                         }
-                        "id" => {
+                        ResponseKey::Id => {
                             id = map
                                 .next_value::<Option<Value>>()?
                                 .and_then(|id| serde_json::from_value::<StringOrArray>(id).ok());
                         }
-                        _ => {
+                        ResponseKey::Other => {
                             map.next_value::<de::IgnoredAny>()?;
                         }
                     }

@@ -32,7 +32,8 @@ on:
       - crates/symphony/**
       - crates/response_template/**
       - model_gateway/src/routers/grpc/**
-      - model_gateway/tests/bellwether_*.rs
+      - model_gateway/integration/tests/bellwether_*.rs
+      - model_gateway/integration/Cargo.toml
       - model_gateway/Cargo.toml
       - Cargo.toml
       - Cargo.lock
@@ -56,7 +57,8 @@ on:
       - crates/symphony/**
       - crates/response_template/**
       - model_gateway/src/routers/grpc/**
-      - model_gateway/tests/bellwether_*.rs
+      - model_gateway/integration/tests/bellwether_*.rs
+      - model_gateway/integration/Cargo.toml
       - model_gateway/Cargo.toml
       - Cargo.toml
       - Cargo.lock
@@ -89,7 +91,6 @@ concurrency:
 
 jobs:
   fixture-tests:
-    name: fixture-tests (tokenizers-v1)
     runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
     timeout-minutes: 200
     permissions:
@@ -228,7 +229,7 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
-          cache-key: bellwether-fixtures-tokenizers-v1
+          cache-key: bellwether-fixtures
 
       # The tests fetch each model's tokenizer files from Hugging Face once, at
       # the revision its manifest pins, into the cache directory under their
@@ -258,7 +259,7 @@ jobs:
           path: |
             crates/tokenizer/.tokenizer_cache/bellwether
             model_gateway/.tokenizer_cache/bellwether
-          key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
+          key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/integration/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
           restore-keys: |
             bellwether-tokenizers-
 
@@ -274,7 +275,7 @@ jobs:
           path: |
             crates/tokenizer/.tokenizer_cache/bellwether
             model_gateway/.tokenizer_cache/bellwether
-          key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
+          key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/integration/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
           restore-keys: |
             bellwether-tokenizers-
 
@@ -296,13 +297,20 @@ jobs:
         run: |
           set -euo pipefail
           shared=model_gateway/.tokenizer_cache/bellwether
-          mirror=crates/tokenizer/.tokenizer_cache/bellwether
-          mkdir -p "$shared" "$(dirname "$mirror")"
-          if [ -d "$mirror" ] && ! [ -L "$mirror" ]; then
-            rm -r "$mirror"
-          fi
-          [ -L "$mirror" ] || ln -s "../../../$shared" "$mirror"
-          ls -ld "$mirror"
+          mkdir -p "$shared"
+          for pair in \
+            "crates/tokenizer/.tokenizer_cache/bellwether:../../../$shared" \
+            "model_gateway/integration/.tokenizer_cache/bellwether:../../.tokenizer_cache/bellwether"
+          do
+            mirror=${pair%%:*}
+            target=${pair#*:}
+            mkdir -p "$(dirname "$mirror")"
+            if [ -d "$mirror" ] && ! [ -L "$mirror" ]; then
+              rm -r "$mirror"
+            fi
+            [ -L "$mirror" ] || ln -s "$target" "$mirror"
+            ls -ld "$mirror"
+          done
 
       # One build for the test targets, so they build with the same features
       # (the tokenizer files are downloaded over the TLS backend the gateway
@@ -363,18 +371,19 @@ jobs:
           SOURCE_DATE_EPOCH: "1791979200"
         run: |
           source "$HOME/.cargo/env"
-          # Gateway forwards the feature to llm-tokenizer. Supported models
-          # exercise v1; unsupported configurations retain the existing encoder.
-          features=(--features smg/tokenizers-v1)
-          cargo test -p llm-tokenizer -p smg -p smg-symphony "${features[@]}" --test 'bellwether_*' --no-run
+          # The default feature set, the one production builds ship: under
+          # `smg/tokenizers-v1` the opt-in pipeline serves most models' encodes
+          # and the native encoder goes unchecked against the recorded prompts
+          # (the opt-in pipeline keeps its own lane in scripts/ci_rust_tests.sh).
+          cargo test -p llm-tokenizer -p smg-gateway-tests -p smg-symphony --test 'bellwether_*' --no-run
           cargo test -p smg-response-template --features symphony --lib --test layout --no-run
           targets=()
-          for file in crates/symphony/tests/bellwether_*.rs model_gateway/tests/bellwether_*.rs crates/tokenizer/tests/bellwether_*.rs; do
+          for file in crates/symphony/tests/bellwether_*.rs model_gateway/integration/tests/bellwether_*.rs crates/tokenizer/tests/bellwether_*.rs; do
             targets+=("$(basename "$file" .rs)")
           done
           declare -A pid
           for target in "${targets[@]}"; do
-            cargo test -p llm-tokenizer -p smg -p smg-symphony "${features[@]}" --test "$target" -- --nocapture \
+            cargo test -p llm-tokenizer -p smg-gateway-tests -p smg-symphony --test "$target" -- --nocapture \
               > "$RUNNER_TEMP/$target.log" 2>&1 &
             pid[$target]=$!
           done
@@ -386,22 +395,10 @@ jobs:
           pid[response_template_layout]=$!
           targets+=(response_template_lib response_template_layout)
           failed=()
-          # The tokenizer library behind the opt-in pipeline prints the whole vocabulary on
-          # stdout, megabytes per line, when a vocabulary spells the same bytes twice (literally
-          # and in the byte-level alphabet); a few models put gigabytes of it into this log. Each
-          # target's log is printed without those lines, with a count of them; the wait has read
-          # the exit status already, so the verdict is the same, and `|| true` keeps grep's
-          # "nothing left" status from ending the step. `-a` reads a log that holds a NUL byte
-          # line by line too, where grep would print "binary file matches" in place of the log.
-          dump='hash collision in vocab; rebuild with u128 keys'
           for target in "${targets[@]}"; do
             wait "${pid[$target]}" || failed+=("$target")
             echo "::group::$target"
-            dumps=$(grep -a -c -e "$dump" "$RUNNER_TEMP/$target.log" || true)
-            grep -a -v -e "$dump" "$RUNNER_TEMP/$target.log" || true
-            if (( dumps > 0 )); then
-              echo "::notice::$target: $dumps vocabulary dump lines left out of the log"
-            fi
+            cat "$RUNNER_TEMP/$target.log"
             echo "::endgroup::"
           done
           if (( ${#failed[@]} > 0 )); then
@@ -435,7 +432,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: bellwether-reports-tokenizers-v1
+          name: bellwether-reports
           path: ${{ runner.temp }}/bellwether-reports/
           if-no-files-found: ignore
           retention-days: 30

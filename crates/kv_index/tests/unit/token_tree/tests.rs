@@ -1,0 +1,3138 @@
+use std::{
+    sync::{atomic::AtomicBool, Arc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::*;
+
+fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
+    let body = &body;
+    thread::scope(|scope| {
+        for t in 0..num_threads {
+            scope.spawn(move || body(tree, t));
+        }
+    });
+}
+
+fn make_tokens(base: u32, pages: usize) -> Vec<TokenId> {
+    (0..(pages * PAGE_SIZE)).map(|i| base + i as u32).collect()
+}
+
+fn branching_paths() -> (Vec<TokenId>, Vec<TokenId>, Vec<TokenId>) {
+    let branch = |second: u32| {
+        let mut tokens = make_tokens(1, 1);
+        tokens.extend(make_tokens(second, 1));
+        tokens
+    };
+    (branch(100), branch(200), branch(300))
+}
+
+#[test]
+fn test_basic_insert_match() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 2);
+    tree.insert_tokens(&tokens, "tenant1");
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, 32);
+    assert_eq!(result.tenant.as_ref(), "tenant1");
+
+    let first_page = make_tokens(1, 1);
+    let result = tree.match_prefix_with_counts(&first_page);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant1");
+
+    let mut extended = tokens.clone();
+    extended.extend([100, 101, 102, 103, 104]);
+    let result = tree.match_prefix_with_counts(&extended);
+    assert_eq!(result.matched_token_count, 32);
+}
+
+#[test]
+fn test_short_sequences_skipped() {
+    let tree = TokenTree::new();
+
+    tree.insert_tokens(&[1, 2, 3, 4, 5], "tenant1");
+
+    let counts = tree.get_tenant_token_counts();
+    assert!(counts.is_empty() || counts.get("tenant1").copied().unwrap_or(0) == 0);
+
+    let result = tree.match_prefix_with_counts(&[1, 2, 3, 4, 5]);
+    assert_eq!(result.matched_token_count, 0);
+    assert_eq!(result.input_token_count, 5);
+}
+
+#[test]
+fn test_multiple_tenants() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 1);
+    tree.insert_tokens(&tokens, "tenant1");
+    tree.insert_tokens(&tokens, "tenant2");
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+    assert!(result.tenant.as_ref() == "tenant1" || result.tenant.as_ref() == "tenant2");
+}
+
+#[test]
+fn test_prefix_split() {
+    let tree = TokenTree::new();
+
+    let long_tokens = make_tokens(1, 3);
+    tree.insert_tokens(&long_tokens, "tenant1");
+
+    let short_tokens = make_tokens(1, 1);
+    tree.insert_tokens(&short_tokens, "tenant2");
+
+    let result = tree.match_prefix_with_counts(&short_tokens);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&long_tokens);
+    assert_eq!(result.matched_token_count, 3 * PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant1");
+}
+
+#[test]
+fn test_empty_input() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 1);
+    tree.insert_tokens(&tokens, "tenant1");
+
+    let result = tree.match_prefix_with_counts(&[]);
+    assert_eq!(result.matched_token_count, 0);
+    assert_eq!(result.input_token_count, 0);
+}
+
+#[test]
+fn test_matched_tenants_all_holders_of_deepest_node() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 2);
+    tree.insert_tokens(&tokens, "tenant1");
+    tree.insert_tokens(&tokens, "tenant2");
+    tree.insert_tokens(&make_tokens(1, 1), "tenant3");
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, 32);
+    let mut tenants: Vec<&str> = result.matched_tenants.iter().map(AsRef::as_ref).collect();
+    tenants.sort_unstable();
+    assert_eq!(tenants, ["tenant1", "tenant2"]);
+}
+
+#[test]
+fn test_matched_tenants_empty_on_no_match() {
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "tenant1");
+
+    let result = tree.match_prefix_with_counts(&make_tokens(1000, 1));
+    assert_eq!(result.matched_token_count, 0);
+    assert!(result.matched_tenants.is_empty());
+}
+
+#[test]
+fn test_matched_tenants_capped() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 1);
+    for i in 0..(MATCHED_TENANTS_CAP + 4) {
+        tree.insert_tokens(&tokens, &format!("tenant{i}"));
+    }
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+    assert_eq!(result.matched_tenants.len(), MATCHED_TENANTS_CAP);
+}
+
+#[test]
+fn test_match_and_insert_with_populates_matched_tenants() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 2);
+    tree.insert_tokens(&tokens, "tenant1");
+    tree.insert_tokens(&tokens, "tenant2");
+
+    let result = tree.match_and_insert_with(&tokens, |result| {
+        let mut tenants: Vec<&str> = result.matched_tenants.iter().map(AsRef::as_ref).collect();
+        tenants.sort_unstable();
+        assert_eq!(tenants, ["tenant1", "tenant2"]);
+        Some("tenant3")
+    });
+    assert_eq!(result.matched_token_count, 32);
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert!(result
+        .matched_tenants
+        .iter()
+        .any(|tenant| tenant.as_ref() == "tenant3"));
+}
+
+#[test]
+fn test_no_match() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 1);
+    tree.insert_tokens(&tokens, "tenant1");
+
+    let other = make_tokens(1000, 1);
+    let result = tree.match_prefix_with_counts(&other);
+    assert_eq!(result.matched_token_count, 0);
+}
+
+#[test]
+fn test_eviction() {
+    let tree = TokenTree::new();
+
+    let tokens1 = make_tokens(1, 2);
+    let tokens2 = make_tokens(1, 3);
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant1");
+
+    let counts = tree.get_tenant_token_counts();
+    assert!(counts.get("tenant1").unwrap() > &0);
+
+    tree.evict(&TenantId::from("tenant1"), 0);
+
+    let new_counts = tree.get_tenant_token_counts();
+    let new_count = new_counts.get("tenant1").copied().unwrap_or(0);
+    assert!(new_count < *counts.get("tenant1").unwrap());
+}
+
+#[test]
+fn test_concurrent_insert_match() {
+    let tree = Arc::new(TokenTree::new());
+    let mut handles = vec![];
+
+    for i in 0..4 {
+        let tree = Arc::clone(&tree);
+        handles.push(thread::spawn(move || {
+            for j in 0..100 {
+                let base = (i * 1000000 + j * 1000) as u32;
+                let tokens = make_tokens(base, 2);
+                tree.insert_tokens(&tokens, &format!("tenant{i}"));
+            }
+        }));
+    }
+
+    for i in 0..4 {
+        let tree = Arc::clone(&tree);
+        handles.push(thread::spawn(move || {
+            for j in 0..100 {
+                let base = (i * 1000000 + j * 1000) as u32;
+                let tokens = make_tokens(base, 2);
+                let _ = tree.match_prefix_with_counts(&tokens);
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn test_prefix_match_with_counts() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 2);
+    tree.insert_tokens(&tokens, "tenant1");
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(result.input_token_count, 2 * PAGE_SIZE);
+
+    let first_page = make_tokens(1, 1);
+    let result = tree.match_prefix_with_counts(&first_page);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+    assert_eq!(result.input_token_count, PAGE_SIZE);
+
+    let extended = make_tokens(1, 3);
+    let result = tree.match_prefix_with_counts(&extended);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(result.input_token_count, 3 * PAGE_SIZE);
+}
+
+#[test]
+fn test_disjoint_paths() {
+    let tree = TokenTree::new();
+
+    let tokens1 = make_tokens(1, 1);
+    let tokens2 = make_tokens(1000, 1);
+    let tokens3 = make_tokens(2000, 1);
+
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant2");
+    tree.insert_tokens(&tokens3, "tenant3");
+
+    let result = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant1");
+
+    let result = tree.match_prefix_with_counts(&tokens2);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant2");
+
+    let result = tree.match_prefix_with_counts(&tokens3);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant3");
+}
+
+#[test]
+fn test_branching_paths() {
+    let tree = TokenTree::new();
+
+    let (tokens1, tokens2, tokens3) = branching_paths();
+
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant2");
+    tree.insert_tokens(&tokens3, "tenant3");
+
+    let result = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant1");
+
+    let result = tree.match_prefix_with_counts(&tokens2);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant2");
+
+    let first_page = make_tokens(1, 1);
+    let result = tree.match_prefix_with_counts(&first_page);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+}
+
+#[test]
+fn test_radix_tree_trait() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 2);
+    RadixTree::insert(&tree, &tokens, "tenant1");
+
+    let tenant = RadixTree::prefix_match(&tree, &tokens);
+    assert!(tenant.is_some());
+    assert_eq!(tenant.unwrap().as_ref(), "tenant1");
+
+    let extended = make_tokens(1, 3);
+    let result = RadixTree::prefix_match_with_counts(&tree, &extended);
+    assert_eq!(result.matched_count(), 2 * PAGE_SIZE);
+    assert_eq!(result.input_count(), 3 * PAGE_SIZE);
+
+    assert!(RadixTree::tenant_size(&tree, &TenantId::from("tenant1")) > 0);
+}
+
+#[test]
+fn test_clear() {
+    let tree = TokenTree::new();
+
+    let tokens1 = make_tokens(1, 1);
+    let tokens2 = make_tokens(1000, 1);
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant2");
+
+    assert!(!tree.get_tenant_token_counts().is_empty());
+
+    tree.clear();
+
+    assert!(tree.get_tenant_token_counts().is_empty());
+    let result = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(result.matched_token_count, 0);
+}
+
+#[test]
+fn test_tenant_token_count() {
+    let tree = TokenTree::new();
+
+    let tokens1 = make_tokens(1, 2);
+    let tokens2 = make_tokens(1, 3);
+    let tokens3 = make_tokens(1000, 1);
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant1");
+    tree.insert_tokens(&tokens3, "tenant2");
+
+    let tenant1_id: TenantId = Arc::from("tenant1");
+    let tenant2_id: TenantId = Arc::from("tenant2");
+
+    assert!(tree.tenant_token_size(&tenant1_id) >= PAGE_SIZE);
+    assert!(tree.tenant_token_size(&tenant2_id) >= PAGE_SIZE);
+
+    let counts = tree.get_tenant_token_counts();
+    assert!(counts.contains_key("tenant1"));
+    assert!(counts.contains_key("tenant2"));
+}
+
+#[test]
+fn test_cold_start() {
+    let tree = TokenTree::new();
+    let result = tree.match_prefix_with_counts(&[1, 2, 3, 4, 5]);
+    assert_eq!(result.matched_token_count, 0);
+    assert_eq!(result.input_token_count, 5);
+
+    let tokens = make_tokens(1, 1);
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, 0);
+    assert_eq!(result.input_token_count, PAGE_SIZE);
+}
+
+#[test]
+fn test_exact_match_seq() {
+    let tree = TokenTree::new();
+
+    for i in 0..100 {
+        let base = (i * 1000) as u32;
+        let tokens = make_tokens(base, 2);
+        tree.insert_tokens(&tokens, &format!("tenant{i}"));
+    }
+
+    for i in 0..100 {
+        let base = (i * 1000) as u32;
+        let tokens = make_tokens(base, 2);
+        let result = tree.match_prefix_with_counts(&tokens);
+        assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+        assert_eq!(result.tenant.as_ref(), &format!("tenant{i}"));
+    }
+}
+
+#[test]
+fn test_exact_match_concurrent() {
+    let tree = TokenTree::new();
+    let num_threads = 8;
+    let entries_per_thread = 100;
+
+    on_threads(&tree, num_threads, |tree, t| {
+        for i in 0..entries_per_thread {
+            let base = (t * 1000000 + i * 1000) as u32;
+            let tokens = make_tokens(base, 2);
+            tree.insert_tokens(&tokens, &format!("tenant{t}"));
+        }
+    });
+
+    on_threads(&tree, num_threads, |tree, t| {
+        for i in 0..entries_per_thread {
+            let base = (t * 1000000 + i * 1000) as u32;
+            let tokens = make_tokens(base, 2);
+            let result = tree.match_prefix_with_counts(&tokens);
+            assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+            assert_eq!(result.tenant.as_ref(), &format!("tenant{t}"));
+        }
+    });
+}
+
+#[test]
+fn test_partial_match_concurrent() {
+    let tree = TokenTree::new();
+    let num_threads = 8;
+    let entries_per_thread = 100;
+
+    on_threads(&tree, num_threads, |tree, t| {
+        for i in 0..entries_per_thread {
+            let base = (t * 1000000 + i * 1000) as u32;
+            let tokens = make_tokens(base, 3);
+            tree.insert_tokens(&tokens, &format!("tenant{t}"));
+        }
+    });
+
+    on_threads(&tree, num_threads, |tree, t| {
+        for i in 0..entries_per_thread {
+            let base = (t * 1000000 + i * 1000) as u32;
+            let partial = make_tokens(base, 1);
+            let result = tree.match_prefix_with_counts(&partial);
+            assert_eq!(result.matched_token_count, PAGE_SIZE);
+        }
+    });
+}
+
+#[test]
+fn test_group_prefix_insert_match_concurrent() {
+    let tree = TokenTree::new();
+    let num_threads = 8;
+
+    let common_prefix = make_tokens(100, 1);
+
+    on_threads(&tree, num_threads, |tree, t| {
+        for i in 0..50 {
+            let mut tokens = common_prefix.clone();
+            let suffix = make_tokens((t * 10000 + i * 100) as u32, 1);
+            tokens.extend(suffix);
+            tree.insert_tokens(&tokens, &format!("tenant{t}"));
+        }
+    });
+
+    let result = tree.match_prefix_with_counts(&common_prefix);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+}
+
+#[test]
+fn test_mixed_concurrent_insert_match() {
+    let tree = Arc::new(TokenTree::new());
+    let num_threads = 4;
+
+    for i in 0..100 {
+        let base = (i * 1000) as u32;
+        let tokens = make_tokens(base, 2);
+        tree.insert_tokens(&tokens, &format!("initial{i}"));
+    }
+
+    let mut handles = vec![];
+
+    for t in 0..num_threads {
+        let tree = Arc::clone(&tree);
+        handles.push(thread::spawn(move || {
+            for i in 0..100 {
+                let base = (10000000 + t * 100000 + i * 1000) as u32;
+                let tokens = make_tokens(base, 2);
+                tree.insert_tokens(&tokens, &format!("new_tenant{t}"));
+            }
+        }));
+    }
+
+    for t in 0..num_threads {
+        let tree = Arc::clone(&tree);
+        handles.push(thread::spawn(move || {
+            for _ in 0..100 {
+                let base = ((t * 10) * 1000) as u32;
+                let tokens = make_tokens(base, 2);
+                let result = tree.match_prefix_with_counts(&tokens);
+                assert!(result.matched_token_count > 0);
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn test_simple_eviction() {
+    let tree = TokenTree::new();
+
+    let tokens1 = make_tokens(1, 2);
+    let tokens2 = make_tokens(1000, 2);
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant2");
+
+    let tenant1_id: TenantId = Arc::from("tenant1");
+    tree.evict_tenant(&tenant1_id, 0);
+
+    let result = tree.match_prefix_with_counts(&tokens2);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant2");
+}
+
+#[test]
+fn test_advanced_eviction() {
+    let tree = TokenTree::new();
+
+    let (tokens1, tokens2, tokens3) = branching_paths();
+
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant1");
+    tree.insert_tokens(&tokens3, "tenant1");
+
+    let tenant1_id: TenantId = Arc::from("tenant1");
+
+    let initial_size = tree.tenant_token_size(&tenant1_id);
+    tree.evict_tenant(&tenant1_id, initial_size / 2);
+    let after_size = tree.tenant_token_size(&tenant1_id);
+
+    assert!(after_size <= initial_size);
+}
+
+#[test]
+fn test_concurrent_operations_with_eviction() {
+    let tree = Arc::new(TokenTree::new());
+    let num_threads = 4;
+
+    for i in 0..100 {
+        let base = (i * 1000) as u32;
+        let tokens = make_tokens(base, 2);
+        tree.insert_tokens(&tokens, &format!("tenant{}", i % 4));
+    }
+
+    let mut handles = vec![];
+
+    for t in 0..num_threads {
+        let tree = Arc::clone(&tree);
+        handles.push(thread::spawn(move || {
+            for i in 0..50 {
+                let base = (10000000 + t * 100000 + i * 1000) as u32;
+                let tokens = make_tokens(base, 2);
+                tree.insert_tokens(&tokens, &format!("tenant{t}"));
+            }
+        }));
+    }
+
+    for t in 0..num_threads {
+        let tree = Arc::clone(&tree);
+        handles.push(thread::spawn(move || {
+            let tenant_id: TenantId = Arc::from(format!("tenant{t}"));
+            for _ in 0..10 {
+                tree.evict_tenant(&tenant_id, 50);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+
+    for _ in 0..num_threads {
+        let tree = Arc::clone(&tree);
+        handles.push(thread::spawn(move || {
+            for i in 0..50 {
+                let base = (i * 1000) as u32;
+                let tokens = make_tokens(base, 1);
+                let _ = tree.match_prefix_with_counts(&tokens);
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let sum: usize = tree.get_tenant_token_counts().values().sum();
+    assert_eq!(tree.total_token_size(), sum);
+}
+
+#[test]
+fn test_get_used_size_per_tenant() {
+    let tree = TokenTree::new();
+
+    let tokens1 = make_tokens(1, 2);
+    let tokens2 = make_tokens(1, 3);
+    let tokens3 = make_tokens(1000, 1);
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant1");
+    tree.insert_tokens(&tokens3, "tenant2");
+
+    let counts = tree.get_tenant_token_counts();
+
+    assert_eq!(*counts.get("tenant1").unwrap(), 3 * PAGE_SIZE);
+    assert_eq!(*counts.get("tenant2").unwrap(), PAGE_SIZE);
+}
+
+#[test]
+fn repeat_insert_does_not_inflate_tenant_count() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 3);
+
+    tree.insert_tokens(&tokens, "tenant1");
+    tree.insert_tokens(&tokens, "tenant1");
+    tree.insert_tokens(&tokens, "tenant1");
+
+    let counts = tree.get_tenant_token_counts();
+    assert_eq!(*counts.get("tenant1").unwrap(), 3 * PAGE_SIZE);
+}
+
+#[test]
+fn match_and_insert_with_repeat_keeps_count_stable() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 3);
+
+    for _ in 0..3 {
+        tree.match_and_insert_with(&tokens, |_| Some("tenant1"));
+    }
+
+    let counts = tree.get_tenant_token_counts();
+    assert_eq!(*counts.get("tenant1").unwrap(), 3 * PAGE_SIZE);
+}
+
+#[test]
+fn match_and_insert_repeat_keeps_count_stable() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 3);
+
+    tree.match_and_insert(&tokens, "tenant1");
+    tree.match_and_insert(&tokens, "tenant1");
+    tree.match_and_insert(&tokens, "tenant1");
+
+    let counts = tree.get_tenant_token_counts();
+    assert_eq!(*counts.get("tenant1").unwrap(), 3 * PAGE_SIZE);
+}
+
+#[test]
+fn test_prefix_match_tenant() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 2);
+    tree.insert_tokens(&tokens, "tenant1");
+    tree.insert_tokens(&tokens, "tenant2");
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+    assert!(result.tenant.as_ref() == "tenant1" || result.tenant.as_ref() == "tenant2");
+}
+
+#[test]
+fn test_complex_tenant_eviction() {
+    let tree = TokenTree::new();
+
+    let (tokens1, tokens2, tokens3) = branching_paths();
+
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant2");
+    tree.insert_tokens(&tokens3, "tenant1");
+
+    let tenant1_id: TenantId = Arc::from("tenant1");
+    tree.evict_tenant(&tenant1_id, 0);
+
+    let result = tree.match_prefix_with_counts(&tokens2);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant2");
+}
+
+#[test]
+fn test_empty_node_cleanup_after_eviction() {
+    let tree = TokenTree::new();
+
+    let tokens1 = make_tokens(500, 2); // Unique path
+    tree.insert_tokens(&tokens1, "tenant1");
+
+    assert!(
+        !tree.root.children.is_empty(),
+        "Tree should have children after insert"
+    );
+
+    let tenant1_id: TenantId = Arc::from("tenant1");
+    tree.evict_tenant(&tenant1_id, 0);
+
+    assert!(
+        tree.root.children.is_empty(),
+        "Empty nodes should be removed after tenant eviction"
+    );
+
+    assert_eq!(tree.tenant_token_size(&tenant1_id), 0);
+}
+
+#[test]
+fn test_partial_cleanup_shared_nodes() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(100, 2);
+    tree.insert_tokens(&tokens, "tenant1");
+    tree.insert_tokens(&tokens, "tenant2");
+
+    let tenant1_id: TenantId = Arc::from("tenant1");
+    tree.evict_tenant(&tenant1_id, 0);
+
+    assert!(
+        !tree.root.children.is_empty(),
+        "Shared nodes should NOT be removed when other tenants exist"
+    );
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant2");
+}
+
+#[test]
+fn test_leaf_first_eviction() {
+    let tree = TokenTree::new();
+
+    let path_abc = make_tokens(1, 3); // 3 pages
+    tree.insert_tokens(&path_abc, "tenant1");
+
+    let path_a = make_tokens(1, 1); // 1 page
+    tree.insert_tokens(&path_a, "tenant1");
+
+    let initial_count = tree.tenant_token_size(&Arc::from("tenant1"));
+    assert_eq!(initial_count, 3 * PAGE_SIZE);
+
+    let tenant1_id: TenantId = Arc::from("tenant1");
+    tree.evict_tenant(&tenant1_id, 2 * PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&path_abc);
+    assert!(
+        result.matched_token_count <= 2 * PAGE_SIZE,
+        "Expected at most 2 pages matched after evicting leaf, got {}",
+        result.matched_token_count / PAGE_SIZE
+    );
+
+    let result = tree.match_prefix_with_counts(&path_a);
+    assert_eq!(
+        result.matched_token_count, PAGE_SIZE,
+        "Shared prefix A should still be cached"
+    );
+
+    tree.evict_tenant(&tenant1_id, PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&path_abc);
+    assert!(
+        result.matched_token_count <= PAGE_SIZE,
+        "Expected at most 1 page matched after evicting B"
+    );
+
+    let result = tree.match_prefix_with_counts(&path_a);
+    assert_eq!(
+        result.matched_token_count, PAGE_SIZE,
+        "Root prefix A should survive longest"
+    );
+}
+
+#[test]
+fn a_tie_of_stamps_evicts_the_leaf_a_walk_reaches_first() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Lru);
+    let tenant: TenantId = Arc::from("tenant1");
+    tree.insert_tokens(&make_tokens(1, 1), "tenant1");
+    tree.insert_tokens(&make_tokens(1000, 1), "tenant1");
+    let leaves: Vec<NodeRef> = tree
+        .root
+        .children
+        .iter()
+        .map(|child| Arc::clone(child.value()))
+        .collect();
+    assert_eq!(leaves.len(), 2, "two leaves under the root");
+    for leaf in &leaves {
+        leaf.tenant_last_access_time
+            .insert(intern_tenant("tenant1"), 7);
+    }
+
+    tree.evict_tenant(&tenant, PAGE_SIZE);
+
+    let kept: Vec<bool> = leaves
+        .iter()
+        .map(|leaf| leaf.tenant_last_access_time.contains_key("tenant1"))
+        .collect();
+    assert_eq!(
+        kept,
+        [false, true],
+        "the first leaf in map order goes first"
+    );
+}
+
+#[test]
+fn test_existing_is_prefix_of_new() {
+    let tree = TokenTree::new();
+
+    let short_tokens = make_tokens(1, 1);
+    tree.insert_tokens(&short_tokens, "tenant1");
+
+    let long_tokens = make_tokens(1, 3);
+    tree.insert_tokens(&long_tokens, "tenant2");
+
+    let result = tree.match_prefix_with_counts(&short_tokens);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&long_tokens);
+    assert_eq!(result.matched_token_count, 3 * PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant2");
+}
+
+#[test]
+fn test_prefix_match_with_counts_accuracy() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 4);
+    tree.insert_tokens(&tokens, "tenant1");
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, 4 * PAGE_SIZE);
+    assert_eq!(result.input_token_count, 4 * PAGE_SIZE);
+
+    let partial = make_tokens(1, 2);
+    let result = tree.match_prefix_with_counts(&partial);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(result.input_token_count, 2 * PAGE_SIZE);
+
+    let extended = make_tokens(1, 6);
+    let result = tree.match_prefix_with_counts(&extended);
+    assert_eq!(result.matched_token_count, 4 * PAGE_SIZE);
+    assert_eq!(result.input_token_count, 6 * PAGE_SIZE);
+}
+
+#[test]
+fn test_multiple_splits_same_path() {
+    let tree = TokenTree::new();
+
+    let tokens4 = make_tokens(1, 4);
+    tree.insert_tokens(&tokens4, "tenant1");
+
+    let tokens3 = make_tokens(1, 3);
+    tree.insert_tokens(&tokens3, "tenant2");
+
+    let tokens2 = make_tokens(1, 2);
+    tree.insert_tokens(&tokens2, "tenant3");
+
+    let tokens1 = make_tokens(1, 1);
+    tree.insert_tokens(&tokens1, "tenant4");
+
+    let result = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&tokens2);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&tokens3);
+    assert_eq!(result.matched_token_count, 3 * PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&tokens4);
+    assert_eq!(result.matched_token_count, 4 * PAGE_SIZE);
+}
+
+#[test]
+fn test_high_contention_same_prefix() {
+    let tree = TokenTree::new();
+    let prefix = make_tokens(100, 1);
+    let num_threads = 16;
+
+    on_threads(&tree, num_threads, |tree, t| {
+        for i in 0..100 {
+            let mut tokens = prefix.clone();
+            let suffix = make_tokens((t * 10000 + i * 100) as u32, 1);
+            tokens.extend(suffix);
+            tree.insert_tokens(&tokens, &format!("tenant{t}"));
+        }
+    });
+
+    let result = tree.match_prefix_with_counts(&prefix);
+    assert_eq!(result.matched_token_count, PAGE_SIZE);
+}
+
+#[test]
+fn test_rapid_insert_remove_cycles() {
+    let tree = TokenTree::new();
+    let num_threads = 4;
+
+    on_threads(&tree, num_threads, |tree, t| {
+        let tenant_id: TenantId = Arc::from(format!("tenant{t}"));
+        for cycle in 0..10 {
+            for i in 0..20 {
+                let base = (t * 10000000 + cycle * 100000 + i * 1000) as u32;
+                let tokens = make_tokens(base, 2);
+                tree.insert_tokens(&tokens, &format!("tenant{t}"));
+            }
+            tree.evict_tenant(&tenant_id, 10);
+        }
+    });
+}
+
+#[test]
+fn test_eviction_empty_tree() {
+    let tree = TokenTree::new();
+    let tenant_id: TenantId = Arc::from("nonexistent");
+
+    tree.evict_tenant(&tenant_id, 0);
+    tree.evict_tenant(&tenant_id, 100);
+}
+
+#[test]
+fn test_eviction_zero_max_size() {
+    let tree = TokenTree::new();
+
+    let tokens1 = make_tokens(1, 2);
+    let tokens2 = make_tokens(1000, 2);
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant1");
+
+    let tenant_id: TenantId = Arc::from("tenant1");
+    tree.evict_tenant(&tenant_id, 0);
+
+    let size = tree.tenant_token_size(&tenant_id);
+    assert!(size < 4 * PAGE_SIZE);
+}
+
+#[test]
+fn test_eviction_single_tenant_all_entries() {
+    let tree = TokenTree::new();
+
+    for i in 0..10 {
+        let base = (i * 1000) as u32;
+        let tokens = make_tokens(base, 2);
+        tree.insert_tokens(&tokens, "tenant1");
+    }
+
+    let tenant_id: TenantId = Arc::from("tenant1");
+    let initial_size = tree.tenant_token_size(&tenant_id);
+    assert!(initial_size > 0);
+
+    tree.evict_tenant(&tenant_id, 0);
+
+    let final_size = tree.tenant_token_size(&tenant_id);
+    assert!(final_size < initial_size);
+}
+
+#[test]
+fn test_last_tenant_cache_update() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 1);
+    tree.insert_tokens(&tokens, "tenant1");
+    tree.insert_tokens(&tokens, "tenant2");
+
+    let result1 = tree.match_prefix_with_counts(&tokens);
+    let first_tenant = result1.tenant.clone();
+
+    let result2 = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result2.tenant, first_tenant);
+}
+
+#[test]
+fn test_stale_cache_after_tenant_removal() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 2);
+    tree.insert_tokens(&tokens, "tenant1");
+    tree.insert_tokens(&tokens, "tenant2");
+
+    let _ = tree.match_prefix_with_counts(&tokens);
+
+    let tenant1_id: TenantId = Arc::from("tenant1");
+    tree.evict_tenant(&tenant1_id, 0);
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+}
+
+#[test]
+fn test_token_count_consistency_after_operations() {
+    let tree = TokenTree::new();
+
+    let tokens1 = make_tokens(1, 3);
+    let tokens2 = make_tokens(1, 5);
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant1");
+
+    let tenant1_id: TenantId = Arc::from("tenant1");
+    let count1 = tree.tenant_token_size(&tenant1_id);
+    assert!(count1 >= PAGE_SIZE);
+
+    tree.evict_tenant(&tenant1_id, count1 / 2);
+    let count2 = tree.tenant_token_size(&tenant1_id);
+    assert!(count2 <= count1);
+
+    let tokens3 = make_tokens(2000, 2);
+    tree.insert_tokens(&tokens3, "tenant1");
+    let count3 = tree.tenant_token_size(&tenant1_id);
+    assert!(count3 >= count2);
+}
+
+#[test]
+fn test_tree_structure_integrity_after_stress() {
+    let tree = TokenTree::new();
+    let num_threads = 8;
+
+    on_threads(&tree, num_threads, |tree, t| {
+        for i in 0..200 {
+            let base = (t * 10000000 + i * 1000) as u32;
+            let tokens = make_tokens(base, 2);
+            tree.insert_tokens(&tokens, &format!("tenant{t}"));
+        }
+    });
+
+    for t in 0..num_threads {
+        for i in 0..10 {
+            let base = (t * 10000000 + i * 1000) as u32;
+            let tokens = make_tokens(base, 2);
+            let result = tree.match_prefix_with_counts(&tokens);
+            assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+        }
+    }
+}
+
+#[test]
+fn test_very_long_sequences() {
+    let tree = TokenTree::new();
+
+    let long_seq = make_tokens(1, 64);
+    tree.insert_tokens(&long_seq, "tenant1");
+
+    let result = tree.match_prefix_with_counts(&long_seq);
+    assert_eq!(result.matched_token_count, 64 * PAGE_SIZE);
+    assert_eq!(result.tenant.as_ref(), "tenant1");
+
+    let prefix = make_tokens(1, 32);
+    let result = tree.match_prefix_with_counts(&prefix);
+    assert_eq!(result.matched_token_count, 32 * PAGE_SIZE);
+}
+
+#[test]
+fn test_many_tenants_same_path() {
+    let tree = TokenTree::new();
+
+    let tokens = make_tokens(1, 2);
+
+    for i in 0..100 {
+        tree.insert_tokens(&tokens, &format!("tenant{i}"));
+    }
+
+    let result = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+
+    let counts = tree.get_tenant_token_counts();
+    assert!(!counts.is_empty()); // At least some tenants tracked
+}
+
+#[test]
+fn test_token_id_edge_values() {
+    let tree = TokenTree::new();
+
+    let mut zeros_page: Vec<TokenId> = (0..PAGE_SIZE as u32).collect();
+    zeros_page[0] = 0;
+    tree.insert_tokens(&zeros_page, "tenant1");
+
+    let mut max_page: Vec<TokenId> = (0..PAGE_SIZE as u32).collect();
+    max_page[0] = u32::MAX;
+    tree.insert_tokens(&max_page, "tenant2");
+
+    let mut mixed_page: Vec<TokenId> = (0..PAGE_SIZE as u32).collect();
+    mixed_page[0] = 0;
+    mixed_page[1] = u32::MAX;
+    tree.insert_tokens(&mixed_page, "tenant3");
+
+    let (matched, tenant) = tree.prefix_match_legacy(&zeros_page);
+    assert_eq!(matched.len(), PAGE_SIZE);
+    assert!(tenant == "tenant1" || tenant == "tenant3");
+
+    let (matched, tenant) = tree.prefix_match_legacy(&max_page);
+    assert_eq!(matched.len(), PAGE_SIZE);
+    assert_eq!(tenant, "tenant2");
+}
+
+#[test]
+fn test_hit_ratio_calculation() {
+    use crate::MatchResult;
+
+    let tree = TokenTree::new();
+    let one_page = make_tokens(1, 1); // 1 page = PAGE_SIZE tokens
+    tree.insert_tokens(&one_page, "tenant1");
+
+    let result = tree.match_prefix_with_counts(&one_page);
+    assert!((result.hit_ratio() - 1.0).abs() < 0.001);
+
+    let two_pages = make_tokens(1, 2);
+    let result = tree.match_prefix_with_counts(&two_pages);
+    assert!((result.hit_ratio() - 0.5).abs() < 0.001);
+
+    let no_match = make_tokens(1000, 1);
+    let result = tree.match_prefix_with_counts(&no_match);
+    assert_eq!(result.hit_ratio(), 0.0);
+}
+
+#[test]
+fn test_reset_via_trait() {
+    use crate::RadixTree;
+
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "tenant1");
+    tree.insert_tokens(&make_tokens(100, 1), "tenant2");
+
+    assert!(!tree.get_tenant_token_counts().is_empty());
+
+    RadixTree::reset(&tree);
+
+    assert!(tree.get_tenant_token_counts().is_empty());
+}
+
+fn three_inserted_pages(tree: &TokenTree) -> [Vec<TokenId>; 3] {
+    let pages = [make_tokens(1, 1), make_tokens(100, 1), make_tokens(200, 1)];
+    for tokens in &pages {
+        tree.insert_tokens(tokens, "tenant1");
+    }
+    pages
+}
+
+#[test]
+fn test_eviction_policy_lru() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Lru);
+
+    let [tokens1, tokens2, tokens3] = three_inserted_pages(&tree);
+
+    let _ = tree.match_prefix_with_counts(&tokens2);
+
+    tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(
+        result.matched_token_count, 0,
+        "tokens1 should be evicted (oldest)"
+    );
+
+    let result = tree.match_prefix_with_counts(&tokens2);
+    assert_eq!(
+        result.matched_token_count, PAGE_SIZE,
+        "tokens2 should remain"
+    );
+
+    let result = tree.match_prefix_with_counts(&tokens3);
+    assert_eq!(
+        result.matched_token_count, PAGE_SIZE,
+        "tokens3 should remain"
+    );
+}
+
+#[test]
+fn test_eviction_policy_mru() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Mru);
+
+    let [tokens1, _, tokens3] = three_inserted_pages(&tree);
+
+    tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&tokens3);
+    assert_eq!(
+        result.matched_token_count, 0,
+        "tokens3 should be evicted (newest)"
+    );
+
+    let result = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(
+        result.matched_token_count, PAGE_SIZE,
+        "tokens1 should remain"
+    );
+}
+
+#[test]
+fn test_eviction_policy_fifo() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Fifo);
+
+    let [tokens1, _, _] = three_inserted_pages(&tree);
+
+    for _ in 0..10 {
+        let _ = tree.match_prefix_with_counts(&tokens1);
+    }
+
+    tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(
+        result.matched_token_count, 0,
+        "tokens1 should be evicted (oldest creation)"
+    );
+}
+
+#[test]
+fn test_eviction_policy_filo() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Filo);
+
+    let [tokens1, _, tokens3] = three_inserted_pages(&tree);
+
+    tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&tokens3);
+    assert_eq!(
+        result.matched_token_count, 0,
+        "tokens3 should be evicted (newest creation)"
+    );
+
+    let result = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(
+        result.matched_token_count, PAGE_SIZE,
+        "tokens1 should remain"
+    );
+}
+
+#[test]
+fn test_eviction_policy_lfu() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Lfu);
+
+    let [tokens1, tokens2, tokens3] = three_inserted_pages(&tree);
+
+    for _ in 0..20 {
+        let _ = tree.match_prefix_with_counts(&tokens1);
+    }
+
+    for _ in 0..5 {
+        let _ = tree.match_prefix_with_counts(&tokens3);
+    }
+
+    tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
+
+    let result = tree.match_prefix_with_counts(&tokens2);
+    assert_eq!(
+        result.matched_token_count, 0,
+        "tokens2 should be evicted (lowest hit count)"
+    );
+
+    let result = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(
+        result.matched_token_count, PAGE_SIZE,
+        "tokens1 should remain (high hit count)"
+    );
+}
+
+#[test]
+fn test_eviction_policy_enum_default() {
+    assert_eq!(EvictionPolicy::default(), EvictionPolicy::Lru);
+}
+
+#[test]
+fn test_tree_with_policy_getter() {
+    let tree_lru = TokenTree::with_policy(EvictionPolicy::Lru);
+    assert_eq!(tree_lru.eviction_policy(), EvictionPolicy::Lru);
+
+    let tree_lfu = TokenTree::with_policy(EvictionPolicy::Lfu);
+    assert_eq!(tree_lfu.eviction_policy(), EvictionPolicy::Lfu);
+
+    let tree_fifo = TokenTree::with_policy(EvictionPolicy::Fifo);
+    assert_eq!(tree_fifo.eviction_policy(), EvictionPolicy::Fifo);
+}
+
+#[test]
+fn test_tree_with_config() {
+    let tree = TokenTree::with_config(PAGE_SIZE, EvictionPolicy::Lfu);
+    assert_eq!(tree.page_size(), PAGE_SIZE);
+    assert_eq!(tree.eviction_policy(), EvictionPolicy::Lfu);
+
+    let tree_default = TokenTree::new();
+    assert_eq!(tree_default.page_size(), 16);
+    assert_eq!(tree_default.eviction_policy(), EvictionPolicy::Lru);
+
+    let tree_policy = TokenTree::with_policy(EvictionPolicy::Fifo);
+    assert_eq!(tree_policy.page_size(), PAGE_SIZE);
+    assert_eq!(tree_policy.eviction_policy(), EvictionPolicy::Fifo);
+}
+
+#[test]
+#[should_panic(expected = "page_size must be at least 1")]
+fn test_tree_with_config_invalid_page_size() {
+    let _tree = TokenTree::with_config(0, EvictionPolicy::Lru);
+}
+
+#[test]
+fn test_iter_entries_empty_tree() {
+    let tree = TokenTree::new();
+    let entries: Vec<_> = tree.iter_entries().collect();
+    assert!(entries.is_empty());
+}
+
+#[test]
+fn test_iter_entries_single_insert() {
+    let tree = TokenTree::new();
+    let tokens: Vec<TokenId> = (0..16).collect();
+    tree.insert_tokens(&tokens, "worker-1");
+
+    let entries: Vec<(Vec<TokenId>, Vec<String>)> = tree
+        .iter_entries()
+        .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
+        .collect();
+    let leaf = entries
+        .iter()
+        .find(|(p, _)| p == &tokens)
+        .expect("leaf with the inserted tokens");
+    assert_eq!(leaf.1, vec!["worker-1".to_string()]);
+}
+
+#[test]
+fn test_iter_entries_pre_order_lex_sorted() {
+    let tree = TokenTree::new();
+    let prefix: Vec<TokenId> = (0..16).collect();
+    let mut a: Vec<TokenId> = prefix.clone();
+    a.extend(0..16); // child page = [0..16]
+    let mut b: Vec<TokenId> = prefix.clone();
+    b.extend(100..116); // child page = [100..116]
+    tree.insert_tokens(&a, "wa");
+    tree.insert_tokens(&b, "wb");
+
+    let paths: Vec<Vec<TokenId>> = tree.iter_entries().map(|(p, _)| p).collect();
+    assert!(paths.contains(&a));
+    assert!(paths.contains(&b));
+    let pos_a = paths.iter().position(|p| p == &a).unwrap();
+    let pos_b = paths.iter().position(|p| p == &b).unwrap();
+    assert!(pos_a < pos_b, "page-key 0..16 < 100..116");
+}
+
+#[test]
+fn test_iter_entries_reconstructs_full_token_path_after_mid_walk_split() {
+    let tree = TokenTree::new();
+    let prefix_a: Vec<TokenId> = (0..16).collect();
+    let mut prefix_b: Vec<TokenId> = (100..116).collect();
+    prefix_b.extend(200..216);
+    tree.insert_tokens(&prefix_a, "w0");
+    tree.insert_tokens(&prefix_b, "w1");
+
+    let mut iter = tree.iter_entries();
+    let mut seen_a = false;
+    for (p, _) in iter.by_ref() {
+        if p == prefix_a {
+            seen_a = true;
+            break;
+        }
+    }
+    assert!(seen_a, "must reach prefix_a before splitting prefix_b");
+
+    let mut split_sibling: Vec<TokenId> = (100..116).collect();
+    split_sibling.extend(300..316);
+    tree.insert_tokens(&split_sibling, "w2");
+
+    let remaining: Vec<(Vec<TokenId>, Vec<String>)> = iter
+        .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
+        .collect();
+    let suffix_only: Vec<TokenId> = (200..216).collect();
+    assert!(
+        remaining
+            .iter()
+            .any(|(p, ts)| p == &prefix_b && ts == &["w1"]),
+        "resumed token walk must emit complete prefix_b after split, got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|(p, _)| p == &suffix_only),
+        "resumed token walk must never emit contracted suffix alone, got: {remaining:?}"
+    );
+}
+
+#[test]
+fn iter_entries_truncates_shared_tokens_across_splits_and_deep_chains() {
+    let tree = TokenTree::new();
+    let p_prefix = make_tokens(10, 3);
+    let mut leaves: Vec<Vec<TokenId>> = (300u32..320)
+        .step_by(20)
+        .chain([500u32, 600, 700])
+        .map(|b| make_tokens(b, 2))
+        .collect();
+    leaves.sort_by_key(|t| page_key_of(t, PAGE_SIZE));
+    let mut p_c = p_prefix.clone();
+    p_c.extend_from_slice(&leaves[0][..PAGE_SIZE]);
+    let mut p_d = p_prefix.clone();
+    p_d.extend_from_slice(&leaves[1]);
+    let mut p_d_split = p_prefix.clone();
+    p_d_split.extend_from_slice(&leaves[1][..PAGE_SIZE]);
+
+    let sub_key = page_key_of(&p_prefix[PAGE_SIZE..], PAGE_SIZE);
+    let later_leaf = (900u32..)
+        .map(|b| make_tokens(b, 1))
+        .find(|t| page_key_of(t, PAGE_SIZE) > sub_key)
+        .expect("find later TokenPageKey");
+    let mut p_z = make_tokens(10, 1);
+    p_z.extend_from_slice(&later_leaf);
+
+    tree.insert_tokens(&p_prefix, "w0");
+    tree.insert_tokens(&p_c, "w1");
+    tree.insert_tokens(&p_d, "w2");
+    tree.insert_tokens(&p_z, "w3");
+
+    let mut iter = tree.iter_entries();
+    let mut saw_c = false;
+    for (tokens, _) in iter.by_ref() {
+        if tokens == p_c {
+            saw_c = true;
+            break;
+        }
+    }
+    assert!(saw_c, "iterator must visit p_c before pausing");
+
+    tree.insert_tokens(&make_tokens(10, 2), "w4");
+    tree.insert_tokens(&p_d_split, "w5");
+
+    let remaining: Vec<Vec<TokenId>> = iter.map(|(t, _)| t).collect();
+    assert!(
+        remaining.iter().any(|t| t == &p_d),
+        "resumed walk must rebuild full p_d after split, got: {remaining:?}"
+    );
+    assert!(
+        remaining.iter().any(|t| t == &p_z),
+        "resumed walk must truncate tokens before sibling p_z, got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|t| t == &later_leaf),
+        "resumed walk must never emit contracted sibling suffix alone, got: {remaining:?}"
+    );
+
+    let deep = TokenTree::new();
+    let depth = 120;
+    let full = make_tokens(1, depth);
+    for pages in (1..=depth).rev() {
+        deep.insert_tokens(&full[..pages * PAGE_SIZE], "w0");
+    }
+    let mut deep_iter = deep.iter_entries();
+    let mut count = 0;
+    for (tokens, _) in deep_iter.by_ref() {
+        count += 1;
+        if tokens.len() == full.len() {
+            break;
+        }
+    }
+    assert_eq!(count, depth + 1, "expected root plus {depth} depth nodes");
+    assert_eq!(deep_iter.stack.len(), depth);
+    assert_eq!(deep_iter.path.len(), full.len());
+    assert!(
+        size_of::<EntryFrame>() <= size_of::<(NodeRef, usize, std::vec::IntoIter<NodeRef>)>(),
+        "EntryFrame must store only a prefix length, not an owned Vec"
+    );
+}
+
+#[test]
+fn iter_entries_skips_detached_and_replaced_queued_children() {
+    let tree = TokenTree::new();
+    let prefix = make_tokens(1, 1);
+    let mut suffixes = [make_tokens(100, 1), make_tokens(200, 1)];
+    suffixes.sort_by_key(|s| page_key_of(s, PAGE_SIZE));
+    let mut left = prefix.clone();
+    left.extend_from_slice(&suffixes[0]);
+    let mut right = prefix.clone();
+    right.extend_from_slice(&suffixes[1]);
+    tree.insert_tokens(&left, "w0");
+    tree.insert_tokens(&right, "w1");
+
+    let mut iter = tree.iter_entries();
+    let mut saw_left = false;
+    for (tokens, _) in iter.by_ref() {
+        if tokens == left {
+            saw_left = true;
+            break;
+        }
+    }
+    assert!(saw_left, "iterator must reach `left` first");
+    assert!(
+        iter.stack
+            .last()
+            .is_some_and(|frame| frame.remaining_children.len() == 1),
+        "`right` must still be queued on the paused parent frame"
+    );
+
+    let prefix_key = page_key_of(&prefix, PAGE_SIZE);
+    let right_key = page_key_of(&suffixes[1], PAGE_SIZE);
+    let prefix_node = Arc::clone(tree.root.children.get(&prefix_key).unwrap().value());
+    let replacement = Arc::new(Node::new(suffixes[1].clone()));
+    replacement.set_parent(&prefix_node, right_key);
+    replacement.touch_tenant(&intern_tenant("w2"), 2, false);
+    prefix_node.children.insert(right_key, replacement);
+
+    let remaining: Vec<Vec<TokenId>> = iter.map(|(t, _)| t).collect();
+    assert!(
+        remaining.is_empty(),
+        "iterator must skip detached/replaced queued child `right`, got: {remaining:?}"
+    );
+}
+
+#[test]
+fn iter_entries_releases_root_when_exhausted_while_active_iter_outlives_tree() {
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "w0");
+
+    let root_weak = Arc::downgrade(&tree.root);
+    let mut active = tree.iter_entries();
+    assert!(active.next().is_some());
+
+    let mut exhausted = tree.iter_entries();
+    while exhausted.next().is_some() {}
+    assert!(exhausted.root.is_none());
+    assert!(exhausted.stack.is_empty());
+
+    drop(tree);
+    assert!(root_weak.upgrade().is_some());
+
+    drop(active);
+    assert!(root_weak.upgrade().is_none());
+}
+
+#[test]
+fn entries_iter_skips_subtrees_detached_by_clear() {
+    let tree = TokenTree::new();
+    let alpha = make_tokens(1, 1);
+    let beta = make_tokens(100, 1);
+    tree.insert_tokens(&alpha, "w1");
+    tree.insert_tokens(&beta, "w1");
+
+    let mut iter = tree.iter_entries();
+    assert_eq!(iter.next().expect("root").0, Vec::<TokenId>::new());
+    assert_eq!(iter.next().expect("alpha").0, alpha);
+
+    tree.clear();
+    assert!(
+        iter.next().is_none(),
+        "paused iterator must skip children detached by clear()"
+    );
+
+    let mut deep_leaves = [make_tokens(500, 1), make_tokens(600, 1)];
+    deep_leaves.sort_by_key(|s| page_key_of(s, PAGE_SIZE));
+    let mut deep_a = make_tokens(1, 2);
+    deep_a.extend_from_slice(&deep_leaves[0]);
+    let mut deep_b = make_tokens(1, 2);
+    deep_b.extend_from_slice(&deep_leaves[1]);
+    let mut deep_other = make_tokens(1, 1);
+    deep_other.extend(make_tokens(900, 1));
+    tree.insert_tokens(&deep_a, "w1");
+    tree.insert_tokens(&deep_b, "w1");
+    tree.insert_tokens(&deep_other, "w1");
+
+    let mut deep_iter = tree.iter_entries();
+    let mut saw_deep_a = false;
+    for (tokens, _) in deep_iter.by_ref() {
+        if tokens == deep_a {
+            saw_deep_a = true;
+            break;
+        }
+    }
+    assert!(saw_deep_a);
+    assert!(
+        deep_iter
+            .stack
+            .last()
+            .is_some_and(|frame| frame.remaining_children.len() == 1),
+        "`deep_b` must still be queued on the deep interior frame before clear()"
+    );
+    tree.clear();
+    assert!(
+        deep_iter.next().is_none(),
+        "paused deep iterator must skip descendants detached by clear()"
+    );
+}
+
+#[test]
+fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root() {
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "w1");
+    let mut captured: Option<EntriesIter> = None;
+    tree.clear_inner(|| {
+        let iter = tree.iter_entries();
+        assert!(
+            iter.pending.is_some(),
+            "iterator created before root tenants are cleared must capture pending root"
+        );
+        captured = Some(iter);
+    });
+    let yielded: Vec<_> = captured
+        .expect("callback must run during clear_inner")
+        .collect();
+    assert!(
+        yielded.is_empty(),
+        "iterator observed after clear() returned must never yield stale entries: {yielded:?}"
+    );
+}
+
+fn assert_fused_matches_pair(ops: &[(Vec<TokenId>, &str)]) {
+    let pair = TokenTree::new();
+    let fused = TokenTree::new();
+    for (tokens, tenant) in ops {
+        let r_pair = pair.match_prefix_with_counts(tokens);
+        pair.insert_tokens(tokens, tenant);
+
+        let r_fused = fused.match_and_insert(tokens, tenant);
+
+        assert_eq!(
+            r_pair.matched_token_count, r_fused.matched_token_count,
+            "matched_token_count mismatch for tenant {tenant}"
+        );
+        assert_eq!(
+            r_pair.input_token_count, r_fused.input_token_count,
+            "input_token_count mismatch"
+        );
+        assert_eq!(
+            r_pair.tenant.as_ref(),
+            r_fused.tenant.as_ref(),
+            "matched tenant mismatch"
+        );
+        let sorted = |result: &PrefixMatchResult| {
+            let mut tenants: Vec<&str> = result.matched_tenants.iter().map(AsRef::as_ref).collect();
+            tenants.sort_unstable();
+            tenants.into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sorted(&r_pair),
+            sorted(&r_fused),
+            "matched_tenants mismatch for tenant {tenant}"
+        );
+    }
+    assert_eq!(
+        pair.get_tenant_token_counts(),
+        fused.get_tenant_token_counts(),
+        "tenant token counts diverged between pair and fused"
+    );
+}
+
+#[test]
+fn test_match_and_insert_equiv_fresh_and_full_match() {
+    let a = make_tokens(1, 3);
+    assert_fused_matches_pair(&[
+        (a.clone(), "w1"), // fresh insert (single node)
+        (a.clone(), "w1"), // exact re-insert (full match continue)
+        (a, "w2"),         // same path, different tenant (full match, adds w2)
+    ]);
+}
+
+#[test]
+fn test_match_and_insert_equiv_prefix_of_child_split() {
+    let long = make_tokens(1, 3);
+    let short = make_tokens(1, 1); // prefix of `long` -> splits the node
+    assert_fused_matches_pair(&[(long, "w1"), (short, "w2")]);
+}
+
+#[test]
+fn test_match_and_insert_equiv_diverge_split() {
+    let mut a = make_tokens(1, 1);
+    a.extend(make_tokens(100, 1));
+    let mut b = make_tokens(1, 1);
+    b.extend(make_tokens(200, 1));
+    assert_fused_matches_pair(&[(a, "w1"), (b, "w2")]);
+}
+
+#[test]
+fn test_match_and_insert_equiv_disjoint() {
+    let a = make_tokens(1, 2);
+    let b = make_tokens(1000, 2);
+    assert_fused_matches_pair(&[(a, "w1"), (b, "w2")]);
+}
+
+#[test]
+fn test_match_and_insert_equiv_short_sequence() {
+    assert_fused_matches_pair(&[(vec![1, 2, 3], "w1")]);
+}
+
+#[test]
+fn test_match_and_insert_with_select_and_skip() {
+    let tokens = make_tokens(1, 3);
+
+    let via_with = TokenTree::new();
+    let r = via_with.match_and_insert_with(&tokens, |_| Some("w1"));
+    let pair = TokenTree::new();
+    let r2 = pair.match_prefix_with_counts(&tokens);
+    pair.insert_tokens(&tokens, "w1");
+    assert_eq!(r.matched_token_count, r2.matched_token_count);
+    assert_eq!(
+        via_with.get_tenant_token_counts(),
+        pair.get_tenant_token_counts()
+    );
+
+    let tree = TokenTree::new();
+    tree.insert_tokens(&tokens, "w1");
+    let before = tree.get_tenant_token_counts();
+    let r = tree.match_and_insert_with(&tokens, |_| None);
+    assert_eq!(r.matched_token_count, tokens.len()); // full match observed
+    assert_eq!(
+        tree.get_tenant_token_counts(),
+        before,
+        "None selection must not insert"
+    );
+}
+
+#[test]
+fn test_concurrent_match_and_insert_count_and_route_integrity() {
+    const N_PREFIXES: usize = 8;
+    const N_THREADS: usize = 8;
+    const ITERS: usize = 3000;
+
+    let prefixes: Vec<Vec<TokenId>> = (0..N_PREFIXES)
+        .map(|j| {
+            let mut v = make_tokens(1, j + 1);
+            v.extend(make_tokens(10_000 + (j as u32) * 100, 1));
+            v
+        })
+        .collect();
+    let tenants: Vec<String> = (0..N_PREFIXES).map(|j| format!("t{j}")).collect();
+    let lens: Vec<usize> = prefixes
+        .iter()
+        .map(|p| align_to_page(p.len(), PAGE_SIZE))
+        .collect();
+
+    let tree = Arc::new(TokenTree::new());
+    let prefixes = Arc::new(prefixes);
+    let tenants = Arc::new(tenants);
+
+    let handles: Vec<_> = (0..N_THREADS)
+        .map(|t| {
+            let tree = Arc::clone(&tree);
+            let prefixes = Arc::clone(&prefixes);
+            let tenants = Arc::clone(&tenants);
+            thread::spawn(move || {
+                let mut local = [0usize; N_PREFIXES];
+                for i in 0..ITERS {
+                    let j = (t + i) % N_PREFIXES;
+                    if t % 2 == 0 {
+                        let tn = tenants[j].as_str();
+                        tree.match_and_insert_with(&prefixes[j], |_| Some(tn));
+                    } else {
+                        tree.match_and_insert(&prefixes[j], tenants[j].as_str());
+                    }
+                    local[j] += 1;
+                }
+                local
+            })
+        })
+        .collect();
+
+    let mut total = [0usize; N_PREFIXES];
+    for h in handles {
+        let local = h.join().expect("worker panicked (deadlock/corruption)");
+        for j in 0..N_PREFIXES {
+            total[j] += local[j];
+        }
+    }
+
+    let counts = tree.get_tenant_token_counts();
+    for j in 0..N_PREFIXES {
+        assert!(total[j] > 0);
+        let expected = lens[j];
+        let actual = counts.get(&tenants[j]).copied().unwrap_or(0);
+        assert_eq!(
+            actual, expected,
+            "tenant {} token count diverged under concurrency: expected {expected}, got {actual}",
+            tenants[j]
+        );
+    }
+
+    for j in 0..N_PREFIXES {
+        let r = tree.match_prefix_with_counts(&prefixes[j]);
+        assert_eq!(
+            r.matched_token_count, lens[j],
+            "prefix {j} not fully cached after concurrent stress (route loss)"
+        );
+    }
+}
+
+#[test]
+fn test_evict_by_size_shared_budget_lru_tenants() {
+    let tree = TokenTree::new();
+
+    for t in 0..8u32 {
+        let tokens = make_tokens(t * 100_000 + 1, 2);
+        tree.insert_tokens(&tokens, &format!("tenant{t}"));
+    }
+    assert_eq!(tree.total_token_size(), 8 * 2 * PAGE_SIZE);
+
+    let max_size = 4 * 2 * PAGE_SIZE;
+    tree.evict_tenant_by_size(max_size);
+
+    assert!(tree.total_token_size() <= max_size);
+    for t in 0..4u32 {
+        let tokens = make_tokens(t * 100_000 + 1, 2);
+        let result = tree.match_prefix_with_counts(&tokens);
+        assert_eq!(
+            result.matched_token_count, 0,
+            "tenant{t} (LRU) should be evicted"
+        );
+        let tenant: TenantId = Arc::from(format!("tenant{t}"));
+        assert_eq!(tree.tenant_token_size(&tenant), 0);
+    }
+    for t in 4..8u32 {
+        let tokens = make_tokens(t * 100_000 + 1, 2);
+        let result = tree.match_prefix_with_counts(&tokens);
+        assert_eq!(
+            result.matched_token_count,
+            2 * PAGE_SIZE,
+            "tenant{t} should survive"
+        );
+    }
+}
+
+#[test]
+fn a_collection_that_waits_below_the_root_leaves_its_edges_free() {
+    let tree = TokenTree::new();
+    let prompt = make_tokens(1, 2);
+    tree.insert_tokens(&prompt[..PAGE_SIZE], "tenant1");
+    tree.insert_tokens(&prompt, "tenant1");
+    let (edge, parent) = {
+        let first = tree.root.children.iter().next().unwrap();
+        (*first.key(), Arc::clone(first.value()))
+    };
+    let child = Arc::clone(parent.children.iter().next().unwrap().value());
+    let handles = Arc::strong_count(&child);
+    let until = Instant::now() + Duration::from_secs(60);
+
+    let (reached, free, leaves) = thread::scope(|scope| {
+        let held = parent.tenant_last_access_time.get_mut("tenant1").unwrap();
+        let collector = scope.spawn(|| {
+            let mut leaves = Vec::new();
+            tree.collect_all_tenant_leaves(&tree.root, &mut leaves);
+            leaves
+        });
+        while Arc::strong_count(&child) == handles && Instant::now() < until {
+            thread::yield_now();
+        }
+        let reached = Arc::strong_count(&child) > handles;
+        let free = !tree.root.children.try_get_mut(&edge).is_locked();
+        drop(held);
+        (reached, free, collector.join().unwrap())
+    });
+
+    assert!(reached, "the collection never reached the child");
+    assert!(
+        free,
+        "the root's edge stayed locked while the collection waited below it"
+    );
+    assert_eq!(leaves.len(), 1);
+    assert!(Arc::ptr_eq(&leaves[0].0, &child) && leaves[0].1.as_ref() == "tenant1");
+}
+
+#[test]
+fn test_evict_by_size_under_budget_is_noop() {
+    let tree = TokenTree::new();
+    for t in 0..4u32 {
+        let tokens = make_tokens(t * 100_000 + 1, 2);
+        tree.insert_tokens(&tokens, &format!("tenant{t}"));
+    }
+    let counts_before = tree.get_tenant_token_counts();
+    assert_eq!(tree.total_token_size(), 4 * 2 * PAGE_SIZE);
+
+    tree.evict_tenant_by_size(4 * 2 * PAGE_SIZE);
+    tree.evict_tenant_by_size(usize::MAX);
+
+    assert_eq!(tree.get_tenant_token_counts(), counts_before);
+    assert_eq!(tree.total_token_size(), 4 * 2 * PAGE_SIZE);
+    for t in 0..4u32 {
+        let tokens = make_tokens(t * 100_000 + 1, 2);
+        assert_eq!(
+            tree.match_prefix_with_counts(&tokens).matched_token_count,
+            2 * PAGE_SIZE
+        );
+    }
+}
+
+#[test]
+fn test_total_count_consistent_with_tenant_sum() {
+    fn assert_consistent(tree: &TokenTree) {
+        let sum: usize = tree.get_tenant_token_counts().values().sum();
+        assert_eq!(
+            tree.total_token_size(),
+            sum,
+            "total must equal per-tenant sum"
+        );
+    }
+
+    let tree = TokenTree::new();
+    assert_consistent(&tree);
+
+    for t in 0..6u32 {
+        let tokens = make_tokens(t * 100_000 + 1, 3);
+        tree.insert_tokens(&tokens, &format!("tenant{t}"));
+    }
+    tree.insert_tokens(&make_tokens(1, 3), "tenant0");
+    tree.match_and_insert(&make_tokens(600_001, 2), "tenant1");
+    tree.match_and_insert_with(&make_tokens(700_001, 2), |_| Some("tenant2"));
+    tree.match_and_insert_with(&make_tokens(800_001, 2), |_| None);
+    assert_consistent(&tree);
+
+    tree.evict_tenant(&Arc::from("tenant0"), PAGE_SIZE);
+    assert_consistent(&tree);
+
+    let total = tree.total_token_size();
+    tree.evict_tenant_by_size(total / 2);
+    assert_consistent(&tree);
+    assert!(tree.total_token_size() <= total / 2);
+
+    tree.remove_tenant_all(&Arc::from("tenant2"));
+    assert_consistent(&tree);
+
+    tree.evict_tenant_by_size(usize::MAX);
+    assert_consistent(&tree);
+    tree.clear();
+    assert_consistent(&tree);
+    assert_eq!(tree.total_token_size(), 0);
+}
+
+#[test]
+fn test_remove_tenant_all_purges_tenant_and_keeps_others() {
+    let tree = TokenTree::new();
+
+    let mut tokens1 = make_tokens(1, 1);
+    tokens1.extend(make_tokens(100, 1));
+    let mut tokens2 = make_tokens(1, 1);
+    tokens2.extend(make_tokens(200, 1));
+    tree.insert_tokens(&tokens1, "tenant1");
+    tree.insert_tokens(&tokens2, "tenant2");
+
+    tree.remove_tenant_all(&Arc::from("tenant1"));
+
+    assert!(!tree.get_tenant_token_counts().contains_key("tenant1"));
+    assert!(!tree.root.tenant_last_access_time.contains_key("tenant1"));
+
+    let r = tree.match_prefix_with_counts(&tokens1);
+    assert_eq!(r.matched_token_count, PAGE_SIZE);
+    assert_eq!(r.tenant.as_ref(), "tenant2");
+
+    assert_eq!(tree.root.children.len(), 1);
+    let shared = Arc::clone(tree.root.children.iter().next().unwrap().value());
+    assert_eq!(shared.children.len(), 1);
+
+    let r = tree.match_prefix_with_counts(&tokens2);
+    assert_eq!(r.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(r.tenant.as_ref(), "tenant2");
+}
+
+#[test]
+fn test_remove_tenant_all_prunes_unrelated_subtrees() {
+    let tree = TokenTree::new();
+    let target = make_tokens(1, 2);
+    tree.insert_tokens(&target, "target");
+
+    let mut unrelated = make_tokens(10_000, 1);
+    for page in 1..=64 {
+        unrelated.extend(make_tokens(10_000 + page * 100, 1));
+        tree.insert_tokens(&unrelated, "other");
+    }
+
+    let tenant = Arc::from("target");
+    let mut nodes = Vec::new();
+    TokenTree::collect_tenant_nodes_pruned(&tree.root, &tenant, &mut nodes);
+
+    assert_eq!(nodes.len(), 1);
+
+    tree.remove_tenant_all(&tenant);
+    assert!(!tree.get_tenant_token_counts().contains_key("target"));
+    assert_eq!(
+        tree.match_prefix_with_counts(&unrelated)
+            .matched_token_count,
+        unrelated.len()
+    );
+}
+
+#[test]
+fn stale_cleanup_keeps_a_replacement_at_the_same_page_key() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(700, 2);
+    let page_key = page_key_of(&tokens, PAGE_SIZE);
+    let victim: TenantId = Arc::from("victim");
+
+    tree.insert_tokens(&tokens, "victim");
+    let stale = tree
+        .root
+        .children
+        .get(&page_key)
+        .map(|entry| Arc::clone(entry.value()))
+        .expect("inserted child");
+
+    stale.tenant_last_access_time.clear();
+    tree.root.children.remove(&page_key);
+
+    tree.insert_tokens(&tokens, "survivor");
+    let replacement = tree
+        .root
+        .children
+        .get(&page_key)
+        .map(|entry| Arc::clone(entry.value()))
+        .expect("replacement child");
+    assert!(!Arc::ptr_eq(&stale, &replacement));
+
+    tree.cleanup_empty_ancestors_with_parent(&stale, &victim);
+
+    let survivor = tree
+        .root
+        .children
+        .get(&page_key)
+        .map(|entry| Arc::clone(entry.value()));
+    assert!(
+        survivor.is_some_and(|node| Arc::ptr_eq(&node, &replacement)),
+        "stale cleanup detached the replacement node"
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&tokens).matched_token_count,
+        tokens.len(),
+        "replacement subtree is no longer reachable"
+    );
+}
+
+#[test]
+fn test_remove_tenant_all_sole_owner_detaches_subtree() {
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(500, 1), "tenant1");
+    tree.insert_tokens(&make_tokens(500, 3), "tenant1");
+    assert!(!tree.root.children.is_empty());
+
+    tree.remove_tenant_all(&Arc::from("tenant1"));
+
+    assert!(tree.root.children.is_empty());
+    assert!(!tree.get_tenant_token_counts().contains_key("tenant1"));
+    let r = tree.match_prefix_with_counts(&make_tokens(500, 3));
+    assert_eq!(r.matched_token_count, 0);
+}
+
+fn roundtrip_at_page_size(page: usize) {
+    let tree = TokenTree::with_config(page, EvictionPolicy::default());
+    let seq: Vec<TokenId> = (0..(3 * page) as u32).collect();
+
+    tree.insert_tokens(&seq[..page - 1], "w1");
+    assert_eq!(tree.match_prefix_with_counts(&seq).matched_token_count, 0);
+
+    tree.insert_tokens(&seq, "w1");
+    let full = tree.match_prefix_with_counts(&seq);
+    assert_eq!(full.matched_token_count, 3 * page);
+    assert_eq!(full.tenant.as_ref(), "w1");
+    assert_eq!(
+        tree.match_prefix_with_counts(&seq[..2 * page])
+            .matched_token_count,
+        2 * page
+    );
+
+    let mut fork: Vec<TokenId> = seq[..page].to_vec();
+    fork.extend((0..(2 * page) as u32).map(|i| 900_000 + i));
+    tree.insert_tokens(&fork, "w2");
+    let forked = tree.match_prefix_with_counts(&fork);
+    assert_eq!(forked.matched_token_count, 3 * page);
+    assert_eq!(forked.tenant.as_ref(), "w2");
+    let mut partial: Vec<TokenId> = seq[..page].to_vec();
+    partial.extend([1_000_001, 1_000_002]);
+    assert_eq!(
+        tree.match_prefix_with_counts(&partial).matched_token_count,
+        page
+    );
+}
+
+#[test]
+fn configurable_page_size_roundtrip() {
+    for page in [1, 3, 16, 512, 4096] {
+        roundtrip_at_page_size(page);
+    }
+}
+
+#[test]
+fn per_tree_page_size_is_independent() {
+    let coarse = TokenTree::with_config(512, EvictionPolicy::default());
+    let seq: Vec<TokenId> = (0..600).collect();
+    coarse.insert_tokens(&seq, "w1");
+    // 600 tokens = one 512 page; the 88-token tail is uncacheable.
+    assert_eq!(
+        coarse.match_prefix_with_counts(&seq).matched_token_count,
+        512
+    );
+
+    let fine = TokenTree::new();
+    fine.insert_tokens(&seq, "w1");
+    assert_eq!(fine.match_prefix_with_counts(&seq).matched_token_count, 592);
+}
+
+#[test]
+fn page_prefix_count_equals_the_rounded_token_wise_count() {
+    fn token_wise(a: &[TokenId], b: &[TokenId], page: usize) -> usize {
+        let common = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+        align_to_page(common, page)
+    }
+    for page in [1usize, 3, 16, 512] {
+        let lens = [
+            0,
+            1,
+            page - 1,
+            page,
+            page + 1,
+            2 * page,
+            2 * page + 3,
+            5 * page,
+        ];
+        for &la in &lens {
+            for &lb in &lens {
+                let a: Vec<TokenId> = (0..la as u32).collect();
+                let b: Vec<TokenId> = (0..lb as u32).collect();
+                assert_eq!(
+                    common_page_prefix(&a, &b, page),
+                    token_wise(&a, &b, page),
+                    "equal runs of {la} and {lb} tokens, page {page}"
+                );
+                let shorter = la.min(lb);
+                let edges = [
+                    0,
+                    1,
+                    page - 1,
+                    page,
+                    page + 1,
+                    2 * page - 1,
+                    2 * page,
+                    2 * page + 1,
+                ];
+                for d in edges.into_iter().chain([shorter.saturating_sub(1)]) {
+                    if d >= shorter {
+                        continue;
+                    }
+                    let mut b = b.clone();
+                    b[d] = u32::MAX;
+                    assert_eq!(
+                        common_page_prefix(&a, &b, page),
+                        token_wise(&a, &b, page),
+                        "runs of {la} and {lb} tokens differing at {d}, page {page}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_page_tails_match_the_whole_pages_before_them() {
+    let tree = TokenTree::new();
+    let seq: Vec<TokenId> = (0..(2 * PAGE_SIZE + 5) as u32).collect();
+    tree.insert_tokens(&seq, "w1");
+    assert_eq!(
+        tree.match_prefix_with_counts(&seq).matched_token_count,
+        2 * PAGE_SIZE
+    );
+
+    let mut fork = seq.clone();
+    fork[PAGE_SIZE + 5] = 9_999;
+    assert_eq!(
+        tree.match_prefix_with_counts(&fork).matched_token_count,
+        PAGE_SIZE
+    );
+
+    let mut longer = seq.clone();
+    longer.extend(1_000..1_040);
+    assert_eq!(
+        tree.match_prefix_with_counts(&longer).matched_token_count,
+        2 * PAGE_SIZE
+    );
+
+    tree.insert_tokens(&fork, "w2");
+    let forked = tree.match_prefix_with_counts(&fork);
+    assert_eq!(forked.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(forked.tenant.as_ref(), "w2");
+    let original = tree.match_prefix_with_counts(&seq);
+    assert_eq!(original.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(original.tenant.as_ref(), "w1");
+
+    assert_eq!(
+        tree.match_and_insert(&fork, "w2").matched_token_count,
+        2 * PAGE_SIZE
+    );
+    assert_eq!(
+        tree.match_and_insert(&longer, "w1").matched_token_count,
+        2 * PAGE_SIZE
+    );
+}
+
+fn path_nodes(tree: &TokenTree, tokens: &[TokenId]) -> Vec<NodeRef> {
+    let mut nodes = Vec::new();
+    let mut current = Arc::clone(&tree.root);
+    let mut remaining = &tokens[..align_to_page(tokens.len(), tree.page_size)];
+    while remaining.len() >= tree.page_size {
+        let key = page_key_of(remaining, tree.page_size);
+        let child = Arc::clone(current.children.get(&key).expect("edge").value());
+        let len = child.tokens.read().len();
+        remaining = &remaining[len..];
+        nodes.push(Arc::clone(&child));
+        current = child;
+    }
+    nodes
+}
+
+fn reachable_tokens(tree: &TokenTree, tenant: &str) -> usize {
+    fn walk(node: &NodeRef, tenant: &str) -> usize {
+        node.children
+            .iter()
+            .map(|child| {
+                let child = child.value();
+                let owned = if child.tenant_last_access_time.contains_key(tenant) {
+                    child.tokens.read().len()
+                } else {
+                    0
+                };
+                owned + walk(child, tenant)
+            })
+            .sum()
+    }
+    walk(&tree.root, tenant)
+}
+
+fn hit_counts(nodes: &[NodeRef]) -> Vec<u64> {
+    nodes
+        .iter()
+        .map(|node| node.hit_count.load(Ordering::Relaxed))
+        .collect()
+}
+
+#[test]
+fn test_match_and_insert_with_lfu_hit_counts_match_two_pass() {
+    let short = make_tokens(1, 2);
+    let long = make_tokens(1, 3); // splits `short` into a 2-page node + 1-page child
+
+    let fused = TokenTree::with_config(PAGE_SIZE, EvictionPolicy::Lfu);
+    let two_pass = TokenTree::with_config(PAGE_SIZE, EvictionPolicy::Lfu);
+    for tree in [&fused, &two_pass] {
+        tree.insert_tokens(&short, "w1");
+        tree.insert_tokens(&long, "w1");
+    }
+    assert_eq!(path_nodes(&fused, &long).len(), 2);
+
+    for route in ["w1", "w2"] {
+        fused.match_and_insert_with(&long, |_| Some(route));
+        two_pass.match_prefix_with_counts(&long);
+        two_pass.insert_tokens(&long, route);
+        assert_eq!(
+            hit_counts(&path_nodes(&fused, &long)),
+            hit_counts(&path_nodes(&two_pass, &long)),
+            "route to {route}"
+        );
+        assert_eq!(
+            fused.get_tenant_token_counts(),
+            two_pass.get_tenant_token_counts()
+        );
+    }
+    // The 2-page node: 2 inserts + 2 per request; its child: 1 insert + 2
+    // per request. One hit from the match and one from the replay each time.
+    assert_eq!(hit_counts(&path_nodes(&fused, &long)), vec![6, 5]);
+}
+
+#[test]
+fn test_match_and_insert_with_reattaches_after_eviction_during_select() {
+    let tokens = make_tokens(1, 3);
+    let tree = TokenTree::new();
+    tree.insert_tokens(&tokens, "w1");
+    tree.insert_tokens(&tokens, "w2");
+    assert_eq!(path_nodes(&tree, &tokens).len(), 1);
+
+    let mut evicted: Option<&'static str> = None;
+    let result = tree.match_and_insert_with(&tokens, |matched| {
+        assert_eq!(matched.matched_token_count, tokens.len());
+        let stamped: &'static str = match matched.tenant.as_ref() {
+            "w1" => "w1",
+            "w2" => "w2",
+            other => panic!("unexpected tenant {other}"),
+        };
+        evicted = Some(stamped);
+        tree.remove_tenant_all(&intern_tenant(stamped));
+        Some(stamped)
+    });
+    assert_eq!(result.matched_token_count, tokens.len());
+    let evicted = evicted.expect("select ran");
+    let other = if evicted == "w1" { "w2" } else { "w1" };
+
+    for node in path_nodes(&tree, &tokens) {
+        assert!(
+            node.tenant_last_access_time.contains_key(evicted),
+            "replay must re-attach the evicted tenant {evicted}"
+        );
+        assert!(node.tenant_last_access_time.contains_key(other));
+    }
+    let counts = tree.get_tenant_token_counts();
+    assert_eq!(
+        counts.get(evicted),
+        Some(&tokens.len()),
+        "replay must re-credit the path to {evicted}"
+    );
+    assert_eq!(counts.get(other), Some(&tokens.len()));
+}
+
+#[test]
+fn test_match_and_insert_with_detached_path_node_keeps_count_reachable() {
+    let tree = TokenTree::new();
+    let prefix = make_tokens(1, 2);
+    let w1 = intern_tenant("w1");
+    tree.insert_tokens(&prefix, "w1"); // one 2-page node; w1 is its only tenant
+    assert_eq!(path_nodes(&tree, &prefix).len(), 1);
+
+    let mut tokens = prefix.clone();
+    tokens.extend(make_tokens(9_001, 1));
+
+    let result = tree.match_and_insert_with(&tokens, |matched| {
+        assert_eq!(matched.matched_token_count, prefix.len());
+        assert_eq!(matched.tenant.as_ref(), "w1");
+        tree.evict_tenant(&w1, 0);
+        assert!(
+            tree.root.children.is_empty(),
+            "the eviction detaches the emptied node"
+        );
+        assert_eq!(tree.tenant_token_size(&w1), 0);
+        Some("w1")
+    });
+    assert_eq!(result.matched_token_count, prefix.len());
+
+    let reachable = reachable_tokens(&tree, "w1");
+    assert_eq!(
+        tree.tenant_token_size(&w1),
+        reachable,
+        "w1's count must equal the tokens it holds on reachable nodes"
+    );
+    assert_eq!(tree.total_token_size(), reachable);
+    let cached = tree.match_prefix_with_counts(&tokens);
+    assert_eq!(
+        cached.matched_token_count,
+        tokens.len(),
+        "the prompt must be cached for w1"
+    );
+    assert_eq!(cached.tenant.as_ref(), "w1");
+}
+
+#[test]
+fn test_match_and_insert_with_counts_stay_reachable_under_injected_evictions() {
+    // splitmix64: the same sequence on every platform and toolchain.
+    fn next(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    const TENANTS: usize = 4;
+    const PAGE_ALPHABET: u32 = 6;
+    const MAX_PAGES: u64 = 4;
+    const REQUESTS: usize = 2_000;
+
+    let names: Vec<String> = (0..TENANTS).map(|i| format!("w{i}")).collect();
+    let tree = TokenTree::new();
+    let mut rng = 0x5EED_u64;
+    for request in 0..REQUESTS {
+        let pages = 1 + (next(&mut rng) % MAX_PAGES) as usize;
+        let mut prompt = Vec::with_capacity(pages * PAGE_SIZE);
+        for _ in 0..pages {
+            let page = (next(&mut rng) % u64::from(PAGE_ALPHABET)) as u32;
+            prompt.extend(make_tokens(1 + page * 1_000, 1));
+        }
+        let route = &names[(next(&mut rng) % TENANTS as u64) as usize];
+        let victim = intern_tenant(&names[(next(&mut rng) % TENANTS as u64) as usize]);
+        let budget = (next(&mut rng) % 5) as usize * PAGE_SIZE;
+        let eviction = next(&mut rng) % 4;
+
+        tree.match_and_insert_with(&prompt, |_| {
+            match eviction {
+                0 => tree.evict_tenant(&victim, budget),
+                1 => tree.evict_tenant_by_size(budget * TENANTS),
+                2 => tree.remove_tenant_all(&victim),
+                _ => {}
+            }
+            Some(route.as_str())
+        });
+
+        for name in &names {
+            assert_eq!(
+                tree.tenant_token_size(&intern_tenant(name)),
+                reachable_tokens(&tree, name),
+                "request {request}: {name}'s count vs the tokens it holds on reachable nodes"
+            );
+        }
+        assert_eq!(
+            tree.total_token_size(),
+            tree.get_tenant_token_counts().values().sum::<usize>(),
+            "request {request}: total vs the per-tenant sum"
+        );
+        assert_eq!(
+            tree.match_prefix_with_counts(&prompt).matched_token_count,
+            prompt.len(),
+            "request {request}: the prompt is cached"
+        );
+        for node in path_nodes(&tree, &prompt) {
+            assert!(
+                node.tenant_last_access_time.contains_key(route.as_str()),
+                "request {request}: {route} owns the whole prompt"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_touch_any_tenant_reports_only_a_stamped_tenant() {
+    let node = Node::new(make_tokens(1, 1));
+    let (w1, w2) = (intern_tenant("w1"), intern_tenant("w2"));
+    node.touch_tenant(&w1, 1, false);
+    node.touch_tenant(&w2, 2, false);
+
+    *node.last_tenant.write() = Some(w1.clone());
+    let picked = node.touch_any_tenant(10, false).expect("owned node");
+    assert!(Arc::ptr_eq(&picked, &w1));
+    assert_eq!(*node.tenant_last_access_time.get("w1").expect("w1"), 10);
+    assert_eq!(*node.tenant_last_access_time.get("w2").expect("w2"), 2);
+
+    node.tenant_last_access_time.remove("w1");
+    let picked = node
+        .touch_any_tenant(32, false)
+        .expect("w2 still owns the node");
+    assert!(Arc::ptr_eq(&picked, &w2), "picked {picked}");
+    assert_eq!(*node.tenant_last_access_time.get("w2").expect("w2"), 32);
+    assert!(
+        !node.tenant_last_access_time.contains_key("w1"),
+        "a match must not re-attach an evicted tenant"
+    );
+    // 32 & 0xF == 0: the cache refresh names the tenant actually stamped.
+    assert!(node
+        .last_tenant
+        .read()
+        .as_ref()
+        .is_some_and(|t| Arc::ptr_eq(t, &w2)));
+
+    node.touch_tenant(&w1, 40, false);
+    *node.last_tenant.write() = None;
+    let first_in_order = node
+        .tenant_last_access_time
+        .iter()
+        .next()
+        .map(|entry| Arc::clone(entry.key()))
+        .expect("two owners");
+    let other = if first_in_order.as_ref() == "w1" {
+        &w2
+    } else {
+        &w1
+    };
+    node.tenant_last_access_time.remove(first_in_order.as_ref());
+    let picked = node.touch_any_tenant(41, false).expect("one owner left");
+    assert!(Arc::ptr_eq(&picked, other), "picked {picked}");
+    assert_eq!(
+        *node
+            .tenant_last_access_time
+            .get(other.as_ref())
+            .expect("other"),
+        41
+    );
+    assert!(!node
+        .tenant_last_access_time
+        .contains_key(first_in_order.as_ref()));
+
+    node.tenant_last_access_time.remove(other.as_ref());
+    assert!(node.touch_any_tenant(42, false).is_none());
+    assert!(node.tenant_last_access_time.is_empty());
+}
+
+#[test]
+fn test_any_tenant_lookups_write_the_cache_on_a_miss() {
+    let node = Node::new(make_tokens(1, 1));
+    let w1 = intern_tenant("w1");
+    // ts 1: the one-in-sixteen refresh does not fire; the cache stays empty.
+    node.touch_tenant(&w1, 1, false);
+    assert!(node.last_tenant.read().is_none());
+
+    let picked = node.get_any_tenant().expect("owned node");
+    assert!(Arc::ptr_eq(&picked, &w1));
+    assert!(node
+        .last_tenant
+        .read()
+        .as_ref()
+        .is_some_and(|t| Arc::ptr_eq(t, &w1)));
+
+    let w2 = intern_tenant("w2");
+    node.touch_tenant(&w2, 2, false);
+    node.tenant_last_access_time.remove("w1");
+    let picked = node.touch_any_tenant(3, false).expect("w2 owns the node");
+    assert!(Arc::ptr_eq(&picked, &w2));
+    assert!(node
+        .last_tenant
+        .read()
+        .as_ref()
+        .is_some_and(|t| Arc::ptr_eq(t, &w2)));
+    assert_eq!(*node.tenant_last_access_time.get("w2").expect("w2"), 3);
+
+    node.tenant_last_access_time.remove("w2");
+    assert!(node.touch_any_tenant(4, false).is_none());
+    assert!(node.get_any_tenant().is_none());
+    assert!(node.tenant_last_access_time.is_empty());
+}
+
+#[test]
+fn a_tenant_maps_key_is_one_word() {
+    assert_eq!(size_of_val(&intern_tenant("w1")), size_of::<usize>());
+}
+
+#[test]
+fn a_tenant_maps_key_owns_no_count() {
+    fn needs_drop_of<T>(_: &T) -> bool {
+        std::mem::needs_drop::<T>()
+    }
+    assert!(!needs_drop_of(&intern_tenant("w1")));
+}
+
+fn hashed_nodes(tree: &TokenTree) -> Vec<(Vec<TokenId>, NodeRef)> {
+    fn walk(node: &NodeRef, path: &mut Vec<TokenId>, out: &mut Vec<(Vec<TokenId>, NodeRef)>) {
+        for child in &node.children {
+            let child = child.value();
+            let edge = child.tokens.read().clone();
+            path.extend_from_slice(&edge);
+            if child.path_hash.load(Ordering::Relaxed) != 0 {
+                out.push((path.clone(), Arc::clone(child)));
+            }
+            walk(child, path, out);
+            path.truncate(path.len() - edge.len());
+        }
+    }
+    let mut out = Vec::new();
+    walk(&tree.root, &mut Vec::new(), &mut out);
+    out
+}
+
+fn assert_hashes_name_live_nodes(tree: &TokenTree) {
+    let nodes = hashed_nodes(tree);
+    assert_eq!(
+        tree.hashed.len(),
+        nodes.len(),
+        "one entry per hashed node, no stale entry"
+    );
+    for (_, node) in &nodes {
+        let hash = node.path_hash.load(Ordering::Relaxed);
+        let named = tree
+            .hashed
+            .get(&hash)
+            .and_then(|entry| entry.value().upgrade())
+            .expect("the map names a live node");
+        assert!(Arc::ptr_eq(&named, node), "the map names this node");
+    }
+}
+
+fn tenant(name: &str) -> TenantId {
+    Arc::from(name)
+}
+
+#[test]
+fn a_hashed_insert_resolves_by_hash_and_attaches_along_the_whole_path() {
+    let tree = TokenTree::new();
+    let path = make_tokens(0, 2);
+    let hash = crate::hash_token_path(&path);
+    tree.insert_tokens_with_hash(&path, "t1", hash);
+    assert_eq!(tree.hashed_paths(), 1);
+
+    assert!(tree.insert_tenant_by_hash(hash, "t2"));
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
+    let matched = tree.match_prefix_with_counts(&path);
+    assert_eq!(matched.matched_token_count, 2 * PAGE_SIZE);
+    assert!(matched.matched_tenants.iter().any(|t| &**t == "t2"));
+
+    assert!(!tree.insert_tenant_by_hash(crate::hash_token_path(&make_tokens(1_000, 2)), "t2"));
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn the_hash_names_the_aligned_path_and_a_sequence_under_one_page_records_nothing() {
+    let tree = TokenTree::new();
+    let mut unaligned = make_tokens(0, 2);
+    unaligned.extend(32..40);
+    let hash = crate::hash_token_path(&unaligned);
+    tree.insert_tokens_with_hash(&unaligned, "t1", hash);
+    assert_eq!(tree.hashed_paths(), 1);
+    assert!(tree.insert_tenant_by_hash(hash, "t2"));
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
+
+    let short: Vec<TokenId> = (0..(PAGE_SIZE as u32 - 1)).collect();
+    tree.insert_tokens_with_hash(&short, "t1", crate::hash_token_path(&short));
+    tree.match_and_insert_with_hash(&short, Some(crate::hash_token_path(&short)), |_| Some("t1"));
+    assert_eq!(tree.hashed_paths(), 1);
+    assert!(!tree.insert_tenant_by_hash(crate::hash_token_path(&short), "t2"));
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn two_tails_over_one_aligned_path_leave_one_hash_on_their_node() {
+    let tree = TokenTree::new();
+    let base = make_tokens(0, 2);
+    let mut first = base.clone();
+    first.push(100);
+    let mut second = base.clone();
+    second.extend([200, 201]);
+    let (older, newer) = (
+        crate::hash_token_path(&first),
+        crate::hash_token_path(&second),
+    );
+    tree.insert_tokens_with_hash(&first, "t1", older);
+    tree.match_and_insert_with_hash(&second, Some(newer), |_| Some("t1"));
+    assert_eq!(tree.hashed_paths(), 1);
+    assert!(!tree.insert_tenant_by_hash(older, "t2"));
+    assert!(tree.insert_tenant_by_hash(newer, "t2"));
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
+    assert_hashes_name_live_nodes(&tree);
+
+    tree.insert_tokens_with_hash(&first, "t1", older);
+    assert_eq!(tree.hashed_paths(), 1);
+    assert!(tree.insert_tenant_by_hash(older, "t3"));
+    assert!(!tree.insert_tenant_by_hash(newer, "t3"));
+    assert_hashes_name_live_nodes(&tree);
+
+    tree.evict_tenant_by_size(0);
+    assert_eq!(tree.hashed_paths(), 0);
+    assert!(!tree.insert_tenant_by_hash(older, "t4"));
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn a_repaired_path_leaves_a_requests_hash_in_place_and_names_an_unnamed_node() {
+    let tree = TokenTree::new();
+    let base = make_tokens(0, 2);
+    let mut tailed = base.clone();
+    tailed.push(100);
+    let (request, aligned) = (
+        crate::hash_token_path(&tailed),
+        crate::hash_token_path(&base),
+    );
+    tree.insert_tokens_with_hash(&tailed, "t1", request);
+    tree.insert_tokens_with_hash_unless_named(&base, "t2", aligned);
+    assert_eq!(tree.hashed_paths(), 1);
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
+    assert!(tree.insert_tenant_by_hash(request, "t3"));
+    assert!(!tree.insert_tenant_by_hash(aligned, "t3"));
+
+    let other = make_tokens(1_000, 1);
+    tree.insert_tokens(&other, "t1");
+    tree.insert_tokens_with_hash_unless_named(&other, "t2", crate::hash_token_path(&other));
+    assert_eq!(tree.hashed_paths(), 2);
+    assert!(tree.insert_tenant_by_hash(crate::hash_token_path(&other), "t3"));
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn a_repair_that_loses_the_claim_to_the_same_hash_keeps_the_shared_entry() {
+    // The repair's stale read is simulated by calling the claim directly after the request's
+    // record.
+    let tree = TokenTree::new();
+    let path = make_tokens(0, 2);
+    let hash = crate::hash_token_path(&path);
+    tree.insert_tokens_with_hash(&path, "t1", hash);
+    let (_, node) = hashed_nodes(&tree)
+        .pop()
+        .expect("the request named the node");
+    tree.claim_unless_named(&node, hash);
+    assert_eq!(tree.hashed_paths(), 1);
+    assert!(
+        tree.insert_tenant_by_hash(hash, "t2"),
+        "a peer's delta still finds the node"
+    );
+    assert_hashes_name_live_nodes(&tree);
+
+    let other = crate::hash_token_path(&make_tokens(5_000, 2));
+    tree.claim_unless_named(&node, other);
+    assert_eq!(tree.hashed_paths(), 1);
+    assert!(!tree.insert_tenant_by_hash(other, "t3"));
+    assert!(tree.insert_tenant_by_hash(hash, "t3"));
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn an_eviction_pass_drops_an_entry_whose_node_is_gone() {
+    let tree = TokenTree::new();
+    let path = make_tokens(0, 1);
+    tree.insert_tokens_with_hash(&path, "t1", crate::hash_token_path(&path));
+    tree.hashed.insert(7, Weak::new());
+    assert_eq!(tree.hashed_paths(), 2);
+    tree.evict_tenant_by_size(0);
+    assert_eq!(tree.hashed_paths(), 0);
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn a_plain_insert_records_no_hash() {
+    let tree = TokenTree::new();
+    let path = make_tokens(0, 2);
+    tree.insert_tokens(&path, "t1");
+    tree.match_and_insert(&path, "t2");
+    tree.match_and_insert_with_hash(&path, None, |_| Some("t3"));
+    assert_eq!(tree.hashed_paths(), 0);
+    assert!(!tree.insert_tenant_by_hash(crate::hash_token_path(&path), "t4"));
+}
+
+#[test]
+fn the_fused_walk_records_the_hash_at_the_node_the_path_ends_at() {
+    let tree = TokenTree::new();
+    let (a, b, c) = branching_paths();
+    let shared = a[..PAGE_SIZE].to_vec();
+    let hashes = [
+        crate::hash_token_path(&a),
+        crate::hash_token_path(&b),
+        crate::hash_token_path(&c),
+        crate::hash_token_path(&shared),
+    ];
+    tree.match_and_insert_with_hash(&a, Some(hashes[0]), |_| Some("t1"));
+    tree.match_and_insert_with_hash(&b, Some(hashes[1]), |_| Some("t1"));
+    tree.match_and_insert_with_hash(&c, Some(hashes[2]), |_| Some("t1"));
+    tree.match_and_insert_with_hash(&shared, Some(hashes[3]), |_| Some("t1"));
+    tree.match_and_insert_with_hash(&a, Some(hashes[0]), |_| Some("t2"));
+    tree.match_and_insert_with_hash(&b, None, |_| Some("t2"));
+    assert_eq!(tree.hashed_paths(), 4);
+    assert_hashes_name_live_nodes(&tree);
+
+    for hash in hashes {
+        assert!(tree.insert_tenant_by_hash(hash, "t3"));
+    }
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t3")),
+        PAGE_SIZE + (a.len() - PAGE_SIZE) + (b.len() - PAGE_SIZE) + (c.len() - PAGE_SIZE)
+    );
+}
+
+#[test]
+fn a_split_leaves_the_hash_on_the_node_that_keeps_the_path() {
+    let tree = TokenTree::new();
+    let (a, b, _) = branching_paths();
+    let hash = crate::hash_token_path(&a);
+    tree.insert_tokens_with_hash(&a, "t1", hash);
+    tree.insert_tokens(&b, "t1");
+    assert_eq!(tree.hashed_paths(), 1);
+    assert!(tree.insert_tenant_by_hash(hash, "t2"));
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), a.len());
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn eviction_forgets_a_hash_with_its_node_oldest_first() {
+    let tree = TokenTree::new();
+    let (alpha, bravo) = (make_tokens(0, 1), make_tokens(1_000, 1));
+    let older = crate::hash_token_path(&alpha);
+    let newer = crate::hash_token_path(&bravo);
+    tree.insert_tokens_with_hash(&alpha, "t1", older);
+    tree.insert_tokens_with_hash(&bravo, "t1", newer);
+
+    tree.evict_tenant_by_size(PAGE_SIZE);
+    assert_eq!(tree.hashed_paths(), 1);
+    assert!(!tree.insert_tenant_by_hash(older, "t2"));
+    assert!(tree.insert_tenant_by_hash(newer, "t2"));
+    assert_hashes_name_live_nodes(&tree);
+
+    tree.evict_tenant_by_size(0);
+    assert_eq!(tree.hashed_paths(), 0);
+    assert!(!tree.insert_tenant_by_hash(newer, "t3"));
+}
+
+#[test]
+fn a_working_set_within_the_budget_keeps_every_hash() {
+    let tree = TokenTree::new();
+    let paths: Vec<Vec<TokenId>> = (0..20).map(|i| make_tokens(i * 10_000, 3)).collect();
+    for path in &paths {
+        tree.insert_tokens_with_hash(path, "t1", crate::hash_token_path(path));
+    }
+    tree.evict_tenant_by_size(tree.total_token_size());
+    assert_eq!(tree.hashed_paths(), 20);
+    for path in &paths {
+        assert!(tree.insert_tenant_by_hash(crate::hash_token_path(path), "t2"));
+    }
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn re_inserting_a_path_keeps_one_entry() {
+    let tree = TokenTree::new();
+    let path = make_tokens(0, 2);
+    let hash = crate::hash_token_path(&path);
+    for who in ["t1", "t2", "t1"] {
+        tree.insert_tokens_with_hash(&path, who, hash);
+    }
+    assert!(tree.insert_tenant_by_hash(hash, "t3"));
+    assert!(tree.insert_tenant_by_hash(hash, "t3"));
+    assert_eq!(tree.hashed_paths(), 1);
+    assert_eq!(tree.tenant_token_size(&tenant("t3")), 2 * PAGE_SIZE);
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn removing_a_tenant_everywhere_forgets_the_hashes_of_the_nodes_it_empties() {
+    let tree = TokenTree::new();
+    let (mine, shared) = (make_tokens(0, 1), make_tokens(1_000, 1));
+    tree.insert_tokens_with_hash(&mine, "t1", crate::hash_token_path(&mine));
+    tree.insert_tokens_with_hash(&shared, "t1", crate::hash_token_path(&shared));
+    tree.insert_tokens(&shared, "t2");
+    tree.remove_tenant_all(&tenant("t1"));
+    assert_eq!(tree.hashed_paths(), 1);
+    assert!(!tree.insert_tenant_by_hash(crate::hash_token_path(&mine), "t3"));
+    assert!(tree.insert_tenant_by_hash(crate::hash_token_path(&shared), "t3"));
+    assert_hashes_name_live_nodes(&tree);
+    tree.clear();
+    assert_eq!(tree.hashed_paths(), 0);
+}
+
+#[test]
+fn hashes_name_live_nodes_through_random_inserts_and_evictions() {
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(1377);
+    let mut pool: Vec<Vec<TokenId>> = Vec::new();
+    for conversation in 0..60u32 {
+        let mut tokens = make_tokens(conversation % 4 * 100_000, 1);
+        for turn in 0..5u32 {
+            tokens.extend(make_tokens(
+                1_000_000 + conversation * 1_000 + turn * 100,
+                1,
+            ));
+            pool.push(tokens.clone());
+            let mut tailed = tokens.clone();
+            let tail = 1 + conversation % (PAGE_SIZE as u32 - 1);
+            tailed.extend(2_000_000 + turn..2_000_000 + turn + tail);
+            pool.push(tailed);
+        }
+    }
+    let tenants = ["t1", "t2", "t3", "t4"];
+    let tree = TokenTree::new();
+    for _ in 0..20_000 {
+        let tokens = &pool[rng.random_range(0..pool.len())];
+        let who = tenants[rng.random_range(0..tenants.len())];
+        match rng.random_range(0..10) {
+            0 => {
+                tree.evict_tenant_by_size(rng.random_range(0..3_000));
+                assert_hashes_name_live_nodes(&tree);
+            }
+            1 | 2 => {
+                if tree.insert_tenant_by_hash(crate::hash_token_path(tokens), who) {
+                    assert_eq!(
+                        tree.match_prefix_with_counts(tokens).matched_token_count,
+                        align_to_page(tokens.len(), PAGE_SIZE)
+                    );
+                }
+            }
+            3 => tree.insert_tokens(tokens, who),
+            4..=6 => tree.insert_tokens_with_hash(tokens, who, crate::hash_token_path(tokens)),
+            _ => {
+                tree.match_and_insert_with_hash(
+                    tokens,
+                    Some(crate::hash_token_path(tokens)),
+                    |_| Some(who),
+                );
+            }
+        }
+    }
+    assert_hashes_name_live_nodes(&tree);
+    for who in tenants {
+        tree.remove_tenant_all(&tenant(who));
+    }
+    assert_eq!(tree.hashed_paths(), 0);
+    assert_hashes_name_live_nodes(&tree);
+}
+
+#[test]
+fn test_remove_tenant_all_beside_inserts_keeps_prompts_counted() {
+    let tree = TokenTree::new();
+    let purged = tenant("tenant1");
+    let written = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for prompt in 0..4_000_000_u32 {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                tree.match_and_insert(&make_tokens(prompt * 1_000, 4), "tenant1");
+                written.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            if Instant::now() >= until {
+                // The writer stops too: `thread::scope` joins it ahead of
+                // the panic, and it would write on with no purge.
+                done.store(true, Ordering::Relaxed);
+                panic!("no purge ran beside 50 inserts");
+            }
+            if tree.tenant_token_size(&purged) < 500 * 4 * PAGE_SIZE {
+                thread::yield_now();
+                continue;
+            }
+            let before = written.load(Ordering::Relaxed);
+            tree.remove_tenant_all(&purged);
+            if written.load(Ordering::Relaxed) >= before + 50 {
+                break;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+
+    let standing: usize = tree.iter_entries().map(|(prompt, _)| prompt.len()).sum();
+    let counted = tree.tenant_token_size(&purged);
+    assert!(
+        counted >= standing,
+        "{standing} tokens stand in the tree, {counted} are counted"
+    );
+}
+
+#[test]
+fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
+    let tree = TokenTree::new();
+    let (purged, prompt) = (tenant("tenant1"), make_tokens(1, 2));
+    tree.insert_tokens(&prompt, "tenant1");
+    let node = Arc::clone(tree.root.children.iter().next().unwrap().value());
+    let entered = AtomicBool::new(false);
+    let until = Instant::now() + Duration::from_secs(60);
+
+    thread::scope(|scope| {
+        let held = node.tokens.read();
+        scope.spawn(|| tree.insert_tokens(&prompt[..PAGE_SIZE], "tenant2"));
+        while node.tokens.try_read().is_some() {
+            assert!(Instant::now() < until, "the split never asked to write");
+            thread::yield_now();
+        }
+        scope.spawn(|| {
+            entered.store(true, Ordering::Relaxed);
+            let taken = tree.remove_tenant_and_cleanup(&node, &purged).0;
+            tree.sub_tenant_tokens(&purged, taken);
+        });
+        // The split is let go once the ownership left, as it does where the
+        // helper takes it ahead of the guard, or 50 ms into the helper's wait.
+        while !entered.load(Ordering::Relaxed) {
+            thread::yield_now();
+        }
+        let waited = Instant::now() + Duration::from_millis(50);
+        while node.tenant_last_access_time.contains_key("tenant1") && Instant::now() < waited {
+            thread::yield_now();
+        }
+        drop(held);
+    });
+
+    assert_eq!(node.tokens.read().len(), PAGE_SIZE);
+    tree.remove_tenant_all(&purged);
+    assert!(
+        !tree.get_tenant_token_counts().contains_key("tenant1"),
+        "{} tokens are counted for a tenant no node names",
+        tree.tenant_token_size(&purged)
+    );
+}
+
+#[test]
+fn a_purge_beside_splits_by_another_tenant_leaves_the_purged_nothing_counted() {
+    const GROUPS: u32 = 2_000;
+    const FAN: u32 = 10;
+    type Row<'a> = (
+        &'a str,
+        &'a (dyn Fn(u32, u32, u32, &str) + Sync),
+        &'a dyn Fn(),
+        &'a dyn Fn() -> usize,
+    );
+    let purged = tenant("worker-a");
+    let (tokens, texts) = (TokenTree::new(), crate::string_tree::Tree::new());
+    let prompt = |group: u32, leaf: u32, third: u32| {
+        let second = group * 100_000 + (leaf + 1) * 1_000;
+        let mut prompt = make_tokens(group * 100_000, 1);
+        prompt.extend(make_tokens(second, 1));
+        prompt.extend(make_tokens(second + third, 1));
+        prompt
+    };
+    let text = |group: u32, leaf: u32, third: u32| {
+        format!("group {group:04} of the head, leaf {leaf:02} of the middle, the tail {third}")
+    };
+    let rows: [Row<'_>; 2] = [
+        (
+            "token tree",
+            &|group, leaf, third, tenant| tokens.insert_tokens(&prompt(group, leaf, third), tenant),
+            &|| tokens.remove_tenant_all(&purged),
+            &|| tokens.tenant_token_size(&purged),
+        ),
+        (
+            "string tree",
+            &|group, leaf, third, tenant| texts.insert_text(&text(group, leaf, third), tenant),
+            &|| texts.remove_tenant_all(&purged),
+            &|| texts.tenant_char_size(&purged),
+        ),
+    ];
+
+    let left = rows.map(|(tree, insert, purge, counted)| {
+        for group in 0..GROUPS {
+            for leaf in 0..FAN {
+                insert(group, leaf, 100, "worker-a");
+            }
+        }
+        let splitting = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for group in 0..GROUPS {
+                    for leaf in 0..FAN {
+                        insert(group, leaf, 200, "worker-b");
+                        splitting.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            while !splitting.load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            purge();
+        });
+        (tree, counted())
+    });
+    assert_eq!(
+        left,
+        [("token tree", 0), ("string tree", 0)],
+        "what each tree still counts for the purged tenant"
+    );
+}
+
+#[test]
+fn test_present_tenant_writes_no_root_row() {
+    let written = || crate::common::TENANT_ROW_WRITES.with(|writes| writes.get());
+    let tree = TokenTree::new();
+    let tokens: Vec<TokenId> = (0..1024).collect();
+    let before = written();
+
+    tree.insert_tokens(&tokens, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "a new tenant takes its two root rows"
+    );
+    tree.insert_tokens(&tokens, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the plain insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(&tokens, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the fused insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(&tokens, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "the fused insert of a new tenant takes its two rows"
+    );
+    tree.insert_tokens(&tokens, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "a tenant the fused insert entered writes no row again"
+    );
+}
+
+#[test]
+fn dropping_the_tree_leaves_a_held_entry_its_children() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 3);
+    for pages in (1..=3).rev() {
+        tree.insert_tokens(&tokens[..pages * PAGE_SIZE], "w0");
+    }
+    let only_child = |node: &NodeRef| Arc::clone(node.children.iter().next().unwrap().value());
+    let middle = only_child(&only_child(&tree.root));
+    let leaf = Arc::downgrade(&only_child(&middle));
+
+    drop(tree);
+    assert_eq!(middle.children.len(), 1, "a held entry keeps its children");
+    assert!(leaf.upgrade().is_some());
+
+    drop(middle);
+    assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
+}
+
+#[test]
+fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 2);
+    let hash = crate::hash_token_path(&tokens);
+    assert!(tree.entry_by_hash(0).is_none());
+    assert!(tree.entry_by_hash(hash).is_none());
+
+    tree.insert_tokens_with_hash(&tokens, "http://w1:8000", hash);
+    let mut split_sibling = make_tokens(1, 1);
+    split_sibling.extend(make_tokens(500, 1));
+    tree.insert_tokens(&split_sibling, "http://w2:8000");
+
+    let (found_tokens, tenants) = tree.entry_by_hash(hash).expect("hashed path exists");
+    assert_eq!(found_tokens, tokens);
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0].0.as_ref(), "http://w1:8000");
+    assert!(tree.entry_by_hash(hash.wrapping_add(1)).is_none());
+
+    let node = tree
+        .hashed
+        .get(&hash)
+        .and_then(|e| e.value().upgrade())
+        .expect("live hashed node");
+    let tentative = hash.wrapping_add(2);
+    tree.hashed.insert(tentative, Arc::downgrade(&node));
+    assert!(
+        tree.entry_by_hash(tentative).is_none(),
+        "entry_by_hash must reject tentative map entries whose node carries a different hash"
+    );
+    tree.hashed.remove(&tentative);
+
+    tree.remove_tenant_all(&intern_tenant("http://w1:8000"));
+    assert!(tree.entry_by_hash(hash).is_none());
+    assert!(tree.path_of(&node).is_none());
+
+    let next_tokens = make_tokens(200, 1);
+    tree.insert_tokens_with_hash(&next_tokens, "http://w3:8000", 77);
+    assert!(tree.entry_by_hash(77).is_some());
+    tree.clear();
+    assert!(tree.entry_by_hash(77).is_none());
+}
+
+#[test]
+fn match_and_insert_replay_refreshes_co_owner_timestamp() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 2);
+    tree.insert_tokens(&tokens, "w1");
+    tree.insert_tokens(&tokens, "w2");
+
+    let node = Arc::clone(tree.root.children.iter().next().unwrap().value());
+    let w1 = intern_tenant("w1");
+    let w2 = intern_tenant("w2");
+    *node.last_tenant.write() = Some(w1.clone());
+    node.tenant_last_access_time.insert(w1.clone(), 1);
+    node.tenant_last_access_time.insert(w2.clone(), 1);
+
+    let matched = tree.match_and_insert_with(&tokens, |_| Some("w2"));
+    assert_eq!(matched.tenant.as_ref(), "w1");
+    let ts_w1 = *node.tenant_last_access_time.get(&w1).unwrap();
+    let ts_w2 = *node.tenant_last_access_time.get(&w2).unwrap();
+    assert!(ts_w1 > 1);
+    assert_eq!(
+        ts_w2, ts_w1,
+        "replay must refresh a co-owning tenant that match did not stamp"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("w2")), tokens.len());
+
+    *node.last_tenant.write() = Some(w1.clone());
+    node.tenant_last_access_time.insert(w1.clone(), 1);
+    node.tenant_last_access_time.insert(w2.clone(), 1);
+    let same = tree.match_and_insert_with(&tokens, |_| Some("w1"));
+    assert_eq!(same.tenant.as_ref(), "w1");
+    assert!(*node.tenant_last_access_time.get(&w1).unwrap() > 1);
+    assert_eq!(*node.tenant_last_access_time.get(&w2).unwrap(), 1);
+}

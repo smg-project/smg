@@ -1,0 +1,15 @@
+# The budget of rate-limit-enforce with no mode written: count-only, the
+# default, judges and counts and refuses nothing.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 2
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

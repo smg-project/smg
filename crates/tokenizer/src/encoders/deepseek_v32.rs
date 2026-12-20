@@ -5,7 +5,7 @@
 // checkpoint's file, and the copies agree with each other byte for byte
 // (see `render_tools_template`).
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, collections::HashMap, fmt::Write as _};
 
 use serde_json::Value;
 
@@ -16,15 +16,16 @@ use serde_json::Value;
 // are different algorithms and texts and stay here.
 use super::{
     deepseek_common::{
-        after_last_user, at_or_after_last_user, find_last_user_index,
-        push_tools_and_response_format, render_system_message, to_json, tool_schemas, Turn,
-        ASSISTANT, BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
+        after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
+        drop_thinking_would_change, find_last_user_index, push_tools_and_response_format,
+        render_system_message, text, to_json, tool_schemas, PromptScratchHold, Turn, ASSISTANT,
+        BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
     },
     marks, RendererProfile,
 };
 use crate::{
     chat_template::{ThinkingKeyName, ThinkingToggle},
-    traits::RendererCapabilities,
+    traits::{RendererCapabilities, ToolTurn},
 };
 
 /// Mode for thinking/reasoning rendering.
@@ -139,8 +140,10 @@ Here are the functions available in JSONSchema format:
     )
 }
 
-fn user_msg(content: &str) -> String {
-    format!("{USER}{content}{ASSISTANT}")
+fn push_user_msg(prompt: &mut String, content: &str) {
+    prompt.push_str(USER);
+    prompt.push_str(content);
+    prompt.push_str(ASSISTANT);
 }
 
 /// Mirrors `encode_arguments_to_dsml`. `tool_call["arguments"]` is a JSON
@@ -174,6 +177,10 @@ fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, DsEncodingError
             Value::String(s) => ("true", s.clone()),
             other => ("false", to_json(other)),
         };
+        // The parse above makes a mark a client escaped in JSON text (`\ufdd0`) a
+        // character after the request's marks were stripped: strip it here, so that
+        // only the renderer's own marks reach the prompt.
+        let (k, value_str) = (marks::strip(k), marks::strip(&value_str));
         parts.push(format!(
             "<{DSML}parameter name=\"{k}\" string=\"{is_str}\">{value_str}</{DSML}parameter>",
         ));
@@ -181,7 +188,7 @@ fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, DsEncodingError
     Ok(parts.join("\n"))
 }
 
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_tools_template(&tool_schemas(tools))
 }
 
@@ -191,47 +198,42 @@ fn equals_last_user(index: usize, last_user_idx: Option<usize>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// render_message — direct port of the Python function with the same name:
+// render_message — direct port of the Python function for non-tool roles:
 // the message read into its parts (the family's `Turn`), one function per
-// role for the arms of its `match role`.
+// role for the arms of its `match role` (`"tool"` runs are handled in
+// `render_messages` and `render_tool_run`). The last user turn, which the
+// Python finds again for every message, comes from the caller: one scan a
+// render.
 // ---------------------------------------------------------------------------
 
 fn render_message(
+    prompt: &mut String,
     index: usize,
     messages: &[Value],
+    last_user_idx: Option<usize>,
     thinking_mode: ThinkingMode,
-) -> Result<String, DsEncodingError> {
+) -> Result<(), DsEncodingError> {
     let turn = Turn::read(index, messages)?;
-    let last_user_idx = find_last_user_index(messages);
-    let mut prompt = String::new();
 
     // The thinking token after a user or developer message opens the thinking
     // at the last user turn in thinking mode and closes it everywhere else.
     let opens_thinking = equals_last_user(index, last_user_idx) && thinking_mode.is_thinking();
 
     match turn.role {
-        "system" => render_system_message(&mut prompt, &turn, render_tools),
-        "developer" => render_developer(&mut prompt, &turn, opens_thinking)?,
-        "user" => render_user(&mut prompt, turn.content, opens_thinking),
-        "tool" => {
-            let position = tool_result_position(index, messages)?;
-            // The last result of a block opens the thinking from the last user
-            // turn on in thinking mode (not the user message's rule above).
-            let block_opens_thinking =
-                at_or_after_last_user(index, last_user_idx) && thinking_mode.is_thinking();
-            render_tool(&mut prompt, position, turn.content, block_opens_thinking);
-        }
+        "system" => render_system_message(prompt, &turn, render_tools),
+        "developer" => render_developer(prompt, &turn, opens_thinking)?,
+        "user" => render_user(prompt, turn.content, opens_thinking),
         "assistant" => {
             // The turn's thinking goes out in thinking mode after the last
             // user message.
             let emits_thinking =
                 thinking_mode.is_thinking() && after_last_user(index, last_user_idx);
-            render_assistant(&mut prompt, &turn, emits_thinking)?;
+            render_assistant(prompt, &turn, emits_thinking)?;
         }
         other => return Err(DsEncodingError::UnknownRole(other.to_string())),
     }
 
-    Ok(prompt)
+    Ok(())
 }
 
 /// The thinking token that follows a user, developer or final tool message:
@@ -262,7 +264,7 @@ fn render_developer(
     );
     let _ = write!(content_developer, "\n\n# The user's message is: {content}");
 
-    prompt.push_str(&user_msg(&content_developer));
+    push_user_msg(prompt, &content_developer);
     prompt.push_str(thinking_token(opens_thinking));
     Ok(())
 }
@@ -270,7 +272,7 @@ fn render_developer(
 /// A user message: its content between the user and assistant tokens, then
 /// the thinking token.
 fn render_user(prompt: &mut String, content: &str, opens_thinking: bool) {
-    prompt.push_str(&user_msg(content));
+    push_user_msg(prompt, content);
     prompt.push_str(thinking_token(opens_thinking));
 }
 
@@ -283,61 +285,168 @@ struct ToolResultPosition {
     count: usize,
 }
 
-/// Walks back over the consecutive tool messages before `index` to the
-/// assistant turn that made the calls (the same logic as the Python) and
-/// places the message among that turn's calls; a block with no assistant
-/// turn before it, or with more results than calls, is refused.
-fn tool_result_position(
-    index: usize,
-    messages: &[Value],
-) -> Result<ToolResultPosition, DsEncodingError> {
-    let mut prev_assistant_idx: isize = index as isize - 1;
-    while prev_assistant_idx >= 0
-        && messages[prev_assistant_idx as usize]
-            .get("role")
-            .and_then(|v| v.as_str())
-            == Some("tool")
-    {
-        prev_assistant_idx -= 1;
-    }
-
-    let assistant_role = if prev_assistant_idx >= 0 {
-        messages[prev_assistant_idx as usize]
-            .get("role")
-            .and_then(|v| v.as_str())
-    } else {
-        None
+/// Returns the preceding assistant turn's tool-call count for a tool run
+/// starting at `run_start`. Refuses a leading tool message or a zero-call
+/// assistant with [`DsEncodingError::NoToolCalls`], and a non-assistant
+/// predecessor with [`DsEncodingError::InvalidToolMessages`].
+fn tool_run_call_count(run_start: usize, messages: &[Value]) -> Result<usize, DsEncodingError> {
+    let Some(prev) = run_start.checked_sub(1).and_then(|i| messages.get(i)) else {
+        return Err(DsEncodingError::NoToolCalls);
     };
-
-    let valid_anchor =
-        index == 0 || (prev_assistant_idx >= 0 && assistant_role == Some("assistant"));
-    if !valid_anchor {
-        let anchor_idx = prev_assistant_idx.max(0) as usize;
+    let prev_role = text(prev, "role");
+    if prev_role != "assistant" {
         return Err(DsEncodingError::InvalidToolMessages {
-            index,
-            context: messages[anchor_idx].to_string(),
+            index: run_start,
+            context: format!(
+                "tool result follows a {prev_role} message, not an assistant turn with tool_calls"
+            ),
         });
     }
-
-    let assistant_tool_calls = if prev_assistant_idx >= 0 {
-        messages[prev_assistant_idx as usize]
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let tool_call_order = (index as isize - prev_assistant_idx) as usize;
-    if assistant_tool_calls == 0 || assistant_tool_calls < tool_call_order {
+    let count = prev
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if count == 0 {
         return Err(DsEncodingError::NoToolCalls);
     }
+    Ok(count)
+}
 
-    Ok(ToolResultPosition {
-        order: tool_call_order,
-        count: assistant_tool_calls,
-    })
+fn tool_call_id(tc: &Value) -> &str {
+    tc.get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| tc.get("function")?.get("id")?.as_str())
+        .unwrap_or("")
+}
+
+enum ToolRunOrder {
+    Unchanged,
+    Reordered(Vec<usize>),
+    Invalid { offset: usize },
+}
+
+// V3.2 emits `<result>` without call IDs, so a labeled run is valid only when
+// its non-empty IDs match the preceding assistant's first `run_len` call IDs
+// as a multiset, paired in arrival order; unlabeled runs keep request order.
+// Departs from `encoding_dsv32.py` (request order).
+fn order_tool_run<'a>(
+    call_ids: impl ExactSizeIterator<Item = Cow<'a, str>> + Clone,
+    result_ids: impl ExactSizeIterator<Item = Cow<'a, str>> + Clone,
+    run_start: usize,
+) -> ToolRunOrder {
+    let (call_len, run_len) = (call_ids.len(), result_ids.len());
+    if run_len == 0 || call_len == 0 || run_len > call_len {
+        return ToolRunOrder::Unchanged;
+    }
+    if call_ids.clone().all(|id| id.is_empty()) || result_ids.clone().all(|id| id.is_empty()) {
+        return ToolRunOrder::Unchanged;
+    }
+    if call_ids
+        .clone()
+        .take(run_len)
+        .zip(result_ids.clone())
+        .all(|(call, result)| !call.is_empty() && call == result)
+    {
+        return ToolRunOrder::Unchanged;
+    }
+    if run_len == 1 {
+        return ToolRunOrder::Invalid { offset: 0 };
+    }
+    let mut slots: HashMap<Cow<'a, str>, (Vec<usize>, usize)> = HashMap::with_capacity(run_len);
+    for (pos, id) in call_ids.take(run_len).enumerate() {
+        if !id.is_empty() {
+            slots.entry(id).or_default().0.push(pos);
+        }
+    }
+    let mut order = vec![0; run_len];
+    for (offset, id) in result_ids.enumerate() {
+        let Some((positions, next)) = slots.get_mut(id.as_ref()) else {
+            return ToolRunOrder::Invalid { offset };
+        };
+        let Some(&pos) = positions.get(*next) else {
+            return ToolRunOrder::Invalid { offset };
+        };
+        *next += 1;
+        order[pos] = run_start + offset;
+    }
+    ToolRunOrder::Reordered(order)
+}
+
+fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> ToolRunOrder {
+    let Some(calls) = run_start
+        .checked_sub(1)
+        .and_then(|prev| messages.get(prev))
+        .filter(|m| text(m, "role") == "assistant")
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+    else {
+        return ToolRunOrder::Unchanged;
+    };
+    order_tool_run(
+        calls.iter().map(|tc| Cow::Borrowed(tool_call_id(tc))),
+        messages[run_start..run_end]
+            .iter()
+            .map(|m| Cow::Borrowed(text(m, "tool_call_id"))),
+        run_start,
+    )
+}
+
+/// Mirrors [`ordered_tool_run`] and [`render_messages`] (including runs made
+/// contiguous when `drop_thinking_messages` removes intervening turns): a
+/// change to either changes this.
+pub(crate) fn rendered_tool_result_order(turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+    // Only `ToolTurn::Other` before the last user/developer turn can be dropped
+    // in thinking mode; a kept `Other` before a tool result makes rendering fail.
+    let last_drop_bound = turns
+        .iter()
+        .rposition(|t| matches!(t, ToolTurn::User | ToolTurn::Other));
+    let surviving: Vec<(usize, &ToolTurn<'_>)> = turns
+        .iter()
+        .enumerate()
+        .filter(|&(i, t)| {
+            !matches!(t, ToolTurn::Other) || last_drop_bound.is_none_or(|last| i >= last)
+        })
+        .collect();
+    let mut order: Option<Vec<usize>> = None;
+    let mut idx = 0;
+    while idx < surviving.len() {
+        if !matches!(surviving[idx].1, ToolTurn::Result(_)) {
+            idx += 1;
+            continue;
+        }
+        let run_end = idx
+            + surviving[idx..]
+                .iter()
+                .take_while(|&(_, t)| matches!(t, ToolTurn::Result(_)))
+                .count();
+        if let Some(&(_, ToolTurn::Calls(calls))) =
+            idx.checked_sub(1).and_then(|p| surviving.get(p))
+        {
+            if run_end - idx > calls.len() {
+                return None;
+            }
+            match order_tool_run(
+                calls.iter().map(|&id| marks::strip(id)),
+                surviving[idx..run_end].iter().map(|&(_, t)| match t {
+                    ToolTurn::Result(id) => marks::strip(id),
+                    _ => Cow::Borrowed(""),
+                }),
+                0,
+            ) {
+                ToolRunOrder::Reordered(run_order) => {
+                    let perm = order.get_or_insert_with(|| (0..turns.len()).collect());
+                    for (&(slot_idx, _), offset) in surviving[idx..run_end].iter().zip(run_order) {
+                        perm[slot_idx] = surviving[idx + offset].0;
+                    }
+                }
+                ToolRunOrder::Invalid { .. } => return None,
+                ToolRunOrder::Unchanged => {}
+            }
+        }
+        idx = run_end;
+    }
+    order
 }
 
 /// A tool message: the block's opener before its first result, the result
@@ -362,6 +471,26 @@ fn render_tool(
     }
 }
 
+fn render_tool_run(
+    prompt: &mut String,
+    indices: impl Iterator<Item = usize>,
+    messages: &[Value],
+    count: usize,
+    opens_thinking: bool,
+) {
+    for (offset, msg_idx) in indices.enumerate() {
+        render_tool(
+            prompt,
+            ToolResultPosition {
+                order: offset + 1,
+                count,
+            },
+            text(&messages[msg_idx], "content"),
+            opens_thinking,
+        );
+    }
+}
+
 /// An assistant message (`assistant_msg_template` is
 /// "{reasoning}{content}{tool_calls}<｜end▁of▁sentence｜>"): its reasoning and
 /// the thinking end token when the turn's thinking goes out (a turn with
@@ -372,7 +501,15 @@ fn render_assistant(
     turn: &Turn<'_>,
     emits_thinking: bool,
 ) -> Result<(), DsEncodingError> {
-    let mut thinking_part = String::new();
+    if emits_thinking {
+        let has_reasoning = !turn.reasoning_content.is_empty();
+        let has_tool_calls = turn.tool_calls.is_some();
+        if !has_reasoning && !has_tool_calls {
+            return Err(DsEncodingError::MissingReasoningOrToolCalls(
+                turn.msg.to_string(),
+            ));
+        }
+    }
 
     let mut tool_calls_content = String::new();
     if let Some(tcs) = turn.tool_calls.as_deref() {
@@ -391,56 +528,14 @@ fn render_assistant(
         );
     }
 
-    let summary_content = turn.content;
-
     if emits_thinking {
-        let has_reasoning = !turn.reasoning_content.is_empty();
-        let has_tool_calls = turn.tool_calls.is_some();
-        if !has_reasoning && !has_tool_calls {
-            return Err(DsEncodingError::MissingReasoningOrToolCalls(
-                turn.msg.to_string(),
-            ));
-        }
-        thinking_part.push_str(turn.reasoning_content);
-        thinking_part.push_str(THINKING_END);
+        prompt.push_str(turn.reasoning_content);
+        prompt.push_str(THINKING_END);
     }
-
-    prompt.push_str(&thinking_part);
-    prompt.push_str(summary_content);
+    prompt.push_str(turn.content);
     prompt.push_str(&tool_calls_content);
     prompt.push_str(EOS);
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// drop_thinking_messages
-// ---------------------------------------------------------------------------
-
-fn drop_thinking_messages(messages: &[Value]) -> Vec<Value> {
-    let last_user_idx = find_last_user_index(messages);
-    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
-
-    for (idx, msg) in messages.iter().enumerate() {
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        let always_keep =
-            matches!(role, "user" | "system" | "tool") || at_or_after_last_user(idx, last_user_idx);
-
-        if always_keep {
-            out.push(msg.clone());
-            continue;
-        }
-
-        if role == "assistant" {
-            let mut cloned = msg.clone();
-            if let Some(obj) = cloned.as_object_mut() {
-                obj.remove("reasoning_content");
-            }
-            out.push(cloned);
-        }
-        // Other roles before last_user_idx are dropped, matching Python.
-    }
-
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -476,28 +571,103 @@ pub(crate) fn render_messages(
     messages: &[Value],
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
-) -> Result<String, DsEncodingError> {
+) -> Result<PromptScratchHold, DsEncodingError> {
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
     // encoding's developer branch renders it: a user turn under a heading.
-    let mut full_messages: Vec<Value> = marks::without_marks(messages).into_owned();
-
-    let mut prompt = if params.add_default_bos_token {
-        BOS.to_string()
+    const KEPT: &[&str] = &["user", "system", "tool"];
+    let clean = marks::without_marks(messages);
+    let owned_dropped;
+    let mut orig_indices = None;
+    let full_messages: &[Value] = if thinking_mode.is_thinking() && params.drop_thinking {
+        let last_user_idx = find_last_user_index(&clean);
+        if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
+            let (dropped, indices) =
+                drop_thinking_messages_with_indices(clean.into_owned(), last_user_idx, KEPT);
+            owned_dropped = dropped;
+            orig_indices = Some(indices);
+            &owned_dropped
+        } else {
+            &clean
+        }
     } else {
-        String::new()
+        &clean
+    };
+    let remap_err = |mut err: DsEncodingError| {
+        if let (Some(map), DsEncodingError::InvalidToolMessages { index, .. }) =
+            (&orig_indices, &mut err)
+        {
+            if let Some(&orig) = map.get(*index) {
+                *index = orig;
+            }
+        }
+        err
     };
 
-    if thinking_mode.is_thinking() && params.drop_thinking {
-        full_messages = drop_thinking_messages(&full_messages);
+    let mut scratch = PromptScratchHold::take();
+    let prompt = scratch.buf();
+    if params.add_default_bos_token {
+        prompt.push_str(BOS);
     }
 
-    for idx in 0..full_messages.len() {
-        prompt.push_str(&render_message(idx, &full_messages, thinking_mode)?);
+    // Read behind the drop, which can move the last user turn.
+    let last_user_idx = find_last_user_index(full_messages);
+    let mut idx = 0;
+    while idx < full_messages.len() {
+        if text(&full_messages[idx], "role") == "tool" {
+            let run_end = idx
+                + full_messages[idx..]
+                    .iter()
+                    .take_while(|m| text(m, "role") == "tool")
+                    .count();
+            let run_len = run_end - idx;
+            let call_count = tool_run_call_count(idx, full_messages).map_err(remap_err)?;
+            if run_len > call_count {
+                return Err(DsEncodingError::NoToolCalls);
+            }
+            // The last result of a block opens the thinking from the last user
+            // turn on in thinking mode (not the user/developer rule in
+            // `render_message`).
+            let opens_thinking =
+                at_or_after_last_user(idx, last_user_idx) && thinking_mode.is_thinking();
+            match ordered_tool_run(idx, run_end, full_messages) {
+                ToolRunOrder::Reordered(order) => {
+                    render_tool_run(
+                        prompt,
+                        order.into_iter(),
+                        full_messages,
+                        call_count,
+                        opens_thinking,
+                    );
+                }
+                ToolRunOrder::Invalid { offset } => {
+                    return Err(remap_err(DsEncodingError::InvalidToolMessages {
+                        index: idx + offset,
+                        context: format!(
+                            "tool_call_id matches no unanswered call among the preceding assistant's first {run_len} tool_calls"
+                        ),
+                    }));
+                }
+                ToolRunOrder::Unchanged => {
+                    render_tool_run(
+                        prompt,
+                        idx..run_end,
+                        full_messages,
+                        call_count,
+                        opens_thinking,
+                    );
+                }
+            }
+            idx = run_end;
+        } else {
+            render_message(prompt, idx, full_messages, last_user_idx, thinking_mode)
+                .map_err(remap_err)?;
+            idx += 1;
+        }
     }
 
-    Ok(prompt)
+    Ok(scratch)
 }
 
 // ---------------------------------------------------------------------------
@@ -510,8 +680,8 @@ mod tests {
 
     use super::{
         super::deepseek_common::{
-            object_arguments_render_one_parameter_per_key_through, ASSISTANT_SP_TOKEN,
-            USER_SP_TOKEN,
+            kept_prompt_scratch_capacity, object_arguments_render_one_parameter_per_key_through,
+            ASSISTANT_SP_TOKEN, USER_SP_TOKEN,
         },
         *,
     };
@@ -726,6 +896,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_thinking_opens_at_the_last_user_turn_the_drop_moved() {
+        // The drop takes the developer message out from before the last user
+        // turn, which moves from index 2 to 1: the opener follows that turn,
+        // and the earlier user turn keeps the closer.
+        let msgs = [
+            user("first"),
+            json!({ "role": "developer", "content": "earlier developer note" }),
+            user("now"),
+        ];
+        let out = encode_messages(&msgs, ThinkingMode::Thinking, &EncodeParams::default()).unwrap();
+
+        let expected = format!(
+            "{BOS_TOKEN}{USER_SP_TOKEN}first{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}\
+             {USER_SP_TOKEN}now{ASSISTANT_SP_TOKEN}{THINKING_START_TOKEN}"
+        );
+        assert_eq!(out, expected);
+    }
+
     /// The engine's renderer hands this encoder a `developer` message as
     /// written (its developer-to-system rewrite is the template path's), so
     /// the encoding's own developer branch renders it: a user turn made of the
@@ -843,5 +1032,893 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn tool_call(id: Option<&str>, name: &str, args: &str) -> Value {
+        let mut tc = json!({
+            "type": "function",
+            "function": { "name": name, "arguments": args }
+        });
+        if let Some(id) = id {
+            tc["id"] = json!(id);
+        }
+        tc
+    }
+
+    fn tool_result(id: Option<&str>, content: &str) -> Value {
+        let mut msg = json!({ "role": "tool", "content": content });
+        if let Some(id) = id {
+            msg["tool_call_id"] = json!(id);
+        }
+        msg
+    }
+
+    #[test]
+    fn out_of_order_tool_results_render_in_call_id_order() {
+        let assistant = json!({
+            "role": "assistant",
+            "reasoning_content": "plan",
+            "content": "",
+            "tool_calls": [
+                tool_call(Some("call_c"), "client_tool", "{\"k\": \"v\"}"),
+                tool_call(Some("call_a"), "mcp_tool", "{\"n\": 1}"),
+            ]
+        });
+        let in_order = [
+            user("run both"),
+            assistant.clone(),
+            tool_result(Some("call_c"), "client result"),
+            tool_result(Some("call_a"), "mcp result"),
+        ];
+        let out_of_order = [
+            user("run both"),
+            assistant,
+            tool_result(Some("call_a"), "mcp result"),
+            tool_result(Some("call_c"), "client result"),
+        ];
+
+        for mode in [ThinkingMode::Chat, ThinkingMode::Thinking] {
+            let expected = encode_messages(&in_order, mode, &EncodeParams::default()).unwrap();
+            let actual = encode_messages(&out_of_order, mode, &EncodeParams::default()).unwrap();
+            assert_eq!(actual, expected);
+            assert!(
+                actual.contains(
+                    "\n\n<function_results>\n<result>client result</result>\n<result>mcp result</result>\n</function_results>"
+                ),
+                "{actual}"
+            );
+        }
+
+        let three_calls = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                tool_call(Some("c1"), "f1", "{}"),
+                tool_call(Some("c2"), "f2", "{}"),
+                tool_call(Some("c3"), "f3", "{}"),
+            ]
+        });
+        let shuffled = [
+            user("three"),
+            three_calls,
+            tool_result(Some("c3"), "r3"),
+            tool_result(Some("c1"), "r1"),
+            tool_result(Some("c2"), "r2"),
+        ];
+        let out = encode_messages(&shuffled, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        assert!(
+            out.contains(
+                "\n\n<function_results>\n<result>r1</result>\n<result>r2</result>\n<result>r3</result>\n</function_results>"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn in_order_tool_results_render_byte_identical() {
+        let msgs = [
+            user("two calls"),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("c1"), "f1", "{\"a\": 1}"),
+                    tool_call(Some("c2"), "f2", "{\"b\": \"two\"}"),
+                ]
+            }),
+            tool_result(Some("c1"), "first"),
+            tool_result(Some("c2"), "second"),
+        ];
+
+        let chat = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        let expected_chat = format!(
+            "{BOS_TOKEN}{USER_SP_TOKEN}two calls{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}\
+             \n\n<{DSML_TOKEN}function_calls>\n\
+             <{DSML_TOKEN}invoke name=\"f1\">\n\
+             <{DSML_TOKEN}parameter name=\"a\" string=\"false\">1</{DSML_TOKEN}parameter>\n\
+             </{DSML_TOKEN}invoke>\n\
+             <{DSML_TOKEN}invoke name=\"f2\">\n\
+             <{DSML_TOKEN}parameter name=\"b\" string=\"true\">two</{DSML_TOKEN}parameter>\n\
+             </{DSML_TOKEN}invoke>\n\
+             </{DSML_TOKEN}function_calls>{EOS_TOKEN}\
+             \n\n<function_results>\n<result>first</result>\n<result>second</result>\n</function_results>\n\n{THINKING_END_TOKEN}"
+        );
+        assert_eq!(chat, expected_chat);
+
+        let thinking =
+            encode_messages(&msgs, ThinkingMode::Thinking, &EncodeParams::default()).unwrap();
+        let expected_thinking = format!(
+            "{BOS_TOKEN}{USER_SP_TOKEN}two calls{ASSISTANT_SP_TOKEN}{THINKING_START_TOKEN}\
+             plan{THINKING_END_TOKEN}\
+             \n\n<{DSML_TOKEN}function_calls>\n\
+             <{DSML_TOKEN}invoke name=\"f1\">\n\
+             <{DSML_TOKEN}parameter name=\"a\" string=\"false\">1</{DSML_TOKEN}parameter>\n\
+             </{DSML_TOKEN}invoke>\n\
+             <{DSML_TOKEN}invoke name=\"f2\">\n\
+             <{DSML_TOKEN}parameter name=\"b\" string=\"true\">two</{DSML_TOKEN}parameter>\n\
+             </{DSML_TOKEN}invoke>\n\
+             </{DSML_TOKEN}function_calls>{EOS_TOKEN}\
+             \n\n<function_results>\n<result>first</result>\n<result>second</result>\n</function_results>\n\n{THINKING_START_TOKEN}"
+        );
+        assert_eq!(thinking, expected_thinking);
+    }
+
+    #[test]
+    fn tool_result_order_table_covers_all_id_sequences() {
+        enum Expected {
+            Rendered(&'static [&'static str]),
+            Invalid(usize),
+            NoToolCalls,
+        }
+
+        type ResultSpec<'a> = (Option<&'a str>, &'a str);
+        type Case<'a> = (
+            &'a str,
+            &'a [Option<&'a str>],
+            &'a [ResultSpec<'a>],
+            Expected,
+        );
+
+        let cases: &[Case<'_>] = &[
+            // Unique IDs
+            (
+                "unique: single in-order",
+                &[Some("a")],
+                &[(Some("a"), "ra")],
+                Expected::Rendered(&["ra"]),
+            ),
+            (
+                "unique: two in-order",
+                &[Some("a"), Some("b")],
+                &[(Some("a"), "ra"), (Some("b"), "rb")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "unique: two reversed",
+                &[Some("a"), Some("b")],
+                &[(Some("b"), "rb"), (Some("a"), "ra")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "unique: three shuffled",
+                &[Some("c1"), Some("c2"), Some("c3")],
+                &[(Some("c3"), "r3"), (Some("c1"), "r1"), (Some("c2"), "r2")],
+                Expected::Rendered(&["r1", "r2", "r3"]),
+            ),
+            // Repeated IDs
+            (
+                "repeated: aligned",
+                &[Some("a"), Some("b"), Some("a")],
+                &[(Some("a"), "a1"), (Some("b"), "rb"), (Some("a"), "a2")],
+                Expected::Rendered(&["a1", "rb", "a2"]),
+            ),
+            (
+                "repeated: shuffled",
+                &[Some("a"), Some("b"), Some("a")],
+                &[(Some("b"), "rb"), (Some("a"), "a1"), (Some("a"), "a2")],
+                Expected::Rendered(&["a1", "rb", "a2"]),
+            ),
+            (
+                "repeated: two groups reversed plus unique",
+                &[Some("a"), Some("a"), Some("b"), Some("b"), Some("c")],
+                &[
+                    (Some("c"), "rc"),
+                    (Some("b"), "b1"),
+                    (Some("b"), "b2"),
+                    (Some("a"), "a1"),
+                    (Some("a"), "a2"),
+                ],
+                Expected::Rendered(&["a1", "a2", "b1", "b2", "rc"]),
+            ),
+            (
+                "repeated: two groups only",
+                &[Some("a"), Some("a"), Some("b"), Some("b")],
+                &[
+                    (Some("b"), "b1"),
+                    (Some("b"), "b2"),
+                    (Some("a"), "a1"),
+                    (Some("a"), "a2"),
+                ],
+                Expected::Rendered(&["a1", "a2", "b1", "b2"]),
+            ),
+            (
+                "repeated: interleaved",
+                &[Some("a"), Some("b"), Some("a"), Some("b")],
+                &[
+                    (Some("b"), "b1"),
+                    (Some("a"), "a1"),
+                    (Some("b"), "b2"),
+                    (Some("a"), "a2"),
+                ],
+                Expected::Rendered(&["a1", "b1", "a2", "b2"]),
+            ),
+            // Empty / missing IDs
+            (
+                "empty: all result IDs absent",
+                &[Some("c1"), Some("c2")],
+                &[(None, "r1"), (None, "r2")],
+                Expected::Rendered(&["r1", "r2"]),
+            ),
+            (
+                "empty: all result IDs empty string",
+                &[Some("c1"), Some("c2")],
+                &[(Some(""), "r1"), (Some(""), "r2")],
+                Expected::Rendered(&["r1", "r2"]),
+            ),
+            (
+                "empty: all call IDs absent",
+                &[None, None],
+                &[(Some("c2"), "r2"), (Some("c1"), "r1")],
+                Expected::Rendered(&["r2", "r1"]),
+            ),
+            (
+                "empty: both sides absent",
+                &[None, None],
+                &[(None, "r1"), (None, "r2")],
+                Expected::Rendered(&["r1", "r2"]),
+            ),
+            (
+                "empty: absent call ID past matched prefix",
+                &[Some("a"), Some("b"), None],
+                &[(Some("b"), "rb"), (Some("a"), "ra")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "empty: mixed empty result ID in unique run",
+                &[Some("c1"), Some("c2")],
+                &[(Some(""), "r1"), (Some("c2"), "r2")],
+                Expected::Invalid(2),
+            ),
+            (
+                "empty: mixed empty result ID in repeated run",
+                &[Some("a"), Some("a")],
+                &[(Some(""), "r1"), (Some("a"), "r2")],
+                Expected::Invalid(2),
+            ),
+            (
+                "empty: mixed absent call ID in prefix",
+                &[Some("a"), None, Some("c")],
+                &[(Some("a"), "ra"), (Some("b"), "rb"), (Some("c"), "rc")],
+                Expected::Invalid(3),
+            ),
+            (
+                "empty: absent first call ID with later match",
+                &[None, Some("b")],
+                &[(Some("b"), "rb")],
+                Expected::Invalid(2),
+            ),
+            (
+                "empty: matching absent slot beside labeled sibling",
+                &[None, Some("b")],
+                &[(None, "r1"), (Some("b"), "r2")],
+                Expected::Invalid(2),
+            ),
+            // Unknown and contradictory IDs
+            (
+                "missing: all result IDs unknown",
+                &[Some("a"), Some("b")],
+                &[(Some("u1"), "r1"), (Some("u2"), "r2")],
+                Expected::Invalid(2),
+            ),
+            (
+                "missing: unknown ID in middle of aligned run",
+                &[Some("a"), Some("b"), Some("c")],
+                &[
+                    (Some("a"), "ra"),
+                    (Some("unknown"), "ru"),
+                    (Some("c"), "rc"),
+                ],
+                Expected::Invalid(3),
+            ),
+            (
+                "missing: unknown ID in reversed run",
+                &[Some("a"), Some("b"), Some("c")],
+                &[
+                    (Some("c"), "rc"),
+                    (Some("unknown"), "ru"),
+                    (Some("a"), "ra"),
+                ],
+                Expected::Invalid(3),
+            ),
+            (
+                "missing: mixed matched, unknown, and absent",
+                &[Some("c1"), Some("c2"), Some("c3"), Some("c4")],
+                &[
+                    (Some("c2"), "r2"),
+                    (Some("unknown"), "u1"),
+                    (Some("c1"), "r1"),
+                    (None, "u2"),
+                ],
+                Expected::Invalid(3),
+            ),
+            (
+                "contradictory: stale ID echoed on all results",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("c"), "r1"), (Some("c"), "r2"), (Some("c"), "r3")],
+                Expected::Invalid(3),
+            ),
+            (
+                "contradictory: stale ID echoed on pair",
+                &[Some("a"), Some("b")],
+                &[(Some("b"), "r1"), (Some("b"), "r2")],
+                Expected::Invalid(3),
+            ),
+            (
+                "contradictory: trailing stale ID",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("a"), "r1"), (Some("c"), "r2"), (Some("c"), "r3")],
+                Expected::Invalid(4),
+            ),
+            (
+                "contradictory: duplicate result ID in aligned prefix",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("a"), "a1"), (Some("b"), "rb"), (Some("a"), "a2")],
+                Expected::Invalid(4),
+            ),
+            (
+                "contradictory: duplicate ID beyond partial prefix",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("c"), "c1"), (Some("c"), "c2")],
+                Expected::Invalid(2),
+            ),
+            (
+                "contradictory: repeated call with unknown in aligned run",
+                &[Some("a"), Some("b"), Some("a")],
+                &[
+                    (Some("unknown"), "ru"),
+                    (Some("b"), "rb"),
+                    (Some("a"), "ra"),
+                ],
+                Expected::Invalid(2),
+            ),
+            // Partial runs and gaps
+            (
+                "partial: single result for first call",
+                &[Some("a"), Some("b")],
+                &[(Some("a"), "ra")],
+                Expected::Rendered(&["ra"]),
+            ),
+            (
+                "partial: single result for first call repeated later",
+                &[Some("a"), Some("b"), Some("a")],
+                &[(Some("a"), "ra")],
+                Expected::Rendered(&["ra"]),
+            ),
+            (
+                "partial: swapped prefix of unique calls",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("b"), "rb"), (Some("a"), "ra")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "partial: prefix of repeated calls",
+                &[
+                    Some("a"),
+                    Some("b"),
+                    Some("c"),
+                    Some("d"),
+                    Some("a"),
+                    Some("b"),
+                    Some("c"),
+                ],
+                &[
+                    (Some("d"), "rd"),
+                    (Some("b"), "rb"),
+                    (Some("c"), "rc"),
+                    (Some("a"), "ra"),
+                ],
+                Expected::Rendered(&["ra", "rb", "rc", "rd"]),
+            ),
+            (
+                "partial: interleaved prefix of repeated calls",
+                &[Some("a"), Some("b"), Some("a"), Some("b")],
+                &[(Some("b"), "rb"), (Some("a"), "ra")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "partial: single result for second call",
+                &[Some("a"), Some("b")],
+                &[(Some("b"), "rb")],
+                Expected::Invalid(2),
+            ),
+            (
+                "partial: single result for repeated non-first call",
+                &[Some("b"), Some("a"), Some("a")],
+                &[(Some("a"), "ra")],
+                Expected::Invalid(2),
+            ),
+            (
+                "partial: missing first call of three",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("c"), "rc"), (Some("b"), "rb")],
+                Expected::Invalid(2),
+            ),
+            (
+                "partial: missing first call with repeated trailing ID",
+                &[Some("a"), Some("b"), Some("c"), Some("d"), Some("d")],
+                &[
+                    (Some("d"), "d1"),
+                    (Some("b"), "rb"),
+                    (Some("c"), "rc"),
+                    (Some("d"), "d2"),
+                ],
+                Expected::Invalid(5),
+            ),
+            (
+                "partial: missing interior call with swapped prefix",
+                &[Some("a"), Some("b"), Some("c"), Some("d")],
+                &[(Some("b"), "rb"), (Some("a"), "ra"), (Some("d"), "rd")],
+                Expected::Invalid(4),
+            ),
+            (
+                "partial: repeated call ID past prefix with unknown",
+                &[Some("x"), Some("y"), Some("b"), Some("b")],
+                &[(Some("b"), "rb"), (Some("z"), "rz")],
+                Expected::Invalid(2),
+            ),
+            (
+                "partial: two results for repeated ID spanning past prefix",
+                &[Some("a"), Some("b"), Some("a")],
+                &[(Some("a"), "a1"), (Some("a"), "a2")],
+                Expected::Invalid(3),
+            ),
+            // Extra / excess results
+            (
+                "extra: more results than calls out of order",
+                &[Some("c1"), Some("c2")],
+                &[
+                    (Some("c2"), "r2"),
+                    (Some("c1"), "r1"),
+                    (Some("c3"), "extra"),
+                ],
+                Expected::NoToolCalls,
+            ),
+            (
+                "extra: more results than calls with contradictory IDs",
+                &[Some("a"), Some("b")],
+                &[(Some("b"), "r1"), (Some("b"), "r2"), (Some("b"), "r3")],
+                Expected::NoToolCalls,
+            ),
+            (
+                "extra: results with zero tool calls",
+                &[],
+                &[(Some("c1"), "r1")],
+                Expected::NoToolCalls,
+            ),
+        ];
+
+        for (name, call_ids, results, expected) in cases {
+            let calls: Vec<Value> = call_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| tool_call(id, &format!("f{}", i + 1), "{}"))
+                .collect();
+            let mut msgs = vec![
+                user(name),
+                json!({ "role": "assistant", "content": "", "tool_calls": calls }),
+            ];
+            for &(id, content) in *results {
+                msgs.push(tool_result(id, content));
+            }
+            let call_turn: Vec<&str> = call_ids.iter().map(|id| id.unwrap_or("")).collect();
+            let mut turns = vec![ToolTurn::User, ToolTurn::Calls(call_turn)];
+            for &(id, _) in *results {
+                turns.push(ToolTurn::Result(id.unwrap_or("")));
+            }
+
+            let encoded = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default());
+            let query = rendered_tool_result_order(&turns);
+            match expected {
+                Expected::Rendered(want) => {
+                    let out = encoded.unwrap_or_else(|e| panic!("{name}: unexpected error {e}"));
+                    let rendered: Vec<&str> = out
+                        .split("<result>")
+                        .skip(1)
+                        .filter_map(|part| part.split("</result>").next())
+                        .collect();
+                    assert_eq!(rendered, *want, "{name}: {out}");
+                    let order = query.clone().unwrap_or_else(|| (0..msgs.len()).collect());
+                    let queried: Vec<&str> = order[2..]
+                        .iter()
+                        .map(|&idx| text(&msgs[idx], "content"))
+                        .collect();
+                    assert_eq!(queried, *want, "{name}: order query mismatch");
+                    let moved = order.iter().enumerate().any(|(i, &p)| i != p);
+                    assert_eq!(query.is_some(), moved, "{name}: query Some/None mismatch");
+                    if moved {
+                        let mut aligned_msgs = vec![msgs[0].clone(), msgs[1].clone()];
+                        aligned_msgs.extend(order[2..].iter().map(|&idx| msgs[idx].clone()));
+                        let expected_chat = encode_messages(
+                            &aligned_msgs,
+                            ThinkingMode::Chat,
+                            &EncodeParams::default(),
+                        )
+                        .unwrap();
+                        assert_eq!(out, expected_chat, "{name}: full chat prompt mismatch");
+                        if results.len() < call_ids.len() {
+                            assert!(
+                                !out.contains("</function_results>"),
+                                "{name}: partial run must not close function_results: {out}"
+                            );
+                        }
+                        let mut with_next = msgs.clone();
+                        with_next.push(user("next"));
+                        let mut aligned_with_next = aligned_msgs;
+                        aligned_with_next.push(user("next"));
+                        let out_thinking = encode_messages(
+                            &with_next,
+                            ThinkingMode::Thinking,
+                            &EncodeParams::default(),
+                        )
+                        .unwrap();
+                        let expected_thinking = encode_messages(
+                            &aligned_with_next,
+                            ThinkingMode::Thinking,
+                            &EncodeParams::default(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            out_thinking, expected_thinking,
+                            "{name}: full thinking prompt mismatch"
+                        );
+                        if results.len() == call_ids.len() {
+                            assert!(
+                                out_thinking.contains(&format!(
+                                    "</function_results>\n\n{THINKING_END_TOKEN}"
+                                )),
+                                "{name}: reordered run before trailing user must close thinking: {out_thinking}"
+                            );
+                        }
+                    }
+                }
+                Expected::Invalid(want_idx) => {
+                    let err = encoded.expect_err(&format!("{name}: expected InvalidToolMessages"));
+                    assert!(
+                        matches!(err, DsEncodingError::InvalidToolMessages { index, .. } if index == *want_idx),
+                        "{name}: expected InvalidToolMessages at {want_idx}, got {err}"
+                    );
+                    assert_eq!(query, None, "{name}: invalid run must query as None");
+                }
+                Expected::NoToolCalls => {
+                    let err = encoded.expect_err(&format!("{name}: expected NoToolCalls"));
+                    assert!(
+                        matches!(err, DsEncodingError::NoToolCalls),
+                        "{name}: expected NoToolCalls, got {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tool_call_id_reads_nested_function_id_fallback() {
+        let msgs = [
+            user("nested ids"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "type": "function", "function": { "id": "c1", "name": "f1", "arguments": "{}" } },
+                    { "id": "", "type": "function", "function": { "id": "c2", "name": "f2", "arguments": "{}" } },
+                ]
+            }),
+            tool_result(Some("c2"), "r2"),
+            tool_result(Some("c1"), "r1"),
+        ];
+        let out = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        assert!(
+            out.contains("<result>r1</result>\n<result>r2</result>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn thinking_drop_reorders_joined_runs_and_preserves_error_indices() {
+        let split_by_developer = [
+            user("first"),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                ]
+            }),
+            tool_result(Some("b"), "rb"),
+            json!({ "role": "developer", "content": "interlude" }),
+            tool_result(Some("a"), "ra"),
+            user("next"),
+        ];
+        let out = encode_messages(
+            &split_by_developer,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>ra</result>\n<result>rb</result>"),
+            "{out}"
+        );
+
+        let split_partial_repeated = [
+            user("first"),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                    tool_call(Some("c"), "f3", "{}"),
+                    tool_call(Some("d"), "f4", "{}"),
+                    tool_call(Some("a"), "f5", "{}"),
+                    tool_call(Some("b"), "f6", "{}"),
+                    tool_call(Some("c"), "f7", "{}"),
+                ]
+            }),
+            tool_result(Some("d"), "rd"),
+            json!({ "role": "developer", "content": "interlude" }),
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("c"), "rc"),
+            tool_result(Some("a"), "ra"),
+            user("next"),
+        ];
+        let out = encode_messages(
+            &split_partial_repeated,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                "<result>ra</result>\n<result>rb</result>\n<result>rc</result>\n<result>rd</result>"
+            ),
+            "{out}"
+        );
+
+        let gap_at_offset_zero = [
+            user("first"),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                ]
+            }),
+            json!({ "role": "developer", "content": "interlude" }),
+            tool_result(Some("b"), "rb"),
+            user("next"),
+        ];
+        let err = encode_messages(
+            &gap_at_offset_zero,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 3, .. }),
+            "{err}"
+        );
+
+        let gap_at_nonzero_offset = [
+            user("first"),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                    tool_call(Some("c"), "f3", "{}"),
+                    tool_call(Some("d"), "f4", "{}"),
+                ]
+            }),
+            tool_result(Some("a"), "ra"),
+            json!({ "role": "developer", "content": "interlude" }),
+            tool_result(Some("d"), "rd"),
+            user("next"),
+        ];
+        let err = encode_messages(
+            &gap_at_nonzero_offset,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 4, .. }),
+            "{err}"
+        );
+
+        let anchor_after_dropped_developer = [
+            user("first"),
+            json!({ "role": "developer", "content": "interlude" }),
+            user("middle"),
+            tool_result(Some("a"), "ra"),
+            user("next"),
+        ];
+        let err = encode_messages(
+            &anchor_after_dropped_developer,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 3, .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn excess_out_of_order_run_rejects_without_rendering_results() {
+        std::thread::spawn(|| {
+            assert_eq!(kept_prompt_scratch_capacity(), 0);
+            let big = "r".repeat(32 * 1024);
+            let msgs = [
+                user("excess"),
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        tool_call(Some("c1"), "f1", "{}"),
+                        tool_call(Some("c2"), "f2", "{}"),
+                    ]
+                }),
+                tool_result(Some("c2"), &big),
+                tool_result(Some("c1"), &big),
+                tool_result(Some("extra"), &big),
+            ];
+            let err =
+                encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+            assert!(matches!(err, DsEncodingError::NoToolCalls), "{err}");
+            assert!(
+                kept_prompt_scratch_capacity() < 4096,
+                "excess run rendered tool results into scratch buffer: capacity={}",
+                kept_prompt_scratch_capacity()
+            );
+        })
+        .join()
+        .unwrap();
+
+        let n = 512;
+        let calls: Vec<Value> = (1..=n)
+            .map(|i| tool_call(Some(&format!("c{i}")), "f", "{}"))
+            .collect();
+        let mut msgs = vec![
+            user("large excess"),
+            json!({ "role": "assistant", "content": "", "tool_calls": calls }),
+            tool_result(Some("c2"), "r2"),
+            tool_result(Some("c1"), "r1"),
+        ];
+        for i in 3..=n {
+            msgs.push(tool_result(Some(&format!("c{i}")), "r"));
+        }
+        msgs.push(tool_result(Some("extra"), "extra"));
+        let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(matches!(err, DsEncodingError::NoToolCalls), "{err}");
+    }
+
+    #[test]
+    fn invalid_tool_run_error_wording_covers_exhausted_ids() {
+        let exhausted = [
+            user("stale echoed id"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                    tool_call(Some("c"), "f3", "{}"),
+                ]
+            }),
+            tool_result(Some("c"), "r1"),
+            tool_result(Some("c"), "r2"),
+            tool_result(Some("c"), "r3"),
+        ];
+        let err =
+            encode_messages(&exhausted, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 3, .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "matches no unanswered call among the preceding assistant's first 3 tool_calls"
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn invalid_tool_run_error_omits_oversized_id() {
+        let huge_id = "x".repeat(1024 * 1024);
+        let oversized = [
+            user("oversized id"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some(&huge_id), "f2", "{}"),
+                ]
+            }),
+            tool_result(Some(&huge_id), "rx"),
+        ];
+        let err =
+            encode_messages(&oversized, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 2, .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.len() < 256,
+            "diagnostic echoed oversized tool_call_id: len={}",
+            msg.len()
+        );
+        assert!(
+            msg.contains(
+                "matches no unanswered call among the preceding assistant's first 1 tool_calls"
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn leading_tool_message_returns_no_tool_calls() {
+        let msgs = [tool_result(Some("a"), "ra")];
+        let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(matches!(err, DsEncodingError::NoToolCalls), "{err}");
+    }
+
+    #[test]
+    fn anchor_error_names_role_without_preceding_content() {
+        let huge_content = "q".repeat(1024 * 1024);
+        let msgs = [user(&huge_content), tool_result(Some("a"), "ra")];
+        let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 1, .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.len() < 256,
+            "anchor error echoed preceding message content: len={}",
+            msg.len()
+        );
+        assert!(
+            msg.contains(
+                "tool result follows a user message, not an assistant turn with tool_calls"
+            ),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("qqqq"),
+            "anchor error contained preceding message content"
+        );
     }
 }

@@ -1,6 +1,5 @@
-//! The Step3-VL family: a global view and sliding-window crops per image,
-//! written crops first, then the view, as the serving engine's own prompt
-//! update writes them.
+//! The Step3-VL family: a global view and sliding-window crops per image, written crops first, then
+//! the view, as the serving engine's own prompt update writes them.
 
 use std::collections::HashMap;
 
@@ -21,27 +20,20 @@ use crate::{
     },
 };
 
-/// The image token: the chat template writes one per image, and it fills
-/// every feature position of the expansion (`image_token_id` in the config).
 const IMAGE_TOKEN: &str = "<im_patch>";
-/// The structural tokens around the view and around each crop.
 const IMAGE_START: &str = "<im_start>";
 const IMAGE_END: &str = "<im_end>";
 const PATCH_START: &str = "<patch_start>";
 const PATCH_END: &str = "<patch_end>";
 /// The token after every crop row but the last.
 const PATCH_NEWLINE: &str = "<patch_newline>";
-/// Images per request by default. The serving engine advertises no count
-/// for the family; eight (the count of the other global-view-and-tiles
-/// family) bounds a request's crops tensor at eight images of the per-image
-/// limit. A deployment's `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`
-/// replaces this number outright (the operator's call: 32 images are up to
-/// 3.4 GiB of float32 crops), and the engine's advertised limit caps the
+/// The serving engine advertises no image count for the family; eight bounds the request's crops
+/// tensor. A deployment's limit replaces this outright, and the engine's advertised limit caps the
 /// result.
 const MAX_IMAGES_PER_REQUEST: usize = 8;
 
-/// The Step3-VL image spec (`model_type` `step3_vl`, and `step5_vl`, which
-/// the serving engine runs through the same processor and layout).
+/// Also serves `step5_vl` and `step3p7`, which the serving engine runs through the same processor
+/// and layout.
 pub(super) struct Step3VLVisionSpec;
 
 impl Step3VLVisionSpec {
@@ -66,10 +58,6 @@ impl Step3VLVisionSpec {
         }
     }
 
-    /// One replacement per image: each crop as `<patch_start>`, its feature
-    /// tokens and `<patch_end>`, a `<patch_newline>` where the mask says the
-    /// crop ends a row that is not the last, then the view as `<im_start>`,
-    /// its feature tokens and `<im_end>`.
     fn image_replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
@@ -126,7 +114,10 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
     }
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
-        matches!(metadata.config_model_type(), Some("step3_vl" | "step5_vl"))
+        matches!(
+            metadata.config_model_type(),
+            Some("step3_vl" | "step5_vl" | "step3p7")
+        )
     }
 
     fn hooks(&self, modality: Modality) -> Option<ModalityHooks> {
@@ -163,6 +154,15 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
         }
     }
 
+    // `step3p7` takes the `step3_vl` processor in the serving engine, so it reads the same rule;
+    // `step5_vl` engines' rule at the boundary is not known.
+    fn reads_inclusive_window_selector(&self, model_config: &Value) -> bool {
+        matches!(
+            model_config.get("model_type").and_then(Value::as_str),
+            Some("step3_vl" | "step3p7")
+        )
+    }
+
     fn placeholder_token(&self, _metadata: &ModelMetadata) -> RegistryResult<String> {
         Ok(IMAGE_TOKEN.to_string())
     }
@@ -171,9 +171,6 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
         Self::image_token_id(metadata)
     }
 
-    /// Images per request: [`MAX_IMAGES_PER_REQUEST`] by default; the
-    /// deployment's `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`
-    /// replaces it, and the engine's advertised limit caps the result.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -181,17 +178,19 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
         Ok(HashMap::from([(Modality::Image, MAX_IMAGES_PER_REQUEST)]))
     }
 
-    /// The processor reads the model config's `vision_config.enable_patch`
-    /// and nothing from a preprocessor config: the family ships none and its
-    /// serving engine builds the processor from its constants.
+    /// The family ships no preprocessor config; of one, the processor reads only the gateway's
+    /// selector of the inclusive crop window boundary.
     fn vision_processor(
         &self,
         model_config: &Value,
-        _preprocessor_config: &PreProcessorConfig,
+        preprocessor_config: &PreProcessorConfig,
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image => Ok(Box::new(Step3VLProcessor::from_model_config(model_config))),
+            Modality::Image => Ok(Box::new(Step3VLProcessor::from_configs(
+                model_config,
+                preprocessor_config,
+            ))),
             _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
@@ -214,6 +213,7 @@ mod tests {
     use crate::{
         registry::{test_helpers::TestTokenizer, ModelRegistry},
         types::ImageSize,
+        vision::processors::step3_vl::INCLUSIVE_WINDOW_KEY,
     };
 
     const IMAGE_START_ID: TokenId = 128000;
@@ -250,8 +250,6 @@ mod tests {
         }
     }
 
-    /// The preprocessed shape of `counts.len()` images with the given crop
-    /// counts and newline flags, as the processor emits it.
     fn preprocessed(counts: &[i64], newlines: &[i64]) -> PreprocessedEncoderInputs {
         let mut out = PreprocessedEncoderInputs::new(
             ndarray::Array4::<f32>::zeros((counts.len(), 3, 8, 8)),
@@ -278,13 +276,12 @@ mod tests {
         out
     }
 
-    /// Both model types of the family resolve to the spec by `model_type`
-    /// alone; the id is an opaque path.
     #[test]
-    fn the_registry_resolves_both_model_types() {
+    fn the_registry_resolves_every_model_type_of_the_family() {
         let tokenizer = tokenizer();
         let registry = ModelRegistry::new();
-        for model_type in ["step3_vl", "step5_vl"] {
+        for (model_type, inclusive) in [("step3_vl", true), ("step5_vl", false), ("step3p7", true)]
+        {
             let config = config(model_type);
             let spec = registry
                 .lookup(&metadata(&tokenizer, &config))
@@ -295,13 +292,16 @@ mod tests {
                     .map(|processor| processor.model_name()),
                 Ok("step3_vl")
             );
+            assert_eq!(
+                spec.reads_inclusive_window_selector(&config),
+                inclusive,
+                "{model_type}"
+            );
         }
         let other = json!({"model_type": "step3_text"});
         assert!(!Step3VLVisionSpec.matches(&metadata(&tokenizer, &other)));
     }
 
-    /// An image without crops expands to the view alone: `<im_start>`, 169
-    /// image tokens, `<im_end>`.
     #[test]
     fn an_image_without_crops_expands_to_the_view() {
         let tokenizer = tokenizer();
@@ -318,9 +318,7 @@ mod tests {
         assert_eq!(replacements[0].placeholder_token, IMAGE_TOKEN);
     }
 
-    /// A 1920x1080 frame's eight crops in two rows: each crop between its
-    /// start and end tokens, one newline after the fourth, then the view;
-    /// 836 tokens, the engine's count for the size.
+    /// 836 tokens is the engine's count for a 1920x1080 frame.
     #[test]
     fn crops_come_first_with_a_newline_after_every_row_but_the_last() {
         let tokenizer = tokenizer();
@@ -359,8 +357,6 @@ mod tests {
         );
     }
 
-    /// A batch's replacements read each image's own crops from the flat
-    /// mask, in batch order.
     #[test]
     fn a_batch_splits_the_flat_mask_per_image() {
         let tokenizer = tokenizer();
@@ -378,9 +374,6 @@ mod tests {
         assert_eq!(lengths, vec![171, 337, 504]);
     }
 
-    /// A mask whose length is not the crop count, or a missing side tensor,
-    /// is the preprocessed batch's error, never a layout the engine did not
-    /// write.
     #[test]
     fn a_mask_that_does_not_match_the_counts_is_refused() {
         let tokenizer = tokenizer();
@@ -405,9 +398,6 @@ mod tests {
         );
     }
 
-    /// The hooks table: the view batched, the crops and their flags flat by
-    /// the crop counts, the counts and flags on the CPU, the anchor expandable
-    /// by a worker; nothing for the other modalities.
     #[test]
     fn the_hooks_table_declares_the_layouts_of_the_engines_fields() {
         let spec = Step3VLVisionSpec;
@@ -461,10 +451,52 @@ mod tests {
         ));
     }
 
-    /// The processor the spec builds and the replacements it writes agree:
-    /// the replacement of an image carries as many image tokens as the
-    /// processor counts features for it, and its length is the layout's,
-    /// crops, newlines and the structural tokens included.
+    #[test]
+    fn a_728_px_long_side_takes_the_crop_window_of_its_reading() {
+        let tokenizer = tokenizer();
+        let config = config("step3_vl");
+        let metadata = metadata(&tokenizer, &config);
+        let default = PreProcessorConfig::default();
+        let mut inclusive = PreProcessorConfig::default();
+        inclusive
+            .extra
+            .insert(INCLUSIVE_WINDOW_KEY.to_string(), true.into());
+        for (width, height, by_default, when_inclusive) in [
+            (727, 727, (0, 171), (0, 171)),
+            (728, 728, (4, 504), (0, 171)),
+            (729, 729, (4, 504), (4, 504)),
+            (727, 300, (3, 420), (3, 420)),
+            (728, 300, (2, 337), (3, 420)),
+            (300, 728, (2, 338), (3, 422)),
+            (729, 300, (2, 337), (2, 337)),
+        ] {
+            let image =
+                image::DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([9; 3])));
+            for (preprocessor_config, (crops, tokens)) in
+                [(&default, by_default), (&inclusive, when_inclusive)]
+            {
+                let processor = Step3VLVisionSpec
+                    .vision_processor(&config, preprocessor_config, Modality::Image)
+                    .unwrap();
+                let out = processor.preprocess(&[&image]).unwrap();
+                let replacements = Step3VLVisionSpec
+                    .prompt_replacements(&metadata, &out)
+                    .unwrap();
+                let num_patches = Step3VLVisionSpec::int_field(&out, NUM_PATCHES).unwrap();
+                assert_eq!(
+                    (num_patches[0], replacements[0].tokens.len()),
+                    (crops, tokens),
+                    "{width}x{height}"
+                );
+                assert_eq!(
+                    processor.calculate_num_tokens(width, height).unwrap(),
+                    crops as usize * PATCH_FEATURE_TOKENS + IMAGE_FEATURE_TOKENS,
+                    "{width}x{height}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_processors_feature_count_is_the_replacements_image_token_count() {
         let tokenizer = tokenizer();

@@ -1,0 +1,246 @@
+//! Engine upkeep, registry events and load publications share one task, so a stage that blocks on a
+//! report delays all three.
+
+use std::{
+    fmt,
+    future::pending,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use arc_swap::{ArcSwapOption, Guard};
+use parking_lot::Mutex;
+use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
+use tokio::time::{self, MissedTickBehavior};
+
+use super::{
+    membership::{self, Follow},
+    InProcess, Loaded,
+};
+use crate::{
+    engine::{
+        decision_engine::{DecisionEngine, RequestMaker},
+        framework::release,
+    },
+    load::SignalCells,
+    stages::Lifecycle,
+};
+
+const UPKEEP: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub(super) struct Loads {
+    feed: Mutex<(u64, Option<LoadReceiver>)>,
+    newest: ArcSwapOption<LoadSnapshot>,
+    has_loads: AtomicBool,
+}
+
+impl fmt::Debug for Loads {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Loads")
+            .field("hand_overs", &self.feed.lock().0)
+            .field("at_hand", &self.newest.load().is_some())
+            .finish()
+    }
+}
+
+impl Loads {
+    #[inline]
+    pub(super) fn newest(&self) -> Guard<Option<Arc<LoadSnapshot>>> {
+        self.newest.load()
+    }
+
+    #[inline]
+    pub(super) fn newest_if(&self, reads: bool) -> Option<Guard<Option<Arc<LoadSnapshot>>>> {
+        (reads && self.has_loads.load(Ordering::Acquire)).then(|| self.newest.load())
+    }
+
+    /// Owned, so the task holds no guard while stages hear it.
+    fn kept(&self) -> Option<Arc<LoadSnapshot>> {
+        self.newest.load_full()
+    }
+
+    fn hand_over(&self, loads: LoadReceiver) {
+        let mut feed = self.feed.lock();
+        *feed = (feed.0 + 1, Some(loads));
+    }
+
+    pub(super) fn handed_again(&self) {
+        self.feed.lock().0 += 1;
+    }
+
+    fn handed_past(&self, taken: u64) -> Option<(u64, Option<LoadReceiver>)> {
+        let feed = self.feed.lock();
+        (feed.0 != taken).then(|| feed.clone())
+    }
+
+    /// Finish `tell` before exposing the snapshot through `newest`.
+    fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&Arc<LoadSnapshot>)) {
+        if let Some(feed) = feed {
+            let newest = Arc::clone(&feed.borrow_and_update());
+            tell(&newest);
+            self.has_loads.store(true, Ordering::Release);
+            self.newest.store(Some(newest));
+        }
+    }
+}
+
+pub(super) enum LoadsRead<'a> {
+    Given(&'a Arc<LoadSnapshot>),
+    Kept(Option<Guard<Option<Arc<LoadSnapshot>>>>),
+}
+
+impl LoadsRead<'_> {
+    #[inline]
+    pub(super) fn snapshot(&self) -> Option<&Arc<LoadSnapshot>> {
+        match self {
+            Self::Given(given) => Some(given),
+            Self::Kept(kept) => kept.as_ref().and_then(|newest| newest.as_ref()),
+        }
+    }
+}
+
+async fn published(feed: Option<&mut LoadReceiver>) -> bool {
+    match feed {
+        Some(feed) => feed.changed().await.is_ok(),
+        None => pending().await,
+    }
+}
+
+impl InProcess {
+    /// Pass the load monitor's subscription at startup and whenever the host replaces the monitor;
+    /// the latest handover wins.
+    pub fn set_loads(&self, loads: LoadReceiver) {
+        self.loads.hand_over(loads);
+    }
+
+    /// Spawn once on a runtime with timers enabled; the first poll runs upkeep and takes any
+    /// registry and load channel supplied before spawn.
+    pub async fn run(&self) {
+        self.run_with(|now| self.sweep(now)).await;
+    }
+
+    /// Counts caught panics in [`Self::run`] and in a host's own upkeep and admission
+    /// load reads when it runs no engine task.
+    ///
+    /// - An incomplete sweep can leave expired session keys while requests still get answers.
+    /// - If host code panics on a registry event or read, the next upkeep retries a full read.
+    ///   A missed join is lost until one succeeds. A worker that always triggers a host panic
+    ///   defeats every full read. Removal needs no host lookup and is still reported.
+    /// - A stage that panics on a load report keeps what it wrote before the panic.
+    ///   If conversion panics, no stage hears that report. The report counts as told to
+    ///   the affected stage or, for conversion, to all stages.
+    /// - After a fill panic the task continues with the next list. An unfilled list falls
+    ///   back to first use, including lists a panic prevented the program from supplying.
+    #[must_use]
+    pub fn upkeep_faults(&self) -> u64 {
+        self.held.upkeep.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn held<R>(&self, step: impl FnOnce() -> R) -> Option<R> {
+        match catch_unwind(AssertUnwindSafe(step)) {
+            Ok(done) => Some(done),
+            Err(payload) => {
+                release(payload);
+                self.held.upkeep.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn upkeep(&self, now: Instant) {
+        let _swept = self.held(|| self.sweep(now));
+    }
+
+    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
+        let _restated = self.held(|| self.admitted_loads(loads, now));
+    }
+
+    async fn run_with(&self, upkeep: impl Fn(Instant)) {
+        // Run the first step directly. Even an immediately due tick can wait on the timer
+        // and let a host decide first after yielding once.
+        let mut tick = time::interval_at(time::Instant::now() + UPKEEP, UPKEEP);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let (mut taken, mut feed) = (0, None);
+        let mut members = None;
+        let mut told = SignalCells::default();
+        self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
+                }
+                went_on = published(feed.as_mut()) => {
+                    if went_on {
+                        self.keep_loads(&mut members, &mut told, feed.as_mut());
+                    } else {
+                        feed = None;
+                    }
+                }
+                word = membership::next(members.as_mut()) => self.heard(members.as_mut(), word),
+            }
+        }
+    }
+
+    fn keep_loads(
+        &self,
+        members: &mut Option<Follow>,
+        told: &mut SignalCells,
+        feed: Option<&mut LoadReceiver>,
+    ) {
+        let uses = self.uses_loads();
+        let tell = |newest: &_| {
+            if uses {
+                self.tell_loads(members, told, newest);
+            }
+        };
+        self.loads.keep(feed, tell);
+    }
+
+    fn uses_loads(&self) -> bool {
+        let document = self.document.load();
+        document.reads_loads || document.spec.engine().keeps_loads()
+    }
+
+    /// Read the handover before following the registry, but deliver reports afterward; `apply`
+    /// schedules a full read before renewing the handover.
+    fn step(
+        &self,
+        upkeep: &impl Fn(Instant),
+        members: &mut Option<Follow>,
+        told: &mut SignalCells,
+        taken: &mut u64,
+        feed: &mut Option<LoadReceiver>,
+    ) {
+        let now = time::Instant::now().into_std();
+        let _swept = self.held(|| upkeep(now));
+        let handed = self.loads.handed_past(*taken);
+        let again = self.follow_registry(members);
+        if let Some(handed) = handed {
+            (*taken, *feed) = handed;
+            self.keep_loads(members, told, feed.as_mut());
+        } else if again && self.uses_loads() {
+            if let Some(newest) = self.loads.kept() {
+                self.tell_loads(members, told, &newest);
+            }
+        }
+    }
+}
+
+impl Loaded<'_, '_> {
+    #[inline]
+    pub(super) fn loads_read<'a>(self, maker: &'a impl RequestMaker) -> LoadsRead<'a> {
+        match maker.loads() {
+            Some(given) => LoadsRead::Given(given),
+            None => LoadsRead::Kept(self.document.reads_loads.then(|| self.loads.newest())),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/task/tests.rs"]
+pub(super) mod tests;

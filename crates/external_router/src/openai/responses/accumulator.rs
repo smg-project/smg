@@ -1,6 +1,4 @@
-//! Streaming response accumulator for persisting responses.
-
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use openai_protocol::event_types::{OutputItemEvent, ResponseEvent};
 use serde_json::Value;
@@ -8,17 +6,14 @@ use tracing::warn;
 
 use super::common::{extract_output_index, get_event_type, parse_sse_block};
 
-/// Helper that parses SSE frames from the OpenAI responses stream and
-/// accumulates enough information to persist the final response locally.
 pub(crate) struct StreamingResponseAccumulator {
-    /// The initial `response.created` payload (if emitted).
     initial_response: Option<Value>,
-    /// The final `response.completed` payload (if emitted).
     completed_response: Option<Value>,
-    /// Collected output items keyed by the upstream output index, used when
-    /// a final response payload is absent and we need to synthesize one.
     output_items: Vec<(usize, Value)>,
-    /// Captured error payload (if the upstream stream fails midway).
+    taken_item_ids: HashSet<String>,
+    taken_calls_without_id: Vec<(String, String)>,
+    taken_items_by_place: Vec<(Option<String>, usize)>,
+    unfinished_outcome: serde_json::Map<String, Value>,
     encountered_error: Option<Value>,
 }
 
@@ -28,11 +23,14 @@ impl StreamingResponseAccumulator {
             initial_response: None,
             completed_response: None,
             output_items: Vec::new(),
+            taken_item_ids: HashSet::new(),
+            taken_calls_without_id: Vec::new(),
+            taken_items_by_place: Vec::new(),
+            unfinished_outcome: serde_json::Map::new(),
             encountered_error: None,
         }
     }
 
-    /// Feed the accumulator with the next SSE chunk.
     pub fn ingest_block(&mut self, block: &str) {
         if block.trim().is_empty() {
             return;
@@ -40,8 +38,6 @@ impl StreamingResponseAccumulator {
         self.process_block(block);
     }
 
-    /// Feed the accumulator one event already split into its name and data
-    /// payload; the payload is parsed here.
     pub fn ingest_event(&mut self, event_name: Option<&str>, data: &str) {
         if data.trim().is_empty() {
             return;
@@ -52,19 +48,103 @@ impl StreamingResponseAccumulator {
         }
     }
 
-    /// Feed the accumulator one event whose data payload the caller has
-    /// parsed already, so a relayed event is parsed once.
+    /// Record an event whose data the relay has already parsed.
     pub fn ingest_parsed(&mut self, event_name: Option<&str>, parsed: &Value) {
         self.record_event(event_name, Cow::Borrowed(parsed));
     }
 
-    /// Consume the accumulator and produce the best-effort final response value.
+    /// The final response: the upstream's completed one, else one built from the events seen;
+    /// `None` when no response was created.
     pub fn into_final_response(mut self) -> Option<Value> {
-        if self.completed_response.is_some() {
-            return self.completed_response;
+        if let Some(mut response) = self.completed_response.take() {
+            if !self.taken_item_ids.is_empty()
+                || !self.taken_calls_without_id.is_empty()
+                || !self.taken_items_by_place.is_empty()
+            {
+                if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
+                    let mut place = 0;
+                    output.retain(|item| {
+                        let taken = self.is_taken(item, place);
+                        place += 1;
+                        !taken
+                    });
+                }
+            }
+            return Some(response);
         }
 
         self.build_fallback_response()
+    }
+
+    /// Match the keys recorded by [`Self::take_output_item`] in the same order.
+    fn is_taken(&self, item: &Value, place: usize) -> bool {
+        let text = |key: &str| item.get(key).and_then(Value::as_str);
+        match text("id") {
+            Some(id) => self.taken_item_ids.contains(id),
+            None => match text("type").zip(text("call_id")) {
+                Some((item_type, call_id)) => {
+                    self.taken_calls_without_id
+                        .iter()
+                        .any(|(taken_type, taken_call)| {
+                            taken_type == item_type && taken_call == call_id
+                        })
+                }
+                None => self
+                    .taken_items_by_place
+                    .iter()
+                    .any(|(taken_type, taken_at)| {
+                        *taken_at == place && taken_type.as_deref() == text("type")
+                    }),
+            },
+        }
+    }
+
+    /// A supplied status overrides the `completed` default.
+    pub fn keep_unfinished_outcome(&mut self, event: &Value) {
+        let Some(response) = event.get("response") else {
+            return;
+        };
+        for key in ["status", "incomplete_details", "error"] {
+            if let Some(value) = response.get(key) {
+                self.unfinished_outcome
+                    .insert(key.to_string(), value.clone());
+            }
+        }
+    }
+
+    /// Drop the kept unfinished outcome, so a response built from the events reads `completed`.
+    pub fn without_unfinished_outcome(mut self) -> Self {
+        self.unfinished_outcome.clear();
+        self
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.completed_response.is_some()
+    }
+
+    /// A taken item is left out of the final response, matched by `id`, else type and `call_id`
+    /// (function calls may lack an `id`), else type and position: the upstream output index must
+    /// agree with the final list position.
+    pub fn take_output_item(&mut self, index: usize) -> Option<Value> {
+        let mut taken = None;
+        self.output_items.retain_mut(|(closed_at, item)| {
+            if *closed_at != index {
+                return true;
+            }
+            let text = |key: &str| item.get(key).and_then(Value::as_str);
+            if let Some(id) = text("id") {
+                self.taken_item_ids.insert(id.to_string());
+            } else if let Some((item_type, call_id)) = text("type").zip(text("call_id")) {
+                self.taken_calls_without_id
+                    .push((item_type.to_string(), call_id.to_string()));
+            } else {
+                self.taken_items_by_place
+                    .push((text("type").map(str::to_string), index));
+            }
+            taken = Some(item.take());
+            false
+        });
+        taken
     }
 
     pub fn encountered_error(&self) -> Option<&Value> {
@@ -88,9 +168,6 @@ impl StreamingResponseAccumulator {
         self.ingest_event(event_name, &data);
     }
 
-    /// Record what the final response needs from one parsed event; the
-    /// error event's payload is kept whole, so a borrowed one is copied there
-    /// and nowhere else.
     fn record_event(&mut self, event_name: Option<&str>, parsed: Cow<'_, Value>) {
         match get_event_type(event_name, &parsed) {
             ResponseEvent::CREATED if self.initial_response.is_none() => {
@@ -122,6 +199,7 @@ impl StreamingResponseAccumulator {
 
         if let Some(obj) = response.as_object_mut() {
             obj.insert("status".to_string(), Value::String("completed".to_string()));
+            obj.append(&mut self.unfinished_outcome);
 
             self.output_items.sort_by_key(|(index, _)| *index);
             let outputs: Vec<Value> = std::mem::take(&mut self.output_items)

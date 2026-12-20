@@ -1,0 +1,57 @@
+shows: A rule's second header pins a request that carries it alone, and a request carrying both headers follows the pin of the first.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # One in flight on `a`: key `q` of `x-a` goes to `b`.
+  - send:
+      as: held-a
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: q
+      headers: { x-a: q }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Two in flight on `b`: key `p` of `x-b` goes to `a`.
+  - send:
+      as: held-b
+      count: 2
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: p
+      headers: { x-b: p }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Three in flight on `a`: the scorer alone would pick `b`.
+  - send:
+      as: held-a-more
+      count: 2
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # `x-b` alone: the pin of `p`.
+  - send:
+      as: p-again
+      count: 2
+      headers: { x-b: p }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Both: `x-a` is read first, so the pin of `q`.
+  - send:
+      as: both
+      count: 2
+      headers: { x-a: q, x-b: p }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: q, status: 200, worker: { b: 1 } }
+  - answers: { of: p, status: 200, worker: { a: 1 } }
+  - answers: { of: p-again, status: 200, worker: { a: 2 } }
+  - answers: { of: both, status: 200, worker: { b: 2 } }

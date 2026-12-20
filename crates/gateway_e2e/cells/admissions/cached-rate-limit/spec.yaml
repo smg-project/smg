@@ -1,0 +1,17 @@
+# One budget of 120 cached input tokens a minute for the whole admission,
+# enforced. The profile reads no cache, so no request is charged a cached
+# part at its decision.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  cached:
+    rate_limits:
+      - by: admission
+        cached_tokens_per_minute: 120
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: cached

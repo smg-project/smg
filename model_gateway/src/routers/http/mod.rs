@@ -1,5 +1,3 @@
-//! HTTP router implementations
-
 pub mod pd_router;
 pub mod pd_types;
 pub(crate) mod request_body;
@@ -9,7 +7,9 @@ pub(crate) mod stream_failure;
 pub(crate) mod stream_relay;
 pub(crate) mod tenant_rate_limit;
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/http/test_support.rs"]
 pub(crate) mod test_support;
+pub(crate) mod usage;
 
 use axum::response::Response;
 use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
@@ -19,12 +19,13 @@ use crate::routers::error;
 
 /// The chat request as the upstream reads it. Both HTTP routers forward the
 /// typed request to a server that renders the prompt itself (the external
-/// OpenAI-compatible router does the same in its chat path), so the vendor
-/// profile's reading of a field the gateway's own renderer reads differently
-/// (a DeepSeek V4.1 `medium` effort: the template's level here, the vendor's
-/// `high` there) is applied once, where the request is committed to an HTTP
-/// upstream. The profile is the one request validation selected, from the
-/// model the client asked for.
+/// OpenAI-compatible router does the same in its chat path), so a field the
+/// vendor's API reads through an alias (DeepSeek's `minimal`, `medium`,
+/// `xhigh` and `ultra` efforts) goes out as the level it reads, because an
+/// upstream that renders with the model's own encoder knows only the levels;
+/// a chat-template kwarg goes out as sent. This is applied once, where the
+/// request is committed to an HTTP upstream. The profile is the one request
+/// validation selected, from the model the client asked for.
 pub(crate) fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
     ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
     body
@@ -46,12 +47,8 @@ pub(crate) fn set_request_model(json: &mut Value, canonical_model_id: &str) {
     }
 }
 
-/// The relay routers' answer to `max_tokens: 0`. The relay forwards a Messages
-/// request to the worker as sent and renders no prompt, so it cannot give the
-/// shape the public API's answer (an empty message carrying the prompt's token
-/// count, which the gateway gives where it renders the prompt itself); it
-/// keeps the 400 the request validation gave before, naming the field, rather
-/// than handing the engine a request that generates nothing.
+/// The relay forwards the request as sent and renders no prompt, so it cannot give the public API's
+/// answer to `max_tokens: 0`.
 pub(crate) fn refuse_max_tokens_zero(max_tokens: u32) -> Option<Response> {
     (max_tokens == 0).then(|| {
         error::bad_request(
@@ -64,22 +61,5 @@ pub(crate) fn refuse_max_tokens_zero(max_tokens: u32) -> Option<Response> {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn set_request_model_replaces_an_existing_model_field() {
-        let mut body = json!({"model": "GLM-5.2-Coding", "stream": false});
-        set_request_model(&mut body, "GLM-5.2");
-        assert_eq!(body, json!({"model": "GLM-5.2", "stream": false}));
-    }
-
-    #[test]
-    fn set_request_model_leaves_a_body_without_the_field_untouched() {
-        let mut body = json!({"text": "Hello"});
-        set_request_model(&mut body, "GLM-5.2");
-        assert_eq!(body, json!({"text": "Hello"}));
-    }
-}
+#[path = "../../../tests/unit/routers/http/tests.rs"]
+mod tests;

@@ -1,0 +1,42 @@
+shows: Under a bare consistent-hash scorer over three gRPC workers each of eight routing keys sends its overlapping first request and repeat to one worker.
+
+workers:
+  # Each answer takes 300 ms, so a key's two requests overlap: a picker
+  # that counts requests in flight would split them.
+  - name: a
+    wire: grpc
+    args: [--gen-ms, "300"]
+  - name: b
+    wire: grpc
+    args: [--gen-ms, "300"]
+  - name: c
+    wire: grpc
+    args: [--gen-ms, "300"]
+
+script:
+  - send: { as: key-0, count: 2, at_once: true, headers: { x-conv: key-0 } }
+  - send: { as: key-1, count: 2, at_once: true, headers: { x-conv: key-1 } }
+  - send: { as: key-2, count: 2, at_once: true, headers: { x-conv: key-2 } }
+  - send: { as: key-3, count: 2, at_once: true, headers: { x-conv: key-3 } }
+  - send: { as: key-4, count: 2, at_once: true, headers: { x-conv: key-4 } }
+  - send: { as: key-5, count: 2, at_once: true, headers: { x-conv: key-5 } }
+  - send: { as: key-6, count: 2, at_once: true, headers: { x-conv: key-6 } }
+  - send: { as: key-7, count: 2, at_once: true, headers: { x-conv: key-7 } }
+
+expect:
+  - answers: { of: key-0, status: 200, one_worker: true }
+  - answers: { of: key-1, status: 200, one_worker: true }
+  - answers: { of: key-2, status: 200, one_worker: true }
+  - answers: { of: key-3, status: 200, one_worker: true }
+  - answers: { of: key-4, status: 200, one_worker: true }
+  - answers: { of: key-5, status: 200, one_worker: true }
+  - answers: { of: key-6, status: 200, one_worker: true }
+  - answers: { of: key-7, status: 200, one_worker: true }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: ring }
+      is: 16
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 16

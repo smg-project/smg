@@ -1,21 +1,21 @@
 //! Streaming infrastructure for /v1/responses endpoint
 
-use std::sync::Arc;
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use axum::{body::Body, http::StatusCode, response::Response};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use futures::Stream;
 use http::header::{HeaderValue, CONTENT_TYPE};
 use openai_protocol::{
     chat::ChatCompletionStreamResponse,
-    common::Usage,
     event_types::{
         ContentPartEvent, FunctionCallEvent, McpEvent, OutputItemEvent, OutputTextEvent,
         ResponseEvent,
     },
     responses::{
-        IncludeField, ResponseOutputItem, ResponseStatus, ResponseUsage, ResponsesRequest,
-        ResponsesResponse, ResponsesUsage,
+        IncludeField, IncompleteDetails, ResponseOutputItem, ResponseReasoningParam,
+        ResponseStatus, ResponseTool, ResponseUsage, ResponsesRequest, ResponsesResponse,
+        ResponsesToolChoice, ResponsesUsage, Truncation,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -36,16 +36,14 @@ use crate::{
     routers::{
         common::{
             openai_bridge::{self, descriptor, ResponseFormat},
+            placement::IssuedHeader,
             sse::{SseEncodeError, SseEncoder, SseReceiver, SseSender},
         },
         error,
-        grpc::{context::LoadGuards, harmony::responses::ToolResult, regular::symphony},
+        grpc::context::LoadGuards,
     },
 };
 
-/// Item-id-prefix discriminator for non-format kinds. Format-driven items
-/// derive their prefix from `descriptor(format).id_prefix` instead — keeping
-/// the wire-shape mapping in one place.
 pub(crate) enum OutputItemKind {
     Message,
     McpListTools,
@@ -65,23 +63,19 @@ impl OutputItemKind {
         }
     }
 
-    /// A fresh id for an output item of this kind: the kind's prefix and a
-    /// unique suffix, the one shape an item id has on every path, streamed or
-    /// not. An item's id is its own; a function call's `call_id` is another
-    /// string, the one the client echoes in its `function_call_output`.
+    /// A function call's `call_id` is another string than its item id, the one the client echoes in
+    /// its `function_call_output`.
     pub(crate) fn new_id(&self) -> String {
         ResponseStreamEventEmitter::generate_item_id(self.id_prefix())
     }
 }
 
-/// Status of an output item
 #[derive(Debug, Clone, PartialEq)]
 enum ItemStatus {
     InProgress,
     Completed,
 }
 
-/// State tracking for a single output item
 #[derive(Debug, Clone)]
 struct OutputItemState {
     output_index: usize,
@@ -89,30 +83,18 @@ struct OutputItemState {
     item_data: Option<serde_json::Value>,
 }
 
-/// Streaming state for one in-flight chat tool-call being translated into a
-/// Responses `function_call` output item.
 struct ToolCallStreamItem {
-    /// `delta.tool_calls[].index` from the chat stream.
     chat_index: u32,
     output_index: usize,
     item_id: String,
     call_id: String,
     name: String,
-    /// Whether `name` is one of the request's custom tools; decided when the
-    /// name arrives, so no later delta builds the request's custom-tool set.
     custom: bool,
     arguments: String,
     added_emitted: bool,
 }
 
-/// The bounded `reason` label for the stream-failure counter.
-///
-/// The gateway emits three error codes on this path: `stream_error` when the
-/// backend stream could not be read, the request timeout's code when the
-/// timeout cut it, counted as the stream error it is, and `server_error`
-/// when the engine reported a failed generation (also the case when the
-/// finish reason alone says so and no error object was built). Anything else
-/// counts as `other` so a client-visible code can never widen the label set.
+/// Any unrecognized code counts as `other`, so a client-visible code never widens the label set.
 fn failure_reason(error: Option<&serde_json::Value>) -> &'static str {
     match error.and_then(|e| e.get("code")).and_then(|c| c.as_str()) {
         Some("stream_error" | REQUEST_TIMEOUT_CODE) => "stream_error",
@@ -122,15 +104,8 @@ fn failure_reason(error: Option<&serde_json::Value>) -> &'static str {
     }
 }
 
-/// The text delta of one token, `response.output_text.delta` or
-/// `response.reasoning_text.delta` by `kind`, serialized straight into its
-/// frame: the fields in the event's order (the bytes the `json!` map wrote
-/// under `preserve_order`), the item id and the delta borrowed rather than
-/// copied into a map per token.
-#[derive(Serialize)]
 struct TextDelta<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
+    head: &'static [u8],
     sequence_number: u64,
     output_index: usize,
     item_id: &'a str,
@@ -138,9 +113,34 @@ struct TextDelta<'a> {
     delta: &'a str,
 }
 
-/// One fragment of a call's arguments, `response.function_call_arguments.delta`
-/// or `response.mcp_call_arguments.delta` by `kind`, written as [`TextDelta`]
-/// is.
+const OUTPUT_TEXT_DELTA_HEAD: &[u8] = b"event: response.output_text.delta\n\
+    data: {\"type\":\"response.output_text.delta\",\"sequence_number\":";
+const REASONING_TEXT_DELTA_HEAD: &[u8] = b"event: response.reasoning_text.delta\n\
+    data: {\"type\":\"response.reasoning_text.delta\",\"sequence_number\":";
+
+const TEXT_DELTA_ROOM: usize = 224;
+const TEXT_DELTA_BLOCK: usize = 4096;
+
+impl TextDelta<'_> {
+    /// The bytes equal those of [`SseEncoder::encode_event`], pinned by
+    /// `tests::text_delta_frames_write_the_bytes_of_the_serialized_event`.
+    fn write(&self, frame: &mut BytesMut) -> Result<(), serde_json::Error> {
+        frame.reserve(TEXT_DELTA_ROOM + self.item_id.len() + self.delta.len());
+        frame.extend_from_slice(self.head);
+        serde_json::to_writer((&mut *frame).writer(), &self.sequence_number)?;
+        frame.extend_from_slice(b",\"output_index\":");
+        serde_json::to_writer((&mut *frame).writer(), &self.output_index)?;
+        frame.extend_from_slice(b",\"item_id\":");
+        serde_json::to_writer((&mut *frame).writer(), self.item_id)?;
+        frame.extend_from_slice(b",\"content_index\":");
+        serde_json::to_writer((&mut *frame).writer(), &self.content_index)?;
+        frame.extend_from_slice(b",\"delta\":");
+        serde_json::to_writer((&mut *frame).writer(), self.delta)?;
+        frame.extend_from_slice(b"}\n\n");
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 struct ArgumentsDelta<'a> {
     #[serde(rename = "type")]
@@ -151,12 +151,8 @@ struct ArgumentsDelta<'a> {
     delta: &'a str,
 }
 
-const REASONING_TEXT_DELTA: &str = "response.reasoning_text.delta";
+const RETAIN_OUTPUT_ITEM: bool = true;
 
-/// The `response.output_item.added` and `response.output_item.done` events:
-/// the item an output index opens or closes with, borrowed into the frame
-/// rather than copied into an event map first; the fields in the events'
-/// order.
 #[derive(Serialize)]
 struct OutputItemFrame<'a> {
     #[serde(rename = "type")]
@@ -166,8 +162,6 @@ struct OutputItemFrame<'a> {
     item: &'a serde_json::Value,
 }
 
-/// The `response.created` event: the response object as the stream opens,
-/// the fields in the event's order, the strings borrowed from the emitter.
 #[derive(Serialize)]
 struct ResponseCreated<'a> {
     #[serde(rename = "type")]
@@ -184,11 +178,9 @@ struct CreatedResponse<'a> {
     status: &'static str,
     background: bool,
     model: &'a str,
-    /// No output items yet: `[]`.
     output: [(); 0],
 }
 
-/// The `response.in_progress` event.
 #[derive(Serialize)]
 struct ResponseInProgress<'a> {
     #[serde(rename = "type")]
@@ -204,9 +196,60 @@ struct InProgressResponse<'a> {
     status: &'static str,
 }
 
-/// A content part's `added` and `done` events: the part's text is empty when
-/// the part is added and the whole accumulated text when it is done, borrowed
-/// rather than copied into a map.
+#[derive(Serialize)]
+struct ResponseTerminal<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
+    response: TerminalResponse<'a>,
+}
+
+#[derive(Serialize)]
+struct TerminalResponse<'a> {
+    id: &'a str,
+    object: &'static str,
+    created_at: u64,
+    status: ResponseStatus,
+    background: bool,
+    model: &'a str,
+    output: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Cow<'a, serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incomplete_details: Option<IncompleteDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<serde_json::Value>,
+    #[serde(flatten)]
+    request: Option<RequestEcho<'a>>,
+}
+
+#[derive(Serialize)]
+struct RequestEcho<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tool_calls: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<&'a ResponseReasoningParam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncation: Option<Truncation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<&'a str>,
+    parallel_tool_calls: bool,
+    store: bool,
+    tools: &'a [ResponseTool],
+    metadata: Cow<'a, HashMap<String, serde_json::Value>>,
+    tool_choice: Cow<'a, ResponsesToolChoice>,
+}
+
 #[derive(Serialize)]
 struct ContentPartFrame<'a> {
     #[serde(rename = "type")]
@@ -225,7 +268,6 @@ struct OutputTextPart<'a> {
     text: &'a str,
 }
 
-/// The `response.output_text.done` event: the whole text of the part, borrowed.
 #[derive(Serialize)]
 struct OutputTextDone<'a> {
     #[serde(rename = "type")]
@@ -237,31 +279,7 @@ struct OutputTextDone<'a> {
     text: &'a str,
 }
 
-/// OpenAI-compatible event emitter for /v1/responses streaming
-///
-/// Manages state and sequence numbers to emit proper event types:
-/// - response.created
-/// - response.in_progress
-/// - response.output_item.added
-/// - response.output_item.done
-/// - response.completed
-/// - response.incomplete
-/// - response.content_part.added
-/// - response.content_part.done
-/// - response.output_text.delta
-/// - response.output_text.done
-/// - response.mcp_list_tools.in_progress
-/// - response.mcp_list_tools.completed
-/// - response.mcp_call.in_progress
-/// - response.mcp_call_arguments.delta
-/// - response.mcp_call_arguments.done
-/// - response.mcp_call.completed
-/// - response.mcp_call.failed
-/// - response.web_search_call.in_progress
-/// - response.web_search_call.searching
-/// - response.web_search_call.completed
-/// - response.function_call_arguments.delta
-/// - response.function_call_arguments.done
+/// OpenAI-compatible event emitter for /v1/responses streaming.
 pub(crate) struct ResponseStreamEventEmitter {
     sequence_number: u64,
     pub response_id: String,
@@ -270,49 +288,35 @@ pub(crate) struct ResponseStreamEventEmitter {
     accumulated_text: String,
     has_emitted_output_item_added: bool,
     has_emitted_content_part_added: bool,
-    // Output item tracking
     output_items: Vec<OutputItemState>,
     next_output_index: usize,
     current_message_output_index: Option<usize>,
     current_item_id: Option<String>,
-    original_request: Option<ResponsesRequest>,
+    original_request: Option<Arc<ResponsesRequest>>,
+    effective_tools: Option<Vec<ResponseTool>>,
     tool_call_items: Vec<ToolCallStreamItem>,
-    /// In-flight reasoning item: opened on the first reasoning delta, closed
-    /// before the first message/tool item or on finish.
+    /// The highest chat index in `tool_call_items`, `None` while it is empty; set where an entry
+    /// is pushed, cleared where the list is taken whole.
+    tool_call_index_high: Option<u32>,
     reasoning_item: Option<ReasoningStreamItem>,
-    /// Chat `finish_reason` of the final chunk, e.g. `"length"` for a
-    /// `max_output_tokens` truncation. Drives the terminal event's status.
     finish_reason: Option<String>,
-    /// Whether a closed call was cut: its function-shaped arguments read
-    /// `incomplete` under the finish reason, before a custom tool's call became
-    /// its `custom_tool_call` item, which carries no status. Recorded by the
-    /// one read of a call's status (`function_call_status`), whichever stream
-    /// closes the call; the terminal event and the stored object read it.
     cut_call: bool,
-    /// The response runs in the background: `response.created` reports it
-    /// `queued`, `response.queued` follows, and the objects echo the flag.
     background: bool,
-    /// The error of the last `error` event sent, for the runner of a
-    /// background stream that ends without a terminal object.
-    last_error: Option<serde_json::Value>,
-    /// Frames every event of the stream through one reusable buffer.
     encoder: SseEncoder,
-    /// The client is gone: nothing more is sent, and nothing counts as
-    /// delivered; the items still open close into the final object without
-    /// their events, so the record of a stored response keeps them.
+    delta_frames: BytesMut,
+    /// The client is gone: nothing more is sent or counted as delivered, but the open items
+    /// still close into the final object, without their events, so a stored response keeps them.
     abandoned: bool,
 }
 
-/// Streaming state for the reasoning output item of the current turn.
 struct ReasoningStreamItem {
     output_index: usize,
     item_id: String,
     text: String,
 }
 
-/// The kind of a serde error the stored object's typed read met, for its log
-/// line: serde's invalid-type and unknown-variant texts quote the offending
-/// value, which may be model output, so the text itself is never logged.
+/// Serde's invalid-type and unknown-variant texts quote the offending value, which may be model
+/// output, so the text itself is never logged.
 fn serde_error_kind(error: &serde_json::Error) -> &'static str {
     let text = error.to_string();
     if text.starts_with("missing field") {
@@ -339,10 +343,8 @@ pub struct ToolCallParts<'a> {
     pub arguments: Option<&'a str>,
 }
 
-/// What the Responses events read of one chat chunk: its first choice's
-/// delta texts, its tool-call deltas in order and its finish reason. The
-/// owned chunk answers from its fields; a reader that borrows the chunk from
-/// its frame answers from the frame's text, with no copy of it.
+/// What the Responses events read of one chat chunk: its first choice's delta texts, its tool-call
+/// deltas in order and its finish reason.
 pub trait ChatChunkParts {
     fn reasoning(&self) -> Option<&str>;
     fn content(&self) -> Option<&str>;
@@ -377,11 +379,6 @@ impl ChatChunkParts for ChatCompletionStreamResponse {
 }
 
 impl ResponseStreamEventEmitter {
-    /// The model label the response's events carry.
-    pub(crate) fn model(&self) -> &str {
-        &self.model
-    }
-
     pub fn new(response_id: String, model: String, created_at: u64) -> Self {
         Self {
             sequence_number: 0,
@@ -396,82 +393,47 @@ impl ResponseStreamEventEmitter {
             current_message_output_index: None,
             current_item_id: None,
             original_request: None,
+            effective_tools: None,
             tool_call_items: Vec::new(),
+            tool_call_index_high: None,
             reasoning_item: None,
             finish_reason: None,
             cut_call: false,
             background: false,
-            last_error: None,
             encoder: SseEncoder::new(),
+            delta_frames: BytesMut::with_capacity(TEXT_DELTA_BLOCK),
             abandoned: false,
         }
     }
 
-    /// Set the original request for including all fields in response.completed
-    pub fn set_original_request(&mut self, request: ResponsesRequest) {
+    /// Set the original request for including all fields in response.completed.
+    pub fn set_original_request(&mut self, request: Arc<ResponsesRequest>) {
         self.background = request.background.unwrap_or(false);
         self.original_request = Some(request);
     }
 
-    /// The finish reason of the iteration a stream that drives the emitter
-    /// through its own events (never through chat chunks) has read: the
-    /// terminal event, the stored object and the items the stream closes read
-    /// their status from it, as they read the final chunk's. Cleared when each
-    /// iteration starts and set when its terminal frame comes, so the finish
-    /// of an earlier turn never reads for a later one.
+    pub(crate) fn set_effective_tools(&mut self, tools: Option<Vec<ResponseTool>>) {
+        self.effective_tools = tools;
+    }
+
+    pub(crate) fn effective_tools(&self) -> Option<&[ResponseTool]> {
+        self.effective_tools
+            .as_deref()
+            .or_else(|| self.original_request.as_ref()?.tools.as_deref())
+    }
+
+    /// Cleared when each iteration starts and set when its terminal frame comes, so the finish of
+    /// an earlier turn never reads for a later one.
     pub(crate) fn set_finish_reason(&mut self, finish_reason: Option<&str>) {
         self.finish_reason = finish_reason.map(str::to_string);
     }
 
-    /// The finish reason the stream has read so far, if any.
     pub(crate) fn finish_reason(&self) -> Option<&str> {
         self.finish_reason.as_deref()
     }
 
-    /// The client left: from here on nothing is sent and nothing counts as
-    /// delivered, so the items still open can be closed into the final
-    /// object (`close_items`, then `finalize`) for the record of a stored
-    /// response the client will come back for.
     pub(crate) fn abandon(&mut self) {
         self.abandoned = true;
-    }
-
-    /// Update tool call output items with tool execution results.
-    ///
-    /// Replaces each matched item's stored payload with the authoritative
-    /// `ResponseOutputItem` produced by `ResponseTransformer::transform`
-    /// (carried on `ToolResult::output_item`). That transformer is the
-    /// single source of truth for per-tool shape — e.g. `mcp_call`
-    /// receives `output: string`, `web_search_call` receives
-    /// `{status, action, ...}`, and `image_generation_call` receives
-    /// `result: base64`. The streaming emitter's initial
-    /// `output_item.added` carries a partial stub (tool-call id + arguments);
-    /// this call overwrites that stub once the MCP result is in hand, so
-    /// `response.completed.response.output` sees the same item a
-    /// non-streaming response would emit.
-    ///
-    /// Matching is by the original `call_id` the stub stored, since that
-    /// is the only identifier common to every tool-call item type.
-    pub(crate) fn update_mcp_call_outputs(&mut self, tool_results: &[ToolResult]) {
-        for tool_result in tool_results {
-            let Ok(item_value) = serde_json::to_value(&tool_result.output_item) else {
-                warn!(
-                    call_id = %tool_result.call_id,
-                    "Failed to serialize transformed tool output item; keeping streaming stub"
-                );
-                continue;
-            };
-            for item_state in &mut self.output_items {
-                if let Some(ref mut item_data) = item_state.item_data {
-                    if item_data.get("call_id").and_then(|c| c.as_str())
-                        == Some(&tool_result.call_id)
-                    {
-                        *item_data = item_value;
-                        break;
-                    }
-                }
-            }
-        }
     }
 
     fn next_sequence(&mut self) -> u64 {
@@ -480,8 +442,7 @@ impl ResponseStreamEventEmitter {
         seq
     }
 
-    /// `response.created`, the first frame of the stream, sent as
-    /// [`ResponseCreated`].
+    /// `response.created`, the first frame of the stream, sent as [`ResponseCreated`].
     pub async fn send_created(&mut self, tx: &SseSender) -> Result<(), String> {
         let sequence_number = self.next_sequence();
         let event = ResponseCreated {
@@ -511,8 +472,7 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// The event after `response.created` on a background stream: the
-    /// response is accepted and waits for its turn.
+    /// The `response.queued` event that follows `response.created` on a background stream.
     pub fn emit_queued(&mut self) -> serde_json::Value {
         json!({
             "type": ResponseEvent::QUEUED,
@@ -548,8 +508,7 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// `content_part.added` for the text part, sent as [`ContentPartFrame`]
-    /// with an empty text.
+    /// `content_part.added` for the text part, sent as [`ContentPartFrame`] with an empty text.
     pub async fn send_content_part_added(
         &mut self,
         output_index: usize,
@@ -579,8 +538,8 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// `output_text.done` with the whole accumulated text, sent as
-    /// [`OutputTextDone`]; the text is borrowed, not copied.
+    /// `output_text.done` with the whole accumulated text, sent as [`OutputTextDone`]; the text is
+    /// borrowed, not copied.
     pub async fn send_text_done(
         &mut self,
         output_index: usize,
@@ -607,8 +566,8 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// `content_part.done` with the whole accumulated text, sent as
-    /// [`ContentPartFrame`]; the text is borrowed, not copied.
+    /// `content_part.done` with the whole accumulated text, sent as [`ContentPartFrame`]; the text
+    /// is borrowed, not copied.
     pub async fn send_content_part_done(
         &mut self,
         output_index: usize,
@@ -638,22 +597,17 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// The outcome of a send for the streams that log a failed send instead
-    /// of ending on it: `true` when the event went out.
-    pub fn sent(result: Result<(), String>) -> bool {
-        match result {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::debug!("Failed to send event (likely client disconnect): {}", e);
-                false
-            }
-        }
-    }
-
     // INVARIANT: this method is terminal — it drains internal state via `take()`
     // and must only be called once per emitter lifetime.
-    pub fn emit_completed(&mut self, usage: Option<serde_json::Value>) -> serde_json::Value {
-        // Build output array from tracked items
+    fn terminal<'a>(
+        &'a mut self,
+        usage: Option<serde_json::Value>,
+        error: Option<&'a serde_json::Value>,
+    ) -> (ResponseTerminal<'a>, &'a mut SseEncoder) {
+        debug_assert!(
+            error.is_none() || self.finish_reason.as_deref() == Some("failed"),
+            "a terminal with an error must be read under the failed finish reason"
+        );
         let output: Vec<serde_json::Value> = self
             .output_items
             .iter_mut()
@@ -666,175 +620,93 @@ impl ResponseStreamEventEmitter {
             })
             .collect();
 
-        // A turn without items reads `output: []` here as it does in the
-        // stored object: no message is invented that nothing announced.
-
-        // The event's status is read where the stored object and the
-        // non-streaming conversion read theirs: a `length` finish is incomplete
-        // with `max_output_tokens`, a cut call is incomplete without details, a
-        // failed generation is failed; the stream ends with the event of that
-        // status.
         let (status, incomplete_details) =
             super::utils::response_status(self.finish_reason.as_deref(), self.cut_call);
-
-        // Build base response object; the kept items move in after the macro
-        // (the same key position), not through the macro's `to_value` copy.
-        let mut response_obj = json!({
-            "id": self.response_id,
-            "object": "response",
-            "created_at": self.created_at,
-            "status": status,
-            "background": self.background,
-            "model": self.model
-        });
-        response_obj["output"] = serde_json::Value::Array(output);
-        if let Some(error) = generation_failure_error(self.finish_reason.as_deref()) {
-            response_obj["error"] = error;
-        }
-        if let Some(details) = incomplete_details {
-            response_obj["incomplete_details"] = json!(details);
-        }
-
-        // Add usage if provided
-        if let Some(usage_val) = usage {
-            response_obj["usage"] = usage_val;
-        }
-
-        // Add all original request fields if available
-        if let Some(ref req) = self.original_request {
-            Self::add_optional_field(&mut response_obj, "instructions", req.instructions.as_ref());
-            Self::add_optional_field(
-                &mut response_obj,
-                "max_output_tokens",
-                req.max_output_tokens.as_ref(),
-            );
-            Self::add_optional_field(
-                &mut response_obj,
-                "max_tool_calls",
-                req.max_tool_calls.as_ref(),
-            );
-            Self::add_optional_field(
-                &mut response_obj,
-                "previous_response_id",
-                req.previous_response_id.as_ref(),
-            );
-            Self::add_optional_field(&mut response_obj, "reasoning", req.reasoning.as_ref());
-            Self::add_optional_field(&mut response_obj, "temperature", req.temperature.as_ref());
-            Self::add_optional_field(&mut response_obj, "top_p", req.top_p.as_ref());
-            Self::add_optional_field(&mut response_obj, "truncation", req.truncation.as_ref());
-            Self::add_optional_field(&mut response_obj, "user", req.user.as_ref());
-
-            response_obj["parallel_tool_calls"] = json!(req.parallel_tool_calls.unwrap_or(true));
-            response_obj["store"] = json!(req.store.unwrap_or(true));
-            let empty_tools = vec![];
-            let empty_metadata = Default::default();
-            response_obj["tools"] = json!(req.tools.as_ref().unwrap_or(&empty_tools));
-            response_obj["metadata"] = json!(req.metadata.as_ref().unwrap_or(&empty_metadata));
-
-            // tool_choice: serialize if present, otherwise use "auto"
-            if let Some(ref tc) = req.tool_choice {
-                response_obj["tool_choice"] = json!(tc);
-            } else {
-                response_obj["tool_choice"] = json!("auto");
-            }
-        }
-
-        // The response object moves into the event, not through a copy.
-        let mut event = json!({
-            "type": match status {
+        let sequence_number = self.next_sequence();
+        let event = ResponseTerminal {
+            kind: match status {
                 ResponseStatus::Failed => ResponseEvent::FAILED,
                 ResponseStatus::Incomplete => ResponseEvent::INCOMPLETE,
                 _ => ResponseEvent::COMPLETED,
             },
-            "sequence_number": self.next_sequence()
-        });
-        event["response"] = response_obj;
-        event
+            sequence_number,
+            response: TerminalResponse {
+                id: &self.response_id,
+                object: "response",
+                created_at: self.created_at,
+                status,
+                background: self.background,
+                model: &self.model,
+                output,
+                error: error.map(Cow::Borrowed).or_else(|| {
+                    generation_failure_error(self.finish_reason.as_deref()).map(Cow::Owned)
+                }),
+                incomplete_details,
+                usage,
+                request: self.original_request.as_ref().map(|req| RequestEcho {
+                    instructions: req.instructions.as_deref(),
+                    max_output_tokens: req.max_output_tokens,
+                    max_tool_calls: req.max_tool_calls,
+                    previous_response_id: req.previous_response_id.as_deref(),
+                    reasoning: req.reasoning.as_ref(),
+                    // The spelling of the stored record (`1e-6`): a 32-bit
+                    // field would write `0.000001`.
+                    temperature: req.temperature.map(super::utils::exact_f32),
+                    top_p: req.top_p.map(super::utils::exact_f32),
+                    truncation: req.truncation,
+                    user: req.user.as_deref(),
+                    parallel_tool_calls: req.parallel_tool_calls.unwrap_or(true),
+                    store: req.store.unwrap_or(true),
+                    tools: req.tools.as_deref().unwrap_or_default(),
+                    metadata: req
+                        .metadata
+                        .as_ref()
+                        .map_or_else(Cow::default, Cow::Borrowed),
+                    tool_choice: req
+                        .tool_choice
+                        .as_ref()
+                        .map_or_else(Cow::default, Cow::Borrowed),
+                }),
+            },
+        };
+        (event, &mut self.encoder)
     }
 
-    /// The `response.failed` terminal event of a response that ended with
-    /// `error` after its items were emitted (a record that could not be
-    /// written, for one); terminal like [`Self::emit_completed`], which it is
-    /// built on. The paths that emit their terminal themselves use it.
-    pub fn emit_failed(
-        &mut self,
-        usage: Option<serde_json::Value>,
-        error: &serde_json::Value,
-    ) -> serde_json::Value {
-        self.finish_reason = Some("failed".into());
-        let mut event = self.emit_completed(usage);
-        event["type"] = json!(ResponseEvent::FAILED);
-        event["response"]["status"] = json!("failed");
-        event["response"]["error"] = error.clone();
-        if let Some(response) = event["response"].as_object_mut() {
-            response.remove("incomplete_details");
-        }
-        event
+    #[cfg(test)]
+    pub fn emit_completed(&mut self, usage: Option<serde_json::Value>) -> serde_json::Value {
+        serde_json::to_value(self.terminal(usage, None).0).unwrap()
     }
 
-    /// Close the item event sequences still open (the reasoning item, the
-    /// message, the tool calls), retaining unfinished wire statuses, so the
-    /// final object reads every streamed item under the id its events carry.
-    /// A stream that ended on a finish chunk has closed them already; one cut
-    /// short before its finish (an upstream error, a body that ended) closes
-    /// them here, before its final object is read and stored.
     pub(crate) async fn close_items(&mut self, tx: &SseSender) -> Result<(), String> {
         self.close_reasoning_item(tx).await?;
         self.close_message_item(tx).await?;
         self.close_tool_call_items(tx).await
     }
 
-    /// Close remaining item event sequences, retaining unfinished wire statuses,
-    /// and emit exactly one terminal event.
+    /// Close remaining item event sequences, retaining unfinished wire statuses, and emit exactly
+    /// one terminal event.
     pub async fn emit_terminal(
         &mut self,
         usage: Option<serde_json::Value>,
         error: Option<&serde_json::Value>,
         tx: &SseSender,
     ) -> Result<(), String> {
-        if error.is_some() {
+        if error.is_some() && self.finish_reason.as_deref() != Some("failed") {
             self.finish_reason = Some("failed".into());
         }
         self.close_items(tx).await?;
-        let event = match error {
-            Some(error) => self.emit_failed(usage, error),
-            None => self.emit_completed(usage),
-        };
-        let failed = event["type"] == ResponseEvent::FAILED;
-        self.send_event(&event, tx).await?;
+        let abandoned = self.abandoned;
+        let (event, encoder) = self.terminal(usage, error);
+        let failed = event.kind == ResponseEvent::FAILED;
+        Self::send_frame(encoder, abandoned, event.kind, &event, tx).await?;
         if failed {
-            // Counted only once the terminal reached the client: a stream that
-            // dies before its terminal is not a delivered failure, and the
-            // completed/incomplete terminals never count here.
+            // Counted only once the terminal reached the client: a stream that dies before its
+            // terminal is not a delivered failure.
             Metrics::record_responses_stream_failure(&self.model, failure_reason(error));
         }
         Ok(())
     }
 
-    /// The terminal of a run whose items the stream processor has already
-    /// closed: `response.completed` with the usage, or `response.failed` when
-    /// the record could not be stored. Sent best-effort, since nothing follows;
-    /// the failure is counted only once the terminal reached the client, as
-    /// [`emit_terminal`](Self::emit_terminal) counts. Unlike `emit_terminal`
-    /// it closes no item, so an item left open stays as the processor left it.
-    pub async fn finish_stream(
-        &mut self,
-        usage: Option<&ResponseUsage>,
-        not_stored: Option<&serde_json::Value>,
-        tx: &SseSender,
-    ) {
-        let usage_json = usage.map(|usage| json!(usage));
-        let event = match not_stored {
-            Some(error) => self.emit_failed(usage_json, error),
-            None => self.emit_completed(usage_json),
-        };
-        let delivered = self.send_event_best_effort(&event, tx).await;
-        if delivered && not_stored.is_some() {
-            Metrics::record_responses_stream_failure(&self.model, failure_reason(not_stored));
-        }
-    }
-
-    /// Convert tool entries to JSON values using the shared bridge builder.
     fn tool_entries_to_json(
         tools: &[mcp::ToolEntry],
     ) -> Result<Vec<serde_json::Value>, serde_json::Error> {
@@ -844,20 +716,8 @@ impl ResponseStreamEventEmitter {
             .collect()
     }
 
-    /// Helper to add optional fields to JSON object
-    fn add_optional_field<T: Serialize>(obj: &mut serde_json::Value, key: &str, value: Option<&T>) {
-        if let Some(val) = value {
-            obj[key] = json!(val);
-        }
-    }
-
-    // ========================================================================
-    // MCP Event Emission Methods
-    // ========================================================================
-
-    /// The list item's events carry the item's id after the output index,
-    /// as the call events do: a client joins them to the item's
-    /// `output_item.added` by `item_id`.
+    /// The list-tools item's `in_progress` event, carrying `item_id` so a client joins it to the
+    /// item's `output_item.added`.
     pub fn emit_mcp_list_tools_in_progress(
         &mut self,
         output_index: usize,
@@ -886,7 +746,8 @@ impl ResponseStreamEventEmitter {
         })
     }
 
-    /// The failure itself is on the done item (`error`), not on the event.
+    /// The list-tools item's `failed` event; the error itself is on the done item, not on this
+    /// event.
     pub fn emit_mcp_list_tools_failed(
         &mut self,
         output_index: usize,
@@ -930,12 +791,6 @@ impl ResponseStreamEventEmitter {
         })
     }
 
-    // ========================================================================
-    // Generic Tool Call Event Emission (based on ResponseFormat)
-    // ========================================================================
-
-    /// Emit a tool call event with the specified event type.
-    /// This is the internal helper used by all tool call event methods.
     fn emit_tool_event(
         &mut self,
         event_type: &'static str,
@@ -960,8 +815,8 @@ impl ResponseStreamEventEmitter {
         self.emit_tool_event(event_type, output_index, item_id)
     }
 
-    /// Emit the searching/interpreting/generating event; `None` for formats
-    /// with no intermediate phase.
+    /// Emit the searching/interpreting/generating event; `None` for formats with no intermediate
+    /// phase.
     pub fn emit_tool_call_searching(
         &mut self,
         output_index: usize,
@@ -989,10 +844,6 @@ impl ResponseStreamEventEmitter {
         }
     }
 
-    // ========================================================================
-    // Function Call Event Emission Methods
-    // ========================================================================
-
     pub fn emit_function_call_arguments_done(
         &mut self,
         output_index: usize,
@@ -1008,36 +859,31 @@ impl ResponseStreamEventEmitter {
         })
     }
 
-    // ========================================================================
-    // Output Item Wrapper Events
-    // ========================================================================
-
-    /// Restore declared namespace identities for streamed function items.
     fn normalize_function_item<'a>(
         &self,
         item: &'a serde_json::Value,
-    ) -> std::borrow::Cow<'a, serde_json::Value> {
-        if item["type"] == "function_call" && item["namespace"].is_null() {
+    ) -> Cow<'a, serde_json::Value> {
+        if matches!(
+            item["type"].as_str(),
+            Some("function_call" | "custom_tool_call")
+        ) && item["namespace"].is_null()
+        {
             if let Some(name) = item["name"].as_str() {
-                let tools = self
-                    .original_request
-                    .as_ref()
-                    .and_then(|req| req.tools.as_deref());
+                let tools = self.effective_tools();
                 let (name, namespace) = super::utils::resolve_function_identity(tools, name);
                 if let Some(namespace) = namespace {
                     let mut item = item.clone();
                     item["name"] = json!(name);
                     item["namespace"] = json!(namespace);
-                    return std::borrow::Cow::Owned(item);
+                    return Cow::Owned(item);
                 }
             }
         }
-        std::borrow::Cow::Borrowed(item)
+        Cow::Borrowed(item)
     }
 
-    /// The `response.output_item.added` event of `item` under `output_index`,
-    /// sent as [`OutputItemFrame`]: the item goes into the frame borrowed,
-    /// not through a copy in an event map.
+    /// Sends the `response.output_item.added` event of `item` under `output_index`, the item
+    /// borrowed into the frame rather than copied.
     pub async fn send_output_item_added(
         &mut self,
         output_index: usize,
@@ -1061,31 +907,27 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// The `response.output_item.done` event of the item `output_index`
-    /// closes with, sent as [`OutputItemFrame`]. The emitter keeps the item
-    /// for the terminal event and the stored object, and the frame borrows
-    /// the kept item: a close costs the item once, not the event map's copy
-    /// and a kept clone besides - for every item but a namespaced function
-    /// call, whose restored copy is the one kept. An index the emitter does
-    /// not track gets its event all the same and keeps nothing, as before.
+    /// Sends the `response.output_item.done` event of `item` at `output_index`, keeping the item
+    /// in the record when `retain` is set.
     pub async fn send_output_item_done(
         &mut self,
         output_index: usize,
         item: serde_json::Value,
+        retain: bool,
         tx: &SseSender,
     ) -> Result<(), String> {
         let item = match self.normalize_function_item(&item) {
-            std::borrow::Cow::Owned(normalized) => normalized,
-            std::borrow::Cow::Borrowed(_) => item,
+            Cow::Owned(normalized) => normalized,
+            Cow::Borrowed(_) => item,
         };
         let sequence_number = self.next_sequence();
-        let kept: &serde_json::Value = match self
-            .output_items
-            .iter_mut()
-            .find(|tracked| tracked.output_index == output_index)
-        {
-            Some(tracked) => tracked.item_data.insert(item),
-            None => &item,
+        let kept: &serde_json::Value = if retain {
+            match Self::output_slot_mut(&mut self.output_items, output_index) {
+                Some(tracked) => tracked.item_data.insert(item),
+                None => &item,
+            }
+        } else {
+            &item
         };
         let event = OutputItemFrame {
             kind: OutputItemEvent::DONE,
@@ -1103,40 +945,27 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// Keeps the item `output_index` closes with, for a close whose
-    /// `response.output_item.done` event is sent later by
-    /// [`Self::send_kept_output_item_done`]: a hosted tool call keeps its
-    /// item before the completion sends that can fail on a closed channel, so
-    /// a client who leaves during the call still has the executed call in the
-    /// record. A namespaced function call is kept as its restored copy; an
-    /// index the emitter does not track keeps nothing.
+    /// A hosted tool call keeps its item before the sends that can fail on a closed channel, so a
+    /// client who leaves during the call still has the call in the record.
     pub fn keep_output_item(&mut self, output_index: usize, item: serde_json::Value) {
         let item = match self.normalize_function_item(&item) {
-            std::borrow::Cow::Owned(normalized) => normalized,
-            std::borrow::Cow::Borrowed(_) => item,
+            Cow::Owned(normalized) => normalized,
+            Cow::Borrowed(_) => item,
         };
-        if let Some(tracked) = self
-            .output_items
-            .iter_mut()
-            .find(|tracked| tracked.output_index == output_index)
-        {
+        if let Some(tracked) = Self::output_slot_mut(&mut self.output_items, output_index) {
             tracked.item_data = Some(item);
         }
     }
 
-    /// The `response.output_item.done` event of an item kept by
-    /// [`Self::keep_output_item`], the frame borrowing the kept item; an
-    /// index with nothing kept is an error, not a silent omission.
+    /// Sends the `response.output_item.done` event of the item [`Self::keep_output_item`] kept at
+    /// `output_index`; an error when nothing is kept there.
     pub async fn send_kept_output_item_done(
         &mut self,
         output_index: usize,
         tx: &SseSender,
     ) -> Result<(), String> {
         let sequence_number = self.next_sequence();
-        let kept = self
-            .output_items
-            .iter()
-            .find(|tracked| tracked.output_index == output_index)
+        let kept = Self::output_slot(&self.output_items, output_index)
             .and_then(|tracked| tracked.item_data.as_ref())
             .ok_or_else(|| format!("no kept item at output index {output_index}"))?;
         let event = OutputItemFrame {
@@ -1155,13 +984,12 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// Generate unique ID for item type
     fn generate_item_id(prefix: &str) -> String {
         format!("{}_{}", prefix, Uuid::now_v7().simple())
     }
 
-    /// Allocate next output index and track item, deriving the item-id from
-    /// `id_prefix` (e.g. `"msg"`, `"mcp"`, `"ws"` — without trailing `_`).
+    /// Allocate next output index and track item, deriving the item-id from `id_prefix` (e.g.
+    /// `"msg"`, `"mcp"`, `"ws"` — without trailing `_`).
     pub fn allocate_output_index_with_prefix(&mut self, id_prefix: &str) -> (usize, String) {
         let index = self.next_output_index;
         self.next_output_index += 1;
@@ -1177,15 +1005,12 @@ impl ResponseStreamEventEmitter {
         (index, id)
     }
 
-    /// Convenience: allocate for a non-format kind.
     pub fn allocate_output_index(&mut self, kind: OutputItemKind) -> (usize, String) {
         self.allocate_output_index_with_prefix(kind.id_prefix())
     }
 
-    /// Convenience: allocate for a `ResponseFormat`-driven item, falling back
-    /// to `function_call` (`"fc"`) when no format applies. Mirrors the prior
-    /// `output_item_type_for_format` mapping but reads the prefix straight
-    /// off the format descriptor.
+    /// Allocates for a `ResponseFormat`-driven item, falling back to `function_call` (`"fc"`) when
+    /// no format applies; the prefix is read off the format descriptor.
     pub fn allocate_output_index_for_format(
         &mut self,
         response_format: Option<ResponseFormat>,
@@ -1196,24 +1021,35 @@ impl ResponseStreamEventEmitter {
         self.allocate_output_index_with_prefix(prefix)
     }
 
-    /// Mark output item as completed and store its data
+    fn output_slot_at(slots: &[OutputItemState], output_index: usize) -> Option<usize> {
+        match slots.get(output_index) {
+            Some(slot) if slot.output_index == output_index => Some(output_index),
+            _ => slots
+                .iter()
+                .position(|slot| slot.output_index == output_index),
+        }
+    }
+
+    fn output_slot(slots: &[OutputItemState], output_index: usize) -> Option<&OutputItemState> {
+        slots.get(Self::output_slot_at(slots, output_index)?)
+    }
+
+    fn output_slot_mut(
+        slots: &mut [OutputItemState],
+        output_index: usize,
+    ) -> Option<&mut OutputItemState> {
+        slots.get_mut(Self::output_slot_at(slots, output_index)?)
+    }
+
+    /// Marks the item completed; the terminal event's output holds completed items only.
     pub fn complete_output_item(&mut self, output_index: usize) {
-        if let Some(item) = self
-            .output_items
-            .iter_mut()
-            .find(|i| i.output_index == output_index)
-        {
+        if let Some(item) = Self::output_slot_mut(&mut self.output_items, output_index) {
             item.status = ItemStatus::Completed;
         }
     }
 
-    /// Finalize and return the complete ResponsesResponse
-    ///
-    /// This constructs the final ResponsesResponse from all accumulated output items
-    /// for persistence. Should be called after streaming is complete.
-    /// Reads non-destructively so `emit_completed()` can still drain state afterwards.
-    pub fn finalize(&self, usage: Option<Usage>) -> ResponsesResponse {
-        // Build output array from tracked items, read in place (emit_completed drains later)
+    /// Reads non-destructively so the terminal event can still drain state afterwards.
+    pub fn finalize(&self, usage: Option<ResponseUsage>) -> ResponsesResponse {
         let output: Vec<ResponseOutputItem> = self
             .output_items
             .iter()
@@ -1222,8 +1058,6 @@ impl ResponseStreamEventEmitter {
                 match ResponseOutputItem::deserialize(data) {
                     Ok(typed) => Some(typed),
                     Err(error) => {
-                        // The terminal event carries the raw item; the stored object carries
-                        // what reads as a typed item, so a drop is said rather than silent.
                         warn!(
                             response_id = %self.response_id,
                             output_index = item.output_index,
@@ -1238,20 +1072,16 @@ impl ResponseStreamEventEmitter {
             })
             .collect();
 
-        // The usage the terminal event carries, through the one conversion.
-        let responses_usage = usage.map(|u| ResponsesUsage::Modern(ResponseUsage::from(&u)));
+        let responses_usage = usage.map(ResponsesUsage::Modern);
 
-        // Match the streamed terminal event: a `length` finish reports
-        // status=incomplete with the truncation reason, a cut call without one.
         let (status, incomplete_details) =
             super::utils::response_status(self.finish_reason.as_deref(), self.cut_call);
 
-        // Build response using builder
         let mut builder = ResponsesResponse::builder(&self.response_id, &self.model)
             .created_at(self.created_at as i64)
             .status(status)
             .output(output)
-            .maybe_copy_from_request(self.original_request.as_ref())
+            .maybe_copy_from_request(self.original_request.as_deref())
             .maybe_usage(responses_usage);
         if let Some(details) = incomplete_details {
             builder = builder.incomplete_details(details);
@@ -1262,13 +1092,10 @@ impl ResponseStreamEventEmitter {
         builder.build()
     }
 
-    /// The final object of a run that ends as `failed` before its terminal
-    /// event (the tool-call limit): [`finalize`](Self::finalize)'s object
-    /// with the status and the error the terminal will carry. Read before
-    /// the terminal, which drains the items: the stored object keeps them.
+    /// Read this before the terminal event, which drains the items; the stored object keeps them.
     pub fn finalize_failed(
         &self,
-        usage: Option<Usage>,
+        usage: Option<ResponseUsage>,
         error: serde_json::Value,
     ) -> ResponsesResponse {
         let mut response = self.finalize(usage);
@@ -1278,44 +1105,6 @@ impl ResponseStreamEventEmitter {
         response
     }
 
-    /// Emit reasoning item wrapper events (added + done)
-    ///
-    /// Reasoning items in OpenAI format are simple placeholders emitted between tool iterations.
-    /// They don't have streaming content - just wrapper events with empty/null content.
-    pub async fn emit_reasoning_item(
-        &mut self,
-        tx: &SseSender,
-        reasoning_content: Option<String>,
-    ) -> Result<(), String> {
-        // Allocate output index and generate ID
-        let (output_index, item_id) = self.allocate_output_index(OutputItemKind::Reasoning);
-
-        // Build reasoning item structure. `content` is an array of typed
-        // parts on the wire (a bare string breaks clients walking the
-        // content list).
-        let item = json!({
-            "id": item_id,
-            "type": "reasoning",
-            "summary": [],
-            "content": reasoning_content
-                .map(|text| json!([{ "type": "reasoning_text", "text": text }]))
-                .unwrap_or(json!([])),
-            "encrypted_content": null,
-            "status": null
-        });
-
-        // Emit output_item.added
-        self.send_output_item_added(output_index, &item, tx).await?;
-
-        // Immediately emit output_item.done (no streaming for reasoning)
-        self.send_output_item_done(output_index, item, tx).await?;
-
-        // Mark as completed
-        self.complete_output_item(output_index);
-
-        Ok(())
-    }
-
     fn include_encrypted_reasoning(&self) -> bool {
         self.original_request
             .as_ref()
@@ -1323,12 +1112,29 @@ impl ResponseStreamEventEmitter {
             .is_some_and(|f| f.contains(&IncludeField::ReasoningEncryptedContent))
     }
 
-    fn is_custom_tool(&self, name: &str) -> bool {
-        let tools = self
-            .original_request
-            .as_ref()
-            .and_then(|r| r.tools.as_deref());
-        super::utils::custom_tool_names(tools).contains(name)
+    pub(crate) fn is_custom_tool(&self, name: &str) -> bool {
+        super::utils::is_custom_tool_name(self.effective_tools(), name)
+    }
+
+    pub(crate) fn custom_input_events(
+        &mut self,
+        output_index: usize,
+        item_id: &str,
+        input: &str,
+    ) -> [serde_json::Value; 2] {
+        [
+            ("response.custom_tool_call_input.delta", "delta"),
+            ("response.custom_tool_call_input.done", "input"),
+        ]
+        .map(|(event_type, field)| {
+            json!({
+                "type": event_type,
+                "sequence_number": self.next_sequence(),
+                "output_index": output_index,
+                "item_id": item_id,
+                field: input,
+            })
+        })
     }
 
     fn emit_reasoning_text_done(
@@ -1347,16 +1153,10 @@ impl ResponseStreamEventEmitter {
         })
     }
 
-    /// Close the in-flight reasoning item, if any: `reasoning_text.done`
-    /// followed by `content_part.done` and `output_item.done` with the full text.
     async fn close_reasoning_item(&mut self, tx: &SseSender) -> Result<(), String> {
         let Some(reasoning) = self.reasoning_item.take() else {
             return Ok(());
         };
-        // The done events go out in order; the item is kept by
-        // `send_output_item_done` before its frame goes out, so a send that
-        // failed because the client left has not lost it (as for the message
-        // item), and the first failure is reported once the item is kept.
         let text_done = self.emit_reasoning_text_done(
             reasoning.output_index,
             &reasoning.item_id,
@@ -1374,13 +1174,14 @@ impl ResponseStreamEventEmitter {
             "id": reasoning.item_id,
             "type": "reasoning",
             "summary": [],
-            "content": [{ "type": "reasoning_text", "text": reasoning.text }],
+            "content": [{ "type": "reasoning_text", "text": "" }],
             "status": self.message_status()
         });
         if self.include_encrypted_reasoning() {
             item["encrypted_content"] =
                 json!(super::utils::encode_reasoning_content(&reasoning.text));
         }
+        item["content"][0]["text"] = serde_json::Value::String(reasoning.text);
         let mut sent = Ok(());
         for event in [&text_done, &part_done] {
             if sent.is_ok() {
@@ -1388,19 +1189,14 @@ impl ResponseStreamEventEmitter {
             }
         }
         let item_sent = self
-            .send_output_item_done(reasoning.output_index, item, tx)
+            .send_output_item_done(reasoning.output_index, item, RETAIN_OUTPUT_ITEM, tx)
             .await;
         self.complete_output_item(reasoning.output_index);
         sent.and(item_sent)
     }
 
-    /// The status of the message or reasoning item a stream closes, under the turn's finish
-    /// reason: `in_progress` when the generation failed or the stream was
-    /// cancelled before its end (closing the event sequence does not imply it
-    /// succeeded; the partial message belongs in the terminal output all the
-    /// same), else `completed`. A stream that drives the emitter through its
-    /// own events and closes its message item itself reads it here, so its
-    /// item carries the status the typed read of the stored object requires.
+    /// `in_progress` when the generation failed or was cancelled before its end; closing the event
+    /// sequence does not imply it succeeded.
     pub(crate) fn message_status(&self) -> &'static str {
         if matches!(
             self.finish_reason.as_deref(),
@@ -1412,19 +1208,11 @@ impl ResponseStreamEventEmitter {
         }
     }
 
-    /// The status of a function call the stream closes, read under the
-    /// finish reason the emitter holds, as `message_status` reads the message
-    /// item's: a call whose arguments the finish cut reads `incomplete`, and
-    /// the response reads it as cut on its terminal event and stored object.
-    /// The chat-chunk path and a stream that closes its own call items read
-    /// every call's status here, so the cut is recorded wherever it is read.
     pub(crate) fn function_call_status(&mut self, arguments: &str) -> &'static str {
         let status = super::utils::function_call_status(self.finish_reason.as_deref(), arguments);
         self.cut_call |= status == "incomplete";
-        // A normal model finish with non-JSON arguments deserves a diagnostic,
-        // without changing the established incomplete response contract. A
-        // token limit, cancellation, steering or unknown finish is not evidence
-        // of a malformed model call. serde's message can quote private values.
+        // A token limit, cancellation, steering or unknown finish is not evidence of a malformed
+        // call; serde's message can quote private values.
         if status == "incomplete"
             && matches!(self.finish_reason.as_deref(), Some("stop" | "tool_calls"))
         {
@@ -1443,8 +1231,6 @@ impl ResponseStreamEventEmitter {
         status
     }
 
-    /// Closing the event sequence does not imply generation succeeded: partial
-    /// messages remain in_progress on the wire, but belong in terminal output.
     async fn close_message_item(&mut self, tx: &SseSender) -> Result<(), String> {
         let (Some(output_index), Some(item_id)) = (
             self.current_message_output_index.take(),
@@ -1452,12 +1238,8 @@ impl ResponseStreamEventEmitter {
         ) else {
             return Ok(());
         };
-        // The part's done events borrow the accumulated text, so they go out
-        // before the item takes it; a send that fails because the client left
-        // does not stop the close: the item is still kept (by
-        // `send_output_item_done`, before its frame goes out) and completed,
-        // so the record of the departure reads it, and the first failure is
-        // reported last. The sequence numbers stay in send order.
+        // The part's done events borrow the accumulated text, so they go out before the item takes
+        // it; a failed send does not stop the close, and the first failure is reported last.
         let mut sent = Ok(());
         if std::mem::take(&mut self.has_emitted_content_part_added) {
             sent = match self.send_text_done(output_index, &item_id, 0, tx).await {
@@ -1469,50 +1251,32 @@ impl ResponseStreamEventEmitter {
             };
         }
         if std::mem::take(&mut self.has_emitted_output_item_added) {
-            let item = json!({
+            let mut item = json!({
                 "id": item_id,
                 "type": "message",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": std::mem::take(&mut self.accumulated_text)}],
+                "content": [{"type": "output_text", "text": ""}],
                 "status": self.message_status(),
             });
-            let item_sent = self.send_output_item_done(output_index, item, tx).await;
+            item["content"][0]["text"] =
+                serde_json::Value::String(std::mem::take(&mut self.accumulated_text));
+            let item_sent = self
+                .send_output_item_done(output_index, item, RETAIN_OUTPUT_ITEM, tx)
+                .await;
             sent = sent.and(item_sent);
         }
         self.complete_output_item(output_index);
         sent
     }
 
-    /// Close every streamed tool-call item: arguments (or custom input) done,
-    /// then output_item.done, as the non-streaming path pairs them. Called on
-    /// all finishes and terminal errors — grammar-constrained models can
-    /// keep emitting valid tool calls until `max_output_tokens` truncates the
-    /// turn, and those (possibly partial) calls still belong in the final
-    /// output, so they must be closed and collected here.
     async fn close_tool_call_items(&mut self, tx: &SseSender) -> Result<(), String> {
-        // Every call is kept and completed whether or not its events reach
-        // the client (as for the message item): a send that fails because
-        // the client left does not stop the loop, `send_output_item_done`
-        // keeps each call before its frame goes out, and the first failure
-        // is reported once every call is kept.
         let mut sent = Ok(());
+        self.tool_call_index_high = None;
         for item in std::mem::take(&mut self.tool_call_items) {
-            // The call's status as a function call, read before a custom
-            // tool's call becomes its item.
             let status = self.function_call_status(&item.arguments);
             let full = if item.custom {
                 let input = super::utils::custom_tool_input(&item.arguments);
-                for (event_type, field) in [
-                    ("response.custom_tool_call_input.delta", "delta"),
-                    ("response.custom_tool_call_input.done", "input"),
-                ] {
-                    let event = json!({
-                        "type": event_type,
-                        "sequence_number": self.next_sequence(),
-                        "output_index": item.output_index,
-                        "item_id": item.item_id,
-                        field: input,
-                    });
+                for event in self.custom_input_events(item.output_index, &item.item_id, &input) {
                     if sent.is_ok() {
                         sent = self.send_event(&event, tx).await;
                     }
@@ -1543,7 +1307,7 @@ impl ResponseStreamEventEmitter {
                 })
             };
             let item_sent = self
-                .send_output_item_done(item.output_index, full, tx)
+                .send_output_item_done(item.output_index, full, RETAIN_OUTPUT_ITEM, tx)
                 .await;
             sent = sent.and(item_sent);
             self.complete_output_item(item.output_index);
@@ -1551,8 +1315,8 @@ impl ResponseStreamEventEmitter {
         sent
     }
 
-    /// Process a chunk and emit appropriate events: the reasoning delta, the
-    /// content delta, the tool-call deltas, then the finish, in that order.
+    /// Process a chunk and emit appropriate events: the reasoning delta, the content delta, the
+    /// tool-call deltas, then the finish, in that order.
     pub async fn process_chunk(
         &mut self,
         chunk: &impl ChatChunkParts,
@@ -1569,7 +1333,6 @@ impl ResponseStreamEventEmitter {
             self.process_tool_call_delta(call, tx).await?;
             at += 1;
         }
-        // Check for finish_reason to emit completion events
         if let Some(reason) = chunk.finish_reason() {
             self.finish_reason = Some(reason.to_owned());
             self.close_reasoning_item(tx).await?;
@@ -1579,8 +1342,7 @@ impl ResponseStreamEventEmitter {
         Ok(())
     }
 
-    /// A reasoning delta. Reasoning streams as its own output item, opened on
-    /// the first delta so it precedes the answer (OpenAI order).
+    /// Opened on the first delta so reasoning precedes the answer (OpenAI order).
     async fn process_reasoning_delta(
         &mut self,
         reasoning: &str,
@@ -1613,39 +1375,26 @@ impl ResponseStreamEventEmitter {
         }
         if let Some(item) = self.reasoning_item.as_mut() {
             item.text.push_str(reasoning);
-            // The id stays borrowed, as the text delta's does: the counter
-            // advanced on its field, the frame written over the encoder alone.
             let sequence_number = self.sequence_number;
             self.sequence_number += 1;
             let event = TextDelta {
-                kind: REASONING_TEXT_DELTA,
+                head: REASONING_TEXT_DELTA_HEAD,
                 sequence_number,
                 output_index: item.output_index,
                 item_id: &item.item_id,
                 content_index: 0,
                 delta: reasoning,
             };
-            Self::send_frame(
-                &mut self.encoder,
-                self.abandoned,
-                REASONING_TEXT_DELTA,
-                &event,
-                tx,
-            )
-            .await?;
+            Self::send_text_delta_frame(&mut self.delta_frames, self.abandoned, &event, tx).await?;
         }
         Ok(())
     }
 
-    /// A content delta. The first one closes the reasoning item and opens the
-    /// message item and its content part; every one streams its text.
     async fn process_content_delta(&mut self, content: &str, tx: &SseSender) -> Result<(), String> {
-        // Allocate output_index and item_id for this message item (once per message)
         if self.current_item_id.is_none() {
             self.close_reasoning_item(tx).await?;
             let (output_index, item_id) = self.allocate_output_index(OutputItemKind::Message);
 
-            // Build message item structure
             let item = json!({
                 "id": item_id,
                 "type": "message",
@@ -1653,24 +1402,18 @@ impl ResponseStreamEventEmitter {
                 "content": []
             });
 
-            // Emit output_item.added
             self.send_output_item_added(output_index, &item, tx).await?;
             self.has_emitted_output_item_added = true;
 
-            // Store for subsequent events
             self.current_item_id = Some(item_id);
             self.current_message_output_index = Some(output_index);
         }
 
-        // output_index and item_id are always set in the block above
-        // when current_item_id was None and we allocated new ones
         let Some(output_index) = self.current_message_output_index else {
             return Ok(());
         };
-        let content_index = 0; // Single content part for now
+        let content_index = 0; // A single content part.
 
-        // Emit content_part.added before first delta: once per item, so the
-        // id's copy for the borrow split stays on this branch.
         if !self.has_emitted_content_part_added {
             let Some(item_id) = self.current_item_id.clone() else {
                 return Ok(());
@@ -1679,11 +1422,8 @@ impl ResponseStreamEventEmitter {
                 .await?;
         }
 
-        // Emit text delta: the id borrowed from the emitter, the counter
-        // advanced on its field (the method would take the whole emitter while
-        // the id is borrowed, and the guard must not cost a number when it
-        // fires) and the frame written over the encoder alone, so no copy of
-        // the id is made per token.
+        // The counter is advanced on its field because the guard must not cost a sequence number
+        // when it fires.
         let Some(item_id) = self.current_item_id.as_deref() else {
             return Ok(());
         };
@@ -1691,37 +1431,36 @@ impl ResponseStreamEventEmitter {
         self.sequence_number += 1;
         self.accumulated_text.push_str(content);
         let event = TextDelta {
-            kind: OutputTextEvent::DELTA,
+            head: OUTPUT_TEXT_DELTA_HEAD,
             sequence_number,
             output_index,
             item_id,
             content_index,
             delta: content,
         };
-        Self::send_frame(
-            &mut self.encoder,
-            self.abandoned,
-            OutputTextEvent::DELTA,
-            &event,
-            tx,
-        )
-        .await
+        Self::send_text_delta_frame(&mut self.delta_frames, self.abandoned, &event, tx).await
     }
 
-    /// A chat tool-call delta as Responses function_call events; without this
-    /// the streamed call is dropped entirely. The call's item is found or
-    /// opened (closing the reasoning item first), announced once it has a name
-    /// or arguments, and its arguments streamed unless the tool is custom.
+    fn tool_call_item_at(&self, index: u32) -> Option<usize> {
+        let items = &self.tool_call_items;
+        let own = usize::try_from(index)
+            .ok()
+            .filter(|&at| items.get(at).is_some_and(|item| item.chat_index == index));
+        if own.is_some() {
+            return own;
+        }
+        if self.tool_call_index_high.is_none_or(|high| index > high) {
+            return None;
+        }
+        items.iter().rposition(|item| item.chat_index == index)
+    }
+
     async fn process_tool_call_delta(
         &mut self,
         tc: ToolCallParts<'_>,
         tx: &SseSender,
     ) -> Result<(), String> {
-        let pos = match self
-            .tool_call_items
-            .iter()
-            .position(|i| i.chat_index == tc.index)
-        {
+        let pos = match self.tool_call_item_at(tc.index) {
             Some(pos) => pos,
             None => {
                 self.close_reasoning_item(tx).await?;
@@ -1739,23 +1478,21 @@ impl ResponseStreamEventEmitter {
                     arguments: String::new(),
                     added_emitted: false,
                 });
+                self.tool_call_index_high = self.tool_call_index_high.max(Some(tc.index));
                 self.tool_call_items.len() - 1
             }
         };
         let name_delta = tc.name.filter(|n| !n.is_empty());
         let args_delta = tc.arguments.filter(|a| !a.is_empty());
 
-        // The name arrives once; whether it names a custom tool is decided
-        // then and kept on the item.
         let arriving_name = name_delta.filter(|_| self.tool_call_items[pos].name.is_empty());
         let arriving_custom = arriving_name.is_some_and(|name| self.is_custom_tool(name));
         let item = &mut self.tool_call_items[pos];
         if let Some(name) = arriving_name {
             item.name = name.to_string();
             item.custom = arriving_custom;
-            // The id was minted as a function call's before the name arrived;
-            // a custom tool's call takes its own kind's id while nothing has
-            // announced the first one (`added` waits for a name or arguments).
+            // The id was minted as a function call's before the name arrived; a custom tool's call
+            // takes its own kind's id while nothing has announced the first one.
             if arriving_custom && !item.added_emitted {
                 item.item_id = OutputItemKind::CustomToolCall.new_id();
             }
@@ -1766,8 +1503,6 @@ impl ResponseStreamEventEmitter {
         let emit_added =
             !item.added_emitted && (!item.name.is_empty() || !item.arguments.is_empty());
         item.added_emitted |= emit_added;
-        // The ids and the name are copied only for the announcement, not on
-        // every delta.
         let (output_index, custom) = (item.output_index, item.custom);
 
         if emit_added {
@@ -1816,9 +1551,8 @@ impl ResponseStreamEventEmitter {
         Ok(())
     }
 
-    /// Send `event` as one frame: its `type` on the `event:` line (`message`
-    /// when it has none), its JSON on the `data:` line, serialized straight
-    /// into the encoder's buffer.
+    /// Send `event` as one frame: its `type` on the `event:` line (`message` when it has none), its
+    /// JSON on the `data:` line, serialized straight into the encoder's buffer.
     pub async fn send_event(
         &mut self,
         event: &serde_json::Value,
@@ -1831,8 +1565,6 @@ impl ResponseStreamEventEmitter {
         self.send_typed(event_type, event, tx).await
     }
 
-    /// One event of any serializable shape under `event_type`: the frame
-    /// writer over `self`, [`Self::send_frame`] with this emitter's encoder.
     async fn send_typed<T: Serialize>(
         &mut self,
         event_type: &str,
@@ -1842,13 +1574,6 @@ impl ResponseStreamEventEmitter {
         Self::send_frame(&mut self.encoder, self.abandoned, event_type, event, tx).await
     }
 
-    /// The one frame writer of this emitter, over the encoder alone: `event`
-    /// serialized once into the frame under `event_type`. [`Self::send_typed`]
-    /// delegates here; a caller holding a borrow of another field while the
-    /// frame goes out (the per-token delta borrows the current item's id)
-    /// calls it directly. Nothing is delivered once the client left
-    /// (`abandoned`, see `abandon`): the frame is not built, and the caller's
-    /// item state and sequence number stand as they would for a sent frame.
     async fn send_frame<T: Serialize>(
         encoder: &mut SseEncoder,
         abandoned: bool,
@@ -1873,52 +1598,28 @@ impl ResponseStreamEventEmitter {
         Ok(())
     }
 
-    /// The `response.output_text.delta` event of one token, sent as
-    /// [`TextDelta`]; the text accumulates as it did under the map.
-    pub async fn send_text_delta(
-        &mut self,
-        delta: &str,
-        output_index: usize,
-        item_id: &str,
-        content_index: usize,
+    async fn send_text_delta_frame(
+        frames: &mut BytesMut,
+        abandoned: bool,
+        event: &TextDelta<'_>,
         tx: &SseSender,
     ) -> Result<(), String> {
-        self.accumulated_text.push_str(delta);
-        let event = TextDelta {
-            kind: OutputTextEvent::DELTA,
-            sequence_number: self.next_sequence(),
-            output_index,
-            item_id,
-            content_index,
-            delta,
-        };
-        self.send_typed(OutputTextEvent::DELTA, &event, tx).await
-    }
-
-    /// [`Self::send_text_delta`] for the streams that log a failed send
-    /// instead of ending on it; `true` when the event went out.
-    pub async fn send_text_delta_best_effort(
-        &mut self,
-        delta: &str,
-        output_index: usize,
-        item_id: &str,
-        content_index: usize,
-        tx: &SseSender,
-    ) -> bool {
-        match self
-            .send_text_delta(delta, output_index, item_id, content_index, tx)
-            .await
-        {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::debug!("Failed to send event (likely client disconnect): {}", e);
-                false
-            }
+        if abandoned {
+            return Ok(());
         }
+        // What a frame that failed midway left is not sent ahead of the next.
+        frames.clear();
+        event
+            .write(frames)
+            .map_err(|e| format!("Failed to serialize event: {e}"))?;
+        if tx.send(Ok(frames.split().freeze())).await.is_err() {
+            return Err("Client disconnected".to_string());
+        }
+        Ok(())
     }
 
-    /// One fragment of a call's arguments under `kind` (a function call's
-    /// event name or an MCP call's), sent as [`ArgumentsDelta`].
+    /// One fragment of a call's arguments under `kind` (a function call's event name or an MCP
+    /// call's), sent as [`ArgumentsDelta`].
     pub async fn send_arguments_delta(
         &mut self,
         kind: &'static str,
@@ -1937,79 +1638,8 @@ impl ResponseStreamEventEmitter {
         self.send_typed(kind, &event, tx).await
     }
 
-    /// [`Self::send_arguments_delta`] for the streams that log a failed send
-    /// instead of ending on it.
-    pub async fn send_arguments_delta_best_effort(
-        &mut self,
-        kind: &'static str,
-        delta: &str,
-        output_index: usize,
-        item_id: &str,
-        tx: &SseSender,
-    ) {
-        if let Err(e) = self
-            .send_arguments_delta(kind, delta, output_index, item_id, tx)
-            .await
-        {
-            tracing::debug!("Failed to send event (likely client disconnect): {}", e);
-        }
-    }
-
-    /// Send event and log any errors (typically client disconnect)
-    ///
-    /// This is a convenience method for streaming scenarios where client
-    /// disconnection is expected and should be logged but not fail the operation.
-    /// Returns true if sent successfully, false if client disconnected (or
-    /// the stream was abandoned: nothing is delivered then).
-    pub async fn send_event_best_effort(
-        &mut self,
-        event: &serde_json::Value,
-        tx: &SseSender,
-    ) -> bool {
-        if self.abandoned {
-            return false;
-        }
-        match self.send_event(event, tx).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::debug!("Failed to send event (likely client disconnect): {}", e);
-                false
-            }
-        }
-    }
-
-    /// Emit the `error` event that ends the stream: the one frame every
-    /// router writes for a failure of its own
-    /// ([`SseEncoder::encode_responses_error`]), at the stream's next
-    /// sequence number. Use this for terminal errors that abort the stream.
-    pub async fn emit_error(&mut self, error_msg: &str, error_code: Option<&str>, tx: &SseSender) {
-        let code = error_code.unwrap_or("internal_error");
-        self.last_error = Some(json!({ "code": code, "message": error_msg }));
-        let sequence_number = self.next_sequence();
-        let frame = self
-            .encoder
-            .encode_responses_error(code, error_msg, sequence_number);
-        let _ = tx.send(Ok(frame)).await;
-    }
-
-    /// The error of the last `error` event this emitter sent, if any.
-    pub fn take_error(&mut self) -> Option<serde_json::Value> {
-        self.last_error.take()
-    }
-
-    /// Emit the full mcp_list_tools output-item sequence.
-    ///
-    /// Allocates an output index, builds the tool-list JSON, then emits the four
-    /// standard events (output_item.added, mcp_list_tools.in_progress,
-    /// mcp_list_tools.completed, output_item.done) and marks the item complete.
-    ///
-    /// `server_label` is taken as an explicit parameter so callers can iterate
-    /// over multiple MCP servers without mutating the emitter's own label.
-    /// The list-tools item's events: `output_item.added`, `in_progress`, then
-    /// `completed` with the tools or, when the server's listing failed
-    /// (`error`), `failed`, and `output_item.done` with the item as the
-    /// completed response carries it (the error on it); every event carries
-    /// the item's id.
+    /// Sends the list-tools item's events from `output_item.added` to `output_item.done`, with
+    /// `completed` and the tools, or `failed` when the server's listing failed (`error`).
     pub async fn emit_mcp_list_tools_sequence(
         &mut self,
         server_label: &str,
@@ -2019,14 +1649,11 @@ impl ResponseStreamEventEmitter {
     ) -> Result<(), String> {
         let (output_index, item_id) = self.allocate_output_index(OutputItemKind::McpListTools);
 
-        // Build per-tool JSON items
         let tool_items = Self::tool_entries_to_json(tools).unwrap_or_else(|e| {
             warn!("Failed to serialize McpToolInfo to JSON: {e}");
             Vec::new()
         });
 
-        // The added item (no tools yet): the typed item's shape, which has no
-        // status; the item's progress is on its events.
         let item_in_progress = json!({
             "id": item_id,
             "type": "mcp_list_tools",
@@ -2034,15 +1661,12 @@ impl ResponseStreamEventEmitter {
             "tools": []
         });
 
-        // Emit output_item.added
         self.send_output_item_added(output_index, &item_in_progress, tx)
             .await?;
 
-        // Emit mcp_list_tools.in_progress
         let event = self.emit_mcp_list_tools_in_progress(output_index, &item_id);
         self.send_event(&event, tx).await?;
 
-        // Emit mcp_list_tools.completed, or .failed when the listing failed
         let event = if error.is_some() {
             self.emit_mcp_list_tools_failed(output_index, &item_id)
         } else {
@@ -2050,7 +1674,6 @@ impl ResponseStreamEventEmitter {
         };
         self.send_event(&event, tx).await?;
 
-        // The done item: the tools, and the listing's failure as its error
         let mut item_done = json!({
             "id": item_id,
             "type": "mcp_list_tools",
@@ -2061,8 +1684,7 @@ impl ResponseStreamEventEmitter {
             item_done["error"] = json!(error);
         }
 
-        // Emit output_item.done (the emitter keeps the item)
-        self.send_output_item_done(output_index, item_done, tx)
+        self.send_output_item_done(output_index, item_done, RETAIN_OUTPUT_ITEM, tx)
             .await?;
 
         self.complete_output_item(output_index);
@@ -2071,17 +1693,9 @@ impl ResponseStreamEventEmitter {
     }
 }
 
-/// The `x-smg-parser` value of the chat answer a Responses stream relays,
-/// which the stream's own answer carries; `None` where no parser read it
-/// (the Harmony path).
-pub(crate) type StreamParser = Option<HeaderValue>;
-
-/// One-shot signal used by streaming `/v1/responses` handlers to avoid
-/// returning HTTP 200 until the first backend request has actually started.
-/// A start brings the [`StreamParser`] of the chat answer that opened the
-/// stream, so the Responses answer built at the barrier names its reader.
-pub(crate) type StreamStartupSender = oneshot::Sender<Result<StreamParser, Response>>;
-pub(crate) type StreamStartupReceiver = oneshot::Receiver<Result<StreamParser, Response>>;
+/// A Responses stream waits for its first backend request to start before returning HTTP 200.
+pub(crate) type StreamStartupSender = oneshot::Sender<Result<Option<IssuedHeader>, Response>>;
+pub(crate) type StreamStartupReceiver = oneshot::Receiver<Result<Option<IssuedHeader>, Response>>;
 
 pub(crate) fn stream_startup_channel() -> (StreamStartupSender, StreamStartupReceiver) {
     oneshot::channel()
@@ -2090,7 +1704,7 @@ pub(crate) fn stream_startup_channel() -> (StreamStartupSender, StreamStartupRec
 #[must_use]
 pub(crate) fn signal_stream_startup(
     startup: &mut Option<StreamStartupSender>,
-    result: Result<StreamParser, Response>,
+    result: Result<Option<IssuedHeader>, Response>,
 ) -> bool {
     let Some(startup) = startup.take() else {
         return true;
@@ -2104,7 +1718,7 @@ pub(crate) async fn await_stream_startup(
     rx: SseReceiver,
 ) -> Response {
     match startup.await {
-        Ok(Ok(parser)) => naming_parser(build_sse_response(rx), parser),
+        Ok(Ok(issued)) => with_issued_session(build_sse_response(rx), issued),
         Ok(Err(response)) => response,
         Err(_) => error::internal_error(
             "responses_stream_startup_failed",
@@ -2113,25 +1727,20 @@ pub(crate) async fn await_stream_startup(
     }
 }
 
-/// `response` naming the parser that read the chat answer it relays, as the
-/// chat route names it in `x-smg-parser`: a client reading a Responses turn
-/// tells the two readers apart as it does on chat. Unchanged where none did.
-pub(crate) fn naming_parser(mut response: Response, parser: StreamParser) -> Response {
-    if let Some(parser) = parser {
-        response.headers_mut().insert(symphony::HEADER, parser);
+pub(crate) fn with_issued_session(
+    mut response: Response,
+    issued: Option<IssuedHeader>,
+) -> Response {
+    if let Some(IssuedHeader(name, value)) = issued {
+        response.headers_mut().insert(name, value);
     }
     response
 }
 
-/// Build a Server-Sent Events (SSE) response
-///
-/// Creates a Response with proper SSE headers and streaming body.
 pub(crate) fn build_sse_response(rx: SseReceiver) -> Response {
     build_sse_response_from_stream(ReceiverStream::new(rx))
 }
 
-/// [`build_sse_response`] over any body stream, for a channel that goes
-/// through an adapter (re-chunking, say) before it reaches the client.
 #[expect(
     clippy::expect_used,
     reason = "Response::builder with static headers and valid status code is infallible"
@@ -2152,14 +1761,10 @@ where
         .expect("infallible: static headers and valid status code")
 }
 
-/// What a streaming response's body holds for as long as it lives: the
-/// worker load guards and the rate-limit reservation's safety net (its
-/// `Drop` abandons a reservation the stream did not settle). Both go when
-/// the body is dropped, at the stream's end or the client's disconnect.
+/// Both guards go when the body is dropped; the reservation attachment's `Drop` abandons a
+/// reservation the stream did not settle.
 pub(crate) type BodyGuards = (Option<LoadGuards>, Option<ReservationAttachment>);
 
-/// The [`BodyGuards`] of a stream dispatched with `load_guards` under
-/// `reservation`.
 pub(crate) fn body_guards(
     load_guards: Option<LoadGuards>,
     reservation: Option<&Arc<SharedReservationHandle>>,
@@ -2170,11 +1775,6 @@ pub(crate) fn body_guards(
     )
 }
 
-/// Attach `server_label` to an MCP tool-call JSON item.
-///
-/// Only sets the field when `response_format` indicates a passthrough (mcp_call)
-/// type and a server label is provided, since built-in tool types
-/// (web_search_call, etc.) do not carry a server label.
 pub(crate) fn attach_mcp_server_label(
     item: &mut serde_json::Value,
     server_label: Option<&str>,
@@ -2186,1382 +1786,17 @@ pub(crate) fn attach_mcp_server_label(
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn invalid_tool_call_warning_is_correlated_and_content_free() {
-        use std::{
-            io::{self, Write},
-            sync::{Arc, Mutex},
-        };
-
-        #[derive(Clone)]
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let capture = Capture(bytes.clone());
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .without_time()
-            .with_target(false)
-            .with_writer(move || capture.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
-        let secret = r#"{"private_argument":"must-not-be-logged", "broken": private_token}"#;
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_diagnostic".into(), "fixture-model".into(), 0);
-        emitter.set_finish_reason(Some("tool_calls"));
-        assert_eq!(emitter.function_call_status(secret), "incomplete");
-        let warning: serde_json::Value =
-            serde_json::from_slice(&bytes.lock().unwrap()).expect("one structured warning");
-        assert_eq!(warning["fields"]["response_id"], "resp_diagnostic");
-        assert_eq!(warning["fields"]["finish_reason"], "tool_calls");
-        assert_eq!(warning["fields"]["argument_bytes"], secret.len());
-        assert_eq!(warning["fields"]["json_error_class"], "Syntax");
-        let logged = warning.to_string();
-        for private in ["private_argument", "must-not-be-logged", "private_token"] {
-            assert!(
-                !logged.contains(private),
-                "private argument content in warning"
-            );
-        }
-        let terminal = emitter.emit_completed(None);
-        assert_eq!(terminal["type"], "response.incomplete");
-        assert!(terminal["response"]["incomplete_details"].is_null());
-        assert!(terminal["response"]["error"].is_null());
-
-        bytes.lock().unwrap().clear();
-        for finish in [
-            Some("length"),
-            Some("abort"),
-            Some("cancelled"),
-            Some("steered"),
-            Some("failed"),
-            Some("error"),
-            None,
-        ] {
-            emitter.set_finish_reason(finish);
-            emitter.function_call_status(secret);
-        }
-        emitter.set_finish_reason(Some("tool_calls"));
-        emitter.function_call_status(r#"{"valid":true}"#);
-        assert!(
-            bytes.lock().unwrap().is_empty(),
-            "truncation, cancellation, steering and valid calls are not malformed-call warnings"
-        );
-    }
-
-    use super::*;
-    use crate::routers::grpc::common::responses::utils::{
-        assert_responses_api_usage, responses_api_test_usage,
-    };
-
-    /// The terminal's error for a stream the request timeout cut counts under
-    /// `stream_error` in both shapes: with the event's type as its code (an
-    /// event without a code) and with the timeout's own code. The label set
-    /// does not grow with the code.
-    #[test]
-    fn a_stream_cut_by_the_request_timeout_counts_as_a_stream_error() {
-        let without_a_code = json!({"code": "stream_error"});
-        let with_the_timeouts_code = json!({"code": REQUEST_TIMEOUT_CODE});
-        assert_eq!(failure_reason(Some(&without_a_code)), "stream_error");
-        assert_eq!(
-            failure_reason(Some(&with_the_timeouts_code)),
-            "stream_error"
-        );
-        assert_eq!(
-            failure_reason(Some(&json!({"code": "a_code_it_does_not_know"}))),
-            "other"
-        );
-    }
-
-    /// The events of one list-tools sequence for a server with no tools whose
-    /// listing failed with `error` (or succeeded, `None`), read back from the
-    /// stream in order.
-    async fn list_tools_sequence_events(error: Option<&str>) -> Vec<serde_json::Value> {
-        let (tx, mut rx) = sse_channel();
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        emitter
-            .emit_mcp_list_tools_sequence("conf", &[], error, &tx)
-            .await
-            .unwrap();
-        drop(tx);
-        let mut events = Vec::new();
-        while let Some(Ok(bytes)) = rx.recv().await {
-            let frame = String::from_utf8(bytes.to_vec()).unwrap();
-            let data = frame.split("data: ").nth(1).unwrap().trim();
-            events.push(serde_json::from_str::<serde_json::Value>(data).unwrap());
-        }
-        events
-    }
-
-    /// The list item's `in_progress` and `completed` (or `failed`) events
-    /// carry the item's id and output index, as the call events do: a
-    /// client joins them to the item's `output_item.added` by `item_id`.
-    #[tokio::test]
-    async fn the_list_tools_events_carry_the_items_id() {
-        for error in [None, Some("Mcp error: -32603: tools/list refused")] {
-            let events = list_tools_sequence_events(error).await;
-            assert_eq!(events.len(), 4);
-            let item_id = events[0]["item"]["id"]
-                .as_str()
-                .expect("the added item's id");
-            assert!(!item_id.is_empty());
-            for event in &events[1..3] {
-                assert_eq!(event["item_id"], item_id, "{}", event["type"]);
-                assert_eq!(event["output_index"], 0, "{}", event["type"]);
-            }
-            assert_eq!(events[3]["item"]["id"], item_id);
-        }
-    }
-
-    /// A server whose listing failed streams its list item as `added`,
-    /// `mcp_list_tools.in_progress`, `mcp_list_tools.failed`, then
-    /// `output_item.done` whose item carries the error and no tools; a
-    /// listed server streams `completed` and an item without an error.
-    #[tokio::test]
-    async fn a_failed_listing_streams_the_failed_event_and_the_items_error() {
-        let failed =
-            list_tools_sequence_events(Some("Mcp error: -32603: tools/list refused")).await;
-        assert_eq!(
-            failed
-                .iter()
-                .map(|e| e["type"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            [
-                "response.output_item.added",
-                "response.mcp_list_tools.in_progress",
-                "response.mcp_list_tools.failed",
-                "response.output_item.done",
-            ]
-        );
-        assert_eq!(failed[2].get("error"), None, "the failure is on the item");
-        assert_eq!(failed[2]["output_index"], 0);
-        let item = &failed[3]["item"];
-        assert_eq!(item["type"], "mcp_list_tools");
-        assert_eq!(item["server_label"], "conf");
-        assert_eq!(item["error"], "Mcp error: -32603: tools/list refused");
-        assert_eq!(item["tools"], json!([]));
-
-        let listed = list_tools_sequence_events(None).await;
-        assert_eq!(
-            listed
-                .iter()
-                .map(|e| e["type"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            [
-                "response.output_item.added",
-                "response.mcp_list_tools.in_progress",
-                "response.mcp_list_tools.completed",
-                "response.output_item.done",
-            ]
-        );
-        assert_eq!(listed[3]["item"].get("error"), None);
-    }
-
-    /// The streamed list item has the typed item's shape: the added and the
-    /// done item carry `id`, `type`, `server_label`, `tools` (and `error`
-    /// when the listing failed) and no `status`, as the non-streaming form
-    /// does; both parse as the typed item.
-    #[tokio::test]
-    async fn the_streamed_list_item_has_the_typed_items_shape() {
-        fn keys(item: &serde_json::Value) -> Vec<&str> {
-            let mut keys: Vec<&str> = item
-                .as_object()
-                .expect("an item object")
-                .keys()
-                .map(String::as_str)
-                .collect();
-            keys.sort_unstable();
-            keys
-        }
-        for error in [None, Some("Mcp error: -32603: tools/list refused")] {
-            let events = list_tools_sequence_events(error).await;
-            let (added, done) = (&events[0]["item"], &events[3]["item"]);
-            assert_eq!(keys(added), ["id", "server_label", "tools", "type"]);
-            let mut done_keys = vec!["id", "server_label", "tools", "type"];
-            if error.is_some() {
-                done_keys.insert(0, "error");
-            }
-            assert_eq!(keys(done), done_keys);
-            for item in [added, done] {
-                let typed: ResponseOutputItem =
-                    serde_json::from_value(item.clone()).expect("the typed item");
-                assert!(matches!(typed, ResponseOutputItem::McpListTools { .. }));
-                assert_eq!(
-                    &serde_json::to_value(&typed).expect("the typed item serialises"),
-                    item,
-                    "the streamed item is the typed item's own serialisation"
-                );
-            }
-        }
-    }
-
-    /// The typed text-delta event writes the frame the `json!` event wrote,
-    /// byte for byte (the same keys in the same order, the same escaping, the
-    /// same sequence number), and accumulates the text the same way.
-    #[tokio::test]
-    async fn the_typed_text_delta_is_the_json_event_frame_byte_for_byte() {
-        let frames = |mut emitter: ResponseStreamEventEmitter, typed: bool| async move {
-            let (tx, mut rx) = sse_channel();
-            for (index, delta) in ["héllo \"there\"\n", "", "\u{1F600} tab\t"]
-                .into_iter()
-                .enumerate()
-            {
-                if typed {
-                    emitter
-                        .send_text_delta(delta, 1, "msg_1", index, &tx)
-                        .await
-                        .unwrap();
-                } else {
-                    // The event as the `json!` map wrote it before the typed form.
-                    emitter.accumulated_text.push_str(delta);
-                    let event = json!({
-                        "type": OutputTextEvent::DELTA,
-                        "sequence_number": emitter.next_sequence(),
-                        "output_index": 1,
-                        "item_id": "msg_1",
-                        "content_index": index,
-                        "delta": delta
-                    });
-                    emitter.send_event(&event, &tx).await.unwrap();
-                }
-            }
-            drop(tx);
-            let mut frames = Vec::new();
-            while let Some(Ok(bytes)) = rx.recv().await {
-                frames.push(bytes);
-            }
-            (frames, emitter.accumulated_text.clone())
-        };
-        let new =
-            |seq| ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), seq);
-        let (json_frames, json_text) = frames(new(7), false).await;
-        let (typed_frames, typed_text) = frames(new(7), true).await;
-        assert_eq!(typed_frames, json_frames);
-        assert_eq!(typed_text, json_text);
-        assert!(std::str::from_utf8(&typed_frames[0])
-            .unwrap()
-            .starts_with("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":"));
-    }
-
-    /// A call's arguments fragment sent typed writes the frame the `json!`
-    /// event wrote, byte for byte, under the function call's event name and
-    /// under the MCP call's.
-    #[tokio::test]
-    async fn the_typed_arguments_delta_is_the_json_event_frame_byte_for_byte() {
-        let frames = |mut emitter: ResponseStreamEventEmitter, typed: bool| async move {
-            let (tx, mut rx) = sse_channel();
-            for kind in [
-                FunctionCallEvent::ARGUMENTS_DELTA,
-                McpEvent::CALL_ARGUMENTS_DELTA,
-            ] {
-                for delta in ["{\"city\":\"Pa", "", "r\u{ed}s\"}\n\u{1F600}"] {
-                    if typed {
-                        emitter
-                            .send_arguments_delta_best_effort(kind, delta, 1, "fc_1", &tx)
-                            .await;
-                    } else {
-                        // The event as the `json!` map wrote it before the typed form.
-                        let event = json!({
-                            "type": kind,
-                            "sequence_number": emitter.next_sequence(),
-                            "output_index": 1,
-                            "item_id": "fc_1",
-                            "delta": delta
-                        });
-                        emitter.send_event(&event, &tx).await.unwrap();
-                    }
-                }
-            }
-            drop(tx);
-            let mut frames = Vec::new();
-            while let Some(Ok(bytes)) = rx.recv().await {
-                frames.push(bytes);
-            }
-            frames
-        };
-        let new = || ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        let typed_frames = frames(new(), true).await;
-        assert_eq!(typed_frames, frames(new(), false).await);
-        assert!(std::str::from_utf8(&typed_frames[3])
-            .unwrap()
-            .starts_with("event: response.mcp_call_arguments.delta\ndata: {\"type\":\"response.mcp_call_arguments.delta\",\"sequence_number\":3,"));
-    }
-
-    /// The five typed lifecycle events write the frames the `json!` events
-    /// wrote, byte for byte (the same keys in the same order, the same
-    /// escaping, the same sequence numbers), the text part's text included,
-    /// for a foreground response and for a background one (whose created
-    /// frame says `queued`).
-    #[tokio::test]
-    async fn the_typed_lifecycle_events_are_the_json_event_frames_byte_for_byte() {
-        let text = "h\u{e9}llo \"there\"\n\u{1F600}";
-        let frames = |mut emitter: ResponseStreamEventEmitter, typed: bool, background: bool| async move {
-            let (tx, mut rx) = sse_channel();
-            emitter.background = background;
-            emitter.accumulated_text.push_str(text);
-            if typed {
-                emitter.send_created(&tx).await.unwrap();
-                emitter.send_in_progress(&tx).await.unwrap();
-                emitter
-                    .send_content_part_added(2, "msg_1", 0, &tx)
-                    .await
-                    .unwrap();
-                emitter.send_text_done(2, "msg_1", 0, &tx).await.unwrap();
-                emitter
-                    .send_content_part_done(2, "msg_1", 0, &tx)
-                    .await
-                    .unwrap();
-            } else {
-                // The events as the `json!` maps wrote them before the typed forms.
-                let events = [
-                    json!({
-                        "type": ResponseEvent::CREATED,
-                        "sequence_number": emitter.next_sequence(),
-                        "response": {
-                            "id": emitter.response_id,
-                            "object": "response",
-                            "created_at": emitter.created_at,
-                            "status": if emitter.background { "queued" } else { "in_progress" },
-                            "background": emitter.background,
-                            "model": emitter.model,
-                            "output": []
-                        }
-                    }),
-                    json!({
-                        "type": ResponseEvent::IN_PROGRESS,
-                        "sequence_number": emitter.next_sequence(),
-                        "response": {
-                            "id": emitter.response_id,
-                            "object": "response",
-                            "status": "in_progress"
-                        }
-                    }),
-                    json!({
-                        "type": ContentPartEvent::ADDED,
-                        "sequence_number": emitter.next_sequence(),
-                        "output_index": 2,
-                        "item_id": "msg_1",
-                        "content_index": 0,
-                        "part": { "type": "output_text", "text": "" }
-                    }),
-                    json!({
-                        "type": OutputTextEvent::DONE,
-                        "sequence_number": emitter.next_sequence(),
-                        "output_index": 2,
-                        "item_id": "msg_1",
-                        "content_index": 0,
-                        "text": text
-                    }),
-                    json!({
-                        "type": ContentPartEvent::DONE,
-                        "sequence_number": emitter.next_sequence(),
-                        "output_index": 2,
-                        "item_id": "msg_1",
-                        "content_index": 0,
-                        "part": { "type": "output_text", "text": text }
-                    }),
-                ];
-                for event in &events {
-                    emitter.send_event(event, &tx).await.unwrap();
-                }
-            }
-            drop(tx);
-            let mut frames = Vec::new();
-            while let Some(Ok(bytes)) = rx.recv().await {
-                frames.push(bytes);
-            }
-            frames
-        };
-        let new = |created_at| {
-            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), created_at)
-        };
-        let json_frames = frames(new(3), false, false).await;
-        let typed_frames = frames(new(3), true, false).await;
-        assert_eq!(typed_frames.len(), 5);
-        assert_eq!(typed_frames, json_frames);
-        // A background response: the created frame says queued, in the same place.
-        let json_queued = frames(new(3), false, true).await;
-        let typed_queued = frames(new(3), true, true).await;
-        assert_eq!(typed_queued, json_queued);
-        assert!(std::str::from_utf8(&typed_queued[0])
-            .unwrap()
-            .contains("\"status\":\"queued\",\"background\":true,\"model\""));
-        assert!(std::str::from_utf8(&typed_frames[0])
-            .unwrap()
-            .starts_with("event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_test\",\"object\":\"response\",\"created_at\":3,\"status\":\"in_progress\""));
-    }
-
-    /// The terminal event's keys stay in the order the `json!` maps wrote
-    /// them with the moved-in values where the copies were: `output` last of
-    /// the response object's base keys, before the usage and the request
-    /// fields; `response` last of the event's keys. The kept item is the one
-    /// the event carries.
-    #[tokio::test]
-    async fn the_terminal_event_keeps_its_key_order_with_the_moved_in_values() {
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        emitter.set_original_request(
-            serde_json::from_value(json!({"model": "test-model", "input": "hi"})).unwrap(),
-        );
-        let (tx, _rx) = sse_channel();
-        let (index, id) = emitter.allocate_output_index(OutputItemKind::Message);
-        let item = json!({
-            "id": id,
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "hello"}],
-            "status": "completed"
-        });
-        emitter
-            .send_output_item_done(index, item.clone(), &tx)
-            .await
-            .unwrap();
-        emitter.complete_output_item(index);
-        let usage = json!({"input_tokens": 3, "output_tokens": 2, "total_tokens": 5});
-
-        let event = emitter.emit_completed(Some(usage.clone()));
-
-        let keys = |value: &serde_json::Value| -> Vec<String> {
-            value.as_object().unwrap().keys().cloned().collect()
-        };
-        assert_eq!(keys(&event), ["type", "sequence_number", "response"]);
-        let response_keys = keys(&event["response"]);
-        assert_eq!(
-            response_keys[..8],
-            [
-                "id",
-                "object",
-                "created_at",
-                "status",
-                "background",
-                "model",
-                "output",
-                "usage"
-            ]
-        );
-        // The request's fields follow, as the builder adds them.
-        assert!(
-            response_keys[8..].iter().any(|key| key == "store")
-                && response_keys[8..].iter().any(|key| key == "tool_choice"),
-            "{response_keys:?}"
-        );
-        assert_eq!(event["response"]["output"], json!([item]));
-        assert_eq!(event["response"]["usage"], usage);
-        assert_eq!(event["type"], ResponseEvent::COMPLETED);
-    }
-
-    /// The two typed output item events write the frames the `json!` events
-    /// wrote, byte for byte (the same keys in the same order, the same
-    /// escaping, the same sequence numbers), and the item the done event
-    /// keeps is the one the terminal event carries.
-    #[tokio::test]
-    async fn the_output_item_frames_are_the_json_event_frames_byte_for_byte() {
-        let item = json!({
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "h\u{e9}llo \"there\"\n\u{1F600}"}],
-            "status": "completed"
-        });
-        let new =
-            |seq| ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), seq);
-        let frames_of = |mut rx: SseReceiver| async move {
-            let mut frames: Vec<Bytes> = Vec::new();
-            while let Some(Ok(bytes)) = rx.recv().await {
-                frames.push(bytes);
-            }
-            frames
-        };
-
-        let (tx, rx) = sse_channel();
-        let mut emitter = new(7);
-        let (index, _) = emitter.allocate_output_index(OutputItemKind::Message);
-        emitter
-            .send_output_item_added(index, &item, &tx)
-            .await
-            .unwrap();
-        emitter
-            .send_output_item_done(index, item.clone(), &tx)
-            .await
-            .unwrap();
-        emitter.complete_output_item(index);
-        drop(tx);
-        let typed_frames = frames_of(rx).await;
-
-        // The events as the `json!` maps wrote them before the typed forms.
-        let (tx, rx) = sse_channel();
-        let mut json_emitter = new(7);
-        for kind in [OutputItemEvent::ADDED, OutputItemEvent::DONE] {
-            let event = json!({
-                "type": kind,
-                "sequence_number": json_emitter.next_sequence(),
-                "output_index": index,
-                "item": &item
-            });
-            json_emitter.send_event(&event, &tx).await.unwrap();
-        }
-        drop(tx);
-        let json_frames = frames_of(rx).await;
-
-        assert_eq!(typed_frames.len(), 2);
-        assert_eq!(typed_frames, json_frames);
-        let terminal = emitter.emit_completed(None);
-        assert_eq!(terminal["response"]["output"][0], item);
-    }
-
-    /// The frame of an event: its `type` on the `event:` line and the JSON on
-    /// the `data:` line, the text escaped as JSON; an error frame has no
-    /// `event:` line.
-    #[tokio::test]
-    async fn an_event_frame_names_its_type_and_an_error_frame_does_not() {
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        let (tx, mut rx) = sse_channel();
-        emitter
-            .send_text_delta("héllo \"there\"\n", 1, "msg_1", 0, &tx)
-            .await
-            .unwrap();
-        emitter
-            .emit_error("engine unavailable", Some("server_error"), &tx)
-            .await;
-        drop(tx);
-        let mut frames = Vec::new();
-        while let Some(Ok(bytes)) = rx.recv().await {
-            frames.push(String::from_utf8(bytes.to_vec()).unwrap());
-        }
-        let delta = OutputTextEvent::DELTA;
-        assert_eq!(
-            frames,
-            [
-                format!(
-                    "event: {delta}\ndata: {{\"type\":\"{delta}\",\"sequence_number\":0,\
-                     \"output_index\":1,\"item_id\":\"msg_1\",\"content_index\":0,\
-                     \"delta\":\"héllo \\\"there\\\"\\n\"}}\n\n"
-                ),
-                "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"engine \
-                 unavailable\",\"param\":null,\"sequence_number\":1}\n\n"
-                    .to_string(),
-            ]
-        );
-    }
-
-    /// A run that ends as failed before its terminal (the tool-call limit)
-    /// stores what the stream carries: `failed`, the error, the items still
-    /// held by the emitter, the usage; the terminal drains them afterwards.
-    #[tokio::test]
-    async fn the_failed_final_object_keeps_the_items_the_error_and_the_usage() {
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        let (index, id) = emitter.allocate_output_index(OutputItemKind::FunctionCall);
-        let item = json!({"id": id, "type": "function_call", "call_id": "call_test", "name": "lookup", "arguments": "{}", "status": "completed"});
-        let (tx, _rx) = sse_channel();
-        emitter
-            .send_output_item_added(index, &item, &tx)
-            .await
-            .unwrap();
-        emitter
-            .send_output_item_done(index, item, &tx)
-            .await
-            .unwrap();
-        emitter.complete_output_item(index);
-        let error = json!({
-            "code": "max_tool_calls_exceeded",
-            "message": "Reached the max_tool_calls limit (1) before executing the remaining tool calls.",
-        });
-
-        let response = emitter.finalize_failed(Some(Usage::from_counts(3, 2)), error.clone());
-
-        assert_eq!(response.status, ResponseStatus::Failed);
-        assert_eq!(response.error, Some(error.clone()));
-        assert!(response.incomplete_details.is_none());
-        let stored = serde_json::to_value(&response).unwrap();
-        assert_eq!(stored["output"][0]["name"], "lookup", "{stored}");
-        assert_eq!(stored["usage"]["total_tokens"], 5, "{stored}");
-        // The terminal built afterwards still carries the item.
-        let terminal = emitter.emit_completed(None);
-        assert_eq!(terminal["response"]["output"][0]["name"], "lookup");
-    }
-
-    #[tokio::test]
-    async fn the_error_event_is_remembered_for_the_stream_runner() {
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_test".to_string(), "test-model".to_string(), 1);
-        assert!(emitter.take_error().is_none());
-        let (tx, mut rx) = sse_channel();
-        emitter
-            .emit_error("Pipeline execution failed", Some("pipeline_error"), &tx)
-            .await;
-        let frame = rx.recv().await.expect("the error frame").expect("a frame");
-        assert!(frame.starts_with(b"data: "), "{frame:?}");
-        let error = emitter.take_error().expect("remembered");
-        assert_eq!(error["code"], "pipeline_error");
-        assert_eq!(error["message"], "Pipeline execution failed");
-        assert!(emitter.take_error().is_none(), "taken once");
-    }
-
-    /// The emitter's error event is the frame every router writes for a
-    /// failed Responses stream, at the emitter's own sequence number.
-    #[tokio::test]
-    async fn the_error_frame_is_the_shared_responses_error_frame() {
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        let (tx, mut rx) = sse_channel();
-        emitter.send_created(&tx).await.unwrap();
-        emitter
-            .emit_error(
-                "Stream read error: connection reset",
-                Some("stream_error"),
-                &tx,
-            )
-            .await;
-        drop(tx);
-        let _created = rx.recv().await.expect("the created frame");
-        let frame = rx.recv().await.expect("the error frame").expect("a frame");
-        assert_eq!(
-            frame,
-            SseEncoder::new().encode_responses_error(
-                "stream_error",
-                "Stream read error: connection reset",
-                1
-            )
-        );
-        assert!(rx.recv().await.is_none(), "nothing follows the error event");
-    }
-
-    #[test]
-    fn finalized_streaming_response_serializes_responses_api_usage() {
-        let emitter =
-            ResponseStreamEventEmitter::new("resp_test".to_string(), "test-model".to_string(), 1);
-
-        let usage = responses_api_test_usage();
-        let wire = serde_json::to_value(emitter.finalize(Some(usage)))
-            .expect("finalized response should serialize");
-        assert_responses_api_usage(&wire);
-    }
-
-    #[tokio::test]
-    async fn await_stream_startup_returns_backend_error_response() {
-        let (startup_tx, startup_rx) = stream_startup_channel();
-        let (_sse_tx, sse_rx) = sse_channel();
-        let response = Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .body(Body::empty())
-            .expect("test response should build");
-
-        assert!(startup_tx.send(Err(response)).is_ok());
-
-        let response = await_stream_startup(startup_rx, sse_rx).await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[tokio::test]
-    async fn signal_stream_startup_returns_sse_after_success() {
-        let (startup_tx, startup_rx) = stream_startup_channel();
-        let (_sse_tx, sse_rx) = sse_channel();
-        let mut startup = Some(startup_tx);
-
-        assert!(signal_stream_startup(&mut startup, Ok(None)));
-        assert!(startup.is_none());
-
-        let response = await_stream_startup(startup_rx, sse_rx).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(CONTENT_TYPE),
-            Some(&HeaderValue::from_static(
-                "text/event-stream; charset=utf-8"
-            ))
-        );
-    }
-
-    /// A started stream's answer names the parser the barrier brought, as the
-    /// chat answer it relays does; a start without one names none.
-    #[tokio::test]
-    async fn a_started_stream_names_the_parser_the_barrier_brought() {
-        for parser in [Some(HeaderValue::from_static("symphony")), None] {
-            let (startup_tx, startup_rx) = stream_startup_channel();
-            let (_sse_tx, sse_rx) = sse_channel();
-            let mut startup = Some(startup_tx);
-
-            assert!(signal_stream_startup(&mut startup, Ok(parser.clone())));
-
-            let response = await_stream_startup(startup_rx, sse_rx).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.headers().get(symphony::HEADER), parser.as_ref());
-        }
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/common/responses/streaming/tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod namespace_tests {
-    use super::*;
-    use crate::routers::grpc::common::responses::utils::namespace_test_request;
-    #[tokio::test]
-    async fn namespace_stream_events_and_completed_output_agree() {
-        let request: ResponsesRequest = namespace_test_request();
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        emitter.set_original_request(request);
-        let (index, id) = emitter.allocate_output_index(OutputItemKind::FunctionCall);
-        let item = json!({"id":id,"type":"function_call","call_id":"call_test","name":"weather.lookup","arguments":"{}","status":"completed"});
-        let (tx, mut rx) = sse_channel();
-        emitter
-            .send_output_item_added(index, &item, &tx)
-            .await
-            .unwrap();
-        emitter
-            .send_output_item_done(index, item, &tx)
-            .await
-            .unwrap();
-        for _ in 0..2 {
-            let frame = rx
-                .recv()
-                .await
-                .expect("a frame")
-                .expect("a frame, not an error");
-            let text = String::from_utf8(frame.to_vec()).unwrap();
-            let data = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
-            let event: serde_json::Value = serde_json::from_str(data).unwrap();
-            assert_eq!(event["item"]["name"], "lookup", "{text}");
-            assert_eq!(event["item"]["namespace"], "weather", "{text}");
-        }
-        emitter.complete_output_item(index);
-        let event = emitter.emit_completed(None);
-        assert_eq!(event["response"]["output"][0]["name"], "lookup");
-        assert_eq!(event["response"]["output"][0]["namespace"], "weather");
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/common/responses/streaming/namespace_tests.rs"]
+mod namespace_tests;
 
 #[cfg(test)]
-mod process_chunk_tests {
-    use tokio::sync::mpsc;
-
-    use super::*;
-    use crate::routers::grpc::common::responses::utils::decode_reasoning_content;
-
-    fn chunk(
-        delta: serde_json::Value,
-        finish_reason: Option<&str>,
-    ) -> ChatCompletionStreamResponse {
-        serde_json::from_value(json!({
-            "id": "chat_test",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": "test-model",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
-        }))
-        .unwrap()
-    }
-
-    /// Drive `chunks` through a fresh emitter; return the emitted events in
-    /// order plus the terminal `response.completed`/`response.incomplete`
-    /// event.
-    async fn stream_with_terminal(
-        request: serde_json::Value,
-        chunks: &[ChatCompletionStreamResponse],
-    ) -> (Vec<serde_json::Value>, serde_json::Value) {
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        emitter.set_original_request(serde_json::from_value(request).unwrap());
-        let (tx, mut rx) = mpsc::channel(256);
-        for chunk in chunks {
-            emitter.process_chunk(chunk, &tx).await.unwrap();
-        }
-        drop(tx);
-        let mut events = Vec::new();
-        while let Some(Ok(bytes)) = rx.recv().await {
-            let text = String::from_utf8(bytes.to_vec()).unwrap();
-            let data = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
-            events.push(serde_json::from_str(data).unwrap());
-        }
-        let terminal = emitter.emit_completed(None);
-        (events, terminal)
-    }
-
-    /// Drive `chunks` through a fresh emitter; return the emitted events in
-    /// order plus the `output` array of the terminal event.
-    async fn stream(
-        request: serde_json::Value,
-        chunks: &[ChatCompletionStreamResponse],
-    ) -> (Vec<serde_json::Value>, serde_json::Value) {
-        let (events, terminal) = stream_with_terminal(request, chunks).await;
-        (events, terminal["response"]["output"].clone())
-    }
-
-    fn types(events: &[serde_json::Value]) -> Vec<&str> {
-        events.iter().map(|e| e["type"].as_str().unwrap()).collect()
-    }
-
-    #[tokio::test]
-    async fn reasoning_then_function_call_stream_as_paired_items() {
-        let (events, output) = stream(
-            json!({"model": "test-model", "input": "hi", "include": ["reasoning.encrypted_content"]}),
-            &[
-                chunk(json!({"reasoning_content": "thi"}), None),
-                chunk(json!({"reasoning_content": "nk"}), None),
-                chunk(
-                    json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
-                        "function": {"name": "get_weather", "arguments": ""}}]}),
-                    None,
-                ),
-                chunk(
-                    json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"city\":"}}]}),
-                    None,
-                ),
-                chunk(
-                    json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"Paris\"}"}}]}),
-                    None,
-                ),
-                chunk(json!({}), Some("tool_calls")),
-            ],
-        )
-        .await;
-
-        assert_eq!(
-            types(&events),
-            [
-                "response.output_item.added",
-                "response.content_part.added",
-                "response.reasoning_text.delta",
-                "response.reasoning_text.delta",
-                "response.reasoning_text.done",
-                "response.content_part.done",
-                "response.output_item.done",
-                "response.output_item.added",
-                "response.function_call_arguments.delta",
-                "response.function_call_arguments.delta",
-                "response.function_call_arguments.done",
-                "response.output_item.done",
-            ]
-        );
-        assert_eq!(
-            events[1]["part"],
-            json!({"type": "reasoning_text", "text": ""})
-        );
-        assert_eq!(events[5]["part"], output[0]["content"][0]);
-        for event in &events[1..6] {
-            assert_eq!(event["item_id"], output[0]["id"]);
-            assert_eq!(event["output_index"], 0);
-            assert_eq!(event["content_index"], 0);
-        }
-        let seq: Vec<u64> = events
-            .iter()
-            .map(|e| e["sequence_number"].as_u64().unwrap())
-            .collect();
-        assert!(seq.windows(2).all(|w| w[0] < w[1]));
-
-        assert_eq!(output[0]["type"], "reasoning");
-        assert_eq!(
-            output[0]["content"],
-            json!([{"type": "reasoning_text", "text": "think"}])
-        );
-        assert_eq!(
-            decode_reasoning_content(output[0]["encrypted_content"].as_str().unwrap()).as_deref(),
-            Some("think")
-        );
-        assert_eq!(output[1]["type"], "function_call");
-        assert_eq!(output[1]["call_id"], "call_1");
-        assert_eq!(output[1]["name"], "get_weather");
-        assert_eq!(output[1]["arguments"], "{\"city\":\"Paris\"}");
-        assert_eq!(output[1]["status"], "completed");
-        // Each output_item.done carries the item response.completed reports.
-        assert_eq!(events[6]["item"], output[0]);
-        assert_eq!(events[11]["item"], output[1]);
-        assert_eq!(events[10]["arguments"], "{\"city\":\"Paris\"}");
-    }
-
-    /// The reasoning text delta and the function-call arguments delta of a
-    /// chunk write the frames their `json!` events wrote, byte for byte: the
-    /// same keys in the same order, the same escaping, the same sequence
-    /// numbers.
-    #[tokio::test]
-    async fn the_typed_reasoning_and_arguments_deltas_are_the_json_event_frames_byte_for_byte() {
-        let new = || ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        let mut emitter = new();
-        let (tx, mut rx) = mpsc::channel(256);
-        for chunk in [
-            chunk(json!({"reasoning_content": "th\u{e9} \"why\"\n"}), None),
-            chunk(json!({"reasoning_content": "\u{1F600} tab\t"}), None),
-            chunk(
-                json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
-                    "function": {"name": "get_weather", "arguments": "{\"city\":"}}]}),
-                None,
-            ),
-            chunk(
-                json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"Paris\"}\n"}}]}),
-                None,
-            ),
-        ] {
-            emitter.process_chunk(&chunk, &tx).await.unwrap();
-        }
-        drop(tx);
-        let mut typed = Vec::new();
-        while let Some(Ok(bytes)) = rx.recv().await {
-            typed.push(bytes);
-        }
-        assert_eq!(typed.len(), 10);
-        let item_id = |frame: usize| {
-            let text = std::str::from_utf8(&typed[frame]).unwrap();
-            let data = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
-            serde_json::from_str::<serde_json::Value>(data).unwrap()["item_id"].clone()
-        };
-
-        // The four deltas as the `json!` maps wrote them before the typed form.
-        let mut emitter = new();
-        let (tx, mut rx) = mpsc::channel(8);
-        for event in [
-            json!({"type": "response.reasoning_text.delta", "sequence_number": 2,
-                "output_index": 0, "item_id": item_id(2), "content_index": 0,
-                "delta": "th\u{e9} \"why\"\n"}),
-            json!({"type": "response.reasoning_text.delta", "sequence_number": 3,
-                "output_index": 0, "item_id": item_id(3), "content_index": 0,
-                "delta": "\u{1F600} tab\t"}),
-            json!({"type": "response.function_call_arguments.delta", "sequence_number": 8,
-                "output_index": 1, "item_id": item_id(8), "delta": "{\"city\":"}),
-            json!({"type": "response.function_call_arguments.delta", "sequence_number": 9,
-                "output_index": 1, "item_id": item_id(9), "delta": "\"Paris\"}\n"}),
-        ] {
-            emitter.send_event(&event, &tx).await.unwrap();
-        }
-        drop(tx);
-        let mut json_frames = Vec::new();
-        while let Some(Ok(bytes)) = rx.recv().await {
-            json_frames.push(bytes);
-        }
-        assert_eq!(
-            [&typed[2], &typed[3], &typed[8], &typed[9]],
-            [
-                &json_frames[0],
-                &json_frames[1],
-                &json_frames[2],
-                &json_frames[3]
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn one_chunk_carrying_reasoning_content_and_a_call_emits_them_in_that_order() {
-        // One chunk with every kind of delta at once: the reasoning item
-        // opens first, the content closes it and opens the message, the
-        // call opens its item, and the finish closes the message and the
-        // call, in that order.
-        let (events, output) = stream(
-            json!({"model": "test-model", "input": "hi"}),
-            &[chunk(
-                json!({
-                    "reasoning_content": "think",
-                    "content": "answer",
-                    "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
-                        "function": {"name": "get_weather", "arguments": "{}"}}]
-                }),
-                Some("tool_calls"),
-            )],
-        )
-        .await;
-        assert_eq!(
-            types(&events),
-            [
-                "response.output_item.added",
-                "response.content_part.added",
-                "response.reasoning_text.delta",
-                "response.reasoning_text.done",
-                "response.content_part.done",
-                "response.output_item.done",
-                "response.output_item.added",
-                "response.content_part.added",
-                "response.output_text.delta",
-                "response.output_item.added",
-                "response.function_call_arguments.delta",
-                "response.output_text.done",
-                "response.content_part.done",
-                "response.output_item.done",
-                "response.function_call_arguments.done",
-                "response.output_item.done",
-            ]
-        );
-        assert_eq!(
-            output
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|item| item["type"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["reasoning", "message", "function_call"]
-        );
-        assert_eq!(output[0]["content"][0]["text"], "think");
-        assert_eq!(output[1]["content"][0]["text"], "answer");
-        assert_eq!(output[2]["arguments"], "{}");
-    }
-
-    #[tokio::test]
-    async fn custom_tool_call_streams_as_custom_input() {
-        let (events, output) = stream(
-            json!({"model": "test-model", "input": "hi",
-                "tools": [{"type": "custom", "name": "emit_command"}]}),
-            &[
-                chunk(
-                    json!({"tool_calls": [{"index": 0, "id": "call_c", "type": "function",
-                        "function": {"name": "emit_command", "arguments": "{\"input\": \"pwd\"}"}}]}),
-                    None,
-                ),
-                chunk(json!({}), Some("tool_calls")),
-            ],
-        )
-        .await;
-
-        assert_eq!(
-            types(&events),
-            [
-                "response.output_item.added",
-                "response.custom_tool_call_input.delta",
-                "response.custom_tool_call_input.done",
-                "response.output_item.done",
-            ]
-        );
-        assert_eq!(events[0]["item"]["type"], "custom_tool_call");
-        assert_eq!(events[1]["delta"], "pwd");
-        assert_eq!(events[2]["input"], "pwd");
-        assert_eq!(output[0]["type"], "custom_tool_call");
-        assert_eq!(output[0]["input"], "pwd");
-        // The item's id is a custom tool call's own, the same on the event and
-        // in the final output.
-        let id = events[0]["item"]["id"].as_str().unwrap_or_default();
-        assert!(id.starts_with("ctc_"), "{}", events[0]);
-        assert_eq!(output[0]["id"], id);
-        assert_eq!(output[0]["call_id"], "call_c");
-        assert_eq!(events[3]["item"], output[0]);
-    }
-
-    #[tokio::test]
-    async fn text_after_reasoning_closes_the_reasoning_item_first() {
-        let (events, output) = stream(
-            json!({"model": "test-model", "input": "hi"}),
-            &[
-                chunk(json!({"reasoning_content": "why"}), None),
-                chunk(json!({"content": "Hel"}), None),
-                chunk(json!({"content": "lo"}), None),
-                chunk(json!({}), Some("stop")),
-            ],
-        )
-        .await;
-
-        assert_eq!(
-            types(&events),
-            [
-                "response.output_item.added",
-                "response.content_part.added",
-                "response.reasoning_text.delta",
-                "response.reasoning_text.done",
-                "response.content_part.done",
-                "response.output_item.done",
-                "response.output_item.added",
-                "response.content_part.added",
-                "response.output_text.delta",
-                "response.output_text.delta",
-                "response.output_text.done",
-                "response.content_part.done",
-                "response.output_item.done",
-            ]
-        );
-        assert_eq!(events[1]["part"]["type"], "reasoning_text");
-        assert_eq!(events[4]["part"], output[0]["content"][0]);
-        assert_eq!(events[7]["part"]["type"], "output_text");
-        assert_eq!(events[11]["part"], output[1]["content"][0]);
-        assert_eq!(events[1]["item_id"], output[0]["id"]);
-        assert_eq!(events[7]["item_id"], output[1]["id"]);
-        assert_eq!(output[0]["type"], "reasoning");
-        assert!(output[0].get("encrypted_content").is_none());
-        assert_eq!(output[1]["type"], "message");
-        assert_eq!(output[1]["content"][0]["text"], "Hello");
-        // The deltas through the emitter's own path carry the item's id, the
-        // text of their chunk and consecutive sequence numbers.
-        assert_eq!(events[8]["item_id"], output[1]["id"]);
-        assert_eq!(events[9]["item_id"], output[1]["id"]);
-        assert_eq!(
-            (events[8]["delta"].as_str(), events[9]["delta"].as_str()),
-            (Some("Hel"), Some("lo"))
-        );
-        for pair in events.windows(2) {
-            assert_eq!(
-                pair[1]["sequence_number"].as_u64(),
-                pair[0]["sequence_number"].as_u64().map(|s| s + 1)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn reasoning_truncation_closes_content_part_before_incomplete() {
-        let (events, terminal) = stream_with_terminal(
-            json!({"model": "test-model", "input": "hi"}),
-            &[
-                chunk(json!({"reasoning_content": "still thinking"}), None),
-                chunk(json!({}), Some("length")),
-            ],
-        )
-        .await;
-        assert_eq!(
-            types(&events),
-            [
-                "response.output_item.added",
-                "response.content_part.added",
-                "response.reasoning_text.delta",
-                "response.reasoning_text.done",
-                "response.content_part.done",
-                "response.output_item.done",
-            ]
-        );
-        assert_eq!(terminal["type"], "response.incomplete");
-        assert_eq!(terminal["response"]["status"], "incomplete");
-        assert_eq!(
-            terminal["response"]["incomplete_details"]["reason"],
-            "max_output_tokens"
-        );
-        assert_eq!(
-            events[4]["part"],
-            json!({"type": "reasoning_text", "text": "still thinking"})
-        );
-        assert_eq!(events[4]["part"], events[5]["item"]["content"][0]);
-        assert_eq!(events[1]["item_id"], events[4]["item_id"]);
-        assert_eq!(events[5]["item"], terminal["response"]["output"][0]);
-    }
-
-    #[tokio::test]
-    async fn length_truncation_closes_tool_calls_and_marks_incomplete() {
-        // Grammar-constrained turn: one full call, a second call truncated
-        // mid-arguments by max_output_tokens.
-        let (events, terminal) = stream_with_terminal(
-            json!({"model": "test-model", "input": "hi"}),
-            &[
-                chunk(
-                    json!({"tool_calls": [{"index": 0, "id": "call_a", "type": "function",
-                        "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]}),
-                    None,
-                ),
-                chunk(
-                    json!({"tool_calls": [{"index": 1, "id": "call_b", "type": "function",
-                        "function": {"name": "get_time", "arguments": "{\"tz\":"}}]}),
-                    None,
-                ),
-                chunk(json!({}), Some("length")),
-            ],
-        )
-        .await;
-
-        // Both streamed calls close even though the turn ended truncated.
-        assert_eq!(
-            types(&events),
-            [
-                "response.output_item.added",
-                "response.function_call_arguments.delta",
-                "response.output_item.added",
-                "response.function_call_arguments.delta",
-                "response.function_call_arguments.done",
-                "response.output_item.done",
-                "response.function_call_arguments.done",
-                "response.output_item.done",
-            ]
-        );
-
-        assert_eq!(terminal["type"], "response.incomplete");
-        assert_eq!(terminal["response"]["status"], "incomplete");
-        assert_eq!(
-            terminal["response"]["incomplete_details"],
-            json!({"reason": "max_output_tokens"})
-        );
-
-        let output = &terminal["response"]["output"];
-        assert_eq!(output.as_array().map(Vec::len), Some(2));
-        assert_eq!(output[0]["type"], "function_call");
-        assert_eq!(output[0]["name"], "get_weather");
-        assert_eq!(output[0]["arguments"], "{\"city\":\"Paris\"}");
-        assert_eq!(output[1]["type"], "function_call");
-        assert_eq!(output[1]["name"], "get_time");
-        assert_eq!(output[1]["arguments"], "{\"tz\":");
-        assert_eq!(output[0]["status"], "completed");
-        assert_eq!(output[1]["status"], "incomplete");
-        assert_eq!(events[5]["item"], output[0]);
-        assert_eq!(events[7]["item"], output[1]);
-    }
-
-    #[tokio::test]
-    async fn length_finish_keeps_complete_streamed_tool_arguments_completed() {
-        let (events, terminal) = stream_with_terminal(
-            json!({"model":"test-model","input":"hi"}),
-            &[
-                chunk(
-                    json!({"tool_calls":[{"index":0,"id":"call_a","type":"function",
-                "function":{"name":"weather","arguments":"{}"}}]}),
-                    None,
-                ),
-                chunk(json!({}), Some("length")),
-            ],
-        )
-        .await;
-        assert_eq!(terminal["type"], "response.incomplete");
-        assert_eq!(terminal["response"]["output"][0]["status"], "completed");
-        let done = events
-            .iter()
-            .find(|e| e["type"] == "response.output_item.done")
-            .unwrap();
-        assert_eq!(done["item"], terminal["response"]["output"][0]);
-    }
-
-    #[tokio::test]
-    async fn length_truncated_text_ends_with_response_incomplete() {
-        let (events, terminal) = stream_with_terminal(
-            json!({"model": "test-model", "input": "hi"}),
-            &[
-                chunk(json!({"content": "He"}), None),
-                chunk(json!({"content": "y"}), None),
-                chunk(json!({}), Some("length")),
-            ],
-        )
-        .await;
-
-        // The text item still closes normally; only the terminal event and
-        // response status change.
-        assert_eq!(
-            types(&events),
-            [
-                "response.output_item.added",
-                "response.content_part.added",
-                "response.output_text.delta",
-                "response.output_text.delta",
-                "response.output_text.done",
-                "response.content_part.done",
-                "response.output_item.done",
-            ]
-        );
-        assert_eq!(terminal["type"], "response.incomplete");
-        assert_eq!(terminal["response"]["status"], "incomplete");
-        assert_eq!(
-            terminal["response"]["incomplete_details"],
-            json!({"reason": "max_output_tokens"})
-        );
-        assert_eq!(
-            terminal["response"]["output"][0]["content"][0]["text"],
-            "Hey"
-        );
-    }
-
-    #[tokio::test]
-    async fn length_truncated_finalize_persists_incomplete_status() {
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        emitter.set_original_request(
-            serde_json::from_value(json!({"model": "test-model", "input": "hi"})).unwrap(),
-        );
-        let (tx, mut rx) = mpsc::channel(256);
-        emitter
-            .process_chunk(&chunk(json!({"content": "par"}), None), &tx)
-            .await
-            .unwrap();
-        emitter
-            .process_chunk(&chunk(json!({}), Some("length")), &tx)
-            .await
-            .unwrap();
-        drop(tx);
-        while rx.recv().await.is_some() {}
-
-        let wire = serde_json::to_value(emitter.finalize(None)).unwrap();
-        assert_eq!(wire["status"], "incomplete");
-        assert_eq!(
-            wire["incomplete_details"],
-            json!({"reason": "max_output_tokens"})
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cut_custom_tool_call_reads_incomplete_on_the_terminal_event_and_the_stored_object() {
-        for finish in [Some("abort"), Some("stop")] {
-            let mut emitter =
-                ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-            emitter.set_original_request(
-                serde_json::from_value(json!({"model": "test-model", "input": "hi",
-                    "tools": [{"type": "custom", "name": "emit_command"}]}))
-                .unwrap(),
-            );
-            let (tx, mut rx) = mpsc::channel(256);
-            emitter
-                .process_chunk(
-                    &chunk(
-                        json!({"tool_calls": [{"index": 0, "id": "call_c", "type": "function",
-                            "function": {"name": "emit_command", "arguments": "{\"input\": \"pw"}}]}),
-                        None,
-                    ),
-                    &tx,
-                )
-                .await
-                .unwrap();
-            emitter
-                .process_chunk(&chunk(json!({}), finish), &tx)
-                .await
-                .unwrap();
-            drop(tx);
-            while rx.recv().await.is_some() {}
-
-            let stored = serde_json::to_value(emitter.finalize(None)).unwrap();
-            assert_eq!(stored["status"], "incomplete", "{finish:?}");
-            assert!(stored["incomplete_details"].is_null(), "{finish:?}");
-            assert_eq!(
-                stored["output"][0]["type"], "custom_tool_call",
-                "{finish:?}"
-            );
-            let terminal = emitter.emit_completed(None);
-            assert_eq!(terminal["type"], "response.incomplete", "{finish:?}");
-            assert_eq!(terminal["response"]["status"], "incomplete", "{finish:?}");
-            assert!(
-                terminal["response"]["incomplete_details"].is_null(),
-                "{finish:?}"
-            );
-            assert_eq!(
-                terminal["response"]["output"][0]["type"], "custom_tool_call",
-                "{finish:?}"
-            );
-        }
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/common/responses/streaming/process_chunk_tests.rs"]
+mod process_chunk_tests;
 
 #[cfg(test)]
-mod serde_error_kind_tests {
-    use serde::Deserialize;
-    use serde_json::json;
-
-    use super::serde_error_kind;
-
-    #[derive(Debug, Deserialize)]
-    struct Item {
-        count: u32,
-    }
-
-    /// The drop warning names the error's kind and never its text: a type
-    /// mismatch's text quotes the value, a missing field's names the field.
-    #[test]
-    fn a_serde_error_is_named_by_its_kind_only() {
-        let read: Item = serde_json::from_value(json!({"count": 3})).expect("a count");
-        assert_eq!(read.count, 3);
-
-        let mismatch =
-            serde_json::from_value::<Item>(json!({"count": "the model's words"})).unwrap_err();
-        assert!(
-            mismatch.to_string().contains("the model's words"),
-            "{mismatch}"
-        );
-        assert_eq!(serde_error_kind(&mismatch), "type mismatch");
-
-        let missing = serde_json::from_value::<Item>(json!({})).unwrap_err();
-        assert_eq!(serde_error_kind(&missing), "missing field");
-
-        let truncated = serde_json::from_str::<Item>("{\"count\": ").unwrap_err();
-        assert_eq!(serde_error_kind(&truncated), "other");
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/common/responses/streaming/serde_error_kind_tests.rs"]
+mod serde_error_kind_tests;

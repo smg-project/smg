@@ -1,0 +1,772 @@
+use std::{fmt, sync::Arc};
+
+use rustc_hash::FxHashMap;
+
+use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
+use crate::{
+    inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
+    runtime::PoolRoutingSummary,
+    UNKNOWN_MODEL_ID,
+};
+
+type Workers = Arc<[Arc<dyn Worker>]>;
+
+type Wire = (RuntimeType, ConnectionMode);
+
+type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
+
+/// A request that names no model is placed under the primary model even where its cards leave that
+/// model out.
+pub(super) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) -> bool) -> bool {
+    worker.any_model(&mut |card| pick(&card.id)) || pick(worker.model_id())
+}
+
+/// A routing pool, set by a worker's transport and role, with external providers in a pool apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoutingPool {
+    HttpRegular,
+    GrpcPipelineRegular,
+    GrpcPrefill,
+    GrpcDecode,
+    GrpcEncode,
+    HttpPrefill,
+    HttpDecode,
+    External,
+}
+
+impl RoutingPool {
+    pub const COUNT: usize = Self::External as usize + 1;
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    fn of(worker: &dyn Worker, runtime: RuntimeType) -> Option<Self> {
+        use ConnectionMode::{Grpc, Http, Zmq};
+        use WorkerType::{Decode, Encode, Prefill, Regular};
+
+        Some(match (*worker.worker_type(), *worker.connection_mode()) {
+            (Regular, Http) => Self::HttpRegular,
+            (Regular, Grpc | Zmq) => Self::GrpcPipelineRegular,
+            (Prefill, Http) => Self::HttpPrefill,
+            (Decode, Http) => Self::HttpDecode,
+            (Encode, Http) => return None,
+            // Only TokenSpeed's ZMQ wire carries the disaggregation rendezvous.
+            (_, Zmq) if runtime != RuntimeType::TokenSpeed => return None,
+            (Prefill, Grpc | Zmq) => Self::GrpcPrefill,
+            (Decode, Grpc | Zmq) => Self::GrpcDecode,
+            (Encode, Grpc | Zmq) => Self::GrpcEncode,
+        })
+    }
+
+    pub fn matches(self, worker: &dyn Worker) -> bool {
+        let runtime = worker.metadata().spec.runtime_type;
+        match self {
+            Self::External => runtime == RuntimeType::External,
+            _ => Self::of(worker, runtime) == Some(self),
+        }
+    }
+}
+
+/// Counts of one inference pool's regular HTTP and gRPC workers, and whether the pool shows more
+/// than one model.
+#[derive(Debug, Default)]
+pub struct InferencePoolCounts {
+    http: usize,
+    grpc: usize,
+    sglang_grpc_regular: usize,
+    has_sglang_grpc: bool,
+    model: Option<String>,
+    multiple_models: bool,
+}
+
+impl InferencePoolCounts {
+    fn add(&mut self, worker: &dyn Worker, pool: Option<RoutingPool>, sglang_grpc: bool) {
+        self.has_sglang_grpc |= sglang_grpc;
+        match pool {
+            Some(RoutingPool::HttpRegular) => self.http += 1,
+            Some(RoutingPool::GrpcPipelineRegular) => {
+                self.grpc += 1;
+                self.sglang_grpc_regular += usize::from(sglang_grpc);
+            }
+            _ => {}
+        }
+        if !self.multiple_models {
+            let mut has_card = false;
+            let mut second = |id: &str| {
+                id != UNKNOWN_MODEL_ID && self.model.get_or_insert_with(|| id.to_owned()) != id
+            };
+            self.multiple_models = worker.any_model(&mut |card| {
+                has_card = true;
+                second(&card.id)
+            }) || (!has_card && second(worker.model_id()));
+        }
+    }
+
+    pub fn http(&self) -> usize {
+        self.http
+    }
+
+    pub fn grpc(&self) -> usize {
+        self.grpc
+    }
+
+    pub fn sglang_grpc_regular(&self) -> usize {
+        self.sglang_grpc_regular
+    }
+
+    pub fn has_sglang_grpc(&self) -> bool {
+        self.has_sglang_grpc
+    }
+
+    pub fn multiple_models(&self) -> bool {
+        self.multiple_models
+    }
+
+    pub fn sole_model(&self) -> Option<&str> {
+        self.model.as_deref().filter(|_| !self.multiple_models)
+    }
+}
+
+/// A generation's workers sorted into routing pools, with their counts, built whole before any
+/// request reads it.
+pub struct RoutingSnapshot {
+    members: Workers,
+    pools: [Workers; RoutingPool::COUNT],
+    pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
+    on_wire: FxHashMap<(RoutingPool, Wire), Workers>,
+    ranks: [RanksByUrl; RoutingPool::COUNT],
+    empty: Workers,
+    sglang_grpc: [usize; RoutingPool::COUNT],
+    scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
+    several_models: bool,
+}
+
+/// The indexes are left out: they repeat the members, and the base URLs keyed
+/// raw would show what a worker's own `Debug` redacts.
+impl fmt::Debug for RoutingSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoutingSnapshot")
+            .field("members", &self.members)
+            .field("pools", &self.pools)
+            .field("sglang_grpc", &self.sglang_grpc)
+            .field("scoped", &self.scoped)
+            .field("several_models", &self.several_models)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Generation for RoutingSnapshot {
+    fn of(members: Workers) -> Self {
+        let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
+        let mut parts = FxHashMap::<(RoutingPool, Wire), Vec<_>>::default();
+        let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
+        let mut sglang_grpc = [0; RoutingPool::COUNT];
+        let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
+        for worker in members.iter() {
+            let spec = &worker.metadata().spec;
+            let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
+            let wire = Self::wire_of(worker.as_ref());
+            let adapter = wire == (RuntimeType::Sglang, ConnectionMode::Grpc);
+            let external = spec.runtime_type == RuntimeType::External;
+            for pool in pool
+                .into_iter()
+                .chain(external.then_some(RoutingPool::External))
+            {
+                pools[pool.index()].push(worker);
+                parts.entry((pool, wire)).or_default().push(worker);
+                ranks[pool.index()]
+                    .entry(worker.base_url())
+                    .or_default()
+                    .push(worker);
+            }
+            if let Some(pool) = pool {
+                sglang_grpc[pool.index()] += usize::from(adapter);
+            }
+            if !external && is_inference_pool_spec(spec) {
+                if let Some(label) = spec.labels.get(INFERENCE_POOL_LABEL) {
+                    scoped
+                        .entry(label)
+                        .or_default()
+                        .add(worker.as_ref(), pool, adapter);
+                }
+            }
+        }
+        let scoped = scoped
+            .into_iter()
+            .filter_map(|(label, counts)| Some((InferencePoolKey::parse(label).ok()?, counts)))
+            .collect();
+        // A reader may keep state on a pool list until it drops, so none outlives its generation.
+        let empty: Workers = Arc::from([]);
+        let part_of = |part: Vec<&Arc<dyn Worker>>, whole: &Workers| {
+            if part.len() == whole.len() {
+                Arc::clone(whole)
+            } else if part.is_empty() {
+                Arc::clone(&empty)
+            } else {
+                part.into_iter().cloned().collect()
+            }
+        };
+        let pools = pools.map(|pool| part_of(pool, &members));
+        let mut pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT] =
+            Default::default();
+        for i in 0..RoutingPool::COUNT {
+            if pools[i].is_empty() {
+                continue;
+            }
+            if let Some(j) = (0..i).find(|&j| {
+                Arc::ptr_eq(&pools[j], &pools[i])
+                    || (pools[j].len() == pools[i].len()
+                        && pools[j]
+                            .iter()
+                            .zip(pools[i].iter())
+                            .all(|(a, b)| Arc::ptr_eq(a, b)))
+            }) {
+                pool_summaries[i] = pool_summaries[j].as_ref().map(Arc::clone);
+            } else {
+                pool_summaries[i] = PoolRoutingSummary::from_workers(&pools[i]);
+            }
+        }
+        let on_wire = parts
+            .into_iter()
+            .map(|((pool, wire), part)| ((pool, wire), part_of(part, &pools[pool.index()])))
+            .collect();
+        let ranks = ranks.map(|engines| {
+            engines
+                .into_iter()
+                .map(|(url, ranks)| (url.into(), ranks.into_iter().cloned().collect()))
+                .collect()
+        });
+        let mut first = None;
+        let several_models = members.iter().any(|worker| {
+            any_model_shown(worker.as_ref(), &mut |model_id| {
+                *first.get_or_insert_with(|| model_id.to_owned()) != model_id
+            })
+        });
+        Self {
+            members,
+            pools,
+            pool_summaries,
+            on_wire,
+            ranks,
+            empty,
+            sglang_grpc,
+            scoped,
+            several_models,
+        }
+    }
+
+    fn members(&self) -> &Workers {
+        &self.members
+    }
+}
+
+impl RoutingSnapshot {
+    pub fn pool(&self, pool: RoutingPool) -> &Workers {
+        &self.pools[pool.index()]
+    }
+
+    /// O(1) routing-state summary for `pool`, built once for this generation;
+    /// `None` when `pool` is empty or contains any non-[`BasicWorker`](crate::identity::basic::BasicWorker).
+    pub fn pool_summary(&self, pool: RoutingPool) -> Option<&Arc<PoolRoutingSummary>> {
+        self.pool_summaries[pool.index()].as_ref()
+    }
+
+    /// The workers of `pool` on `runtime` over `connection`, in the pool's order; empty when there
+    /// are none.
+    pub fn pool_on(
+        &self,
+        pool: RoutingPool,
+        runtime: RuntimeType,
+        connection: ConnectionMode,
+    ) -> &Workers {
+        self.on_wire
+            .get(&(pool, (runtime, connection)))
+            .unwrap_or(&self.empty)
+    }
+
+    /// The wire [`Self::pool_on`] files `worker` under: its runtime and its transport.
+    pub fn wire_of(worker: &dyn Worker) -> (RuntimeType, ConnectionMode) {
+        (
+            worker.metadata().spec.runtime_type,
+            *worker.connection_mode(),
+        )
+    }
+
+    /// The workers of `pool` at `base_url`, each rank of a data-parallel engine, in the pool's
+    /// order.
+    pub fn ranks_at(&self, pool: RoutingPool, base_url: &str) -> &[Arc<dyn Worker>] {
+        self.ranks[pool.index()]
+            .get(base_url)
+            .map_or(&[][..], |ranks| &**ranks)
+    }
+
+    pub fn sglang_grpc_count(&self, pool: RoutingPool) -> usize {
+        self.sglang_grpc[pool.index()]
+    }
+
+    pub fn has_sglang_grpc(&self) -> bool {
+        self.sglang_grpc != [0; RoutingPool::COUNT]
+    }
+
+    pub fn inference_pool(&self, key: &InferencePoolKey) -> Option<&InferencePoolCounts> {
+        self.scoped.get(key)
+    }
+
+    /// Whether the snapshot's workers show more than one model, a worker without a model counting
+    /// as `unknown`.
+    pub fn several_models(&self) -> bool {
+        self.several_models
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model_card::ModelCard, registry::WorkerRegistry, test_support::BasicWorkerBuilder,
+        UNKNOWN_MODEL_ID,
+    };
+
+    #[test]
+    fn a_removal_cannot_publish_ahead_of_a_join_already_in_the_map() {
+        use std::{cell::RefCell, sync::mpsc, thread};
+
+        type Pause = (mpsc::Sender<()>, mpsc::Receiver<()>);
+        thread_local! {
+            static PAUSE: RefCell<Option<Pause>> = const { RefCell::new(None) };
+        }
+
+        #[derive(Debug)]
+        struct Paused(RoutingSnapshot);
+
+        impl Generation for Paused {
+            fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+                if members.len() == 2 {
+                    if let Some((entered, resume)) = PAUSE.take() {
+                        entered.send(()).expect("join visible");
+                        resume.recv().expect("resume join");
+                    }
+                }
+                Self(RoutingSnapshot::of(members))
+            }
+
+            fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+                self.0.members()
+            }
+        }
+
+        let registry = WorkerRegistry::<Paused>::new();
+        let regular = |url, model| {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new(model))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .build(),
+            )
+        };
+        let first = registry
+            .register(regular("grpc://old:1", UNKNOWN_MODEL_ID))
+            .expect("first");
+        let count = || {
+            registry
+                .global_generation()
+                .0
+                .sglang_grpc_count(RoutingPool::GrpcPipelineRegular)
+        };
+        let (entered, visible) = mpsc::channel();
+        thread::scope(|threads| {
+            let (resume, paused) = mpsc::channel();
+            let workers = &registry;
+            threads.spawn(move || {
+                PAUSE.set(Some((entered, paused)));
+                workers
+                    .register(regular("grpc://new:1", "other"))
+                    .expect("new");
+            });
+            visible.recv().expect("the join publishes both workers");
+            assert!(registry.get_by_url("grpc://new:1").is_some());
+            let (removing, started) = mpsc::channel();
+            threads.spawn(move || {
+                workers
+                    .remove_if(&first, |_| {
+                        removing.send(()).expect("remove started");
+                        true
+                    })
+                    .expect("removed");
+            });
+            started.recv().expect("removal attempted");
+            assert!(registry.global_routing_update.try_lock().is_none());
+            assert_eq!(count(), 1);
+            resume.send(()).expect("resume");
+        });
+        assert_eq!(count(), 1);
+        assert_eq!(
+            registry.global_generation().members()[0].url(),
+            "grpc://new:1"
+        );
+    }
+
+    #[test]
+    fn every_pool_falls_with_its_generation() {
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://a:1").build());
+        let snapshot = RoutingSnapshot::of(Arc::from([worker]));
+        let summary = Arc::downgrade(
+            snapshot
+                .pool_summary(RoutingPool::HttpRegular)
+                .expect("http regular summary"),
+        );
+        let pools = [
+            RoutingPool::HttpRegular,
+            RoutingPool::GrpcPipelineRegular,
+            RoutingPool::GrpcPrefill,
+            RoutingPool::GrpcDecode,
+            RoutingPool::GrpcEncode,
+            RoutingPool::HttpPrefill,
+            RoutingPool::HttpDecode,
+            RoutingPool::External,
+        ]
+        .map(|pool| (pool, Arc::downgrade(snapshot.pool(pool))));
+        drop(snapshot);
+        assert_eq!(summary.strong_count(), 0, "pool summary");
+        for (pool, list) in pools {
+            assert_eq!(list.strong_count(), 0, "{pool:?}");
+        }
+    }
+
+    #[test]
+    fn a_generation_indexes_its_ranks_by_base_url_and_its_pools_by_wire() {
+        let worker = |url: &str, runtime, connection, rank| -> Arc<dyn Worker> {
+            let builder = BasicWorkerBuilder::new(url)
+                .runtime_type(runtime)
+                .connection_mode(connection);
+            Arc::new(match rank {
+                Some(rank) => builder.dp_config(rank, 2).build(),
+                None => builder.build(),
+            })
+        };
+        let (grpc, http) = (ConnectionMode::Grpc, ConnectionMode::Http);
+        let members: Workers = Arc::from([
+            worker("http://a:1", RuntimeType::Sglang, grpc, Some(0)),
+            worker("http://a:1", RuntimeType::Sglang, grpc, Some(1)),
+            worker("http://b:1", RuntimeType::Vllm, grpc, None),
+            worker("http://c:1", RuntimeType::Sglang, http, None),
+        ]);
+        let snapshot = RoutingSnapshot::of(Arc::clone(&members));
+        let urls = |workers: &[Arc<dyn Worker>]| -> Vec<String> {
+            workers
+                .iter()
+                .map(|worker| worker.url().to_owned())
+                .collect()
+        };
+
+        let regular = RoutingPool::GrpcPipelineRegular;
+        let at = |pool, url| urls(snapshot.ranks_at(pool, url));
+        assert_eq!(at(regular, "http://a:1"), urls(&members[..2]));
+        assert!(at(RoutingPool::HttpRegular, "http://a:1").is_empty());
+        assert!(at(regular, "http://gone:1").is_empty());
+        let sglang = snapshot.pool_on(regular, RuntimeType::Sglang, grpc);
+        assert_eq!(urls(sglang), urls(&members[..2]));
+        let vllm = snapshot.pool_on(regular, RuntimeType::Vllm, grpc);
+        assert_eq!(urls(vllm), urls(&members[2..3]));
+        assert!(snapshot
+            .pool_on(regular, RuntimeType::Sglang, http)
+            .is_empty());
+        let whole = snapshot.pool(RoutingPool::HttpRegular);
+        let on_wire = snapshot.pool_on(RoutingPool::HttpRegular, RuntimeType::Sglang, http);
+        assert!(
+            Arc::ptr_eq(on_wire, whole),
+            "a pool on one wire is its own part"
+        );
+
+        let rebuilt = RoutingSnapshot::of(Arc::from([Arc::clone(&members[2])]));
+        assert!(rebuilt.ranks_at(regular, "http://a:1").is_empty());
+        assert!(rebuilt
+            .pool_on(regular, RuntimeType::Sglang, grpc)
+            .is_empty());
+        assert_eq!(
+            urls(rebuilt.ranks_at(regular, "http://b:1")),
+            urls(&members[2..3])
+        );
+    }
+
+    #[test]
+    fn sglang_grpc_counts_follow_model_membership() {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let worker = |url: &str, role, connection, runtime| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .models(vec![
+                        ModelCard::new("base").with_alias("alias"),
+                        ModelCard::new("other"),
+                    ])
+                    .worker_type(role)
+                    .connection_mode(connection)
+                    .runtime_type(runtime)
+                    .build(),
+            )
+        };
+        let counts = |model| {
+            let snapshot = registry.generation(model);
+            [
+                RoutingPool::GrpcPipelineRegular,
+                RoutingPool::GrpcPrefill,
+                RoutingPool::GrpcDecode,
+                RoutingPool::GrpcEncode,
+            ]
+            .map(|pool| snapshot.sglang_grpc_count(pool))
+        };
+        for (url, connection, runtime) in [
+            ("http://a:1", ConnectionMode::Http, RuntimeType::Sglang),
+            ("grpc://b:1", ConnectionMode::Grpc, RuntimeType::Vllm),
+            ("tcp://c:1", ConnectionMode::Zmq, RuntimeType::Sglang),
+        ] {
+            registry
+                .register(worker(url, WorkerType::Regular, connection, runtime))
+                .expect("register");
+        }
+        assert!(!registry.generation("base").has_sglang_grpc());
+        let grpc = |url, role| worker(url, role, ConnectionMode::Grpc, RuntimeType::Sglang);
+        let first = registry
+            .register(grpc("grpc://d:1", WorkerType::Prefill))
+            .expect("first");
+        let second = registry
+            .register(grpc("grpc://e:1", WorkerType::Prefill))
+            .expect("second");
+        assert!(registry.generation("alias").has_sglang_grpc());
+        assert!(registry.model_generation(UNKNOWN_MODEL_ID).is_none());
+        assert_eq!(counts("missing"), [0; 4]);
+        for model in ["base", "alias", "other", UNKNOWN_MODEL_ID] {
+            assert_eq!(counts(model), [0, 2, 0, 0]);
+        }
+        let held = registry.generation("base");
+        assert!(registry.replace(&first, grpc("grpc://d:1", WorkerType::Decode)));
+        registry.publish_again();
+        assert_eq!(held.sglang_grpc_count(RoutingPool::GrpcPrefill), 2);
+        assert_eq!(counts("alias"), [0, 1, 1, 0]);
+        assert_eq!(counts(UNKNOWN_MODEL_ID), [0, 1, 1, 0]);
+        registry.remove(&second).expect("remove prefill");
+        assert_eq!(counts("other"), [0, 0, 1, 0]);
+        let vllm = worker(
+            "grpc://d:1",
+            WorkerType::Decode,
+            ConnectionMode::Grpc,
+            RuntimeType::Vllm,
+        );
+        assert!(registry.replace(&first, vllm));
+        assert!(!registry.generation("base").has_sglang_grpc());
+        assert_eq!(counts(UNKNOWN_MODEL_ID), [0; 4]);
+    }
+
+    #[test]
+    fn a_fleet_shows_several_models_where_its_primaries_or_cards_differ() {
+        use crate::test_support::ready_worker;
+
+        let untagged_serving_m = || {
+            let worker = ready_worker("http://u:8000", UNKNOWN_MODEL_ID);
+            worker.set_models(vec![ModelCard::new("m")]);
+            worker
+        };
+        let cases = [
+            ("one model", vec![ready_worker("http://a:8000", "m")], false),
+            (
+                "untagged workers alone",
+                vec![ready_worker("http://u:8000", UNKNOWN_MODEL_ID)],
+                false,
+            ),
+            (
+                "two models",
+                vec![
+                    ready_worker("http://a:8000", "m"),
+                    ready_worker("http://b:8000", "n"),
+                ],
+                true,
+            ),
+            (
+                "an untagged worker whose cards name the other's model",
+                vec![ready_worker("http://a:8000", "m"), untagged_serving_m()],
+                true,
+            ),
+        ];
+        let wrong: Vec<_> = cases
+            .into_iter()
+            .filter(|(_, members, several)| {
+                RoutingSnapshot::of(members.clone().into()).several_models() != *several
+            })
+            .map(|(case, ..)| case)
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn routing_snapshot_builds_and_deduplicates_pool_summaries_off_request_path() {
+        use crate::{
+            runtime::PublishedRouting, test_support::without_runtime_state, worker::WorkerStatus,
+        };
+
+        let ext: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://ext:8000")
+                .runtime_type(RuntimeType::External)
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        );
+        ext.set_status(WorkerStatus::Ready);
+        let ext_rt = ext.runtime_state().expect("basic worker runtime");
+        assert_eq!(ext_rt.live_routing_summary_count(), 0);
+
+        let snapshot = RoutingSnapshot::of(Arc::from([Arc::clone(&ext)]));
+        assert_eq!(
+            ext_rt.live_routing_summary_count(),
+            1,
+            "RoutingSnapshot::of must attach one deduplicated summary for HttpRegular/External"
+        );
+        let http_sum = snapshot
+            .pool_summary(RoutingPool::HttpRegular)
+            .expect("http regular summary");
+        let ext_sum = snapshot
+            .pool_summary(RoutingPool::External)
+            .expect("external summary");
+        assert!(Arc::ptr_eq(http_sum, ext_sum));
+        assert!(snapshot
+            .pool_summary(RoutingPool::GrpcPipelineRegular)
+            .is_none());
+        assert!(http_sum.all_available());
+        drop(snapshot);
+        assert_eq!(ext_rt.live_routing_summary_count(), 0);
+
+        let grpc: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://g:8000")
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        grpc.set_status(WorkerStatus::Ready);
+        let mixed = RoutingSnapshot::of(Arc::from([Arc::clone(&ext), Arc::clone(&grpc)]));
+        assert_eq!(ext_rt.live_routing_summary_count(), 1);
+        assert!(Arc::ptr_eq(
+            mixed.pool_summary(RoutingPool::HttpRegular).expect("http"),
+            mixed.pool_summary(RoutingPool::External).expect("external"),
+        ));
+        drop(mixed);
+        assert_eq!(ext_rt.live_routing_summary_count(), 0);
+
+        let local: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://local:8000")
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        );
+        local.set_status(WorkerStatus::Ready);
+        let both_http = RoutingSnapshot::of(Arc::from([Arc::clone(&ext), Arc::clone(&local)]));
+        let http_sum = both_http
+            .pool_summary(RoutingPool::HttpRegular)
+            .expect("http");
+        let ext_sum = both_http
+            .pool_summary(RoutingPool::External)
+            .expect("external");
+        assert!(!Arc::ptr_eq(http_sum, ext_sum));
+        assert_eq!(http_sum.len(), 2);
+        assert_eq!(ext_sum.len(), 1);
+        assert_eq!(ext_rt.live_routing_summary_count(), 2);
+        assert!(local.set_overloaded(true));
+        assert!(!http_sum.all_available());
+        assert!(ext_sum.all_available());
+        assert_eq!(
+            http_sum
+                .try_snapshot()
+                .expect("quiescent")
+                .count(PublishedRouting::Overloaded),
+            1
+        );
+        drop(both_http);
+        assert_eq!(ext_rt.live_routing_summary_count(), 0);
+
+        let custom = without_runtime_state(Arc::clone(&local));
+        let custom_snap = RoutingSnapshot::of(Arc::from([Arc::clone(&ext), custom]));
+        assert!(custom_snap.pool_summary(RoutingPool::HttpRegular).is_none());
+        assert!(custom_snap.pool_summary(RoutingPool::External).is_some());
+        assert_eq!(ext_rt.live_routing_summary_count(), 1);
+        drop(custom_snap);
+        assert_eq!(ext_rt.live_routing_summary_count(), 0);
+    }
+
+    #[test]
+    fn routing_snapshot_pool_summaries_track_membership_changes() {
+        use crate::{runtime::PublishedRouting, worker::WorkerStatus};
+
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let make = |url: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new("m"))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let w1 = make("grpc://m1:8000");
+        let w2 = make("grpc://m2:8000");
+        let rt1 = w1.runtime_state().expect("rt1");
+        let id1 = registry.register(Arc::clone(&w1)).expect("register w1");
+        let gen1 = registry.generation("m");
+        let sum1 = gen1
+            .pool_summary(RoutingPool::GrpcPipelineRegular)
+            .expect("gen1 summary");
+        assert_eq!(sum1.len(), 1);
+        assert!(sum1.all_available());
+        // 1 summary from model snapshot + 1 from global snapshot.
+        assert_eq!(rt1.live_routing_summary_count(), 2);
+
+        let id2 = registry.register(Arc::clone(&w2)).expect("register w2");
+        let gen2 = registry.generation("m");
+        let sum2 = gen2
+            .pool_summary(RoutingPool::GrpcPipelineRegular)
+            .expect("gen2 summary");
+        assert!(!Arc::ptr_eq(sum1, sum2));
+        assert_eq!(sum2.len(), 2);
+        assert!(sum2.all_available());
+
+        assert!(w1.set_overloaded(true));
+        assert!(!sum2.all_available());
+        assert_eq!(
+            sum2.try_snapshot()
+                .expect("quiescent")
+                .count(PublishedRouting::Overloaded),
+            1
+        );
+        assert!(!sum1.all_available());
+        drop(gen1);
+        assert_eq!(rt1.live_routing_summary_count(), 2);
+
+        registry.remove(&id1).expect("remove w1");
+        let gen3 = registry.generation("m");
+        let sum3 = gen3
+            .pool_summary(RoutingPool::GrpcPipelineRegular)
+            .expect("gen3 summary");
+        assert_eq!(sum3.len(), 1);
+        assert!(sum3.all_available());
+        drop(gen2);
+        assert_eq!(rt1.live_routing_summary_count(), 0);
+
+        let replacement = make("grpc://m2:8000");
+        assert!(registry.replace(&id2, Arc::clone(&replacement)));
+        let gen4 = registry.generation("m");
+        let sum4 = gen4
+            .pool_summary(RoutingPool::GrpcPipelineRegular)
+            .expect("gen4 summary");
+        assert_eq!(sum4.len(), 1);
+        assert!(sum4.all_available());
+        assert!(replacement.set_overloaded(true));
+        assert!(!sum4.all_available());
+
+        registry.remove(&id2).expect("remove w2");
+        assert!(registry
+            .generation("m")
+            .pool_summary(RoutingPool::GrpcPipelineRegular)
+            .is_none());
+    }
+}

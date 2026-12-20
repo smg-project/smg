@@ -52,6 +52,7 @@ from smg_grpc_servicer.sglang.zmq_msgpack import (
     MsgpackRecvSocket,
     MsgpackSendSocket,
     connect_scheduler,
+    control_call_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,9 @@ def register() -> None:
     HookRegistry.register(f"{_SCHEDULER}.init_idle_sleeper", init_idle_sleeper, HookType.AROUND)
     HookRegistry.register(f"{_SCHEDULER}.maybe_init_rust_server", after_rust_server, HookType.AFTER)
     HookRegistry.register(f"{_RECEIVER}._pull_raw_reqs", pull_raw_reqs, HookType.AROUND)
+    split_target = f"{_RECEIVER}._split_work_and_control_reqs"
+    if _resolves(split_target):
+        HookRegistry.register(split_target, split_work_and_control_reqs, HookType.AROUND)
     HookRegistry.register(f"{_SCHEDULER}.run_event_loop", run_event_loop, HookType.AROUND)
     from smg_grpc_servicer.sglang import mm_broadcast
 
@@ -189,6 +193,48 @@ def pull_raw_reqs(original, receiver, *args, **kwargs):
     if isinstance(recv, MsgpackRecvSocket):
         return recv.drain(receiver.max_recv_per_poll)
     return original(receiver, *args, **kwargs)
+
+
+def split_work_and_control_reqs(original, receiver, recv_reqs, *args, **kwargs):
+    """AROUND ``_split_work_and_control_reqs``: keep DP-rank-targeted requests in ``work_reqs``.
+
+    SMG routes ZMQ ``ABORT``, ``EncoderDispatchErrorReq``, and per-rank ``CONTROL`` calls
+    (``smg-control-<call_id>``: ``FlushCacheReqInput``, ``ProfileReq``) directly to each owning
+    DP rank. Without moving them out of ``control_reqs``, SGLang's DP-attention broadcast would
+    overwrite ``DP > 0`` control lists from global rank 0, dropping aborts and replacing each
+    ``DP > 0`` control request's ``call_id`` with rank 0's so the other ranks time out.
+    """
+    work_reqs, control_reqs = original(receiver, recv_reqs, *args, **kwargs)
+    if not control_reqs:
+        return work_reqs, control_reqs
+    recv = receiver.recv_from_tokenizer
+    # Only the first pipeline stage has a tokenizer socket. Later leaders
+    # split the same rank-local requests relayed by the preceding stage.
+    if not isinstance(recv, MsgpackRecvSocket) and not (recv is None and active()):
+        return work_reqs, control_reqs
+
+    from sglang.srt.managers import io_struct
+
+    dp_scoped = tuple(
+        cls
+        for cls in (
+            getattr(io_struct, "AbortReq", None),
+            getattr(io_struct, "EncoderDispatchErrorReq", None),
+        )
+        if cls is not None
+    )
+
+    dp_ids = {
+        id(req)
+        for req in control_reqs
+        if isinstance(req, dp_scoped) or control_call_id(getattr(req, "rid", None)) is not None
+    }
+    if not dp_ids:
+        return work_reqs, control_reqs
+    work_ids = {id(req) for req in work_reqs}
+    ordered_work = [req for req in recv_reqs if id(req) in work_ids or id(req) in dp_ids]
+    remaining_control = [req for req in control_reqs if id(req) not in dp_ids]
+    return ordered_work, remaining_control
 
 
 def run_event_loop(original, scheduler, *args, **kwargs):

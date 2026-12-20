@@ -1,0 +1,2184 @@
+{
+  "recorded_from": "670e901da5fa6592a748534ef9c52c40753ff733",
+  "policy": "sticky-families",
+  "rows": [
+    {
+      "name": "sticky-families-delegate-a-key-keeps-its-worker-and-its-pair-past-the-loads",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "decode",
+            [
+              0,
+              5,
+              1
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k2",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k2",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              0,
+              0
+            ]
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-a-request-with-no-key-is-each-policys-own",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "decode",
+            [
+              0,
+              5,
+              1
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": null,
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              0,
+              0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-one-key-pins-apart-under-two-models",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "decode",
+            [
+              0,
+              5,
+              1
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "n"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "n"
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              9,
+              9,
+              0
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              9,
+              9,
+              0
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "decode",
+            [
+              9,
+              9,
+              0
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "n"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "n"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              0,
+              0
+            ]
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              0,
+              0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-a-key-from-a-single-requests-id-pins-as-a-headers-does-and-behind-it",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": null,
+            "id": "k2",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              9,
+              9,
+              0
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": null,
+            "id": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k1",
+            "id": "k2",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k3",
+            "id": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "worker": 0
+          },
+          {
+            "worker": 1
+          },
+          {
+            "worker": 1
+          },
+          {
+            "worker": 2
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-delegate-a-token-count-pins-beside-the-keys-single-request",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k2",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k2",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "worker": 1
+          },
+          {
+            "worker": 1
+          },
+          {
+            "worker": 1
+          },
+          {
+            "worker": 0
+          },
+          {
+            "worker": 0
+          },
+          {
+            "worker": 1
+          },
+          {
+            "worker": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-a-token-count-and-a-pairs-prefill-pin-apart-on-one-pool",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              9,
+              9,
+              0
+            ]
+          ]
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-a-prefills-count-of-the-key-is-one-for-a-token-count-and-a-pair",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "held": {
+            "key": "k1",
+            "pool": "prefill",
+            "on": [
+              0,
+              2,
+              0
+            ]
+          }
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              0,
+              3,
+              2
+            ]
+          ]
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "held": {
+            "key": "k1",
+            "pool": "prefill",
+            "on": [
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              9,
+              0,
+              9
+            ]
+          ]
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 1
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              0,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              0,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-a-single-workers-cap-moves-the-single-request-alone",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "held": {
+            "key": "k1",
+            "pool": "single",
+            "on": [
+              0,
+              2,
+              0
+            ]
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              0,
+              3,
+              2
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "held": {
+            "key": "k1",
+            "pool": "single",
+            "on": [
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              9,
+              0,
+              9
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-delegate-a-single-worker-down-moves-its-pin-for-good-and-no-side",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "down": [
+            "single",
+            1
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "up": [
+            "single",
+            1
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-delegate-a-prefill-down-moves-the-pairs-prefill-and-the-token-count",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "delegate",
+      "singles": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "down": [
+            "prefill",
+            1
+          ]
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "up": [
+            "prefill",
+            1
+          ]
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              0,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              0,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-min-load-a-new-key-takes-each-pools-least-load-and-keeps-it",
+      "policy": "random",
+      "prefill_policy": "random",
+      "decode_policy": "random",
+      "assignment": "min_load",
+      "singles": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            "single",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "prefill",
+            [
+              0,
+              5,
+              2
+            ]
+          ]
+        },
+        {
+          "loads": [
+            "decode",
+            [
+              0,
+              5,
+              1
+            ]
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k2",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k2",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k2",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 1
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              0,
+              0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-min-load-a-single-worker-down-lends-the-key-another-until-it-is-back",
+      "policy": "random",
+      "prefill_policy": "random",
+      "decode_policy": "random",
+      "assignment": "min_load",
+      "singles": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "down": [
+            "single",
+            1
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "up": [
+            "single",
+            1
+          ]
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 0
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-min-group-a-new-key-takes-each-pools-fewest-keys",
+      "policy": "random",
+      "prefill_policy": "random",
+      "decode_policy": "random",
+      "assignment": "min_group",
+      "singles": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 5,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 5,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 5,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "held": {
+            "key": "x1",
+            "pool": "single",
+            "on": [
+              1,
+              0,
+              1
+            ]
+          }
+        },
+        {
+          "held": {
+            "key": "x2",
+            "pool": "single",
+            "on": [
+              1,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "held": {
+            "key": "x1",
+            "pool": "prefill",
+            "on": [
+              1,
+              0,
+              1
+            ]
+          }
+        },
+        {
+          "held": {
+            "key": "x2",
+            "pool": "prefill",
+            "on": [
+              0,
+              0,
+              1
+            ]
+          }
+        },
+        {
+          "held": {
+            "key": "x1",
+            "pool": "decode",
+            "on": [
+              1,
+              1,
+              0
+            ]
+          }
+        },
+        {
+          "held": {
+            "key": "x2",
+            "pool": "decode",
+            "on": [
+              0,
+              1,
+              0
+            ]
+          }
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "count": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          {
+            "worker": 1
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              2
+            ]
+          },
+          {
+            "worker": 1
+          },
+          {
+            "worker": 1
+          },
+          {
+            "pair": [
+              1,
+              2
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sticky-families-random-a-keys-single-request-is-drawn-beside-its-pair",
+      "policy": "power_of_two:least_requests",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "assignment": "random",
+      "singles": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "prefills": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "decodes": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "transport": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "transport": null
+        }
+      ],
+      "steps": [
+        {
+          "pair": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "single": {
+            "key": "k1",
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "counts": {
+          "draws": 600000,
+          "workers": [
+            199561,
+            200171,
+            200268
+          ]
+        }
+      }
+    }
+  ]
+}

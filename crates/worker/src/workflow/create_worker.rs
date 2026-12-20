@@ -1,38 +1,42 @@
-//! Build a local registration's workers from its spec and discovered labels.
-
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use tokio::sync::OnceCell;
 use tracing::{debug, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::{
-    data::{DpInfo, WorkerKind, WorkerRegistrationWorkflowData},
+    data::{WorkerKind, WorkerRegistrationWorkflowData},
     host::{require_host, WorkflowHost},
     runtimes::{zmq_runtime, zmq_runtime_names, DEFAULT_RUNTIME},
+    select::find_workers_by_url,
 };
 use crate::{
+    connection::engine::EngineConnectionCache,
     health::resilience::resolve_resilience,
     identity::{
         basic::{
-            merge_labels, ConnectionMode, RuntimeType, Worker, CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
+            merge_labels, BasicWorker, ConnectionMode, RuntimeType, Worker, ZmqRankDiscovery,
+            CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
         },
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
+        metadata::{parse_bootstrap_port_label, DISAGGREGATION_BOOTSTRAP_PORT_LABEL},
+        running_window::first_count,
     },
     jobs::WorkerRegistrationMode,
     labels::{has_control_character, SUPPORTS_VISION_LABEL},
     model_card::ModelCard,
     model_type::ModelType,
-    worker::{ConstrainedDecoding, HealthCheckConfig, WorkerSpec, WorkerType},
+    registry::WorkerOrigin,
+    worker::{ConstrainedDecoding, GrammarStart, HealthCheckConfig, WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
 
 /// The id of the step that builds a local worker's objects.
 pub const CREATE_LOCAL_WORKER_STEP: &str = "create_local_worker";
 
-/// Builds a local registration's workers from the spec and what detection
-/// found. It leaves the workers in the run's data for the next step.
+/// Builds a local registration's workers from the spec and what detection found.
 pub struct CreateLocalWorkerStep;
 
 #[async_trait]
@@ -45,6 +49,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             return Ok(StepResult::Skip);
         }
 
+        let (http_client_slot, http_request_base_url, pool_tls_policy_guard) =
+            context.data.http_slot_target_with_guard("create_worker")?;
+        let http2 = context.data.http2.unwrap_or(false);
+
         let config = &context.data.config;
         let host = require_host(context.data.host.as_ref())?;
         let registry = host.worker_registry();
@@ -54,17 +62,14 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 WorkflowError::ContextValueNotFound("connection_mode".to_string())
             })?;
 
-        if context.data.registration_mode == WorkerRegistrationMode::CreateOnly
-            && registry.get_by_url(&config.url).is_some()
-        {
-            return Err(WorkflowError::StepFailed {
-                step_id: StepId::new("create_worker"),
-                message: format!(
-                    "Worker {} already exists",
-                    Endpoint::redacted_str(&config.url)
-                ),
-            });
+        let create_only = context.data.registration_mode == WorkerRegistrationMode::CreateOnly;
+        if create_only && registry.get_by_url(&config.url).is_some() {
+            return Err(already_exists(&config.url));
         }
+
+        // Validated before merging: a malformed override fails instead of discarding a
+        // valid discovered port.
+        validate_bootstrap_port_label(&config.labels, &config.url, "create_worker")?;
 
         // Labels from the spec take precedence over discovered labels.
         let mut labels = merge_labels(&context.data.discovered_labels, &config.labels);
@@ -73,8 +78,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         let (kv_connector, kv_role, kv_engine_id) = take_kv_transfer_metadata(config, &mut labels);
 
         let model_id = resolve_model_id(config, &labels);
-        // A ZMQ worker does not report its model before creation. Use the
-        // host's model path when the spec and labels give no identity.
+        // A ZMQ worker reports no model before creation: when the spec and labels give no
+        // identity, use the host's model path.
         let model_id = if model_id == UNKNOWN_MODEL_ID && *connection_mode == ConnectionMode::Zmq {
             settings
                 .model_path
@@ -92,6 +97,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         };
 
         let model_card = build_model_card(model_id, config, &labels, &settings.model_aliases);
+        let operator_card = config.models.find(model_id).cloned().map(Arc::new);
         let runtime_type = match context.data.detected_runtime_type.as_deref() {
             Some(s) => s.parse::<RuntimeType>().unwrap_or(config.runtime_type),
             None => config.runtime_type,
@@ -139,11 +145,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             &config.url,
         )?;
 
-        // A grouped ZMQ worker serves every rank over one set of sockets.
-        let zmq_engine_group = config
-            .dp_size
-            .filter(|&n| n > 1 && *connection_mode == ConnectionMode::Zmq);
-
         let url = normalize_url(&config.url, *connection_mode);
 
         let (resolved_resilience, circuit_breaker) = resolve_resilience(
@@ -154,9 +155,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             &config.resilience,
         );
 
-        let http_client = context.data.http_client("create_worker")?;
-        let http2 = context.data.http2.unwrap_or(false);
-
         let health_config = resolve_zmq_health_config(
             config.health.apply_to(&settings.health),
             *connection_mode,
@@ -164,22 +162,56 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         );
         let health_endpoint = &settings.health_endpoint;
 
-        let dp_ranks: Vec<Option<(usize, usize)>> = if settings.dp_aware {
-            dp_rank_expansion(context.data.dp_info.as_ref(), *connection_mode, &config.url)?
-        } else {
-            vec![None] // single worker, no DP
-        };
+        let rank_aware = settings.dp_aware_for(config.worker_type);
+        let discover_zmq = rank_aware
+            && *connection_mode == ConnectionMode::Zmq
+            && config.dp_size.is_none()
+            && host.discovers_zmq_ranks();
+        // The workers standing for this address: the plain one and the rank workers at
+        // `{base}@{rank}`, which the base address checked above does not find.
+        let standing = find_workers_by_url(registry, &url);
+        if create_only && !standing.is_empty() {
+            return Err(already_exists(&config.url));
+        }
 
-        // Keep the spec's other fields. Set the resolved address, model,
-        // labels, KV transfer fields and placement on each worker below.
+        let existing_group = standing.iter().find_map(|worker| {
+            let basic = worker.as_any().downcast_ref::<BasicWorker>()?;
+            match &basic.zmq_rank_discovery {
+                group @ ZmqRankDiscovery::Expanded { .. } => Some((group, worker.dp_size()?)),
+                _ => None,
+            }
+        });
+        let width = if rank_aware {
+            existing_group
+                .filter(|_| discover_zmq)
+                .map(|(_, size)| size)
+                .or_else(|| context.data.dp_info.as_ref().map(|info| info.dp_size))
+        } else {
+            None
+        };
+        let dp_ranks = dp_rank_expansion(width);
+
         let mut spec = config.clone();
         spec.url.clone_from(&url);
         spec.dp_base_url = None;
         spec.dp_rank = None;
-        spec.dp_size = None;
+        spec.dp_size = match connection_mode {
+            ConnectionMode::Zmq => config.dp_size,
+            // The HTTP prefill token scheduler can pick a rank within a group.
+            // Its bootstrap room must agree with the engine's reported width.
+            ConnectionMode::Http if !rank_aware && config.worker_type == WorkerType::Prefill => {
+                context.data.dp_info.as_ref().map(|info| info.dp_size)
+            }
+            _ => None,
+        };
         spec.kv_connector = None;
         spec.kv_role = None;
         spec.kv_engine_id = None;
+        let (overrides, defaults) = settings.overload_for(&spec);
+
+        // The engines of a ZMQ group dial one socket set: its rank workers share a connection.
+        let zmq_rank_connection = (*connection_mode == ConnectionMode::Zmq && dp_ranks.len() > 1)
+            .then(|| Arc::new(EngineConnectionCache::new(OnceCell::new())));
 
         let workers: Vec<Arc<dyn Worker>> = dp_ranks
             .into_iter()
@@ -190,19 +222,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     .engine_connector(host.engine_connector())
                     .runtime_type(runtime_type)
                     .circuit_breaker_config(circuit_breaker.clone())
-                    .http_client(http_client.clone())
+                    .http_client_slot(Arc::clone(&http_client_slot))
                     .http2(http2)
                     .resilience(resolved_resilience.clone())
                     .health_config(health_config.clone())
                     .health_endpoint(health_endpoint)
                     .zmq_startup_timeout(Duration::from_secs(settings.zmq_startup_timeout_secs))
-                    // The request bound of the HTTP worker client, for the
-                    // ZMQ link: a stream the engine leaves silent ends at it.
                     .zmq_request_timeout(zmq_request_timeout(&spec, settings.request_timeout_secs))
-                    .overload_defaults(settings.overload_defaults)
+                    .overload(overrides)
+                    .overload_defaults(defaults)
                     .labels(labels_for_rank(&labels, dp, &config.labels))
-                    // Keep a copy of the report in this rank's space. A later
-                    // refresh leaves every label in the spec as the operator set it.
+                    // A later refresh leaves every label in the spec as the operator set it.
                     .discovered_labels(
                         report_for_rank(&context.data.discovered_labels, dp, &labels)
                             .into_iter()
@@ -212,6 +242,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
 
                 if let Some((rank, size)) = dp {
                     builder = builder.dp_config(rank, size);
+                    if let Some((discovery, _)) = existing_group {
+                        builder = builder.zmq_rank_discovery(discovery.clone());
+                    }
+                } else if discover_zmq {
+                    builder = builder.zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake);
                 }
                 if let Some(ref c) = kv_connector {
                     builder = builder.kv_connector(c);
@@ -225,15 +260,85 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 if let Some(ref address) = config.zmq_handshake_address {
                     builder = builder.zmq_handshake_address(address.clone());
                 }
-                if let Some(group_size) = zmq_engine_group {
-                    builder = builder.zmq_engine_group(group_size);
+                if let Some(ref req_base) = http_request_base_url {
+                    builder = builder.http_request_base_url(req_base.clone());
                 }
-                // A new or recovered connection can wake the health manager.
+                if let Some(ref guard) = pool_tls_policy_guard {
+                    builder = builder.http_client_policy_guard(guard.clone());
+                }
+                if let Some(ref slot) = zmq_rank_connection {
+                    builder = builder.shared_engine_connection(Arc::clone(slot));
+                }
+                builder.operator_card.clone_from(&operator_card);
                 builder = builder.connect_signal_tx(registry.connect_signal_sender());
 
                 Arc::new(builder.build()) as Arc<dyn Worker>
             })
             .collect();
+
+        // The registry step replaces a worker under its own address alone, so a registration of
+        // another shape would leave a worker beside its own and the engine twice.
+        let own: Vec<&Arc<dyn Worker>> = standing
+            .iter()
+            .filter(|stands| {
+                registry
+                    .get_id_by_url(stands.url())
+                    .is_some_and(|id| registry.origin_of(&id) == Some(WorkerOrigin::Local))
+            })
+            .collect();
+        let kept: Vec<&Arc<dyn Worker>> = own
+            .iter()
+            .copied()
+            .filter(|stands| workers.iter().all(|built| built.url() != stands.url()))
+            .collect();
+        if let Some(first) = kept.iter().min_by_key(|stands| stands.url()) {
+            let standing_ranks = own
+                .iter()
+                .filter(|stands| {
+                    Endpoint::parse_with_rank(stands.url()).is_ok_and(|(_, rank)| rank.is_some())
+                })
+                .count();
+            let stands = match (own.len() - standing_ranks, standing_ranks) {
+                (1, 0) => "one worker".to_string(),
+                (plain, 0) => format!("{plain} workers"),
+                (0, 1) => "one rank worker".to_string(),
+                (0, ranks) => format!("{ranks} rank workers"),
+                (plain, ranks) => format!("{plain} plain and {ranks} rank workers"),
+            };
+            let built_ranks = workers
+                .iter()
+                .filter(|built| built.dp_rank().is_some())
+                .count();
+            let read = match built_ranks {
+                0 => "no data-parallel ranks".to_string(),
+                ranks => format!("{ranks} data-parallel ranks"),
+            };
+            let others = match kept.len() - 1 {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            return Err(WorkflowError::StepFailed {
+                step_id: StepId::new("create_worker"),
+                message: format!(
+                    "Worker {} stands as {stands} and this registration read {read}: it would \
+                     leave {}{others} beside its own, so nothing is changed (remove what stands \
+                     at the address to register it again)",
+                    Endpoint::redacted_str(&config.url),
+                    Endpoint::redacted_url(first.url()),
+                ),
+            });
+        }
+
+        if let Some(warning) = unnamed_grammar_start_warning(
+            &url,
+            *connection_mode,
+            runtime_type,
+            config.worker_type,
+            &context.data.discovered_labels,
+            &labels,
+        ) {
+            warn!("{warning}");
+        }
 
         debug!(
             "Created {} worker(s) for {} ({:?}, {} labels)",
@@ -253,10 +358,40 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
     }
 }
 
-/// A `constrained_decoding` label, configured, discovered or sent in a label
-/// update, must name a policy; a worker that would silently fall back to
-/// `requested` on a typo fails the `step` instead. The typed spec field needs
-/// no such check.
+/// Fails the `step` when a `disaggregation_bootstrap_port` label is not a port in 1..=65535 or
+/// holds a control character.
+pub fn validate_bootstrap_port_label(
+    labels: &HashMap<String, String>,
+    url: &str,
+    step: &str,
+) -> WorkflowResult<()> {
+    let key = DISAGGREGATION_BOOTSTRAP_PORT_LABEL;
+    let Some(value) = labels.get(key) else {
+        return Ok(());
+    };
+    if has_control_character(value) {
+        return Err(WorkflowError::StepFailed {
+            step_id: StepId::new(step),
+            message: format!(
+                "Worker {}: {key} must not contain control characters",
+                Endpoint::redacted_str(url)
+            ),
+        });
+    }
+    if parse_bootstrap_port_label(value).is_none() {
+        return Err(WorkflowError::StepFailed {
+            step_id: StepId::new(step),
+            message: format!(
+                "Worker {}: {key} must be a valid port in 1..=65535 (got {value:?})",
+                Endpoint::redacted_str(url)
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Fails the `step` when a `constrained_decoding` label names no known policy or holds a control
+/// character.
 pub fn validate_constrained_decoding_label(
     labels: &HashMap<String, String>,
     url: &str,
@@ -264,9 +399,8 @@ pub fn validate_constrained_decoding_label(
 ) -> WorkflowResult<()> {
     match labels.get(ConstrainedDecoding::LABEL) {
         Some(value) => {
-            // The value may be the worker's own report, and the refusal of an
-            // unknown policy repeats it: a control character is refused first,
-            // in a sentence that names the label and not the value.
+            // The value may be the worker's own report and the unknown-policy refusal repeats it,
+            // so a control character is refused first without naming the value.
             let policy = if has_control_character(value) {
                 Err(format!(
                     "{} must not contain control characters",
@@ -284,14 +418,48 @@ pub fn validate_constrained_decoding_label(
     }
 }
 
-/// Treat an empty KV transfer value as unset, so a later report can fill it.
+/// The warning, if any, for a generating gRPC-pipeline worker whose `constrained_decoding_start`
+/// label is neither `first_token` nor `after_reasoning`.
+pub fn unnamed_grammar_start_warning(
+    url: &str,
+    connection_mode: ConnectionMode,
+    runtime_type: RuntimeType,
+    worker_type: WorkerType,
+    report: &HashMap<String, String>,
+    labels: &HashMap<String, String>,
+) -> Option<String> {
+    let generates = matches!(worker_type, WorkerType::Regular | WorkerType::Decode);
+    let carries_a_constraint = matches!(
+        runtime_type,
+        RuntimeType::Vllm | RuntimeType::Sglang | RuntimeType::Trtllm | RuntimeType::TokenSpeed
+    );
+    let start = GrammarStart::from_label(labels.get(GrammarStart::LABEL).map(String::as_str));
+    let unread = matches!(connection_mode, ConnectionMode::Grpc) && report.is_empty();
+    if !connection_mode.uses_grpc_pipeline()
+        || !generates
+        || !carries_a_constraint
+        || unread
+        || start != GrammarStart::Unknown
+    {
+        return None;
+    }
+    Some(format!(
+        "Worker {} names no {} label ({} or {}): on a prompt that leaves the model inside its \
+         thought, a forced tool call or a JSON answer is held to its JSON schema alone, which an \
+         engine that starts a grammar at the first token applies before the model thinks; set \
+         the label on the worker to shape the grammar for its engine",
+        Endpoint::redacted_str(url),
+        GrammarStart::LABEL,
+        GrammarStart::FIRST_TOKEN,
+        GrammarStart::AFTER_REASONING,
+    ))
+}
+
+/// Reads an empty KV transfer value as unset (`None`).
 pub fn kv_transfer_value(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-/// The worker's KV transfer fields out of the spec and the labels (the
-/// three keys leave the labels): the spec's value when it says something,
-/// else the label's, read through [`kv_transfer_value`] on both sides.
 fn take_kv_transfer_metadata(
     config: &WorkerSpec,
     labels: &mut HashMap<String, String>,
@@ -306,8 +474,8 @@ fn take_kv_transfer_metadata(
     )
 }
 
-/// Read the canonical model ID from the first model card or from the
-/// worker's labels. Aliases do not change it.
+/// The canonical model ID: the spec's primary model card, else the worker's name or path labels,
+/// else [`UNKNOWN_MODEL_ID`].
 pub fn resolve_model_id<'a>(
     config: &'a WorkerSpec,
     labels: &'a HashMap<String, String>,
@@ -322,20 +490,22 @@ pub fn resolve_model_id<'a>(
         .unwrap_or(UNKNOWN_MODEL_ID)
 }
 
-/// The card a worker is registered with: the operator's card for `model_id`,
-/// if the spec has one, completed from the labels, else one built from the
-/// labels alone. Add the host's aliases for the model to either card.
+/// The card a worker is registered with: the spec's card for `model_id` completed from the labels,
+/// or one from the labels alone, plus the aliases `model_aliases` gives it.
 pub fn build_model_card(
     model_id: &str,
     config: &WorkerSpec,
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
-    let mut card = card_from_labels(config.models.find(model_id), model_id, labels);
+    let name = config.redacted_url();
+    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, Some(&name));
 
-    // Keep the card's own aliases and attach each new alias once.
+    // Attach each new alias once. The map names an alias once, so only the card's own
+    // aliases (searched here) can repeat one.
+    let own = card.aliases.len();
     for (alias, canonical) in model_aliases {
-        if canonical == &card.id && alias != &card.id && !card.aliases.contains(alias) {
+        if canonical == &card.id && alias != &card.id && !card.aliases[..own].contains(alias) {
             card.aliases.push(alias.clone());
         }
     }
@@ -343,19 +513,17 @@ pub fn build_model_card(
     card
 }
 
-/// The fields of a worker's model card that come from its labels, derived
-/// again for the labels it has now. A field whose value is what the labels
-/// before gave it (or that no label gave) follows the labels now, the way
-/// registration derived it; one the operator set by hand, on the card or over
-/// a label, stands. The id is the worker's identity in the registry and
-/// stays. Also the names of the fields that changed.
+/// Re-derives label-backed fields of a model card by value alone: any field
+/// matching `labels_before` follows `labels_now`, even if set by hand. Call
+/// [`card_for_worker_labels`] on a live worker to keep operator-card overrides.
+/// Keeps `card.id` and returns the names of the fields that changed.
 pub fn model_card_for_labels(
     card: &ModelCard,
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let before = card_from_labels(None, &card.id, labels_before);
-    let now = card_from_labels(None, &card.id, labels_now);
+    let before = card_from_labels(None, &card.id, labels_before, None);
+    let now = card_from_labels(None, &card.id, labels_now, None);
     let mut next = card.clone();
     let mut changed = Vec::new();
     macro_rules! follow {
@@ -380,11 +548,40 @@ pub fn model_card_for_labels(
     (next, changed)
 }
 
+/// As [`model_card_for_labels`], keeping fields registration took from the operator's card.
+pub fn card_for_worker_labels(
+    worker: &dyn Worker,
+    card: &ModelCard,
+    before: &HashMap<String, String>,
+    now: &HashMap<String, String>,
+) -> (ModelCard, Vec<&'static str>) {
+    let (mut next, mut changed) = model_card_for_labels(card, before, now);
+    if let Some(own) = worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .and_then(|w| w.operator_card.as_deref())
+        .filter(|own| own.id == card.id)
+    {
+        macro_rules! keep {
+            ($($f:ident),+) => {$(
+                if own.$f.is_some() {
+                    next.$f.clone_from(&card.$f);
+                    changed.retain(|&n| n != stringify!($f));
+                }
+            )+};
+        }
+        keep!(context_length, tokenizer_path);
+        keep!(tool_parser, reasoning_parser);
+    }
+    (next, changed)
+}
+
 /// `operator_card` completed from the labels, or a card from the labels alone.
 fn card_from_labels(
     operator_card: Option<&ModelCard>,
     model_id: &str,
     labels: &HashMap<String, String>,
+    worker: Option<&str>,
 ) -> ModelCard {
     let user_provided = operator_card.is_some();
     let mut card = operator_card
@@ -400,7 +597,6 @@ fn card_from_labels(
         }
     }
 
-    // Classification model id2label
     if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
         if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(json) {
             let id2label: HashMap<u32, String> = map
@@ -420,16 +616,10 @@ fn card_from_labels(
         card = card.with_id2label(id2label);
     }
 
-    // Fill context_length from whichever backend key is available
     if card.context_length.is_none() {
-        card.context_length = CONTEXT_WINDOW_LABELS
-            .iter()
-            .find_map(|k| labels.get(*k))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&n| n > 0);
+        card.context_length = first_count(labels, &CONTEXT_WINDOW_LABELS, worker);
     }
 
-    // Fill tokenizer_path
     if card.tokenizer_path.is_none() {
         card.tokenizer_path = labels
             .get("tokenizer_path")
@@ -437,7 +627,6 @@ fn card_from_labels(
             .cloned();
     }
 
-    // Labels only fill gaps in the card's overrides.
     if card.tool_parser.is_none() {
         card.tool_parser = labels.get("tool_parser").filter(|s| !s.is_empty()).cloned();
     }
@@ -448,16 +637,12 @@ fn card_from_labels(
             .cloned();
     }
 
-    // Infer model_type capabilities from discovered signals
     let has_vision = labels
         .get(SUPPORTS_VISION_LABEL)
         .or_else(|| labels.get("has_image_understanding"))
         .map(|s| s == "true")
         .unwrap_or(false);
 
-    // A card built from the labels follows an embedding or non-generation
-    // signal (which wins over vision); otherwise, the operator's card or a
-    // generation card from the labels gains vision.
     let non_generation = !user_provided
         && (labels.get("is_embedding").is_some_and(|s| s == "true")
             || labels.get("is_generation").is_some_and(|s| s == "false"));
@@ -470,7 +655,6 @@ fn card_from_labels(
     card
 }
 
-/// Determine embedding vs rerank from architecture/model_type hints.
 fn infer_non_generation_type(labels: &HashMap<String, String>) -> ModelType {
     if let Some(archs_json) = labels.get("architectures") {
         if let Ok(archs) = serde_json::from_str::<Vec<String>>(archs_json) {
@@ -488,7 +672,6 @@ fn infer_non_generation_type(labels: &HashMap<String, String>) -> ModelType {
     ModelType::EMBEDDINGS
 }
 
-/// Reject thresholds that would mark a worker overloaded on every sample.
 fn validate_overload_overrides(config: &WorkerSpec) -> Result<(), String> {
     if config.overload.waiting_requests == Some(0) {
         return Err(format!(
@@ -509,12 +692,10 @@ fn validate_overload_overrides(config: &WorkerSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// The ZMQ request timeout uses the same override as the HTTP client.
 fn zmq_request_timeout(spec: &WorkerSpec, request_timeout_secs: u64) -> Duration {
     Duration::from_secs(spec.http_pool.timeout_secs.unwrap_or(request_timeout_secs))
 }
 
-/// Refuse a ZMQ handshake address on a transport that cannot use it.
 fn validate_zmq_handshake_override(
     config: &WorkerSpec,
     connection_mode: ConnectionMode,
@@ -529,7 +710,6 @@ fn validate_zmq_handshake_override(
     Ok(())
 }
 
-/// Keep the ZMQ health probe on so it can reconnect a restarted engine.
 fn resolve_zmq_health_config(
     health_config: HealthCheckConfig,
     connection_mode: ConnectionMode,
@@ -567,7 +747,6 @@ fn normalize_url(url: &str, connection_mode: ConnectionMode) -> String {
     }
 }
 
-/// Reject roles the runtime cannot serve over its ZMQ link.
 fn validate_zmq_worker_type(
     connection_mode: ConnectionMode,
     runtime_type: RuntimeType,
@@ -600,9 +779,8 @@ fn validate_zmq_worker_type(
     })
 }
 
-/// Give an expanded rank its share of a discovered running window when
-/// the report says the window is split across attention-DP ranks. Keep a
-/// window set by hand, one already sized per rank, or one on a plain worker.
+/// The labels of DP rank `dp`, each discovered window divided by the attention-DP width when the
+/// engine splits its window across ranks.
 pub fn labels_for_rank(
     labels: &HashMap<String, String>,
     dp: Option<(usize, usize)>,
@@ -637,8 +815,8 @@ pub fn labels_for_rank(
     labels
 }
 
-/// Size a rank's discovered window by the same width as its merged labels.
-/// Keep the width labels in the report as discovered for later refreshes.
+/// The DP rank's share of the discovered `report`, its windows divided by the attention-DP width
+/// that `width_source` gives.
 pub fn report_for_rank(
     report: &HashMap<String, String>,
     dp: Option<(usize, usize)>,
@@ -661,12 +839,9 @@ pub fn report_for_rank(
     mapped
 }
 
-/// The labels that size a rank's share of the engine's window
-/// (`attention_dp_width`).
+/// The labels that size a rank's share of the engine's window (`attention_dp_width`).
 pub const DP_WIDTH_LABELS: [&str; 2] = ["attn_dp_size", "enable_dp_attention"];
 
-/// Read the width that shares a window. A reported attention-DP width
-/// excludes replicas. With only the attention-DP flag, use the rank count.
 fn attention_dp_width(labels: &HashMap<String, String>, size: usize) -> Option<u64> {
     let resolved = labels
         .get("attn_dp_size")
@@ -681,52 +856,20 @@ fn attention_dp_width(labels: &HashMap<String, String>, size: usize) -> Option<u
         .then_some(size as u64)
 }
 
-/// Ranks to register for a dp-aware worker. A width above one expands into
-/// one dp-annotated worker per rank. A width-1 advertisement (older
-/// servicers emit it as a capability signal) and a missing one both
-/// register a plain worker: there is no placement to choose, and pinning
-/// rank 0 anyway still alters engine-side scheduling. The DP read already
-/// logged the degradation for the missing-label case.
-fn dp_rank_expansion(
-    dp_info: Option<&DpInfo>,
-    connection_mode: ConnectionMode,
-    url: &str,
-) -> Result<Vec<Option<(usize, usize)>>, WorkflowError> {
-    match dp_info {
-        Some(dp_info) if dp_info.dp_size > 1 => {
-            validate_zmq_dp(connection_mode, dp_info.dp_size, url)?;
-            Ok((0..dp_info.dp_size)
-                .map(|r| Some((r, dp_info.dp_size)))
-                .collect())
-        }
-        Some(_) | None => Ok(vec![None]),
+fn already_exists(url: &str) -> WorkflowError {
+    WorkflowError::StepFailed {
+        step_id: StepId::new("create_worker"),
+        message: format!("Worker {} already exists", Endpoint::redacted_str(url)),
     }
 }
 
-/// Reject a data-parallel worker the ZMQ path cannot serve.
-///
-/// dp-aware expansion creates one rank-pinned worker per DP rank, but each
-/// ZMQ worker owns its own socket bind — N expanded workers would fight over
-/// the same ipc paths. ZMQ DP runs as a *grouped* worker instead (`dp_size: N`
-/// on the worker spec: one worker, one socket set, N engines dialing in), so
-/// reject the expansion loudly and point at the grouped form. gRPC/HTTP
-/// expansion and single-engine ZMQ are fine.
-fn validate_zmq_dp(
-    connection_mode: ConnectionMode,
-    dp_size: usize,
-    url: &str,
-) -> Result<(), WorkflowError> {
-    if connection_mode == ConnectionMode::Zmq && dp_size > 1 {
-        return Err(WorkflowError::StepFailed {
-            step_id: StepId::new("create_worker"),
-            message: format!(
-                "ZMQ worker {} cannot be dp-aware expanded (dp_size={dp_size}); \
-                 configure a grouped ZMQ worker (`dp_size` on the worker spec) instead",
-                Endpoint::redacted_str(url)
-            ),
-        });
+/// A width-1 advertisement registers a plain worker: pinning rank 0 anyway alters engine-side
+/// scheduling.
+fn dp_rank_expansion(size: Option<usize>) -> Vec<Option<(usize, usize)>> {
+    match size {
+        Some(size) if size > 1 => (0..size).map(|rank| Some((rank, size))).collect(),
+        _ => vec![None],
     }
-    Ok(())
 }
 
 #[cfg(test)]

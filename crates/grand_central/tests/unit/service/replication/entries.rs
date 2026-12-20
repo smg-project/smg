@@ -1,0 +1,116 @@
+//! Lists every public entry of the store and how a standby comes to hold what it writes; the test
+//! fails when a new entry has no row.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryReplication {
+    Journaled,
+    Rebuilt(&'static str),
+    /// A write no journal carries yet: a promoted standby starts without it until the
+    /// named item journals it.
+    NotYet(&'static str),
+    Read,
+}
+
+use EntryReplication::{Journaled, NotYet, Read, Rebuilt};
+
+const HELLO: &str = "a gateway's own fact: it returns in the gateway's hello";
+const DISPATCHED: &str = "a new leader reads dispatched leases from the engines' in-flight \
+                          snapshots and rebuilds credits from its own tally";
+const LEASES: &str = "no journal entry carries an issue or a lease's end yet";
+
+const ENTRIES: &[(&str, EntryReplication)] = &[
+    ("new", Read),
+    ("journaled", Read),
+    ("followed", Read),
+    ("led", Read),
+    (
+        "restore_from",
+        Rebuilt("the journal starts again: a reader re-syncs from this store's own snapshot"),
+    ),
+    (
+        "watch_from",
+        Rebuilt("a follower takes the worker rows from a watch snapshot"),
+    ),
+    ("follow", Journaled),
+    ("follow_handed", Journaled),
+    ("follow_term", Journaled),
+    ("apply", Journaled),
+    ("follow_generation", Journaled),
+    ("follow_generation_place", Journaled),
+    ("snapshot", Read),
+    ("with_snapshot", Read),
+    ("deciding", Read),
+    ("micros", Read),
+    ("stats", Read),
+    ("publications", Read),
+    ("epoch", Read),
+    (
+        "counted_by",
+        Rebuilt("each replica's holder answers for its own worker objects"),
+    ),
+    ("gateway_veto", Rebuilt(HELLO)),
+    ("gateway_veto_noted", Rebuilt(HELLO)),
+    ("vetoed", Read),
+    ("with_decision_slots", Read),
+    ("decision_slots", Read),
+    ("term", Read),
+    ("set_term", Journaled),
+    ("issue", NotYet(LEASES)),
+    ("issue_pair", NotYet(LEASES)),
+    ("issue_decode", NotYet(LEASES)),
+    ("dispatched", Rebuilt(DISPATCHED)),
+    ("completed", NotYet(LEASES)),
+    ("released", NotYet(LEASES)),
+    ("get", Read),
+    ("sides", Read),
+    ("expire", NotYet(LEASES)),
+    ("restore", Rebuilt(HELLO)),
+    ("drop_gateways", NotYet(LEASES)),
+    ("live", Read),
+    ("lifecycle_faults", Read),
+    ("at_work", Read),
+    ("hand_back", NotYet(LEASES)),
+    ("hand", NotYet(LEASES)),
+];
+
+const STORE: [&str; 2] = [
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/store/memory.rs")),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/store/memory/turn.rs"
+    )),
+];
+
+fn declared(text: &str) -> Vec<&str> {
+    let mut inside = false;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line == "impl MemoryStore {" {
+            inside = true;
+        } else if line.starts_with('}') {
+            inside = false;
+        } else if inside {
+            let name = line
+                .strip_prefix("    pub fn ")
+                .and_then(|rest| rest.split(['(', '<']).next());
+            entries.extend(name);
+        }
+    }
+    entries
+}
+
+#[test]
+fn every_entry_of_the_store_stands_on_the_list_once_in_its_order() {
+    let listed: Vec<&str> = ENTRIES.iter().map(|(entry, _)| *entry).collect();
+    let declared: Vec<&str> = STORE.iter().flat_map(|text| declared(text)).collect();
+    assert_eq!(listed, declared, "the list and the store differ");
+}
+
+#[test]
+fn a_fate_that_names_a_source_names_one() {
+    for (entry, fate) in ENTRIES {
+        if let Rebuilt(source) | NotYet(source) = fate {
+            assert!(!source.is_empty(), "{entry}");
+        }
+    }
+}

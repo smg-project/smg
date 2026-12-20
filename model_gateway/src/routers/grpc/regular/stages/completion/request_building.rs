@@ -1,13 +1,3 @@
-//! Completion request building stage: build proto GenerateRequest(s) from CompletionRequest
-//!
-//! Stage 4 for the `/v1/completions` pipeline, parallel to `MessageRequestBuildingStage`
-//! from the Messages rollout. Builds backend-specific proto `GenerateRequest`s from
-//! `PreparationOutput` + `CompletionRequest` sampling parameters — one per prompt.
-//!
-//! Completions has richer sampling knobs than Messages (frequency_penalty, presence_penalty,
-//! repetition_penalty, min_p, n, logprobs, structured output constraints) but no tools
-//! and no multimodal.
-
 use async_trait::async_trait;
 use axum::response::Response;
 use openai_protocol::completion::CompletionRequest;
@@ -19,8 +9,8 @@ use crate::routers::{
         backend_client::BackendClient,
         common::stages::{helpers, BuildStage},
         context::{
-            stage_output, AttemptStamp, BuildOutput, ClientSelection, CompletionItem,
-            ExecutionPlan, PlanSettings, PreparationOutput, RequestContext, WorkerSelection,
+            stage_output, AttemptStamp, BuildOutput, ClientSelection, ExecutionPlan, PlanSettings,
+            PreparationOutput, RequestContext, WorkerSelection,
         },
         proto_wrapper::ProtoGenerateRequest,
         spec::{CompletionResponseSpec, ResponseSpec},
@@ -36,27 +26,19 @@ impl CompletionRequestBuildingStage {
         Self { settings }
     }
 
-    /// Build one backend request for one prompt. PD bootstrap rooms are minted
-    /// per call, so injection runs per sub-request rather than
+    /// PD bootstrap rooms are minted per call, so injection runs per sub-request rather than
     /// build-once-then-clone.
     fn build_proto_request(
         &self,
         builder_client: &BackendClient,
         request_id: String,
-        item: &CompletionItem,
+        token_ids: Vec<u32>,
         completion_request: &CompletionRequest,
         sampling_mask: Option<helpers::SamplingDefaultsMask>,
         workers: Option<&WorkerSelection>,
     ) -> Result<(ProtoGenerateRequest, Option<helpers::SamplingBaseline>), Response> {
-        // A completion carries no media: the ids are the prompt and the text
-        // stays off the wire (see `helpers::wire_prompt_text`).
         let mut proto_request = builder_client
-            .build_completion_request(
-                request_id,
-                completion_request,
-                String::new(),
-                item.token_ids.clone(),
-            )
+            .build_completion_request(request_id, completion_request, String::new(), token_ids)
             .map_err(|e| {
                 error!(
                     function = "CompletionRequestBuildingStage::build",
@@ -78,9 +60,6 @@ impl CompletionRequestBuildingStage {
             }
         }
 
-        // EPD: inject the prefill->decode KV rendezvous. Completion EPD is
-        // text-only (no encode jobs), so this is the only EPD injection here.
-        // No-op unless the backend carries it in the request.
         if let Some(workers) = workers {
             helpers::maybe_inject_pd_rendezvous(&mut proto_request, workers);
         }
@@ -93,11 +72,11 @@ impl CompletionRequestBuildingStage {
 impl BuildStage for CompletionRequestBuildingStage {
     async fn build(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
         let prep = stage_output(
-            ctx.state.preparation.as_ref(),
+            ctx.state.preparation.take(),
             "CompletionRequestBuildingStage::build",
         )?;
 
-        let PreparationOutput::Completion { items, .. } = prep else {
+        let PreparationOutput::Completion { mut items, .. } = prep else {
             error!(
                 function = "CompletionRequestBuildingStage::build",
                 "Preparation output is not a completion"
@@ -114,10 +93,11 @@ impl BuildStage for CompletionRequestBuildingStage {
         )?;
 
         let completion_request = ctx.completion_request_arc();
-        // The echo prepends each prompt's text: a text prompt as sent, a token
-        // prompt decoded, both prepared above.
         let prompt_texts = if completion_request.echo {
-            items.iter().map(|item| item.text.clone()).collect()
+            items
+                .iter_mut()
+                .map(|item| std::mem::take(&mut item.text))
+                .collect()
         } else {
             Vec::new()
         };
@@ -132,12 +112,9 @@ impl BuildStage for CompletionRequestBuildingStage {
         let workers = ctx.state.workers.as_ref();
         let sampling_mask = helpers::SamplingDefaultsMask::from_request_type(request_type);
         let mut sampling_baseline = None;
-        // Each built request is finalized by the client below: it resolves
-        // string `stop`s its engine can't match and reports the router's
-        // residual trim obligation.
         let tokenizer = ctx.tokenizer_arc();
 
-        let (plan, id_stamp) = match items.as_slice() {
+        let (plan, id_stamp) = match items.as_mut_slice() {
             [] => {
                 return Err(error::internal_error(
                     "preparation_not_completed",
@@ -154,7 +131,7 @@ impl BuildStage for CompletionRequestBuildingStage {
                 let (mut proto_request, baseline) = self.build_proto_request(
                     builder_client,
                     request_id,
-                    item,
+                    std::mem::take(&mut item.token_ids),
                     &completion_request,
                     sampling_mask,
                     workers,
@@ -175,17 +152,15 @@ impl BuildStage for CompletionRequestBuildingStage {
                     disaggregated,
                 );
                 let mut requests = Vec::with_capacity(batch_items.len());
-                for (i, item) in batch_items.iter().enumerate() {
+                for (i, item) in batch_items.iter_mut().enumerate() {
                     let (mut proto_request, baseline) = self.build_proto_request(
                         builder_client,
                         helpers::batch_sub_id(&shared_request_id, i, batch_stamp.unique_subs),
-                        item,
+                        std::mem::take(&mut item.token_ids),
                         &completion_request,
                         sampling_mask,
                         workers,
                     )?;
-                    // Every sub-request shares the CompletionRequest's
-                    // sampling params, so the first baseline stands for all.
                     if sampling_baseline.is_none() {
                         sampling_baseline = baseline;
                     }
@@ -234,3 +209,7 @@ impl BuildStage for CompletionRequestBuildingStage {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/completion/request_building/tests.rs"]
+mod tests;

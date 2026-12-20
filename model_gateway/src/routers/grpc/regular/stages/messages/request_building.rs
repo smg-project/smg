@@ -1,5 +1,3 @@
-//! Message request building stage: Build proto GenerateRequest for message requests
-
 use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
@@ -28,10 +26,6 @@ use crate::routers::{
     },
 };
 
-/// Message request building stage
-///
-/// Builds a backend-specific proto GenerateRequest from the PreparationOutput
-/// and CreateMessageRequest sampling parameters.
 pub(crate) struct MessageRequestBuildingStage {
     settings: PlanSettings,
 }
@@ -42,10 +36,6 @@ impl MessageRequestBuildingStage {
     }
 }
 
-/// Build the backend `GenerateRequest` from the Messages request through the
-/// sequence the chat and Messages stages share ([`backed_plan::build`]), with
-/// the Messages request's client builder, its id prefix and the sampling mask
-/// of its request type; returns the plan and the attempt stamp.
 #[expect(clippy::too_many_arguments)]
 fn build_messages_backed_plan(
     ctx: &mut RequestContext,
@@ -67,9 +57,10 @@ fn build_messages_backed_plan(
             id_prefix: "msg_",
             model: &messages_request.model,
             processed_text,
+            // A Messages answer has no field for the prompt.
+            return_prompt_text: false,
             token_ids,
             tool_constraints,
-            // A Messages body names no format of its own.
             format_set_aside: FormatSetAside::default(),
             table_tag,
             first_token_tag,
@@ -118,6 +109,7 @@ impl BuildStage for MessageRequestBuildingStage {
             ));
         };
 
+        let generation_prompt = processed_messages.generation_prompt;
         let continued_final_message = processed_messages.continued_final_message;
         let provider = ctx
             .state
@@ -131,19 +123,15 @@ impl BuildStage for MessageRequestBuildingStage {
                 utils::messages_reasoning_starts_in_prefill_for(
                     &messages_request,
                     provider,
+                    generation_prompt,
                     continued_final_message,
                     tokenizer,
                 )
             },
         );
 
-        // What constrains the output on the selected worker, and Symphony's
-        // assignment, decided as for a chat request (`reading::decide`), in
-        // the order the chat builder has: the assignment takes the constraint
-        // as the request carries it, before the worker's shaping in the plan
-        // builder below. The `auto` tag derives for the request over the
-        // tools the template sees. The state records which parser reads the
-        // message, for the response's header.
+        // Symphony's assignment takes the constraint as the request carries it, before the worker's
+        // shaping in the plan builder below, in the chat builder's order.
         let reading::Decided {
             table_tag,
             tool_constraints,
@@ -161,9 +149,6 @@ impl BuildStage for MessageRequestBuildingStage {
             &processed_messages.text,
             tool_constraints,
             |_| {
-                // The tag shares the spec's tools where `tool_choice` narrows
-                // nothing (the common case): no copy of the schemas on the
-                // first attempt; a narrowed list is the one the narrowing owns.
                 let tools: Arc<[_]> = match utils::template_tools(
                     &spec.chat_tools,
                     messages_request.tool_choice.as_ref(),
@@ -198,17 +183,15 @@ impl BuildStage for MessageRequestBuildingStage {
             multimodal_data,
             self.settings,
         )?;
-        spec.reasoning_in_prefill = require_reasoning;
+
         spec.prompt_tokens = prompt_tokens;
-        // The selected worker's window, for the stop reason of a `length`
-        // finish (`MessagesResponseSpec::length_stop_reason`).
         spec.context_window = ctx
             .state
             .workers
             .as_ref()
             .and_then(|workers| selection_context_length(workers, &ctx.input.model_id));
         spec.symphony = assignment;
-        spec.parser_names.clone_from(&ctx.state.parser_names);
+        spec.stop_rest.clone_from(&ctx.state.response.stop_rest);
         Ok(BuildOutput {
             plan,
             spec: ResponseSpec::Messages(spec),
@@ -227,59 +210,5 @@ impl BuildStage for MessageRequestBuildingStage {
 }
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::messages::CreateMessageRequest;
-    use serde_json::json;
-
-    use super::*;
-    use crate::routers::grpc::{
-        context::{ClientSelection, ExecutionPlanKind},
-        regular::stages::testing::{
-            assert_fixed_request_plan, components, mock_backend_client, FORCED_CALL_TAG,
-        },
-    };
-
-    const MODEL: &str = "test-model";
-
-    /// The builder's sequence on the fixed request of
-    /// [`assert_fixed_request_plan`], asked as a Messages request with no
-    /// worker selected and the prompt's thought decided closed: the plan and
-    /// the stamp read as pinned there, with the id under the Messages prefix.
-    #[tokio::test]
-    async fn a_fixed_messages_request_builds_the_pinned_plan_and_stamp() {
-        let (client, engine) = mock_backend_client(MODEL).await;
-        let messages: Arc<CreateMessageRequest> = Arc::new(
-            serde_json::from_value(json!({
-                "model": MODEL, "temperature": 0.5, "max_tokens": 7,
-                "messages": [{"role": "user", "content": "hi"}]
-            }))
-            .expect("a Messages request"),
-        );
-        let mut ctx = RequestContext::for_messages_carrying_its_tools(
-            Arc::clone(&messages),
-            None,
-            MODEL.to_string(),
-            components(),
-        );
-        ctx.state.clients = Some(ClientSelection::Single { client });
-        let (plan, stamp) = build_messages_backed_plan(
-            &mut ctx,
-            &messages,
-            "<prompt>".to_string(),
-            vec![1, 2, 3],
-            Some(("structural_tag".to_string(), FORCED_CALL_TAG.to_string())),
-            None,
-            false,
-            false,
-            None,
-            PlanSettings {
-                inject_pd_metadata: false,
-                plan_kind: ExecutionPlanKind::Single,
-            },
-        )
-        .map_err(|refusal| refusal.status())
-        .expect("built");
-        engine.abort();
-        assert_fixed_request_plan(&plan, &stamp, "msg_");
-    }
-}
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/messages/request_building/tests.rs"]
+mod tests;

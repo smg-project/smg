@@ -1,0 +1,2562 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use parking_lot::RwLock;
+use tokio::net::TcpSocket;
+
+use super::{
+    join_peer_name, ClusterState, DialOutcome, DialTarget, Dialer, GossipController, NodeState,
+    NodeStatus, PeerKey, Probe, INIT_PEER_NAME,
+};
+
+fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &str) -> bool {
+    let address = address.to_string();
+    let pod = crate::membership::Write::Ready { name, address };
+    crate::membership::write_member(&mut state.write(), "self", pod).is_some()
+}
+
+fn probe_reports(own: &NodeState) -> NodeState {
+    let mut own = own.clone();
+    own.metadata.retain(|key, _| {
+        ["pod-seen:", "pod-end", "name-of:"]
+            .iter()
+            .all(|mark| !key.starts_with(mark))
+    });
+    own
+}
+
+fn node(name: &str) -> NodeState {
+    NodeState {
+        name: name.to_string(),
+        address: "127.0.0.1:1".to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        metadata: HashMap::new(),
+    }
+}
+
+fn at(name: &str, port: u16) -> NodeState {
+    NodeState {
+        address: format!("127.0.0.1:{port}"),
+        ..node(name)
+    }
+}
+
+impl GossipController {
+    fn probe_targets(&self) -> BTreeMap<String, NodeState> {
+        self.round_targets(&mut HashSet::new())
+    }
+}
+
+fn round_peer(
+    node: &GossipController,
+    round: u64,
+    unprobed: &mut HashSet<usize>,
+    join_cursor: &mut usize,
+) -> Option<DialTarget> {
+    let targets = node.round_targets(unprobed);
+    node.peer_to_dial(&targets, round, unprobed, join_cursor)
+}
+
+/// A connect that answers or refuses, counting its calls.
+fn connect(
+    calls: &Arc<AtomicUsize>,
+    answer: bool,
+) -> impl FnOnce() -> std::future::Ready<anyhow::Result<()>> {
+    let calls = Arc::clone(calls);
+    move || {
+        calls.fetch_add(1, Ordering::Relaxed);
+        std::future::ready(if answer {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("refused"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_dial_connects_fails_or_backs_off_and_the_retry_state_follows() {
+    let mut retry_managers = HashMap::new();
+    let peer = PeerKey::Member("peer-a".into());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let member_present = || true;
+
+    let outcome = GossipController::dial_with_backoff(
+        &mut retry_managers,
+        &peer,
+        connect(&calls, true),
+        member_present,
+    )
+    .await;
+    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert_eq!(retry_managers[&peer].attempt_count(), 0);
+
+    let outcome = GossipController::dial_with_backoff(
+        &mut retry_managers,
+        &peer,
+        connect(&calls, false),
+        member_present,
+    )
+    .await;
+    match outcome {
+        DialOutcome::Failed {
+            attempt,
+            next_delay,
+            ..
+        } => {
+            assert_eq!(attempt, 1);
+            assert_eq!(next_delay, Duration::from_secs(1));
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    let outcome = GossipController::dial_with_backoff(
+        &mut retry_managers,
+        &peer,
+        connect(&calls, true),
+        member_present,
+    )
+    .await;
+    assert!(
+        matches!(outcome, DialOutcome::BackingOff { next_delay } if next_delay == Duration::from_secs(1)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        2,
+        "a dial in backoff runs no connect"
+    );
+    assert_eq!(retry_managers[&peer].attempt_count(), 1);
+
+    retry_managers
+        .get_mut(&peer)
+        .expect("member retry")
+        .last_attempt = Some(Instant::now() - Duration::from_secs(2));
+    let outcome = GossipController::dial_with_backoff(
+        &mut retry_managers,
+        &peer,
+        connect(&calls, true),
+        member_present,
+    )
+    .await;
+    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(retry_managers[&peer].attempt_count(), 0);
+    assert!(retry_managers[&peer].should_retry());
+}
+
+#[tokio::test]
+async fn the_join_peer_answering_alone_records_an_attempt() {
+    let mut retry_managers = HashMap::new();
+    let join_peer = PeerKey::Join(0);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let outcome = GossipController::dial_with_backoff(
+        &mut retry_managers,
+        &join_peer,
+        connect(&calls, true),
+        || false,
+    )
+    .await;
+    assert!(
+        matches!(outcome, DialOutcome::JoinPeerAlone { next_delay } if next_delay == Duration::from_secs(1)),
+        "{outcome:?}"
+    );
+    assert_eq!(retry_managers[&join_peer].attempt_count(), 1);
+    assert!(!retry_managers[&join_peer].should_retry());
+
+    retry_managers
+        .get_mut(&join_peer)
+        .expect("join retry")
+        .last_attempt = Some(Instant::now() - Duration::from_secs(2));
+    let outcome = GossipController::dial_with_backoff(
+        &mut retry_managers,
+        &join_peer,
+        connect(&calls, true),
+        || true,
+    )
+    .await;
+    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert_eq!(retry_managers[&join_peer].attempt_count(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn every_join_peer_is_dialed_under_its_own_retry_state() {
+    assert_eq!(join_peer_name(0), INIT_PEER_NAME);
+    assert_eq!(join_peer_name(2), "init_peer_2");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    for (index, name) in [(0, "init_peer"), (1, "init_peer_1"), (0, "init_peer_other")] {
+        let round = u64::try_from(index).expect("join index");
+        let mut join_cursor = index;
+        let (controller, state, _) = controller_with_peer(node(name));
+        let member = controller
+            .peer_to_dial(
+                &controller.probe_targets(),
+                round,
+                &HashSet::new(),
+                &mut join_cursor,
+            )
+            .expect("member");
+        state.write().remove(name);
+        let join = controller
+            .peer_to_dial(
+                &controller.probe_targets(),
+                round,
+                &HashSet::new(),
+                &mut join_cursor,
+            )
+            .expect("configured join peer");
+        let mut retries = HashMap::new();
+        let outcome = GossipController::dial_with_backoff(
+            &mut retries,
+            &join.key,
+            connect(&calls, true),
+            || false,
+        )
+        .await;
+        assert!(
+            matches!(outcome, DialOutcome::JoinPeerAlone { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(retries.len(), 1);
+        assert_eq!(join.key, PeerKey::Join(index));
+        let outcome = GossipController::dial_with_backoff(
+            &mut retries,
+            &member.key,
+            connect(&calls, true),
+            || false,
+        )
+        .await;
+        assert!(
+            matches!(outcome, DialOutcome::Connected),
+            "{name} {outcome:?}"
+        );
+        assert_eq!(retries[&join.key].attempt_count(), 1);
+        assert_eq!(retries[&member.key].attempt_count(), 0);
+        controller.periodic_gc(60, &mut retries);
+        assert!(retries.contains_key(&join.key));
+        assert!(!retries.contains_key(&member.key));
+    }
+}
+
+/// While the table holds nobody to probe, the rounds dial the configured
+/// join peers in turn, each under its placeholder; a member in the table
+/// comes after a join peer not dialed yet, unless it answers at that peer's address.
+#[test]
+fn the_rounds_dial_the_join_peers_in_turn_while_the_table_is_empty() {
+    let seeds: Vec<SocketAddr> = vec![
+        "127.0.0.1:1".parse().unwrap(),
+        "127.0.0.1:2".parse().unwrap(),
+        "127.0.0.1:3".parse().unwrap(),
+    ];
+    let state = Arc::new(RwLock::new(BTreeMap::new()));
+    let controller = GossipController::new(
+        Arc::clone(&state),
+        "127.0.0.1:9".parse().unwrap(),
+        "self",
+        seeds.clone(),
+        Dialer::new(None),
+        Arc::default(),
+    );
+    let nobody = BTreeMap::new();
+    let unprobed = |join_peers: &[usize]| join_peers.iter().copied().collect::<HashSet<_>>();
+
+    let mut join_cursor = 0;
+    let dialed: Vec<(String, String)> = (0..6)
+        .map(|round| {
+            let peer = controller
+                .peer_to_dial(&nobody, round, &unprobed(&[]), &mut join_cursor)
+                .expect("a join peer to dial");
+            (peer.node.name, peer.node.address)
+        })
+        .collect();
+    assert_eq!(
+        dialed,
+        vec![
+            ("init_peer".to_string(), seeds[0].to_string()),
+            ("init_peer_1".to_string(), seeds[1].to_string()),
+            ("init_peer_2".to_string(), seeds[2].to_string()),
+            ("init_peer".to_string(), seeds[0].to_string()),
+            ("init_peer_1".to_string(), seeds[1].to_string()),
+            ("init_peer_2".to_string(), seeds[2].to_string()),
+        ],
+        "the entries are dialed in turn, round by round"
+    );
+
+    // `peer-a` is live at the first join peer's address.
+    let members = BTreeMap::from([("peer-a".to_string(), node("peer-a"))]);
+    type Case<'a> = (&'a BTreeMap<String, NodeState>, u64, &'a [usize], &'a str);
+    let table_cases: [Case<'_>; 6] = [
+        (&members, 0, &[2, 1], "init_peer_1"),
+        (&members, 0, &[2], "init_peer_2"),
+        (&members, 0, &[], "peer-a"),
+        (&members, 0, &[0], "peer-a"),
+        (&members, 0, &[0, 2], "init_peer_2"),
+        (&nobody, 3, &[2], "init_peer_2"),
+    ];
+    let first = table_cases.map(|(table, round, join_peers, _)| {
+        state.write().clone_from(table);
+        let peer = round_peer(&controller, round, &mut unprobed(join_peers), &mut 0);
+        peer.expect("a peer").node.name
+    });
+    assert_eq!(
+        first,
+        table_cases.map(|(.., peer)| peer),
+        "a join peer not dialed yet comes first, but for one a live member answers at"
+    );
+
+    // Synthetic restart-only targets alternate with join turns.
+    let gone = NodeState {
+        status: NodeStatus::Down as i32,
+        ..node("gone")
+    };
+    let restart = BTreeMap::from([("gone".to_string(), gone)]);
+    let restart_cases: [(u64, &[usize], &str); 2] = [(4, &[1], "init_peer_1"), (1, &[1], "gone")];
+    let restart_picks = restart_cases.map(|(round, join_peers, _)| {
+        controller
+            .peer_to_dial(&restart, round, &unprobed(join_peers), &mut 0)
+            .expect("a peer")
+            .node
+            .name
+    });
+    assert_eq!(
+        restart_picks,
+        restart_cases.map(|(.., peer)| peer),
+        "unprobed join peers lead even turns; restarts keep odd turns"
+    );
+
+    let alone = GossipController::new(
+        Arc::new(RwLock::new(BTreeMap::new())),
+        "127.0.0.1:9".parse().unwrap(),
+        "self",
+        Vec::new(),
+        Dialer::new(None),
+        Arc::default(),
+    );
+    assert!(
+        alone
+            .peer_to_dial(&nobody, 0, &unprobed(&[]), &mut 0)
+            .is_none(),
+        "no join peer configured, nobody to dial"
+    );
+}
+
+/// A member serving pings on loopback, and its controller with `join` for join peers.
+async fn serving_member(
+    name: &str,
+    join: Vec<SocketAddr>,
+) -> (GossipController, ClusterState, SocketAddr) {
+    use crate::{gossip_service::GossipService, tests::test_utils::bind_node};
+
+    let (listener, addr) = bind_node().await;
+    let own = NodeState {
+        address: addr.to_string(),
+        ..node(name)
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([(name.to_string(), own)])));
+    let server = GossipService::new(Arc::clone(&state), addr, addr, name)
+        .prepare(Some(listener))
+        .await
+        .expect("prepare the member's gossip service");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the member serves in the background until the test's runtime ends"
+    )]
+    tokio::spawn(server.serve(std::future::pending()));
+    let dialer = Dialer::new(None);
+    let controller =
+        GossipController::new(Arc::clone(&state), addr, name, join, dialer, Arc::default());
+    (controller, state, addr)
+}
+
+/// C joins B and B joins A, which joins nobody. C's first round comes before
+/// B's and puts C in B's table. B's first round still dials A, and B's next
+/// probe of C tells C of A: counted in rounds, every table holds the three.
+#[tokio::test]
+async fn a_member_reached_before_its_first_round_still_dials_its_join_peer() {
+    let (_, a_table, a_addr) = serving_member("A", Vec::new()).await;
+    let (b, b_table, b_addr) = serving_member("B", vec![a_addr]).await;
+    let (c, c_table, _) = serving_member("C", vec![b_addr]).await;
+    let held = |table: &ClusterState| table.read().keys().cloned().collect::<Vec<_>>();
+
+    let join = round_peer(&c, 0, &mut HashSet::from([0]), &mut 0);
+    c.connect_to_peer(&join.expect("C's join peer"))
+        .await
+        .expect("B answers C");
+    assert_eq!(held(&b_table), ["B", "C"], "B after C's first round");
+
+    let first = round_peer(&b, 0, &mut HashSet::from([0]), &mut 0);
+    b.connect_to_peer(&first.expect("a peer for B's first round"))
+        .await
+        .expect("B's first dial is answered");
+    assert_eq!(held(&a_table), ["A", "B", "C"], "A after B's first round");
+    assert_eq!(held(&b_table), ["A", "B", "C"], "B after its first round");
+
+    let c_at_b = b_table.read()["C"].clone();
+    b.connect_to_peer(&DialTarget::member(c_at_b))
+        .await
+        .expect("C answers B");
+    assert_eq!(held(&c_table), ["A", "B", "C"], "C after B's probe of it");
+}
+
+#[tokio::test]
+async fn a_successful_first_join_still_dials_a_second_unheld_join_peer() {
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let (_, d_table, d_addr) = serving_member("D", Vec::new()).await;
+    let (b, b_table, _) = serving_member("B", vec![a_addr, d_addr]).await;
+    let held = |table: &ClusterState| table.read().keys().cloned().collect::<Vec<_>>();
+    let mut unprobed = HashSet::from([0, 1]);
+    let mut join_cursor = 0;
+
+    let first = round_peer(&b, 0, &mut unprobed, &mut join_cursor).expect("first join peer");
+    b.connect_to_peer(&first).await.expect("A answers B");
+    b.seek(&mut unprobed, &first, &DialOutcome::Connected);
+    assert_eq!(unprobed, HashSet::from([1]), "second seed stays pending");
+
+    let second = round_peer(&b, 1, &mut unprobed, &mut join_cursor).expect("second join peer");
+    assert_eq!(
+        [first.node.name.as_str(), second.node.name.as_str()],
+        ["init_peer", "init_peer_1"],
+        "B's first two dials"
+    );
+    b.connect_to_peer(&second).await.expect("D answers B");
+    b.seek(&mut unprobed, &second, &DialOutcome::Connected);
+    assert!(unprobed.is_empty(), "{unprobed:?}");
+    assert_eq!(held(&b_table), ["A", "B", "D"]);
+    assert_eq!(held(&d_table), ["A", "B", "D"]);
+}
+
+#[tokio::test]
+async fn a_failed_join_dial_skips_ping_req_through_live_members() {
+    use crate::tests::test_utils::bind_node;
+
+    let dead = non_listening_socket();
+    let dead_addr = dead.local_addr().expect("dead join peer");
+    let (relay_listener, relay_addr) = bind_node().await;
+    let b_addr = SocketAddr::from(([127, 0, 0, 1], 9));
+    let table = Arc::new(RwLock::new(BTreeMap::from([
+        (
+            "B".to_string(),
+            NodeState {
+                address: b_addr.to_string(),
+                ..node("B")
+            },
+        ),
+        (
+            "C".to_string(),
+            NodeState {
+                address: relay_addr.to_string(),
+                ..node("C")
+            },
+        ),
+    ])));
+    let b = GossipController::new(
+        table,
+        b_addr,
+        "B",
+        vec![dead_addr],
+        Dialer::new(None),
+        Arc::default(),
+    );
+    let join = round_peer(&b, 0, &mut HashSet::from([0]), &mut 0).expect("the join peer");
+    let dial = b.connect_to_peer(&join);
+    tokio::pin!(dial);
+    let (result, relayed) = tokio::select! {
+        result = &mut dial => (result, false),
+        accepted = relay_listener.accept() => {
+            drop(accepted.expect("relay connection"));
+            (dial.await, true)
+        }
+    };
+    assert!(
+        !relayed,
+        "failed join dial relayed PingReq to live member C"
+    );
+    let err = result.expect_err("dial to non-listening join peer must fail");
+    let msg = err.to_string();
+    let expected = format!("Failed to dial join peer init_peer at {dead_addr}: ");
+    assert!(msg.starts_with(&expected), "{msg}");
+    assert!(!msg.contains("ping-req"), "{msg}");
+}
+
+/// C, B's only live member and its join peer, is gone: B's first round probes
+/// it as a member. A join peer that B does not hold costs the verdict one round.
+#[tokio::test]
+async fn a_join_peer_held_as_a_live_member_is_probed_as_that_member() {
+    let (gone, elsewhere) = (non_listening_socket(), non_listening_socket());
+    let c_addr = gone.local_addr().expect("C's address");
+    let other = elsewhere.local_addr().expect("a join peer B does not hold");
+    let b_addr = SocketAddr::from(([127, 0, 0, 1], 9));
+    let member = |name: &str, address: SocketAddr| {
+        let address = address.to_string();
+        (
+            name.to_string(),
+            NodeState {
+                address,
+                ..node(name)
+            },
+        )
+    };
+    let mut rounds = Vec::new();
+    for join in [vec![c_addr], vec![other, c_addr]] {
+        let table = BTreeMap::from([member("B", b_addr), member("C", c_addr)]);
+        let table = Arc::new(RwLock::new(table));
+        let mut unprobed: HashSet<usize> = (0..join.len()).collect();
+        let dialer = Dialer::new(None);
+        let b = GossipController::new(
+            Arc::clone(&table),
+            b_addr,
+            "B",
+            join,
+            dialer,
+            Arc::default(),
+        );
+        let mut retries = HashMap::new();
+        let mut round = 0;
+        let mut join_cursor = 0;
+        while table.read()["C"].status != NodeStatus::Suspected as i32 {
+            assert!(round < 4, "B still holds C live after {round} rounds");
+            let peer = round_peer(&b, round, &mut unprobed, &mut join_cursor);
+            let peer = peer.expect("a peer to dial");
+            let outcome = GossipController::dial_with_backoff(
+                &mut retries,
+                &peer.key,
+                || b.connect_to_peer(&peer),
+                || b.has_another_member(),
+            )
+            .await;
+            b.seek(&mut unprobed, &peer, &outcome);
+            round += 1;
+        }
+        rounds.push(round);
+    }
+    assert_eq!(rounds, [1, 2], "B's rounds until it holds C Suspected");
+}
+
+#[test]
+fn a_member_that_answers_at_a_join_entry_and_advertises_elsewhere_is_not_dialed_as_a_join_peer() {
+    use super::NodeUpdate;
+
+    let (b, table, _) = controller_with_peer(at("C", 3));
+    let mut unprobed = HashSet::from([0]);
+    let mut join_cursor = 0;
+    let first = round_peer(&b, 0, &mut unprobed, &mut join_cursor).expect("C");
+    let moved = NodeUpdate {
+        name: "C".into(),
+        address: "127.0.0.1:7".into(),
+        status: NodeStatus::Alive as i32,
+    };
+    let probe = first.probe(&table.read(), "self");
+    GossipController::record_in_table(&table, "self", &probe, &moved).expect("C's answer");
+    assert_eq!(table.read()["C"].address, moved.address);
+    b.seek(&mut unprobed, &first, &DialOutcome::Connected);
+    let next = round_peer(&b, 1, &mut unprobed, &mut join_cursor).expect("a peer");
+    assert_eq!([first.node.name, next.node.name], ["C", "C"], "B's dials");
+}
+
+#[test]
+fn a_join_entry_whose_member_goes_down_is_not_dialed_in_another_members_place() {
+    use super::{write_member, Write};
+
+    let (b, table, _) = controller_with_peer(at("L", 3));
+    table.write().insert("M".into(), at("M", 7));
+    let mut unprobed = HashSet::from([0]);
+    let mut join_cursor = 0;
+    let first = round_peer(&b, 0, &mut unprobed, &mut join_cursor).expect("a member");
+    assert!(matches!(first.key, PeerKey::Member(_)), "{:?}", first.key);
+    let down = NodeState {
+        status: NodeStatus::Down as i32,
+        version: 2,
+        ..at("L", 3)
+    };
+    write_member(&mut table.write(), "self", Write::Peer(down)).expect("the verdict on L");
+    let next = round_peer(&b, 1, &mut unprobed, &mut join_cursor).expect("a peer");
+    assert_eq!(next.node.name, "M", "B's dial after L is Down");
+}
+
+#[test]
+fn a_join_entry_whose_member_is_checked_at_a_ready_pod_is_not_dialed_in_its_place() {
+    let (b, table, _) = controller_with_peer(at("C", 3));
+    ready_pod(&table, "C", "127.0.0.1:4");
+    let mut unprobed = HashSet::from([0, 1]);
+    let first = round_peer(&b, 0, &mut unprobed, &mut 0).expect("a peer");
+    let dialed = (first.node.name.as_str(), first.node.address.as_str());
+    assert_eq!(dialed, ("C", "127.0.0.1:4"), "B's first dial");
+    assert!(unprobed.is_empty(), "{unprobed:?}");
+}
+
+#[test]
+fn a_join_entry_a_restart_probe_reached_is_not_dialed_in_a_members_place() {
+    let gone = NodeState {
+        status: NodeStatus::Down as i32,
+        ..at("gone", 3)
+    };
+    let (b, table, _) = controller_with_peer(gone.clone());
+    let restart = BTreeMap::from([(gone.name.clone(), gone)]);
+    let mut unprobed = HashSet::from([0]);
+    let mut join_cursor = 0;
+    let first = b
+        .peer_to_dial(&restart, 1, &unprobed, &mut join_cursor)
+        .expect("the restart");
+    b.seek(&mut unprobed, &first, &DialOutcome::Connected);
+    table.write().insert("N".to_string(), at("N", 7));
+    let next = round_peer(&b, 2, &mut unprobed, &mut join_cursor).expect("a peer");
+    assert_eq!(
+        [first.node.name, next.node.name],
+        ["gone", "N"],
+        "B's dials"
+    );
+}
+
+#[test]
+fn a_join_peer_typed_with_a_flow_label_is_the_socket_its_text_names() {
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
+    let seed = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9, 7, 3);
+    let table = Arc::new(RwLock::new(BTreeMap::from([("N".to_string(), at("N", 7))])));
+    let b = GossipController::new(
+        Arc::clone(&table),
+        "127.0.0.1:1".parse().unwrap(),
+        "self",
+        vec![seed.into()],
+        Dialer::new(None),
+        Arc::default(),
+    );
+    let mut unprobed = HashSet::from([0]);
+    let mut join_cursor = 0;
+    let join = round_peer(&b, 0, &mut unprobed, &mut join_cursor).expect("the join peer");
+    assert_eq!(join.node.address, "[::1%3]:9");
+    b.seek(&mut unprobed, &join, &DialOutcome::Connected);
+    let next = round_peer(&b, 1, &mut unprobed, &mut join_cursor).expect("a peer");
+
+    let held = NodeState {
+        address: join.node.address,
+        ..node("L")
+    };
+    *table.write() = BTreeMap::from([(held.name.clone(), held)]);
+    let member = round_peer(&b, 0, &mut HashSet::from([0]), &mut 0).expect("a peer");
+    assert_eq!(
+        [join.node.name, next.node.name, member.node.name],
+        ["init_peer", "N", "L"],
+        "B's dials: the join peer, then N; and L where B holds it at the join peer"
+    );
+}
+
+/// One write of another thread moves the table between two states. A round reads one of them:
+/// the join entry is out of `unprobed` exactly when the member at its socket is a target.
+#[test]
+fn a_round_reads_its_targets_and_its_join_entries_from_one_table() {
+    use NodeStatus::{Alive, Down};
+
+    let (b, table, _) = controller_with_peer(at("C", 7));
+    let stop = AtomicBool::new(false);
+    let mixed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                for (a, c) in [(Some(at("A", 3)), Down), (None, Alive)] {
+                    let mut table = table.write();
+                    table.get_mut("C").expect("C").status = c as i32;
+                    match a {
+                        Some(a) => table.insert("A".into(), a),
+                        None => table.remove("A"),
+                    };
+                }
+            }
+        });
+        let mixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (0..20_000).find_map(|_| {
+                let mut unprobed = HashSet::from([0]);
+                let targets = b.round_targets(&mut unprobed);
+                let names: Vec<_> = targets.keys().cloned().collect();
+                (unprobed.is_empty() != targets.contains_key("A")).then_some((names, unprobed))
+            })
+        }));
+        stop.store(true, Ordering::Relaxed);
+        mixed.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    });
+    assert_eq!(
+        mixed, None,
+        "a round's targets, beside its join entries left to seek"
+    );
+}
+
+#[test]
+fn a_node_named_for_the_first_join_peer_still_records_its_reply() {
+    use super::NodeUpdate;
+
+    let own = node(INIT_PEER_NAME);
+    let state = Arc::new(RwLock::new(BTreeMap::from([(
+        own.name.clone(),
+        own.clone(),
+    )])));
+    let controller = GossipController::new(
+        Arc::clone(&state),
+        own.address.parse().expect("own socket"),
+        &own.name,
+        vec![SocketAddr::from(([127, 0, 0, 1], 2))],
+        Dialer::new(None),
+        Arc::default(),
+    );
+    let seed = controller
+        .peer_to_dial(&controller.probe_targets(), 0, &HashSet::from([0]), &mut 0)
+        .expect("join peer");
+    assert_eq!(seed.node.name, own.name);
+    let probe = seed.probe(&state.read(), &own.name);
+    let reply = NodeUpdate {
+        name: "member".into(),
+        address: seed.node.address.clone(),
+        status: NodeStatus::Alive as i32,
+    };
+    GossipController::record_in_table(&state, &own.name, &probe, &reply).expect("join reply");
+    assert_eq!(state.read()[&own.name], own);
+    assert_eq!(state.read()["member"].address, reply.address);
+    assert!(controller.has_another_member());
+}
+
+#[test]
+fn a_join_probe_checks_the_leave_under_the_answering_name() {
+    use NodeStatus::{Alive, Leaving};
+
+    use super::{write_member, NodeUpdate, Write};
+
+    for (round, name, newer_leave, status, expected) in [
+        (0, "init_peer", false, Alive, (Alive, 3)),
+        (1, "init_peer_1", false, Alive, (Alive, 3)),
+        (0, "member", false, Alive, (Alive, 3)),
+        (0, "init_peer", true, Alive, (Leaving, 4)),
+        (1, "member", true, Alive, (Leaving, 4)),
+        (0, "init_peer", false, Leaving, (Leaving, 2)),
+        (1, "init_peer_1", false, NodeStatus::Suspected, (Leaving, 2)),
+    ] {
+        for relayed in [false, true] {
+            let leave = NodeState {
+                status: Leaving as i32,
+                version: 2,
+                ..node(name)
+            };
+            let (controller, state, own) = controller_with_peer(leave.clone());
+            let mut join_cursor = usize::try_from(round).expect("join index");
+            let seed = controller
+                .peer_to_dial(
+                    &controller.probe_targets(),
+                    round,
+                    &HashSet::new(),
+                    &mut join_cursor,
+                )
+                .expect("configured join peer");
+            let probe = seed.probe(&state.read(), &own.name);
+            if newer_leave {
+                let next = NodeState {
+                    version: 4,
+                    ..leave
+                };
+                write_member(&mut state.write(), "self", Write::Peer(next));
+            }
+            let answer = NodeUpdate {
+                name: name.into(),
+                address: seed.node.address.clone(),
+                status: status as i32,
+            };
+            if relayed {
+                assert!(GossipController::record_relayed_answer(
+                    &state, "self", &probe, "relay", &answer,
+                ));
+            } else {
+                let recorded = GossipController::record_in_table(&state, "self", &probe, &answer);
+                assert_eq!(
+                    recorded.is_some(),
+                    expected.0 == Alive,
+                    "{name}, {status:?}"
+                );
+            }
+            let table = state.read();
+            let held = &table[name];
+            assert_eq!(
+                (held.status(), held.version),
+                expected,
+                "{name} at {round}, relayed={relayed}"
+            );
+            if expected.0 == Alive {
+                assert_eq!(held.address, answer.address);
+            }
+            assert_eq!(table.len(), 2);
+            assert_eq!(table["self"], own);
+        }
+    }
+}
+
+/// A node has sought its peers once a dial to every join peer's socket has
+/// ended, answered or refused, or once its table holds a member to probe;
+/// a dial still in backoff ends nothing, and with no join peer the node
+/// has sought them from the start.
+#[test]
+fn a_node_has_sought_its_peers_once_its_join_peers_are_dialled_or_a_member_is_known() {
+    let answered = || DialOutcome::JoinPeerAlone {
+        next_delay: Duration::from_secs(1),
+    };
+    let refused = || DialOutcome::Failed {
+        error: anyhow::anyhow!("refused"),
+        attempt: 1,
+        next_delay: Duration::from_secs(1),
+    };
+    let waiting = || DialOutcome::BackingOff {
+        next_delay: Duration::from_secs(1),
+    };
+    // A dial: its key, its loopback port and its end. Join peer `i` is at port `i + 1`.
+    type Dial = (PeerKey, u16, fn() -> DialOutcome);
+    type Case<'a> = (&'a str, usize, &'a [&'a str], &'a [Dial], [bool; 2]);
+    let cases: [Case<'_>; 7] = [
+        (
+            "answered",
+            1,
+            &[],
+            &[
+                (PeerKey::Join(0), 1, answered),
+                (PeerKey::Join(0), 1, answered),
+            ],
+            [true; 2],
+        ),
+        (
+            "refused",
+            1,
+            &[],
+            &[
+                (PeerKey::Join(0), 1, refused),
+                (PeerKey::Join(0), 1, refused),
+            ],
+            [true; 2],
+        ),
+        (
+            "the first of two answered",
+            2,
+            &[],
+            &[
+                (PeerKey::Join(0), 1, answered),
+                (PeerKey::Join(1), 2, waiting),
+            ],
+            [false; 2],
+        ),
+        (
+            "the second of two refused",
+            2,
+            &[],
+            &[
+                (PeerKey::Join(0), 1, answered),
+                (PeerKey::Join(1), 2, refused),
+            ],
+            [false, true],
+        ),
+        (
+            "a restart shares the join peer's log name, at another socket",
+            1,
+            &[],
+            &[
+                (PeerKey::Member("init_peer".into()), 7, refused),
+                (PeerKey::Join(0), 1, answered),
+            ],
+            [false, true],
+        ),
+        (
+            "a restart probe at the join peer's socket",
+            1,
+            &[],
+            &[
+                (PeerKey::Member("gone".into()), 1, waiting),
+                (PeerKey::Member("gone".into()), 1, refused),
+            ],
+            [false, true],
+        ),
+        (
+            "a member in the table",
+            2,
+            &["peer-a"],
+            &[
+                (PeerKey::Member("peer-a".into()), 1, answered),
+                (PeerKey::Member("peer-a".into()), 1, waiting),
+            ],
+            [true; 2],
+        ),
+    ];
+    for (case, join_peers, members, dials, sought) in cases {
+        let table = members.iter().map(|name| (name.to_string(), node(name)));
+        let seeds = (1..)
+            .take(join_peers)
+            .map(|port: u16| SocketAddr::from(([127, 0, 0, 1], port)));
+        let flag = Arc::new(AtomicBool::new(false));
+        let controller = GossipController::new(
+            Arc::new(RwLock::new(table.collect())),
+            "127.0.0.1:9".parse().unwrap(),
+            "self",
+            seeds.collect(),
+            Dialer::new(None),
+            Arc::clone(&flag),
+        );
+        let mut unprobed: HashSet<usize> = (0..join_peers).collect();
+        let after: Vec<bool> = dials
+            .iter()
+            .map(|(key, port, outcome)| {
+                let peer = DialTarget {
+                    key: key.clone(),
+                    node: at("dialed", *port),
+                };
+                controller.seek(&mut unprobed, &peer, &outcome());
+                flag.load(Ordering::Acquire)
+            })
+            .collect();
+        assert_eq!(after, sought, "{case}");
+    }
+
+    let alone = crate::MeshServerBuilder::new(
+        "self".to_string(),
+        "127.0.0.1:9".parse().unwrap(),
+        "127.0.0.1:9".parse().unwrap(),
+        Vec::new(),
+    );
+    assert!(alone.build().1.peers_sought(), "no join peer");
+    let joining = crate::MeshServerBuilder::new(
+        "self".to_string(),
+        "127.0.0.1:9".parse().unwrap(),
+        "127.0.0.1:9".parse().unwrap(),
+        vec!["127.0.0.1:1".parse().unwrap()],
+    );
+    assert!(!joining.build().1.peers_sought(), "a join peer not dialled");
+}
+
+#[tokio::test]
+async fn repeated_failures_lengthen_the_wait_per_peer() {
+    let mut retry_managers = HashMap::new();
+    let peer_a = PeerKey::Member("peer-a".into());
+    let peer_b = PeerKey::Member("peer-b".into());
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    GossipController::dial_with_backoff(
+        &mut retry_managers,
+        &peer_a,
+        connect(&calls, false),
+        || true,
+    )
+    .await;
+    retry_managers
+        .get_mut(&peer_a)
+        .expect("member retry")
+        .last_attempt = Some(Instant::now() - Duration::from_secs(5));
+    let outcome = GossipController::dial_with_backoff(
+        &mut retry_managers,
+        &peer_a,
+        connect(&calls, false),
+        || true,
+    )
+    .await;
+    assert!(
+        matches!(outcome, DialOutcome::Failed { attempt: 2, next_delay, .. } if next_delay == Duration::from_secs(2)),
+        "{outcome:?}"
+    );
+
+    let outcome = GossipController::dial_with_backoff(
+        &mut retry_managers,
+        &peer_b,
+        connect(&calls, true),
+        || true,
+    )
+    .await;
+    assert!(matches!(outcome, DialOutcome::Connected), "{outcome:?}");
+    assert_eq!(retry_managers[&peer_b].attempt_count(), 0);
+    assert_eq!(retry_managers[&peer_a].attempt_count(), 2);
+}
+
+#[tokio::test]
+async fn a_probe_answer_under_the_name_of_this_node_leaves_its_entry_as_it_stands() {
+    use super::NodeUpdate;
+
+    let own = NodeState {
+        address: "127.0.0.1:9".to_string(),
+        version: 4,
+        ..node("self")
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([(
+        "self".to_string(),
+        own.clone(),
+    )])));
+    let controller = GossipController::new(
+        Arc::clone(&state),
+        "127.0.0.1:9".parse().unwrap(),
+        "self",
+        Vec::new(),
+        Dialer::new(None),
+        Arc::default(),
+    );
+
+    for status in [NodeStatus::Leaving, NodeStatus::Alive] {
+        let probe = Probe::start(&own, &state.read(), "self");
+        controller
+            .record_answer(
+                &probe,
+                NodeUpdate {
+                    name: "self".to_string(),
+                    address: "127.0.0.1:7".to_string(),
+                    status: status as i32,
+                },
+            )
+            .await;
+        assert_eq!(
+            state.read().get("self"),
+            Some(&own),
+            "an answer under the name of this node moved its entry ({status:?})"
+        );
+    }
+}
+
+#[test]
+fn a_probe_answer_makes_a_discovered_entry_the_members_own() {
+    use super::NodeUpdate;
+
+    let state = Arc::new(RwLock::new(BTreeMap::new()));
+    ready_pod(&state, "peer-a", "127.0.0.1:1");
+    assert!(crate::is_discovered(&state.read()["peer-a"]));
+    let answer = NodeUpdate {
+        name: "peer-a".to_string(),
+        address: "127.0.0.1:2".to_string(),
+        status: NodeStatus::Alive as i32,
+    };
+    let pod = state.read()["peer-a"].clone();
+    let probe = Probe::start(&pod, &state.read(), "self");
+    let entry =
+        GossipController::record_in_table(&state, "self", &probe, &answer).expect("recorded");
+    assert!(!crate::is_discovered(&entry), "{entry:?}");
+}
+
+#[test]
+fn a_discovered_entry_answered_under_another_name_turns_down() {
+    use super::NodeUpdate;
+
+    let state = Arc::new(RwLock::new(BTreeMap::new()));
+    ready_pod(&state, "r1", "127.0.0.1:1");
+    let answer = |name: &str| NodeUpdate {
+        name: name.to_string(),
+        address: "127.0.0.1:1".to_string(),
+        status: NodeStatus::Alive as i32,
+    };
+    let probed = state.read()["r1"].clone();
+    let probe = Probe::start(&probed, &state.read(), "self");
+    GossipController::record_in_table(&state, "self", &probe, &answer("r1"));
+    let status = |name: &str| state.read()[name].status;
+    assert_eq!(status("r1"), NodeStatus::Alive as i32, "its own name");
+    ready_pod(&state, "r2", "127.0.0.1:1");
+    let pod = state.read()["r2"].clone();
+    let alias = Probe::start(&pod, &state.read(), "self");
+    GossipController::record_in_table(&state, "self", &alias, &answer("Mesh_ab"));
+    assert_eq!(status("r2"), NodeStatus::Down as i32, "another name");
+    assert!(crate::is_discovered(&state.read()["r2"]));
+}
+
+#[test]
+fn only_a_direct_reply_retires_the_previous_member_at_a_reused_socket() {
+    use super::NodeUpdate;
+
+    let replacement = NodeUpdate {
+        name: "Mesh_ab".into(),
+        address: "127.0.0.1:2".into(),
+        status: NodeStatus::Alive as i32,
+    };
+    for name in ["peer-b", INIT_PEER_NAME, "init_peer_1"] {
+        let peer = node(name);
+        let (controller, state, _) = controller_with_peer(peer.clone());
+        let probe = Probe::start(&peer, &state.read(), "self");
+        assert!(!GossipController::record_relayed_answer(
+            &state,
+            "self",
+            &probe,
+            "relay",
+            &replacement,
+        ));
+        assert_eq!(state.read()[name], peer);
+        assert!(!state.read().contains_key("Mesh_ab"));
+
+        let member = GossipController::record_in_table(&state, "self", &probe, &replacement)
+            .expect("the new member answered directly");
+        assert_eq!(member.address, replacement.address);
+        assert_eq!(
+            controller.probe_targets(),
+            BTreeMap::from([(member.name.clone(), member)])
+        );
+        assert_eq!(
+            state.read()[name],
+            NodeState {
+                status: NodeStatus::Down as i32,
+                version: 2,
+                ..peer
+            }
+        );
+    }
+}
+
+#[test]
+fn a_retirement_leaves_a_members_word_that_replaced_the_probed_entry() {
+    use super::NodeUpdate;
+
+    let state = Arc::new(RwLock::new(BTreeMap::new()));
+    ready_pod(&state, "r1", "127.0.0.1:1");
+    let probed = state.read()["r1"].clone();
+    let probe = Probe::start(&probed, &state.read(), "self");
+    let word = NodeState {
+        address: "127.0.0.1:2".to_string(),
+        ..node("r1")
+    };
+    state.write().insert("r1".to_string(), word.clone());
+    let answer = NodeUpdate {
+        name: "Mesh_zz".to_string(),
+        address: "127.0.0.1:1".to_string(),
+        status: NodeStatus::Alive as i32,
+    };
+    GossipController::record_in_table(&state, "self", &probe, &answer);
+    assert_eq!(state.read()["r1"], word);
+}
+
+#[test]
+fn a_retired_alias_stays_down_while_its_pod_keeps_its_address() {
+    use super::NodeUpdate;
+
+    let state = Arc::new(RwLock::new(BTreeMap::new()));
+    ready_pod(&state, "r1", "127.0.0.1:1");
+    let probed = state.read()["r1"].clone();
+    let answer = NodeUpdate {
+        name: "Mesh_ab".to_string(),
+        address: "127.0.0.1:1".to_string(),
+        status: NodeStatus::Alive as i32,
+    };
+    let probe = Probe::start(&probed, &state.read(), "self");
+    GossipController::record_in_table(&state, "self", &probe, &answer);
+    assert!(!ready_pod(&state, "r1", "127.0.0.1:1"));
+    assert_eq!(state.read()["r1"].status, NodeStatus::Down as i32);
+    assert!(ready_pod(&state, "r1", "127.0.0.1:3"));
+    assert_eq!(state.read()["r1"].status, NodeStatus::Alive as i32);
+}
+
+#[tokio::test]
+async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
+    let addr: SocketAddr = "127.0.0.1:2".parse().expect("this node's address");
+    let own = NodeState {
+        address: addr.to_string(),
+        ..node("self")
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([("self".to_string(), own)])));
+    let controller = GossipController::new(
+        Arc::clone(&state),
+        addr,
+        "self",
+        Vec::new(),
+        Dialer::new(None),
+        Arc::default(),
+    );
+    let probe = |read: NodeState| {
+        let controller = &controller;
+        async move {
+            let target = DialTarget::member(read);
+            tokio::time::timeout(Duration::from_secs(30), controller.connect_to_peer(&target))
+                .await
+                .expect("the probe ends")
+        }
+    };
+
+    let read = node("member");
+    let left = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..read.clone()
+    };
+    state.write().insert("member".to_string(), left.clone());
+    assert!(probe(read.clone()).await.is_err(), "the probe fails");
+    assert_eq!(
+        state.read().get("member"),
+        Some(&left),
+        "a leave taken while the probe ran stands"
+    );
+
+    state.write().insert("member".to_string(), read.clone());
+    assert!(probe(read.clone()).await.is_err(), "the probe fails");
+    assert_eq!(
+        state.read().get("member"),
+        Some(&NodeState {
+            status: NodeStatus::Suspected as i32,
+            version: 2,
+            ..read
+        }),
+        "the entry the probe read turns Suspected one version on"
+    );
+}
+
+#[test]
+fn probe_verdict_advances_matching_live_or_suspected_and_skips_stale_down_or_leaving() {
+    let with_status = |status: NodeStatus, version: u64| NodeState {
+        status: status as i32,
+        version,
+        ..node("peer-a")
+    };
+
+    let init = with_status(NodeStatus::Init, 1);
+    let from_init =
+        GossipController::probe_verdict(&init, &init).expect("Init advances to Suspected");
+    assert_eq!(
+        (from_init.status, from_init.version),
+        (NodeStatus::Suspected as i32, 2),
+        "Init should become Suspected at version 2"
+    );
+
+    let alive = with_status(NodeStatus::Alive, 1);
+    let from_alive =
+        GossipController::probe_verdict(&alive, &alive).expect("Alive advances to Suspected");
+    assert_eq!(
+        (from_alive.status, from_alive.version),
+        (NodeStatus::Suspected as i32, 2),
+        "Alive should become Suspected at version 2"
+    );
+
+    let suspected = with_status(NodeStatus::Suspected, 2);
+    let from_suspected = GossipController::probe_verdict(&suspected, &suspected)
+        .expect("Suspected advances to Down");
+    assert_eq!(
+        (from_suspected.status, from_suspected.version),
+        (NodeStatus::Down as i32, 3),
+        "Suspected should become Down at version 3"
+    );
+
+    for terminal in [NodeStatus::Down, NodeStatus::Leaving] {
+        let held = with_status(terminal, 2);
+        assert_eq!(
+            GossipController::probe_verdict(&held, &held),
+            None,
+            "a member already held {terminal:?} must receive no failure verdict even when probed matches"
+        );
+    }
+
+    assert_eq!(
+        GossipController::probe_verdict(&with_status(NodeStatus::Alive, 2), &alive),
+        None,
+        "a newer version in the table must suppress the stale probe verdict"
+    );
+    assert_eq!(
+        GossipController::probe_verdict(&with_status(NodeStatus::Suspected, 1), &alive),
+        None,
+        "a changed status in the table must suppress the stale probe verdict"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
+    use tokio::sync::oneshot;
+
+    use crate::{
+        gossip_service::GossipService,
+        tests::test_utils::{bind_node, wait_for},
+    };
+
+    let dead_socket = non_listening_socket();
+    let dead_addr = dead_socket.local_addr().expect("non-listening port");
+
+    let (listener, self_addr) = bind_node().await;
+    let self_node = NodeState {
+        name: "self".to_string(),
+        address: self_addr.to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        metadata: HashMap::new(),
+    };
+    let peer_alive = NodeState {
+        name: "peer-a".to_string(),
+        address: dead_addr.to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        metadata: HashMap::new(),
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([
+        ("self".to_string(), self_node),
+        ("peer-a".to_string(), peer_alive.clone()),
+    ])));
+
+    let prepared = GossipService::new(Arc::clone(&state), self_addr, self_addr, "self")
+        .prepare(Some(listener))
+        .await
+        .expect("prepare test gossip service");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test gossip listener runs in the background for the duration of the assertion"
+    )]
+    let server_task = tokio::spawn(async move {
+        let _ = prepared
+            .serve(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    wait_for(
+        || std::net::TcpStream::connect(self_addr).is_ok(),
+        Duration::from_secs(5),
+        "test gossip listener started",
+    )
+    .await;
+
+    let controller = GossipController::new(
+        Arc::clone(&state),
+        self_addr,
+        "self",
+        Vec::new(),
+        Dialer::new(None),
+        Arc::default(),
+    );
+
+    let peer_leaving = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..peer_alive.clone()
+    };
+    state
+        .write()
+        .insert("peer-a".to_string(), peer_leaving.clone());
+    for probed in [peer_alive.clone(), peer_leaving] {
+        assert!(
+            controller
+                .connect_to_peer(&DialTarget::member(probed))
+                .await
+                .is_err(),
+            "probing a non-listening port while Leaving must fail"
+        );
+        let entry = state.read()["peer-a"].clone();
+        assert_eq!(
+            (entry.status, entry.version),
+            (NodeStatus::Leaving as i32, 2),
+            "failed probe must not overwrite Leaving with Suspected"
+        );
+    }
+
+    state
+        .write()
+        .insert("peer-a".to_string(), peer_alive.clone());
+    assert!(
+        controller
+            .connect_to_peer(&DialTarget::member(peer_alive.clone()))
+            .await
+            .is_err(),
+        "probing a non-listening port while Alive must fail"
+    );
+    let suspected = state.read()["peer-a"].clone();
+    assert_eq!(
+        (suspected.status, suspected.version),
+        (NodeStatus::Suspected as i32, 2),
+        "first failed probe should move Alive to Suspected at version 2"
+    );
+
+    assert!(
+        controller
+            .connect_to_peer(&DialTarget::member(suspected))
+            .await
+            .is_err(),
+        "probing a non-listening port while Suspected must fail"
+    );
+    let down = state.read()["peer-a"].clone();
+    assert_eq!(
+        (down.status, down.version),
+        (NodeStatus::Down as i32, 3),
+        "second failed probe should move Suspected to Down at version 3"
+    );
+
+    for probed in [down, peer_alive] {
+        assert!(
+            controller
+                .connect_to_peer(&DialTarget::member(probed))
+                .await
+                .is_err(),
+            "probing a non-listening port while Down must fail"
+        );
+        let entry = state.read()["peer-a"].clone();
+        assert_eq!(
+            (entry.status, entry.version),
+            (NodeStatus::Down as i32, 3),
+            "a further failed probe must not regress Down back to Suspected"
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = server_task.await;
+    drop(dead_socket);
+}
+
+fn controller_with_peer(peer: NodeState) -> (GossipController, ClusterState, NodeState) {
+    let own = NodeState {
+        address: "127.0.0.1:9".into(),
+        ..node("self")
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([
+        (own.name.clone(), own.clone()),
+        (peer.name.clone(), peer),
+    ])));
+    let controller = GossipController::new(
+        Arc::clone(&state),
+        own.address.parse().expect("own socket"),
+        "self",
+        vec![
+            SocketAddr::from(([127, 0, 0, 1], 3)),
+            SocketAddr::from(([127, 0, 0, 1], 4)),
+        ],
+        Dialer::new(None),
+        Arc::default(),
+    );
+    (controller, state, own)
+}
+
+#[test]
+fn a_ready_socket_is_probed_without_reopening_the_departing_owner() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let (controller, state, own) = controller_with_peer(leave.clone());
+    let members = MemberTable::new(Arc::clone(&state), "self");
+    assert!(controller.probe_targets().is_empty());
+    let reported = |address: &str| {
+        let peer = NodeState {
+            address: address.into(),
+            ..node("r1")
+        };
+        write_member(&mut state.write(), "self", Write::Peer(peer));
+    };
+    reported("127.0.0.1:1");
+    reported("127.0.0.1:5");
+    assert_eq!(controller.probe_targets()["r1"].address, "127.0.0.1:5");
+    assert_eq!(
+        Probe::state_sync(&state.read(), "self").nodes,
+        [leave.clone(), own.clone()]
+    );
+    for address in ["127.0.0.1:1", "127.0.0.1:2"] {
+        members.pod_ready("r1", address.to_string());
+        reported("127.0.0.1:5");
+        assert_eq!(state.read()["r1"], leave);
+        let targets = controller.probe_targets();
+        assert_eq!(targets["r1"].address, address);
+        assert!(Probe::can_relay(&state.read(), "self", &targets["r1"]));
+        let probe = Probe::start(&targets["r1"], &state.read(), "self");
+        let draining = NodeUpdate {
+            name: leave.name.clone(),
+            address: address.to_owned(),
+            status: NodeStatus::Leaving as i32,
+        };
+        assert!(GossipController::record_in_table(&state, "self", &probe, &draining).is_none());
+        assert_eq!(controller.probe_targets(), targets, "retry after a leave");
+        let mut join_cursor = 0;
+        let peers = [0, 1, 2, 3].map(|round| {
+            controller
+                .peer_to_dial(&targets, round, &HashSet::new(), &mut join_cursor)
+                .expect("a peer")
+                .node
+                .name
+        });
+        assert_eq!(peers, ["init_peer", "r1", "init_peer_1", "r1"]);
+        let sent = Probe::state_sync(&state.read(), "self");
+        assert_eq!(sent.nodes, [leave.clone(), own.clone()]);
+        assert!(!controller.has_another_member());
+        members.pod_not_ready_at("r1", None);
+        let peer = controller.probe_targets();
+        assert_eq!(
+            peer["r1"].address, "127.0.0.1:5",
+            "the peer's report outlives the pod"
+        );
+        assert!(!Probe::can_relay(&state.read(), "self", &targets["r1"]));
+        members.pod_ready("r1", address.to_string());
+        members.pod_deleted("r1");
+        assert_eq!(state.read()["r1"], leave);
+        assert_eq!(
+            controller.probe_targets(),
+            peer,
+            "the peer's report outlives the pod"
+        );
+        assert!(!Probe::can_relay(&state.read(), "self", &targets["r1"]));
+    }
+    members.pod_ready("r1", leave.address.clone());
+    let (_, leaving) = write_member(&mut state.write(), "self", Write::Leave).expect("own leave");
+    assert_eq!(leaving.metadata, own.metadata, "no local sockets broadcast");
+}
+
+#[test]
+fn an_ordinary_answer_keeps_the_ready_socket_for_a_later_restart() {
+    use NodeStatus::{Alive, Down, Leaving};
+
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let socket = "127.0.0.1:1";
+    for (target, advertised) in [
+        ("r1", socket),
+        ("r1", "127.0.0.1:2"),
+        ("pod", "127.0.0.1:2"),
+    ] {
+        for status in [Leaving, Down] {
+            let (controller, state, own) = controller_with_peer(node("r1"));
+            ready_pod(&state, target, socket);
+            let reply = NodeUpdate {
+                name: "r1".into(),
+                address: advertised.into(),
+                status: Alive as i32,
+            };
+            for name in [target, "r1"] {
+                let targets = controller.probe_targets();
+                let probe = Probe::start(&targets[name], &state.read(), "self");
+                GossipController::record_in_table(&state, "self", &probe, &reply)
+                    .expect("ordinary confirmation");
+            }
+            let departed = NodeState {
+                status: status as i32,
+                version: 3,
+                address: advertised.into(),
+                ..node("r1")
+            };
+            write_member(&mut state.write(), "self", Write::Peer(departed.clone()));
+            let targets = controller.probe_targets();
+            assert_eq!(
+                targets.get(target).map(|peer| peer.address.as_str()),
+                Some(socket),
+                "{target}, {advertised}, {status:?}"
+            );
+            assert!(!controller.has_another_member());
+            assert_eq!(state.read()["r1"], departed);
+            let members = MemberTable::new(Arc::clone(&state), "self");
+            members.pod_deleted(target);
+            assert!(controller.probe_targets().is_empty());
+            assert_eq!(probe_reports(&state.read()["self"]), probe_reports(&own));
+        }
+    }
+}
+
+#[test]
+fn a_ready_relist_before_a_leave_keeps_the_retired_alias_in_reach() {
+    use super::{write_member, NodeUpdate, Write};
+
+    let member = NodeState {
+        address: "127.0.0.1:2".into(),
+        ..node("member")
+    };
+    let (controller, state, own) = controller_with_peer(member.clone());
+    let socket = "127.0.0.1:1";
+    assert!(ready_pod(&state, "pod", socket));
+    let pod = state.read()["pod"].clone();
+    let probe = Probe::start(&pod, &state.read(), "self");
+    let reply = NodeUpdate {
+        name: member.name.clone(),
+        address: member.address.clone(),
+        status: NodeStatus::Alive as i32,
+    };
+    GossipController::record_in_table(&state, "self", &probe, &reply);
+    let alias = state.read()["pod"].clone();
+    assert_eq!(alias.status, NodeStatus::Down as i32);
+    assert!(!ready_pod(&state, "pod", socket));
+    assert!(!controller.probe_targets().contains_key("pod"));
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: member.version + 1,
+        ..member
+    };
+    write_member(&mut state.write(), "self", Write::Peer(leave.clone()));
+    let targets = controller.probe_targets();
+    assert_eq!(targets.get("pod"), Some(&alias));
+    assert_eq!(state.read()["member"], leave);
+    assert!(!controller.has_another_member());
+    let mut join_cursor = 0;
+    assert_eq!(
+        controller
+            .peer_to_dial(&targets, 0, &HashSet::new(), &mut join_cursor)
+            .expect("join peer")
+            .node
+            .name,
+        "init_peer"
+    );
+    assert_eq!(
+        controller
+            .peer_to_dial(&targets, 1, &HashSet::new(), &mut join_cursor)
+            .expect("alias")
+            .node,
+        alias
+    );
+    let retry = Probe::start(&targets["pod"], &state.read(), "self");
+    assert!(GossipController::record_relayed_answer(
+        &state, "self", &retry, "relay", &reply,
+    ));
+    assert_eq!(state.read()["member"].status, NodeStatus::Alive as i32);
+    assert_eq!(state.read()["pod"], alias);
+    assert!(Probe::state_sync(&state.read(), "self")
+        .nodes
+        .contains(&own));
+    for (status, version) in [(NodeStatus::Leaving, 4), (NodeStatus::Down, 6)] {
+        let gone = NodeState {
+            version,
+            status: status as i32,
+            ..leave.clone()
+        };
+        write_member(&mut state.write(), "self", Write::Peer(gone));
+        let targets = controller.probe_targets();
+        assert_eq!(targets.get("pod"), Some(&alias), "after {status:?}");
+        let retry = Probe::start(&targets["pod"], &state.read(), "self");
+        let restored = GossipController::record_in_table(&state, "self", &retry, &reply)
+            .expect("the same pod can restore its member again");
+        assert_eq!(restored.version, version + 1);
+        assert!(!controller.probe_targets().contains_key("pod"));
+    }
+}
+
+/// Holding the port without listening makes dials fail and keeps other tests off it.
+fn non_listening_socket() -> TcpSocket {
+    use std::net::Ipv4Addr;
+
+    let socket = TcpSocket::new_v4().expect("TCP socket");
+    socket
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("bind");
+    socket
+}
+
+#[tokio::test]
+async fn a_first_pod_socket_is_tried_without_displacing_the_confirmed_address() {
+    use NodeStatus::{Alive, Suspected};
+
+    use super::NodeUpdate;
+
+    let socket = non_listening_socket();
+    let address = socket.local_addr().expect("pod socket").to_string();
+    for status in [Alive, Suspected] {
+        for responder in [None, Some("r1"), Some("other")] {
+            let member = NodeState {
+                status: status as i32,
+                version: 5,
+                ..node("r1")
+            };
+            let (controller, state, _) = controller_with_peer(member.clone());
+            assert!(!ready_pod(&state, "r1", &address));
+            assert_eq!(state.read()["r1"], member);
+            let target = controller.probe_targets()["r1"].clone();
+            assert_eq!(target.address, address);
+            assert!(Probe::can_relay(&state.read(), "self", &target));
+            if let Some(name) = responder {
+                let probe = Probe::start(&target, &state.read(), "self");
+                let reply = NodeUpdate {
+                    name: name.into(),
+                    address: if name == "r1" {
+                        member.address.clone()
+                    } else {
+                        address.clone()
+                    },
+                    status: Alive as i32,
+                };
+                GossipController::record_in_table(&state, "self", &probe, &reply)
+                    .expect("the answering member is recorded");
+                assert_eq!(state.read()[name].status(), Alive);
+            } else {
+                assert!(controller
+                    .connect_to_peer(&DialTarget::member(target))
+                    .await
+                    .is_err());
+            }
+            let mut expected = member;
+            if responder == Some("r1") {
+                expected.status = Alive as i32;
+            }
+            assert_eq!(state.read()["r1"], expected, "{status:?}, {responder:?}");
+            assert_eq!(controller.probe_targets()["r1"], expected);
+            assert!(!ready_pod(&state, "r1", &address));
+            assert_eq!(state.read()["r1"], expected, "unchanged relist");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_ready_event_during_a_failed_relay_keeps_the_socket_for_another_probe() {
+    use crate::tests::test_utils::bind_node;
+
+    let pod = non_listening_socket();
+    let socket = pod.local_addr().expect("pod address").to_string();
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let (controller, state, _) = controller_with_peer(leave.clone());
+    let (listener, address) = bind_node().await;
+    let relay = NodeState {
+        address: address.to_string(),
+        ..node("relay")
+    };
+    state.write().insert(relay.name.clone(), relay);
+    ready_pod(&state, "r1", &socket);
+    let target = DialTarget::member(controller.probe_targets()["r1"].clone());
+    let pending = controller.connect_to_peer(&target);
+    tokio::pin!(pending);
+    let (connection, _) = tokio::select! {
+        accepted = listener.accept() => accepted.expect("relay connection"),
+        result = &mut pending => panic!("probe ended before the relay accepted it: {result:?}"),
+    };
+    ready_pod(&state, "r1", &socket);
+    drop(listener);
+    drop(connection);
+
+    assert!(pending.await.is_err());
+    assert_eq!(controller.probe_targets().get("r1"), Some(&target.node));
+    assert_eq!(state.read()["r1"], leave);
+}
+
+#[tokio::test]
+async fn a_failed_restart_probe_expires_only_the_socket_it_tried() {
+    use NodeStatus::{Down, Leaving, Suspected};
+
+    use super::{write_member, NodeUpdate, Write};
+
+    let pod = non_listening_socket();
+    let peer = non_listening_socket();
+    let pod_address = pod.local_addr().expect("pod address").to_string();
+    let advertised = peer.local_addr().expect("advertised address").to_string();
+    for (status, watch_first) in [
+        (Leaving, true),
+        (Leaving, false),
+        (Down, false),
+        (Down, true),
+    ] {
+        let departed = NodeState {
+            status: status as i32,
+            version: 2,
+            address: advertised.clone(),
+            ..node("r1")
+        };
+        let (controller, state, own) = controller_with_peer(departed.clone());
+        let report = || {
+            let member = NodeState {
+                address: advertised.clone(),
+                ..node("r1")
+            };
+            write_member(&mut state.write(), "self", Write::Peer(member));
+        };
+        if watch_first {
+            ready_pod(&state, "r1", &pod_address);
+            report();
+        } else {
+            report();
+            ready_pod(&state, "r1", &pod_address);
+        }
+        if status == Down {
+            for expected in [Suspected, Down] {
+                let pod = controller.probe_targets()["r1"].clone();
+                let missed = GossipController::probe_verdict(&pod, &pod).expect("pod probe");
+                assert_eq!(missed.status(), expected);
+                write_member(&mut state.write(), "self", Write::Peer(missed));
+            }
+        }
+        let held = state.read()["r1"].clone();
+        assert_eq!(held.status(), status);
+        assert!(
+            Probe::can_relay(&state.read(), "self", &departed),
+            "lost the advertised socket after {status:?}, watch first={watch_first}"
+        );
+        let mut retries = HashMap::from([(PeerKey::Member("r1".into()), Default::default())]);
+        for socket in [&pod, &peer] {
+            controller
+                .dialer
+                .channel("r1", socket.local_addr().expect("bound socket"))
+                .await
+                .expect("cached channel");
+        }
+        controller.periodic_gc(60, &mut retries);
+        assert_eq!(retries.len(), 1);
+        assert_eq!(controller.dialer.channel_count(), 2, "both can relay");
+        for address in [&pod_address, &advertised] {
+            let target = controller.probe_targets()["r1"].clone();
+            assert_eq!(&target.address, address);
+            assert!(controller
+                .connect_to_peer(&DialTarget::member(target.clone()))
+                .await
+                .is_err());
+            assert!(!Probe::can_relay(&state.read(), "self", &target));
+            assert_eq!(state.read()["r1"], held);
+        }
+        assert!(controller.probe_targets().is_empty());
+        assert_eq!(probe_reports(&state.read()["self"]), own);
+        controller.periodic_gc(120, &mut retries);
+        assert!(retries.is_empty());
+        assert_eq!(controller.dialer.channel_count(), 0, "both sockets expired");
+        report();
+        let targets = controller.probe_targets();
+        let probe = Probe::start(&targets["r1"], &state.read(), "self");
+        let answer = NodeUpdate {
+            name: "r1".into(),
+            address: advertised.clone(),
+            status: NodeStatus::Alive as i32,
+        };
+        let member = GossipController::record_in_table(&state, "self", &probe, &answer)
+            .expect("a new report allows another probe");
+        assert_eq!(member.address, advertised);
+        assert_eq!(member.version, held.version + 1);
+        assert!(!crate::is_discovered(&member));
+        assert_eq!(probe_reports(&state.read()["self"]), own);
+    }
+}
+
+#[test]
+fn a_reply_sent_before_the_pod_went_away_cannot_restore_its_member() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let socket = "127.0.0.1:5";
+    let alive = NodeUpdate {
+        name: "r1".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    let withdrawals: [fn(&MemberTable); 3] = [
+        |members| drop(members.pod_not_ready_at("r1", None)),
+        |members| drop(members.pod_deleted("r1")),
+        |members| members.pod_replaced("r1"),
+    ];
+    for (case, withdraw) in withdrawals.into_iter().enumerate() {
+        let (controller, state, _) = controller_with_peer(leave.clone());
+        let members = MemberTable::new(Arc::clone(&state), "self");
+        let peer = NodeState {
+            address: socket.into(),
+            ..node("r1")
+        };
+        write_member(&mut state.write(), "self", Write::Peer(peer));
+        let targets = controller.probe_targets();
+        assert_eq!(targets["r1"].address, socket);
+        let sent = Probe::start(&targets["r1"], &state.read(), "self");
+        members.pod_ready("r1", socket.into());
+        withdraw(&members);
+        assert_eq!(
+            controller.probe_targets(),
+            targets,
+            "case {case}: the report stays"
+        );
+        assert!(
+            GossipController::record_in_table(&state, "self", &sent, &alive).is_none(),
+            "case {case}"
+        );
+        assert_eq!(state.read()["r1"], leave, "case {case}");
+        let fresh = Probe::start(&targets["r1"], &state.read(), "self");
+        let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
+            .expect("a probe sent after the pod left still counts");
+        assert_eq!(back.status, NodeStatus::Alive as i32, "case {case}");
+    }
+}
+
+#[test]
+fn a_failed_pod_probe_does_not_hide_the_pod_going_away() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let socket = "127.0.0.1:5";
+    let alive = NodeUpdate {
+        name: "r1".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    let withdrawals: [fn(&MemberTable); 2] = [
+        |members| drop(members.pod_not_ready_at("r1", None)),
+        |members| drop(members.pod_deleted("r1")),
+    ];
+    for (case, withdraw) in withdrawals.into_iter().enumerate() {
+        let (controller, state, _) = controller_with_peer(leave.clone());
+        let members = MemberTable::new(Arc::clone(&state), "self");
+        let peer = NodeState {
+            address: socket.into(),
+            ..node("r1")
+        };
+        write_member(&mut state.write(), "self", Write::Peer(peer));
+        members.pod_ready("r1", "127.0.0.1:6".into());
+        let sync = Probe::state_sync(&state.read(), "self");
+        let own = sync.nodes.iter().find(|node| node.name == "self");
+        assert!(
+            own.is_some_and(|own| !own.metadata.keys().any(|key| key.starts_with("pod-seen:"))),
+            "case {case}: what this node saw stays local"
+        );
+        let pod_first = controller.probe_targets();
+        assert_eq!(pod_first["r1"].address, "127.0.0.1:6", "case {case}");
+        let tried = Probe::start(&pod_first["r1"], &state.read(), "self");
+        write_member(
+            &mut state.write(),
+            "self",
+            Write::Retire {
+                probe: &tried,
+                answered: None,
+            },
+        );
+        let targets = controller.probe_targets();
+        assert_eq!(targets["r1"].address, socket, "case {case}");
+        let sent = Probe::start(&targets["r1"], &state.read(), "self");
+        withdraw(&members);
+        assert!(
+            GossipController::record_in_table(&state, "self", &sent, &alive).is_none(),
+            "case {case}: a reply sent before the pod went away"
+        );
+        assert_eq!(state.read()["r1"], leave, "case {case}");
+    }
+}
+
+#[test]
+fn a_relist_of_a_pod_still_not_ready_keeps_a_later_reply() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let socket = "127.0.0.1:5";
+    let alive = NodeUpdate {
+        name: "r1".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    let (controller, state, _) = controller_with_peer(leave);
+    let members = MemberTable::new(Arc::clone(&state), "self");
+    let peer = NodeState {
+        address: socket.into(),
+        ..node("r1")
+    };
+    write_member(&mut state.write(), "self", Write::Peer(peer));
+    members.pod_ready("r1", socket.into());
+    members.pod_not_ready_at("r1", None);
+    let targets = controller.probe_targets();
+    let fresh = Probe::start(&targets["r1"], &state.read(), "self");
+    members.pod_not_ready_at("r1", None);
+    let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
+        .expect("a relist is no new withdrawal");
+    assert_eq!(back.status, NodeStatus::Alive as i32);
+}
+
+#[test]
+fn a_reply_sent_while_the_pod_terminates_cannot_restore_its_member() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let socket = "127.0.0.1:5";
+    let alive = NodeUpdate {
+        name: "r1".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    let (controller, state, _) = controller_with_peer(leave.clone());
+    let members = MemberTable::new(Arc::clone(&state), "self");
+    let peer = NodeState {
+        address: socket.into(),
+        ..node("r1")
+    };
+    write_member(&mut state.write(), "self", Write::Peer(peer));
+    members.pod_ready("r1", socket.into());
+    members.pod_deleted("r1");
+    let targets = controller.probe_targets();
+    let sent = Probe::start(&targets["r1"], &state.read(), "self");
+    members.pod_deleted("r1");
+    assert!(
+        GossipController::record_in_table(&state, "self", &sent, &alive).is_none(),
+        "a reply sent while the pod terminated"
+    );
+    assert_eq!(state.read()["r1"], leave);
+    let fresh = Probe::start(&targets["r1"], &state.read(), "self");
+    let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
+        .expect("a probe sent after the removal still counts");
+    assert_eq!(back.status, NodeStatus::Alive as i32);
+}
+
+#[test]
+fn a_deletion_after_not_ready_voids_a_reply_sent_in_between() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let socket = "127.0.0.1:5";
+    let alive = NodeUpdate {
+        name: "r1".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    for seen_ready_first in [true, false] {
+        let (controller, state, _) = controller_with_peer(leave.clone());
+        let members = MemberTable::new(Arc::clone(&state), "self");
+        let peer = NodeState {
+            address: socket.into(),
+            ..node("r1")
+        };
+        write_member(&mut state.write(), "self", Write::Peer(peer));
+        if seen_ready_first {
+            members.pod_ready("r1", socket.into());
+        }
+        members.pod_not_ready_at("r1", None);
+        let targets = controller.probe_targets();
+        let sent = Probe::start(&targets["r1"], &state.read(), "self");
+        members.pod_deleted("r1");
+        assert!(
+            GossipController::record_in_table(&state, "self", &sent, &alive).is_none(),
+            "ready first {seen_ready_first}: a reply sent before the deletion"
+        );
+        assert_eq!(state.read()["r1"], leave, "ready first {seen_ready_first}");
+        let fresh = Probe::start(&targets["r1"], &state.read(), "self");
+        let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
+            .expect("a probe sent after the deletion still counts");
+        assert_eq!(back.status, NodeStatus::Alive as i32);
+    }
+}
+
+#[test]
+fn a_replaced_pod_at_the_same_socket_is_not_retired_by_the_old_pods_reply() {
+    use super::NodeUpdate;
+    use crate::MemberTable;
+
+    let socket = "127.0.0.1:7";
+    let (_, state, _) = controller_with_peer(node("other"));
+    let members = MemberTable::new(Arc::clone(&state), "self");
+    assert!(ready_pod(&state, "r1", socket));
+    let held = state.read()["r1"].clone();
+    let probe = Probe::start(&held, &state.read(), "self");
+    members.pod_replaced("r1");
+    let (_, fresh) = members
+        .pod_ready("r1", socket.into())
+        .expect("a new version");
+    let stale = NodeUpdate {
+        name: "Mesh_ab".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    assert!(GossipController::record_in_table(&state, "self", &probe, &stale).is_none());
+    assert_eq!(state.read()["r1"], fresh, "not retired as an alias");
+}
+
+#[test]
+fn a_restart_probe_expires_only_the_observation_it_used() {
+    use super::{write_member, NodeUpdate, Write};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        Ready,
+        Report,
+        Deleted,
+        Replaced,
+    }
+    use Event::{Deleted, Ready, Replaced, Report};
+
+    // Before and during the dial, whether another name can join, retries after failure or reply.
+    type Case<'a> = (&'a [Event], &'a [Event], bool, usize, usize);
+    let cases: &[Case<'_>] = &[
+        (&[Ready], &[], true, 0, 0),
+        (&[Report], &[], true, 0, 0),
+        (&[Ready], &[Ready], true, 1, 1),
+        (&[Report], &[Report], true, 1, 1),
+        (&[Ready], &[Report], true, 1, 1),
+        (&[Report], &[Ready], false, 1, 2),
+        (&[Ready], &[Deleted], false, 0, 0),
+        (&[Ready], &[Deleted, Ready], false, 1, 1),
+        (&[Ready], &[Replaced, Ready], false, 1, 1),
+        (&[Ready, Report, Deleted], &[], true, 0, 0),
+        (&[Report, Ready], &[Replaced], false, 1, 1),
+        (&[Ready, Report], &[], true, 1, 1),
+        (&[Report, Ready], &[], true, 1, 1),
+    ];
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    for &(before, during, joins, failed, replied) in cases {
+        for (answered, retries) in [(false, failed), (true, replied)] {
+            let (controller, state, own) = controller_with_peer(leave.clone());
+            let apply = |event| {
+                let change = match event {
+                    Ready => Write::Ready {
+                        name: "r1",
+                        address: leave.address.clone(),
+                    },
+                    Report => Write::Peer(node("r1")),
+                    Deleted => Write::Deleted("r1"),
+                    Replaced => Write::Replaced("r1"),
+                };
+                write_member(&mut state.write(), "self", change);
+            };
+            let fail = |probe: &Probe<'_>| {
+                write_member(
+                    &mut state.write(),
+                    "self",
+                    Write::Retire {
+                        probe,
+                        answered: None,
+                    },
+                );
+            };
+            for &event in before {
+                apply(event);
+            }
+            let targets = controller.probe_targets();
+            let pending = Probe::start(&targets["r1"], &state.read(), "self");
+            for &event in during {
+                apply(event);
+            }
+            if answered {
+                let reply = NodeUpdate {
+                    name: "replacement".into(),
+                    address: leave.address.clone(),
+                    status: NodeStatus::Alive as i32,
+                };
+                let recorded = GossipController::record_in_table(&state, "self", &pending, &reply);
+                assert_eq!(recorded.is_some(), joins, "{before:?} then {during:?}");
+                assert_eq!(state.read().contains_key("replacement"), joins);
+            } else {
+                fail(&pending);
+            }
+            for _ in 0..retries {
+                let next = controller.probe_targets();
+                assert_eq!(
+                    next.get("r1"),
+                    Some(&leave),
+                    "{before:?} then {during:?}, answered={answered}"
+                );
+                let fresh = Probe::start(&next["r1"], &state.read(), "self");
+                fail(&fresh);
+            }
+            assert!(!controller.probe_targets().contains_key("r1"));
+            assert_eq!(state.read()["r1"], leave);
+            assert_eq!(probe_reports(&state.read()["self"]), own);
+        }
+    }
+}
+
+#[test]
+fn a_new_name_joins_separately_and_cannot_cancel_a_later_probe() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let (controller, state, own) = controller_with_peer(leave.clone());
+    let members = MemberTable::new(Arc::clone(&state), "self");
+    let address = "127.0.0.1:2".to_string();
+    members.pod_ready("r1", address.clone());
+    let targets = controller.probe_targets();
+    let probe = Probe::start(&targets["r1"], &state.read(), "self");
+    let reply = NodeUpdate {
+        name: "replacement".into(),
+        address,
+        status: NodeStatus::Alive as i32,
+    };
+    GossipController::record_in_table(&state, "self", &probe, &reply);
+    assert_eq!(state.read()["r1"], leave);
+    assert_eq!(probe_reports(&state.read()["self"]), own);
+    let targets = controller.probe_targets();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets["replacement"].address, reply.address);
+
+    let address = "127.0.0.1:5".to_string();
+    members.pod_ready("r1", address.clone());
+    let targets = controller.probe_targets();
+    let pending = Probe::start(&targets["r1"], &state.read(), "self");
+    let probe = Probe::start(&targets["r1"], &state.read(), "self");
+    let reply = NodeUpdate {
+        name: "r1".into(),
+        address,
+        status: NodeStatus::Alive as i32,
+    };
+    let restored = GossipController::record_in_table(&state, "self", &probe, &reply)
+        .expect("the same name at a new socket");
+    assert_eq!(restored.address, reply.address);
+    assert_eq!(restored.status, NodeStatus::Alive as i32);
+    assert!(Probe::state_sync(&state.read(), "self")
+        .nodes
+        .contains(&own));
+
+    let next = NodeState {
+        version: restored.version + 1,
+        status: NodeStatus::Leaving as i32,
+        ..restored
+    };
+    write_member(&mut state.write(), "self", Write::Peer(next.clone()));
+    assert_eq!(controller.probe_targets()["r1"], next);
+    let late = NodeUpdate {
+        name: "other".into(),
+        ..reply
+    };
+    GossipController::record_in_table(&state, "self", &pending, &late);
+    assert!(!state.read().contains_key("other"));
+    assert_eq!(controller.probe_targets()["r1"], next);
+}
+
+#[test]
+fn only_a_probe_of_the_current_socket_after_the_latest_leave_restores_the_member() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        Ready(&'static str),
+        Report(&'static str),
+        Leave(u64),
+        NotReady,
+        Deleted,
+    }
+    use Event::{Deleted, Leave, NotReady, Ready, Report};
+    use NodeStatus::{Alive, Leaving};
+
+    const X: &str = "127.0.0.1:1";
+    const Y: &str = "127.0.0.1:2";
+    let ready = Ready(X);
+    let moved = Ready(Y);
+    let leave = Leave(2);
+    let next = Leave(4);
+    type Case<'a> = (
+        &'a str,
+        &'a [Event],
+        &'a [Event],
+        NodeStatus,
+        u64,
+        Option<&'a str>,
+    );
+    // Target, events before the probe and during it, member after the reply, socket to retry.
+    let cases: &[Case<'_>] = &[
+        ("r1", &[], &[leave], Leaving, 2, None),
+        ("r1", &[ready], &[leave], Leaving, 2, Some(X)),
+        ("r1", &[moved], &[leave], Leaving, 2, Some(Y)),
+        ("r1", &[], &[leave, moved], Leaving, 2, Some(Y)),
+        ("r1", &[], &[moved, leave], Leaving, 2, Some(Y)),
+        ("r1", &[moved, leave], &[], Alive, 3, None),
+        ("r1", &[leave, moved], &[], Alive, 3, None),
+        ("r1", &[leave, ready], &[ready], Alive, 3, None),
+        ("r1", &[leave, ready], &[moved], Leaving, 2, Some(Y)),
+        ("r1", &[leave, ready], &[moved, ready], Leaving, 2, Some(X)),
+        (
+            "r1",
+            &[leave, ready],
+            &[Deleted, ready],
+            Leaving,
+            2,
+            Some(X),
+        ),
+        (
+            "r1",
+            &[leave, ready],
+            &[NotReady, ready],
+            Leaving,
+            2,
+            Some(X),
+        ),
+        ("r1", &[leave, ready], &[NotReady], Leaving, 2, None),
+        ("r1", &[leave, ready], &[Deleted], Leaving, 2, None),
+        ("r1", &[leave, ready], &[next], Leaving, 4, Some(X)),
+        ("r1", &[next, ready], &[leave, next], Alive, 5, None),
+        ("r1", &[leave, Report(X)], &[moved], Leaving, 2, Some(Y)),
+        ("r1", &[leave, Report(X)], &[Report(X)], Alive, 3, None),
+        (
+            "r1",
+            &[leave, Report(X)],
+            &[Report(Y), Report(X)],
+            Leaving,
+            2,
+            Some(X),
+        ),
+        (
+            "r1",
+            &[leave, Report(X)],
+            &[Deleted, ready],
+            Leaving,
+            2,
+            Some(X),
+        ),
+        ("r1", &[leave, Report(X)], &[Report(Y)], Leaving, 2, Some(Y)),
+        ("r1", &[leave, ready], &[Report(Y)], Alive, 3, None),
+        ("pod", &[ready], &[leave], Leaving, 2, Some(X)),
+        ("pod", &[leave, ready], &[ready], Alive, 3, None),
+        ("pod", &[leave, ready], &[next], Leaving, 4, Some(X)),
+        ("pod", &[leave, ready], &[moved], Leaving, 2, Some(Y)),
+        ("pod", &[leave, ready], &[moved, ready], Leaving, 2, Some(X)),
+        ("pod", &[leave, ready], &[NotReady], Leaving, 2, Some(X)),
+        ("pod", &[leave, ready], &[Deleted], Leaving, 2, None),
+        ("pod", &[leave, ready], &[], Alive, 3, None),
+    ];
+    for &(target, before, during, status, version, retry) in cases {
+        for relayed in [false, true] {
+            let case = format!("{target} {before:?} / {during:?}, relayed={relayed}");
+            let (controller, state, own) = controller_with_peer(node("r1"));
+            let members = MemberTable::new(Arc::clone(&state), "self");
+            let mut latest = None;
+            let mut apply = |events: &[Event]| {
+                for &event in events {
+                    match event {
+                        Ready(socket) => {
+                            members.pod_ready(target, socket.to_owned());
+                        }
+                        Report(socket) => {
+                            let member = NodeState {
+                                address: socket.to_owned(),
+                                version: 5,
+                                ..node("r1")
+                            };
+                            write_member(&mut state.write(), "self", Write::Peer(member));
+                        }
+                        Leave(version) => {
+                            latest = Some(version.max(latest.unwrap_or(0)));
+                            let leave = NodeState {
+                                status: Leaving as i32,
+                                version,
+                                ..node("r1")
+                            };
+                            write_member(&mut state.write(), "self", Write::Peer(leave));
+                        }
+                        NotReady => {
+                            members.pod_not_ready_at(target, None);
+                        }
+                        Deleted => {
+                            members.pod_deleted(target);
+                        }
+                    }
+                    if let Some(latest) = latest {
+                        let table = state.read();
+                        let held = &table["r1"];
+                        assert_eq!(
+                            (held.status(), held.version),
+                            (Leaving, latest),
+                            "{case} after {event:?}"
+                        );
+                    }
+                }
+            };
+            apply(before);
+            let targets = controller.probe_targets();
+            let pending = Probe::start(&targets[target], &state.read(), "self");
+            apply(during);
+            let reply = NodeUpdate {
+                name: "r1".into(),
+                address: targets[target].address.clone(),
+                status: Alive as i32,
+            };
+            if relayed {
+                assert!(GossipController::record_relayed_answer(
+                    &state, "self", &pending, "relay", &reply,
+                ));
+            } else {
+                let recorded = GossipController::record_in_table(&state, "self", &pending, &reply);
+                assert_eq!(recorded.is_some(), status == Alive, "{case}");
+            }
+            let held = state.read()["r1"].clone();
+            assert_eq!((held.status(), held.version), (status, version), "{case}");
+            if status == Leaving {
+                let next = controller.probe_targets();
+                assert_eq!(
+                    next.get(target).map(|n| n.address.as_str()),
+                    retry,
+                    "{case}"
+                );
+                if let Some(target) = next.get(target) {
+                    let fresh = Probe::start(target, &state.read(), "self");
+                    let reply = NodeUpdate {
+                        address: target.address.clone(),
+                        ..reply
+                    };
+                    let member = GossipController::record_in_table(&state, "self", &fresh, &reply)
+                        .expect("a fresh probe restores the member");
+                    assert_eq!(member.address, reply.address, "{case}");
+                    assert_eq!(
+                        (member.status(), member.version),
+                        (Alive, version + 1),
+                        "{case}"
+                    );
+                }
+            }
+            let table = state.read();
+            assert!(
+                Probe::state_sync(&table, "self").nodes.contains(&own),
+                "{case}"
+            );
+            assert!(
+                super::restart_targets(&table, "self").next().is_none(),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn odd_round_restart_hints_do_not_starve_a_join_peer() {
+    let (node, table, _) = controller_with_peer(at("B", 4));
+    let gone = NodeState {
+        status: NodeStatus::Down as i32,
+        ..at("gone", 7)
+    };
+    let restart = BTreeMap::from([(gone.name.clone(), gone)]);
+    let mut unprobed = HashSet::from([0, 1]);
+    let mut join_cursor = 0;
+    let mut dials = Vec::new();
+    for round in 0..8u64 {
+        let peer = if round % 2 == 1 {
+            node.peer_to_dial(&restart, round, &unprobed, &mut join_cursor)
+                .expect("a restart")
+        } else {
+            round_peer(&node, round, &mut unprobed, &mut join_cursor).expect("a join peer")
+        };
+        let failed = DialOutcome::Failed {
+            error: anyhow::anyhow!("refused"),
+            attempt: 1,
+            next_delay: Duration::from_secs(1),
+        };
+        node.seek(&mut unprobed, &peer, &failed);
+        dials.push(format!("{round}:{}", peer.node.name));
+        if round == 0 {
+            let left = NodeState {
+                status: NodeStatus::Leaving as i32,
+                version: 2,
+                ..at("B", 4)
+            };
+            table.write().insert("B".into(), left);
+        }
+    }
+    assert_eq!(
+        dials,
+        [
+            "0:init_peer",
+            "1:gone",
+            "2:init_peer_1",
+            "3:gone",
+            "4:init_peer",
+            "5:gone",
+            "6:init_peer_1",
+            "7:gone",
+        ],
+        "both join peers rotate across even join turns while restarts keep odd turns"
+    );
+
+    let nobody = BTreeMap::new();
+    let empty = HashSet::new();
+    let mut cursor = 0;
+    let short = [(&nobody, 0u64), (&restart, 1), (&nobody, 2)].map(|(targets, round)| {
+        node.peer_to_dial(targets, round, &empty, &mut cursor)
+            .expect("a peer")
+            .node
+            .name
+    });
+    assert_eq!(short, ["init_peer", "gone", "init_peer_1"]);
+
+    let turns = [
+        (&nobody, 0u64),
+        (&nobody, 1),
+        (&restart, 2),
+        (&restart, 3),
+        (&restart, 4),
+    ];
+    let mut cursor = 0;
+    let picks = turns.map(|(targets, round)| {
+        node.peer_to_dial(targets, round, &empty, &mut cursor)
+            .expect("a peer")
+            .node
+            .name
+    });
+    assert_eq!(
+        picks,
+        [
+            "init_peer",
+            "init_peer_1",
+            "init_peer",
+            "gone",
+            "init_peer_1",
+        ]
+    );
+
+    let three = GossipController::new(
+        Arc::new(RwLock::new(BTreeMap::new())),
+        "127.0.0.1:9".parse().unwrap(),
+        "self",
+        vec![
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            SocketAddr::from(([127, 0, 0, 1], 2)),
+            SocketAddr::from(([127, 0, 0, 1], 3)),
+        ],
+        Dialer::new(None),
+        Arc::default(),
+    );
+    let mut cursor = 0;
+    let rotated = [0u64, 1, 2, 3, 4, 5].map(|round| {
+        let targets = if round % 2 == 1 { &restart } else { &nobody };
+        three
+            .peer_to_dial(targets, round, &empty, &mut cursor)
+            .expect("a peer")
+            .node
+            .name
+    });
+    assert_eq!(
+        rotated,
+        [
+            "init_peer",
+            "gone",
+            "init_peer_1",
+            "gone",
+            "init_peer_2",
+            "gone",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_join_peer_in_backoff_does_not_hold_the_join_rotation() {
+    let (node, table, _) = controller_with_peer(at("B", 4));
+    table.write().remove("B");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut retries = HashMap::new();
+    let mut unprobed = HashSet::new();
+    let mut join_cursor = 0;
+    let mut seen = Vec::new();
+    for round in 0..5u64 {
+        let peer = round_peer(&node, round, &mut unprobed, &mut join_cursor).expect("join peer");
+        let outcome = GossipController::dial_with_backoff(
+            &mut retries,
+            &peer.key,
+            connect(&calls, false),
+            || node.has_another_member(),
+        )
+        .await;
+        node.seek(&mut unprobed, &peer, &outcome);
+        seen.push((peer.key, matches!(outcome, DialOutcome::BackingOff { .. })));
+    }
+    assert_eq!(
+        seen,
+        [
+            (PeerKey::Join(0), false),
+            (PeerKey::Join(1), false),
+            (PeerKey::Join(0), true),
+            (PeerKey::Join(1), true),
+            (PeerKey::Join(0), true),
+        ]
+    );
+}

@@ -7,7 +7,8 @@ describes and nothing else: no prose before or after it, no code fence.
 - `.codex-review/context.json`: `pr`, `title`, `author`, `head_sha`, `base_sha`, `base_ref`,
   `incremental` (true when this run reviews a new push to an open PR), `before_sha` (the head
   before that push, when known) and `prior_findings` (what Codex already said on this PR:
-  `comment_id`, `path`, `line`, `severity`, `body`).
+  `comment_id`, `path`, `line`, `severity`, `body`, and `withdrawn` on a finding that Codex
+  withdrew in its thread: the words of that withdrawal).
 - `.codex-review/pr.diff`: the whole pull request, `base_sha...head_sha`.
 - `.codex-review/push.diff`: only when `incremental` is true and the previous head is known,
   the diff of this push alone.
@@ -33,6 +34,11 @@ describes and nothing else: no prose before or after it, no code fence.
    `prior_findings_still_open`, and leave out the ones that were fixed or no longer hold. An
    earlier `important` finding you list there blocks approval; one you leave out releases it,
    so look at the code before deciding either way.
+   A finding that carries `withdrawn` is closed: leave it out of that list, where it blocks
+   nothing. Read the words of its withdrawal against the code at this head. Where they name
+   code that no longer holds (a later push removed the fix, say), report the defect as a new
+   finding, even within three lines of the withdrawn one: a new `important` finding blocks.
+   A withdrawal that rests on what the code does not show (intent, scope, deployment) stands.
 
 ## Findings
 

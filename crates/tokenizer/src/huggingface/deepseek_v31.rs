@@ -87,12 +87,9 @@ pub(super) fn messages_with_tools_block(
 ) -> Option<Vec<Value>> {
     let tools = tools.filter(|tools| !tools.is_empty())?;
     let block = tools_block(tools);
-    let last_system = messages.iter().rposition(|message| {
-        matches!(
-            message.get("role").and_then(Value::as_str),
-            Some("system" | "developer" | "root")
-        )
-    });
+    let last_system = messages
+        .iter()
+        .rposition(|message| system_role(message.get("role").and_then(Value::as_str)));
     let mut owned = Vec::with_capacity(messages.len() + 1);
     match last_system {
         Some(index) => {
@@ -106,6 +103,42 @@ pub(super) fn messages_with_tools_block(
         }
     }
     Some(owned)
+}
+
+/// The roles the block stands behind: a system message, and a developer or
+/// root message, which the renderer hands on as one.
+fn system_role(role: Option<&str>) -> bool {
+    matches!(role, Some("system" | "developer" | "root"))
+}
+
+/// [`ChatTemplateState::rendered_message_order`] for a request whose tools
+/// list holds a tool under a template that gets the block: the block is one
+/// more system message, at the place [`messages_with_tools_block`] gives it,
+/// the merge it brings is played with it, and the answer names the request
+/// messages alone. The block moves no message of a template handed strings.
+/// Under a parts list it merges a leading developer or root message that no
+/// other message would merge, and the merge keeps the text of that message
+/// alone: the answer leaves its place out. A request that declares an empty
+/// tools list gets no block, and the caller does not ask this answer for it.
+pub(super) fn rendered_message_order(
+    template: &ChatTemplateState,
+    roles: &[&str],
+) -> Option<Vec<usize>> {
+    let block = roles
+        .iter()
+        .rposition(|role| system_role(Some(role)))
+        .map_or(0, |last| last + 1);
+    let mut with_block = Vec::with_capacity(roles.len() + 1);
+    with_block.extend_from_slice(&roles[..block]);
+    with_block.push("system");
+    with_block.extend_from_slice(&roles[block..]);
+    let order: Vec<usize> = template
+        .rendered_message_order(&with_block, true)?
+        .into_iter()
+        .filter(|&place| place != block)
+        .map(|place| place - usize::from(place > block))
+        .collect();
+    (!order.iter().copied().eq(0..roles.len())).then_some(order)
 }
 
 /// The call format the block ends with, as the engines' tool templates spell
@@ -268,5 +301,152 @@ Parameters: {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"strin
         assert_eq!(roles, ["system", "user", "developer", "system", "user"]);
         assert_eq!(content(&rewritten[3]), WEATHER_BLOCK);
         assert_eq!(rewritten[4], messages[3]);
+    }
+
+    /// Under a parts list the block merges a message the roles of the request
+    /// alone leave at its place: a leading developer or root message no other
+    /// message merges. The merge keeps the text of that message, so the answer
+    /// for a request with the block leaves its place out. For every
+    /// conversation of up to four system, user, developer and root messages,
+    /// on a template with and without the two branches, the prompt holds the
+    /// media of exactly the places that answer names, in its order.
+    #[test]
+    fn the_answer_with_the_block_names_the_media_a_parts_template_holds() {
+        const ROLES: [&str; 4] = ["system", "user", "developer", "root"];
+        const TURN: &str = "{% if m.content is string %}{{ m.content }}{% else %}\
+            {% for part in m.content %}{% if part.type == 'text' %}{{ part.text }}\
+            {% else %}#place{{ part.image_url.url }}#{% endif %}{% endfor %}{% endif %}";
+        let tools = [weather_tool()];
+        let mut left_out_by_the_block = 0;
+        for (developer, root) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut template = format!(
+                "{{% for m in messages %}}{{% if m.role == 'system' %}}<sys>{TURN}</sys>\
+                 {{% elif m.role == 'user' %}}<usr>{TURN}</usr>"
+            );
+            if developer {
+                template.push_str("{% elif m.role == 'developer' %}<dev>");
+                template.push_str(TURN);
+                template.push_str("</dev>");
+            }
+            if root {
+                template.push_str("{% elif m.role == 'root' %}<root>");
+                template.push_str(TURN);
+                template.push_str("</root>");
+            }
+            template.push_str("{% endif %}{% endfor %}");
+            let state = ChatTemplateState::new(Some(template)).unwrap();
+            assert_eq!(
+                state.content_format_for_tools(true),
+                crate::chat_template::ChatTemplateContentFormat::OpenAI
+            );
+            for len in 1..=4_u32 {
+                for code in 0..4_usize.pow(len) {
+                    let roles: Vec<&str> = (0..len)
+                        .map(|place| ROLES[code / 4_usize.pow(place) % 4])
+                        .collect();
+                    let messages: Vec<Value> = roles
+                        .iter()
+                        .enumerate()
+                        .map(|(place, role)| {
+                            json!({"role": role, "content": [
+                                {"type": "text", "text": "text"},
+                                {"type": "image_url", "image_url": {"url": place.to_string()}}
+                            ]})
+                        })
+                        .collect();
+                    let with_block = messages_with_tools_block(&messages, Some(&tools)).unwrap();
+                    let prompt = state
+                        .apply(&with_block, ChatTemplateParams::default())
+                        .unwrap();
+                    let held: Vec<usize> = prompt
+                        .split("#place")
+                        .skip(1)
+                        .filter_map(|rest| rest.split('#').next()?.parse().ok())
+                        .collect();
+                    let request_order = || (0..roles.len()).collect::<Vec<_>>();
+                    let answered =
+                        rendered_message_order(&state, &roles).unwrap_or_else(request_order);
+                    assert_eq!(
+                        held, answered,
+                        "{roles:?}, developer branch: {developer}, root branch: {root}"
+                    );
+                    let by_roles = state
+                        .rendered_message_order(&roles, true)
+                        .unwrap_or_else(request_order);
+                    left_out_by_the_block += usize::from(by_roles != answered);
+                }
+            }
+        }
+        // The walk met the shape the roles alone do not show.
+        assert!(left_out_by_the_block > 0);
+    }
+
+    /// The block moves no message of a template handed one string a message:
+    /// it stands right behind the last system, developer or root message, so
+    /// a merge it brings keeps the order the roles of the request give. For
+    /// every conversation of up to four system, user, developer and root
+    /// messages, on a template with and without the two branches, the prompt
+    /// names the places in the order `rendered_message_order` answers for the
+    /// roles of the request alone.
+    #[test]
+    fn the_block_moves_no_message_of_a_template_handed_strings() {
+        const ROLES: [&str; 4] = ["system", "user", "developer", "root"];
+        let tools = [weather_tool()];
+        let mut merged_with_the_block = 0;
+        for (developer, root) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut template =
+                "{% for m in messages %}{% if m.role == 'system' %}<sys>{{ m.content }}</sys>\
+                 {% elif m.role == 'user' %}<usr>{{ m.content }}</usr>"
+                    .to_string();
+            if developer {
+                template.push_str("{% elif m.role == 'developer' %}<dev>{{ m.content }}</dev>");
+            }
+            if root {
+                template.push_str("{% elif m.role == 'root' %}<root>{{ m.content }}</root>");
+            }
+            template.push_str("{% endif %}{% endfor %}");
+            let state = ChatTemplateState::new(Some(template.clone())).unwrap();
+            for len in 1..=4_u32 {
+                for code in 0..4_usize.pow(len) {
+                    let roles: Vec<&str> = (0..len)
+                        .map(|place| ROLES[code / 4_usize.pow(place) % 4])
+                        .collect();
+                    let messages: Vec<Value> = roles
+                        .iter()
+                        .enumerate()
+                        .map(|(place, role)| {
+                            json!({"role": role, "content": format!("#place{place}#")})
+                        })
+                        .collect();
+                    let with_block = messages_with_tools_block(&messages, Some(&tools)).unwrap();
+                    let prompt = state
+                        .apply(&with_block, ChatTemplateParams::default())
+                        .unwrap();
+                    let named: Vec<usize> = prompt
+                        .split("#place")
+                        .skip(1)
+                        .filter_map(|rest| rest.split('#').next()?.parse().ok())
+                        .collect();
+                    let answered = state.rendered_message_order(&roles, true);
+                    // A merge the roles alone do not show: the front turn
+                    // holds a request message and the block.
+                    let front = prompt.split("</sys>").next().unwrap_or_default();
+                    merged_with_the_block += usize::from(
+                        answered.is_none()
+                            && front.contains("#place")
+                            && front.contains("## Tools"),
+                    );
+                    assert_eq!(
+                        named,
+                        answered.unwrap_or_else(|| (0..roles.len()).collect()),
+                        "{roles:?} on {template}: {prompt}"
+                    );
+                }
+            }
+        }
+        assert!(
+            merged_with_the_block > 0,
+            "the block merged with no message"
+        );
     }
 }

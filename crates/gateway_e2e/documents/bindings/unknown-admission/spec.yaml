@@ -1,0 +1,5 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+bindings:
+  - profile: main
+    admission: absent

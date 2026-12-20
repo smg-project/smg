@@ -1,6 +1,3 @@
-//! The gateway as the host of worker discovery: the providers reconcile
-//! against its registry, and its job queue takes what a pass finds.
-
 use std::sync::Arc;
 
 use openai_protocol::worker::WorkerSpec;
@@ -23,7 +20,7 @@ impl DiscoveryHost for AppContext {
     }
 
     fn stamp(&self, spec: &mut WorkerSpec) {
-        spec.api_key.clone_from(&self.router_config.api_key);
+        spec.api_key = self.router_config.worker_key_for(&spec.url);
         spec.max_connection_attempts = self
             .router_config
             .connection_attempt_budget(RouterConfig::DISCOVERED_WORKER_ATTEMPTS_PER_SUCCESS);
@@ -37,4 +34,5 @@ impl DiscoveryHost for AppContext {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/discovery_host/tests.rs"]
 mod tests;

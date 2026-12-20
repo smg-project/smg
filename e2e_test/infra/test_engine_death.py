@@ -13,6 +13,7 @@ import pytest
 from infra import process_utils
 from infra import worker as worker_module
 from infra.constants import ConnectionMode
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.process_utils import live_child_processes, live_process_group_members
 from infra.worker import Worker
 

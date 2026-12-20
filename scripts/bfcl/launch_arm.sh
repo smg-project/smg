@@ -42,8 +42,8 @@ VLLM_TOOL_PARSER="${BFCL_VLLM_TOOL_PARSER:-hermes}"
 VLLM_REASONING_PARSER="${BFCL_VLLM_REASONING_PARSER:-}"   # empty = none (non-thinking SKU)
 # SMG (arm B) parser flags — SMG registry names, NOT vLLM's.
 # `-` not `:-`: an explicit empty value passes through (omits the flag → SMG
-# auto-detect, e.g. harmony for gpt-oss); only an unset var defaults to qwen.
-SMG_TOOL_PARSER="${BFCL_SMG_TOOL_PARSER-qwen}"
+# auto-detect, e.g. the gpt_oss table for gpt-oss); only an unset var defaults to qwen3.
+SMG_TOOL_PARSER="${BFCL_SMG_TOOL_PARSER-qwen3}"
 SMG_REASONING_PARSER="${BFCL_SMG_REASONING_PARSER:-}"
 
 # Extra args appended to every vLLM process (both arms). e.g.
@@ -228,7 +228,7 @@ case "$ARM" in
       # host (concurrent arm/leg) panics with "metrics server bind failed".
       --prometheus-port "$ARM_B_METRICS_PORT"
     )
-    # Empty => omit, so SMG auto-detects (e.g. gpt-oss → harmony pipeline).
+    # Empty => omit, so SMG auto-detects (e.g. gpt-oss → its gpt_oss table).
     [ -n "$SMG_TOOL_PARSER" ] && smg_cmd+=(--tool-call-parser "$SMG_TOOL_PARSER")
     [ -n "$SMG_REASONING_PARSER" ] && smg_cmd+=(--reasoning-parser "$SMG_REASONING_PARSER")
     start arm_b_gateway "$RUN_DIR/arm_b_gateway.log" "${smg_cmd[@]}"

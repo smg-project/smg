@@ -1,14 +1,3 @@
-//! Mock HTTP worker endpoints — the vLLM/SGLang-compatible surface the SMG
-//! gateway probes and routes to.
-//!
-//! In canned mode every response is fixed (no model), in the shape of the
-//! route it answers. In realistic mode each worker is backed by the engine
-//! simulator ([`crate::engine`]); since the HTTP path carries text rather
-//! than token ids, the prompt is approximated into synthetic token ids (one
-//! per whitespace word) so shared text prefixes still produce cache hits and
-//! prompt length still drives prefill latency. Token-id KV events
-//! (event-driven `cache_aware`) remain a gRPC-path feature.
-
 use std::{
     convert::Infallible,
     future::{pending, Future},
@@ -17,13 +6,14 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    task::Poll,
     time::Duration,
 };
 
 use axum::{
-    body::Bytes,
-    extract::State,
-    http::StatusCode,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, State},
+    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
     response::{
         sse::{Event, Sse},
         IntoResponse, Response,
@@ -40,63 +30,61 @@ use tokio::{
 };
 
 use crate::{
-    admin_ops::{AdminOps, ProfileOptions},
+    admin_ops::{AdminOps, Call, HttpConcurrency, ProfileOptions},
     bootstrap::{accept_and_close, bind},
     config::{Config, Role},
-    drain::{InFlight, WorkerInFlight},
+    drain::InFlight,
     engine::{self, Engine, NewRequest},
     grpc::KV_TRANSPORT,
+    overrides::WorkerOverrides,
     script::{self, Answer, MatchedStop},
+    stated_load,
 };
 
-/// The bootstrap port a scheduler takes without being told one, and the
-/// one the gateway probes for a prefill worker registered without a port:
-/// what a missing or null `bootstrap_port` in a request means.
 const DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 
-/// Per-listener HTTP state: shared config plus an optional engine simulator.
 struct AppState {
     cfg: Arc<Config>,
-    /// The worker's name in the process (`http:<port>`): what the admin API
-    /// and the script store address it by.
-    name: String,
     engine: Option<Engine>,
-    /// The requests this worker is serving: what its load report counts as
-    /// running when no engine simulation runs.
-    in_flight: WorkerInFlight,
-    /// The flush and profile operations the gateway fans out, and their counts.
+    concurrency: Arc<HttpConcurrency>,
     ops: Arc<AdminOps>,
-    /// The bootstrap port a prefill worker bound and advertises: where its
-    /// decode partner's engine would rendezvous, the port the gateway tells
-    /// both sides of (`None` on every other worker).
     bootstrap_port: Option<u16>,
 }
 
-/// Build the router serving the mock HTTP worker contract.
-fn router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/v1/models", get(models))
+fn router(state: Arc<AppState>, overrides: Arc<WorkerOverrides>) -> Router {
+    let probe = get(health).with_state((overrides, Arc::clone(&state.ops)));
+    let generate_routes = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/generate", post(generate))
-        .route("/v1/messages", post(messages))
+        .route("/v1/messages", post(messages));
+    // Where media parts count, generate routes take a body of any size, past axum's 2 MiB `Bytes`
+    // limit; unset, they keep that bound.
+    let generate_routes = if state.cfg.media_tokens_per_item > 0 {
+        generate_routes.layer(DefaultBodyLimit::disable())
+    } else {
+        generate_routes
+    };
+    Router::new()
+        .route("/health", probe.clone())
+        .route("/health_generate", probe)
+        .route("/v1/models", get(models))
+        .merge(generate_routes)
         .route("/v1/loads", get(loads))
         .route("/server_info", get(server_info))
         .route("/get_server_info", get(server_info))
+        .route("/model_info", get(model_info))
+        .route("/get_model_info", get(model_info))
         .route("/flush_cache", post(flush_cache))
         .route("/start_profile", post(start_profile))
         .route("/stop_profile", post(stop_profile))
         .with_state(state)
 }
 
-/// Serve the mock HTTP worker contract on `port` until the process exits.
 pub async fn serve(cfg: Arc<Config>, host: String, port: u16) {
     serve_until(cfg, host, port, pending()).await;
 }
 
-/// Serve on `port` until `shutdown` resolves, then stop accepting connections
-/// and let the requests in flight finish (the drain of a termination signal).
 pub async fn serve_until(
     cfg: Arc<Config>,
     host: String,
@@ -113,14 +101,10 @@ pub async fn serve_until(
     serve_with_listener_until(cfg, listener, shutdown).await;
 }
 
-/// Serve on an already-bound listener until the process exits. Callers that
-/// need a free port bind port 0 and read it back instead of picking one and
-/// binding it later.
 pub async fn serve_with_listener(cfg: Arc<Config>, listener: TcpListener) {
     serve_with_listener_until(cfg, listener, pending()).await;
 }
 
-/// [`serve_with_listener`] with the shutdown of [`serve_until`].
 pub async fn serve_with_listener_until(
     cfg: Arc<Config>,
     listener: TcpListener,
@@ -131,10 +115,6 @@ pub async fn serve_with_listener_until(
         tracing::error!("http worker {port} cannot load script: {e}");
         return;
     }
-    // A prefill worker's bootstrap port, numbered by the worker's offset from
-    // the base port as a gRPC worker's is: bound before the worker serves, as
-    // an engine's bootstrap server is up when its health answers; a port that
-    // cannot be bound stops the worker as its own port would.
     let bootstrap_port = port
         .checked_sub(cfg.http_base_port)
         .and_then(|index| cfg.bootstrap_port_for(index));
@@ -145,32 +125,27 @@ pub async fn serve_with_listener_until(
             return;
         }
     };
-    // One simulated engine per listener (i.e. per virtual worker), registered
-    // in the process fleet under `http:<port>` for the oracle and admin API.
-    let name = format!("http:{port}");
-    script::register(&name);
-    let ops = AdminOps::register(&name);
+    let (ops, concurrency, overrides) = AdminOps::register_http(port);
+    let name = ops.name();
+    let _stated = stated_load::register(name, 1);
+    script::register(name);
     let engine = cfg
         .realistic
-        .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), true));
-    let state = Arc::new(AppState {
+        .then(|| ops.start_http_engine(cfg.engine_for(name)));
+    let state = AppState {
         cfg,
-        name,
         engine,
-        in_flight: WorkerInFlight::default(),
+        concurrency,
         ops,
         bootstrap_port,
-    });
-    // TCP_NODELAY: without it Nagle holds each small SSE frame until the
-    // gateway's delayed ACK (~40ms) arrives, which stalls every streamed
-    // response on a pooled keep-alive connection and distorts ITL/CPU numbers.
+    };
+    // TCP_NODELAY: without it Nagle holds each small SSE frame until the gateway's delayed ACK
+    // (~40ms) arrives, which stalls streamed responses on a pooled keep-alive connection.
     let listener = listener.tap_io(move |tcp| {
         if let Err(e) = tcp.set_nodelay(true) {
             tracing::warn!("http worker {port}: set_nodelay failed: {e}");
         }
     });
-    // The bootstrap listener ends with the worker: the shutdown that stops
-    // the server stops its accept loop.
     let (stop, stopped) = watch::channel(false);
     let shutdown = async move {
         shutdown.await;
@@ -182,7 +157,7 @@ pub async fn serve_with_listener_until(
         }
     };
     let server = async {
-        if let Err(e) = axum::serve(listener, router(state))
+        if let Err(e) = axum::serve(listener, router(Arc::new(state), overrides))
             .with_graceful_shutdown(shutdown)
             .await
         {
@@ -192,8 +167,15 @@ pub async fn serve_with_listener_until(
     tokio::join!(server, bootstrap);
 }
 
-async fn health() -> &'static str {
-    "OK"
+async fn health(
+    State((worker, ops)): State<(Arc<WorkerOverrides>, Arc<AdminOps>)>,
+) -> (StatusCode, &'static str) {
+    ops.record_call(Call::HttpHealth);
+    if worker.serving() {
+        (StatusCode::OK, "OK")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "NOT_SERVING")
+    }
 }
 
 async fn models(State(state): State<Arc<AppState>>) -> Response {
@@ -212,63 +194,59 @@ async fn models(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn loads(State(state): State<Arc<AppState>>) -> Response {
-    let load = state
-        .engine
-        .as_ref()
-        .map(|e| e.load().as_reported_by(state.cfg.loads_like));
-    let value = match load {
-        Some(s) => json!({
-            "dp_rank": 0,
-            "num_running_reqs": s.num_running_reqs,
-            "num_waiting_reqs": s.num_waiting_reqs,
-            "num_waiting_uncached_tokens": s.num_waiting_uncached_tokens,
-            "num_total_reqs": s.num_running_reqs + s.num_waiting_reqs,
-            "num_used_tokens": s.num_used_tokens,
-            "max_total_num_tokens": s.max_total_num_tokens,
-            "token_usage": s.token_usage,
-            "gen_throughput": s.gen_throughput,
-            "cache_hit_rate": s.cache_hit_rate,
-            "utilization": s.token_usage,
-            "max_running_requests": s.max_running_requests,
-        }),
-        None => {
-            // Without an engine simulation the work in flight is the canned
-            // and scripted answers whose responses are still open on this
-            // worker (not the process's other workers): the running count a
-            // load poll asks about, and nothing waits.
-            let running = state.in_flight.get();
-            json!({
-                "dp_rank": 0,
-                "num_running_reqs": running,
-                "num_waiting_reqs": 0,
-                "num_waiting_uncached_tokens": 0,
-                "num_total_reqs": running,
-                "num_used_tokens": 0,
-                "max_total_num_tokens": 1_000_000,
-                "token_usage": 0.0,
-                "gen_throughput": 0.0,
-                "cache_hit_rate": 0.0,
-                "utilization": 0.0,
-                "max_running_requests": 0,
+    state.ops.record_call(Call::HttpLoad);
+    if let Some(status) = state.engine.as_ref().and_then(Engine::load_refused) {
+        return injected_error(status);
+    }
+    let mut s = state.engine.as_ref().map_or_else(
+        || engine::LoadSnapshot::canned(state.concurrency.in_flight()),
+        |e| e.load().as_reported_by(state.cfg.loads_like),
+    );
+    let name = state.ops.name();
+    let fields = stated_load::current(name).overlay(0, &mut s, || state.cfg.load_values(name, 0));
+    let mut value = json!({
+        "dp_rank": 0,
+        "num_running_reqs": s.num_running_reqs,
+        "num_waiting_reqs": s.num_waiting_reqs,
+        "num_waiting_uncached_tokens": s.num_waiting_uncached_tokens,
+        // Held to the 32 bits a gateway reads the total in, whatever is stated.
+        "num_total_reqs": s.num_running_reqs.saturating_add(s.num_waiting_reqs),
+        "num_used_tokens": s.num_used_tokens,
+        "max_total_num_tokens": s.max_total_num_tokens,
+        "token_usage": s.token_usage,
+        "gen_throughput": s.gen_throughput,
+        "cache_hit_rate": s.cache_hit_rate,
+        "utilization": s.token_usage,
+        "max_running_requests": s.max_running_requests,
+    });
+    if fields.num_resident_tokens.is_some() {
+        value["num_resident_tokens"] = json!(s.num_resident_tokens);
+    }
+    if let Some(active) = fields.active_token_usage {
+        value["active_token_usage"] = json!(active);
+    }
+    if let Some(values) = fields.values {
+        value["values"] = values
+            .iter()
+            .map(|stated| {
+                let mut entry =
+                    json!({ "name": stated.name, "unit": stated.unit, "value": stated.value });
+                if let Some(age_ms) = stated.age_ms {
+                    entry["age_ms"] = json!(age_ms);
+                }
+                entry
             })
-        }
-    };
+            .collect();
+    }
     Json(json!({ "timestamp": "", "dp_rank_count": 1, "loads": [value] })).into_response()
 }
 
-/// OpenAI response shape this worker replies in. Chat emits
-/// `choices[].message` / `choices[].delta.content`; completions emits
-/// `choices[].text`. The load generator parses the two differently, so
-/// `/v1/completions` must not be answered with chat-shaped frames.
 #[derive(Clone, Copy)]
 enum Endpoint {
     Chat,
     Completions,
 }
 
-/// The completion routes as the request named them. The canned answer takes
-/// the route's own shape; the scripted, realistic and prompt-side answers
-/// take the shape of [`Route::endpoint`].
 #[derive(Clone, Copy)]
 enum Route {
     Chat,
@@ -277,10 +255,6 @@ enum Route {
 }
 
 impl Route {
-    /// The shape of the scripted, realistic and prompt-side answers on the
-    /// route: `/generate` takes the chat completion's until something reads
-    /// the generate shape there (the gateway's generate tests drive the gRPC
-    /// wire).
     fn endpoint(self) -> Endpoint {
         match self {
             Route::Chat | Route::Generate => Endpoint::Chat,
@@ -289,34 +263,35 @@ impl Route {
     }
 }
 
-async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    handle(Route::Chat, state, body).await
+async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(Route::Chat, state, headers, body).await
 }
 
-async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    handle(Route::Completions, state, body).await
+async fn completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(Route::Completions, state, headers, body).await
 }
 
-/// `POST /generate`, the engine-native route.
-async fn generate(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    handle(Route::Generate, state, body).await
+async fn generate(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    handle(Route::Generate, state, headers, body).await
 }
 
-/// `POST /v1/messages`, the Messages API: the same answers as chat, in the
-/// Messages shape ([`handle_messages`]).
-async fn messages(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    handle_messages(state, body).await
+async fn messages(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    receive(state, headers, body, handle_messages).await
 }
 
-/// `POST /flush_cache`: the engine's cache cleared at once (a canned worker
-/// has none), answered 200 as the engines' servers answer it.
 async fn flush_cache(State(state): State<Arc<AppState>>) -> Response {
     let message = state.ops.flush(state.engine.iter());
     Json(json!({ "status": "ok", "message": message })).into_response()
 }
 
-/// `POST /start_profile` with the profile options as its JSON body (an
-/// empty body is the defaults); a run already in progress is a 409.
 async fn start_profile(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let options = if body.is_empty() {
         ProfileOptions::default()
@@ -331,7 +306,6 @@ async fn start_profile(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
     profile_answer(state.ops.start_profile(options))
 }
 
-/// `POST /stop_profile`: the run's trace file written; no run is a 409.
 async fn stop_profile(State(state): State<Arc<AppState>>) -> Response {
     profile_answer(state.ops.stop_profile())
 }
@@ -349,6 +323,7 @@ fn profile_answer(result: Result<String, String>) -> Response {
 /// rendezvous on, as the engines' server info carries them; the mock moves
 /// no KV cache and names the one transport the gateway pairs its workers on.
 async fn server_info(State(state): State<Arc<AppState>>) -> Response {
+    state.ops.record_call(Call::HttpServerInfo);
     let mut info = json!({ "model_path": state.cfg.model_id });
     if let Some(role) = state.cfg.role {
         info["disaggregation_mode"] = json!(role.as_str());
@@ -360,12 +335,11 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
     Json(info).into_response()
 }
 
-/// What a disaggregated worker reads of the rendezvous the gateway injected
-/// into the request: a `bootstrap_room` (one, or one per prompt of a batch)
-/// on either side, as the engines' disaggregated servers require of every
-/// request; on a prefill side that bound its port, a `bootstrap_port` naming
-/// that port, the one its decode partner would come to for the handoff this
-/// mock stands in for.
+async fn model_info(State(state): State<Arc<AppState>>) -> Response {
+    state.ops.record_call(Call::HttpModelInfo);
+    Json(json!({ "model_path": state.cfg.model_id, "is_generation": true })).into_response()
+}
+
 fn bootstrap_of(request: &Value, own_port: Option<u16>) -> Result<(), String> {
     match request.get("bootstrap_room") {
         Some(room) if !room.is_null() => {}
@@ -374,11 +348,7 @@ fn bootstrap_of(request: &Value, own_port: Option<u16>) -> Result<(), String> {
     let Some(own) = own_port else {
         return Ok(());
     };
-    // A missing or null port is the engines' default: a scheduler fills it
-    // with its own bootstrap port (8998 unless told otherwise), and the
-    // gateway, which sends null for a prefill worker registered without a
-    // port, probes that default for it. A worker on another port refuses
-    // it, as the pairing would send the decode side elsewhere.
+    // A missing or null port means the engines' default 8998; a worker on another port refuses it.
     let names_own = |port: &Value| match port {
         Value::Null => own == DEFAULT_BOOTSTRAP_PORT,
         port => port.as_u64() == Some(u64::from(own)),
@@ -397,8 +367,6 @@ fn bootstrap_of(request: &Value, own_port: Option<u16>) -> Result<(), String> {
     Ok(())
 }
 
-/// A request this side cannot serve, refused as the engines' servers refuse
-/// one: a 400 with an OpenAI-shaped error body naming the reason.
 fn bad_request(why: String) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -407,38 +375,12 @@ fn bad_request(why: String) -> Response {
         .into_response()
 }
 
-/// The prompt side's admission: the realistic engine's fault and admission
-/// hooks as the regular path counts them ([`Engine::admit_without_tokens`]),
-/// then the canned delay. The finish reason of the completion to answer
-/// (`error` for an armed `finish=error`), or the status to answer instead.
-async fn prompt_side_admission(state: &AppState) -> Result<&'static str, Response> {
-    let mut finish_reason = "stop";
-    if let Some(engine) = &state.engine {
-        if engine
-            .admit_without_tokens()
-            .await
-            .map_err(injected_error)?
-        {
-            finish_reason = "error";
-        }
-    }
-    if !state.cfg.gen_delay.is_zero() {
-        tokio::time::sleep(state.cfg.gen_delay).await;
-    }
-    Ok(finish_reason)
-}
-
-/// The prompt side's completion: no output, the prompt's tokens and the
-/// finish reason, in the endpoint's shape; one body, or a stream of its
-/// finish frame and `[DONE]` when the request asked for one (what the
-/// gateway drains on the prefill side).
 fn prompt_side_response(
     endpoint: Endpoint,
     model: &str,
     prompt_len: usize,
     finish_reason: &str,
     stream: bool,
-    in_flight: InFlight,
 ) -> Response {
     if stream {
         let finish = match endpoint {
@@ -451,7 +393,7 @@ fn prompt_side_response(
             Ok(Event::default().data(scripted_chunk(endpoint, model, finish).to_string())),
             Ok(Event::default().data("[DONE]")),
         ];
-        return Sse::new(in_flight.until_done(stream::iter(frames))).into_response();
+        return Sse::new(stream::iter(frames)).into_response();
     }
     let usage = json!({
         "prompt_tokens": prompt_len,
@@ -483,9 +425,6 @@ fn prompt_side_response(
     Json(body).into_response()
 }
 
-/// A request as every completion route and the Messages route read it: the
-/// body, whether it asked for a stream, and the prompt's text and synthetic
-/// ids.
 struct Incoming {
     parsed: Value,
     stream_requested: bool,
@@ -493,12 +432,110 @@ struct Incoming {
     prompt_ids: Vec<u32>,
 }
 
-fn incoming(state: &AppState, body: &[u8]) -> Result<Incoming, Response> {
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    // A disaggregated worker reads the rendezvous the gateway injected before
-    // anything is spent on the request: a request without it went to the
-    // wrong pool, or came from a gateway that is not pairing. The check is
-    // pure, so an armed fault waits for a request this side serves.
+struct RequestGuard {
+    _drain: InFlight,
+    state: Arc<AppState>,
+    abort_id: Option<String>,
+    admitted: bool,
+}
+
+impl RequestGuard {
+    fn admit(&mut self) {
+        if !self.admitted {
+            self.state.concurrency.admit();
+            self.admitted = true;
+        }
+    }
+
+    async fn admit_canned(&mut self) {
+        self.admit();
+        let delay = self.state.cfg.gen_delay;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn admit_prefill(&mut self) -> Result<&'static str, Response> {
+        let finish_error = match &self.state.engine {
+            Some(engine) => engine
+                .admit_without_tokens()
+                .await
+                .map_err(injected_error)?,
+            None => false,
+        };
+        self.admit_canned().await;
+        Ok(if finish_error { "error" } else { "stop" })
+    }
+
+    fn finish(mut self) {
+        self.abort_id = None;
+    }
+
+    fn watch(self, response: Response) -> Response {
+        if response
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"))
+        {
+            return response.map(|body| {
+                let mut frames = body.into_data_stream();
+                let mut request = Some(self);
+                Body::from_stream(stream::poll_fn(move |cx| {
+                    let next = frames.poll_next_unpin(cx);
+                    if matches!(next, Poll::Ready(None | Some(Err(_)))) {
+                        if let Some(done) = request.take() {
+                            done.finish();
+                        }
+                    }
+                    next
+                }))
+            });
+        }
+        self.finish();
+        response
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if self.admitted {
+            self.state.concurrency.finish();
+        }
+        if let Some(id) = &self.abort_id {
+            self.state.ops.record_abort(id);
+        }
+    }
+}
+
+async fn receive(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+    answer: impl AsyncFnOnce(Arc<AppState>, Incoming, &mut RequestGuard) -> Response,
+) -> Response {
+    let drain = InFlight::enter();
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let rid = parsed.get("rid").and_then(Value::as_str);
+    let x_request_id = headers.get("x-request-id").and_then(|v| v.to_str().ok());
+    state
+        .ops
+        .record_request(state.cfg.role, rid.unwrap_or_default(), x_request_id);
+    let mut request = RequestGuard {
+        _drain: drain,
+        state: Arc::clone(&state),
+        abort_id: Some(rid.or(x_request_id).unwrap_or_default().to_string()),
+        admitted: false,
+    };
+    let response = match incoming(&state, parsed) {
+        Ok(input) => answer(state, input, &mut request).await,
+        Err(refused) => refused,
+    };
+    request.watch(response)
+}
+
+fn incoming(state: &AppState, parsed: Value) -> Result<Incoming, Response> {
+    // The rendezvous check is pure and runs before anything is spent, so an armed fault waits for a
+    // request this side serves.
     if state.cfg.role.is_some() {
         if let Err(why) = bootstrap_of(&parsed, state.bootstrap_port) {
             return Err(bad_request(why));
@@ -508,17 +545,14 @@ fn incoming(state: &AppState, body: &[u8]) -> Result<Incoming, Response> {
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // The prompt as this wire knows it: its text, and synthetic ids, one per
-    // whitespace word, the realistic engine's prompt and the script's key
-    // alike (and the prompt side's count). The canned path does without them
-    // until something is scripted.
-    let prompt_text =
+    let (prompt_text, prompt_ids) =
         if script::active() || state.engine.is_some() || state.cfg.role == Some(Role::Prefill) {
-            extract_prompt_text(&parsed)
+            let text = extract_prompt_text(&parsed);
+            let ids = prompt_token_ids(&parsed, &text, state.cfg.media_tokens_per_item);
+            (text, ids)
         } else {
-            String::new()
+            (String::new(), Vec::new())
         };
-    let prompt_ids = synth_token_ids(&prompt_text);
     Ok(Incoming {
         parsed,
         stream_requested,
@@ -527,25 +561,18 @@ fn incoming(state: &AppState, body: &[u8]) -> Result<Incoming, Response> {
     })
 }
 
-/// The engine simulator's side of a request: the answer channel, the cut an
-/// armed fault takes after some output, and the prompt's token count.
 struct Submitted {
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     cut: Option<(u32, u16, Arc<AtomicU64>)>,
     prompt_tokens: u32,
 }
 
-/// Submit a request to the engine simulator: the fault hook's stall served
-/// first, its status before admission answered instead (`Err`), its cut
-/// after some output carried along for the answer to apply.
 async fn submit_realistic(
     engine: &Engine,
-    cfg: &Config,
     parsed: &Value,
     prompt_ids: Vec<u32>,
+    request: &mut RequestGuard,
 ) -> Result<Submitted, Response> {
-    // The fault hook's answer for this request, when one is armed: a
-    // stall, a status before admission, or a cut after some output.
     let injected = engine.inject();
     if let Some(fault) = injected {
         if !fault.stall.is_zero() {
@@ -569,9 +596,10 @@ async fn submit_realistic(
             .map(|after| (after, status, engine.cut_counter()))
     });
     let prompt_tokens = u32::try_from(prompt_ids.len()).unwrap_or(u32::MAX);
-    let max_new = extract_max_tokens(parsed).unwrap_or(cfg.output_tokens);
+    let max_new = extract_max_tokens(parsed).unwrap_or(request.state.cfg.output_tokens);
     let request_id = next_request_id();
     let (tx, rx) = mpsc::unbounded_channel();
+    request.admit();
     engine.submit(NewRequest {
         request_id,
         prompt_token_ids: prompt_ids,
@@ -586,30 +614,29 @@ async fn submit_realistic(
     })
 }
 
-async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
+async fn handle(route: Route, state: Arc<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    receive(state, headers, body, async move |state, input, request| {
+        completion_response(route, state, input, request).await
+    })
+    .await
+}
+
+async fn completion_response(
+    route: Route,
+    state: Arc<AppState>,
+    input: Incoming,
+    request: &mut RequestGuard,
+) -> Response {
     let endpoint = route.endpoint();
-    // In flight from here until the response is complete or its stream is
-    // done, so a shutdown knows what it waits for and this worker's load
-    // report counts it.
-    let in_flight = InFlight::enter_on(&state.in_flight);
     let Incoming {
         parsed,
         stream_requested,
         prompt_text,
         prompt_ids,
-    } = match incoming(&state, &body) {
-        Ok(incoming) => incoming,
-        Err(refused) => return refused,
-    };
+    } = input;
 
-    // A prefill worker's answer: the prompt side's completion alone, ahead
-    // of the script and of either engine mode. The decode side of the pair
-    // has the prompt and generates the output, so nothing is scripted here
-    // and nothing counts as a miss; the realistic engine's fault and
-    // admission hooks apply as to any request, and the canned delay paces
-    // it as it paces a canned answer.
     if state.cfg.role == Some(Role::Prefill) {
-        let finish_reason = match prompt_side_admission(&state).await {
+        let finish_reason = match request.admit_prefill().await {
             Ok(finish_reason) => finish_reason,
             Err(refused) => return refused,
         };
@@ -619,21 +646,17 @@ async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
             prompt_ids.len(),
             finish_reason,
             stream_requested,
-            in_flight,
         );
     }
 
-    // A scripted answer, ahead of either engine mode: the worker's queue, the
-    // prompt's text or its key decides ([`crate::script`]).
-    // One scripted answer per choice the request samples (`n`).
     match script::take_per_choice(
-        &state.name,
+        state.ops.name(),
         &prompt_ids,
         Some(&prompt_text),
         extract_n(&parsed),
     ) {
         Ok(Some(answers)) => {
-            // The request's limit ends each answer as it would an engine's.
+            request.admit();
             let limit = extract_max_tokens(&parsed);
             let answers = answers
                 .into_iter()
@@ -646,73 +669,56 @@ async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
                 answers,
                 prompt_ids.len(),
                 stream_requested,
-                in_flight,
             )
             .await;
         }
         Ok(None) => {}
-        // A precondition the script does not meet (the gRPC wire's
-        // `FAILED_PRECONDITION`): a status the gateway does not retry, so the
-        // reason reaches the test instead of a retry's canned choice.
+        // A failed script precondition answers a status the gateway does not retry, so the reason
+        // reaches the test instead of a retry's canned choice.
         Err(why) => return (StatusCode::PRECONDITION_FAILED, why).into_response(),
     }
 
-    // Realistic mode: drive the engine simulator.
     if let Some(engine) = &state.engine {
         let Submitted {
             rx,
             cut,
             prompt_tokens,
-        } = match submit_realistic(engine, &state.cfg, &parsed, prompt_ids).await {
+        } = match submit_realistic(engine, &parsed, prompt_ids, request).await {
             Ok(submitted) => submitted,
             Err(refused) => return refused,
         };
         let model = state.cfg.model_id.clone();
         return if stream_requested {
-            realistic_sse(rx, model, endpoint, cut, in_flight).into_response()
+            Sse::new(realistic_frames(rx, model, endpoint, cut)).into_response()
         } else {
             realistic_completion(rx, model, prompt_tokens, endpoint, cut).await
         };
     }
 
-    // Canned mode: a single up-front delay, then a fixed answer in the shape
-    // of the route that was called.
-    if !state.cfg.gen_delay.is_zero() {
-        tokio::time::sleep(state.cfg.gen_delay).await;
-    }
+    request.admit_canned().await;
     if stream_requested {
-        canned_stream(route, &state.cfg, in_flight).into_response()
+        canned_stream(route, &state.cfg).into_response()
     } else {
         Json(canned_answer(route, &state.cfg)).into_response()
     }
 }
 
-// ── Messages responses ─────────────────────────────────────────────────────
-
-/// The Messages route's answer: the decisions of [`handle`] (the prompt side,
-/// a scripted answer, the engine simulator, the canned answer) in the
-/// Messages shape. One JSON message, or the event stream `message_start`,
-/// `content_block_start`, one `content_block_delta` per text piece,
-/// `content_block_stop`, `message_delta` with the stop reason and the output
-/// tokens, then `message_stop`; no `[DONE]`. The stop reason comes from the
-/// answer's finish reason ([`stop_reason`]); logprobs and `n` have no
-/// Messages form, so one answer is taken and none are read.
-async fn handle_messages(state: Arc<AppState>, body: Bytes) -> Response {
-    let in_flight = InFlight::enter_on(&state.in_flight);
+async fn handle_messages(
+    state: Arc<AppState>,
+    input: Incoming,
+    request: &mut RequestGuard,
+) -> Response {
     let Incoming {
         parsed,
         stream_requested,
         prompt_text,
         prompt_ids,
-    } = match incoming(&state, &body) {
-        Ok(incoming) => incoming,
-        Err(refused) => return refused,
-    };
+    } = input;
     let model = state.cfg.model_id.clone();
     let prompt_tokens = u32::try_from(prompt_ids.len()).unwrap_or(u32::MAX);
 
     if state.cfg.role == Some(Role::Prefill) {
-        let finish_reason = match prompt_side_admission(&state).await {
+        let finish_reason = match request.admit_prefill().await {
             Ok(finish_reason) => finish_reason,
             Err(refused) => return refused,
         };
@@ -725,42 +731,43 @@ async fn handle_messages(state: Arc<AppState>, body: Bytes) -> Response {
             output_tokens: 0,
             delay: Duration::ZERO,
         };
-        return answer.response(&model, stream_requested, in_flight).await;
+        return answer.response(&model, stream_requested).await;
     }
 
-    match script::take_per_choice(&state.name, &prompt_ids, Some(&prompt_text), 1) {
+    match script::take_per_choice(state.ops.name(), &prompt_ids, Some(&prompt_text), 1) {
         Ok(Some(answers)) => {
             if let Some(answer) = answers.into_iter().next() {
+                request.admit();
                 let answer = answer.cut_to(extract_max_tokens(&parsed));
+                if !answer.stall.is_zero() {
+                    tokio::time::sleep(answer.stall).await;
+                }
                 let answer = MessageAnswer::scripted(&answer, prompt_ids.len());
-                return answer.response(&model, stream_requested, in_flight).await;
+                return answer.response(&model, stream_requested).await;
             }
         }
         Ok(None) => {}
         Err(why) => return (StatusCode::PRECONDITION_FAILED, why).into_response(),
     }
 
-    // Realistic mode: drive the engine simulator.
     if let Some(engine) = &state.engine {
         let Submitted {
             rx,
             cut,
             prompt_tokens,
-        } = match submit_realistic(engine, &state.cfg, &parsed, prompt_ids).await {
+        } = match submit_realistic(engine, &parsed, prompt_ids, request).await {
             Ok(submitted) => submitted,
             Err(refused) => return refused,
         };
         return if stream_requested {
             let frames = messages_realistic_frames(rx, model, prompt_tokens, cut);
-            Sse::new(in_flight.until_done(frames)).into_response()
+            Sse::new(frames).into_response()
         } else {
             messages_realistic_body(rx, &model, prompt_tokens, cut).await
         };
     }
 
-    if !state.cfg.gen_delay.is_zero() {
-        tokio::time::sleep(state.cfg.gen_delay).await;
-    }
+    request.admit_canned().await;
     let answer = MessageAnswer {
         text: "mock".to_string(),
         pieces: vec![
@@ -773,13 +780,9 @@ async fn handle_messages(state: Arc<AppState>, body: Bytes) -> Response {
         output_tokens: state.cfg.output_tokens,
         delay: Duration::ZERO,
     };
-    answer.response(&model, stream_requested, in_flight).await
+    answer.response(&model, stream_requested).await
 }
 
-/// One Messages answer, however it was decided: the text pieces its stream
-/// carries as one delta each and the text its JSON body carries, the finish
-/// reason and matched stop that become its stop reason, the token counts
-/// its usage reports, and the pause between two deltas.
 struct MessageAnswer {
     text: String,
     pieces: Vec<String>,
@@ -791,7 +794,6 @@ struct MessageAnswer {
 }
 
 impl MessageAnswer {
-    /// A scripted answer in the Messages shape: its text frames as the deltas.
     fn scripted(answer: &Answer, prompt_len: usize) -> Self {
         MessageAnswer {
             text: answer.text(),
@@ -801,8 +803,6 @@ impl MessageAnswer {
                 .map(script::Frame::text)
                 .collect(),
             finish_reason: answer.finish_reason.clone(),
-            // A text stop is the sequence the Messages shape names; a token id
-            // is no sequence, so that answer keeps its finish reason's stop reason.
             stop_sequence: match answer.matched_stop.as_ref() {
                 Some(MatchedStop::Text(text)) => Some(json!(text)),
                 Some(MatchedStop::Token(_)) | None => None,
@@ -817,18 +817,14 @@ impl MessageAnswer {
         stop_reason(&self.finish_reason, self.stop_sequence.is_some())
     }
 
-    /// The answer on the wire: the event stream, or one JSON body after the
-    /// pauses its deltas would have taken.
-    async fn response(self, model: &str, stream: bool, in_flight: InFlight) -> Response {
-        // An HTTP worker has no engine-failure frame on its wire and the Messages
-        // shape has no `error` stop reason: an `error` finish, armed or scripted,
-        // answers a 500 here. The completion routes cut an armed one the same
-        // way and pass a scripted one through as a 200 with its finish reason.
+    async fn response(self, model: &str, stream: bool) -> Response {
+        // An HTTP worker has no engine-failure frame on its wire and the Messages shape has no
+        // `error` stop reason, so an `error` finish answers a 500.
         if self.finish_reason == "error" {
             return injected_error(500);
         }
         if stream {
-            return Sse::new(in_flight.until_done(self.events(model))).into_response();
+            return Sse::new(self.events(model)).into_response();
         }
         let pauses =
             self.delay * u32::try_from(self.pieces.len().saturating_sub(1)).unwrap_or(u32::MAX);
@@ -851,8 +847,6 @@ impl MessageAnswer {
         })
     }
 
-    /// The Messages event stream of the answer, one `content_block_delta`
-    /// per piece with the pause before every piece but the first.
     fn events(self, model: &str) -> impl Stream<Item = Result<Event, Infallible>> {
         let prelude = [
             message_start_event(model, self.input_tokens),
@@ -883,9 +877,6 @@ impl MessageAnswer {
     }
 }
 
-/// The Messages stop reason of a finish reason: `length` is `max_tokens`, a
-/// tool call is `tool_use`, a matched stop is `stop_sequence`, and the end of
-/// an answer is `end_turn`, whatever else the engine wire called it.
 fn stop_reason(finish_reason: &str, stopped_on_sequence: bool) -> &'static str {
     if stopped_on_sequence {
         return "stop_sequence";
@@ -966,8 +957,6 @@ fn message_stop_event() -> Event {
         .data(json!({"type": "message_stop"}).to_string())
 }
 
-/// The engine simulator's answer as one Messages body: the output counted
-/// as it arrives (a cut armed after some output answers its status instead).
 async fn messages_realistic_body(
     mut rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     model: &str,
@@ -1009,10 +998,6 @@ async fn messages_realistic_body(
     Json(answer.json(model)).into_response()
 }
 
-/// The engine simulator's answer as the Messages event stream: one delta per
-/// generated token, the stop events after the engine's `Done`, and a cut
-/// armed after some output ending the stream with an error, as the chat
-/// stream does.
 fn messages_realistic_frames(
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     model: String,
@@ -1098,11 +1083,6 @@ fn messages_realistic_frames(
     )
 }
 
-// ── Canned responses ───────────────────────────────────────────────────────
-
-/// The canned answer in the route's own shape: a chat completion, a text
-/// completion, or the generate body (`text` and `meta_info`, as the engines
-/// answer it).
 fn canned_answer(route: Route, cfg: &Config) -> Value {
     let usage = json!({
         "prompt_tokens": 1,
@@ -1152,15 +1132,7 @@ fn canned_answer(route: Route, cfg: &Config) -> Value {
     }
 }
 
-/// The canned stream in the route's own shape: one frame per output token
-/// and the finish frame on the chat and text completion routes; one frame
-/// with the whole answer on the generate route, as the engines' last frame
-/// carries it. `[DONE]` ends each.
-fn canned_stream(
-    route: Route,
-    cfg: &Config,
-    in_flight: InFlight,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+fn canned_stream(route: Route, cfg: &Config) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
     match route {
         Route::Generate => {
@@ -1179,14 +1151,9 @@ fn canned_stream(
         }
     }
     events.push(Ok(Event::default().data("[DONE]")));
-    Sse::new(in_flight.until_done(stream::iter(events)))
+    Sse::new(stream::iter(events))
 }
 
-// ── Scripted responses ──────────────────────────────────────────────────────
-
-/// Whether the request asked for logprobs: chat's `logprobs: true`, a
-/// completion's `logprobs: <n>` (`0` included: the sampled token's logprob
-/// with no alternatives, as the engines read it).
 fn wants_logprobs(endpoint: Endpoint, request: &Value) -> bool {
     match (endpoint, request.get("logprobs")) {
         (Endpoint::Chat, Some(value)) => value.as_bool().unwrap_or(false),
@@ -1195,9 +1162,6 @@ fn wants_logprobs(endpoint: Endpoint, request: &Value) -> bool {
     }
 }
 
-/// How many top alternatives the request asked for per token: chat's
-/// `top_logprobs`, a completion's `logprobs: <n>` (the sampled token counts
-/// as one of them).
 fn wants_top(endpoint: Endpoint, request: &Value) -> usize {
     let key = match endpoint {
         Endpoint::Chat => "top_logprobs",
@@ -1209,8 +1173,6 @@ fn wants_top(endpoint: Endpoint, request: &Value) -> usize {
         .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
-/// The usage of a request's scripted answers: the prompt once, every
-/// choice's completion, as an engine reports a request that samples `n` times.
 fn scripted_usage(answers: &[Answer], prompt_len: usize) -> Value {
     let first = answers.first();
     let prompt_tokens = first.map_or(0, |answer| answer.prompt_tokens(prompt_len));
@@ -1223,18 +1185,14 @@ fn scripted_usage(answers: &[Answer], prompt_len: usize) -> Value {
     })
 }
 
-/// The logprobs of some text pieces in the endpoint's shape: chat's
-/// `content` entries, a completion's parallel `tokens` and `token_logprobs`,
-/// with the answer's `top` alternatives per piece where the request asked for
-/// them (chat's entry list, a completion's piece-to-logprob map).
 fn scripted_logprobs(
     endpoint: Endpoint,
     answer: &Answer,
     pieces: &[String],
     logprobs: &[f32],
-    top: usize,
+    top: &mut script::TopTable<String>,
 ) -> Value {
-    let mut alternatives = answer.top_pieces(pieces, logprobs, top).into_iter();
+    let mut alternatives = answer.top_pieces_in(top, pieces, logprobs).into_iter();
     match endpoint {
         Endpoint::Chat => json!({
             "content": pieces.iter().zip(logprobs).map(|(piece, logprob)| json!({
@@ -1264,12 +1222,6 @@ fn scripted_logprobs(
     }
 }
 
-/// The scripted answer in the endpoint's shape: one JSON body after the
-/// answer's pauses, or an SSE stream of one frame per cut of the text, the
-/// finish frame, the usage chunk when the request asked for it in its
-/// stream (a chunk of its own with no choices, as the engines send it) and
-/// `[DONE]`, with the pause before every frame but the first. The finish
-/// carries `matched_stop` when the answer names one.
 async fn scripted_response(
     endpoint: Endpoint,
     cfg: &Config,
@@ -1277,8 +1229,11 @@ async fn scripted_response(
     answers: Vec<Answer>,
     prompt_len: usize,
     stream: bool,
-    in_flight: InFlight,
 ) -> Response {
+    let stall = Answer::stall_of(&answers);
+    if !stall.is_zero() {
+        tokio::time::sleep(stall).await;
+    }
     let want_logprobs = wants_logprobs(endpoint, request);
     let top = if want_logprobs {
         wants_top(endpoint, request)
@@ -1293,17 +1248,16 @@ async fn scripted_response(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let usage = include_usage.then_some(usage);
-        return Sse::new(in_flight.until_done(scripted_frames(
+        return Sse::new(scripted_frames(
             endpoint,
             model,
             answers,
             want_logprobs,
             top,
             usage,
-        )))
+        ))
         .into_response();
     }
-    // The pauses the choices' frames would take one after the other, as one wait.
     let pauses: Duration = answers
         .iter()
         .map(|answer| {
@@ -1338,7 +1292,13 @@ async fn scripted_response(
                 (want_logprobs, &answer.output_text, &answer.logprobs)
             {
                 if pieces.len() == logprobs.len() {
-                    choice["logprobs"] = scripted_logprobs(endpoint, answer, pieces, logprobs, top);
+                    choice["logprobs"] = scripted_logprobs(
+                        endpoint,
+                        answer,
+                        pieces,
+                        logprobs,
+                        &mut script::TopTable::new(top),
+                    );
                 }
             }
             choice
@@ -1365,9 +1325,6 @@ async fn scripted_response(
     Json(body).into_response()
 }
 
-/// The frames of a scripted stream, choice by choice in order: each choice's
-/// text frames and its finish frame, then the usage chunk when asked for,
-/// then `[DONE]`.
 fn scripted_frames(
     endpoint: Endpoint,
     model: String,
@@ -1381,13 +1338,13 @@ fn scripted_frames(
         answer: Answer,
         frames: std::collections::VecDeque<script::Frame>,
         started: bool,
+        top: script::TopTable<String>,
     }
     struct Scripted {
         endpoint: Endpoint,
         model: String,
         choices: std::collections::VecDeque<Choice>,
         want_logprobs: bool,
-        top: usize,
         usage: Option<Value>,
         ended: bool,
     }
@@ -1399,6 +1356,7 @@ fn scripted_frames(
             frames: answer.text_frames().into(),
             answer,
             started: false,
+            top: script::TopTable::new(top),
         })
         .collect();
     let init = Scripted {
@@ -1406,7 +1364,6 @@ fn scripted_frames(
         model,
         choices,
         want_logprobs,
-        top,
         usage,
         ended: false,
     };
@@ -1419,8 +1376,6 @@ fn scripted_frames(
             .front()
             .is_some_and(|choice| choice.frames.is_empty())
         {
-            // Every frame of the choice went out: its finish frame, then the
-            // next choice from its first frame.
             let choice = st.choices.pop_front()?;
             let mut finish = match st.endpoint {
                 Endpoint::Chat => json!({
@@ -1437,9 +1392,6 @@ fn scripted_frames(
             return Some((Ok(Event::default().data(frame.to_string())), st));
         }
         let Some(choice) = st.choices.front_mut() else {
-            // Every choice finished. The usage rides in a chunk of its own
-            // after the finish frames, with no choices, as the engines send
-            // it; then the end.
             if let Some(usage) = st.usage.take() {
                 let mut chunk = scripted_chunk(st.endpoint, &st.model, Value::Null);
                 chunk["choices"] = json!([]);
@@ -1455,7 +1407,6 @@ fn scripted_frames(
         }
         let text = frame.text();
         let mut delta = match st.endpoint {
-            // The first delta of a choice names the role, as an engine's does.
             Endpoint::Chat if !choice.started => json!({
                 "index": choice.index,
                 "delta": {"role": "assistant", "content": text},
@@ -1477,7 +1428,7 @@ fn scripted_frames(
                 &choice.answer,
                 &frame.pieces,
                 &frame.logprobs,
-                st.top,
+                &mut choice.top,
             );
         }
         choice.started = true;
@@ -1486,7 +1437,6 @@ fn scripted_frames(
     })
 }
 
-/// One streamed frame of the endpoint's shape around `choice`.
 fn scripted_chunk(endpoint: Endpoint, model: &str, choice: Value) -> Value {
     match endpoint {
         Endpoint::Chat => json!({
@@ -1506,10 +1456,6 @@ fn scripted_chunk(endpoint: Endpoint, model: &str, choice: Value) -> Value {
     }
 }
 
-// ── Realistic responses ─────────────────────────────────────────────────────
-
-/// The fault hook's answer: the status (an error status; anything else
-/// becomes 500) with an OpenAI-shaped error body.
 fn injected_error(status: u16) -> Response {
     let code = StatusCode::from_u16(status)
         .ok()
@@ -1522,9 +1468,6 @@ fn injected_error(status: u16) -> Response {
         .into_response()
 }
 
-/// Non-streaming: drain the engine's events and assemble one completion JSON.
-/// With `cut`, the answer is that status instead once the engine has produced
-/// more than the given number of tokens (the fault hook's `after_tokens`).
 async fn realistic_completion(
     mut rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     model: String,
@@ -1591,22 +1534,6 @@ async fn realistic_completion(
     Json(body).into_response()
 }
 
-/// Streaming: map the engine's events to SSE chunks, ending with a finish frame
-/// and `[DONE]`. Frame shape follows `endpoint` (chat delta vs completion text).
-/// With `cut`, the body ends in an error instead (no finish frame, no `[DONE]`:
-/// the connection is cut) once the engine has produced more than the given
-/// number of tokens (the fault hook's `after_tokens`).
-fn realistic_sse(
-    rx: mpsc::UnboundedReceiver<engine::GenEvent>,
-    model: String,
-    endpoint: Endpoint,
-    cut: Option<(u32, u16, Arc<AtomicU64>)>,
-    in_flight: InFlight,
-) -> Sse<impl Stream<Item = Result<Event, io::Error>>> {
-    Sse::new(in_flight.until_done(realistic_frames(rx, model, endpoint, cut)))
-}
-
-/// The frames of [`realistic_sse`].
 fn realistic_frames(
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     model: String,
@@ -1675,7 +1602,6 @@ fn realistic_frames(
     )
 }
 
-/// One streamed token frame in the shape the requesting endpoint expects.
 fn token_chunk(endpoint: Endpoint, model: &str) -> Value {
     match endpoint {
         Endpoint::Chat => json!({
@@ -1693,7 +1619,6 @@ fn token_chunk(endpoint: Endpoint, model: &str) -> Value {
     }
 }
 
-/// The terminal frame (`finish_reason = stop`) for the requesting endpoint.
 fn final_chunk(endpoint: Endpoint, model: &str) -> Value {
     match endpoint {
         Endpoint::Chat => json!({
@@ -1711,12 +1636,6 @@ fn final_chunk(endpoint: Endpoint, model: &str) -> Value {
     }
 }
 
-// ── HTTP prompt helpers ──────────────────────────────────────────────────────
-
-/// Extract prompt text from a chat/completions/generate/messages body: the
-/// top-level `system` of a Messages request (a string, or text blocks) and
-/// the messages' content (a string, or the `text` of its parts), else the
-/// prompt (a string, or an array of them), joined by spaces.
 fn extract_prompt_text(v: &Value) -> String {
     if let Some(messages) = v.get("messages").and_then(Value::as_array) {
         let system = v.get("system").map(texts_of).unwrap_or_default();
@@ -1742,41 +1661,84 @@ fn extract_prompt_text(v: &Value) -> String {
     String::new()
 }
 
-/// The texts of a content value: the string itself, or the `text` fields of
-/// an array's parts (`{"type": "text", "text": ...}`) and its plain strings.
 fn texts_of(value: &Value) -> Vec<&str> {
-    match value {
-        Value::String(s) => vec![s.as_str()],
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| {
-                part.as_str()
-                    .or_else(|| part.get("text").and_then(Value::as_str))
-            })
-            .collect(),
-        _ => Vec::new(),
+    parts_of(value).iter().filter_map(text_of_part).collect()
+}
+
+fn parts_of(content: &Value) -> &[Value] {
+    match content {
+        Value::Array(parts) => parts,
+        Value::String(_) => std::slice::from_ref(content),
+        _ => &[],
     }
 }
 
-/// Approximate a prompt's token ids from its text: one id per whitespace word,
-/// each a stable hash of the word. Identical leading words yield identical
-/// leading ids, so shared prefixes still produce cache hits. These are also
-/// the ids an HTTP worker's script key is computed over
-/// ([`crate::script::script_key`]).
+fn text_of_part(part: &Value) -> Option<&str> {
+    part.as_str()
+        .or_else(|| part.get("text").and_then(Value::as_str))
+}
+
+fn prompt_token_ids(v: &Value, text: &str, per_item: u32) -> Vec<u32> {
+    let messages = match v.get("messages").and_then(Value::as_array) {
+        Some(messages) if per_item > 0 => messages,
+        _ => return synth_token_ids(text),
+    };
+    let system = v.get("system").map(parts_of).unwrap_or_default();
+    let contents = messages
+        .iter()
+        .filter_map(|m| m.get("content"))
+        .flat_map(parts_of);
+    let mut ids = Vec::new();
+    for part in system.iter().chain(contents) {
+        if let Some(words) = text_of_part(part) {
+            ids.extend(words.split_whitespace().map(hash_word));
+        }
+        if is_media_part(part) {
+            let seed = hash_strings(part, FNV_OFFSET);
+            ids.extend((0..per_item).map(|i| fnv1a(seed, &i.to_le_bytes()) % 30_000));
+        }
+    }
+    ids
+}
+
+fn is_media_part(part: &Value) -> bool {
+    matches!(
+        part.get("type").and_then(Value::as_str),
+        Some("image_url" | "audio_url" | "input_audio" | "video_url" | "image")
+    )
+}
+
+fn hash_strings(value: &Value, h: u32) -> u32 {
+    match value {
+        Value::String(s) => fnv1a(h, s.as_bytes()),
+        Value::Array(items) => items.iter().fold(h, |h, item| hash_strings(item, h)),
+        Value::Object(map) => {
+            let mut members: Vec<_> = map.iter().collect();
+            members.sort_unstable_by_key(|&(key, _)| key);
+            members
+                .into_iter()
+                .fold(h, |h, (_, item)| hash_strings(item, h))
+        }
+        _ => h,
+    }
+}
+
 pub fn synth_token_ids(text: &str) -> Vec<u32> {
     text.split_whitespace().map(hash_word).collect()
 }
 
 fn hash_word(w: &str) -> u32 {
-    let mut h: u32 = 2_166_136_261;
-    for b in w.bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(16_777_619);
-    }
-    h % 30_000
+    fnv1a(FNV_OFFSET, w.as_bytes()) % 30_000
 }
 
-/// The choices a request samples: its `n`, one when absent or zero.
+const FNV_OFFSET: u32 = 2_166_136_261;
+
+fn fnv1a(h: u32, bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(h, |h, b| (h ^ u32::from(*b)).wrapping_mul(16_777_619))
+}
+
 fn extract_n(v: &Value) -> usize {
     v.get("n")
         .and_then(Value::as_u64)
@@ -1785,8 +1747,6 @@ fn extract_n(v: &Value) -> usize {
 }
 
 fn extract_max_tokens(v: &Value) -> Option<u32> {
-    // The chat API's current name first, then the one it deprecates and the
-    // engines' native one.
     for key in ["max_completion_tokens", "max_tokens", "max_new_tokens"] {
         if let Some(n) = v.get(key).and_then(Value::as_u64) {
             return Some(n as u32);
@@ -1801,10 +1761,22 @@ fn next_request_id() -> String {
 }
 
 #[cfg(test)]
+mod request_tests;
+
+#[cfg(test)]
 mod tests {
     use futures::StreamExt;
+    use tokio::sync::oneshot;
 
     use super::*;
+
+    async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
+        super::handle(route, state, HeaderMap::new(), body).await
+    }
+
+    async fn handle_messages(state: Arc<AppState>, body: Bytes) -> Response {
+        messages(State(state), HeaderMap::new(), body).await
+    }
 
     #[test]
     fn the_prompt_text_is_read_from_string_content_text_parts_and_prompt_arrays() {
@@ -1824,7 +1796,6 @@ mod tests {
             ]})),
             "be brief say apricot"
         );
-        // A Messages request carries its system prompt as a top-level field.
         assert_eq!(
             extract_prompt_text(
                 &json!({"system": "be brief", "messages": [{"role": "user", "content": "say apricot"}]})
@@ -1847,6 +1818,72 @@ mod tests {
             "say apricot"
         );
         assert_eq!(extract_prompt_text(&json!({"prompt": [1, 2, 3]})), "");
+    }
+
+    #[tokio::test]
+    async fn a_worker_states_its_named_values_on_the_loads_list() {
+        use smg_grpc_client::common_proto::NamedValue;
+        let value = |name: &str, unit: &str, value: f64, age_ms| NamedValue {
+            name: name.to_string(),
+            unit: unit.to_string(),
+            value,
+            age_ms,
+        };
+        let cfg = Arc::new(Config {
+            worker_load_values: [(
+                "http:65201".to_string(),
+                vec![
+                    value("queue_age", "ms", 6.5, Some(37)),
+                    value("read_rate", "items/s", 0.125, None),
+                ],
+            )]
+            .into(),
+            ..Config::default()
+        });
+        let entry = |name: &'static str| {
+            let state = Arc::new(AppState::new(Arc::clone(&cfg), name, None));
+            async move {
+                let body = loads(State(state)).await.into_body();
+                let bytes = axum::body::to_bytes(body, usize::MAX)
+                    .await
+                    .expect("a body");
+                let answer: Value = serde_json::from_slice(&bytes).expect("json");
+                answer["loads"][0].clone()
+            }
+        };
+        assert_eq!(
+            entry("http:65201").await["values"],
+            json!([
+                { "name": "queue_age", "unit": "ms", "value": 6.5, "age_ms": 37 },
+                { "name": "read_rate", "unit": "items/s", "value": 0.125 },
+            ])
+        );
+        assert!(entry("http:65202").await.get("values").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_load_fail_answers_the_loads_list_with_its_status() {
+        let engine = Engine::spawn(engine::EngineParams::default());
+        let mut state = AppState::new(Arc::default(), "http:65203", None);
+        state.engine = Some(engine.clone());
+        let state = Arc::new(state);
+        let poll = || async {
+            let answer = loads(State(Arc::clone(&state))).await;
+            let status = answer.status();
+            let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                .await
+                .expect("a body");
+            let body: Value = serde_json::from_slice(&bytes).expect("json");
+            (status, body)
+        };
+        engine.fault_load_fail(501);
+        let (status, body) = poll().await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body["error"]["type"], "fault");
+        engine.fault_load_fail(0);
+        let (status, body) = poll().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["loads"][0]["dp_rank"], 0);
     }
 
     fn token() -> engine::GenEvent {
@@ -1879,20 +1916,9 @@ mod tests {
         );
     }
 
-    /// The admin fan-out's three routes on a canned worker, through their
-    /// handlers: the flush is a 200, a profiling run ends with one trace file
-    /// in the requested directory, a second start and a stop with no run are
-    /// 409s, a body that is not the options is a 400.
     #[tokio::test]
     async fn the_admin_fan_out_routes_answer_on_a_canned_worker() {
-        let state = Arc::new(AppState {
-            cfg: Arc::new(Config::default()),
-            name: "http:test".to_string(),
-            engine: None,
-            in_flight: WorkerInFlight::default(),
-            ops: AdminOps::register("http:test"),
-            bootstrap_port: None,
-        });
+        let state = Arc::new(AppState::new(Arc::default(), "http:test", None));
         let start =
             |body: &str| start_profile(State(Arc::clone(&state)), Bytes::from(body.to_string()));
         let stop = || stop_profile(State(Arc::clone(&state)));
@@ -2019,28 +2045,16 @@ mod tests {
         assert_eq!(injected_error(429).status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
-    /// A canned worker of `role` for the handler-level tests: no engine, a
-    /// name of its own in the script store, the bootstrap port it would have
-    /// bound.
     fn state_of(role: Option<Role>, bootstrap_port: Option<u16>, name: &str) -> Arc<AppState> {
         script::register(name);
-        Arc::new(AppState {
-            cfg: Arc::new(Config {
-                role,
-                output_tokens: 2,
-                ..Config::default()
-            }),
-            name: name.to_string(),
-            engine: None,
-            in_flight: WorkerInFlight::default(),
-            ops: AdminOps::register(name),
-            bootstrap_port,
-        })
+        let cfg = Config {
+            role,
+            output_tokens: 2,
+            ..Config::default()
+        };
+        Arc::new(AppState::new(Arc::new(cfg), name, bootstrap_port))
     }
 
-    /// A chat request as the gateway's disaggregated dispatch sends it to
-    /// both sides: the prompt, and the rendezvous it injected (the room and
-    /// the prefill side's port).
     fn disaggregated_chat(room: Option<u64>, port: Option<Value>, stream: bool) -> Bytes {
         let mut body = json!({
             "messages": [{"role": "user", "content": "say apricot now"}],
@@ -2067,10 +2081,163 @@ mod tests {
         serde_json::from_str(&text_of(response).await).expect("json")
     }
 
-    /// The Messages stop reason follows the finish reason: a realistic answer
-    /// that hit its token limit says `max_tokens` in the body and in the
-    /// `message_delta`, a scripted text stop is the `stop_sequence`, and a
-    /// scripted token-id stop is no sequence at all.
+    #[tokio::test]
+    async fn the_health_generate_check_answers_as_health_does() {
+        crate::tls::install_crypto_provider();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's client; the process TLS crypto provider is installed first"
+        )]
+        let http = reqwest::Client::new();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the worker listener");
+        let port = listener.local_addr().expect("address").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the server task is joined at the end of the case"
+        )]
+        let server = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        for path in ["/health", "/health_generate"] {
+            let response = http
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .send()
+                .await
+                .expect("the worker answers");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.text().await.expect("a body"), "OK", "{path}");
+        }
+        stop.send(()).expect("the server waits on its shutdown");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server stops at its shutdown")
+            .expect("the server task");
+    }
+
+    #[tokio::test]
+    async fn a_generate_route_takes_a_body_past_two_mebibytes_where_media_count() {
+        crate::tls::install_crypto_provider();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's client; the process TLS crypto provider is installed first"
+        )]
+        let http = reqwest::Client::new();
+        let image = format!("data:image/png;base64,{}", "A".repeat(3 << 20));
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "describe it"},
+            {"type": "image_url", "image_url": {"url": image}},
+        ]}]});
+        for (media_tokens_per_item, want) in
+            [(1, StatusCode::OK), (0, StatusCode::PAYLOAD_TOO_LARGE)]
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the worker listener");
+            let port = listener.local_addr().expect("address").port();
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the server task is joined at the end of the round"
+            )]
+            let server = tokio::spawn(serve_with_listener_until(
+                Arc::new(Config {
+                    media_tokens_per_item,
+                    ..Config::default()
+                }),
+                listener,
+                async {
+                    let _ = stopped.await;
+                },
+            ));
+            let status = http
+                .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                .json(&body)
+                .send()
+                .await
+                .expect("the worker answers")
+                .status();
+            assert_eq!(
+                status, want,
+                "media_tokens_per_item {media_tokens_per_item}"
+            );
+            stop.send(()).expect("the server waits on its shutdown");
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("the server stops at its shutdown")
+                .expect("the server task");
+        }
+    }
+
+    #[tokio::test]
+    async fn media_parts_add_their_tokens_to_the_prompt() {
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "compare them"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/b.png"}},
+        ]}]});
+        for (per_item, name, prompt_tokens) in [
+            (0, "http:media-none-test", 2),
+            (5, "http:media-five-test", 12),
+        ] {
+            script::register(name);
+            let cfg = Config {
+                media_tokens_per_item: per_item,
+                ..Config::default()
+            };
+            let state = Arc::new(AppState::new(Arc::new(cfg), name, None));
+            let scripted = Answer::parse(&json!({"output_text": "same"})).expect("an answer");
+            script::enqueue(name, vec![scripted]).expect("a known worker");
+            let answer =
+                json_of(handle(Route::Chat, state, Bytes::from(body.to_string())).await).await;
+            assert_eq!(
+                answer["usage"]["prompt_tokens"].as_u64(),
+                Some(prompt_tokens),
+                "two words and two images at {per_item} tokens each: {answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn media_ids_stand_where_their_part_stands() {
+        let chat = |url: &str| {
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url}},
+                {"type": "text", "text": "what is in the picture"},
+            ]}]})
+        };
+        let ids = |body: &Value| prompt_token_ids(body, &extract_prompt_text(body), 2);
+        let a = ids(&chat("https://example.com/a.png"));
+        let b = ids(&chat("https://example.com/b.png"));
+        let words = synth_token_ids("what is in the picture");
+        assert_eq!(a.len(), 7, "five words and an image of two ids: {a:?}");
+        assert_ne!(a[..2], b[..2], "the image leads: {a:?} against {b:?}");
+        assert_eq!(a[2..], words[..], "the words follow the image: {a:?}");
+        assert_eq!(b[2..], words[..], "the words follow the image: {b:?}");
+    }
+
+    #[test]
+    fn media_ids_do_not_follow_the_order_of_the_members_of_a_part() {
+        let ids = |part: Value| {
+            let body = json!({"messages": [{"role": "user", "content": [
+                part,
+                {"type": "text", "text": "what is in the picture"},
+            ]}]});
+            prompt_token_ids(&body, &extract_prompt_text(&body), 2)
+        };
+        let url = "https://example.com/a.png";
+        let written = ids(json!({"type": "image_url", "image_url": {"url": url, "detail": "low"}}));
+        let reordered =
+            ids(json!({"image_url": {"detail": "low", "url": url}, "type": "image_url"}));
+        assert_eq!(written, reordered);
+    }
+
     #[tokio::test]
     async fn the_messages_stop_reason_follows_the_finish_reason() {
         let limit = || {
@@ -2099,7 +2266,6 @@ mod tests {
             .map(|data| serde_json::from_str(data).expect("delta json"))
             .expect("a message_delta frame");
         assert_eq!(delta["delta"]["stop_reason"], "max_tokens", "{frames}");
-        // Scripted: a text stop is the stop sequence, a token id is none.
         let state = state_of(None, None, "http:messages-stops");
         let request = || {
             Bytes::from(
@@ -2130,8 +2296,6 @@ mod tests {
         let token_stop = json_of(handle_messages(Arc::clone(&state), request()).await).await;
         assert_eq!(token_stop["stop_reason"], "end_turn", "{token_stop}");
         assert!(token_stop["stop_sequence"].is_null(), "{token_stop}");
-        // An error finish, armed or scripted, answers a 500: the shape has no
-        // error stop reason and the wire has no failure frame.
         script::enqueue(
             "http:messages-stops",
             vec![
@@ -2144,8 +2308,6 @@ mod tests {
         assert_eq!(failed.status(), 500);
     }
 
-    /// The prompt side's completion in both shapes and as a stream, with
-    /// the scripted answer left where the decode side takes it.
     #[tokio::test]
     async fn a_prefill_worker_answers_the_prompt_side_alone_and_leaves_the_script_to_decode() {
         let state = state_of(Some(Role::Prefill), Some(8998), "http:prefill-test");
@@ -2210,9 +2372,6 @@ mod tests {
         );
     }
 
-    /// The Messages route's answers in the Messages shape: one message, or the
-    /// event stream between `message_start` and `message_stop` with no `[DONE]`,
-    /// for the canned, scripted and prompt-side answers.
     #[tokio::test]
     async fn the_messages_route_answers_in_the_messages_shape() {
         let state = state_of(None, None, "http:messages-test");
@@ -2234,7 +2393,6 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         };
-        // Canned: one message with the mock text, one delta per output token.
         let canned = json_of(handle_messages(Arc::clone(&state), request(false)).await).await;
         assert_eq!(canned["type"], "message", "{canned}");
         assert_eq!(canned["content"][0]["text"], "mock");
@@ -2256,8 +2414,6 @@ mod tests {
             "{frames}"
         );
         assert!(!frames.contains("[DONE]"), "{frames}");
-        // Scripted: the answer's text in the body and as the deltas, its finish
-        // reason as the stop reason, its usage.
         let parse = || {
             Answer::parse(&json!({"output_text": "apricot", "finish_reason": "length"}))
                 .expect("an answer")
@@ -2294,7 +2450,6 @@ mod tests {
                 && frames.contains("apricot"),
             "{frames}"
         );
-        // The prompt side answers the message with no content and no delta.
         let prefill = state_of(
             Some(Role::Prefill),
             Some(8998),
@@ -2332,10 +2487,6 @@ mod tests {
         );
     }
 
-    /// The canned answers in each route's own shape: a chat completion, a
-    /// text completion (`choices[].text`, no logprobs, a `cmpl-` id) and the
-    /// generate body (`text`, `meta_info`); as a stream, the route's frames
-    /// and `[DONE]`.
     #[tokio::test]
     async fn the_canned_answers_take_the_shape_of_their_route() {
         let state = state_of(None, None, "http:canned-shape-test");
@@ -2390,8 +2541,6 @@ mod tests {
         );
     }
 
-    /// Either side of a disaggregated pair refuses a request that carries no
-    /// rendezvous; a regular worker reads none.
     #[tokio::test]
     async fn a_disaggregated_worker_refuses_a_request_without_its_bootstrap_room() {
         for role in [Role::Prefill, Role::Decode] {
@@ -2432,10 +2581,6 @@ mod tests {
         );
     }
 
-    /// A prefill worker that bound its port takes requests naming that port
-    /// alone (one, or one per prompt of a batch). A missing or null port is
-    /// the engines' default, 8998: the worker on that port takes it, one on
-    /// another refuses it. One that bound none is told nothing to check.
     #[tokio::test]
     async fn a_prefill_worker_takes_the_bootstrap_port_it_bound_alone() {
         let bound = state_of(Some(Role::Prefill), Some(8998), "http:port-test");
@@ -2495,8 +2640,6 @@ mod tests {
         );
     }
 
-    /// The server info names the role and, on the prefill side, the
-    /// bootstrap port; a regular worker reports neither.
     #[tokio::test]
     async fn the_server_info_reports_the_role_and_the_bootstrap_port() {
         let regular =
@@ -2529,5 +2672,48 @@ mod tests {
             decode.get("disaggregation_bootstrap_port").is_none(),
             "{decode}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_model_info_answers_under_both_spellings() {
+        crate::tls::install_crypto_provider();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's client; the process TLS crypto provider is installed first"
+        )]
+        let http = reqwest::Client::new();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the worker listener");
+        let port = listener.local_addr().expect("address").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the server task is joined at the end of the case"
+        )]
+        let server = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        for path in ["/model_info", "/get_model_info"] {
+            let response = http
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .send()
+                .await
+                .expect("the worker answers");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = response.text().await.expect("a body");
+            let info: Value = serde_json::from_str(&body).expect("a JSON body");
+            assert_eq!(info["model_path"], Config::default().model_id, "{path}");
+            assert_eq!(info["is_generation"], true, "{path}");
+        }
+        stop.send(()).expect("the server waits on its shutdown");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server stops at its shutdown")
+            .expect("the server task");
     }
 }

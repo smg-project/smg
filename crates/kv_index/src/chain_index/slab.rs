@@ -1,39 +1,25 @@
-//! Run headers and the slab that holds them: the seqlock window a reader snapshots, the
-//! per-run metadata under its lock, the coverage words of whole holders, and the free list of
-//! dead ids with their generations.
-
 use super::*;
 
-/// Writer-side bookkeeping of a run, under its lock.
 #[derive(Default)]
 pub(super) struct RunMeta {
-    /// Unlinked from the tree; its id may be reused (with the next generation).
     pub(super) dead: bool,
 }
 
-/// A reader's consistent view of a run's window.
 #[derive(Clone, Copy)]
 pub(super) struct Window {
-    /// Data start of the hash array, or `NONE`.
     pub(super) block: u32,
-    /// Offset of the run's first hash within the array.
     pub(super) base: u32,
-    /// Data start of the engine-hash array, or `NONE`.
     pub(super) engine: u32,
     pub(super) len: u32,
-    /// Child table, or `NONE`.
     pub(super) children: u32,
-    /// Partial-holder table, or `NONE`.
     pub(super) partials: u32,
-    /// Forwarding records of the splits this run has undergone, or `NONE`: a block that sat at
-    /// `offset >= at` before a split lives in that split's suffix at `offset - at` (and may have
-    /// been forwarded again from there); a `GONE` suffix means nobody holds it any more. Split
-    /// points decrease along the records: a run never grows after a split.
+    /// A block at `offset >= at` before a split lives in that split's suffix at `offset - at`; a
+    /// `GONE` suffix means nobody holds it. Split points decrease along the records: a run with
+    /// records never grows.
     pub(super) forwards: u32,
 }
 
 pub(super) struct Run {
-    /// Absolute position of the run's first block.
     pub(super) start: AtomicU32,
     /// Run id of the parent (the root's parent is itself).
     pub(super) parent: AtomicU32,
@@ -41,20 +27,19 @@ pub(super) struct Run {
     pub(super) version: AtomicU64,
     pub(super) block: AtomicU32,
     pub(super) base: AtomicU32,
-    /// Data start of the engine-hash array, parallel to `block` (same base, same length, shared
-    /// and released with it), or `NONE`. One engine hash per distinct block, the first holder's.
     pub(super) engine: AtomicU32,
     pub(super) len: AtomicU32,
     pub(super) children: AtomicU32,
-    /// Workers holding only a prefix of the run, with how much: `(worker, cutoff)` entries in the
-    /// arena. A worker is either in the coverage bitset (whole run) or here, never both.
+    /// A worker is either in the coverage bitset (whole run) or here, never both.
     pub(super) partials: AtomicU32,
     pub(super) forwards: AtomicU32,
-    /// Lock-free child inserts in progress on this run; a writer that replaces the child table
-    /// or hands it to a suffix waits for this to drain inside its version step.
-    pub(super) inflight: AtomicU32,
+    /// A writer that replaces the child table or hands it to a suffix waits for this to drain
+    /// inside its version step.
+    pub(super) inflight: AtomicU16,
     pub(super) meta: Mutex<RunMeta>,
 }
+
+const _: () = assert!(MAX_WORDS * 64 <= u16::MAX as usize);
 
 impl Run {
     pub(super) fn blank() -> Self {
@@ -69,7 +54,7 @@ impl Run {
             children: AtomicU32::new(NONE),
             partials: AtomicU32::new(NONE),
             forwards: AtomicU32::new(NONE),
-            inflight: AtomicU32::new(0),
+            inflight: AtomicU16::new(0),
             meta: Mutex::new(RunMeta::default()),
         }
     }
@@ -89,9 +74,8 @@ impl Run {
         (self.version.load(Ordering::Relaxed) >> 32) as u32
     }
 
-    /// The window as a reader sees it, with the version to confirm afterwards. An in-place
-    /// append only grows `len`, published with a release store after its hashes, and needs no
-    /// version; everything else that changes the window goes through `begin_update`.
+    /// An in-place append only grows `len`, published by release after its hashes, and needs no
+    /// version; every other window change goes through `begin_update`.
     #[inline]
     pub(super) fn snapshot(&self) -> (Window, u64) {
         loop {
@@ -116,7 +100,6 @@ impl Run {
         }
     }
 
-    /// Whether everything read since the snapshot belongs to it.
     #[inline]
     pub(super) fn confirm(&self, version: u64) -> bool {
         fence(Ordering::Acquire);
@@ -127,14 +110,12 @@ impl Run {
         // SeqCst against the inserters' `inflight` increment: either they see the odd version and
         // back off, or the writer sees their count and waits (see `wait_inflight`).
         self.version.fetch_add(1, Ordering::SeqCst);
-        // A release fence ahead of every store of the step: a reader that reads one of them
-        // and then passes its acquire fence reads this step in its check of the version, and
-        // tries again. The increment alone orders nothing for that reader.
+        // A release fence ahead of every store of the step, so a reader that sees one of them fails
+        // its version check; the increment alone orders nothing for that reader.
         fence(Ordering::Release);
     }
 
-    /// Wait for lock-free child inserts to finish; called inside a version step, so no new one
-    /// starts meanwhile.
+    /// Called inside a version step, so no new insert starts meanwhile.
     pub(super) fn wait_inflight(&self) {
         while self.inflight.load(Ordering::SeqCst) != 0 {
             std::hint::spin_loop();
@@ -145,10 +126,8 @@ impl Run {
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    /// Start a new life of this header: next generation, fields reset.
     pub(super) fn reincarnate(&self, start: usize, parent: u32, window: Window) {
         self.version.fetch_add((1 << 32) | 1, Ordering::Acquire);
-        // As where a step begins: ahead of the stores of the new life.
         fence(Ordering::Release);
         self.start.store(start as u32, Ordering::Relaxed);
         self.parent.store(parent, Ordering::Relaxed);
@@ -164,37 +143,127 @@ impl Run {
 }
 
 pub(super) struct RunChunk {
-    pub(super) runs: Box<[Run]>,
-    /// `words` coverage words per run, run-major.
-    pub(super) coverage: Box<[AtomicU64]>,
+    pub(super) runs: Box<[Run; RUN_CHUNK]>,
+    base: Box<[AtomicU64]>,
+    side: Box<OnceLock<Box<[AtomicU64]>>>,
 }
 
-/// Run storage: a directory of fixed-size chunks created on first use, with a free list of dead
-/// ids.
+#[derive(Clone, Copy)]
+pub(super) struct Coverage<'a> {
+    chunk: &'a RunChunk,
+    slot: usize,
+    words: usize,
+}
+
+impl<'a> Coverage<'a> {
+    #[inline]
+    pub(super) fn words(self) -> usize {
+        self.words
+    }
+
+    #[inline]
+    pub(super) fn word(self, index: usize) -> u64 {
+        self.cell(index)
+            .map_or(0, |word| word.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn cell(self, index: usize) -> Option<&'a AtomicU64> {
+        debug_assert!(index < self.words);
+        let base = self.chunk.base.len() >> RUN_CHUNK_BITS;
+        if index < base {
+            return Some(&self.chunk.base[self.slot * base + index]);
+        }
+        let rest = self.words - base;
+        self.chunk
+            .side
+            .get()
+            .map(|words| &words[self.slot * rest + (index - base)])
+    }
+
+    #[inline]
+    fn cell_or_make(self, index: usize) -> &'a AtomicU64 {
+        debug_assert!(index < self.words);
+        let base = self.chunk.base.len() >> RUN_CHUNK_BITS;
+        if index < base {
+            return &self.chunk.base[self.slot * base + index];
+        }
+        let rest = self.words - base;
+        let words = self
+            .chunk
+            .side
+            .get_or_init(|| zeroed_words(RUN_CHUNK * rest));
+        &words[self.slot * rest + (index - base)]
+    }
+
+    pub(super) fn to_words(self) -> Vec<u64> {
+        (0..self.words()).map(|index| self.word(index)).collect()
+    }
+
+    /// Store into `to`, a run not yet in the tree.
+    pub(super) fn copy_into(self, to: Coverage<'_>, words: usize) {
+        for index in 0..words {
+            let value = self.word(index);
+            if value != 0 {
+                to.cell_or_make(index).store(value, Ordering::Relaxed);
+            } else if let Some(word) = to.cell(index) {
+                word.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn zeroed_words(len: usize) -> Box<[AtomicU64]> {
+    (0..len).map(|_| AtomicU64::new(0)).collect()
+}
+
+const DIR_BLOCK: usize = 1 << 10;
+const _: () = assert!(RUN_DIR.is_multiple_of(DIR_BLOCK));
+
+type DirBlock = Box<[OnceLock<RunChunk>]>;
+
 pub(super) struct RunSlab {
-    pub(super) dir: Box<[OnceLock<RunChunk>]>,
+    pub(super) first: DirBlock,
+    pub(super) dir: Box<[OnceLock<DirBlock>]>,
     pub(super) next: AtomicU32,
     pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
+    pub(super) live_words: AtomicUsize,
 }
 
 impl RunSlab {
     pub(super) fn new(words: usize) -> Self {
         Self {
-            dir: (0..RUN_DIR).map(|_| OnceLock::new()).collect(),
+            first: (0..DIR_BLOCK).map(|_| OnceLock::new()).collect(),
+            dir: (0..RUN_DIR / DIR_BLOCK).map(|_| OnceLock::new()).collect(),
             next: AtomicU32::new(0),
             free: SegQueue::new(),
             words,
+            live_words: AtomicUsize::new(0),
         }
     }
 
     #[inline]
     pub(super) fn chunk(&self, index: usize) -> &RunChunk {
-        self.dir[index].get_or_init(|| RunChunk {
-            runs: (0..RUN_CHUNK).map(|_| Run::blank()).collect(),
-            coverage: (0..RUN_CHUNK * self.words)
-                .map(|_| AtomicU64::new(0))
-                .collect(),
+        let slot = match self.first.get(index) {
+            Some(slot) => slot,
+            None => {
+                let block = self.dir[index / DIR_BLOCK]
+                    .get_or_init(|| (0..DIR_BLOCK).map(|_| OnceLock::new()).collect());
+                &block[index % DIR_BLOCK]
+            }
+        };
+        slot.get_or_init(|| {
+            let base = if self.live_words.load(Ordering::Acquire) <= 1 {
+                1
+            } else {
+                self.words
+            };
+            RunChunk {
+                runs: Box::new(std::array::from_fn(|_| Run::blank())),
+                base: zeroed_words(RUN_CHUNK * base),
+                side: Box::new(OnceLock::new()),
+            }
         })
     }
 
@@ -205,29 +274,43 @@ impl RunSlab {
     }
 
     #[inline]
-    pub(super) fn coverage(&self, id: u32) -> &[AtomicU64] {
+    pub(super) fn coverage(&self, id: u32) -> Coverage<'_> {
         let id = id as usize;
-        let chunk = self.chunk(id >> RUN_CHUNK_BITS);
-        let first = (id & (RUN_CHUNK - 1)) * self.words;
-        &chunk.coverage[first..first + self.words]
+        Coverage {
+            chunk: self.chunk(id >> RUN_CHUNK_BITS),
+            slot: id & (RUN_CHUNK - 1),
+            words: self.words,
+        }
     }
 
-    /// A run that is not yet reachable from the tree: a dead header given its next life, or a
-    /// fresh one.
-    pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> u32 {
+    #[inline]
+    pub(super) fn run_and_coverage(&self, id: u32) -> (&Run, Coverage<'_>) {
+        let id = id as usize;
+        let chunk = self.chunk(id >> RUN_CHUNK_BITS);
+        let slot = id & (RUN_CHUNK - 1);
+        let coverage = Coverage {
+            chunk,
+            slot,
+            words: self.words,
+        };
+        (&chunk.runs[slot], coverage)
+    }
+
+    pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
         if let Some(id) = self.free.pop() {
             let run = self.run(id);
             let mut meta = run.meta.lock();
-            debug_assert!(meta.dead && coverage_is_empty(self.coverage(id)));
+            debug_assert!(meta.dead && coverage_is_empty(self.coverage(id), self.words));
             meta.dead = false;
             run.reincarnate(start, parent, window);
-            return id;
+            return Some(id);
         }
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        assert!(
-            (id as usize) < RUN_DIR * RUN_CHUNK,
-            "chain index slab exhausted: more than 2^26 runs"
-        );
+        let id = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                ((id as usize) < RUN_DIR * RUN_CHUNK).then_some(id + 1)
+            })
+            .ok()?;
         let run = self.run(id);
         run.start.store(start as u32, Ordering::Relaxed);
         run.parent.store(parent, Ordering::Relaxed);
@@ -238,68 +321,74 @@ impl RunSlab {
         run.children.store(window.children, Ordering::Relaxed);
         run.partials.store(window.partials, Ordering::Relaxed);
         run.forwards.store(window.forwards, Ordering::Relaxed);
-        id
+        Some(id)
     }
 
     pub(super) fn allocated(&self) -> usize {
         self.next.load(Ordering::Relaxed) as usize
     }
 
-    /// Bytes of chunks taken from the process allocator: headers and coverage words of every
-    /// slot, used or not.
     pub(super) fn chunk_bytes(&self) -> usize {
-        let chunks = self
-            .dir
+        self.first
             .iter()
-            .filter(|chunk| chunk.get().is_some())
-            .count();
-        chunks * RUN_CHUNK * (size_of::<Run>() + self.words * size_of::<AtomicU64>())
+            .chain(
+                self.dir
+                    .iter()
+                    .filter_map(OnceLock::get)
+                    .flat_map(|block| block.iter()),
+            )
+            .filter_map(OnceLock::get)
+            .map(|chunk| {
+                let words = chunk.base.len() + chunk.side.get().map_or(0, |words| words.len());
+                RUN_CHUNK * size_of::<Run>()
+                    + words * size_of::<AtomicU64>()
+                    + size_of::<OnceLock<Box<[AtomicU64]>>>()
+            })
+            .sum()
     }
 }
 
 #[inline]
-pub(super) fn has(coverage: &[AtomicU64], worker: u32) -> bool {
-    coverage[(worker / 64) as usize].load(Ordering::Relaxed) & (1u64 << (worker % 64)) != 0
+pub(super) fn has(coverage: Coverage<'_>, worker: u32) -> bool {
+    coverage.word((worker / 64) as usize) & (1u64 << (worker % 64)) != 0
 }
 
-/// By release, as [`clear`]: a later holder writes a word of a run it did not make, and a
-/// reader may still hold the run from the life before. One that reads the word and then
-/// passes its acquire fence reads, in its check of the version, the step that ended that
-/// life.
-pub(super) fn set(coverage: &[AtomicU64], worker: u32) {
-    coverage[(worker / 64) as usize].fetch_or(1u64 << (worker % 64), Ordering::Release);
-}
-
-pub(super) fn clear(coverage: &[AtomicU64], worker: u32) {
-    coverage[(worker / 64) as usize].fetch_and(!(1u64 << (worker % 64)), Ordering::Release);
-}
-
-pub(super) fn coverage_is_empty(coverage: &[AtomicU64]) -> bool {
+/// By release: a later holder writes a word of a run it did not make, and a reader still holding
+/// the run from the life before then sees the ending step in its version check.
+pub(super) fn set(coverage: Coverage<'_>, worker: u32) {
     coverage
-        .iter()
-        .all(|word| word.load(Ordering::Relaxed) == 0)
+        .cell_or_make((worker / 64) as usize)
+        .fetch_or(1u64 << (worker % 64), Ordering::Release);
 }
 
-/// Exactly `worker` and nobody else.
-pub(super) fn covered_only_by(coverage: &[AtomicU64], worker: u32) -> bool {
+pub(super) fn clear(coverage: Coverage<'_>, worker: u32) {
+    if let Some(word) = coverage.cell((worker / 64) as usize) {
+        word.fetch_and(!(1u64 << (worker % 64)), Ordering::Release);
+    }
+}
+
+pub(super) fn coverage_is_empty(coverage: Coverage<'_>, words: usize) -> bool {
+    (0..words).all(|index| coverage.word(index) == 0)
+}
+
+pub(super) fn covered_only_by(coverage: Coverage<'_>, worker: u32, words: usize) -> bool {
     let word = (worker / 64) as usize;
     let bit = 1u64 << (worker % 64);
-    coverage.iter().enumerate().all(|(index, slot)| {
-        let value = slot.load(Ordering::Relaxed);
-        if index == word {
-            value == bit
-        } else {
-            value == 0
-        }
-    })
+    word < words
+        && (0..words).all(|index| {
+            let value = coverage.word(index);
+            if index == word {
+                value == bit
+            } else {
+                value == 0
+            }
+        })
 }
 
-pub(super) fn workers(coverage: &[AtomicU64]) -> Vec<u32> {
-    coverage
-        .iter()
-        .enumerate()
-        .flat_map(|(index, word)| {
-            let value = word.load(Ordering::Relaxed);
+pub(super) fn workers(coverage: Coverage<'_>) -> Vec<u32> {
+    (0..coverage.words())
+        .flat_map(|index| {
+            let value = coverage.word(index);
             (0..64)
                 .filter(move |bit| value & (1u64 << bit) != 0)
                 .map(move |bit| (index * 64 + bit) as u32)

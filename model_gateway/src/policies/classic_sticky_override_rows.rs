@@ -1,26 +1,7 @@
-//! The recorder of the classic routing-key override's outcomes: each row is
-//! a pool of workers, what the router holds of them (the requests in
-//! flight, the routing keys with a request in flight, the requests of one
-//! key), the policy under the override, the sticky map's assignment mode, a
-//! list of steps and the worker the gateway picked at each request. The
-//! policy controller crate replays the rows through its own decision
-//! (`crates/policy_controller/tests/classic/sticky_override.rs`).
-//!
-//! This file is an ignored test of the gateway crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the policy controller crate replays are in
-//! `crates/policy_controller/tests/classic/sheets`; to record this one again:
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib policies::classic_sticky_override_rows -- --ignored --nocapture
-//! ```
-//!
-//! A sequence row is recorded twenty times from a fresh registry and must
-//! come out the same each time; a drawn row records how often each worker
-//! took the row's last request over its draws, each draw from a fresh
-//! registry.
+//! Records the classic routing-key override's outcomes for Grand Central replay
+//! (`crates/grand_central/tests/classic/sticky_override/mod.rs`). Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib policies::classic_sticky_override_rows --
+//! --ignored --nocapture`.
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -34,8 +15,6 @@ use crate::{
     policies::test_support::make_worker,
 };
 
-/// One worker of a row: the requests the router holds on it and the routing
-/// keys that have a request in flight on it.
 #[derive(Clone, Copy, Serialize)]
 struct WorkerState {
     in_flight: u32,
@@ -45,7 +24,6 @@ struct WorkerState {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: its routing key, if it carries one, and its model.
     Pick {
         key: Option<&'static str>,
         model: &'static str,
@@ -56,8 +34,7 @@ enum Step {
     Up(usize),
     /// The requests the router holds on each worker, from here on.
     Loads(Vec<u32>),
-    /// The requests of one routing key in flight on each worker, from here
-    /// on: the count the override's cap reads.
+    /// Requests of `key` in flight on each worker: the count the override's cap reads.
     Held { key: &'static str, on: Vec<u32> },
 }
 
@@ -66,17 +43,14 @@ enum Step {
 enum Outcome {
     /// The worker each `Pick` step chose, in order.
     Sequence(Vec<usize>),
-    /// How often each worker took the row's last request over `draws` runs
-    /// of the row.
+    /// How often each worker took the row's last request over `draws` runs of the row.
     Counts { draws: u32, counts: Vec<u32> },
 }
 
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// The policy under the override, in its configuration spelling.
     policy: &'static str,
-    /// The sticky map's assignment mode, in its configuration spelling.
     assignment: &'static str,
     workers: Vec<WorkerState>,
     steps: Vec<Step>,
@@ -94,8 +68,6 @@ fn url(i: usize) -> String {
     format!("http://w{i}:8000")
 }
 
-/// A fresh registry with the override on, over a fresh pool in the row's
-/// starting state.
 struct Bed {
     registry: PolicyRegistry,
     policy: Arc<dyn LoadBalancingPolicy>,
@@ -106,9 +78,12 @@ impl Bed {
     fn new(policy: &str, assignment: &str, workers: &[WorkerState]) -> Self {
         let config = match policy {
             "random" => PolicyConfig::Random,
+            "round_robin" => PolicyConfig::RoundRobin,
             "power_of_two" => PolicyConfig::PowerOfTwo {
                 load_metric: PowerOfTwoLoadMetric::default(),
             },
+            // The flags' defaults, with no eviction task.
+            "cache_aware" => PolicyConfig::cache_aware(0.3, 64, 1.5, 0, 67_108_864),
             other => panic!("no policy {other}"),
         };
         let assignment_mode = match assignment {
@@ -252,7 +227,6 @@ fn drawn_row(
     }
 }
 
-/// Workers by their requests in flight, holding no routing key.
 fn loaded(in_flight: &[u32]) -> Vec<WorkerState> {
     in_flight
         .iter()
@@ -260,7 +234,6 @@ fn loaded(in_flight: &[u32]) -> Vec<WorkerState> {
         .collect()
 }
 
-/// A request of `key` for the model every row but one asks for.
 fn keyed(key: &'static str) -> Step {
     under(key, "m")
 }
@@ -288,7 +261,6 @@ fn held(key: &'static str, on: &[u32]) -> Step {
 
 fn rows() -> Vec<Row> {
     vec![
-        // The pin: a key keeps its worker under the cap, under its model.
         sequence_row(
             "sticky-min-load-a-key-keeps-its-worker-under-the-cap-past-the-load",
             "random",
@@ -317,7 +289,6 @@ fn rows() -> Vec<Row> {
                 under("k1", "m2"),
             ],
         ),
-        // A request with no key is the policy's, whatever the map's mode.
         drawn_row(
             "sticky-a-request-with-no-key-is-the-policy-s-draw-and-pins-nothing",
             "random",
@@ -325,7 +296,6 @@ fn rows() -> Vec<Row> {
             loaded(&[9, 0, 3]),
             vec![keyless(), keyless()],
         ),
-        // The map's own modes place a key seen first.
         sequence_row(
             "sticky-min-group-a-new-key-takes-the-fewest-keys-whatever-the-load",
             "random",
@@ -360,8 +330,6 @@ fn rows() -> Vec<Row> {
             loaded(&[9, 0, 3]),
             vec![keyed("k1")],
         ),
-        // The pin's two workers under the map's own modes: the first owner
-        // leads again.
         sequence_row(
             "sticky-min-load-a-key-moves-off-a-worker-that-is-down-and-the-first-owner-leads-again",
             "random",
@@ -376,8 +344,6 @@ fn rows() -> Vec<Row> {
                 keyed("k1"),
             ],
         ),
-        // `delegate`, the default: the policy places a key seen first, and
-        // the latest worker leads.
         sequence_row(
             "sticky-delegate-a-new-key-is-the-policy-s-pick-and-stays-past-the-load",
             "power_of_two",
@@ -416,9 +382,6 @@ fn rows() -> Vec<Row> {
             loaded(&[9, 0, 3]),
             vec![keyed("k1")],
         ),
-        // The cap: with two requests of the key on its worker the request is
-        // placed again, and the pin moves only to another worker under the
-        // cap.
         sequence_row(
             "sticky-the-cap-counts-the-request-s-own-key-alone",
             "random",
@@ -539,6 +502,59 @@ fn rows() -> Vec<Row> {
                 Step::Up(2),
                 held("k1", &[2, 0, 0]),
                 keyed("k1"),
+            ],
+        ),
+        // From a fresh registry the round-robin rotation starts at the list's first worker.
+        sequence_row(
+            "sticky-delegate-round-robin-turns-one-rotation-for-no-key-and-for-a-new-key",
+            "round_robin",
+            "delegate",
+            loaded(&[0, 0, 0]),
+            vec![
+                keyless(),
+                keyed("k1"),
+                keyless(),
+                keyed("k2"),
+                keyless(),
+                keyed("k3"),
+                keyless(),
+                keyed("k1"),
+                keyless(),
+            ],
+        ),
+        drawn_row(
+            "sticky-delegate-a-request-with-no-key-is-the-policy-s-draw-beside-a-pinned-key",
+            "random",
+            "delegate",
+            loaded(&[9, 0, 3]),
+            vec![keyed("k1"), keyless()],
+        ),
+        sequence_row(
+            "sticky-delegate-a-request-with-no-key-is-the-policy-s-pick-beside-a-pinned-key",
+            "power_of_two",
+            "delegate",
+            loaded(&[5, 0]),
+            vec![
+                keyed("k1"),
+                Step::Loads(vec![0, 5]),
+                keyless(),
+                keyed("k1"),
+                keyless(),
+                Step::Loads(vec![5, 0]),
+                keyless(),
+            ],
+        ),
+        sequence_row(
+            "sticky-delegate-cache-aware-places-a-request-with-no-key-beside-a-pinned-key",
+            "cache_aware",
+            "delegate",
+            loaded(&[5, 0, 3]),
+            vec![
+                keyed("k1"),
+                Step::Loads(vec![0, 5, 3]),
+                keyless(),
+                keyed("k1"),
+                keyless(),
             ],
         ),
     ]

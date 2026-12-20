@@ -1,6 +1,3 @@
-//! Request building stage for embedding and classification requests: one
-//! backend request per input of the batch, in the request's order.
-
 use async_trait::async_trait;
 use axum::response::Response;
 use openai_protocol::embedding::EmbeddingRequest;
@@ -21,7 +18,6 @@ use crate::routers::{
     },
 };
 
-/// Request building stage for embedding requests
 pub(crate) struct EmbeddingRequestBuildingStage;
 
 impl EmbeddingRequestBuildingStage {
@@ -33,12 +29,11 @@ impl EmbeddingRequestBuildingStage {
 #[async_trait]
 impl BuildStage for EmbeddingRequestBuildingStage {
     async fn build(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
-        // Preparation output should have tokenized input
         let prep_output = stage_output(
-            ctx.state.preparation.as_ref(),
+            ctx.state.preparation.take(),
             "EmbeddingRequestBuildingStage::build",
         )?;
-        let PreparationOutput::Embedding { inputs } = prep_output else {
+        let PreparationOutput::Embedding { mut inputs } = prep_output else {
             error!(
                 function = "EmbeddingRequestBuildingStage::build",
                 "Preparation output is not an embedding's"
@@ -49,7 +44,6 @@ impl BuildStage for EmbeddingRequestBuildingStage {
             ));
         };
 
-        // Extract client
         let client = ctx
             .state
             .clients
@@ -85,10 +79,7 @@ impl BuildStage for EmbeddingRequestBuildingStage {
             }
         };
 
-        // One backend request per input: a single input takes the one id the
-        // single-request endpoints mint, a batch the shared id with a
-        // per-input sub id, as a batch of completion prompts does.
-        let (plan, id_stamp) = match inputs.as_slice() {
+        let (plan, id_stamp) = match inputs.as_mut_slice() {
             [] => {
                 return Err(error::internal_error(
                     "preparation_not_completed",
@@ -115,7 +106,7 @@ impl BuildStage for EmbeddingRequestBuildingStage {
                     false,
                 );
                 let requests = inputs
-                    .iter()
+                    .iter_mut()
                     .enumerate()
                     .map(|(i, input)| {
                         let request_id =
@@ -156,24 +147,17 @@ impl BuildStage for EmbeddingRequestBuildingStage {
     }
 }
 
-/// Whether the request asked for `encoding_format: "base64"`, the one
-/// encoding besides the float array the public API names; any other value,
-/// or none, answers the float array as it always did. Read here, where the
-/// request is at hand, and carried to the response stage on its spec.
 pub(super) fn asked_for_base64(request: &EmbeddingRequest) -> bool {
     request.encoding_format.as_deref() == Some("base64")
 }
 
-/// The backend's embed request for one input under `request_id`: its text
-/// beside its ids (the ids alone for an input the client sent as ids), on the
-/// wires that serve embeddings.
 fn build_embed_request(
     client: &BackendClient,
     request_id: String,
-    input: &EmbeddingInput,
+    input: &mut EmbeddingInput,
 ) -> Result<ProtoEmbedRequest, Response> {
-    let original_text = input.text.clone();
-    let token_ids = input.token_ids.clone();
+    let original_text = input.text.take();
+    let token_ids = std::mem::take(&mut input.token_ids);
     match client {
         BackendClient::Grpc(GrpcClient::Sglang(c)) => {
             let req = c.build_embed_request(request_id, original_text, token_ids);
@@ -219,3 +203,7 @@ fn build_embed_request(
         )),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/embedding/request_building/tests.rs"]
+mod tests;

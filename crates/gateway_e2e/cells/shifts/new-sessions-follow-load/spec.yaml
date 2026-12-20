@@ -1,0 +1,25 @@
+# A round-robin profile; the sessions rule places a new key on the worker
+# with the fewest requests in flight. `x-pin` requests go to one worker each
+# and carry no key.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin, x-session-id]
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    assignment: min_load
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
+    profile: default
+  - match: { model: "*" }
+    profile: default
+    sessions: sticky

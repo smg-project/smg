@@ -1,30 +1,12 @@
-//! An XML tree of arguments: the events of one `<invoke name="NAME">` block whose arguments are
-//! elements, from its bytes.
-//!
-//! MiniMax M3 writes a call as
-//!
-//! ```text
-//! <invoke name="change_drink">
-//! <drink_id>latte</drink_id>
-//! <new_preferences><size>large</size><temperature>hot</temperature></new_preferences>
-//! <recipients><item>admin@example.com</item><item>support@example.com</item></recipients>
-//! </invoke>
-//! ```
-//!
-//! with its separator token `]<]minimax[>[` before every tag and no newline anywhere (the lines
-//! above are for reading). The engine's table owns the invoke markers and the separator
-//! ([`formats::minimax_m3`]): it enters this assembler at `<invoke name="`, hands it every
-//! separator through [`Assembler::ignored`], and leaves at `</invoke>`, which it hands over as the
-//! call's end. Between those the assembler reads the name and the elements itself.
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
-//!
-//! [`formats::minimax_m3`]: crate::formats::minimax_m3()
+//! The events of one MiniMax M3 `<invoke name="NAME">` block whose arguments are XML elements; the
+//! engine's table owns the invoke markers and the separator.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, hash::Hasher};
+
+use rustc_hash::{FxHashSet, FxHasher};
 
 use crate::{
-    event::{runs, DropReason, Event, Events, MalformedReason, Text},
+    event::{runs, CallEnd, DropReason, Event, Events, MalformedReason, Text},
     json::{PartialJson, PartialJsonError},
     tagged::{
         assembler::{escaped, push_escaped, push_quoted},
@@ -34,18 +16,91 @@ use crate::{
     Declared,
 };
 
-/// The nesting the arguments may reach, the arguments object counted: the prefix parser's bound
-/// ([`PartialJson::DEFAULT_MAX_DEPTH`]), which the JSON syntax's judge applies, so that the
-/// fragments of a call stay a prefix that parser takes, whichever syntax wrote them. An element
-/// becomes a container at its first child's tag; the tag that would make the element past the
-/// bound a container is refused with the rest of the call ([`Assembler::open_tag`]), and so is
-/// a leaf whose own JSON (a list or an object the text spells) would nest past it, or an empty
-/// element the tool declares a container at the bound ([`Assembler::close_element`]).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `text` holds anything but whitespace: what an element's first text is asked, piece by
+/// piece. A test counts the bytes asked.
+fn substance(text: &str) -> bool {
+    #[cfg(test)]
+    ASKED.with(|asked| asked.set(asked.get() + text.len()));
+    !text.trim().is_empty()
+}
+
+/// The prefix parser's nesting bound, so that the fragments of a call stay a prefix that parser
+/// takes, whichever syntax wrote them.
 const DEEPEST: usize = PartialJson::DEFAULT_MAX_DEPTH;
 
-/// The invoke's closing tag: the one terminal a started call's end carries. The next invoke's
-/// opening and the block's close end a call too, but they belong to the region, and the engine
-/// drops them.
+const LISTED: usize = 64;
+
+const NEAR: usize = 4;
+
+#[derive(Clone, Debug, Default)]
+struct Keys {
+    near: [String; NEAR],
+    far: Vec<String>,
+    len: usize,
+}
+
+impl Keys {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, key: String) {
+        match self.near.get_mut(self.len) {
+            Some(slot) => *slot = key,
+            None => self.far.push(key),
+        }
+        self.len += 1;
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        self.far.truncate(len.saturating_sub(NEAR));
+        for slot in self.near.iter_mut().take(self.len).skip(len) {
+            *slot = String::new();
+        }
+        self.len = len;
+    }
+
+    fn holds_from(&self, from: usize, key: &str) -> bool {
+        let near = self.near.get(from..self.len.min(NEAR)).unwrap_or_default();
+        let far = self
+            .far
+            .get(from.saturating_sub(NEAR)..)
+            .unwrap_or_default();
+        near.iter().chain(far).any(|written| written == key)
+    }
+
+    fn take_from(&mut self, from: usize) -> Vec<String> {
+        let mut taken: Vec<String> = self
+            .near
+            .iter_mut()
+            .take(self.len)
+            .skip(from)
+            .map(std::mem::take)
+            .collect();
+        taken.extend(self.far.drain(from.saturating_sub(NEAR)..));
+        self.len = from.min(self.len);
+        taken
+    }
+}
+
+#[inline]
+fn key_bits(key: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(key.as_bytes());
+    let hash = hasher.finish();
+    (1 << (hash >> 58)) | (1 << ((hash >> 52) & 63))
+}
+
+/// The one terminal a started call's end carries; the next invoke's opening and the block's close
+/// belong to the region, and the engine drops them.
 pub const INVOKE_CLOSE: &str = "</invoke>";
 
 /// The events of one invoke, from the bytes after `<invoke name="`.
@@ -53,69 +108,62 @@ pub const INVOKE_CLOSE: &str = "</invoke>";
 pub struct Assembler {
     index: u32,
     id: String,
-    /// Bytes no event has accounted for yet, in order; the next event takes them as its source.
     carried: String,
-    /// The name while it is read, then the open leaf's text.
     value: String,
-    /// Where the bytes after the name's quote start in `carried`, while the invoke tag is read.
     name_end: usize,
     stage: Stage,
-    /// The function's name once `ToolCallStart` was pushed.
     function: Option<String>,
-    /// The elements open below the arguments object, outermost first.
     open: Vec<Element>,
-    /// Members written to the arguments object so far.
     written: u32,
+    keys: Keys,
+    seen: u64,
+    many: Vec<(usize, FxHashSet<String>)>,
+    /// The place in `open` of an element whose key its object already holds: the first value
+    /// stands, and nothing of this element is written ([`Self::skip_repeated`]).
+    skipped: Option<usize>,
+    /// The place in `open` of an element that a close out of its place named inside the
+    /// skipped element: the model's elements are crossed under it until it closes, so a call's
+    /// end that finds it open refuses the call, as the close is refused without the repeat.
+    crossed: Option<usize>,
     /// A tag being read: the bytes after its `<`, while they still spell a tag.
     tag: Option<String>,
     /// Whether the last bytes taken were the table's ignored terminal: the separator the
     /// template writes before every tag, and never inside a value.
     after_separator: bool,
-    /// Whether text where the syntax has tags was refused since the last tag the syntax read (a
-    /// word between tags, a tag out of its place, a tag refused with its bytes): the whitespace
-    /// carried after it is the model's, between two pieces of its text, and leaves with the next
-    /// piece ([`Self::refuse_between`]); before any, the whitespace after a tag is the template's,
-    /// dropped before a refusal or carried into the next event's source.
     released: bool,
-    /// Whether the arguments would have nested past [`DEEPEST`]: a tag that would have opened a
-    /// container past it ([`Self::open_tag`]), a leaf whose own JSON would nest past it, or an
-    /// empty element declared a container at the bound ([`Self::close_element`]). The arguments
-    /// are no longer read, every byte from the tag of the element that would cross the bound to
-    /// the call's end is held and refused at the end as invalid arguments (counted once, the
-    /// bytes dropped as a malformed call's), nothing of that element's member is written, and
-    /// the call gets no close, as any call the syntax refused bytes in (`refused`).
     too_deep: bool,
-    /// Whether the syntax refused bytes inside the started call (a tail after the name's quote, a
-    /// word between tags, a tag out of its place or cut short between elements, an element the
-    /// call's end found open before its first child or its text's close, the nesting past the
-    /// bound; not a closing tag that closes nothing open, [`Self::refuse_stray_close`]): the
-    /// model's call had something in it the client will not get, so it is no whole call, and
-    /// nothing is made up for its close, the containers still open included ([`Self::close`]).
+    /// Whether the syntax refused bytes inside the started call (not a closing tag that closes
+    /// nothing open, [`Self::refuse_stray_close`]): such a call is no whole call, and nothing is
+    /// made up for its close, the containers still open included ([`Self::close`]).
     refused: bool,
     done: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
-    /// Inside `name="…"`.
     Name,
-    /// After the name's quote, before the tag's `>`.
     Tail,
-    /// The elements.
     Body,
 }
 
 #[derive(Clone, Debug)]
 struct Element {
     key: String,
+    kind: Option<Kind>,
     shape: Shape,
-    /// Children written so far, once the element is a container.
     written: u32,
+    keys_from: u32,
+    seen: u64,
+}
+
+impl AsRef<str> for Element {
+    fn as_ref(&self) -> &str {
+        &self.key
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Shape {
-    /// No child yet.
     Open,
     Object,
     List,
@@ -130,18 +178,14 @@ struct Leaf {
 
 #[derive(Clone, Copy, Debug)]
 enum Mode {
-    /// A declared string, its opening fragment out, pushed piece by piece.
     Streaming,
-    /// Written at the close with [`json`].
     Whole,
-    /// A string that may be null: held until its text rules the null words out.
     Undecided,
 }
 
-/// The characters a tag's name is made of: anything but whitespace and the angle brackets, since
-/// the template writes any key (BFCL's hold `ñ`, OData's `$filter`, MongoDB's `$gt`); `/` is
-/// allowed anywhere here and judged when the tag is whole.
-fn is_tag_byte(c: char) -> bool {
+/// Anything but whitespace and angle brackets, since the template writes any key (BFCL's `ñ`,
+/// OData's `$filter`); `/` is judged when the tag is whole.
+pub(crate) fn is_tag_byte(c: char) -> bool {
     !c.is_whitespace() && !matches!(c, '<' | '>')
 }
 
@@ -159,6 +203,11 @@ impl Assembler {
             function: None,
             open: Vec::new(),
             written: 0,
+            keys: Keys::default(),
+            seen: 0,
+            many: Vec::new(),
+            skipped: None,
+            crossed: None,
             tag: None,
             after_separator: false,
             released: false,
@@ -173,8 +222,7 @@ impl Assembler {
         self.function.is_some()
     }
 
-    /// Append the next bytes of the call and push the events they complete. Every byte is the
-    /// call's until the engine says otherwise, so this takes them all.
+    /// Every byte is the call's until the engine says otherwise, so this takes them all.
     pub fn feed<'d>(&mut self, bytes: &'d str, declared: &Declared, out: &mut Events<'d>) {
         if self.done {
             return;
@@ -185,9 +233,8 @@ impl Assembler {
         }
     }
 
-    /// The table's ignored terminal arrived inside the call: a tag held before it is released, as
-    /// the separator ends it, and what follows stands after a separator. Its own bytes are the
-    /// engine's to place, in their order among the bytes this assembler holds.
+    /// The ignored terminal's own bytes are the engine's to place, in their order among the bytes
+    /// this assembler holds.
     pub fn ignored(&mut self, declared: &Declared, out: &mut Events) {
         if self.done {
             return;
@@ -196,23 +243,9 @@ impl Assembler {
         self.after_separator = true;
     }
 
-    /// The call's end: `terminal` is the closing marker the engine read (its bytes go into
-    /// `ToolCallEnd`), or nothing when the block ended another way. Every open container is
-    /// closed and the object is closed, when the syntax read the call whole; a leaf never
-    /// written, an element without a child and a tag the end cut short between elements (the
-    /// member the model had begun) are refused; inside a streamed string the string
-    /// is closed first ([`Self::close_open_string`]), since the model ended the call and its
-    /// bytes are the value whole, under one `Malformed { OpenAtTheMarker }` event of no bytes,
-    /// and the containers above it close as after any leaf; an invoke whose name never closed,
-    /// or that had none, has its bytes refused. After a tag or a value that would have nested
-    /// the arguments past [`DEEPEST`], the bytes held from the element that would cross the
-    /// bound are refused first ([`refuse`](super::refuse): one counted `Malformed {
-    /// InvalidArguments }` of no bytes, the bytes dropped as a malformed call's), and that
-    /// element's member is never written. A call inside which the syntax refused bytes, here or
-    /// earlier (`refused`), gets no close, the containers still open included: the model put
-    /// something in the call that the client will not get, so its arguments stay the strict JSON
-    /// prefix the fragments wrote and no whole value, which is how a client that reads them as
-    /// JSON is told, as a cut call tells it.
+    /// `terminal` is the closing marker's bytes, or nothing when the block ended another way. A
+    /// call inside which the syntax refused bytes, here or earlier (`refused`), gets no close, the
+    /// containers still open included, so its arguments stay a strict JSON prefix.
     pub fn close(mut self, terminal: &str, out: &mut Events) {
         if self.done {
             return;
@@ -223,12 +256,9 @@ impl Assembler {
             self.report(MalformedReason::CallWithoutName, out);
             return;
         }
+        self.end_skip(out);
         self.close_open_string(MalformedReason::OpenAtTheMarker, out);
         if !self.too_deep && self.between_elements() {
-            // A tag the end cut short between elements (`<cou`): the model had begun a member the
-            // client will not get. Refused, so the call gets no close; the whitespace before it is
-            // the template's and leaves as wrapping. Under an element still open the tag is held
-            // with the element's bytes instead and refused with them, below.
             if let Some(tag) = self.tag.take() {
                 self.refuse_between(&format!("<{tag}"), MalformedReason::TagCutShort, out);
             }
@@ -250,8 +280,6 @@ impl Assembler {
                     let source = Text::uncounted(std::mem::take(&mut self.carried));
                     self.push_fragment("]".to_string(), source, out);
                 }
-                // A value never written, or an element the end cut before its first child: its
-                // bytes are refused, its member is never written, and the call is no whole call.
                 Shape::Leaf(_) | Shape::Open => {
                     self.value.clear();
                     self.report(MalformedReason::TagCutShort, out);
@@ -260,10 +288,6 @@ impl Assembler {
             self.open.pop();
         }
         if self.refused {
-            // No close for a call the syntax refused bytes in: the fragments stand, a strict JSON
-            // prefix and no whole value, and the refusal's own event of no bytes stands inside the
-            // call, as the contract asks of a call that ends without whole arguments. The
-            // whitespace carried since the last tag is the template's, dropped as its wrapping.
             crate::event::drop_carried(std::mem::take(&mut self.carried), out);
         } else {
             let source = Text::uncounted(std::mem::take(&mut self.carried));
@@ -272,17 +296,13 @@ impl Assembler {
         out.push(Event::ToolCallEnd {
             index: self.index,
             source: Text::uncounted(terminal.to_owned()),
+            ended: CallEnd::Closed,
         });
         self.done = true;
     }
 
     /// The stream was cut: nothing is closed, so arguments cut short never look complete to a
-    /// client. A streamed string's open fragment stays open; a call that started still ends, with
-    /// no bytes of its own, as every assembler ends one, after the one `Malformed {
-    /// UnterminatedRegion }` event that carries everything held and says that its arguments are
-    /// no whole value ([`end_cut_call`]); what a block that named no call held is refused as
-    /// `UnterminatedRegion` too, as the keyed assembler refuses it, so that the reader's release
-    /// of a refused output that made no call takes the whole slice.
+    /// client.
     pub fn finish(mut self, out: &mut Events) {
         if self.done {
             return;
@@ -295,46 +315,45 @@ impl Assembler {
         }
     }
 
-    /// The stream's stop inside the invoke: the model's own end of output, not a cut. The call
-    /// ends as its closing tag would end it, with no bytes for the end ([`Self::close`]): every
-    /// open container and the object are closed, when the syntax read the call whole; a leaf
-    /// never written, an element without a child and a tag the stop found open between elements
-    /// are refused, and the call then gets no
-    /// close, as any call the syntax refused bytes in (`refused`); an invoke whose name never
-    /// closed has its bytes refused. A streamed string still open is closed first
-    /// ([`Self::close_open_string`]), under the stop's word. One `Malformed { OpenAtTheStop }`
-    /// event of no bytes stands before the fragment that closes what was open
-    /// ([`open_at_the_stop`](super::open_at_the_stop)): for a string the stop closed under any
-    /// table, and for the call itself where the table has no stop row (`as_marker`), since there
-    /// the template writes the marker the model skipped, and only for a call read whole: a call
-    /// that gets no close has none to announce.
+    /// The model's own end of output, not a cut: the call ends as its closing tag would. One
+    /// `Malformed { OpenAtTheStop }` of no bytes announces a string the stop closed, or else a call
+    /// read whole where the table's stop row does not close it (`!as_marker`).
     pub fn stop(mut self, as_marker: bool, out: &mut Events) {
         if self.done {
             return;
         }
+        self.end_skip(out);
         let string_closed = self.close_open_string(MalformedReason::OpenAtTheStop, out);
         // An element the stop found open before its first child or its text's close, or a tag it
         // found open between elements, is refused by the close below, and a call the syntax
         // refused bytes in gets no close: nothing to announce.
-        let whole = !self.refused
-            && !self.too_deep
-            && self.tag.is_none()
-            && self
-                .open
-                .iter()
-                .all(|element| matches!(element.shape, Shape::Object | Shape::List));
+        let whole = self.closes_whole();
         if !string_closed && self.started() && !as_marker && whole {
             super::open_at_the_stop(out);
         }
         self.close("", out);
     }
 
-    /// A streamed string still open when the call ends, at its closing marker or at the stream's
-    /// stop: the model wrote nothing more of the value after the call's end, so its bytes are the
-    /// value whole, and the start of a tag held is its text too, since no tag followed. The string
-    /// is closed: the one word of no bytes (`why`: the end that closed it,
-    /// [`left_open`](super::left_open)), then the closing quote; the containers above it are the
-    /// ending's to close. Says whether a string was open; nothing happens otherwise.
+    fn closes_whole(&self) -> bool {
+        !self.refused
+            && !self.too_deep
+            && self.tag.is_none()
+            && self
+                .open
+                .iter()
+                .all(|element| matches!(element.shape, Shape::Object | Shape::List))
+    }
+
+    fn whole_but_its_close(&self) -> bool {
+        self.written > 0 && self.open.is_empty() && self.closes_whole()
+    }
+
+    fn wrote_required(&self, declared: &Declared) -> bool {
+        self.function
+            .as_deref()
+            .is_none_or(|function| declared.required(function).all(|name| self.holds_key(name)))
+    }
+
     fn close_open_string(&mut self, why: MalformedReason, out: &mut Events) -> bool {
         if !matches!(
             self.open.last(),
@@ -348,7 +367,6 @@ impl Assembler {
         ) {
             return false;
         }
-        // The start of a tag the end found open is the string's text too, since no tag followed.
         self.hold_tag();
         let held = std::mem::take(&mut self.carried);
         if !held.is_empty() {
@@ -361,10 +379,8 @@ impl Assembler {
         true
     }
 
-    /// Reads as much of `text` as one step takes and returns the rest.
     fn take<'d>(&mut self, text: &'d str, declared: &Declared, out: &mut Events<'d>) -> &'d str {
         if self.too_deep {
-            // Nesting past the bound: the rest of the call is held for the report at its end.
             self.carried.push_str(text);
             return "";
         }
@@ -398,14 +414,9 @@ impl Assembler {
         }
     }
 
-    /// The invoke tag is whole: the call starts with the name's bytes and its quote as the start's
-    /// source; a tail between the quote and `>` is refused; the `>` is carried into the next
-    /// source. An invoke with no name starts no call, and the tag's bytes are refused.
     fn start_call(&mut self, out: &mut Events) {
         let name = std::mem::take(&mut self.value);
         self.stage = Stage::Body;
-        // The tail is every byte after the name's quote, a separator that arrived meanwhile
-        // included; `name_end` is a character boundary, so the split never lands inside one.
         let tail_bytes = self.carried.split_off(self.name_end);
         if name.is_empty() {
             self.carried.push_str(&tail_bytes);
@@ -421,14 +432,11 @@ impl Assembler {
         });
         self.function = Some(name);
         self.released = false;
-        // A tail the tag has no place for is refused, and the call is then no whole call.
         self.refused = !tail_bytes.is_empty();
         super::refuse(tail_bytes, MalformedReason::TagTail, out);
         self.carried.push('>');
     }
 
-    /// The elements: a tag being read takes its bytes up to `>`, or stops being a tag at the first
-    /// byte a name cannot hold; text runs to the next `<`.
     fn body<'d>(&mut self, text: &'d str, declared: &Declared, out: &mut Events<'d>) -> &'d str {
         if let Some(tag) = &mut self.tag {
             let Some((at, byte)) = text.char_indices().find(|(_, c)| !is_tag_byte(*c)) else {
@@ -441,8 +449,6 @@ impl Assembler {
                 self.complete_tag(&tag, declared, out);
                 return &text[at + 1..];
             }
-            // Not a tag after all: the `<` and what followed it are text, and this byte is read
-            // again as text or as the start of a tag.
             self.release_tag(declared, out);
             return &text[at..];
         }
@@ -461,14 +467,12 @@ impl Assembler {
         }
     }
 
-    /// A `<` and the bytes after it were not a tag: they are text where they stand.
     fn release_tag(&mut self, declared: &Declared, out: &mut Events) {
         if let Some(tag) = self.tag.take() {
             self.text(Cow::Owned(format!("<{tag}")), declared, out);
         }
     }
 
-    /// A tag the end cut short: its bytes are held with the rest.
     fn hold_tag(&mut self) {
         if let Some(tag) = self.tag.take() {
             self.carried.push('<');
@@ -476,7 +480,6 @@ impl Assembler {
         }
     }
 
-    /// A whole tag: an opening or a closing one, or text when its name is not one.
     fn complete_tag(&mut self, tag: &str, declared: &Declared, out: &mut Events) {
         let bytes = format!("<{tag}>");
         let (closing, name) = match tag.strip_prefix('/') {
@@ -499,17 +502,50 @@ impl Assembler {
         self.after_separator = false;
     }
 
-    /// An opening tag: inside a leaf it is the leaf's text; under an element with no child yet
-    /// it makes that element a container or a leaf, by what the tool declares there, or, with no
-    /// declaration, by whether the template's separator came before it (the template writes the
-    /// separator before every tag it writes and never inside a value); then it opens an element
-    /// of its own. An element that would become the container past [`DEEPEST`] (the arguments
-    /// object and the containers open above it counted) is refused instead, with every byte
-    /// from its own tag to the call's end ([`Self::close`]): the prefix parser would refuse the
-    /// nesting, so the fragments stop where they are still a prefix it takes, as the JSON syntax
-    /// stops at the bracket it cannot take; nothing of the element's member is written, so the
-    /// containers above it close whole at the end without it.
+    fn at_a_siblings_tag(&self, key: &str, declared: &Declared) -> bool {
+        let Some((string, around)) = self.open.split_last() else {
+            return false;
+        };
+        let declared_string = matches!(
+            string.shape,
+            Shape::Leaf(Leaf {
+                kind: Some(Kind::String | Kind::NullableString),
+                ..
+            })
+        );
+        if !declared_string || !self.after_separator || string.key == key {
+            return false;
+        }
+        self.declares_beside(around, key, declared)
+    }
+
+    #[inline(never)]
+    fn declares_beside(&self, around: &[Element], key: &str, declared: &Declared) -> bool {
+        if around
+            .last()
+            .is_some_and(|parent| !matches!(parent.shape, Shape::Object))
+        {
+            return false;
+        }
+        let Some(function) = self.function.as_deref() else {
+            return false;
+        };
+        let mut path: Vec<&str> = around.iter().map(|element| element.key.as_str()).collect();
+        path.push(key);
+        declared.declares_at(function, &path)
+    }
+
+    /// Under an element with no child yet the tag makes it a container or a leaf by the tool's
+    /// declaration, else by whether the template's separator came before it (never inside a value).
+    /// An element that would nest past [`DEEPEST`] is refused with every byte to the call's end, so
+    /// the fragments stay a prefix the prefix parser takes.
     fn open_tag(&mut self, key: &str, bytes: String, declared: &Declared, out: &mut Events) {
+        if self.at_a_siblings_tag(key, declared) {
+            // The model left the string open and the next parameter's tag closes it; a parameter
+            // the call's end finds begun and empty is refused as anywhere.
+            super::left_open(MalformedReason::OpenAtASiblingsTag, out);
+            self.close_element("", declared, out);
+        }
         match self.open.last().map(|element| element.shape) {
             Some(Shape::Leaf(_)) => {
                 self.leaf_text(Cow::Owned(bytes), out);
@@ -536,31 +572,119 @@ impl Assembler {
             }
             Some(Shape::Object | Shape::List) | None => {}
         }
+        if self.skipped.is_none() && self.holds_key(key) {
+            self.skip_repeated(out);
+        }
         self.carried.push_str(&bytes);
         self.value.clear();
         self.open.push(Element {
             key: key.to_string(),
+            kind: None,
             shape: Shape::Open,
             written: 0,
+            keys_from: u32::try_from(self.keys.len()).unwrap_or(u32::MAX),
+            seen: 0,
         });
         self.released = false;
+        self.ask_kind(declared);
     }
 
-    /// A closing tag: it closes the innermost element when it names it; inside a leaf, or under
-    /// an element with no child yet, any other closing tag is text; one that names an open element
-    /// further out, an inner close left out, closes it out of order and is refused as any tag out
-    /// of its place, since what follows it would land in the wrong container; one that names
-    /// nothing open is refused at no cost to the call ([`Self::refuse_stray_close`]).
-    ///
-    /// One element with no child yet is closed by the tag, not fed it as text: an element the
-    /// tool declares an array or an object, holding nothing but whitespace, when the tag names
-    /// the element directly around it. A closing tag is no value of a list or an object, so the
-    /// model left the element's own close out: the element is written empty (`[]` or `{}`)
-    /// through [`Self::close_element`], behind one `Malformed { TagCutShort }` event of no
-    /// bytes, and the tag closes the element it names. Whitespace the element held is dropped
-    /// here; its own close would have written it as the element's text. Nothing is refused, so
-    /// the call stays whole. Where the empty container would nest past [`DEEPEST`], the tag
-    /// stays text.
+    fn holds_key(&self, key: &str) -> bool {
+        let Some((depth, from)) = self.object_here() else {
+            return false;
+        };
+        let bits = key_bits(key);
+        let seen = self.open.last().map_or(self.seen, |element| element.seen);
+        if seen & bits != bits {
+            return false;
+        }
+        match self.many.last() {
+            Some((at, many)) if *at == depth => many.contains(key),
+            _ => self.keys.holds_from(from, key),
+        }
+    }
+
+    fn object_here(&self) -> Option<(usize, usize)> {
+        match self.open.last() {
+            Some(Element {
+                shape: Shape::Object,
+                keys_from,
+                ..
+            }) => Some((self.open.len(), *keys_from as usize)),
+            Some(_) => None,
+            None => Some((0, 0)),
+        }
+    }
+
+    /// The model wrote a key again: the first value stands, so the second is never written and the
+    /// arguments keep one value per key. Its bytes leave as `Dropped { MalformedCall }` as they
+    /// arrive, and nothing inside it is counted again or costs the call, but for a nesting past
+    /// [`DEEPEST`] and what [`Self::end_skip`] and [`Self::close_tag`] refuse.
+    #[cold]
+    #[inline(never)]
+    fn skip_repeated(&mut self, out: &mut Events) {
+        if !self.released && !self.carried.is_empty() {
+            out.push(Event::Dropped {
+                text: Text::uncounted(std::mem::take(&mut self.carried)),
+                why: DropReason::Wrapper,
+            });
+        }
+        super::left_open(MalformedReason::KeyWrittenTwice, out);
+        self.skipped = Some(self.open.len());
+    }
+
+    /// The call ends inside the element of a key written again: its bytes leave as its own, and the
+    /// end closes the object around it as it would without it. An element in it that the end finds
+    /// before its text's close or first child, a tag cut short or a crossed element may hold
+    /// members the client would lose: refused, so the call is no whole call. After a nesting past
+    /// [`DEEPEST`] its bytes are refused with every byte from that tag on instead.
+    fn end_skip(&mut self, out: &mut Events) {
+        let Some(at) = self.skipped.take() else {
+            return;
+        };
+        if self.too_deep {
+            return;
+        }
+        let crossed = self.crossed.take().is_some();
+        // A tag the end cut short between elements is a member begun, refused as the end
+        // refuses one without the repeat; inside a streamed string it is the string's text.
+        let tag_cut = self.tag.is_some() && self.between_elements();
+        self.hold_tag();
+        let cut = tag_cut
+            || matches!(
+                self.open.last().map(|element| element.shape),
+                Some(
+                    Shape::Leaf(Leaf {
+                        mode: Mode::Whole | Mode::Undecided,
+                        ..
+                    }) | Shape::Open
+                )
+            );
+        self.open.truncate(at);
+        self.value.clear();
+        if crossed || cut {
+            let why = if crossed {
+                MalformedReason::TagOutOfPlace
+            } else {
+                MalformedReason::TagCutShort
+            };
+            if self.carried.is_empty() {
+                // The repeated element's bytes have left as they came: the refusal is its word.
+                super::left_open(why, out);
+                self.refused |= self.started();
+            } else {
+                self.report(why, out);
+            }
+        } else {
+            super::drop_refused(std::mem::take(&mut self.carried), out);
+        }
+    }
+
+    /// A closing tag closes the innermost element when it names it; inside a leaf, or under an
+    /// element with no child yet, another is text. One naming an element further out is refused, as
+    /// what follows would land in the wrong container. An element declared a list or an object,
+    /// only whitespace, that the tag directly around it closes is written empty behind one
+    /// `Malformed { TagCutShort }`; where that would nest past [`DEEPEST`] the tag is text.
     fn close_tag(&mut self, name: &str, bytes: String, declared: &Declared, out: &mut Events) {
         match self.open.last() {
             Some(element) if element.key == name => self.close_element(&bytes, declared, out),
@@ -575,7 +699,9 @@ impl Assembler {
                     .is_some_and(|around| around.key == name)
                 && matches!(self.kind_here(declared), Some(Kind::Array | Kind::Object)) =>
             {
-                super::left_open(MalformedReason::TagCutShort, out);
+                if self.skipped.is_none() {
+                    super::left_open(MalformedReason::TagCutShort, out);
+                }
                 // Whitespace held is no value here: its bytes leave as the fragment's source.
                 self.value.clear();
                 self.close_element("", declared, out);
@@ -586,7 +712,25 @@ impl Assembler {
                 ..
             }) => self.text(Cow::Owned(bytes), declared, out),
             Some(_) if self.open.iter().any(|element| element.key == name) => {
+                // The close leaves the element of a key written again, or one around it, with an
+                // inner close left out: what follows is lost with its bytes, so the refusal costs
+                // the call as it does without the repeat.
+                let left = self
+                    .skipped
+                    .filter(|&at| self.open[..=at].iter().any(|element| element.key == name));
+                if left.is_some() {
+                    self.skipped = None;
+                } else if self.skipped.is_some() {
+                    // Strictly inside it: the bytes are its own, but the element the close named
+                    // stays open across it; the call's end refuses the call if it still is.
+                    if let Some(named) = self.open.iter().rposition(|element| element.key == name) {
+                        self.crossed = Some(self.crossed.map_or(named, |at| at.min(named)));
+                    }
+                }
                 self.refuse_between(&bytes, MalformedReason::TagOutOfPlace, out);
+                if left.is_some() {
+                    self.skipped = left;
+                }
             }
             Some(_) | None => self.refuse_stray_close(&bytes, out),
         }
@@ -611,9 +755,6 @@ impl Assembler {
         self.push_fragment(fragment, source, out);
     }
 
-    /// What a member's fragment starts with: the arguments object's `{`, or `, ` after an earlier
-    /// member of the same container, and the key unless the container is a list. Counts the member
-    /// for its container.
     fn prefix(&mut self) -> String {
         let depth = self.open.len();
         let key = self
@@ -641,19 +782,16 @@ impl Assembler {
         fragment
     }
 
-    /// Text where it stands: the delta's (`Cow::Borrowed`, which a streamed leaf's fragment
-    /// keeps) or the assembler's own (`Cow::Owned`: a tag that turned out to be text, bytes it
-    /// held).
     fn text<'d>(&mut self, text: Cow<'d, str>, declared: &Declared, out: &mut Events<'d>) {
         self.after_separator = false;
         match self.open.last().map(|element| element.shape) {
             Some(Shape::Leaf(_)) => self.leaf_text(text, out),
             Some(Shape::Open) => {
-                // The element's first text: whitespace alone is held, since a child tag may still
-                // follow; anything else makes the element a leaf, the whitespace part of it.
+                // What is held is whitespace alone, so this piece alone says whether substance
+                // came.
                 self.value.push_str(&text);
                 self.carried.push_str(&text);
-                if !self.value.trim().is_empty() {
+                if substance(&text) {
                     self.become_leaf(declared, out);
                 }
             }
@@ -661,9 +799,6 @@ impl Assembler {
         }
     }
 
-    /// Text where the syntax has tags: whitespace is carried, since whose it is depends on what
-    /// follows, anything else is refused with the whitespace before it when text was refused
-    /// since the last tag the syntax read, after it dropped otherwise ([`Self::refuse_between`]).
     fn text_between(&mut self, text: &str, out: &mut Events) {
         for (run, space) in runs(text) {
             if space {
@@ -674,7 +809,6 @@ impl Assembler {
         }
     }
 
-    /// The element holds text: it is a leaf, typed by what the tool declares at its path.
     fn become_leaf(&mut self, declared: &Declared, out: &mut Events) {
         let kind = self.kind_here(declared);
         let mode = match kind {
@@ -692,19 +826,21 @@ impl Assembler {
         }
     }
 
-    /// The kind the tools declare for the innermost open element.
-    fn kind_here(&self, declared: &Declared) -> Option<Kind> {
-        let function = self.function.as_deref()?;
-        let path: Vec<&str> = self
-            .open
-            .iter()
-            .map(|element| element.key.as_str())
-            .collect();
-        declared.kind_at(function, &path)
+    fn kind_here(&self, _declared: &Declared) -> Option<Kind> {
+        self.open.last().and_then(|element| element.kind)
     }
 
-    /// A string that may be null is held while its text could still spell a null word; once it
-    /// cannot, it is a string after all, and streams.
+    #[inline(never)]
+    fn ask_kind(&mut self, declared: &Declared) {
+        let kind = self
+            .function
+            .as_deref()
+            .and_then(|function| declared.kind_at(function, &self.open));
+        if let Some(element) = self.open.last_mut() {
+            element.kind = kind;
+        }
+    }
+
     fn decide_null(&mut self, out: &mut Events) {
         let so_far = self.value.as_str();
         if !NULL_WORDS.iter().any(|word| word.starts_with(so_far)) {
@@ -712,8 +848,6 @@ impl Assembler {
         }
     }
 
-    /// The opening fragment of a streamed string, with every byte held so far as its source, and
-    /// then the text that arrived before the decision, already accounted for.
     fn start_streaming(&mut self, out: &mut Events) {
         let mut opening = self.prefix();
         opening.push('"');
@@ -752,10 +886,6 @@ impl Assembler {
                 self.carried.push_str(&text);
                 self.decide_null(out);
             }
-            // A piece of the delta with nothing carried before it reaches its fragment
-            // borrowed, text and source alike, as the JSON syntax's fragments do (the text
-            // escaped into a copy where a character needs it); one after carried bytes, or
-            // the assembler's own, is written with them as its own.
             Mode::Streaming => {
                 let (json, source) = match text {
                     Cow::Borrowed(text) if self.carried.is_empty() => {
@@ -774,12 +904,9 @@ impl Assembler {
         }
     }
 
-    /// The innermost element's closing tag: a streamed string gets its quote, a held leaf is
-    /// written through [`json`], a container closes, an element with no child is empty by its
-    /// declared type. A leaf whose own JSON would nest the arguments past [`DEEPEST`], and an
-    /// empty element declared a container at the bound, are refused instead, with every byte
-    /// from the element's own tag to the call's end ([`Self::close`]), as a tag that would nest
-    /// past the bound is ([`Self::open_tag`]): nothing of the member is written.
+    /// The innermost element's closing tag. A leaf whose JSON would nest the arguments past
+    /// [`DEEPEST`], and an empty element declared a container at the bound, are refused with every
+    /// byte from the element's own tag to the call's end, as in [`Self::open_tag`].
     fn close_element(&mut self, bytes: &str, declared: &Declared, out: &mut Events) {
         let Some(shape) = self.open.last().map(|element| element.shape) else {
             return;
@@ -833,12 +960,57 @@ impl Assembler {
                 fragment
             }
         };
-        self.open.pop();
+        let closed = self.open.pop();
         self.value.clear();
         let mut source = std::mem::take(&mut self.carried);
         source.push_str(bytes);
         self.push_fragment(fragment, Text::uncounted(source), out);
         self.released = false;
+        if let Some(closed) = closed {
+            self.member_closed(closed);
+        }
+    }
+
+    fn member_closed(&mut self, closed: Element) {
+        self.keys.truncate(closed.keys_from as usize);
+        if self
+            .many
+            .last()
+            .is_some_and(|(at, _)| *at > self.open.len())
+        {
+            self.many.pop();
+        }
+        if self.crossed.is_some_and(|at| at >= self.open.len()) {
+            self.crossed = None;
+        }
+        match self.skipped {
+            // The element of a key written again closed: what follows is written again.
+            Some(at) if at == self.open.len() => self.skipped = None,
+            Some(_) => {}
+            None => self.wrote_key(closed.key),
+        }
+    }
+
+    fn wrote_key(&mut self, key: String) {
+        let Some((depth, from)) = self.object_here() else {
+            return;
+        };
+        let bits = key_bits(&key);
+        match self.open.last_mut() {
+            Some(element) => element.seen |= bits,
+            None => self.seen |= bits,
+        }
+        match self.many.last_mut() {
+            Some((at, many)) if *at == depth => {
+                many.insert(key);
+            }
+            _ if self.keys.len() - from < LISTED => self.keys.push(key),
+            _ => {
+                let mut many: FxHashSet<String> = self.keys.take_from(from).into_iter().collect();
+                many.insert(key);
+                self.many.push((depth, many));
+            }
+        }
     }
 
     /// Whether `written`, the value of the innermost element, would nest the arguments past
@@ -856,12 +1028,13 @@ impl Assembler {
         )
     }
 
-    /// Refuses the carried bytes with `why`, whitespace included ([`refuse`](super::refuse)): the
-    /// failure counted by a `Malformed` event of no bytes, the bytes dropped as a malformed call's,
-    /// never shown; released, so the whitespace after them is the model's; inside a started call
-    /// the call is then no whole call ([`Self::close`]).
     fn report(&mut self, why: MalformedReason, out: &mut Events) {
         if self.carried.is_empty() {
+            return;
+        }
+        if self.skipped.is_some() {
+            super::drop_refused(std::mem::take(&mut self.carried), out);
+            self.released = true;
             return;
         }
         super::refuse(std::mem::take(&mut self.carried), why, out);
@@ -869,11 +1042,6 @@ impl Assembler {
         self.refused |= self.started();
     }
 
-    /// `text` the syntax has no place for (a word between tags, a tag out of its place), refused
-    /// with `why` ([`Self::report`]) under the whitespace rule of text between tags: the whitespace
-    /// carried before it is the template's after a tag the syntax read, and is dropped on its own
-    /// as the wrapper's, so the refused bytes are the model's text alone; after text refused since
-    /// that tag, the whitespace is the model's and leaves with this text.
     fn refuse_between(&mut self, text: &str, why: MalformedReason, out: &mut Events) {
         if !self.released && !self.carried.is_empty() {
             out.push(Event::Dropped {
@@ -885,19 +1053,12 @@ impl Assembler {
         self.report(why, out);
     }
 
-    /// A closing tag that names nothing open, between elements: refused and counted like any
-    /// tag out of its place ([`Self::refuse_between`]), but the one refusal that costs the call
-    /// nothing, since such a tag carries no member the client could lose; the call is as whole
-    /// after it as before. (One that names an open element further out is no such tag: the
-    /// members after it would land in the wrong container, [`Self::close_tag`].)
     fn refuse_stray_close(&mut self, bytes: &str, out: &mut Events) {
         let whole = !self.refused;
-        self.refuse_between(bytes, MalformedReason::TagOutOfPlace, out);
+        self.refuse_between(bytes, MalformedReason::StrayClosingTag, out);
         self.refused = !whole;
     }
 
-    /// Whether the syntax has a tag here: at the top of the invoke, or under a container after a
-    /// child of it; not under a leaf or an element with no child yet, where text is the element's.
     fn between_elements(&self) -> bool {
         !matches!(
             self.open.last().map(|element| element.shape),
@@ -905,7 +1066,6 @@ impl Assembler {
         )
     }
 
-    /// `}` or `{}`, with `source` as its bytes.
     fn close_object<'d>(&mut self, source: Text<'d>, out: &mut Events<'d>) {
         let json = if self.written == 0 { "{}" } else { "}" }.to_string();
         self.push_fragment(json, source, out);
@@ -917,6 +1077,15 @@ impl Assembler {
         source: Text<'d>,
         out: &mut Events<'d>,
     ) {
+        if self.skipped.is_some() {
+            if !source.text.is_empty() {
+                out.push(Event::Dropped {
+                    text: source,
+                    why: DropReason::MalformedCall,
+                });
+            }
+            return;
+        }
         out.push(Event::ToolCallArguments {
             index: self.index,
             json: json.into(),
@@ -935,9 +1104,6 @@ impl crate::engine::CallAssembler for Assembler {
         self.ignored(declared, out);
     }
 
-    /// Only the invoke's closing tag is a started call's end; the next invoke's opening and the
-    /// block's close end the call too, as the region's. An invoke that named no call takes
-    /// whichever terminal ended it, so that it is refused the same way however it ended.
     fn close(self: Box<Self>, terminal: &str, out: &mut Events) -> bool {
         if terminal == INVOKE_CLOSE || !self.started() {
             (*self).close(terminal, out);
@@ -946,6 +1112,12 @@ impl crate::engine::CallAssembler for Assembler {
             (*self).close("", out);
             false
         }
+    }
+
+    /// Only the model's own stop can end the call here; a driver hands a stop sequence of the
+    /// request's over as another finish, which ends the call as a cut does.
+    fn ends_with_the_output(&self, cut: bool, declared: &Declared) -> bool {
+        !cut && self.whole_but_its_close() && self.wrote_required(declared)
     }
 
     fn finish(self: Box<Self>, out: &mut Events) {

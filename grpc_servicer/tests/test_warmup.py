@@ -921,18 +921,20 @@ class _Seen:
         self.requests: list[tuple[int, int]] = []
         self.ranks: list[int | None] = []
         self.bootstraps: list[tuple[str, int] | None] = []
+        self.logprobs: list[tuple[bool, int]] = []
         self.flushes = 0
         self.inflight = 0
         self.max_inflight = 0
         self.lock = threading.Lock()
 
-    def enter(self, prompt_len, max_tokens, rank=None, bootstrap=None):
+    def enter(self, prompt_len, max_tokens, rank=None, bootstrap=None, logprob=(False, 0)):
         with self.lock:
             self.inflight += 1
             self.max_inflight = max(self.max_inflight, self.inflight)
             self.requests.append((prompt_len, max_tokens))
             self.ranks.append(rank)
             self.bootstraps.append(bootstrap)
+            self.logprobs.append(logprob)
 
     def leave(self):
         with self.lock:
@@ -1000,7 +1002,12 @@ class _SglangEngine(sgl_grpc.SglangSchedulerServicer):
             bootstrap = (disaggregated.bootstrap_host, disaggregated.bootstrap_room)
         shape = (len(request.tokenized.input_ids), params.max_new_tokens)
         rank = request.data_parallel_rank if request.HasField("data_parallel_rank") else None
-        self.seen.enter(*shape, rank, bootstrap=bootstrap)
+        self.seen.enter(
+            *shape,
+            rank,
+            bootstrap=bootstrap,
+            logprob=(bool(request.return_logprob), int(request.logprob_start_len)),
+        )
         time.sleep(0.01)
         self.seen.leave()
         if self.refuse(*shape):
@@ -1119,6 +1126,34 @@ def test_the_sglang_wire_carries_a_lone_legs_stand_in_bootstrap():
         (0, ("2.2.2.2", 0)),
         (1, ("2.2.2.2", 1)),
     }
+
+
+def test_the_sglang_wire_forwards_return_logprob_with_start_len_zero():
+    """A logprob warm-up request sets return_logprob=True and logprob_start_len=0
+    on the SGLang proto wire while ordinary requests leave return_logprob off."""
+    seen = _Seen()
+    server, target = _serve(sgl_grpc.add_SglangSchedulerServicer_to_server, _SglangEngine(seen))
+    try:
+        wire = sglang_warmup.warmup_wire(target)
+        try:
+            plan = plan_warmup(
+                dataclasses.replace(
+                    SMALL,
+                    lone_leg_bootstrap="2.2.2.2",
+                    prefill_only=True,
+                    prefill_only_step=True,
+                    logprob_warmup=True,
+                ),
+                "fast",
+            )
+            report = run_warmup(plan, wire, budget_secs=30, request_timeout_secs=10)
+        finally:
+            wire.close()
+    finally:
+        server.stop(0)
+    assert report.covered == len(plan.steps) and report.errors == 0
+    assert seen.logprobs.count((True, 0)) == 1
+    assert all(entry in ((False, 0), (True, 0)) for entry in seen.logprobs)
 
 
 @pytest.mark.parametrize(
@@ -1601,11 +1636,12 @@ def test_a_lone_legs_plan_marks_every_request_and_says_so():
 
 @pytest.mark.parametrize("level", ["fast", "full"])
 @pytest.mark.parametrize("ranks", [1, 2])
-def test_an_engine_that_runs_prefill_alone_plans_one_request(level, ranks):
+def test_an_engine_that_runs_prefill_alone_plans_one_small_request_by_default(level, ranks):
     # The prefill side of a disaggregated pair never decodes, and an engine
     # release that keeps every stand-in transfer's KV ran a side's pool dry
-    # under a ladder of them: its plan is one request of the smallest shape
-    # per rank, so at most a rank's worth of stand-in transfers is ever held.
+    # under a ladder of them: by default its plan is one request of the
+    # smallest shape per rank, so at most one small stand-in transfer per rank
+    # is held.
     lone = dataclasses.replace(SMALL, lone_leg_bootstrap="2.2.2.2", data_parallel_size=ranks)
     prefill_only = plan_warmup(dataclasses.replace(lone, prefill_only=True), level)
     both = plan_warmup(lone, level)
@@ -1613,7 +1649,7 @@ def test_an_engine_that_runs_prefill_alone_plans_one_request(level, ranks):
         both.steps
     ) > ranks + 1
     assert [s.kind for s in prefill_only.steps] == ["prefill"]
-    assert [s.name for s in prefill_only.steps] == ["one request on the prefill side"]
+    assert [s.name for s in prefill_only.steps] == ["prefill 8 tokens"]
     assert len(prefill_only.steps[0].requests) == ranks
     assert {r.prompt_tokens for r in prefill_only.steps[0].requests} == {
         warmup.STAIRCASE_PROMPT_TOKENS
@@ -1624,12 +1660,70 @@ def test_an_engine_that_runs_prefill_alone_plans_one_request(level, ranks):
         list(range(ranks)) if ranks > 1 else [None]
     )
     assert "0 decode staircases, 1 prefill shapes" in prefill_only.describe()
-    assert "one request: this engine runs prefill alone" in prefill_only.describe()
+    assert "this engine runs prefill alone" in prefill_only.describe()
     assert "runs prefill alone" not in both.describe()
     # A single engine and the decode side keep the whole plan: the flag alone
     # shrinks it, never the stand-in bootstrap.
     assert len(plan_warmup(dataclasses.replace(SMALL, prefill_only=True), level).steps) == 1
     assert plan_warmup(SMALL, level).steps[0].kind == "decode"
+
+
+@pytest.mark.parametrize("level", ["fast", "full"])
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_an_engine_that_runs_prefill_alone_runs_the_prefill_ladder_when_enabled(level, ranks):
+    # Enabling ``prefill_only_step`` runs the full prefill ladder, multi-sequence
+    # prefill batch(es), optional logprob step, and second pass on every rank
+    # while still skipping the decode staircase.
+    lone = dataclasses.replace(
+        SMALL,
+        max_num_seqs=16,
+        max_num_batched_tokens=512,
+        max_model_len=1024,
+        lone_leg_bootstrap="2.2.2.2",
+        data_parallel_size=ranks,
+    )
+    opted_in = plan_warmup(
+        dataclasses.replace(
+            lone,
+            prefill_only=True,
+            prefill_only_step=True,
+            prefill_batch_warmup=True,
+            logprob_warmup=True,
+        ),
+        level,
+    )
+    assert not any(s.kind == "decode" for s in opted_in.steps)
+    prefill_steps = [s for s in opted_in.steps if s.kind == "prefill"]
+    again_steps = [s for s in opted_in.steps if s.kind == "again"]
+    assert again_steps and [s.requests[0].prompt_tokens for s in again_steps] == hybrid_buckets(512)
+    single_lengths = [
+        s.requests[0].prompt_tokens
+        for s in prefill_steps
+        if len(s.requests) == ranks and not s.requests[0].return_logprob
+    ]
+    assert 65 in single_lengths and 512 in single_lengths
+    if level == "full":
+        assert 384 in single_lengths  # 128-token class between 256 and 512
+    else:
+        assert 384 not in single_lengths
+    batch_steps = [s for s in prefill_steps if len(s.requests) > ranks]
+    assert [s.name for s in batch_steps] == [
+        "prefill batch 4x64 tokens",
+        "prefill batch 4x65 tokens",
+    ]
+    for step in batch_steps:
+        assert len(step.requests) == 4 * ranks
+        expected_ranks = [r for r in range(ranks) for _ in range(4)] if ranks > 1 else [None] * 4
+        assert [r.data_parallel_rank for r in step.requests] == expected_ranks
+    logprob_steps = [s for s in prefill_steps if any(r.return_logprob for r in s.requests)]
+    assert [s.name for s in logprob_steps] == ["prefill 8 tokens (logprob)"]
+    assert len(logprob_steps[0].requests) == ranks
+    assert all(r.return_logprob for r in logprob_steps[0].requests)
+    for step in opted_in.steps:
+        assert {r.max_tokens for r in step.requests} == {1}
+        assert {r.lone_leg_bootstrap for r in step.requests} == {"2.2.2.2"}
+    assert "0 decode staircases," in opted_in.describe()
+    assert "this engine runs prefill alone" in opted_in.describe()
 
 
 @pytest.mark.parametrize("level", ["fast", "full"])
@@ -1645,12 +1739,13 @@ def test_an_engine_that_runs_prefill_alone_keeps_the_media_step(level, ranks):
     plan = plan_warmup(dataclasses.replace(lone, media_leg=True), level)
     assert [s.kind for s in plan.steps] == ["prefill", "media"]
     assert [s.name for s in plan.steps] == [
-        "one request on the prefill side",
+        "prefill 8 tokens",
         "one media item through the engine's media path",
     ]
     text, media = plan.steps
     assert [len(text.requests), len(media.requests)] == [ranks, ranks]
     assert not any(r.media for r in text.requests) and all(r.media for r in media.requests)
+    assert {r.prompt_tokens for r in text.requests} == {warmup.STAIRCASE_PROMPT_TOKENS}
     assert {r.prompt_tokens for r in media.requests} == {warmup.STAIRCASE_PROMPT_TOKENS}
     assert {r.max_tokens for r in media.requests} == {1}
     assert {r.lone_leg_bootstrap for r in media.requests} == {"2.2.2.2"}
@@ -1658,11 +1753,217 @@ def test_an_engine_that_runs_prefill_alone_keeps_the_media_step(level, ranks):
         list(range(ranks)) if ranks > 1 else [None]
     )
     assert "one media item" in plan.describe()
-    assert "one request: this engine runs prefill alone" in plan.describe()
+    assert "this engine runs prefill alone" in plan.describe()
+    # Enabling the prefill ladder places the ladder and second pass before the media step.
+    with_step = plan_warmup(
+        dataclasses.replace(lone, prefill_only_step=True, media_leg=True), level
+    )
+    assert not any(s.kind == "decode" for s in with_step.steps)
+    assert all(len(step.requests) == ranks for step in with_step.steps)
+    assert with_step.steps[-1].kind == "media" and with_step.steps[-1].name == media.name
+    assert any(s.name == "prefill 64 tokens" for s in with_step.steps)
+    assert any(s.kind == "again" for s in with_step.steps)
     # The media step is the same step a whole plan ends its shapes with.
     whole = plan_warmup(dataclasses.replace(SMALL, media_leg=True), level)
     assert [s.name for s in whole.steps if s.kind == "media"] == [media.name]
     assert not any(s.kind == "media" for s in plan_warmup(lone, level).steps)
+
+
+@pytest.mark.parametrize(
+    "step,context,reserve,limit",
+    [
+        (4096, 4096, 6, 4089),
+        (16384, 8192, 6, 8185),
+        (8, 256, 0, 8),
+        (4, 256, 0, 4),
+        (64, 12, 6, 5),
+        (1, 256, 0, 1),
+    ],
+)
+def test_prefill_shapes_fit_the_step_and_context_reserve(step, context, reserve, limit):
+    """Even a short batch must fit the remaining token budget."""
+    inputs = dataclasses.replace(
+        SMALL,
+        max_num_seqs=4,
+        max_num_batched_tokens=step,
+        max_model_len=context,
+        context_reserve_tokens=reserve,
+        prefill_only=True,
+    )
+    minimal = plan_warmup(inputs)
+    assert [s.prompt_tokens for s in minimal.steps] == [min(8, limit)]
+    ladder = plan_warmup(
+        dataclasses.replace(
+            inputs, prefill_only_step=True, prefill_batch_warmup=True, logprob_warmup=True
+        )
+    )
+    assert max(r.prompt_tokens for s in ladder.steps for r in s.requests) == limit
+    assert all(s.prompt_tokens <= limit for s in ladder.steps)
+
+
+def test_prefill_batch_shapes_cover_aligned_unaligned_and_clamp_to_window_and_limit():
+    """Multi-sequence prefill batches target 4x64 and 4x65 and clamp cleanly."""
+    # prefill_only_step alone must not add multi-sequence batches on non-prefill_only plans.
+    non_prefill = plan_warmup(dataclasses.replace(SMALL, prefill_only_step=True), "fast")
+    assert not any(s.name.startswith("prefill batch ") for s in non_prefill.steps)
+    assert warmup._prefill_batch_shapes(window=128, limit=8192) == ((4, 64), (4, 65))
+    assert warmup._prefill_batch_shapes(window=2, limit=8192) == ((2, 64), (2, 65))
+    assert warmup._prefill_batch_shapes(window=128, limit=160) == ((2, 64), (2, 65))
+    assert warmup._prefill_batch_shapes(window=128, limit=129) == ((2, 64),)
+    assert warmup._prefill_batch_shapes(window=4, limit=64) == ((4, 8),)
+    assert warmup._prefill_batch_shapes(window=4, limit=5) == ((2, 2),)
+    assert warmup._prefill_batch_shapes(window=4, limit=2) == ((2, 1),)
+    assert warmup._prefill_batch_shapes(window=1, limit=8192) == ()
+    assert warmup._prefill_batch_shapes(window=4, limit=1) == ()
+
+
+def test_prefill_step_accepts_auto_and_boolean_aliases():
+    for auto_text in (None, "", "auto", "  AUTO "):
+        assert sglang_warmup.parse_prefill_step(auto_text) == "auto"
+    for off_text in ("off", "0", "false", "no", "none", "  OFF "):
+        assert sglang_warmup.parse_prefill_step(off_text) == "off"
+    for on_text in ("on", "1", "true", "yes", "  ON "):
+        assert sglang_warmup.parse_prefill_step(on_text) == "on"
+    for bad_text in ("4096", "step", "maybe"):
+        with pytest.raises(ValueError) as caught:
+            sglang_warmup.parse_prefill_step(bad_text)
+        assert sglang_warmup.PREFILL_STEP_ENV in str(caught.value) and repr(bad_text) in str(
+            caught.value
+        )
+
+
+def test_standin_probe_requires_a_confirmed_empty_final_chunk(monkeypatch):
+    from smg_grpc_servicer.sglang import compat
+
+    module = "sglang.srt.disaggregation.fake.conn"
+    monkeypatch.setitem(sys.modules, module, None)
+    assert not compat.standin_kv_freed()
+
+    class CustomSender:
+        def __new__(cls, required_arg):
+            return super().__new__(cls)
+
+        def should_send_kv_chunk(self, num_pages, last_chunk):
+            return True
+
+    class OlderSender:
+        def should_send_kv_chunk(self, num_pages):
+            return num_pages > 0
+
+    class BaseSender:
+        def should_send_kv_chunk(self, num_pages, last_chunk):
+            return num_pages > 0
+
+    class EmptyFinalChunkSender:
+        def should_send_kv_chunk(self, num_pages, last_chunk):
+            return num_pages > 0 or last_chunk
+
+    for sender in (object, CustomSender, OlderSender, BaseSender, EmptyFinalChunkSender):
+        monkeypatch.setitem(sys.modules, module, SimpleNamespace(FakeKVSender=sender))
+        assert compat.standin_kv_freed() is (sender is EmptyFinalChunkSender), sender
+
+
+def test_unexpected_standin_probe_failure_logs_the_cause_and_keeps_the_small_plan(
+    monkeypatch, caplog
+):
+    """An installed sender can fail even when the method signature matches."""
+    from smg_grpc_servicer.sglang import compat
+
+    class BrokenSender:
+        def should_send_kv_chunk(self, num_pages, last_chunk):
+            raise RuntimeError("sender unavailable")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.fake.conn",
+        SimpleNamespace(FakeKVSender=BrokenSender),
+    )
+    assert not compat.standin_kv_freed()
+    assert "RuntimeError: sender unavailable" in caplog.text
+
+
+def test_auto_checks_empty_final_chunk_support(monkeypatch, caplog):
+    from smg_grpc_servicer.sglang import compat
+
+    monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: True)
+    monkeypatch.setattr(compat, "get_disaggregation_types", lambda: (object, "2.2.2.2"))
+    args = SimpleNamespace(
+        disaggregation_mode="prefill",
+        chunked_prefill_size=4096,
+        context_length=32768,
+        dp_size=2,
+    )
+    facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
+
+    caplog.set_level(logging.INFO, logger="smg_grpc_servicer.sglang.warmup")
+    caplog.clear()
+    auto_on_inputs = sglang_warmup.warmup_inputs(args, facts)
+    assert auto_on_inputs.prefill_only is True and auto_on_inputs.prefill_only_step is True
+    assert (
+        "full prefill ladder enabled" in caplog.text
+        and "accepts an empty final KV chunk" in caplog.text
+    )
+    auto_plan = plan_warmup(auto_on_inputs, "fast")
+    assert not any(s.kind == "decode" for s in auto_plan.steps)
+    assert any(s.name == "prefill 65 tokens" for s in auto_plan.steps)
+    assert any(s.name == "prefill 4096 tokens" for s in auto_plan.steps)
+    assert any(s.name == "prefill batch 4x64 tokens" for s in auto_plan.steps)
+    assert any(s.name == "prefill batch 4x65 tokens" for s in auto_plan.steps)
+    assert any(s.name == "prefill 8 tokens (logprob)" for s in auto_plan.steps)
+    for step in auto_plan.steps:
+        assert {r.lone_leg_bootstrap for r in step.requests} == {"2.2.2.2"}
+        assert set(r.data_parallel_rank for r in step.requests) == {0, 1}
+
+    caplog.clear()
+    forced_off = plan_warmup(sglang_warmup.warmup_inputs(args, facts, prefill_step="off"), "fast")
+    assert [s.name for s in forced_off.steps] == ["prefill 8 tokens"]
+    assert "minimal single-request stand-in" in caplog.text and "=off" in caplog.text
+
+    # On older/absent SGLang, ``auto`` stays minimal while explicit ``on`` forces the ladder.
+    monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: False)
+    caplog.clear()
+    auto_off = plan_warmup(sglang_warmup.warmup_inputs(args, facts), "fast")
+    assert [s.name for s in auto_off.steps] == ["prefill 8 tokens"]
+    assert "empty final KV chunk support unconfirmed" in caplog.text
+    forced_on = plan_warmup(sglang_warmup.warmup_inputs(args, facts, prefill_step="on"), "fast")
+    assert any(s.name == "prefill 4096 tokens" for s in forced_on.steps)
+    assert any(s.name == "prefill batch 4x65 tokens" for s in forced_on.steps)
+
+    # Boolean compatibility (prefill_step=True / False) still works for direct callers.
+    assert sglang_warmup.warmup_inputs(args, facts, prefill_step=True).prefill_only_step is True
+    assert sglang_warmup.warmup_inputs(args, facts, prefill_step=False).prefill_only_step is False
+
+    # On decode or single roles, prefill_step leaves prefill_only_step False.
+    for role in ("decode", "null"):
+        other = sglang_warmup.warmup_inputs(
+            SimpleNamespace(disaggregation_mode=role, chunked_prefill_size=4096),
+            facts,
+            prefill_step="on",
+        )
+        assert other.prefill_only is False and other.prefill_only_step is False
+
+
+@pytest.mark.parametrize(
+    "chunk, width, expected", [(8192, 1, 8192), (4096, 2, 4096), (-1, 1, 16384)]
+)
+def test_sglang_uses_resolved_chunk_and_context_but_splits_the_raw_window(
+    monkeypatch, chunk, width, expected
+):
+    """The engine has already divided the chunk size by the attention DP width."""
+    resolved = SimpleNamespace(
+        chunked_prefill_size=chunk,
+        attn_dp_size=width,
+        max_prefill_tokens=16384,
+        context_length=16384,
+        max_running_requests=256,
+    )
+    monkeypatch.setattr(sglang_warmup, "resolved_server_args", lambda _: resolved)
+    args = SimpleNamespace(max_running_requests=128, chunked_prefill_size=None)
+    inputs = sglang_warmup.warmup_inputs(args, {"max_context_length": 32768})
+    assert inputs.max_num_batched_tokens == expected
+    assert inputs.max_model_len == 16384
+    assert inputs.max_num_seqs == 128 // width
+    assert inputs.data_parallel_size == width
 
 
 def test_the_sglang_inputs_come_from_the_server_arguments_and_the_facts(monkeypatch, caplog):
@@ -1712,6 +2013,7 @@ def test_the_sglang_inputs_come_from_the_server_arguments_and_the_facts(monkeypa
     # An aggregated engine of two ranks plans both on the wire that pins; on
     # the Python servicer's wire, which forwards no pin, the plan is one
     # rank's and a WARNING says the other rank pays the first-time cost.
+    caplog.clear()
     caplog.set_level(logging.WARNING, logger="smg_grpc_servicer.sglang.warmup")
     assert sglang_warmup.warmup_inputs(SimpleNamespace(dp_size=2), facts).data_parallel_size == 2
     assert not caplog.records
@@ -1782,6 +2084,67 @@ def test_the_sglang_inputs_cover_every_rank_and_the_tokenspeed_ones_say_when_the
     assert not caplog.records
 
 
+def test_sglang_warmup_inputs_divides_running_window_by_attention_dp_width():
+    """Attention DP splits --max-running-requests across ranks; plain DP keeps the full window."""
+    facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
+
+    # Pinned-release attention DP: dp_size=8 with enable_dp_attention=True.
+    pinned = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=8, enable_dp_attention=True, max_running_requests=128), facts
+    )
+    assert (pinned.max_num_seqs, pinned.data_parallel_size) == (16, 8)
+
+    # Newer-release rewritten attention DP: attn_dp_size=8 with dp_size=1.
+    rewritten = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=1, attn_dp_size=8, max_running_requests=128), facts
+    )
+    assert (rewritten.max_num_seqs, rewritten.data_parallel_size) == (16, 8)
+
+    # Mixed plain DP + attention DP: window divides by attention_dp_width only.
+    mixed = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=2, attn_dp_size=4, max_running_requests=128), facts
+    )
+    assert (mixed.max_num_seqs, mixed.data_parallel_size) == (32, 8)
+
+    # Plain DP keeps the full configured window on every rank.
+    plain_dp = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=4, enable_dp_attention=False, max_running_requests=64), facts
+    )
+    assert (plain_dp.max_num_seqs, plain_dp.data_parallel_size) == (64, 4)
+
+    # A configured window smaller than attention_dp_width clamps to 1 rather than 0 (DEFAULT_WINDOW).
+    tiny = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=1, attn_dp_size=8, max_running_requests=4), facts
+    )
+    assert tiny.max_num_seqs == 1
+
+    # Unset window remains 0 so the planner falls back to DEFAULT_WINDOW.
+    unset = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=1, attn_dp_size=8, max_running_requests=None), facts
+    )
+    assert unset.max_num_seqs == 0
+
+    # Unpinned plans (pins_ranks=False, Python servicer) collapse to one batch
+    # that the engine's DP load balancer spreads across all ranks, so they keep
+    # the full configured window instead of dividing it twice.
+    unpinned_pinned_args = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=8, enable_dp_attention=True, max_running_requests=128),
+        facts,
+        pins_ranks=False,
+    )
+    assert (unpinned_pinned_args.max_num_seqs, unpinned_pinned_args.data_parallel_size) == (128, 1)
+
+    unpinned_rewritten_args = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=1, attn_dp_size=8, max_running_requests=128),
+        facts,
+        pins_ranks=False,
+    )
+    assert (unpinned_rewritten_args.max_num_seqs, unpinned_rewritten_args.data_parallel_size) == (
+        128,
+        1,
+    )
+
+
 def test_the_tokenspeed_inputs_leave_the_engine_its_two_positions_or_its_draft_window():
     facts = {"max_context_length": 8192, "vocab_size": 248320}
     # The engine's scheduler keeps two positions beyond prompt and output
@@ -1824,7 +2187,8 @@ def test_a_one_process_engine_plans_the_ladder_and_a_wider_layout_the_remainders
         )
 
     # One process: no collective to deadlock against, so the length classes
-    # alone, and the same step count as the other engines plan for the window.
+    # alone (109 steps); SGLang adds its two multi-sequence prefill batches
+    # (4x64, 4x65) and one logprob prefill step (112 steps).
     one = tokenspeed(1)
     assert one.every_prefill_length is False
     plan = plan_warmup(one)
@@ -1837,7 +2201,7 @@ def test_a_one_process_engine_plans_the_ladder_and_a_wider_layout_the_remainders
             facts,
         )
     )
-    assert len(plan.steps) == len(sglang.steps) == 109
+    assert len(plan.steps) == 109 and len(sglang.steps) == 112
     assert plan.prompt_tokens < 400_000  # not the 33 million of every count
     # More than one process, or a layout the arguments do not state: every
     # count up to the step, as before, with the edge bounded.

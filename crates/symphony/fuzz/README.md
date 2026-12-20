@@ -4,7 +4,7 @@ Coverage-guided fuzz targets for the engine, built with [cargo-fuzz](https://git
 on libFuzzer. A target feeds the fuzzer's bytes to an engine as an output cut into deltas and
 asserts the crate's contract on every input; libFuzzer mutates the bytes towards new code paths,
 so the shapes it composes are not limited to what a recording or a seeded scramble has shown. The
-checks are in `src/lib.rs`, whose module doc lists them: no failed `feed` and no panic;
+checks are in `src/lib.rs`: no failed `feed` and no panic;
 conservation of every byte; what the parser says not depending on the cuts; well-formed call
 streams with whole JSON arguments when a call ends (at a terminal's close or at the stream's end)
 unless a `Malformed` event came while it was open; and the adapters rendering any sequence, the
@@ -163,9 +163,9 @@ would release them. An input shorter than twelve bytes is an output read whole w
 its table's own output and every mutation of it stays a case, and a dictionary per target: every
 terminal of its table (of every table for `any_table`), the declared names and the atoms of the
 call syntaxes, which lets libFuzzer compose markers it would otherwise have to discover byte by
-byte. A dictionary word is at most 64 bytes, libFuzzer's limit; `prepare` refuses a longer entry
-rather than let the driver skip it without a word. The harness's tests decode the seeds as written
-and read the dictionaries back.
+byte. A dictionary word is at most 64 bytes, libFuzzer's limit; `prepare` cuts a longer entry into
+words on character boundaries, each a line of its own, rather than let the driver skip it without
+a word. The harness's tests decode the seeds as written and read the dictionaries back.
 
 The slices come from bellwether's recorded sets, not from this repository (`../tests/common/slices.rs`,
 shared with the crate's bench): for each table that stands for a call syntax, the hand-written

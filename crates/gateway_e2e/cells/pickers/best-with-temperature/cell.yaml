@@ -1,0 +1,29 @@
+shows: Under a best-with-temperature profile the worker with the worse score is drawn too, less often than the better one.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # A queue of a million tokens. A send no report shows yet counts 1,024
+  # tokens, so `a` keeps the better score for the whole cell.
+  - state_load: { worker: b, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - until:
+      gateway_reads: { worker: a, waiting: 0 }
+  - until:
+      gateway_reads: { worker: b, waiting: 1 }
+  - send: { as: draws, count: 400 }
+
+expect:
+  # Scores 1 and 0 at temperature 1 weigh `b` at 1 / (1 + e), about 108
+  # of 400. The bounds lie over four standard deviations off. The `best`
+  # picker would send `b` none, and the `random` picker about 200.
+  - answers:
+      of: draws
+      status: 200
+      worker: { a: { min: 255 }, b: { min: 70 } }
+  - received: { a: { min: 255 }, b: { min: 70 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: tempered }
+      is: 400

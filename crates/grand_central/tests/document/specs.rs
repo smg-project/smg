@@ -1,0 +1,74 @@
+//! Each spec file in `tests/specs` must have a row in [`DIGESTS`] or [`REFUSALS`], and each row a
+//! file.
+
+use std::{collections::BTreeMap, fs, path::Path};
+
+use smg_grand_central::document::PolicySpec;
+
+const DIGESTS: &[(&str, &str)] = &[
+    (
+        "admission-bare-key.yaml",
+        "sha256:2059651ae799e2a8b87b369bece343fce46a102f351fdc7e71358fe7951a1eb1",
+    ),
+    (
+        "one-profile.yaml",
+        "sha256:ecd550ee37486c71cbae1817f075ae165d9823e45a2599f52db99cf87fba9437",
+    ),
+    (
+        "pair-and-single.yaml",
+        "sha256:332785c1887841d0fa9e7058a6269da7f7104abfc3d8967369a6430255ceb60c",
+    ),
+    (
+        "single-and-overload.yaml",
+        "sha256:291d767c2abcb2cb50902cae18c511ddfc0d5014b1d4b758dcf96f6065023d04",
+    ),
+    (
+        "pair-and-single-admissions.yaml",
+        "sha256:e1299cf57afbf403f372654cd0a3b52480982754ccbaf59792ac85a7b62b8d10",
+    ),
+];
+
+const REFUSALS: &[(&str, &str)] = &[(
+    "no-api-version.yaml",
+    "missing field `apiVersion` at line 2 column 1",
+)];
+
+fn verdict(text: &str) -> Result<String, String> {
+    let spec: PolicySpec = serde_yaml::from_str(text).map_err(|err| err.to_string())?;
+    spec.validate().map_err(|err| err.to_string())?;
+    let digest = spec.digest().map_err(|err| err.to_string())?;
+    Ok(digest.to_string())
+}
+
+#[test]
+fn every_spec_of_the_folder_keeps_its_digest_or_its_refusal() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs");
+    let found: BTreeMap<String, Result<String, String>> = fs::read_dir(&dir)
+        .expect("the folder is readable")
+        .map(|entry| {
+            let path = entry.expect("an entry is readable").path();
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let text = fs::read_to_string(&path).expect("a spec is readable");
+            (name, verdict(&text))
+        })
+        .collect();
+    let taken = DIGESTS
+        .iter()
+        .map(|(name, digest)| ((*name).to_owned(), Ok((*digest).to_owned())));
+    let refused = REFUSALS
+        .iter()
+        .map(|(name, words)| ((*name).to_owned(), Err((*words).to_owned())));
+    let listed: BTreeMap<String, Result<String, String>> = taken.chain(refused).collect();
+    assert_eq!(
+        listed.len(),
+        DIGESTS.len() + REFUSALS.len(),
+        "a spec is listed twice"
+    );
+    assert_eq!(
+        found, listed,
+        "the folder's specs, each with its digest or its refusal, against the two lists"
+    );
+}

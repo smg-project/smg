@@ -1,0 +1,29 @@
+# The canary next decides the requests whose x-canary header is on. The
+# shadow, twin, is asked only beside the requests stable decides. Both
+# next and twin filter out the overloaded worker. A canary of 100 percent beside a
+# shadow is refused: it would leave the shadow no request.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  stable:
+    pick: round-robin
+  next:
+    filter: [not-overloaded]
+    pick: passthrough
+  twin:
+    filter: [not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    admission: worker_load
+    canary:
+      profile: next
+      header: { name: x-canary, values: ["on"] }
+    shadow: twin

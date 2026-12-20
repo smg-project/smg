@@ -112,13 +112,13 @@ class _SamplingParamsBase:
 @pytest.mark.gpu(1)
 @pytest.mark.e2e
 @pytest.mark.model("Qwen/Qwen2.5-14B-Instruct")
-@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen", "--history-backend", "memory"])
+@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen3", "--history-backend", "memory"])
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 class TestSamplingParamsLocal(_SamplingParamsBase):
     """Regular model (Qwen via SGLang).
 
     The two ``stop`` rows read the gateway's own trim of the matched sequence; the Harmony
-    class has its own, where the sequence stays as the suffix of the output.
+    class has its own, which read the reasoning where a stop ends the turn before the answer.
     """
 
     def test_stop_sequence_ends_the_answer(self, model, api_client, mock_answers):
@@ -177,10 +177,10 @@ class TestSamplingParamsLocal(_SamplingParamsBase):
 class TestSamplingParamsHarmony(_SamplingParamsBase):
     """Harmony model (gpt-oss-20b via all gRPC backends).
 
-    The two ``stop`` rows read the Harmony shape of a stopped turn: the engine ends the
-    output at the sequence and the sequence stays as the suffix (the Harmony
-    detokenization is not channel-aware, as the chat rows of this model read it). On the
-    mock the engine's part is stated, so the rows read the shape; on an engine the
+    The two ``stop`` rows read the gateway's own trim of the matched sequence, as the
+    regular class reads it and as the chat rows of this model read it. A stop may end the
+    turn inside the analysis channel, so the rows read the answer's text or, where the turn
+    has none, the reasoning's. On the mock the engine's part is stated; on an engine the
     forwarded ``stop`` is what ends the answer, and a dropped one runs on to the count's
     end.
     """
@@ -199,8 +199,8 @@ class TestSamplingParamsHarmony(_SamplingParamsBase):
         return ""
 
     def test_stop_sequence_ends_the_answer(self, model, api_client, mock_answers):
-        """A ``stop`` sequence on a Harmony Responses request ends the answer on the
-        sequence, as it does on the chat path of this model."""
+        """A ``stop`` sequence on a Responses request of this model ends the answer and
+        is trimmed from the output, as it is on the chat path of this model."""
         mock_answers.enqueue("1,", finish_reason="stop", matched_stop=",")
         resp = api_client.responses.create(
             model=model,
@@ -211,17 +211,15 @@ class TestSamplingParamsHarmony(_SamplingParamsBase):
         )
         assert resp.status == "completed"
         text = self._answer_text(resp)
-        assert text, "the text up to the stop sequence is the answer"
-        assert text.endswith(","), (
-            f"the stop sequence ',' should be the suffix of the output: {text!r}"
-        )
+        assert text, "the text before the stop sequence is the answer"
+        assert "," not in text, f"the stop sequence ',' should not appear in the output: {text!r}"
         assert "2" not in text, f"the answer ran past the stop sequence: {text!r}"
 
     def test_stop_sequence_ends_the_streamed_answer(self, model, api_client, mock_answers):
-        """The same ``stop`` sequence, in its list form, on a streamed request: the text
-        deltas end on the sequence and so does the terminal event's object. A turn the stop
-        ended inside the analysis channel streams no text on this pipeline (its reasoning
-        item carries none), so the text that did stream is what the row reads."""
+        """The same ``stop`` sequence, in its list form, on a streamed request: neither the
+        text deltas nor the terminal event's object carry the sequence. A turn the stop
+        ended inside the analysis channel streams no text delta, so the text that did
+        stream is what the row reads."""
         mock_answers.enqueue("1,", finish_reason="stop", matched_stop=",")
         stream = api_client.responses.create(
             model=model,
@@ -241,8 +239,5 @@ class TestSamplingParamsHarmony(_SamplingParamsBase):
         assert resp.output_text == text, (
             f"the terminal object's text is the streamed text: {resp.output_text!r} vs {text!r}"
         )
-        if text:
-            assert text.endswith(","), (
-                f"the stop sequence ',' should be the suffix of the streamed text: {text!r}"
-            )
+        assert "," not in text, f"the stop sequence ',' should not appear in the deltas: {text!r}"
         assert "2" not in text, f"the answer ran past the stop sequence: {text!r}"

@@ -43,14 +43,12 @@ impl QuestionKind {
     }
 }
 
-/// Share the HTTP adapter's supported-input validation and native question
-/// mapping. After encoding, only the response mapping survives in `scoring`.
 pub(crate) async fn prepare_decisions(
     request: &DecisionsRequest,
     tokenizer: Arc<dyn Tokenizer>,
-    answers_open_reasoning: bool,
 ) -> Result<(Vec<DecisionPrompt>, DecisionScoring), String> {
     let mut adapter = SglangDecisionAdapter::new(request)?;
+    let answers_open_reasoning = starts_with_reasoning(&request.model);
     let native = adapter.request();
     let state = render_text(&native["state"]);
     let questions = native["questions"]
@@ -59,9 +57,8 @@ pub(crate) async fn prepare_decisions(
     let mut prompts = Vec::with_capacity(questions.len());
     let mut kinds = Vec::with_capacity(questions.len());
     let mut pair_labels = None;
-    // The request's encodes are one call's: they run in place up to the bound
-    // and on the pool past it (a probe of a few bytes yields the worker
-    // instead), so no worker holds the request for longer.
+    // One budget for all the request's encodes: one per question would let the request hold a
+    // worker past the bound.
     let mut budget = InPlaceBudget::default();
     for (name, question) in questions {
         let kind = match question["type"].as_str() {
@@ -111,9 +108,8 @@ pub(crate) async fn prepare_decisions(
                 (text.as_str(), ids.as_slice())
             });
         let mut label_ids = Vec::with_capacity(labels.len());
-        // Check labels at this prompt's answer position, never in isolation.
-        // A verified added-token boundary permits the same bounded suffix
-        // check as native SGLang, avoiding repeated encoding of the evidence.
+        // Check labels at this prompt's answer position, never in isolation, since tokenization
+        // depends on the preceding text.
         for label in labels {
             let Some(id) =
                 label_token_id(&tokenizer, label_text, label_prefix, &label, &mut budget).await?
@@ -204,11 +200,6 @@ fn render_prompt(tokenizer: &Arc<dyn Tokenizer>, content: &str) -> Result<String
     if !matches!(rendered.encoding, PromptEncoding::FromText)
         || rendered.unbilled_prompt_tokens != 0
     {
-        // A renderer that prepared the encode itself: a template rendered by
-        // segments, or a control-token spelling inside the request text that
-        // the renderer keeps as text. Decisions encodes its prompt and the
-        // answer labels from the text, so it needs a text that encodes to
-        // the prompt's ids.
         return Err(
             "Decisions requires a prompt whose text encodes to its ids: this renderer \
                     prepared a deferred encode (a template rendered by segments, or a \
@@ -217,6 +208,26 @@ fn render_prompt(tokenizer: &Arc<dyn Tokenizer>, content: &str) -> Result<String
         );
     }
     Ok(rendered.text)
+}
+
+/// The checkpoints matched here can generate a thought before the answer even when the template
+/// writes no marker; Decisions scores the first generated token.
+fn starts_with_reasoning(model: &str) -> bool {
+    let checkpoint = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let mut parts = checkpoint.split('-');
+    match (parts.next(), parts.next()) {
+        (Some("deepseek"), Some("r1")) | (Some("step"), Some("3")) | (Some("step3"), _) => true,
+        (Some("kimi"), Some("k2")) => parts.next() == Some("thinking"),
+        (Some("minimax" | "mm"), Some(version)) => version.split('.').next() == Some("m2"),
+        (Some("qwen" | "qwen3"), Some(variant)) => {
+            variant == "thinking" || parts.any(|part| part == "thinking")
+        }
+        _ => false,
+    }
 }
 
 fn reject_reasoning(
@@ -245,9 +256,8 @@ fn reject_reasoning(
             ..Default::default()
         },
     );
-    // HyV4 templates use a model-specific suffix on their think tags. Include
-    // either opening or closing tags, since an always-reasoning parser may
-    // need only an explicit closing tag at the answer position.
+    // HyV4 templates use a model-specific suffix on their think tags; a reasoning-first checkpoint
+    // may need only a closing tag at the answer position.
     let suffixed: Vec<_> = [suffix, reply.as_deref().unwrap_or_default()]
         .into_iter()
         .flat_map(suffixed_reasoning_markers)
@@ -278,8 +288,7 @@ fn reject_reasoning(
                     .into(),
             );
         }
-        // An auxiliary completed-reply render is allowed to fail, matching
-        // native SGLang; the generation prompt check above still applies.
+        // An auxiliary completed-reply render is allowed to fail, matching native SGLang.
         if let Ok(reply) = &reply {
             if let Some(begin) = reply.rfind(closing) {
                 if let Some(answer) = reply[begin..].find("DECISION_ANSWER") {
@@ -309,9 +318,6 @@ fn suffixed_reasoning_markers(text: &str) -> impl Iterator<Item = (String, Strin
     })
 }
 
-/// The ids of `text`, charged to the call's `budget`: a request's prompts,
-/// answer boundaries and label probes encode in place up to the bound and on
-/// the pool past it, a probe of a few bytes yielding the worker instead.
 async fn encode_ids(
     tokenizer: &Arc<dyn Tokenizer>,
     text: &str,
@@ -362,9 +368,6 @@ async fn label_suffix(
     Ok(None)
 }
 
-/// The two-letter labels the tokenizer keeps as one token behind the answer
-/// boundary, probed through the call's `budget` like every other encode of
-/// the request.
 async fn encode_pair_labels(
     tokenizer: &Arc<dyn Tokenizer>,
     budget: &mut InPlaceBudget,
@@ -472,268 +475,5 @@ pub(crate) fn finish_decisions(
 }
 
 #[cfg(test)]
-mod tests {
-    use llm_tokenizer::{HuggingFaceTokenizer, MockTokenizer};
-    use serde_json::{json, Map, Value};
-
-    use super::*;
-
-    const TEMPLATE: &str = "{% for message in messages %}<{{ message.role }}>{{ message.content }}</{{ message.role }}>{% endfor %}{% if add_generation_prompt %}<assistant>{% if enable_thinking|default(true) %}<think>{% endif %}{% endif %}";
-
-    // A real HuggingFace WordLevel tokenizer and Jinja template, entirely local.
-    // Distinct labels plus added role markers exercise boundary tokenization.
-    fn tokenizer(template: &str) -> Arc<dyn Tokenizer> {
-        let dir = tempfile::tempdir().unwrap();
-        let mut vocab = Map::new();
-        for label in ["[UNK]", "yes", "no", "0", "1", "2"] {
-            vocab.insert(label.into(), json!(vocab.len()));
-        }
-        for a in b'A'..=b'Z' {
-            vocab.insert(char::from(a).to_string(), json!(vocab.len()));
-        }
-        for a in b'A'..=b'Z' {
-            for b in b'A'..=b'Z' {
-                vocab.insert(
-                    format!("{}{}", char::from(a), char::from(b)),
-                    json!(vocab.len()),
-                );
-            }
-        }
-        let added: Vec<Value> = [
-            "<user>",
-            "</user>",
-            "<assistant>",
-            "</assistant>",
-            "<think>",
-            "</think>",
-            "<think:6124c78e>",
-            "</think:6124c78e>",
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, text)| {
-            json!({"id":vocab.len()+i,"content":text,"single_word":false,
-                "lstrip":false,"rstrip":false,"normalized":false,"special":true})
-        })
-        .collect();
-        let data = json!({"version":"1.0","truncation":null,"padding":null,
-            "added_tokens":added,"normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},
-            "post_processor":null,"decoder":null,
-            "model":{"type":"WordLevel","vocab":vocab,"unk_token":"[UNK]"}});
-        let path = dir.path().join("tokenizer.json");
-        std::fs::write(&path, data.to_string()).unwrap();
-        let mut tokenizer = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
-        tokenizer.set_chat_template(template.into()).unwrap();
-        Arc::new(tokenizer)
-    }
-
-    fn request() -> DecisionsRequest {
-        serde_json::from_value(json!({"model":"test", "input":"Evidence.", "questions":[
-            {"type":"predicate","name":"same","instructions":"Is it true?"},
-            {"type":"choice","name":"same","instructions":"Choose.","choices":[
-                {"value":true},{"value":"true","description":"Literal text"}]},
-            {"type":"score","instructions":"Rate.","levels":[
-                {"label":"low"},{"label":"high","description":"Excellent"}]}
-        ]}))
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn matches_pinned_native_prompts_and_contextual_label_ids() {
-        let (prompts, _) = prepare_decisions(&request(), tokenizer(TEMPLATE), false)
-            .await
-            .unwrap();
-        assert_eq!(prompts.len(), 3);
-        assert_eq!(prompts[0].text, "<user>Evidence.\n\nIs the following true? Is it true?\nAnswer with yes or no only.</user><assistant>");
-        assert_eq!(prompts[1].text, "<user>Evidence.\n\nQuestion: Choose.\nA: o0 - {\"value\":true}\nB: o1 - {\"value\":\"true\",\"description\":\"Literal text\"}\nAnswer with the letter of one option only.</user><assistant>");
-        assert_eq!(prompts[2].text, "<user>Evidence.\n\nQuestion: Rate.\n0: {\"label\":\"low\"}\n1: {\"label\":\"high\",\"description\":\"Excellent\"}\nAnswer with the number of one level only.</user><assistant>");
-        assert_eq!(prompts[0].label_ids, [1, 2]);
-        assert_eq!(prompts[1].label_ids, [6, 7]);
-        assert_eq!(prompts[2].label_ids, [3, 4]);
-        assert!(prompts.iter().all(|prompt| !prompt.token_ids.is_empty()));
-    }
-
-    #[tokio::test]
-    async fn preserves_structured_evidence_instead_of_joining_text() {
-        let mut raw = serde_json::to_value(request()).unwrap();
-        raw["input"] = json!([{"role":"user","content":[{"type":"input_text","text":"A"},{"type":"input_text","text":"B"}]}]);
-        let request = serde_json::from_value(raw).unwrap();
-        let (prompts, _) = prepare_decisions(&request, tokenizer(TEMPLATE), false)
-            .await
-            .unwrap();
-        assert!(prompts[0].text.starts_with("<user>[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"A\"},{\"type\":\"input_text\",\"text\":\"B\"}]}]\n\n"));
-    }
-
-    #[tokio::test]
-    async fn uses_native_pair_labels_for_more_than_twenty_six_choices() {
-        let mut raw = serde_json::to_value(request()).unwrap();
-        raw["questions"] = json!([{"type":"choice","instructions":"Choose.","choices":(0..27).map(|i| json!({"value":format!("value{i}")})).collect::<Vec<_>>()}]);
-        let request = serde_json::from_value(raw).unwrap();
-        let (prompts, _) = prepare_decisions(&request, tokenizer(TEMPLATE), false)
-            .await
-            .unwrap();
-        assert!(prompts[0].text.contains("\nAA: o0 -"));
-        assert!(prompts[0].text.contains("\nBA: o26 -"));
-        assert_eq!(prompts[0].label_ids, (32..59).collect::<Vec<_>>());
-    }
-
-    #[tokio::test]
-    async fn rejects_labels_that_change_the_prompt_boundary() {
-        let template = "{% for message in messages %}{{ message.content }}{% endfor %}prefix";
-        let result = prepare_decisions(&request(), tokenizer(template), false).await;
-        assert!(result.err().unwrap().contains("distinct token"));
-    }
-
-    #[tokio::test]
-    async fn rejects_reasoning_that_cannot_be_disabled() {
-        for template in [
-            "{% for message in messages %}{{ message.content }}{% endfor %}<assistant><think>",
-            "{% for message in messages %}{% if message.role == 'assistant' %}<think>{% endif %}{{ message.content }}{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}",
-            "{% for message in messages %}{{ message.content }}{% endfor %}<assistant>◁think▷",
-            "{% for message in messages %}{{ message.content }}{% endfor %}<assistant><|START_THINKING|>",
-        ] {
-            let result = prepare_decisions(&request(), tokenizer(template), false).await;
-            assert!(result.err().unwrap().contains("reasoning"));
-        }
-    }
-
-    /// The label probes of one call charge one in-place budget: over a prompt
-    /// of a few kibibytes they encode on the calling thread up to the bound
-    /// and on the pool past it, as every one of them did below the earlier
-    /// bound.
-    #[tokio::test]
-    async fn label_probes_encode_in_place_up_to_the_bound_and_the_rest_on_the_pool() {
-        use crate::routers::grpc::testing::thread_recording_tokenizer;
-
-        let (tokenizer, ran_on) = thread_recording_tokenizer();
-        let text = "word ".repeat(1024);
-        let ids = tokenizer.encode(&text, false).unwrap().into_token_ids();
-        ran_on.lock().unwrap().clear();
-        let here = std::thread::current().id();
-
-        let mut budget = InPlaceBudget::default();
-        for label in ["A", "B", "C", "D", "E", "F"] {
-            label_token_id(&tokenizer, &text, &ids, label, &mut budget)
-                .await
-                .unwrap();
-        }
-
-        let threads = std::mem::take(&mut *ran_on.lock().unwrap());
-        assert_eq!(threads.len(), 6, "every probe is encoded");
-        assert_eq!(
-            threads.iter().filter(|t| **t == here).count(),
-            3,
-            "three probes of five kibibytes fit the bound in place; the rest go to the pool"
-        );
-    }
-
-    /// A probe of a few bytes behind a verified boundary never takes the
-    /// pool, spent share or not: it yields the worker and goes on in place.
-    #[tokio::test]
-    async fn short_probes_after_a_spent_share_stay_in_place() {
-        use crate::routers::grpc::testing::thread_recording_tokenizer;
-
-        let (tokenizer, ran_on) = thread_recording_tokenizer();
-        let mut budget = InPlaceBudget::default();
-        let prompt = "word ".repeat(3 * 1024); // 15 KiB: the share all but spent
-        encode_ids(&tokenizer, &prompt, &mut budget).await.unwrap();
-        let suffix = "assistant\n";
-        let suffix_ids = tokenizer.encode(suffix, false).unwrap().into_token_ids();
-        ran_on.lock().unwrap().clear();
-        let here = std::thread::current().id();
-
-        for probe in 0..2_000 {
-            let label = format!("{probe}");
-            label_token_id(&tokenizer, suffix, &suffix_ids, &label, &mut budget)
-                .await
-                .unwrap();
-        }
-
-        let threads = std::mem::take(&mut *ran_on.lock().unwrap());
-        assert_eq!(threads.len(), 2_000, "every probe is encoded");
-        assert!(
-            threads.iter().all(|t| *t == here),
-            "no probe of a few bytes pays the pool's round trip"
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_deferred_encoders_before_label_scoring() {
-        let tokenizer = Arc::new(MockTokenizer::new().with_deferred_chat_ids(vec![1]));
-        let result = prepare_decisions(&request(), tokenizer, false).await;
-        assert!(result.err().unwrap().contains("deferred encode"));
-    }
-
-    #[tokio::test]
-    async fn always_reasoning_parser_requires_an_explicitly_closed_block() {
-        let result = prepare_decisions(&request(), tokenizer(TEMPLATE), true).await;
-        assert!(result.err().unwrap().contains("reasoning"));
-        let template = "{% for message in messages %}<{{ message.role }}>{{ message.content }}</{{ message.role }}>{% endfor %}{% if add_generation_prompt %}<assistant><think></think>{% endif %}";
-        assert!(prepare_decisions(&request(), tokenizer(template), true)
-            .await
-            .is_ok());
-    }
-
-    #[tokio::test]
-    async fn validates_suffixed_reasoning_markers_at_the_answer_position() {
-        for template in [
-            "{% for message in messages %}{{ message.content }}{% endfor %}<assistant><think:6124c78e>",
-            "{% for message in messages %}{% if message.role == 'assistant' %}<think:6124c78e>{% endif %}{{ message.content }}{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}",
-        ] {
-            let result = prepare_decisions(&request(), tokenizer(template), false).await;
-            assert!(result.err().unwrap().contains("reasoning"));
-        }
-        let closed = "{% for message in messages %}{{ message.content }}{% endfor %}<assistant><think:6124c78e></think:6124c78e>";
-        assert!(prepare_decisions(&request(), tokenizer(closed), true)
-            .await
-            .is_ok());
-    }
-
-    #[tokio::test]
-    async fn normalizes_selected_logprobs_stably_and_maps_native_confidence() {
-        let (_, scoring) = prepare_decisions(&request(), tokenizer(TEMPLATE), false)
-            .await
-            .unwrap();
-        let response = finish_decisions(
-            &scoring,
-            "served",
-            &[
-                vec![-1001.0, -1002.0],
-                vec![0.2_f64.ln(), 0.8_f64.ln()],
-                vec![0.25_f64.ln(), 0.75_f64.ln()],
-            ],
-            42,
-        )
-        .unwrap();
-        let value = serde_json::to_value(response).unwrap();
-        assert!(
-            (value["answers"][0]["probability"].as_f64().unwrap() - 0.7310585786300049).abs()
-                < 1e-12
-        );
-        assert_eq!(value["answers"][1]["choice"], "true");
-        assert!((value["answers"][1]["confidence"].as_f64().unwrap() - 0.6).abs() < 1e-12);
-        assert_eq!(value["answers"][1]["probabilities"][0]["value"], true);
-        assert!((value["answers"][2]["score"].as_f64().unwrap() - 0.75).abs() < 1e-12);
-        assert!((value["answers"][2]["confidence"].as_f64().unwrap() - 0.5).abs() < 1e-12);
-        assert_eq!(value["model"], "served");
-        assert_eq!(value["usage"]["input_tokens"], 42);
-        assert_eq!(value["usage"]["output_tokens"], 0);
-    }
-
-    #[tokio::test]
-    async fn rejects_missing_extra_and_nonfinite_scoring_results() {
-        let (_, scoring) = prepare_decisions(&request(), tokenizer(TEMPLATE), false)
-            .await
-            .unwrap();
-        for rows in [
-            vec![],
-            vec![vec![0.0, 0.0]; 4],
-            vec![vec![0.0]; 3],
-            vec![vec![f64::NAN, 0.0]; 3],
-            vec![vec![f64::INFINITY, 0.0]; 3],
-            vec![vec![f64::NEG_INFINITY, 0.0]; 3],
-        ] {
-            assert!(finish_decisions(&scoring, "served", &rows, 42).is_err());
-        }
-    }
-}
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/decisions/scoring/tests.rs"]
+mod tests;

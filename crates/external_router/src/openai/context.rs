@@ -1,5 +1,3 @@
-//! Request context types for OpenAI router pipeline.
-
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
@@ -23,7 +21,6 @@ pub struct RequestContext {
     pub components: ComponentRefs,
     pub state: ProcessingState,
     pub storage_request_context: Option<StorageRequestContext>,
-    /// Explicit tenant identity resolved at the HTTP boundary.
     pub tenant_request_meta: Option<TenantRequestMeta>,
 }
 
@@ -38,13 +35,7 @@ pub enum RequestType {
     Responses(Arc<ResponsesRequest>),
 }
 
-#[derive(Clone)]
-pub struct SharedComponents {
-    pub client: reqwest::Client,
-}
-
 pub struct ResponsesComponents {
-    pub shared: Arc<SharedComponents>,
     pub mcp_orchestrator: Arc<McpOrchestrator>,
     pub mcp_format_registry: openai_bridge::FormatRegistry,
     pub response_storage: Arc<dyn ResponseStorage>,
@@ -53,22 +44,14 @@ pub struct ResponsesComponents {
 }
 
 pub enum ComponentRefs {
-    Shared(Arc<SharedComponents>),
+    None,
     Responses(Arc<ResponsesComponents>),
 }
 
 impl ComponentRefs {
-    pub fn client(&self) -> &reqwest::Client {
-        match self {
-            ComponentRefs::Shared(s) => &s.client,
-            ComponentRefs::Responses(r) => &r.shared.client,
-        }
-    }
-
-    /// The components of the Responses path, absent on the shared path.
     fn responses(&self) -> Option<&ResponsesComponents> {
         match self {
-            ComponentRefs::Shared(_) => None,
+            ComponentRefs::None => None,
             ComponentRefs::Responses(r) => Some(r),
         }
     }
@@ -119,7 +102,6 @@ pub struct ResponsesPayloadState {
 }
 
 impl RequestContext {
-    /// Build request context for Responses API calls.
     pub fn for_responses(
         request: Arc<ResponsesRequest>,
         headers: Option<HeaderMap>,
@@ -139,7 +121,6 @@ impl RequestContext {
         }
     }
 
-    /// Build request context for Chat Completions calls.
     pub fn for_chat(
         request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,

@@ -1,0 +1,31 @@
+# A priority header of the spec's own, with a table of two values. Every
+# caller may ask up to band 200: the cap is otherwise the default band, 0.
+# The admission counter names bands 200, 100, 0 and -100 by number, and
+# every other band as `other`.
+# One queue with no priority of its own holds every band, so the admission
+# counts each request under the band it was read into.
+apiVersion: smg.policy/v1
+view:
+  priority:
+    header: x-class
+    values: { gold: 200, lead: -100 }
+tenants:
+  "*": { max_priority: 200 }
+profiles:
+  rr:
+    pick: round-robin
+admissions:
+  # Room for every request: each passes, counted under its band.
+  bands:
+    load_limits:
+      single:
+        - limit: 1000
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      mode: count-only
+      retry_after_s: { min: 1, max: 1 }
+      queues: [{ size: 1, timeout_ms: 1000 }]
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    admission: bands

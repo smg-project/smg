@@ -19,24 +19,28 @@ const IMAGE: &str = "<|image|>";
 const VIDEO: &str = "<|video|>";
 const BEGIN: &str = "<|begin_of_image|>";
 const END: &str = "<|end_of_image|>";
-/// The serving engine samples a clip of this family with the family's own
-/// video loader, not its generic one: `trunc(duration x LOADER_FPS)` frames,
-/// at most this many, by a walk at twice the rate re-spread evenly over the
-/// clip; its processor then takes the frames as they come (and resamples a
-/// clip the loader kept whole with the same rule, which changes nothing). A
-/// clip costs on this path what it costs on the engine's own server only
-/// when the frames are the same.
+/// The loader keeps `trunc(duration x LOADER_FPS)` frames of a clip, at most this many, by a walk
+/// at twice the rate re-spread evenly; its processor takes them as they come.
 const LOADER_MAX_FRAMES: usize = 2048;
-/// The rate the family's loader samples at: the default of its sampling
-/// kwargs, which the servicer refuses to override for this family, never a
-/// rate the processor config states (the reference video processor's own
-/// `fps`, 2 on the released checkpoints, reaches only its own re-sample of a
-/// clip the loader kept whole).
+/// The loader's sampling rate: the default of its sampling kwargs, which the servicer refuses
+/// to override for this family; the processor config's `fps` reaches only a whole-clip re-sample.
 const LOADER_FPS: f64 = 2.0;
-/// Frames per temporal group: the engine's timestamps take every second
-/// sampled frame, whatever the configured temporal patch size; the loader's
-/// walk is scaled by the same two.
+/// Frames per temporal group: the engine's timestamps take every second sampled frame, whatever
+/// the configured temporal patch size; the loader's walk is scaled by the same two.
 const FRAMES_PER_GROUP: usize = 2;
+
+/// The family's loader hands its picks ascending, so one pass suffices; any other order is sorted
+/// with its places so no item is searched for among those kept before it.
+fn first_occurrences<T: Copy + Ord>(items: &[T]) -> Vec<T> {
+    if items.is_sorted_by(|before, after| before < after) {
+        return items.to_vec();
+    }
+    let mut placed: Vec<(T, usize)> = items.iter().copied().zip(0..).collect();
+    placed.sort_unstable();
+    placed.dedup_by_key(|entry| entry.0);
+    placed.sort_unstable_by_key(|entry| entry.1);
+    placed.into_iter().map(|entry| entry.0).collect()
+}
 
 pub(super) struct Glm53FlashSpec;
 
@@ -45,21 +49,14 @@ impl Glm53FlashSpec {
         metadata.config_token_id("image_token_id")
     }
 
-    /// The timestamp the engine's own server writes before each temporal
-    /// group of a clip its loader sampled: the whole second of the group's
-    /// first frame, the groups being consecutive pairs of the distinct
-    /// sampled frames with an odd last frame repeated. `None` when the
-    /// decoder reported no usable sampling.
+    /// The engine's timestamp per temporal group: the whole second of the group's first distinct
+    /// sampled frame, an odd last frame repeated; `None` when the decoder reported no usable
+    /// sampling.
     fn group_seconds(sampling: &VideoSamplingInfo) -> Option<Vec<f64>> {
         if !(sampling.source_fps.is_finite() && sampling.source_fps > 0.0) {
             return None;
         }
-        let mut distinct: Vec<usize> = Vec::with_capacity(sampling.frame_indices.len());
-        for &index in &sampling.frame_indices {
-            if !distinct.contains(&index) {
-                distinct.push(index);
-            }
-        }
+        let mut distinct = first_occurrences(&sampling.frame_indices);
         let last = *distinct.last()?;
         if !distinct.len().is_multiple_of(FRAMES_PER_GROUP) {
             distinct.push(last);
@@ -73,11 +70,6 @@ impl Glm53FlashSpec {
         )
     }
 
-    /// One replacement per clip: `<|begin_of_image|>`, the group's image
-    /// tokens, `<|end_of_image|>` and its timestamp, for every temporal
-    /// group. A group's timestamp comes from `seconds` (the sampled frames'
-    /// own seconds) when the clip has them, else from the clip's seconds per
-    /// grid, as a clip sampled at the processor's own rate is stamped.
     fn video_replacements(
         metadata: &ModelMetadata,
         input: &PreprocessedEncoderInputs,
@@ -92,10 +84,8 @@ impl Glm53FlashSpec {
         let image_id = Self::image_id(metadata)?;
         let begin = metadata.token_id(BEGIN)?;
         let end = metadata.token_id(END)?;
-        // The paired vision processor always emits this; a missing or
-        // wrongly-typed value means the pipeline is broken, and defaulting
-        // would silently caption every frame with wrong timestamps while
-        // the grid field next to it fails loudly.
+        // The paired vision processor always emits this; defaulting would silently caption every
+        // frame with wrong timestamps.
         let per_grid_seconds = match input.model_specific.get("video_second_per_grid") {
             Some(ModelSpecificValue::Tensor { data, .. }) if !data.is_empty() => data[0],
             _ => {
@@ -230,16 +220,8 @@ impl ModelProcessorSpec for Glm53FlashSpec {
         &self,
         metadata: &ModelMetadata,
     ) -> RegistryResult<HashMap<Modality, usize>> {
-        // Advertise only what the checkpoint can serve, so an incapable
-        // derivative is rejected at validate_media_request instead of after
-        // a full media fetch + preprocess. Images need the placeholder id;
-        // video additionally splices <|begin_of_image|>/<|end_of_image|>
-        // frame markers into the prompt.
-        // The counts are the model's as the vendor's own API serves them (its
-        // recorded answers take 64 images and two videos in one request) and
-        // as the engine's own server accepts them; a worker that advertises
-        // its own per-prompt limits still overrides them, and the
-        // deployment-wide SMG_*_MAX_COUNT overrides still apply.
+        // The counts are the vendor API's (64 images, two videos per request) and the engine
+        // server's; video also needs the begin/end image frame markers.
         let mut limits = HashMap::new();
         if Self::image_id(metadata).is_ok() {
             limits.insert(Modality::Image, 64);
@@ -317,10 +299,6 @@ impl ModelProcessorSpec for Glm53FlashSpec {
         Self::video_replacements(metadata, preprocessed, &seconds)
     }
 
-    /// The engine's own server samples a clip of this family with the
-    /// family's own loader: `trunc(duration x rate)` frames, at most
-    /// `LOADER_MAX_FRAMES`, by a walk at twice the rate re-spread evenly, each
-    /// distinct frame once; its processor takes them as they come.
     fn video_frame_sampling(&self) -> FrameSampling {
         FrameSampling::RateWalk {
             max_frames: LOADER_MAX_FRAMES,
@@ -328,8 +306,6 @@ impl ModelProcessorSpec for Glm53FlashSpec {
         }
     }
 
-    /// The rate the family's loader samples at, whatever rate the processor
-    /// config states.
     fn default_video_sample_fps(&self) -> Option<f64> {
         Some(LOADER_FPS)
     }
@@ -345,10 +321,16 @@ impl ModelProcessorSpec for Glm53FlashSpec {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, cmp::Ordering};
+
+    use image::{DynamicImage, Rgb, RgbImage};
     use serde_json::json;
 
     use super::*;
-    use crate::registry::{layouts::grid_patch_fields, test_helpers::*, ModelRegistry};
+    use crate::{
+        registry::{layouts::grid_patch_fields, test_helpers::*, ModelRegistry},
+        EncoderDtype,
+    };
 
     const IMAGE_ID: u32 = 154854;
     const BEGIN_ID: u32 = 154830;
@@ -358,10 +340,6 @@ mod tests {
             .with_byte_encoder(1000)
     }
 
-    /// A clip is sampled the way the engine's own loader samples it, and each
-    /// temporal group is stamped with the whole second of its first sampled
-    /// frame, as the engine's own server stamps a loader-sampled clip; a clip
-    /// whose decoder reported no sampling keeps the per-grid stamps.
     #[test]
     fn video_sampling_and_timestamps_follow_the_engines_loader() {
         let tokenizer = tokenizer();
@@ -380,7 +358,6 @@ mod tests {
                 temporal_patch_size: FRAMES_PER_GROUP,
             }
         );
-        // The processor config's rate does not move the loader's walk.
         let video_config = PreProcessorConfig::from_value(json!({"fps": 1})).unwrap();
         assert_eq!(
             spec.default_video_sample_fps_with(&video_config),
@@ -391,8 +368,6 @@ mod tests {
             Some(LOADER_FPS)
         );
 
-        // Four temporal groups of two tokens each, from eight frames the
-        // loader picked at 30 fps: the groups start at frames 0, 17, 35, 53.
         let mut input = test_preprocessed_with_tokens(&[], &[8]);
         input.model_specific.insert(
             "video_grid_thw".into(),
@@ -510,7 +485,6 @@ mod tests {
 
     #[test]
     fn modality_adverts_follow_checkpoint_capability() {
-        // Full capability: image placeholder id + frame-marker tokens.
         let full = tokenizer();
         let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
         let limits = Glm53FlashSpec
@@ -523,8 +497,6 @@ mod tests {
         assert_eq!(limits.get(&Modality::Image), Some(&64));
         assert_eq!(limits.get(&Modality::Video), Some(&2));
 
-        // No frame markers in the vocab: image-only, video rejected up
-        // front instead of after a full clip fetch + preprocess.
         let no_markers = TestTokenizer::new(&[(IMAGE, IMAGE_ID)]).with_byte_encoder(1000);
         let limits = Glm53FlashSpec
             .modality_limits(&ModelMetadata {
@@ -536,7 +508,6 @@ mod tests {
         assert_eq!(limits.get(&Modality::Image), Some(&64));
         assert!(!limits.contains_key(&Modality::Video));
 
-        // No image token id in the config: nothing advertised.
         let no_id = json!({"model_type":"glm53_flash"});
         let limits = Glm53FlashSpec
             .modality_limits(&ModelMetadata {
@@ -549,9 +520,182 @@ mod tests {
     }
 
     #[test]
+    fn a_config_with_no_usable_normalization_is_refused_at_load() {
+        let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
+        for (preprocessor, refusal) in [
+            (
+                json!({ "image_mean": [0.5, 0.5] }),
+                "image_mean must give three channels",
+            ),
+            (
+                json!({ "image_std": [0.5] }),
+                "image_std must give three channels",
+            ),
+            (
+                json!({ "image_mean": [0.5, 0.5, 0.5, 0.5] }),
+                "image_mean must give three channels",
+            ),
+            (
+                json!({ "image_std": [0.5, 0.0, 0.5] }),
+                "invalid GLM pixel rescale or normalization values",
+            ),
+            (
+                json!({ "image_std": [1e-40, 0.5, 0.5] }),
+                "GLM pixel transform overflow",
+            ),
+            (
+                json!({ "image_mean": [0.5, 1e39, 0.5] }),
+                "GLM pixel transform overflow",
+            ),
+            (
+                json!({ "image_std": [1e39, 0.5, 0.5] }),
+                "GLM pixel transform overflow",
+            ),
+            (
+                json!({ "media_proc_cfg": { "image_mean": [0.1, "bad", 0.3] } }),
+                "media_proc_cfg.image_mean",
+            ),
+            (
+                json!({ "media_proc_cfg": { "image_std": "0.5" } }),
+                "media_proc_cfg.image_std",
+            ),
+        ] {
+            let read = PreProcessorConfig::from_value(preprocessor.clone()).unwrap();
+            for modality in [Modality::Image, Modality::Video] {
+                assert!(
+                    matches!(
+                        Glm53FlashSpec.vision_processor(&config, &read, modality),
+                        Err(ModelRegistryError::InvalidPreprocessorConfig {
+                            spec: "glm53_flash",
+                            modality: refused,
+                            reason,
+                        }) if refused == modality && reason.contains(refusal)
+                    ),
+                    "{preprocessor} {modality}"
+                );
+            }
+        }
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(61, 47, |x, y| {
+            Rgb([(x * 4) as u8, (y * 5) as u8, (x + y) as u8])
+        }));
+        let bytes = |preprocessor: Value, modality| {
+            let read = PreProcessorConfig::from_value(preprocessor.clone()).unwrap();
+            let processor = Glm53FlashSpec
+                .vision_processor(&config, &read, modality)
+                .unwrap_or_else(|error| panic!("{preprocessor} {modality}: {error}"));
+            (modality == Modality::Image).then(|| {
+                processor
+                    .preprocess(&[&image])
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap()
+            })
+        };
+        for modality in [Modality::Image, Modality::Video] {
+            let without = bytes(json!({ "do_normalize": false }), modality);
+            for preprocessor in [
+                json!({ "do_normalize": false, "image_mean": [] }),
+                json!({ "do_normalize": false, "image_std": [0.5] }),
+                json!({ "do_normalize": false, "image_mean": [0.5, 0.5, 0.5, 0.5] }),
+                json!({ "do_normalize": false, "media_proc_cfg": { "image_mean": [0.1, "bad", 0.3] } }),
+                json!({ "do_normalize": false, "media_proc_cfg": { "image_std": "0.5" } }),
+            ] {
+                assert!(
+                    bytes(preprocessor.clone(), modality) == without,
+                    "{preprocessor}"
+                );
+            }
+        }
+        let (mean, std) = (json!([0.25, 0.5, 0.75]), json!([0.1, 0.2, 0.3]));
+        let top = bytes(
+            json!({ "image_mean": mean, "image_std": std }),
+            Modality::Image,
+        );
+        let nested = json!({ "media_proc_cfg": { "image_mean": mean, "image_std": std } });
+        assert!(
+            bytes(nested, Modality::Image) == top,
+            "a usable nested mean and std are used"
+        );
+        assert!(bytes(json!({}), Modality::Image) != top);
+        let beside = json!({
+            "image_mean": mean,
+            "image_std": std,
+            "media_proc_cfg": { "image_mean": [0.1, "bad", 0.3] },
+        });
+        for modality in [Modality::Image, Modality::Video] {
+            let read = bytes(beside.clone(), modality);
+            assert!(
+                modality == Modality::Video || read == top,
+                "the top level wins"
+            );
+        }
+        for key in ["image_mean", "image_std"] {
+            let by_hand = |nested: Value| {
+                let mut read = PreProcessorConfig::default();
+                read.extra
+                    .insert("media_proc_cfg".to_string(), json!({ key: nested }));
+                read
+            };
+            let readable = by_hand(json!([0.25, 0.5, 0.75]));
+            let unreadable = by_hand(json!([0.1, "bad", 0.3]));
+            for modality in [Modality::Image, Modality::Video] {
+                assert!(
+                    Glm53FlashSpec
+                        .vision_processor(&config, &readable, modality)
+                        .is_ok(),
+                    "{key} {modality}: a nested list of numbers loads"
+                );
+                assert!(
+                    matches!(
+                        Glm53FlashSpec.vision_processor(&config, &unreadable, modality),
+                        Err(ModelRegistryError::InvalidPreprocessorConfig { reason, .. })
+                            if reason.contains("cannot be read as a list of numbers")
+                    ),
+                    "{key} {modality}"
+                );
+            }
+        }
+        let nested = PreProcessorConfig::from_value(json!({
+            "media_proc_cfg": { "image_mean": [0.25, 0.5, 0.75], "image_std": [0.1, 0.2, 0.3] },
+        }))
+        .unwrap();
+        for key in ["image_mean", "image_std"] {
+            let mut laid = serde_json::to_value(&nested).unwrap();
+            laid[key] = Value::Null;
+            let read: PreProcessorConfig = serde_json::from_value(laid).unwrap();
+            let typed = if key == "image_mean" {
+                &read.image_mean
+            } else {
+                &read.image_std
+            };
+            assert!(
+                typed.is_none() && read.extra.contains_key("media_proc_cfg"),
+                "{key}: the override leaves the typed field empty beside the nested value"
+            );
+            for modality in [Modality::Image, Modality::Video] {
+                assert!(
+                    Glm53FlashSpec
+                        .vision_processor(&config, &read, modality)
+                        .is_ok(),
+                    "{key} {modality}: a null laid over a nested value that reads loads"
+                );
+            }
+        }
+        for modality in [Modality::Image, Modality::Video] {
+            bytes(json!({ "image_std": [1e35, 0.5, 0.5] }), modality);
+        }
+        let usable = json!({ "image_mean": [0.25, 0.5, 0.75], "image_std": [0.1, 0.1, 0.1] });
+        let usable: PreProcessorConfig = serde_json::from_value(usable).unwrap();
+        for modality in [Modality::Image, Modality::Video] {
+            assert!(Glm53FlashSpec
+                .vision_processor(&config, &usable, modality)
+                .is_ok());
+        }
+    }
+
+    #[test]
     fn a_request_the_vendor_api_serves_passes_the_count_check() {
-        // The vendor's API answers 16, 32 and 64 images and two videos in one
-        // request; the spec must not refuse them before any media is fetched.
         let tokenizer = tokenizer();
         let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
         let metadata = ModelMetadata {
@@ -586,8 +730,6 @@ mod tests {
         };
         let spec = Glm53FlashSpec;
 
-        // Missing video_second_per_grid: the paired processor always emits
-        // it, so absence is a broken pipeline, not a 1.0 default.
         let mut input = test_preprocessed_with_tokens(&[], &[4]);
         input.model_specific.insert(
             "video_grid_thw".into(),
@@ -602,7 +744,6 @@ mod tests {
                 if field == "video_second_per_grid"
         ));
 
-        // Wrong grid shape (row width != 3).
         let mut input = test_preprocessed_with_tokens(&[], &[4]);
         input.model_specific.insert(
             "video_grid_thw".into(),
@@ -613,7 +754,6 @@ mod tests {
             Err(ModelRegistryError::InvalidPreprocessedField { .. })
         ));
 
-        // Token count not divisible by grid_t.
         let mut input = test_preprocessed_with_tokens(&[], &[5]);
         input.model_specific.insert(
             "video_grid_thw".into(),
@@ -640,11 +780,6 @@ mod tests {
         assert!(!spec.worker_expandable(Modality::Audio));
     }
 
-    /// The entry's legacy field map is the grid-patch table: the pixels flat
-    /// over `patches_per_image`, the image and video grids, counts and frame
-    /// spacing one row per item. The engine slices a batch by this map, so an
-    /// emptied map or another tower's table reads here, key for key against
-    /// the shared table and against the rows themselves.
     #[test]
     fn the_field_map_is_the_grid_patch_table() {
         let fields = Glm53FlashSpec.field_layouts();
@@ -672,11 +807,9 @@ mod tests {
             .all(|(_, layout)| *layout == FieldLayout::Batched));
     }
 
-    /// The entry has no per-modality override, so a video batch takes the
-    /// legacy map through `from_legacy_fields` too: its pixels are sliced by
-    /// `patches_per_image`, the count the video processor writes beside
-    /// `patches_per_video`. A tidy of either side that forgets the pair fails
-    /// every clip at assembly; this pin and the processor's read it first.
+    /// With no per-modality override, a video batch's pixels are sliced by `patches_per_image`,
+    /// which the video processor writes beside `patches_per_video`; changing one without the other
+    /// fails every clip at assembly.
     #[test]
     fn a_video_batch_is_sliced_by_the_image_patch_count() {
         let layouts = Glm53FlashSpec.encoder_field_layouts_for(Modality::Video);
@@ -689,5 +822,110 @@ mod tests {
             Some(&FieldLayout::Batched)
         );
         assert!(!layouts.model_specific.contains_key("pixel_values"));
+    }
+
+    #[derive(Clone, Copy)]
+    struct Counted<'a>(usize, &'a Cell<u64>);
+
+    impl PartialEq for Counted<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other) == Ordering::Equal
+        }
+    }
+
+    impl Eq for Counted<'_> {}
+
+    impl PartialOrd for Counted<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Counted<'_> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.1.set(self.1.get() + 1);
+            self.0.cmp(&other.0)
+        }
+    }
+
+    fn by_search<T: Copy + PartialEq>(items: &[T]) -> Vec<T> {
+        let mut distinct = Vec::new();
+        for &item in items {
+            if !distinct.contains(&item) {
+                distinct.push(item);
+            }
+        }
+        distinct
+    }
+
+    #[test]
+    fn first_occurrences_keep_what_a_search_keeps_in_every_small_layout() {
+        let mut layouts = 0;
+        for len in 0..=6u32 {
+            for code in 0..4usize.pow(len) {
+                let items: Vec<usize> =
+                    (0..len).map(|place| code / 4usize.pow(place) % 4).collect();
+                assert_eq!(first_occurrences(&items), by_search(&items), "{items:?}");
+                layouts += 1;
+            }
+        }
+        assert_eq!(layouts, 5461);
+    }
+
+    #[test]
+    fn group_seconds_pair_the_distinct_frames_in_the_order_they_come() {
+        let seconds = |frame_indices: Vec<usize>| {
+            Glm53FlashSpec::group_seconds(&VideoSamplingInfo {
+                source_fps: 30.0,
+                frame_indices,
+            })
+        };
+        assert_eq!(seconds(vec![30, 0, 30, 60, 0]), Some(vec![1.0, 2.0]));
+        assert_eq!(seconds(vec![0, 0, 45, 45, 90]), Some(vec![0.0, 3.0]));
+        assert_eq!(seconds(vec![0, 15, 30, 45]), Some(vec![0.0, 1.0]));
+        assert_eq!(seconds(Vec::new()), None);
+    }
+
+    #[test]
+    fn the_frames_of_a_clip_at_the_cap_are_told_distinct_in_one_pass() {
+        let compares = Cell::new(0);
+        let picks: Vec<usize> = (0..LOADER_MAX_FRAMES).map(|frame| frame * 3).collect();
+        let counted: Vec<Counted<'_>> =
+            picks.iter().map(|&pick| Counted(pick, &compares)).collect();
+        let kept: Vec<usize> = first_occurrences(&counted)
+            .iter()
+            .map(|item| item.0)
+            .collect();
+        assert_eq!(kept, picks);
+        assert_eq!(
+            compares.get(),
+            LOADER_MAX_FRAMES as u64 - 1,
+            "compares for {LOADER_MAX_FRAMES} ascending frames"
+        );
+    }
+
+    #[test]
+    fn frames_out_of_order_are_told_distinct_without_a_search() {
+        let compares = Cell::new(0);
+        // 769 shares no factor with the cap, so the stride names every frame.
+        let once: Vec<usize> = (0..LOADER_MAX_FRAMES)
+            .map(|place| place * 769 % LOADER_MAX_FRAMES)
+            .collect();
+        let twice: Vec<usize> = once.iter().chain(&once).copied().collect();
+        let counted: Vec<Counted<'_>> = twice
+            .iter()
+            .map(|&index| Counted(index, &compares))
+            .collect();
+        let kept: Vec<usize> = first_occurrences(&counted)
+            .iter()
+            .map(|item| item.0)
+            .collect();
+        assert_eq!(kept, once);
+        let compares = compares.get();
+        assert!(
+            compares <= 64 * twice.len() as u64,
+            "{compares} compares for {} frames out of order",
+            twice.len()
+        );
     }
 }

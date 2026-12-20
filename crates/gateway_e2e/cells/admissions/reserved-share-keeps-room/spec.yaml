@@ -1,0 +1,30 @@
+# One worker may carry four requests.
+# The top queue keeps half of each worker's ceiling from the bands below it.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+tenants:
+  "*": { max_priority: 100 }
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 4
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: 0
+          size: 4
+          timeout_ms: 60000
+        - size: 4
+          timeout_ms: 60000
+          reserved_share: 0.5
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

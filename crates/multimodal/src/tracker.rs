@@ -1,4 +1,10 @@
-use std::{collections::HashMap, future::Future, panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    future::Future,
+    hash::Hash,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+};
 
 use futures::FutureExt;
 use tokio::task::JoinHandle;
@@ -18,10 +24,15 @@ use crate::{
     types::TransparencyPolicy,
 };
 
-type PendingTask = JoinHandle<MultiModalResult<TrackedMedia>>;
+/// Dropping it aborts the fetch; a decode a blocking thread already took still runs to its end.
+struct PendingTask(JoinHandle<MultiModalResult<TrackedMedia>>);
 
-/// One media slot of a request: either its own fetch, or the same media a
-/// slot before it already fetches.
+impl Drop for PendingTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 enum Slot {
     Fetch(PendingTask),
     SameAs(usize),
@@ -33,11 +44,8 @@ pub struct TrackerOutput {
     pub uuids: MultiModalUUIDs,
 }
 
-/// What a fetch is looked up by before its payload is compared: the
-/// modality, the fetch settings, and the payload's kind and length. Hashing
-/// the payload itself would cost a pass over every data URL of the request;
-/// comparing it costs a pass only over actual duplicates (and over the first
-/// few distinct payloads of one length, see `COMPARE_CANDIDATES`).
+/// Hashing the payload itself would cost a pass over every data URL of the request; comparing it
+/// costs a pass only over actual duplicates.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct FetchKey {
     modality: Modality,
@@ -46,10 +54,6 @@ struct FetchKey {
     len: usize,
 }
 
-/// The settings a fetch runs under, the part of its key that is not the
-/// payload: two parts share a fetch exactly when these are equal. A `Copy`
-/// value compared field by field; the request's settings are one value, so
-/// every part of a request carries the same key without building it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FetchSettings {
     Image {
@@ -60,12 +64,12 @@ enum FetchSettings {
     Video {
         min_frames: usize,
         max_frames: usize,
-        /// The sampling rate's bits: two rates are the same setting exactly
-        /// when they are the same number (the rate is finite and positive by
-        /// the time it is a setting).
+        /// The sampling rate's bits: two rates are the same setting exactly when they are the
+        /// same number (the rate is finite and positive by the time it is a setting).
         sample_fps_bits: u64,
         max_long_side_pixel: Option<u32>,
         sampling: FrameSampling,
+        loader_fps_bits: Option<u64>,
         sglang: bool,
     },
     Audio,
@@ -81,6 +85,7 @@ impl FetchSettings {
             sample_fps,
             max_long_side_pixel,
             sampling,
+            loader_fps,
         } = *cfg;
         Self::Video {
             min_frames,
@@ -88,27 +93,21 @@ impl FetchSettings {
             sample_fps_bits: sample_fps.to_bits(),
             max_long_side_pixel,
             sampling,
+            loader_fps_bits: loader_fps.map(f64::to_bits),
             sglang,
         }
     }
 }
 
-/// How many distinct payloads of one `FetchKey` a new part is compared
-/// against byte for byte. Past that the bucket is matched by digest, which
-/// keeps a request full of same-length, long-shared-prefix payloads at one
-/// pass over each payload instead of a pass per earlier candidate.
+/// How many distinct payloads of one `FetchKey` a new part is compared with byte for byte; past
+/// that, the bucket matches by digest, so each payload costs one pass, not one per candidate.
 const COMPARE_CANDIDATES: usize = 4;
 
-/// The fetching slots of one `FetchKey`, remembered so later parts can be
-/// matched against them.
 #[derive(Default)]
 struct Bucket {
-    /// The first distinct payloads, kept so parts can be compared against
-    /// them byte for byte.
     compared: Vec<Compared>,
-    /// Later distinct payloads, kept as their digest only: nothing compares
-    /// their bytes again, so the table does not hold them past their fetch.
-    hashed: Vec<Hashed>,
+    /// Kept as digest only, so the table does not hold later payloads past their fetch.
+    hashed: FirstSlots<[u8; 32]>,
 }
 
 struct Compared {
@@ -116,21 +115,38 @@ struct Compared {
     slot: usize,
 }
 
-struct Hashed {
-    digest: [u8; 32],
-    slot: usize,
+struct FirstSlots<K> {
+    slots: HashMap<K, usize>,
+}
+
+impl<K> Default for FirstSlots<K> {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> FirstSlots<K> {
+    /// The slot an earlier call kept for `key`; otherwise `next` is kept for
+    /// it and the answer is `None`.
+    fn first_or_keep(&mut self, key: K, next: usize) -> Option<usize> {
+        match self.slots.entry(key) {
+            Entry::Occupied(first) => Some(*first.get()),
+            Entry::Vacant(free) => {
+                free.insert(next);
+                None
+            }
+        }
+    }
 }
 
 /// Where a fetched item's bytes come from, for a [`FetchReport`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchSourceKind {
-    /// A URL fetched over the network.
     Url,
-    /// A `data:` URL carried in the request.
     DataUrl,
-    /// Bytes carried in the request.
     InlineBytes,
-    /// A file of the host.
     File,
 }
 
@@ -144,9 +160,7 @@ impl FetchSourceKind {
         }
     }
 
-    /// The kind a URL part of a request is fetched as: a `data:` URL (the
-    /// tracker's rule: the scheme, however spelled) or a URL fetched over the
-    /// network.
+    /// The kind a URL part is fetched as: `DataUrl` for any `data:` scheme, else `Url`.
     #[must_use]
     pub fn of_url(url: &str) -> Self {
         if is_data_url(url, "data:") {
@@ -171,15 +185,9 @@ impl FetchSourceKind {
 /// How a fetch ended, for a [`FetchReport`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchOutcome {
-    /// Fetched and decoded.
     Ok,
-    /// The payload, or what it decodes to, is over a size limit.
     TooLarge,
-    /// The caller's fault: a URL that cannot be fetched, bytes that do not
-    /// decode, a host the policy refuses.
     ClientFault,
-    /// Not the caller's fault: a fetch that timed out, a host that failed,
-    /// a decoder this process lacks, a fetch task that panicked.
     HostFault,
 }
 
@@ -212,11 +220,7 @@ impl FetchOutcome {
     }
 }
 
-/// One fetch, as the tracker reports it when the fetch ends: the modality,
-/// where the bytes came from, how it ended, how long the fetch and decode
-/// took, and the bytes it brought in (none when it failed). A part that
-/// repeats another part of the same request is not a fetch and is not
-/// reported.
+/// One fetch as the tracker reports it when the fetch ends; `bytes` is zero when the fetch failed.
 #[derive(Clone, Copy, Debug)]
 pub struct FetchReport {
     pub modality: Modality,
@@ -226,11 +230,9 @@ pub struct FetchReport {
     pub bytes: usize,
 }
 
-/// A fetch observer: called once per fetch as it ends, on the fetch's own
-/// task, with the label the tracker was given (a request's model, say).
+/// Called once per fetch as it ends, on the fetch's own task.
 pub type FetchObserver = fn(label: &str, report: &FetchReport);
 
-/// The bytes a fetched item brought in.
 fn fetched_bytes(media: &TrackedMedia) -> usize {
     match media {
         TrackedMedia::Image(frame) => frame.raw_bytes.len(),
@@ -242,18 +244,12 @@ fn fetched_bytes(media: &TrackedMedia) -> usize {
 
 pub struct AsyncMultiModalTracker {
     media_connector: Arc<MediaConnector>,
-    /// Where every fetch is reported, under the label, when set.
     fetch_observer: Option<(Arc<str>, FetchObserver)>,
     pending: HashMap<Modality, Vec<Slot>>,
     uuids: MultiModalUUIDs,
     first_slot: HashMap<FetchKey, Bucket>,
-    /// Frame rate to sample a video at when the request names none; `None`
-    /// keeps the connector default.
     default_video_sample_fps: Option<f64>,
     video_frame_sampling: FrameSampling,
-    /// The policy the fetched image frames decode an alpha channel under (see
-    /// [`TransparencyPolicy`]); `KeepAlpha` unless the request's processing
-    /// stage set the destination engine's.
     image_transparency: TransparencyPolicy,
     minimax_image_resize: bool,
     minimax_sglang_resize: bool,
@@ -284,15 +280,14 @@ impl AsyncMultiModalTracker {
         self
     }
 
-    /// Decode the request's image frames under `policy` (the destination
-    /// engine's own transparency rule); it becomes part of each frame's hash.
+    /// The policy becomes part of each frame's hash.
     pub fn with_image_transparency(mut self, policy: TransparencyPolicy) -> Self {
         self.image_transparency = policy;
         self
     }
 
-    /// Plan M3 image geometry from source headers and resize once at lazy decode.
-    /// Video fetching and other model families retain their existing policy.
+    /// Plan MiniMax-M3 image geometry from source headers and resize once at lazy decode, and carry
+    /// the aligned size of a clip's frames in its identity.
     pub fn with_minimax_image_resize(mut self, enabled: bool) -> Self {
         self.minimax_image_resize = enabled;
         self
@@ -311,8 +306,8 @@ impl AsyncMultiModalTracker {
         self
     }
 
-    /// Sample videos that name no `fps` at this rate (the model's reference
-    /// default) instead of the connector default.
+    /// Under [`FrameSampling::UpTo`] it is also the engine loader's rate, held to no range: a
+    /// finite rate above zero outside a part's `fps` range is the loader's alone.
     pub fn with_default_video_sample_fps(mut self, fps: Option<f64>) -> Self {
         self.default_video_sample_fps = fps;
         self
@@ -324,6 +319,8 @@ impl AsyncMultiModalTracker {
         self
     }
 
+    /// Enqueue one normalized content part for concurrent fetching, validating any per-part video
+    /// parameters and applying model-specific detail/cap sizing.
     pub fn push_part(&mut self, part: MediaContentPart) -> MultiModalResult<()> {
         match part {
             MediaContentPart::Text { .. } => {}
@@ -391,19 +388,32 @@ impl AsyncMultiModalTracker {
             }
             MediaContentPart::VideoUrl {
                 url,
+                detail,
                 uuid,
                 fps,
                 max_long_side_pixel,
             } => {
                 let source = media_url_source(url, "data:video/");
-                self.enqueue_video(source, uuid, fps, max_long_side_pixel)?;
+                self.enqueue_video(
+                    source,
+                    detail.unwrap_or_default(),
+                    uuid,
+                    fps,
+                    max_long_side_pixel,
+                )?;
             }
             MediaContentPart::VideoData {
                 data,
                 mime_type: _,
                 uuid,
             } => {
-                self.enqueue_video(MediaSource::InlineBytes(data), uuid, None, None)?;
+                self.enqueue_video(
+                    MediaSource::InlineBytes(data),
+                    ImageDetail::Auto,
+                    uuid,
+                    None,
+                    None,
+                )?;
             }
         }
         Ok(())
@@ -417,7 +427,7 @@ impl AsyncMultiModalTracker {
             let mut items: Vec<TrackedMedia> = Vec::with_capacity(slots.len());
             for slot in slots {
                 let media = match slot {
-                    Slot::Fetch(task) => task
+                    Slot::Fetch(mut task) => (&mut task.0)
                         .await
                         .map_err(MultiModalError::from)
                         .and_then(|media| media),
@@ -465,10 +475,8 @@ impl AsyncMultiModalTracker {
             len: source.len(),
         };
         let bucket = self.first_slot.entry(key).or_default();
-        // The first few distinct payloads are compared byte for byte: a repeat
-        // (the common case) matches the first one, a different payload usually
-        // differs within its first bytes. A part that differs from all of them
-        // cannot match them later either, so they never need a digest.
+        // A part that differs from all compared candidates cannot match them later, so they need no
+        // digest.
         if let Some(first) = bucket
             .compared
             .iter()
@@ -483,18 +491,7 @@ impl AsyncMultiModalTracker {
             });
             return None;
         }
-        // Past them the bucket is matched by digest: one pass over this
-        // payload, and only its digest is kept.
-        let digest = source.digest();
-        if let Some(first) = bucket
-            .hashed
-            .iter()
-            .find(|candidate| candidate.digest == digest)
-        {
-            return Some(first.slot);
-        }
-        bucket.hashed.push(Hashed { digest, slot: next });
-        None
+        bucket.hashed.first_or_keep(source.digest(), next)
     }
 
     fn enqueue_image(
@@ -505,8 +502,9 @@ impl AsyncMultiModalTracker {
         max_long_side_pixel: Option<u32>,
     ) {
         let sglang = self.minimax_sglang_resize;
-        let minimax_cap = (self.minimax_image_resize || sglang)
-            .then_some(max_long_side_pixel.unwrap_or(minimax_resize::IMAGE_DEFAULT_LONG_SIDE));
+        let minimax_cap = (self.minimax_image_resize || sglang).then_some(
+            max_long_side_pixel.unwrap_or_else(|| minimax_resize::image_detail_long_side(detail)),
+        );
         let config = ImageFetchConfig {
             detail,
             max_long_side_pixel: if minimax_cap.is_some() {
@@ -541,20 +539,28 @@ impl AsyncMultiModalTracker {
         );
     }
 
+    /// MiniMax `detail` tiers: `low` = 504, `auto`/`default` = 672, `high` = 1288.
     fn enqueue_video(
         &mut self,
         source: MediaSource,
+        detail: ImageDetail,
         uuid: Option<String>,
         fps: Option<f64>,
         max_long_side_pixel: Option<u32>,
     ) -> MultiModalResult<()> {
+        let sglang = self.minimax_sglang_resize;
+        let aligned = self.minimax_image_resize;
+        let effective_cap = max_long_side_pixel.or_else(|| {
+            (aligned || sglang)
+                .then(|| minimax_resize::video_detail_long_side_override(detail))
+                .flatten()
+        });
         let mut cfg = video_fetch_config(
             fps,
-            max_long_side_pixel,
+            effective_cap,
             self.default_video_sample_fps,
             self.video_frame_sampling,
         )?;
-        let sglang = self.minimax_sglang_resize;
         let key = FetchSettings::video(&cfg, sglang);
         if sglang {
             // Native MiniMax applies Pillow once, after source-resolution decode.
@@ -569,14 +575,17 @@ impl AsyncMultiModalTracker {
                 let mut clip = connector.fetch_video_from(&source, cfg).await?;
                 if sglang {
                     let clip = Arc::make_mut(&mut clip);
-                    clip.max_long_side_pixel = max_long_side_pixel;
-                    // Decode hashed source bytes and sampling without a resize cap.
-                    // Domain-separate Pillow pixels and include the deferred cap.
+                    clip.max_long_side_pixel = effective_cap;
+                    // Domain-separates Pillow pixels and includes the deferred cap.
                     let mut hash = blake3::Hasher::new();
                     hash.update(b"minimax-sglang-video-pillow-day0");
                     hash.update(clip.hash.as_bytes());
-                    hash.update(&max_long_side_pixel.unwrap_or(0).to_le_bytes());
+                    hash.update(&effective_cap.unwrap_or(0).to_le_bytes());
                     clip.hash = hash.finalize().to_hex().to_string();
+                } else if aligned {
+                    // Pixel-budget admission runs in the processor, where config overrides
+                    // (`max_pixels` / `min_pixels`) are known.
+                    minimax_resize::clip(Arc::make_mut(&mut clip), effective_cap);
                 }
                 Ok(TrackedMedia::Video(clip))
             },
@@ -597,9 +606,6 @@ impl AsyncMultiModalTracker {
         );
     }
 
-    /// The slot of one media item: its uuid recorded, then either the fetch an
-    /// earlier item of the same modality, settings and bytes already runs, or
-    /// its own fetch spawned now and awaited in [`Self::finalize`].
     fn enqueue<F, Fut>(
         &mut self,
         modality: Modality,
@@ -620,7 +626,7 @@ impl AsyncMultiModalTracker {
                 let connector = Arc::clone(&self.media_connector);
                 #[expect(
                     clippy::disallowed_methods,
-                    reason = "spawn handle is stored in self.pending and awaited in finalize(); fire-and-forget is intentional for concurrent media fetching"
+                    reason = "the handle is kept in self.pending as a PendingTask, awaited in finalize() and aborted on drop: no fetch outlives its tracker"
                 )]
                 let handle = match &self.fetch_observer {
                     None => tokio::spawn(fetch(connector, source)),
@@ -630,10 +636,9 @@ impl AsyncMultiModalTracker {
                         let fetching = fetch(connector, source);
                         tokio::spawn(async move {
                             let started = std::time::Instant::now();
-                            // A fetch that panics is reported too (the host's fault:
-                            // nobody's request), then its panic goes on to the join in
-                            // `finalize`. The future is not touched again after it,
-                            // hence the assertion.
+                            // A fetch that panics is reported too (the host's fault), then its
+                            // panic goes on to the join in `finalize`; the future is not touched
+                            // again, hence the assertion.
                             let result = AssertUnwindSafe(fetching).catch_unwind().await;
                             let (outcome, bytes) = match &result {
                                 Ok(fetched) => (
@@ -656,18 +661,15 @@ impl AsyncMultiModalTracker {
                         })
                     }
                 };
-                Slot::Fetch(handle)
+                Slot::Fetch(PendingTask(handle))
             }
         };
         self.pending.entry(modality).or_default().push(slot);
     }
 }
 
-// Avoid scanning and allocating the entire payload just to identify its scheme.
-// Only canonical opaque data URLs of the part's own media type take this path
-// (`data:image/`, `data:audio/`, `data:video/`); noncanonical forms and
-// invalid data:// authorities retain URL parsing. Connector validation still
-// receives the original input unchanged.
+// Only canonical opaque data URLs of the part's own media type skip URL parsing, to avoid scanning
+// the whole payload; connector validation still receives the original input.
 fn media_url_source(url: Arc<String>, canonical_data_prefix: &str) -> MediaSource {
     if is_data_url(&url, canonical_data_prefix) {
         MediaSource::DataUrl(url)
@@ -676,16 +678,11 @@ fn media_url_source(url: Arc<String>, canonical_data_prefix: &str) -> MediaSourc
     }
 }
 
-/// Whether `url` is a `data:` URL: the canonical prefix, or the scheme as the
-/// URL parser reads it (any spelling of its case).
 fn is_data_url(url: &str, canonical_data_prefix: &str) -> bool {
     url.starts_with(canonical_data_prefix)
         || url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "data")
 }
 
-/// The fetch settings for one video: the request's `fps` when given (and
-/// valid), else the model's default, else the connector default; plus the
-/// long-side cap when given and the model's frame placement.
 fn video_fetch_config(
     fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
@@ -696,14 +693,20 @@ fn video_fetch_config(
         sampling,
         ..VideoFetchConfig::default()
     };
-    match fps {
-        Some(fps) => cfg.sample_fps = validate_sample_fps(fps)?,
-        None => {
-            if let Some(default) = default_sample_fps {
-                cfg.sample_fps = validate_sample_fps(default)?;
-            }
+    let loader_fps = match sampling {
+        FrameSampling::UpTo { .. } => {
+            default_sample_fps.filter(|rate| rate.is_finite() && *rate > 0.0)
         }
+        _ => None,
+    };
+    match (fps, default_sample_fps) {
+        (Some(fps), _) => cfg.sample_fps = validate_sample_fps(fps)?,
+        (None, Some(default)) if loader_fps.is_none() || sample_fps_in_range(default) => {
+            cfg.sample_fps = validate_sample_fps(default)?;
+        }
+        (None, _) => {}
     }
+    cfg.loader_fps = loader_fps;
     if let Some(cap) = max_long_side_pixel {
         validate_video_long_side_cap(cap)?;
         cfg.max_long_side_pixel = Some(cap);
@@ -712,19 +715,24 @@ fn video_fetch_config(
 }
 
 /// Lowest sampling rate MiniMax-M3 accepts for a video clip.
-pub const MIN_SAMPLE_FPS: f64 = 0.2;
+pub(crate) const MIN_SAMPLE_FPS: f64 = 0.2;
 /// Highest sampling rate MiniMax-M3 accepts for a video clip.
-pub const MAX_SAMPLE_FPS: f64 = 5.0;
+pub(crate) const MAX_SAMPLE_FPS: f64 = 5.0;
 /// Smallest per-frame long-side cap MiniMax-M3 accepts.
-pub const MIN_VIDEO_LONG_SIDE: u32 = 150;
+pub(crate) const MIN_VIDEO_LONG_SIDE: u32 = 150;
 /// Largest per-frame long-side cap MiniMax-M3 accepts.
-pub const MAX_VIDEO_LONG_SIDE: u32 = 3584;
+pub(crate) const MAX_VIDEO_LONG_SIDE: u32 = 3584;
 /// Vision patch factor the per-frame cap must align to.
-pub const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
+pub(crate) const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
 
-/// Reject a sampling rate outside M3's accepted range.
+/// Whether `value` is a rate a video clip can be sampled at: a finite number
+/// inside the accepted range, bounds included.
+pub fn sample_fps_in_range(value: f64) -> bool {
+    value.is_finite() && (MIN_SAMPLE_FPS..=MAX_SAMPLE_FPS).contains(&value)
+}
+
 fn validate_sample_fps(value: f64) -> MultiModalResult<f64> {
-    if !value.is_finite() || !(MIN_SAMPLE_FPS..=MAX_SAMPLE_FPS).contains(&value) {
+    if !sample_fps_in_range(value) {
         return Err(MediaConnectorError::InvalidSampleFps {
             value,
             min: MIN_SAMPLE_FPS,
@@ -735,7 +743,6 @@ fn validate_sample_fps(value: f64) -> MultiModalResult<f64> {
     Ok(value)
 }
 
-/// Reject a per-frame long-side cap that is out of range or off the patch grid.
 fn validate_video_long_side_cap(value: u32) -> MultiModalResult<()> {
     if !(MIN_VIDEO_LONG_SIDE..=MAX_VIDEO_LONG_SIDE).contains(&value)
         || !value.is_multiple_of(VIDEO_LONG_SIDE_FACTOR)
@@ -774,9 +781,6 @@ mod video_param_tests {
             VideoFetchConfig::default().sample_fps
         );
 
-        // A model's own default is held to the same range as a requested one,
-        // right up to the edge of it: nothing reaches sampling unchecked just
-        // because the model named it rather than the caller.
         assert!(video_fetch_config(Some(100.0), None, Some(1.0), FrameSampling::Even).is_err());
         for bad_default in [100.0, 5.1, 0.19, 0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(
@@ -786,10 +790,43 @@ mod video_param_tests {
         }
     }
 
-    /// The rate a request names, and the model's own default, reach the picks
-    /// as the doubles they are: 0.3 frames a second over 20 frames at 3 fps
-    /// picks the reference's `[0, 11]`, not the `[0, 10]` of the rate narrowed
-    /// to binary32 on the way.
+    #[test]
+    fn the_callers_default_rate_is_the_loaders_under_the_budget_sampler() {
+        let budget = FrameSampling::UpTo { max_frames: 32 };
+        let stated = video_fetch_config(None, None, Some(1.0), budget).unwrap();
+        assert_eq!(stated.loader_fps, Some(1.0));
+
+        let beside_a_part_rate = video_fetch_config(Some(0.5), None, Some(1.0), budget).unwrap();
+        assert_eq!(beside_a_part_rate.sample_fps, 0.5);
+        assert_eq!(beside_a_part_rate.loader_fps, Some(1.0));
+
+        let part_rate_alone = video_fetch_config(Some(0.5), None, None, budget).unwrap();
+        assert_eq!(part_rate_alone.loader_fps, None);
+
+        let connector_default = VideoFetchConfig::default().sample_fps;
+        for wide in [100.0, 5.1, 0.19] {
+            let beside = video_fetch_config(Some(0.5), None, Some(wide), budget).unwrap();
+            assert_eq!((beside.sample_fps, beside.loader_fps), (0.5, Some(wide)));
+            let alone = video_fetch_config(None, None, Some(wide), budget).unwrap();
+            assert_eq!(
+                (alone.sample_fps, alone.loader_fps),
+                (connector_default, Some(wide))
+            );
+        }
+        for no_rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                video_fetch_config(None, None, Some(no_rate), budget).is_err(),
+                "{no_rate}"
+            );
+        }
+
+        let other_placement =
+            video_fetch_config(None, None, Some(1.0), FrameSampling::Even).unwrap();
+        assert_eq!(other_placement.loader_fps, None);
+    }
+
+    /// A requested or default rate reaches the picks as the double it is: 0.3 fps over 20 frames at
+    /// 3 fps picks the reference's `[0, 11]`, not the `[0, 10]` of binary32.
     #[test]
     fn the_rate_reaches_the_picks_as_the_double_it_is() {
         let sampling = FrameSampling::UpToThenRate {
@@ -804,7 +841,6 @@ mod video_param_tests {
 
     #[test]
     fn accepts_the_documented_fps_range() {
-        // The contract suite's valid tiers and both boundaries.
         for fps in [0.2, 0.5, 1.0, 2.0, 5.0] {
             assert!(validate_sample_fps(fps).is_ok(), "{fps}");
         }
@@ -828,7 +864,6 @@ mod video_param_tests {
 
     #[test]
     fn rejects_long_side_out_of_range_or_off_grid() {
-        // 140 is below the minimum, 3612 above the maximum, 1009 off the grid.
         for cap in [0, 140, 3612, 1009] {
             assert!(validate_video_long_side_cap(cap).is_err(), "{cap}");
         }
@@ -837,6 +872,8 @@ mod video_param_tests {
 
 #[cfg(test)]
 mod repeat_tests {
+
+    use std::{cell::Cell, hash::Hasher};
 
     use super::*;
     use crate::{
@@ -889,7 +926,6 @@ mod repeat_tests {
         }
     }
 
-    /// The settings an image part carries under the default configuration.
     fn image_settings() -> FetchSettings {
         FetchSettings::Image {
             config: ImageFetchConfig::default(),
@@ -904,7 +940,6 @@ mod repeat_tests {
         AsyncMultiModalTracker::new(Arc::new(connector))
     }
 
-    /// Workers drain failed siblings; default router processing still returns errors promptly.
     #[tokio::test]
     #[expect(
         clippy::disallowed_methods,
@@ -920,15 +955,15 @@ mod repeat_tests {
                 tracker.pending.insert(
                     Modality::Video,
                     vec![
-                        Slot::Fetch(tokio::spawn(async move {
+                        Slot::Fetch(PendingTask(tokio::spawn(async move {
                             assert!(!panic, "fetch panic");
                             Err(MultiModalError::Validation("first fetch failed".into()))
-                        })),
-                        Slot::Fetch(tokio::spawn(async move {
+                        }))),
+                        Slot::Fetch(PendingTask(tokio::spawn(async move {
                             wait.await.unwrap();
                             finished.send(()).unwrap();
                             Err(MultiModalError::Validation("sibling finished".into()))
-                        })),
+                        }))),
                     ],
                 );
                 let finalize = tracker.finalize();
@@ -941,17 +976,25 @@ mod repeat_tests {
                     .await
                     .is_err());
                     release.send(()).unwrap();
-                    finalize.await.unwrap_err()
+                    let error = finalize.await.unwrap_err();
+                    done.await.unwrap();
+                    error
                 } else {
                     let error =
                         tokio::time::timeout(std::time::Duration::from_secs(1), &mut finalize)
                             .await
                             .unwrap()
                             .unwrap_err();
-                    release.send(()).unwrap();
+                    assert!(
+                        tokio::time::timeout(std::time::Duration::from_secs(1), done)
+                            .await
+                            .expect("the sibling ran on after the answer")
+                            .is_err(),
+                        "the sibling finished after the answer"
+                    );
+                    drop(release);
                     error
                 };
-                done.await.unwrap();
                 let error = error.to_string();
                 assert!(
                     error.contains(if panic {
@@ -965,8 +1008,41 @@ mod repeat_tests {
         }
     }
 
-    /// The plan side classifies a URL part as the fetch will: the scheme as
-    /// the URL parser reads it, whatever its case, is a data URL.
+    #[tokio::test]
+    async fn a_dropped_tracker_stops_its_pending_fetches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(Arc::clone(&dropped));
+        let mut tracker = tracker();
+        tracker.enqueue(
+            Modality::Image,
+            None,
+            image_settings(),
+            MediaSource::Url(Arc::new("https://example.test/a.png".to_string())),
+            move |_, _| async move {
+                let _guard = guard;
+                std::future::pending::<MultiModalResult<TrackedMedia>>().await
+            },
+        );
+        drop(tracker);
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the pending fetch ran on after its tracker was dropped"
+        );
+    }
+
     #[test]
     fn of_url_reads_the_scheme_as_the_fetch_does() {
         assert_eq!(
@@ -984,8 +1060,6 @@ mod repeat_tests {
         assert_eq!(FetchSourceKind::of_url("not a url"), FetchSourceKind::Url);
     }
 
-    /// Every fetch is reported once, with its outcome and its bytes, under
-    /// the tracker's label; a part that repeats another is not a fetch.
     #[tokio::test]
     async fn the_fetch_observer_sees_each_fetch_once() {
         static REPORTS: std::sync::Mutex<Vec<(String, FetchReport)>> =
@@ -1030,9 +1104,6 @@ mod repeat_tests {
         assert_eq!(failed.1.bytes, 0, "{:?}", failed.1);
     }
 
-    /// Only native SGLang defers the cap to its Pillow processor; vLLM still
-    /// receives decoder-scaled frames. Explicit caps survive both paths. Runs
-    /// where ffmpeg and ffprobe are installed, skips elsewhere.
     #[tokio::test]
     async fn minimax_video_cap_is_deferred_only_for_sglang() {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -1064,12 +1135,15 @@ mod repeat_tests {
         assert!(status.success());
         let bytes = std::fs::read(path).unwrap();
         let mut identities = std::collections::HashSet::new();
-        for sglang in [false, true] {
+        for (sglang, aligned) in [(false, false), (true, false), (false, true)] {
             for cap in [None, Some(168), Some(224)] {
-                let mut tracker = tracker().with_minimax_sglang_resize(sglang);
+                let mut tracker = tracker()
+                    .with_minimax_sglang_resize(sglang)
+                    .with_minimax_image_resize(aligned);
                 tracker
                     .push_part(MediaContentPart::VideoUrl {
                         url: format!("data:video/mp4;base64,{}", STANDARD.encode(&bytes)).into(),
+                        detail: None,
                         uuid: None,
                         fps: Some(1.0),
                         max_long_side_pixel: cap,
@@ -1084,7 +1158,7 @@ mod repeat_tests {
                     identities.insert(clip.hash.clone()),
                     "runtime and cap identify different pixels"
                 );
-                if !sglang {
+                if !sglang && !aligned {
                     assert_eq!(
                         clip.hash,
                         hash_video_with_sampling(&bytes, 1.0, cap, FrameSampling::default())
@@ -1098,6 +1172,78 @@ mod repeat_tests {
                 };
                 assert_eq!((frame.width, frame.height), expected);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn minimax_video_detail_tiers_and_cap_precedence() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        if !video_tools_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=1600x900:rate=2",
+                "-t",
+                "1",
+                "-filter_threads",
+                "1",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(path).unwrap();
+        let url: Arc<String> = format!("data:video/mp4;base64,{}", STANDARD.encode(&bytes)).into();
+
+        for (sglang, aligned) in [(true, false), (false, true)] {
+            let mut hashes = Vec::new();
+            for (detail, cap, expected_cap) in [
+                (Some(ImageDetail::Low), None, Some(504)),
+                (Some(ImageDetail::Auto), None, None),
+                (Some(ImageDetail::High), None, Some(1288)),
+                (Some(ImageDetail::Low), Some(1008), Some(1008)),
+            ] {
+                let mut tracker = tracker()
+                    .with_minimax_sglang_resize(sglang)
+                    .with_minimax_image_resize(aligned);
+                tracker
+                    .push_part(MediaContentPart::VideoUrl {
+                        url: Arc::clone(&url),
+                        detail,
+                        uuid: None,
+                        fps: Some(1.0),
+                        max_long_side_pixel: cap,
+                    })
+                    .unwrap();
+                let output = tracker.finalize().await.unwrap();
+                let TrackedMedia::Video(clip) = &output.data[&Modality::Video][0] else {
+                    panic!("video expected");
+                };
+                assert_eq!(
+                    clip.max_long_side_pixel(),
+                    expected_cap,
+                    "sglang={sglang} detail={detail:?} cap={cap:?}"
+                );
+                hashes.push(clip.hash.clone());
+            }
+            let unique: std::collections::HashSet<_> = hashes.iter().collect();
+            assert_eq!(
+                unique.len(),
+                hashes.len(),
+                "sglang={sglang} distinct hashes"
+            );
         }
     }
 
@@ -1196,7 +1342,6 @@ mod repeat_tests {
         let clip = Arc::new(FetchSource::Url(Arc::new(
             "https://example.test/clip.mp4".to_string(),
         )));
-        // Same length and kind, different bytes: never merged.
         let other = Arc::new(FetchSource::Url(Arc::new(
             "https://example.test/clop.mp4".to_string(),
         )));
@@ -1218,8 +1363,6 @@ mod repeat_tests {
         assert_eq!(tracker.same_media_as(Modality::Video, one, &clip), Some(0));
     }
 
-    /// The settings key says what the formatted text said: equal settings are
-    /// one key, a difference in any field (the rate included) another.
     #[test]
     fn fetch_settings_differ_exactly_where_the_settings_do() {
         let base = VideoFetchConfig::default();
@@ -1271,8 +1414,6 @@ mod repeat_tests {
         );
     }
 
-    /// Distinct data URLs of one length that share everything but their last
-    /// character: the worst case for comparison-based matching.
     fn same_length_variants(count: usize) -> Vec<String> {
         let mut base = TINY_PNG_URL.to_string();
         base.pop().expect("non-empty data url");
@@ -1286,8 +1427,6 @@ mod repeat_tests {
             .collect()
     }
 
-    /// The media type and base64 text of `TINY_PNG_URL`, the base64 source
-    /// form of the same payload.
     fn tiny_png_base64() -> (String, Arc<String>) {
         let (media_type, data) = TINY_PNG_URL
             .strip_prefix("data:")
@@ -1296,9 +1435,6 @@ mod repeat_tests {
         (media_type.to_string(), Arc::new(data.to_string()))
     }
 
-    /// A base64 source and the data URL it stands for are one payload to the
-    /// tracker: equal, of one length, kind and digest, so the second of the
-    /// two in a request joins the first's fetch.
     #[test]
     fn a_base64_source_is_the_data_url_it_stands_for() {
         let as_data_url = FetchSource::DataUrl(Arc::new(TINY_PNG_URL.to_string()));
@@ -1353,31 +1489,29 @@ mod repeat_tests {
                 None,
                 "every distinct payload fetches"
             );
-            // Stand-in for the fetch slot the caller pushes; slots are indices
-            // into this list.
+            // Stand-in for the fetch slot the caller pushes; slots are indices into this list.
             tracker
                 .pending
                 .entry(Modality::Image)
                 .or_default()
                 .push(Slot::SameAs(usize::MAX));
         }
-        // Every repeat, in either region of the bucket, finds its first slot.
         for (slot, source) in sources.iter().enumerate().rev() {
             assert_eq!(
                 tracker.same_media_as(Modality::Image, image_settings(), source),
                 Some(slot)
             );
         }
-        // The first candidates are kept to be compared, so a part is compared
-        // against at most COMPARE_CANDIDATES payloads; the rest are kept as a
-        // digest and a slot only, so their bytes are not retained by the table.
         let bucket = tracker
             .first_slot
             .values()
-            .find(|bucket| !bucket.hashed.is_empty())
+            .find(|bucket| !bucket.hashed.slots.is_empty())
             .expect("one bucket: same modality, settings, kind and length");
         assert_eq!(bucket.compared.len(), COMPARE_CANDIDATES);
-        assert_eq!(bucket.hashed.len(), sources.len() - COMPARE_CANDIDATES);
+        assert_eq!(
+            bucket.hashed.slots.len(),
+            sources.len() - COMPARE_CANDIDATES
+        );
         for (i, source) in sources.iter().enumerate() {
             let expected = if i < COMPARE_CANDIDATES { 2 } else { 1 };
             assert_eq!(
@@ -1386,7 +1520,6 @@ mod repeat_tests {
                 "candidate {i}: only the compared ones are held by the table"
             );
         }
-        // A lone payload of another length is neither compared nor hashed.
         let lone = Arc::new(FetchSource::DataUrl(Arc::new(format!("{TINY_PNG_URL}="))));
         assert_eq!(
             tracker.same_media_as(Modality::Image, image_settings(), &lone),
@@ -1397,13 +1530,75 @@ mod repeat_tests {
             .values()
             .find(|bucket| bucket.compared.len() == 1)
             .expect("its own bucket");
-        assert!(lone_bucket.hashed.is_empty());
+        assert!(lone_bucket.hashed.slots.is_empty());
         assert_eq!(Arc::strong_count(&lone), 2);
     }
 
-    /// One image pushed as a data URL and again as a base64 source is one
-    /// fetch: the second part joins the first's slot, and the base64 source
-    /// reports under the data URL kind.
+    #[derive(Clone, Copy)]
+    struct CountedKey<'a> {
+        id: usize,
+        compares: &'a Cell<u64>,
+    }
+
+    impl PartialEq for CountedKey<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.compares.set(self.compares.get() + 1);
+            self.id == other.id
+        }
+    }
+
+    impl Eq for CountedKey<'_> {}
+
+    impl Hash for CountedKey<'_> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+
+    #[test]
+    fn a_key_keeps_the_slot_it_was_first_given() {
+        let mut slots = FirstSlots::default();
+        assert_eq!(slots.first_or_keep("a", 0), None);
+        assert_eq!(slots.first_or_keep("b", 1), None);
+        assert_eq!(
+            slots.first_or_keep("a", 2),
+            Some(0),
+            "a repeat reads its first slot"
+        );
+        assert_eq!(slots.first_or_keep("b", 3), Some(1));
+        assert_eq!(
+            slots.first_or_keep("c", 2),
+            None,
+            "a slot offered to a repeat was not kept"
+        );
+        assert_eq!(slots.first_or_keep("c", 5), Some(2));
+    }
+
+    #[test]
+    fn the_slots_of_many_keys_are_told_in_a_linear_count_of_compares() {
+        const KEYS: usize = 8192;
+        let compares = Cell::new(0_u64);
+        let key = |id| CountedKey {
+            id,
+            compares: &compares,
+        };
+        let mut slots = FirstSlots::default();
+        for id in 0..KEYS {
+            assert_eq!(slots.first_or_keep(key(id), id), None);
+        }
+        for id in 0..KEYS {
+            assert_eq!(slots.first_or_keep(key(id), usize::MAX), Some(id));
+        }
+        // A scan of the kept keys reads KEYS * KEYS compares over the two loops
+        // (67,108,864); a hashed lookup reads about one a call.
+        let calls = u64::try_from(2 * KEYS).expect("a small count");
+        assert!(
+            compares.get() <= 4 * calls,
+            "{} compares for {calls} lookups",
+            compares.get()
+        );
+    }
+
     #[tokio::test]
     async fn a_base64_part_joins_the_fetch_of_its_data_url_twin() {
         let mut tracker = tracker();
@@ -1472,7 +1667,6 @@ mod repeat_tests {
     async fn data_urls_differing_in_one_byte_are_fetched_separately() {
         let mut tracker = tracker();
         let mut other = TINY_PNG_URL.to_string();
-        // Flip the last base64 character so the payload differs but not its length.
         let last = other.pop().expect("non-empty data url");
         other.push(if last == 'A' { 'B' } else { 'A' });
         tracker.push_part(image_part(None)).expect("first part");
@@ -1495,8 +1689,6 @@ mod repeat_tests {
         assert_eq!(slots, 2);
     }
 
-    /// A fetch whose task panics is reported once, as the host's fault with
-    /// no bytes, and the request still fails with the task's join error.
     #[tokio::test]
     async fn a_fetch_that_panics_is_reported_as_the_host_fault() {
         static REPORTS: std::sync::Mutex<Vec<FetchReport>> = std::sync::Mutex::new(Vec::new());
@@ -1544,9 +1736,6 @@ mod repeat_tests {
 
     #[test]
     fn a_comma_typed_base64_source_never_joins_its_text_twin() {
-        // Four distinct data URLs fill the bucket's compare window, the fifth
-        // (the twin text) is kept by digest alone; the comma-typed base64
-        // source has a kind of its own and never reaches that bucket.
         let mut tracker = tracker();
         let data = "A".repeat(16);
         let text = |payload: &str| {

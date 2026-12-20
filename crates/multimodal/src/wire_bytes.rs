@@ -1,4 +1,5 @@
-//! Owned wire bytes and immutable views of a cacheable wire allocation.
+//! Owned wire bytes, immutable views of a cacheable wire allocation, and a
+//! float tensor's storage read as its `float32` wire.
 
 use std::{
     mem,
@@ -8,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 
-use crate::buffer_pool;
+use crate::{buffer_pool, vision::scratch};
 
 /// Wire bytes that can be handed to a transport or viewed by a cache entry.
 #[derive(Clone, Debug)]
@@ -18,6 +19,27 @@ pub struct WireBytes(Storage);
 enum Storage {
     Owned(Vec<u8>),
     Shared(Shared),
+    Floats(Floats),
+}
+
+/// On a little-endian target the values in row-major order are the `float32` wire byte for byte, so
+/// the tensor itself is the payload.
+#[derive(Clone, Debug)]
+struct Floats {
+    values: Vec<f32>,
+    range: Range<usize>,
+}
+
+impl AsRef<[u8]> for Floats {
+    fn as_ref(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.values[self.range.clone()])
+    }
+}
+
+impl Drop for Floats {
+    fn drop(&mut self) {
+        scratch::give_f32(mem::take(&mut self.values));
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -73,26 +95,28 @@ impl WireBytes {
         match &self.0 {
             Storage::Owned(bytes) => bytes,
             Storage::Shared(bytes) => bytes.as_ref(),
+            Storage::Floats(floats) => floats.as_ref(),
         }
     }
 
-    /// Hand the bytes to an inline transport without copying either form.
+    /// Turns the bytes into a `Bytes` payload without copying them, whatever storage holds them.
     pub fn into_payload(self) -> Bytes {
         match self.0 {
             Storage::Owned(bytes) => buffer_pool::recycled_bytes(bytes),
             Storage::Shared(bytes) => Bytes::from_owner(bytes),
+            Storage::Floats(floats) => Bytes::from_owner(floats),
         }
     }
 
-    /// Return an owned buffer immediately, or release the shared view.
+    /// Returns an owned buffer to the buffer pool now; a shared view or float storage is dropped,
+    /// and its drop recycles the memory once nothing else holds it.
     pub fn recycle(self) {
         if let Storage::Owned(bytes) = self.0 {
             buffer_pool::recycle(bytes);
         }
     }
 
-    /// Identity and capacity of the full allocation a shared view retains.
-    /// The identity stays valid while at least one view is alive.
+    /// The identity stays valid only while at least one view is alive.
     pub(crate) fn shared_allocation(&self) -> Option<(usize, usize)> {
         let Storage::Shared(bytes) = &self.0 else {
             return None;
@@ -101,6 +125,13 @@ impl WireBytes {
             Arc::as_ptr(&bytes.allocation) as usize,
             bytes.allocation.0.capacity(),
         ))
+    }
+
+    pub(crate) fn floats(values: Vec<f32>, start: usize, len: usize) -> Self {
+        Self(Storage::Floats(Floats {
+            values,
+            range: start..start + len,
+        }))
     }
 
     pub(crate) fn shared(bytes: Vec<u8>) -> Self {

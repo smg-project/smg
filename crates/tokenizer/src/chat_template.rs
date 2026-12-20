@@ -25,17 +25,22 @@ use minijinja::{
             BinOpKind, Call, CallArg, CallType, Expr, ForLoop, IfCond, Macro, Set, Stmt,
             UnaryOpKind,
         },
-        parse, tokenize, Token, WhitespaceConfig,
+        get_compiled_template, make_string_output, parse, tokenize, Instruction, Token, Vm,
+        WhitespaceConfig,
     },
     syntax::SyntaxConfig,
-    value::{DynObject, Enumerator, Kwargs, Object, ObjectRepr, ValueKind},
-    Environment, Error as MinijinjaError, ErrorKind, Output, State, Value,
+    value::{Enumerator, Kwargs, Object, ObjectExt, ObjectRepr, ValueKind},
+    Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
 };
 use rustc_hash::FxHashSet;
 use serde::Serialize;
 use serde_json::{self, ser::Formatter, Value as JsonValue};
 
-use crate::{encoders::marks, native::AddedTokens, traits::SpecialTokens};
+use crate::{
+    encoders::marks, native::AddedTokens, python_chat::PythonChatRenderer, traits::SpecialTokens,
+};
+
+mod emit_split;
 
 /// Chat template content format
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,11 +137,14 @@ pub enum ThinkingToggle {
 }
 
 /// Detect whether the chat template supports a thinking/reasoning toggle
-/// and what its default value is. A `thinking` variable counts where the
-/// template's code reads it (`mentions_thinking_variable`), not where its
-/// prose prints the word. The default is read from the template's text: a
-/// state built from the template takes it only where the template's own
-/// renders do not say (`ChatTemplateState::rendered_thinking_default`).
+/// and what its default value is, from the template's text. A `thinking`
+/// variable counts where the template's code reads it
+/// (`mentions_thinking_variable`), not where its prose prints the word. A
+/// state built from the template settles the key and the default by the
+/// template's own renders where they say
+/// (`ChatTemplateState::rendered_thinking_key`,
+/// `ChatTemplateState::rendered_thinking_default`): this is the answer
+/// where they do not.
 pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<ThinkingKeyName>) {
     if template.contains("think_begin_token")
         && template.contains("no_think")
@@ -159,7 +167,13 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
             Some(ThinkingKeyName::ThinkingMode),
         );
     }
+    boolean_thinking_switch(template)
+}
 
+/// The boolean thinking switch the template's text names, and its default:
+/// `enable_thinking` where the template mentions it, else a `thinking`
+/// variable it reads; none where it names neither.
+fn boolean_thinking_switch(template: &str) -> (ThinkingToggle, Option<ThinkingKeyName>) {
     let has_enable_thinking = template.contains("enable_thinking");
     let has_thinking_var = mentions_thinking_variable(template);
 
@@ -293,6 +307,14 @@ struct Nodes<'a> {
     /// Every name the template reads: a bare name anywhere in an expression
     /// (see [`ChatTemplateState::reads`]).
     names: HashSet<&'a str>,
+    /// The name of every other template a statement asks for (`include`,
+    /// `extends`, `import`, `from`), as the expression that names it (see
+    /// `spells_its_templates`).
+    templates: Vec<&'a Expr<'a>>,
+    /// Single-statement `~` concatenation `EmitExpr` nodes collected during the AST walk.
+    concat_emits: Vec<(usize, &'a Expr<'a>)>,
+    /// Whether any disallowed block or dynamic filter/test lookup blocks emit-split lowering.
+    emit_split_blocked: bool,
 }
 
 impl<'a> Nodes<'a> {
@@ -311,9 +333,24 @@ impl<'a> Nodes<'a> {
     fn stmt(&mut self, stmt: &'a Stmt<'a>, macros: &mut Vec<&'a Macro<'a>>) {
         match stmt {
             Stmt::Template(t) => self.stmts(&t.children, macros),
-            Stmt::EmitExpr(e) => self.expr(&e.expr),
+            Stmt::EmitExpr(e) => {
+                let calls_before = self.calls.len();
+                self.expr(&e.expr);
+                if self.calls.len() == calls_before
+                    && matches!(
+                        &e.expr,
+                        Expr::BinOp(binop) if matches!(binop.op, BinOpKind::Concat)
+                    )
+                {
+                    self.concat_emits
+                        .push((e.span().start_offset as usize, &e.expr));
+                }
+            }
             Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
             Stmt::ForLoop(fl) => {
+                if fl.recursive {
+                    self.emit_split_blocked = true;
+                }
                 self.loops.push((fl, macros.clone()));
                 self.expr(&fl.target);
                 self.expr(&fl.iter);
@@ -329,6 +366,7 @@ impl<'a> Nodes<'a> {
                 self.stmts(&ic.false_body, macros);
             }
             Stmt::WithBlock(w) => {
+                self.emit_split_blocked = true;
                 for (target, value) in &w.assignments {
                     self.expr(target);
                     self.expr(value);
@@ -348,6 +386,7 @@ impl<'a> Nodes<'a> {
                 self.stmts(&s.body, macros);
             }
             Stmt::AutoEscape(a) => {
+                self.emit_split_blocked = true;
                 self.expr(&a.enabled);
                 self.stmts(&a.body, macros);
             }
@@ -355,13 +394,18 @@ impl<'a> Nodes<'a> {
                 self.expr(&f.filter);
                 self.stmts(&f.body, macros);
             }
-            Stmt::Block(b) => self.stmts(&b.body, macros),
+            Stmt::Block(b) => {
+                self.emit_split_blocked = true;
+                self.stmts(&b.body, macros);
+            }
             Stmt::Import(i) => {
-                self.expr(&i.expr);
+                self.emit_split_blocked = true;
+                self.template(&i.expr);
                 self.expr(&i.name);
             }
             Stmt::FromImport(f) => {
-                self.expr(&f.expr);
+                self.emit_split_blocked = true;
+                self.template(&f.expr);
                 for (name, alias) in &f.names {
                     self.expr(name);
                     if let Some(alias) = alias {
@@ -369,8 +413,14 @@ impl<'a> Nodes<'a> {
                     }
                 }
             }
-            Stmt::Extends(e) => self.expr(&e.name),
-            Stmt::Include(i) => self.expr(&i.name),
+            Stmt::Extends(e) => {
+                self.emit_split_blocked = true;
+                self.template(&e.name);
+            }
+            Stmt::Include(i) => {
+                self.emit_split_blocked = true;
+                self.template(&i.name);
+            }
             Stmt::Macro(m) => {
                 self.macros.push(m);
                 for default in &m.defaults {
@@ -384,14 +434,23 @@ impl<'a> Nodes<'a> {
             // template (jinja2 keeps the two apart); its parameter defaults
             // are expressions of the template, as a macro's are.
             Stmt::CallBlock(cb) => {
+                self.emit_split_blocked = true;
                 self.call(&cb.call);
                 for default in &cb.macro_decl.defaults {
                     self.expr(default);
                 }
                 self.stmts(&cb.macro_decl.body, macros);
             }
-            Stmt::Do(d) => self.call(&d.call),
+            Stmt::Do(d) => {
+                self.emit_split_blocked = true;
+                self.call(&d.call);
+            }
         }
+    }
+
+    fn template(&mut self, name: &'a Expr<'a>) {
+        self.templates.push(name);
+        self.expr(name);
     }
 
     fn call(&mut self, call: &'a Call<'a>) {
@@ -444,12 +503,23 @@ impl<'a> Nodes<'a> {
                 }
             }
             Expr::Filter(f) => {
+                // Intentionally wider than dynamic `get_filter` lookups (`map(attribute=...)` and
+                // static non-`filter` `select*`/`reject*` tests also fail closed to stay simple).
+                if matches!(
+                    f.name,
+                    "map" | "select" | "reject" | "selectattr" | "rejectattr"
+                ) {
+                    self.emit_split_blocked = true;
+                }
                 if let Some(e) = &f.expr {
                     self.expr(e);
                 }
                 self.args(&f.args);
             }
             Expr::Test(t) => {
+                if t.name == "filter" {
+                    self.emit_split_blocked = true;
+                }
                 self.expr(&t.expr);
                 self.args(&t.args);
             }
@@ -868,6 +938,17 @@ impl ThinkDetector {
     }
 }
 
+/// The thinking switch a template's renders show (see
+/// [`ChatTemplateState::rendered_thinking_key`]).
+struct RenderedKey {
+    key: ThinkingKeyName,
+    /// The default the text gives the boolean key, where the renders set a
+    /// tri-state text answer aside.
+    toggle: Option<ThinkingToggle>,
+    enable_thinking_alias: bool,
+    thinking_mode_words: bool,
+}
+
 /// What a template's text says before it is compiled: the answers a
 /// [`ChatTemplateState`] keeps per template.
 #[derive(Default)]
@@ -876,6 +957,10 @@ struct Detected {
     think_in_prefill: bool,
     thinking_toggle: ThinkingToggle,
     thinking_key_name: Option<ThinkingKeyName>,
+    /// The default of the boolean switch the text names, for a template
+    /// whose tri-state text answer its renders set aside
+    /// (`ChatTemplateState::rendered_thinking_key`).
+    boolean_toggle: ThinkingToggle,
     prefill_opens_think_block: bool,
     /// Every name the template reads (see [`ChatTemplateState::reads`]);
     /// `None` where the template did not parse, the names being unknown.
@@ -883,6 +968,8 @@ struct Detected {
     /// Whether the root `set` statements build values and the template only
     /// writes them ([`built_values_read_plainly`]).
     writes_built_constants: bool,
+    /// Pre-lowered template source from the single detection AST parse, when rewritten.
+    lowered: Option<String>,
 }
 
 /// Single-pass detection of content format, think-in-prefill, thinking toggle,
@@ -890,21 +977,28 @@ struct Detected {
 /// statements build.
 fn detect_all(template: &str) -> Detected {
     let (thinking_toggle, thinking_key_name) = detect_thinking_toggle(template);
+    let boolean_toggle = match thinking_key_name {
+        Some(ThinkingKeyName::ThinkingMode) => boolean_thinking_switch(template).0,
+        _ => thinking_toggle,
+    };
     let (
         content_format,
         think_in_prefill,
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        lowered,
     ) = detect_all_with_ast(template);
     Detected {
         content_format,
         think_in_prefill,
         thinking_toggle,
         thinking_key_name,
+        boolean_toggle,
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        lowered,
     }
 }
 
@@ -920,6 +1014,7 @@ fn detect_all_with_ast(
     bool,
     Option<HashSet<String>>,
     bool,
+    Option<String>,
 ) {
     let template = plain_generation_blocks(template);
     let ast = match parse(
@@ -929,7 +1024,7 @@ fn detect_all_with_ast(
         WhitespaceConfig::default(),
     ) {
         Ok(ast) => ast,
-        Err(_) => return (ChatTemplateContentFormat::String, false, false, None, false),
+        Err(_) => return Default::default(),
     };
 
     let nodes = Nodes::of(&ast);
@@ -944,12 +1039,14 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
+    let lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
     (
         content_format,
         think_in_prefill,
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        lowered,
     )
 }
 
@@ -996,7 +1093,7 @@ pub struct ChatTemplateParams<'a> {
 /// the render makes of [`ChatTemplateParams::tools`], so a render with the
 /// prepared value is the render without it, byte for byte.
 pub struct PreparedTools {
-    tools: Vec<JsonValue>,
+    budget: Arc<TojsonBudget>,
     value: Value,
     /// The same tools with the keys of every map in them sorted, prepared
     /// as these were, for a checkpoint whose own tokenizer class reads them
@@ -1005,30 +1102,38 @@ pub struct PreparedTools {
 }
 
 impl PreparedTools {
-    /// How many `tojson` texts each tool keeps at most, one per distinct
-    /// argument set of the filter, each about the tool's serialized bytes
-    /// (more under `indent`): what a keeper of prepared tools charges for
-    /// them on top of the values.
+    /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
+    /// JSON length) capping list texts and all owned option keys (reserving `8 B`
+    /// per tool slot for tool keys); top-level tool texts sit outside the cap.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
-    /// Converts `tools` as a render converts [`ChatTemplateParams::tools`]:
-    /// the same values, each tool read through a `PreparedTool` that keeps
-    /// its `tojson` text once written.
+    /// Converts `tools` into prepared sequence and map values. One lazily sized
+    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list
+    /// texts plus all owned option keys, reserving `8 B` per tool slot so top-level
+    /// tool texts (outside the cap) keep standard keys.
     pub fn new(tools: Vec<JsonValue>) -> Self {
-        let value = Value::from(
-            tools
-                .iter()
-                .map(PreparedTool::value)
-                .collect::<Vec<Value>>(),
-        );
-        Self {
+        let budget = Arc::new(TojsonBudget {
             tools,
+            limit: OnceLock::new(),
+            used: AtomicUsize::new(0),
+        });
+        let items = budget
+            .tools
+            .iter()
+            .map(|tool| prepared_json_value(tool, Some(&budget)))
+            .collect();
+        let value = Value::from_object(PreparedToolList {
+            items,
+            cache: TojsonCache::new(&budget, CacheKind::List),
+        });
+        Self {
+            budget,
             value,
             key_sorted: OnceLock::new(),
         }
     }
 
-    /// How many `tojson` texts the tools keep between them.
+    /// How many `tojson` texts each top-level tool map keeps.
     #[cfg(test)]
     fn kept_tojson_texts(&self) -> Vec<usize> {
         self.value
@@ -1036,8 +1141,8 @@ impl PreparedTools {
             .into_iter()
             .flatten()
             .map(|tool| {
-                tool.downcast_object_ref::<PreparedTool>()
-                    .map_or(0, PreparedTool::kept_texts)
+                tool.downcast_object_ref::<PreparedMap>()
+                    .map_or(0, PreparedMap::kept_texts)
             })
             .collect()
     }
@@ -1045,13 +1150,13 @@ impl PreparedTools {
     /// The values this was made of: what a caller passes as
     /// [`ChatTemplateParams::tools`] beside it.
     pub fn tools(&self) -> &[JsonValue] {
-        &self.tools
+        &self.budget.tools
     }
 
     /// Whether this was made of `tools` (the same slice): the only tools it
     /// is read for.
     pub(crate) fn is_of(&self, tools: &[JsonValue]) -> bool {
-        std::ptr::eq(self.tools.as_ptr(), tools.as_ptr()) && self.tools.len() == tools.len()
+        std::ptr::eq(self.tools().as_ptr(), tools.as_ptr()) && self.tools().len() == tools.len()
     }
 
     /// These tools with the keys of every map in them sorted, at every depth
@@ -1064,7 +1169,7 @@ impl PreparedTools {
     /// for the plain form.
     pub(crate) fn key_sorted(&self) -> &PreparedTools {
         self.key_sorted
-            .get_or_init(|| Box::new(Self::key_sorted_of(&self.tools)))
+            .get_or_init(|| Box::new(Self::key_sorted_of(&self.budget.tools)))
     }
 
     /// `tools` with the keys of every map in them sorted, prepared
@@ -1080,16 +1185,215 @@ impl PreparedTools {
     }
 }
 
-/// One tool of a [`PreparedTools`] value: the converted map, which the render
-/// reads as it reads any map (every read delegates to it), and that map's
-/// `tojson` texts by argument set, kept from the first filter call. A kept
-/// text is what the filter wrote for the map under those arguments, so
-/// `tool | tojson` renders the same bytes kept or written; written, it is a
-/// serialization of the schema for every request (one boxed iterator per map
-/// or array in it), kept, it is a clone of the text.
-struct PreparedTool {
-    map: Value,
+/// Per-slot byte headroom reserved inside [`TojsonBudget`] for top-level tool
+/// option keys so whole-list texts cannot starve standard tool indents.
+const RESERVED_TOOL_KEY_BYTES: usize = 8;
+
+/// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
+/// cold store that reserves against it so construction pays no pass.
+struct TojsonBudget {
+    tools: Vec<JsonValue>,
+    /// Lazy byte cap: `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len(&self.tools)`.
+    limit: OnceLock<usize>,
+    /// Capped bytes reserved by list texts and every entry's owned option keys
+    /// (never exceeds `limit`); top-level tool texts sit outside this cap.
+    used: AtomicUsize,
+}
+
+/// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheKind {
+    /// Whole tool list (`tools | tojson`): reserves text plus keys within unreserved budget.
+    List,
+    /// Top-level tool (`tools[i]`): reserves owned option keys against full `limit`;
+    /// rendered text stays kept as on `main` (up to `KEPT_TOJSON_TEXTS_PER_TOOL` sets).
+    Tool,
+}
+
+impl TojsonBudget {
+    fn try_charge(
+        &self,
+        kind: CacheKind,
+        text_bytes: usize,
+        key_bytes: usize,
+        compact_list_len: Option<usize>,
+    ) -> bool {
+        let Some(charge) = (match kind {
+            CacheKind::Tool => Some(key_bytes),
+            CacheKind::List => text_bytes.checked_add(key_bytes),
+        }) else {
+            return false;
+        };
+        if charge == 0 {
+            return true;
+        }
+        let limit = *self.limit.get_or_init(|| {
+            let len = compact_list_len
+                .filter(|_| !self.tools.iter().any(has_float))
+                .unwrap_or_else(|| {
+                    #[cfg(test)]
+                    BUDGET_SIZE_CALLS.with(|c| c.set(c.get() + 1));
+                    compact_json_len(&self.tools)
+                });
+            len.saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
+        });
+        let cap = match kind {
+            CacheKind::Tool => limit,
+            CacheKind::List => limit.saturating_sub(
+                self.tools
+                    .len()
+                    .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
+            ),
+        };
+        let mut cur = self.used.load(Ordering::Relaxed);
+        while let Some(next) = cur.checked_add(charge).filter(|&n| n <= cap) {
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+}
+
+fn option_bytes(indent: Option<&[u8]>, separators: &JsonSeparators) -> Option<usize> {
+    let owned_len = |cow: &Cow<'_, [u8]>| match cow {
+        Cow::Owned(bytes) => bytes.len(),
+        Cow::Borrowed(_) => 0,
+    };
+    indent
+        .map_or(0, <[u8]>::len)
+        .checked_add(owned_len(&separators.item))?
+        .checked_add(owned_len(&separators.key))
+}
+
+fn has_float(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Number(number) => number.is_f64(),
+        JsonValue::Array(items) => items.iter().any(has_float),
+        JsonValue::Object(map) => map.values().any(has_float),
+        _ => false,
+    }
+}
+
+/// Per-node `tojson` text cache sharing one lazily sized byte budget.
+struct TojsonCache {
     texts: Mutex<Vec<(TojsonArgs, Value)>>,
+    budget: Arc<TojsonBudget>,
+    kind: CacheKind,
+}
+
+/// Compact JSON byte length of `tools`, matching the gateway's `serialized_len`.
+fn compact_json_len(tools: &[JsonValue]) -> usize {
+    struct ByteCount(usize);
+    impl io::Write for ByteCount {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = ByteCount(0);
+    let _ = serde_json::to_writer(&mut count, tools);
+    count.0
+}
+
+#[cfg(test)]
+thread_local! {
+    static TOJSON_STORE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUDGET_SIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whole prepared tool sequence, caching `tojson` texts for `tools | tojson`.
+struct PreparedToolList {
+    items: Vec<Value>,
+    cache: TojsonCache,
+}
+
+impl std::fmt::Debug for PreparedToolList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(&self.items).finish()
+    }
+}
+
+impl Object for PreparedToolList {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Seq
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        key.as_usize().and_then(|i| self.items.get(i).cloned())
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Seq(self.items.len())
+    }
+
+    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
+        Some(self.items.len())
+    }
+}
+
+/// Entry count up to which [`PreparedMap`] scans linearly; wider maps use
+/// `minijinja`'s hashed `IndexMap` so lookups stay O(1) on wide schemas.
+const LINEAR_MAP_MAX: usize = 24;
+
+/// Storage for a [`PreparedMap`]: small schemas scan linearly without SipHash,
+/// while wider schemas keep `minijinja`'s insertion-ordered hashed map.
+enum PreparedMapInner {
+    Linear(Box<[(Box<str>, Value)]>),
+    Hashed(Value),
+}
+
+/// Insertion-ordered map for prepared tool schemas with an optional per-map
+/// `tojson` text cache on top-level tool objects.
+struct PreparedMap {
+    inner: PreparedMapInner,
+    /// Cached `tojson` texts for top-level tool maps (`None` on nested maps).
+    cache: Option<TojsonCache>,
+}
+
+impl Serialize for PreparedMapInner {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Linear(entries) => s.collect_map(entries.iter().map(|(k, v)| (&**k, v))),
+            Self::Hashed(map) => map.serialize(s),
+        }
+    }
+}
+
+fn prepared_json_value(json: &JsonValue, top_level_budget: Option<&Arc<TojsonBudget>>) -> Value {
+    match json {
+        JsonValue::Array(items) => Value::from_object(
+            items
+                .iter()
+                .map(|item| prepared_json_value(item, None))
+                .collect::<Vec<_>>(),
+        ),
+        JsonValue::Object(map) => {
+            let cache = top_level_budget.map(|budget| TojsonCache::new(budget, CacheKind::Tool));
+            let inner = if map.len() > LINEAR_MAP_MAX {
+                let hashed = Value::from_serialize(json);
+                if cache.is_none() {
+                    return hashed;
+                }
+                PreparedMapInner::Hashed(hashed)
+            } else {
+                PreparedMapInner::Linear(
+                    map.iter()
+                        .map(|(key, val)| (key.as_str().into(), prepared_json_value(val, None)))
+                        .collect(),
+                )
+            };
+            Value::from_object(PreparedMap { inner, cache })
+        }
+        other => OwnedMessage::convert(other),
+    }
 }
 
 /// The arguments a kept `tojson` text was written with. Texts under
@@ -1115,57 +1419,68 @@ impl TojsonArgs {
     }
 }
 
-/// How many argument sets a tool keeps a text for: a template applies one
-/// form of the filter to a tool, two at most.
+/// Per-cache argument-set cap and shared byte-budget multiplier (times compact
+/// JSON length) capping list texts and all owned option keys; top-level tool
+/// texts sit outside the byte cap while their owned option keys fit.
 const KEPT_TOJSON_TEXTS_PER_TOOL: usize = 4;
 
-impl PreparedTool {
-    /// The render's value of one tool: a map read through this, or the plain
-    /// value where the tool is not a map (nothing to keep a text for).
-    fn value(tool: &JsonValue) -> Value {
-        let map = Value::from_serialize(tool);
-        if map.kind() != ValueKind::Map {
-            return map;
-        }
-        Value::from_object(Self {
-            map,
+impl TojsonCache {
+    fn new(budget: &Arc<TojsonBudget>, kind: CacheKind) -> Self {
+        Self {
             texts: Mutex::new(Vec::new()),
-        })
+            budget: Arc::clone(budget),
+            kind,
+        }
     }
 
-    fn map(&self) -> Option<&DynObject> {
-        self.map.as_object()
-    }
-
-    /// The map's `tojson` text under these arguments: the kept one, else
-    /// written now and kept (up to [`KEPT_TOJSON_TEXTS_PER_TOOL`] sets).
-    fn tojson_text(
+    fn get_or_store<T: Serialize>(
         &self,
+        value: &T,
         indent: Option<&[u8]>,
         separators: &JsonSeparators,
         ensure_ascii: bool,
     ) -> std::result::Result<Value, MinijinjaError> {
-        let kept = self
-            .texts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, text)) = texts
             .iter()
             .find(|(args, _)| args.matches(indent, separators, ensure_ascii))
-            .map(|(_, text)| text.clone());
-        if let Some(text) = kept {
-            return Ok(text);
+        {
+            return Ok(text.clone());
         }
-        let text = Value::from_safe_string(serialize_with_python_json(
-            &self.map,
-            indent,
-            separators.clone(),
-            ensure_ascii,
-        )?);
+        drop(texts);
+        self.store(value, indent, separators, ensure_ascii)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn store<T: Serialize>(
+        &self,
+        value: &T,
+        indent: Option<&[u8]>,
+        separators: &JsonSeparators,
+        ensure_ascii: bool,
+    ) -> std::result::Result<Value, MinijinjaError> {
+        #[cfg(test)]
+        TOJSON_STORE_CALLS.with(|c| c.set(c.get() + 1));
+        let rendered = serialize_with_python_json(value, indent, separators.clone(), ensure_ascii)?;
+        let text_bytes = rendered.len();
+        let key_bytes = option_bytes(indent, separators);
+        let compact_list = (self.kind == CacheKind::List
+            && indent.is_none()
+            && !ensure_ascii
+            && separators.item.as_ref() == b","
+            && separators.key.as_ref() == b":")
+            .then_some(text_bytes);
+        let text = Value::from_safe_string(rendered);
         let mut texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
         if texts.len() < KEPT_TOJSON_TEXTS_PER_TOOL
             && !texts
                 .iter()
                 .any(|(args, _)| args.matches(indent, separators, ensure_ascii))
+            && key_bytes.is_some_and(|key_bytes| {
+                self.budget
+                    .try_charge(self.kind, text_bytes, key_bytes, compact_list)
+            })
         {
             texts.push((
                 TojsonArgs {
@@ -1178,60 +1493,134 @@ impl PreparedTool {
         }
         Ok(text)
     }
+}
+
+impl PreparedMap {
+    #[inline]
+    fn get_str(&self, key: &str) -> Option<Value> {
+        match &self.inner {
+            PreparedMapInner::Linear(entries) => {
+                let (len, last) = (key.len(), key.as_bytes().last().copied());
+                entries
+                    .iter()
+                    .find(|(entry_key, _)| {
+                        entry_key.len() == len
+                            && entry_key.as_bytes().last().copied() == last
+                            && &**entry_key == key
+                    })
+                    .map(|(_, value)| value.clone())
+            }
+            PreparedMapInner::Hashed(map) => map.as_object()?.get_value_by_str(key),
+        }
+    }
+
+    #[inline]
+    fn entries(&self) -> &[(Box<str>, Value)] {
+        match &self.inner {
+            PreparedMapInner::Linear(entries) => entries,
+            PreparedMapInner::Hashed(_) => &[],
+        }
+    }
+
+    fn iter_linear<F: Fn(&(Box<str>, Value)) -> Value + Copy + Send + Sync + 'static>(
+        self: &Arc<Self>,
+        map_entry: F,
+    ) -> Value {
+        Value::make_object_iterable(Arc::clone(self), move |map| {
+            Box::new(map.entries().iter().map(map_entry))
+        })
+    }
 
     #[cfg(test)]
     fn kept_texts(&self) -> usize {
-        self.texts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.cache.as_ref().map_or(0, |c| {
+            c.texts.lock().unwrap_or_else(PoisonError::into_inner).len()
+        })
     }
 }
 
-/// Prints as the map it reads through (`pprint`, `debug`).
-impl std::fmt::Debug for PreparedTool {
+impl std::fmt::Debug for PreparedMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.map, f)
+        match &self.inner {
+            PreparedMapInner::Linear(entries) => f
+                .debug_map()
+                .entries(entries.iter().map(|(key, val)| (&**key, val)))
+                .finish(),
+            PreparedMapInner::Hashed(map) => std::fmt::Debug::fmt(map, f),
+        }
     }
 }
 
-/// Every read a template makes of a tool (`tool.function`, `tool | items`,
-/// `tool | length`, `if tool`, `{{ tool }}`, equality, the slow `tojson`
-/// paths through `Serialize`) goes to the converted map, so the value
-/// behaves as the map did; only [`tojson_filter`] tells the two apart.
-impl Object for PreparedTool {
+impl Object for PreparedMap {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
     }
 
     fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
-        self.map()?.get_value_by_str(key)
+        self.get_str(key)
     }
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
-        self.map()?.get_value(key)
+        match &self.inner {
+            PreparedMapInner::Linear(_) => self.get_str(key.as_str()?),
+            PreparedMapInner::Hashed(map) => map.as_object()?.get_value(key),
+        }
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        name: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, MinijinjaError> {
+        let PreparedMapInner::Linear(_) = &self.inner else {
+            return Err(MinijinjaError::from(ErrorKind::UnknownMethod));
+        };
+        match name {
+            "get" if (args.len() == 1 || args.len() == 2) && !args.iter().any(Value::is_kwargs) => {
+                Ok(match args[0].as_str().and_then(|key| self.get_str(key)) {
+                    Some(value) => value,
+                    None => args
+                        .get(1)
+                        .filter(|value| !value.is_undefined())
+                        .cloned()
+                        .unwrap_or_else(|| Value::from(())),
+                })
+            }
+            "items" if args.is_empty() => {
+                Ok(self
+                    .iter_linear(|(key, val)| Value::from(vec![Value::from(&**key), val.clone()])))
+            }
+            "keys" if args.is_empty() => Ok(self.iter_linear(|(key, _)| Value::from(&**key))),
+            "values" if args.is_empty() => Ok(self.iter_linear(|(_, val)| val.clone())),
+            _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
+        }
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
-        self.map().map_or(Enumerator::Empty, DynObject::enumerate)
+        match &self.inner {
+            PreparedMapInner::Linear(_) => self.mapped_rev_key_value_enumerator(|map| {
+                Box::new(
+                    map.entries()
+                        .iter()
+                        .map(|(key, val)| (Value::from(&**key), val.clone())),
+                )
+            }),
+            PreparedMapInner::Hashed(map) => map
+                .as_object()
+                .map_or(Enumerator::Empty, |obj| obj.enumerate()),
+        }
     }
 
     fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
-        self.map()?.enumerator_len()
+        match &self.inner {
+            PreparedMapInner::Linear(entries) => Some(entries.len()),
+            PreparedMapInner::Hashed(map) => map.as_object()?.enumerator_len(),
+        }
     }
 
     fn is_true(self: &Arc<Self>) -> bool {
-        self.map().is_some_and(DynObject::is_true)
-    }
-
-    fn render(self: &Arc<Self>, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
-    where
-        Self: Sized + 'static,
-    {
-        match self.map() {
-            Some(map) => map.render(f),
-            None => f.write_str("{}"),
-        }
+        self.enumerator_len() != Some(0)
     }
 }
 
@@ -1269,9 +1658,19 @@ impl JsonSeparators {
             key: Cow::Borrowed(b": "),
         }
     }
+
+    /// The compact pair `(',', ':')`, for a prompt encoder whose reference
+    /// passes it to `json.dumps`.
+    pub(crate) fn compact() -> Self {
+        Self {
+            item: Cow::Borrowed(b","),
+            key: Cow::Borrowed(b":"),
+        }
+    }
 }
 
-/// Formatter matching Python's `json.dumps` separator and ASCII escaping rules.
+/// Formatter matching Python's `json.dumps` separator, ASCII escaping and
+/// float spelling rules.
 #[derive(Debug, Clone)]
 struct PythonJsonFormatter<'a> {
     current_indent: usize,
@@ -1367,6 +1766,19 @@ impl Formatter for PythonJsonFormatter<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A float as `json.dumps` writes it, by Python's `repr`
+    /// (`write_python_float`): `1e-05` and `1e-06` where serde_json writes
+    /// `0.00001` and `1e-6`. serde_json hands a formatter finite floats alone.
+    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        let mut text = String::new();
+        // Writing into a String cannot fail.
+        let _ = write_python_float(&mut text, value);
+        writer.write_all(text.as_bytes())
     }
 
     fn begin_array<W>(&mut self, writer: &mut W) -> io::Result<()>
@@ -1606,13 +2018,20 @@ fn tojson_filter(value: Value, kwargs: Kwargs) -> std::result::Result<Value, Min
     let indent = parse_indent(indent)?;
     let separators = parse_separators(separators, indent.is_some())?;
     let ensure_ascii = ensure_ascii.unwrap_or(false);
-    // A tool of a prepared tool set keeps the text written for it under these
-    // arguments, so every later request with the same tools reads the text
-    // instead of serializing the schema again; sorted keys are written from
-    // the tree below, as for any value.
+    // A prepared tool list or top-level tool map keeps its rendered text per
+    // argument set; sorted keys fall through to the tree serializer below.
     if !sort_keys.unwrap_or(false) {
-        if let Some(tool) = value.downcast_object_ref::<PreparedTool>() {
-            return tool.tojson_text(indent.as_deref(), &separators, ensure_ascii);
+        let ind = indent.as_deref();
+        if let Some(obj) = value.as_object() {
+            if let Some(map) = obj.downcast_ref::<PreparedMap>() {
+                if let Some(c) = &map.cache {
+                    return c.get_or_store(&map.inner, ind, &separators, ensure_ascii);
+                }
+            } else if let Some(list) = obj.downcast_ref::<PreparedToolList>() {
+                return list
+                    .cache
+                    .get_or_store(&list.items, ind, &separators, ensure_ascii);
+            }
         }
     }
     // The template value is written straight into its JSON text: its serde
@@ -1700,6 +2119,159 @@ impl std::fmt::Display for TemplateRefusal {
 }
 
 impl std::error::Error for TemplateRefusal {}
+
+/// A render that failed on the template's own account, whatever its caller
+/// handed it: the compiled template is not there to render, or the engine
+/// stopped on something the template's source alone decides
+/// (`is_the_templates_own`: another template it asks for by a name it spells,
+/// a filter, a test or a block the engine does not have, a function it calls
+/// and binds nowhere). Output that is not UTF-8 is typed the same: the engine
+/// writes text alone, so no value makes it. The model's template is the one
+/// to fix, which its deployment can and no caller can.
+///
+/// A failure a value can bring about (an operation on a value of the wrong
+/// kind, an undefined value, a bad argument) is not this one, though the
+/// template may be at fault there too: the render cannot tell a caller's
+/// value that broke a sound template from a template that breaks on some
+/// values, and it does not put a caller's mistake on the deployment. The
+/// text is the render failure's, as every render failure reads.
+#[derive(Debug)]
+pub struct TemplateFailure(String);
+
+impl TemplateFailure {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    /// Whether `error` is this failure, at any depth of its chain.
+    pub fn is(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.is::<Self>())
+    }
+}
+
+impl std::fmt::Display for TemplateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TemplateFailure {}
+
+/// Whether an error of rendering `template` is the template's own, whatever
+/// its caller handed it ([`TemplateFailure`]).
+///
+/// The rule: an error is the template's own only where the template's source
+/// alone decides that the statement fails, so that no value of the caller's
+/// (a message, a tool, a template argument) makes that statement render. An
+/// error a value can bring about stays the plain failure it was, and so does
+/// one not shown to be free of them: a caller's mistake never reads as the
+/// template's. The arms are read from the engine's sources at the release
+/// this crate pins. The enum is open, so a kind another release adds, or one
+/// behind an engine feature this crate does not enable, falls to the plain
+/// side until it is classed here.
+fn is_the_templates_own(error: &MinijinjaError, template: &Template<'_, '_>) -> bool {
+    match error.kind() {
+        // The compiler's alone, over a template's source text: no render
+        // raises them, and a template that has them does not load.
+        ErrorKind::SyntaxError | ErrorKind::BadEscape => true,
+        // Another template asked for by name (`include`, `extends`,
+        // `import`, `from`). The environment a chat template renders in holds
+        // that one template and has no loader, so a name the source spells is
+        // never another template. A name read from a value is the caller's
+        // to get wrong: a list of fragments renders when it is empty. The
+        // error does not say which statement raised it, and a value can hand
+        // one statement the name another spells, so the kind is the
+        // template's own only where every such statement spells its name.
+        ErrorKind::TemplateNotFound => spells_its_templates(template.source()),
+        // A called name that nothing defines. A caller supplies values and
+        // never a callable, so no value makes the call run: one put under
+        // the name fails it as an operation on that value (not callable),
+        // another kind. The template's own statements bind names too, and a
+        // value decides which of them run: a macro declared under an `if`
+        // is there for one conversation and unknown for the next. So the
+        // kind is the template's own only where its source binds the name
+        // nowhere (`binds`). The detail names it: `name is unknown`.
+        ErrorKind::UnknownFunction => error
+            .detail()
+            .and_then(|detail| detail.strip_suffix(" is unknown"))
+            .is_some_and(|name| !binds(template, name)),
+        // `self.name()` for a block the template does not have: the name is
+        // in the source. The engine compiles a template's blocks wherever
+        // they stand, one under an `if` that does not run among them, so no
+        // value decides which blocks there are.
+        ErrorKind::UnknownBlock => true,
+        // A filter or a test the engine does not have. Named in the source
+        // (`value | name`, `value is name`), the engine says which in the
+        // error's detail, and Jinja2 refuses such a template when it compiles
+        // it: the engine reads the name from the environment, which no
+        // statement and no value adds to. Looked up from an argument's value
+        // by `map`, `select` and their kin, the error has no detail, and the
+        // value may be the caller's.
+        ErrorKind::UnknownFilter | ErrorKind::UnknownTest => error.detail().is_some(),
+        // A write failed, to the output or of a value as text: the engine
+        // makes this kind of every `fmt::Error`, the ones `python_formatter`
+        // passes up among them. A render writes into memory, where a write
+        // does not fail, and the values of its context format without fail,
+        // so no value brings it about.
+        ErrorKind::WriteFailure => true,
+        // An operation on values the engine or a function could not run: an
+        // operator over the wrong kinds, a value that is not callable or not
+        // iterable, a function's own refusal of its input.
+        ErrorKind::InvalidOperation => false,
+        // A method the value does not have: the value's kind decides.
+        ErrorKind::UnknownMethod => false,
+        // An undefined value was used: whether a name or an attribute is
+        // defined is the caller's data.
+        ErrorKind::UndefinedError => false,
+        // A call with the wrong arguments. A call can spread a value into
+        // its arguments, and a function can find one of them undefined.
+        ErrorKind::TooManyArguments | ErrorKind::MissingArgument => false,
+        // A value of the wrong shape was unpacked into names.
+        ErrorKind::CannotUnpack => false,
+        // A value did not serialize, or did not read as a function's
+        // argument type.
+        ErrorKind::BadSerialization | ErrorKind::CannotDeserialize => false,
+        // About a value where a primitive or a map key was expected; the
+        // engine at this release raises neither.
+        ErrorKind::NonPrimitive | ErrorKind::NonKey => false,
+        // Wrappers around the failure of an included template or a parent
+        // block, which may be of any kind.
+        ErrorKind::BadInclude | ErrorKind::EvalBlock => false,
+        // A kind this build does not name.
+        _ => false,
+    }
+}
+
+/// Whether every statement of `source` that asks for another template
+/// (`include`, `extends`, `import`, `from`) spells the name it asks for: a
+/// literal, or what the compiler folds to one, which no value takes part in.
+/// False for a source that does not parse.
+fn spells_its_templates(source: &str) -> bool {
+    parse(source, "chat", SyntaxConfig {}, WhitespaceConfig::default()).is_ok_and(|ast| {
+        Nodes::of(&ast)
+            .templates
+            .iter()
+            .all(|name| name.as_const().is_some())
+    })
+}
+
+/// Whether the source of `template` binds `name` on any branch: a macro of
+/// that name, or a `set`, a `for`, a `with`, an import, or a parameter of a
+/// macro or of a `call` block that assigns it. The compiled template stores
+/// each through one instruction (`StoreLocal`), wherever its statement
+/// stands. The engine binds two names without it: `loop` in a `for`, and
+/// `caller` in a macro that a `call` block invokes.
+fn binds(template: &Template<'_, '_>, name: &str) -> bool {
+    let compiled = get_compiled_template(template);
+    matches!(name, "loop" | "caller")
+        || iter::once(&compiled.instructions)
+            .chain(compiled.blocks.values())
+            .any(|code| {
+                (0..)
+                    .map_while(|at| code.get(at))
+                    .any(|step| matches!(step, Instruction::StoreLocal(bound) if *bound == name))
+            })
+}
 
 /// Transformers' `{% generation %}` ... `{% endgeneration %}` block marks the
 /// assistant tokens for a training mask and renders its body unchanged; the
@@ -2855,6 +3427,16 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 /// The template is stored under the name `"chat"` using owned storage so the
 /// environment carries no borrows.
 fn build_environment(template: String) -> Result<Environment<'static>> {
+    let lowered = emit_split::split_emit_concats(&plain_generation_blocks(&template));
+    build_environment_with_lowered(template, lowered)
+}
+
+/// Builds an `Environment<'static>` using a pre-lowered template when available, falling back to
+/// the original template if compiling the rewritten source fails.
+fn build_environment_with_lowered(
+    template: String,
+    lowered: Option<String>,
+) -> Result<Environment<'static>> {
     let template = match plain_generation_blocks(&template) {
         Cow::Borrowed(_) => template,
         Cow::Owned(rewritten) => rewritten,
@@ -2873,8 +3455,20 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.set_formatter(python_formatter);
 
     // Register the template with owned storage (no lifetime dependency on caller)
-    env.add_template_owned("chat".to_owned(), template)
-        .map_err(|e| anyhow!("Failed to add template: {e}"))?;
+    let (compiled, was_lowered) = match lowered {
+        Some(rewritten) => match env.add_template_owned("chat".to_owned(), rewritten) {
+            Ok(()) => (Ok(()), true),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    "emit_split rewrite did not compile; using the template as written"
+                );
+                (env.add_template_owned("chat".to_owned(), template), false)
+            }
+        },
+        None => (env.add_template_owned("chat".to_owned(), template), false),
+    };
+    compiled.map_err(|e| ChatTemplateLoadError::new(format!("Failed to add template: {e}")))?;
 
     // Enable Python method compatibility (e.g., str.startswith, str.endswith)
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -2883,6 +3477,14 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     // This overrides minijinja's built-in tojson to support additional kwargs
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
+    if was_lowered {
+        use minijinja::{AutoEscape, UndefinedBehavior};
+        debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
+        debug_assert!(env
+            .get_template("chat")
+            .is_ok_and(|t| get_compiled_template(&t).initial_auto_escape == AutoEscape::None));
+        emit_split::register_filters(&mut env);
+    }
     // Jinja2's `string` and `trim` filters start with `str(value)` too: a
     // value `spelled_by_python` (a sequence, a map, a float) is written as
     // Python spells it.
@@ -2965,16 +3567,65 @@ fn python_string_filter(value: Value) -> Value {
     }
 }
 
+fn is_plain_string(value: &Value) -> bool {
+    value.kind() == ValueKind::String && !value.is_safe()
+}
+
+fn trim_with_chars<'a>(text: &'a str, chars: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    let mut stack = ['\0'; 16];
+    let mut count = 0usize;
+    for ch in chars.chars() {
+        if count == stack.len() {
+            let owned: Vec<char> = chars.chars().collect();
+            return text.trim_matches(&owned[..]);
+        }
+        stack[count] = ch;
+        count += 1;
+    }
+    text.trim_matches(&stack[..count])
+}
+
 /// Jinja2's `trim` filter, `str(value).strip(chars)`: the same `str` as the
 /// `string` filter, then minijinja's trim.
-fn python_trim_filter(value: Value, chars: Option<Cow<'_, str>>) -> String {
+fn python_trim_filter(value: Value, chars: Option<Cow<'_, str>>) -> Value {
+    if is_plain_string(&value) {
+        let text = value.as_str().unwrap_or_default();
+        let trimmed = match chars.as_deref() {
+            Some(chars) => trim_with_chars(text, chars),
+            None => text.trim(),
+        };
+        return if trimmed.len() == text.len() {
+            value
+        } else {
+            Value::from(trimmed)
+        };
+    }
     let text = python_str(&value);
-    match chars {
-        Some(chars) => {
-            let chars: Vec<char> = chars.chars().collect();
-            text.trim_matches(&chars[..]).to_string()
+    let trimmed = match chars.as_deref() {
+        Some(chars) => trim_with_chars(&text, chars),
+        None => text.trim(),
+    };
+    Value::from(trimmed)
+}
+
+fn resolve_join_attr(
+    item: Value,
+    attribute: Option<&str>,
+) -> std::result::Result<Value, MinijinjaError> {
+    match attribute {
+        // Dotted attribute path: numeric segment indexes, otherwise gets attribute.
+        Some(attribute) => {
+            attribute
+                .split('.')
+                .try_fold(item, |value, segment| match segment.parse::<usize>() {
+                    Ok(index) => value.get_item(&Value::from(index)),
+                    Err(_) => value.get_attr(segment),
+                })
         }
-        None => text.trim().to_string(),
+        None => Ok(item),
     }
 }
 
@@ -2985,7 +3636,7 @@ fn python_join_filter(
     value: Value,
     joiner: Option<Cow<'_, str>>,
     kwargs: Kwargs,
-) -> std::result::Result<String, MinijinjaError> {
+) -> std::result::Result<Value, MinijinjaError> {
     // As in `tojson_filter`: no keyword, no recorded read.
     let attribute: Option<Cow<'_, str>> = if passed_no_keyword(&kwargs) {
         None
@@ -2994,27 +3645,33 @@ fn python_join_filter(
         kwargs.assert_all_used()?;
         attribute
     };
+    let attr = attribute.as_deref();
     let joiner = joiner.as_deref().unwrap_or_default();
-    let mut text = String::new();
-    for (index, item) in value.try_iter()?.enumerate() {
-        if index > 0 {
-            text.push_str(joiner);
-        }
-        let item =
-            match &attribute {
-                // Jinja2's attribute getter: a dotted path, each segment an index
-                // when it is a number and an attribute otherwise.
-                Some(attribute) => attribute.split('.').try_fold(item, |value, segment| {
-                    match segment.parse::<usize>() {
-                        Ok(index) => value.get_item(&Value::from(index)),
-                        Err(_) => value.get_attr(segment),
-                    }
-                })?,
-                None => item,
-            };
+    let mut iter = value.try_iter()?;
+    let Some(first) = iter.next() else {
+        return Ok(Value::from(""));
+    };
+    let first = resolve_join_attr(first, attr)?;
+    let Some(second) = iter.next() else {
+        return if is_plain_string(&first) {
+            Ok(first)
+        } else {
+            Ok(Value::from(python_str(&first).into_owned()))
+        };
+    };
+    let second = resolve_join_attr(second, attr)?;
+    let first_str = python_str(&first);
+    let second_str = python_str(&second);
+    let mut text = String::with_capacity(first_str.len() + joiner.len() + second_str.len());
+    text.push_str(&first_str);
+    text.push_str(joiner);
+    text.push_str(&second_str);
+    for item in iter {
+        text.push_str(joiner);
+        let item = resolve_join_attr(item, attr)?;
         text.push_str(&python_str(&item));
     }
-    Ok(text)
+    Ok(Value::from(text))
 }
 
 /// Jinja2's `replace` filter, `str(value).replace(old, new, count)`: a
@@ -3024,22 +3681,53 @@ fn python_replace_filter(
     old: Cow<'_, str>,
     new: Cow<'_, str>,
     count: Option<i64>,
-) -> String {
+) -> Value {
+    let limit = count.and_then(|count| usize::try_from(count).ok());
+    if is_plain_string(&value) {
+        let text = value.as_str().unwrap_or_default();
+        if limit == Some(0) || old == new || (!old.is_empty() && !text.contains(&*old)) {
+            return value;
+        }
+        return match limit {
+            Some(count) => Value::from(text.replacen(&*old, &new, count)),
+            None => Value::from(text.replace(&*old, &new)),
+        };
+    }
     let text = python_str(&value);
-    match count.and_then(|count| usize::try_from(count).ok()) {
-        Some(count) => text.replacen(&*old, &new, count),
-        None => text.replace(&*old, &new),
+    match limit {
+        Some(count) => Value::from(text.replacen(&*old, &new, count)),
+        None => Value::from(text.replace(&*old, &new)),
     }
 }
 
 /// Jinja2's `upper` filter, `str(value).upper()`.
-fn python_upper_filter(value: Value) -> String {
-    python_str(&value).to_uppercase()
+fn python_upper_filter(value: Value) -> Value {
+    if is_plain_string(&value) {
+        let text = value.as_str().unwrap_or_default();
+        if text
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_lowercase())
+        {
+            return value;
+        }
+        return Value::from(text.to_uppercase());
+    }
+    Value::from(python_str(&value).to_uppercase())
 }
 
 /// Jinja2's `lower` filter, `str(value).lower()`.
-fn python_lower_filter(value: Value) -> String {
-    python_str(&value).to_lowercase()
+fn python_lower_filter(value: Value) -> Value {
+    if is_plain_string(&value) {
+        let text = value.as_str().unwrap_or_default();
+        if text
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+        {
+            return value;
+        }
+        return Value::from(text.to_lowercase());
+    }
+    Value::from(python_str(&value).to_lowercase())
 }
 
 /// Jinja2's `capitalize` filter, `str(value).capitalize()`: the first
@@ -3171,10 +3859,11 @@ fn write_python_repr(out: &mut dyn std::fmt::Write, value: &Value) -> std::fmt::
     }
 }
 
-/// `repr(float)`: the shortest digits that read back to the number, written
-/// positionally when the decimal point falls within 1e-4 .. 1e16 and in
-/// exponent form with a sign and at least two exponent digits beyond
-/// (`1e+16`, `1e-05`), `.0` on a whole number, `nan`, `inf` and `-inf`.
+/// `repr(float)`: the shortest digits that read back to the number, a tie
+/// between two of them rounded to the even digit, written positionally when
+/// the decimal point falls within 1e-4 .. 1e16 and in exponent form with a
+/// sign and at least two exponent digits beyond (`1e+16`, `1e-05`), `.0` on
+/// a whole number, `nan`, `inf` and `-inf`.
 fn write_python_float(out: &mut dyn std::fmt::Write, number: f64) -> std::fmt::Result {
     if number.is_nan() {
         return out.write_str("nan");
@@ -3185,18 +3874,29 @@ fn write_python_float(out: &mut dyn std::fmt::Write, number: f64) -> std::fmt::R
     if number.is_sign_negative() {
         out.write_str("-")?;
     }
-    // Rust's `{:e}` is the shortest round-trip form: `d.ddde[-]x`.
-    let scientific = format!("{:e}", number.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if number == 0.0 {
+        return out.write_str("0.0");
+    }
+    // serde_json takes the digits as Python does: the shortest that read
+    // back, a tie rounded to the even digit (1658206780088562.25 is
+    // `1658206780088562.2`, where Rust's `{:e}` rounds it up to `.3`). Its
+    // layout is not Python's (`0.00001`, `1e-6`), so the digits and the
+    // decimal point are read off its text.
+    let text = serde_json::to_string(&number.abs()).unwrap_or_default();
+    let (mantissa, power) = text.split_once('e').unwrap_or((&text, "0"));
+    let power: i32 = power.parse().unwrap_or(0);
+    let (integer, _) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let figures: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let significant = figures.trim_start_matches('0');
+    let digits = significant.trim_end_matches('0');
     // The digits before the decimal point (Python's `decpt`).
-    let point = exponent + 1;
+    let point = power + integer.len() as i32 - (figures.len() - significant.len()) as i32;
     if !(-3..=16).contains(&point) {
         out.write_str(&digits[..1])?;
         if digits.len() > 1 {
             write!(out, ".{}", &digits[1..])?;
         }
+        let exponent = point - 1;
         let sign = if exponent < 0 { '-' } else { '+' };
         return write!(out, "e{sign}{:02}", exponent.abs());
     }
@@ -3339,7 +4039,7 @@ fn strftime(
 /// `SOURCE_DATE_EPOCH` (seconds since the Unix epoch, the reproducible-builds
 /// convention), that instant in local time, read once, so a prompt that writes
 /// the date can be reproduced on another day.
-fn render_instant() -> DateTime<FixedOffset> {
+pub(crate) fn render_instant() -> DateTime<FixedOffset> {
     static SOURCE_DATE_EPOCH: OnceLock<Option<DateTime<FixedOffset>>> = OnceLock::new();
     SOURCE_DATE_EPOCH
         .get_or_init(|| {
@@ -3372,6 +4072,18 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
+/// The role of a chat message, found by walking its entries rather than by
+/// the map's lookup, which hashes the key: a message holds a handful of
+/// entries, the role first in the messages a router hands over, and the
+/// rewrite steps below read the role of every message on every render.
+fn message_role(message: &serde_json::Value) -> Option<&str> {
+    let (_, role) = message
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.as_str() == "role")?;
+    role.as_str()
+}
+
 /// The messages with every `developer` message rewritten as a `system`
 /// message without its `tools` field (the engine's `_convert_developer_to_system`),
 /// then the system messages merged into one at the front when a system
@@ -3381,8 +4093,7 @@ fn detect_root_role_support(template: &str) -> bool {
 pub(crate) fn developer_messages_as_system(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
-    let is_developer =
-        |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("developer");
+    let is_developer = |m: &serde_json::Value| message_role(m) == Some("developer");
     if !messages.iter().any(is_developer) {
         return None;
     }
@@ -3415,7 +4126,7 @@ pub(crate) fn developer_messages_as_system(
 pub(crate) fn root_messages_as_system(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
-    let is_root = |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("root");
+    let is_root = |m: &serde_json::Value| message_role(m) == Some("root");
     if !messages.iter().any(is_root) {
         return None;
     }
@@ -3443,14 +4154,11 @@ pub(crate) fn root_messages_as_system(
 /// is the first one; otherwise one system message at the front carrying the
 /// non-empty system texts joined by blank lines (a parts list contributes its
 /// text parts joined by newlines), then the other messages in their order.
+/// [`rendered_message_order`] plays this merge over the places of the
+/// messages: the two change together.
 fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
-    let is_system =
-        |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("system");
-    if !messages
-        .iter()
-        .enumerate()
-        .any(|(index, m)| index > 0 && is_system(m))
-    {
+    let is_system = |m: &serde_json::Value| message_role(m) == Some("system");
+    if !system_behind_first(&messages, is_system) {
         return messages;
     }
     let mut system_texts: Vec<String> = Vec::new();
@@ -3481,6 +4189,112 @@ fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_js
     }
     let merged = serde_json::json!({"role": "system", "content": system_texts.join("\n\n")});
     iter::once(merged).chain(others).collect()
+}
+
+/// Whether the merge of [`consolidate_system_messages`] changes a list: a
+/// system item stands behind the first place. The merge and
+/// [`rendered_message_order`] both ask it, so the answer merges exactly
+/// where the render does.
+fn system_behind_first<T>(items: &[T], is_system: impl Fn(&T) -> bool) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .any(|(index, item)| index > 0 && is_system(item))
+}
+
+/// The roles a renderer hands its template as `system` messages; each
+/// rewrite ends in the merge of [`consolidate_system_messages`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SystemRewrites {
+    /// `root` messages ([`root_messages_as_system`]); this step runs first.
+    pub(crate) root: bool,
+    /// `developer` messages ([`developer_messages_as_system`]).
+    pub(crate) developer: bool,
+}
+
+/// One message of the list a rewrite step hands to the next: a request
+/// message at its place, or the merged front message with the places whose
+/// texts it carries, in the order they are joined.
+enum Rendered<'a> {
+    Message { role: &'a str, place: usize },
+    Merged(Vec<usize>),
+}
+
+/// The places of the request messages whose media the prompt holds, in the
+/// order the prompt holds them, for a renderer that runs `rewrites` over
+/// messages with these `roles`: the steps of the renderer played over the
+/// roles alone (the root step, then the developer step; a step runs only
+/// where a message has its role, and ends in the merge of
+/// [`consolidate_system_messages`], played here over the places: a change
+/// of that merge is a change of this play).
+///
+/// The merged front message keeps the texts of its messages alone. Where a
+/// message reaches the template as one string, its media are written in
+/// that text before the render (`media_in_text`), so the media of the merged
+/// messages stand first, in the order of the merged texts; where the content
+/// stays a parts list, the media of a merged message reach no prompt and
+/// their places are left out. `None` when the prompt holds the media in
+/// request order.
+pub(crate) fn rendered_message_order(
+    roles: &[&str],
+    rewrites: SystemRewrites,
+    media_in_text: bool,
+) -> Option<Vec<usize>> {
+    let steps = [(rewrites.root, "root"), (rewrites.developer, "developer")];
+    if !steps
+        .iter()
+        .any(|(runs, role)| *runs && roles.contains(role))
+    {
+        return None;
+    }
+    let mut list: Vec<Rendered<'_>> = roles
+        .iter()
+        .enumerate()
+        .map(|(place, &role)| Rendered::Message { role, place })
+        .collect();
+    for (runs, rewritten) in steps {
+        let mut found = false;
+        for item in &mut list {
+            if let Rendered::Message { role, .. } = item {
+                if runs && *role == rewritten {
+                    *role = "system";
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            continue;
+        }
+        let is_system = |item: &Rendered<'_>| match item {
+            Rendered::Message { role, .. } => *role == "system",
+            Rendered::Merged(_) => true,
+        };
+        if !system_behind_first(&list, is_system) {
+            continue;
+        }
+        let mut merged = Vec::new();
+        let mut others = Vec::with_capacity(list.len());
+        for item in list {
+            match item {
+                Rendered::Merged(places) => merged.extend(places),
+                Rendered::Message {
+                    role: "system",
+                    place,
+                } => merged.push(place),
+                message @ Rendered::Message { .. } => others.push(message),
+            }
+        }
+        list = iter::once(Rendered::Merged(merged)).chain(others).collect();
+    }
+    let mut order = Vec::with_capacity(roles.len());
+    for item in list {
+        match item {
+            Rendered::Message { place, .. } => order.push(place),
+            Rendered::Merged(places) if media_in_text => order.extend(places),
+            Rendered::Merged(_) => {}
+        }
+    }
+    (!order.iter().copied().eq(0..roles.len())).then_some(order)
 }
 
 /// The marker transformers appends to the continued text before rendering;
@@ -3650,10 +4464,13 @@ pub(crate) fn continue_final_message(
         .and_then(JsonValue::as_str)
         .is_some_and(|reasoning| !reasoning.is_empty())
     {
-        return Err(anyhow!(
+        // The reason stays in the chain under the text, so a caller still
+        // reads the type of a refusal or of the template's own failure.
+        let lost = format!(
             "{reason}: only its text could follow the generation prompt, and its \
              reasoning_content would be lost"
-        ));
+        );
+        return Err(reason.context(lost));
     }
     tracing::debug!(%reason, "appending the continued message after the generation prompt");
     let mut prompt = render(
@@ -3676,17 +4493,76 @@ pub(crate) fn continue_final_message(
 }
 
 /// Render the chat, and say whether the prompt continues the final message
-/// (see [`render_continuing_final_message`]).
+/// (see [`render_continuing_final_message`]). A vector the caller handed
+/// over, or one a rewrite of the messages built, goes to the template as
+/// objects that own their JSON ([`OwnedMessage`]); a borrowed slice is
+/// converted whole.
 fn render_chat_template(
     env: &Environment<'_>,
-    messages: &[serde_json::Value],
+    messages: Cow<'_, [serde_json::Value]>,
     params: ChatTemplateParams,
     output_len: &RenderedLength,
 ) -> Result<(String, bool)> {
     if params.continue_final_message {
-        return render_continuing_final_message(env, messages, params, output_len);
+        return render_continuing_final_message(env, &messages, params, output_len);
     }
-    render_messages(env, messages.iter(), params, output_len)
+    match messages {
+        Cow::Borrowed(messages) => render_messages(env, messages.iter(), params, output_len),
+        Cow::Owned(messages) => {
+            let input_bytes = estimate_messages_bytes(&messages);
+            render_values_sized(
+                env,
+                messages.into_iter().map(OwnedMessage::value).collect(),
+                params,
+                output_len,
+                input_bytes,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ESTIMATED_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn estimate_json_text_bytes(value: &JsonValue, remaining: &mut usize) {
+    #[cfg(test)]
+    ESTIMATED_NODES.with(|n| n.set(n.get() + 1));
+    if *remaining == 0 {
+        return;
+    }
+    match value {
+        JsonValue::String(s) => *remaining = remaining.saturating_sub(s.len()),
+        JsonValue::Array(items) => {
+            for v in items {
+                estimate_json_text_bytes(v, remaining);
+                if *remaining == 0 {
+                    return;
+                }
+            }
+        }
+        JsonValue::Object(map) => {
+            for v in map.values() {
+                estimate_json_text_bytes(v, remaining);
+                if *remaining == 0 {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn estimate_messages_bytes(messages: &[JsonValue]) -> usize {
+    let mut remaining = RENDERED_INPUT_CAP;
+    for m in messages {
+        estimate_json_text_bytes(m, &mut remaining);
+        if remaining == 0 {
+            break;
+        }
+    }
+    RENDERED_INPUT_CAP - remaining
 }
 
 /// Render `messages` through the template with the generation prompt the
@@ -3697,22 +4573,208 @@ fn render_messages<'a>(
     params: ChatTemplateParams,
     output_len: &RenderedLength,
 ) -> Result<(String, bool)> {
+    let mut remaining = RENDERED_INPUT_CAP;
+    let mut values = Vec::with_capacity(messages.size_hint().0);
+    for m in messages {
+        if remaining != 0 {
+            estimate_json_text_bytes(m, &mut remaining);
+        }
+        values.push(json_to_value(m));
+    }
+    render_values_sized(
+        env,
+        values,
+        params,
+        output_len,
+        RENDERED_INPUT_CAP - remaining,
+    )
+}
+
+/// Maximum key count stored inline in [`OwnedMap`] before falling back to a hashed map.
+const OWNED_MAP_LINEAR_MAX: usize = 16;
+
+/// Compact JSON object preserving insertion order without hashing.
+struct OwnedMap(Box<[(Value, Value)]>);
+
+impl OwnedMap {
+    fn from_map(map: &serde_json::Map<String, JsonValue>) -> Value {
+        if map.len() > OWNED_MAP_LINEAR_MAX {
+            return Value::from_serialize(map);
+        }
+        let mut entries = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            entries.push((Value::from(k.as_str()), json_to_value(v)));
+        }
+        Value::from_object(Self(entries.into_boxed_slice()))
+    }
+}
+
+impl std::fmt::Debug for OwnedMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (k, v) in &self.0 {
+            map.entry(k, v);
+        }
+        map.finish()
+    }
+}
+
+impl Object for OwnedMap {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Map
+    }
+
+    fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
+        self.0
+            .iter()
+            .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| v.clone()))
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        self.get_value_by_str(key.as_str()?)
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        self.mapped_rev_key_value_enumerator(|this| {
+            Box::new(this.0.iter().map(|(k, v)| (k.clone(), v.clone())))
+        })
+    }
+
+    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
+        Some(self.0.len())
+    }
+}
+
+#[inline]
+fn json_number_to_value(n: &serde_json::Number) -> Value {
+    if let Some(u) = n.as_u64() {
+        Value::from(u)
+    } else if let Some(i) = n.as_i64() {
+        Value::from(i)
+    } else {
+        Value::from(n.as_f64().unwrap_or(0.0))
+    }
+}
+
+fn json_to_value(json: &JsonValue) -> Value {
+    match json {
+        JsonValue::Null => Value::from(()),
+        JsonValue::Bool(b) => Value::from(*b),
+        JsonValue::Number(n) => json_number_to_value(n),
+        JsonValue::String(text) => Value::from(text.as_str()),
+        JsonValue::Array(items) => {
+            Value::from_object(items.iter().map(json_to_value).collect::<Vec<Value>>())
+        }
+        JsonValue::Object(map) => OwnedMap::from_map(map),
+    }
+}
+
+/// One chat message handed to the template as a map that owns its JSON and
+/// converts a field at its first read, so a message the caller hands over
+/// is not copied into a map of the template engine: a template reads two or
+/// three fields of a message and the rest is never converted. It reads as
+/// the converted map does: the same keys in the same order, the same values.
+struct OwnedMessage {
+    fields: serde_json::Map<String, JsonValue>,
+    values: Box<[OnceLock<Value>]>,
+}
+
+impl OwnedMessage {
+    fn value(message: JsonValue) -> Value {
+        match message {
+            JsonValue::Object(fields) => {
+                let values = iter::repeat_with(OnceLock::new)
+                    .take(fields.len())
+                    .collect();
+                Value::from_object(Self { fields, values })
+            }
+            other => json_to_value(&other),
+        }
+    }
+
+    fn convert(json: &JsonValue) -> Value {
+        json_to_value(json)
+    }
+
+    fn field(&self, key: &str) -> Option<Value> {
+        let (index, (_, json)) = self
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name.as_str() == key)?;
+        Some(
+            self.values[index]
+                .get_or_init(|| Self::convert(json))
+                .clone(),
+        )
+    }
+}
+
+impl std::fmt::Debug for OwnedMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&Value::from_serialize(&self.fields), f)
+    }
+}
+
+impl Object for OwnedMessage {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Map
+    }
+
+    fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
+        self.field(key)
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        self.field(key.as_str()?)
+    }
+
+    /// The enumerator kind of the converted map, so that every walk the
+    /// template engine picks by that kind (pairs, a reversed walk) reads as
+    /// the map's does; a pair walk converts each field into its cell and
+    /// looks no key up.
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        self.mapped_rev_key_value_enumerator(|this| {
+            Box::new(
+                this.fields
+                    .iter()
+                    .zip(this.values.iter())
+                    .map(|((name, json), cell)| {
+                        (
+                            Value::from(name.as_str()),
+                            cell.get_or_init(|| Self::convert(json)).clone(),
+                        )
+                    }),
+            )
+        })
+    }
+
+    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
+        Some(self.fields.len())
+    }
+}
+
+/// [`render_messages`] over messages already converted.
+#[cfg(test)]
+fn render_values(
+    env: &Environment<'_>,
+    minijinja_messages: Vec<Value>,
+    params: ChatTemplateParams,
+    output_len: &RenderedLength,
+) -> Result<(String, bool)> {
+    render_values_sized(env, minijinja_messages, params, output_len, 0)
+}
+
+fn render_values_sized(
+    env: &Environment<'_>,
+    minijinja_messages: Vec<Value>,
+    params: ChatTemplateParams,
+    output_len: &RenderedLength,
+    input_bytes: usize,
+) -> Result<(String, bool)> {
     let tmpl = env
         .get_template("chat")
-        .map_err(|e| anyhow!("Failed to get template: {e}"))?;
-
-    // transformers adds `strftime_now` to the template environment; here it is
-    // a callable of the render context, bound to the render's instant. The
-    // instant is read when the template first writes it: a template that never
-    // calls `strftime_now` costs its render no wall-clock read, and one that
-    // calls it twice writes one instant.
-    let instant = params.now.map_or_else(OnceLock::new, OnceLock::from);
-    let strftime_now = Value::from_function(move |format: String| {
-        strftime(instant.get_or_init(render_instant), &format)
-    });
-
-    // Convert messages to minijinja::Value (messages already processed by router)
-    let minijinja_messages: Vec<Value> = messages.map(Value::from_serialize).collect();
+        .map_err(|e| TemplateFailure(format!("Failed to get template: {e}")))?;
 
     // transformers renders with `tools=None` and `documents=None` when the
     // request carries none: the names are defined and hold none. A template
@@ -3749,7 +4811,8 @@ fn render_messages<'a>(
     let ctx = Value::from_object(RenderContext {
         messages: Value::from_object(minijinja_messages),
         add_generation_prompt: Value::from(params.add_generation_prompt),
-        strftime_now,
+        now: params.now,
+        strftime_now: OnceLock::new(),
         tools: tools_value,
         documents: documents_value,
         bos_token: bos_value,
@@ -3759,23 +4822,37 @@ fn render_messages<'a>(
         kwargs: params.template_kwargs.map(Value::from_serialize),
     });
 
-    // Render into a buffer sized by the last render through this template:
-    // the text grows past no capacity on the way.
-    let mut rendered = Vec::with_capacity(output_len.hint());
-    tmpl.render_captured_to(&ctx, &mut rendered).map_err(|e| {
-        let message = format!("Failed to render template: {e}");
-        // The template's own refusal keeps its type, at any depth of the
-        // error's sources (a macro or an include wraps it).
-        let raised = iter::successors(std::error::Error::source(&e), |cause| cause.source())
-            .any(|cause| cause.is::<RaisedByTemplate>());
-        if raised {
-            anyhow::Error::new(TemplateRefusal(message))
-        } else {
-            anyhow!(message)
-        }
-    })?;
-    let mut rendered = String::from_utf8(rendered)
-        .map_err(|e| anyhow!("Failed to render template: the output is not UTF-8: {e}"))?;
+    // The larger of the last render's length and the input's text bytes, plus `LARGE_INPUT_SLACK`
+    // once the input passes `RENDERED_LENGTH_CAP` (capped at `RENDERED_INPUT_CAP`).
+    let hint = rendered_buffer_hint(output_len.hint(), input_bytes);
+    // Mirrors minijinja 2.24.0's private `Template::_eval` via `unstable_machinery` so output
+    // writes straight into `rendered`; re-diff against `Template::_eval` when the pin moves.
+    let compiled = get_compiled_template(&tmpl);
+    let mut rendered = String::with_capacity(hint);
+    Vm::new(env)
+        .eval(
+            &compiled.instructions,
+            ctx,
+            &compiled.blocks,
+            &mut make_string_output(&mut rendered),
+            compiled.initial_auto_escape,
+        )
+        .map_err(|e| {
+            let message = format!("Failed to render template: {e}");
+            // The template's own refusal keeps its type, at any depth of the
+            // error's sources (a macro or an include wraps it), and so does a
+            // failure that is the template's own whatever the caller handed it.
+            // Any other stays the plain failure it was.
+            let raised = iter::successors(std::error::Error::source(&e), |cause| cause.source())
+                .any(|cause| cause.is::<RaisedByTemplate>());
+            if raised {
+                anyhow::Error::new(TemplateRefusal(message))
+            } else if is_the_templates_own(&e, &tmpl) {
+                anyhow::Error::new(TemplateFailure(message))
+            } else {
+                anyhow!(message)
+            }
+        })?;
     output_len.record(rendered.len());
     // The text travels with the request: a render much shorter than the hint
     // gives the slack back, or a short prompt after a long one would carry the
@@ -3790,7 +4867,7 @@ fn render_messages<'a>(
 /// The names a template reads, as the render's root context: the nine the
 /// render sets, read first, then the caller's `template_kwargs` for a name
 /// the render leaves undefined (an unset special token) or does not set, as
-/// the merge of the two context maps read them (the render's map first, so a
+/// the merge of two context maps read them (the render's map first, so a
 /// kwarg never replaces the request's own fields). One object per render
 /// instead of a map of pairs grown and hashed per render; a lookup is a match
 /// on the name.
@@ -3798,7 +4875,11 @@ fn render_messages<'a>(
 struct RenderContext {
     messages: Value,
     add_generation_prompt: Value,
-    strftime_now: Value,
+    /// Fixed instant for `strftime_now`; `None` reads the wall clock on the first call
+    /// in a render and reuses that instant for every later call in the same render.
+    now: Option<DateTime<FixedOffset>>,
+    /// Built only when the template reads `strftime_now`.
+    strftime_now: OnceLock<Value>,
     tools: Value,
     documents: Value,
     bos_token: Value,
@@ -3827,7 +4908,12 @@ impl RenderContext {
         Some(match name {
             "messages" => &self.messages,
             "add_generation_prompt" => &self.add_generation_prompt,
-            "strftime_now" => &self.strftime_now,
+            "strftime_now" => self.strftime_now.get_or_init(|| {
+                let instant = self.now.map_or_else(OnceLock::new, OnceLock::from);
+                Value::from_function(move |format: String| {
+                    strftime(instant.get_or_init(render_instant), &format)
+                })
+            }),
             "tools" => &self.tools,
             "documents" => &self.documents,
             "bos_token" => &self.bos_token,
@@ -3889,9 +4975,25 @@ pub(crate) struct RenderedLength(AtomicUsize);
 /// The most a render pre-allocates from the hint, whatever the last length.
 const RENDERED_LENGTH_CAP: usize = 64 * 1024;
 
+/// Extra framing slack added when raw input bytes exceed `RENDERED_LENGTH_CAP`.
+const LARGE_INPUT_SLACK: usize = 4 * 1024;
+
+/// Upper bound on input-driven initial output capacity.
+const RENDERED_INPUT_CAP: usize = 4 * 1024 * 1024;
+
 /// The capacity a rendered text keeps beyond twice its length; more than that
 /// is given back before the text leaves the render.
 const RENDERED_SLACK: usize = 4 * 1024;
+
+fn rendered_buffer_hint(recorded_hint: usize, input_bytes: usize) -> usize {
+    if input_bytes > RENDERED_LENGTH_CAP {
+        input_bytes
+            .saturating_add(LARGE_INPUT_SLACK)
+            .min(RENDERED_INPUT_CAP)
+    } else {
+        recorded_hint.max(input_bytes)
+    }
+}
 
 impl RenderedLength {
     /// The capacity the next render starts from.
@@ -3907,7 +5009,8 @@ impl RenderedLength {
 }
 
 /// The messages with every string `content` of a non-tool message replaced by
-/// a one-item text part list, or `None` when no message has one.
+/// a one-item text part list and every tool result of text parts alone
+/// joined into one text, or `None` when no message has either.
 pub(crate) fn string_content_as_text_parts(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
@@ -3919,19 +5022,29 @@ pub(crate) fn string_content_as_text_parts(
     Some(wrapped)
 }
 
-/// Whether the OpenAI-format render wraps `message`'s content: a string, on
-/// any message but a tool result (the engine joins a result's parts back
-/// into one string, so a string it stays).
+/// Whether the OpenAI-format render rewrites `message`'s content: a string on
+/// any message but a tool result, and a tool result of text parts alone (the
+/// engine joins a result's text parts back into one string, so a string it
+/// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    message
-        .get("content")
-        .is_some_and(serde_json::Value::is_string)
-        && message.get("role").and_then(serde_json::Value::as_str) != Some("tool")
+    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
+    match message.get("content") {
+        Some(serde_json::Value::String(_)) => !tool,
+        Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
+        _ => false,
+    }
+}
+
+/// Whether a content part is a text part with its text.
+fn is_text_part(part: &serde_json::Value) -> bool {
+    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
+        && part.get("text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
 /// string `content` of a non-tool message becomes a one-item text part list
-/// where it stands, and no message is copied.
+/// and every tool result of text parts alone one text, its parts joined by a
+/// newline, where it stands; no message is copied.
 pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
     for message in messages.iter_mut() {
         if !needs_text_part_wrap(message) {
@@ -3940,8 +5053,16 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         let Some(content) = message.get_mut("content") else {
             continue;
         };
-        let text = content.take();
-        *content = serde_json::json!([{ "type": "text", "text": text }]);
+        *content = match content.take() {
+            serde_json::Value::Array(parts) => serde_json::Value::String(
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            text => serde_json::json!([{ "type": "text", "text": text }]),
+        };
     }
 }
 
@@ -3976,20 +5097,33 @@ impl ChatTemplateProcessor {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
-        render_chat_template(&self.env, messages, params, &self.output_len)
+        render_chat_template(&self.env, Cow::Borrowed(messages), params, &self.output_len)
             .map(|(prompt, _)| prompt)
+    }
+}
+
+/// A discovered or configured template could not be loaded.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ChatTemplateLoadError(String);
+
+impl ChatTemplateLoadError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
     }
 }
 
 /// Load chat template from a file (.jinja or .json containing Jinja).
 /// Shared between all tokenizer backends.
 pub fn load_chat_template_from_file(template_path: &str) -> Result<Option<String>> {
-    let content = fs::read_to_string(template_path)
-        .map_err(|e| anyhow!("Failed to read chat template file: {e}"))?;
+    let content = fs::read_to_string(template_path).map_err(|e| {
+        ChatTemplateLoadError::new(format!("Failed to read chat template file: {e}"))
+    })?;
 
     if template_path.ends_with(".json") {
-        let json_value: serde_json::Value = serde_json::from_str(&content)
-            .map_err(|e| anyhow!("Failed to parse chat_template.json: {e}"))?;
+        let json_value: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+            ChatTemplateLoadError::new(format!("Failed to parse chat_template.json: {e}"))
+        })?;
 
         if let Some(template_str) = json_value.as_str() {
             return Ok(Some(template_str.to_string()));
@@ -4001,9 +5135,10 @@ pub fn load_chat_template_from_file(template_path: &str) -> Result<Option<String
             }
         }
 
-        return Err(anyhow!(
+        return Err(ChatTemplateLoadError::new(
             "chat_template.json does not contain a valid template",
-        ));
+        )
+        .into());
     }
 
     // A plain .jinja file is the template as written: transformers' tokenizer
@@ -4117,6 +5252,14 @@ impl ConfigChatTemplates {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PythonChatFailure {
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Startup(String),
+}
+
 /// Chat template state that can be embedded in any tokenizer struct.
 /// Eliminates duplicated apply/set/format methods across tokenizer backends.
 ///
@@ -4130,13 +5273,24 @@ impl ConfigChatTemplates {
 pub struct ChatTemplateState {
     /// Cached, fully-configured environment. `None` when no template is set.
     env: Option<Environment<'static>>,
+    /// Set during gateway registration when a checkpoint has no Rust renderer.
+    python_fallback: OnceLock<Result<PythonChatRenderer, PythonChatFailure>>,
     content_format: ChatTemplateContentFormat,
     /// The template's thinking switch and its default: what the template
     /// renders with the switch absent, or the text matcher's answer where
     /// the renders do not say (see `rendered_thinking_default`).
     thinking_toggle: ThinkingToggle,
-    /// The variable name used for the thinking toggle (if any).
+    /// The variable name used for the thinking toggle (if any): the one whose
+    /// value moves the template's render, or the text matcher's answer where
+    /// the renders do not say (see `rendered_thinking_key`).
     thinking_key_name: Option<ThinkingKeyName>,
+    /// Whether the template, keyed on `thinking`, switches on `enable_thinking`
+    /// where `thinking` is not given (DeepSeek-V4.1's), as its renders show.
+    enable_thinking_alias: bool,
+    /// Whether a `thinking_mode` of `"thinking"` or `"chat"` decides the
+    /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's), as
+    /// its renders show.
+    thinking_mode_words: bool,
     /// Whether the template injects `<think>` in the generation prompt.
     think_in_prefill: bool,
     /// Whether the generation prompt opens a `<think>` block it does not
@@ -4183,6 +5337,9 @@ pub struct ChatTemplateState {
     /// control spellings marked, and the load reads no other for one (see
     /// [`Self::control_bindings`]).
     writes_built_constants: bool,
+    /// Unlowered source kept when `emit_split` rewrote `env`; all post-load analyses read this so
+    /// every observable of a loaded template other than render speed equals the unlowered build.
+    original_source: Option<String>,
 }
 
 impl std::fmt::Debug for ChatTemplateState {
@@ -4205,20 +5362,31 @@ impl ChatTemplateState {
             think_in_prefill,
             thinking_toggle,
             thinking_key_name,
+            boolean_toggle,
             prefill_opens_think_block,
             names_read,
             writes_built_constants,
+            lowered,
         } = template.as_ref().map(|t| detect_all(t)).unwrap_or_default();
         let developer_role_supported = template
             .as_deref()
             .is_none_or(detect_developer_role_support);
         let root_role_supported = template.as_deref().is_none_or(detect_root_role_support);
-        let env = template.map(build_environment).transpose()?;
+        let original_source = template
+            .as_deref()
+            .filter(|_| lowered.is_some())
+            .map(|t| plain_generation_blocks(t).into_owned());
+        let env = template
+            .map(|t| build_environment_with_lowered(t, lowered))
+            .transpose()?;
         let mut state = Self {
             env,
+            python_fallback: OnceLock::new(),
             content_format,
             thinking_toggle,
             thinking_key_name,
+            enable_thinking_alias: false,
+            thinking_mode_words: false,
             think_in_prefill,
             prefill_opens_think_block,
             developer_role_supported,
@@ -4230,35 +5398,49 @@ impl ChatTemplateState {
             marked: false,
             names_read,
             writes_built_constants,
+            original_source,
         };
-        state.settle_by_behaviour();
+        state.settle_by_behaviour(boolean_toggle);
         Ok(state)
     }
 
     /// The templates of a configuration (see [`ConfigChatTemplates`]): the
     /// default one, and the `tool_use` one for requests that declare tools.
     pub fn from_config(templates: ConfigChatTemplates) -> Result<Self> {
-        let mut state = Self::new(templates.default)?;
-        if let Some(template) = templates.tool_use {
-            let tool_use = Self::new(Some(template))?;
-            // A request is prepared (its content shape, its thinking switch)
-            // and its answer read (the prefill's think block) by the default
-            // template's answers before the template is chosen; a pair that
-            // disagrees on them is prepared for the wrong one when tools are
-            // declared, so say so once at load, naming every answer tested.
-            if tool_use.content_format != state.content_format
-                || tool_use.thinking_toggle != state.thinking_toggle
+        let state = Self::new(templates.default)?;
+        let tool_use = templates
+            .tool_use
+            .map(|template| Self::new(Some(template)))
+            .transpose()?;
+        Ok(Self::with_tool_use(state, tool_use))
+    }
+
+    /// `state`, the default template, paired with a configuration's
+    /// `tool_use` one (see [`Self::from_config`]).
+    fn with_tool_use(mut state: Self, tool_use: Option<Self>) -> Self {
+        if let Some(tool_use) = tool_use {
+            // A request is prepared (its thinking switch) and its answer read
+            // (the prefill's think block) by the default template's answers
+            // before the template is chosen; a pair that disagrees on them is
+            // prepared for the wrong one when tools are declared, so say so
+            // once at load, naming every answer tested. The content shape
+            // follows the template chosen (`content_format_for_tools`).
+            if tool_use.thinking_toggle != state.thinking_toggle
                 || tool_use.thinking_key_name != state.thinking_key_name
+                || tool_use.enable_thinking_alias != state.enable_thinking_alias
+                || tool_use.thinking_mode_words != state.thinking_mode_words
                 || tool_use.think_in_prefill != state.think_in_prefill
                 || tool_use.prefill_opens_think_block != state.prefill_opens_think_block
             {
                 tracing::warn!(
-                    default_content_format = ?state.content_format,
-                    tool_use_content_format = ?tool_use.content_format,
                     default_thinking_toggle = ?state.thinking_toggle,
                     tool_use_thinking_toggle = ?tool_use.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
                     tool_use_thinking_key_name = ?tool_use.thinking_key_name,
+                    default_enable_thinking_alias = state.enable_thinking_alias,
+                    tool_use_enable_thinking_alias = tool_use.enable_thinking_alias,
+                    default_thinking_mode_words = state.thinking_mode_words,
+                    tool_use_thinking_mode_words = tool_use.thinking_mode_words,
                     default_think_in_prefill = state.think_in_prefill,
                     tool_use_think_in_prefill = tool_use.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
@@ -4269,7 +5451,7 @@ impl ChatTemplateState {
             }
             state.tool_use = Some(Box::new(tool_use));
         }
-        Ok(state)
+        state
     }
 
     /// The templates of a checkpoint: the configuration's (see
@@ -4279,24 +5461,78 @@ impl ChatTemplateState {
     /// declares no tools through the processor's template when the checkpoint
     /// has one, and one that declares tools through the tokenizer's, so the
     /// processor's is kept for the tool-less requests where it differs from
-    /// the default template; one equal to it, or one without a default
-    /// template to differ from (the loaders take the legacy file as the one
-    /// template of such a configuration), changes nothing.
+    /// the default template; one equal to it changes nothing.
     ///
     /// The processor's template is kept only when it agrees with the default
     /// one on how a request's thinking is prepared and its answer read (the
-    /// toggle and its key, the prefill's think block) and on how a history
-    /// tool call's arguments are written: those answers are read from the
-    /// default template before the request's template is chosen, so a
-    /// processor template that disagrees would render a prompt the parser is
-    /// not set up for. Such a template, like one that does not compile, is
-    /// not used, every request renders through the tokenizer's templates as
-    /// before, and the load says why. The content format may differ: it
-    /// follows the selected template ([`Self::content_format_for_tools`]).
+    /// toggle, its key, whether `enable_thinking` is that key's alias and a
+    /// `thinking_mode` word decides ahead of it, the prefill's think block)
+    /// and on how a history tool call's arguments are
+    /// written: those answers are read from the default template before the
+    /// request's template is chosen, so a processor template that disagrees
+    /// would render a prompt the parser is not set up for. Such a template,
+    /// like one that does not compile, is not used, every request renders
+    /// through the tokenizer's templates as before, and the load says why.
+    /// The content format may differ: it follows the selected template
+    /// ([`Self::content_format_for_tools`]).
+    ///
+    /// A configuration that names only a `tool_use` template takes the
+    /// processor's as its default, as a named pair, when the two agree on the
+    /// answers above: a request without tools renders through it, one with
+    /// tools through `tool_use`, and both are prepared by the same answers.
+    /// Without it the engine's tokenizer has no template for a request
+    /// without tools. One that disagrees, like one that does not compile, is
+    /// not used: such a request has no template, as before, and the load
+    /// says why. Beside a configuration without any template the processor's
+    /// is not kept: the loaders that discover a checkpoint's files already
+    /// take the legacy file as its one template.
     pub fn from_checkpoint(
         templates: ConfigChatTemplates,
         processor: Option<String>,
     ) -> Result<Self> {
+        if templates.default.is_none() {
+            if let Some(template) = templates.tool_use {
+                let tool_use = Self::new(Some(template))?;
+                let default = match processor.map(|template| Self::new(Some(template))) {
+                    Some(Ok(processor)) if tool_use.prepares_thinking_as(&processor) => processor,
+                    Some(Ok(processor)) => {
+                        tracing::warn!(
+                            tool_use_thinking_toggle = ?tool_use.thinking_toggle,
+                            processor_thinking_toggle = ?processor.thinking_toggle,
+                            tool_use_thinking_key_name = ?tool_use.thinking_key_name,
+                            processor_thinking_key_name = ?processor.thinking_key_name,
+                            tool_use_enable_thinking_alias = tool_use.enable_thinking_alias,
+                            processor_enable_thinking_alias = processor.enable_thinking_alias,
+                            tool_use_thinking_mode_words = tool_use.thinking_mode_words,
+                            processor_thinking_mode_words = processor.thinking_mode_words,
+                            tool_use_think_in_prefill = tool_use.think_in_prefill,
+                            processor_think_in_prefill = processor.think_in_prefill,
+                            tool_use_prefill_opens_think_block = tool_use.prefill_opens_think_block,
+                            processor_prefill_opens_think_block =
+                                processor.prefill_opens_think_block,
+                            tool_use_raw_tool_call_arguments = tool_use.raw_tool_call_arguments,
+                            processor_raw_tool_call_arguments = processor.raw_tool_call_arguments,
+                            "the checkpoint's processor chat template disagrees with its \
+                             `tool_use` template on how a request's thinking is prepared and \
+                             read or on how a history tool call's arguments are written, and is \
+                             not used; a request without tools has no chat template to render \
+                             through"
+                        );
+                        Self::new(None)?
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!(
+                            "the checkpoint's processor chat template does not compile and is \
+                             not used; a request without tools has no chat template to render \
+                             through: {e}"
+                        );
+                        Self::new(None)?
+                    }
+                    None => Self::new(None)?,
+                };
+                return Ok(Self::with_tool_use(default, Some(tool_use)));
+            }
+        }
         let processor = processor.filter(|template| {
             templates
                 .default
@@ -4314,6 +5550,10 @@ impl ChatTemplateState {
                     processor_thinking_toggle = ?processor.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
                     processor_thinking_key_name = ?processor.thinking_key_name,
+                    default_enable_thinking_alias = state.enable_thinking_alias,
+                    processor_enable_thinking_alias = processor.enable_thinking_alias,
+                    default_thinking_mode_words = state.thinking_mode_words,
+                    processor_thinking_mode_words = processor.thinking_mode_words,
                     default_think_in_prefill = state.think_in_prefill,
                     processor_think_in_prefill = processor.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
@@ -4340,6 +5580,11 @@ impl ChatTemplateState {
     fn prepares_thinking_as(&self, other: &Self) -> bool {
         other.thinking_toggle == self.thinking_toggle
             && other.thinking_key_name == self.thinking_key_name
+            // The gateway reads `enable_thinking` as the switch's alias, and a
+            // `thinking_mode` word ahead of it, by the default template's
+            // answers.
+            && other.enable_thinking_alias == self.enable_thinking_alias
+            && other.thinking_mode_words == self.thinking_mode_words
             && other.think_in_prefill == self.think_in_prefill
             && other.prefill_opens_think_block == self.prefill_opens_think_block
             // The answer the gateway reads: a named pair's comes from its
@@ -4354,9 +5599,12 @@ impl ChatTemplateState {
     pub fn empty() -> Self {
         Self {
             env: None,
+            python_fallback: OnceLock::new(),
             content_format: ChatTemplateContentFormat::default(),
             thinking_toggle: ThinkingToggle::None,
             thinking_key_name: None,
+            enable_thinking_alias: false,
+            thinking_mode_words: false,
             think_in_prefill: false,
             prefill_opens_think_block: false,
             developer_role_supported: true,
@@ -4368,7 +5616,30 @@ impl ChatTemplateState {
             marked: false,
             names_read: None,
             writes_built_constants: false,
+            original_source: None,
         }
+    }
+
+    pub(crate) fn has_jinja(&self) -> bool {
+        self.env.is_some() || self.tool_use.is_some() || self.processor.is_some()
+    }
+
+    pub(crate) fn set_python_fallback(
+        &self,
+        result: Result<PythonChatRenderer, PythonChatFailure>,
+    ) {
+        let _ = self.python_fallback.set(result);
+    }
+
+    pub(crate) fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.python_fallback.get()?.as_ref().ok()
+    }
+
+    pub(crate) fn python_chat_startup_failed(&self) -> bool {
+        matches!(
+            self.python_fallback.get(),
+            Some(Err(PythonChatFailure::Startup(_)))
+        )
     }
 
     pub fn apply(
@@ -4390,8 +5661,21 @@ impl ChatTemplateState {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
+        self.apply_messages(Cow::Borrowed(messages), params)
+    }
+
+    /// [`Self::apply_with_continuation`] on messages the caller may hand
+    /// over: a vector it owns is shaped where it stands and goes to the
+    /// template as objects that own their JSON, so no message is copied; a
+    /// borrowed slice renders as [`Self::apply_with_continuation`] does.
+    pub(crate) fn apply_messages(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+    ) -> Result<(String, bool)> {
+        let switch = self.kwargs_switch(params.template_kwargs);
         self.template_for(&params)
-            .render_with_continuation(messages, params)
+            .render_with_continuation(messages, params, switch)
     }
 
     /// The template a request renders through (see
@@ -4421,15 +5705,49 @@ impl ChatTemplateState {
         self.template_for_tools(has_tools).content_format
     }
 
+    /// [`rendered_message_order`] for the template a request renders through
+    /// (`template_for_tools`): the render hands that template as `system`
+    /// messages the roles it has no branch for, and a message reaches it as
+    /// one string under the string content format.
+    pub(crate) fn rendered_message_order(
+        &self,
+        roles: &[&str],
+        has_tools: bool,
+    ) -> Option<Vec<usize>> {
+        let template = self.template_for_tools(has_tools);
+        rendered_message_order(
+            roles,
+            SystemRewrites {
+                root: !template.root_role_supported,
+                developer: !template.developer_role_supported,
+            },
+            template.content_format == ChatTemplateContentFormat::String,
+        )
+    }
+
+    /// Render through this template; `switch` is the thinking switch the
+    /// request's kwargs set as the gateway reads them, under the answers of
+    /// the template the request was prepared by (see [`Self::kwargs_switch`]).
     fn render_with_continuation(
         &self,
-        messages: &[serde_json::Value],
+        mut messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
+        switch: Option<bool>,
     ) -> Result<(String, bool)> {
         // A render call carries no template of its own, so the words name
         // what holds for every caller: the model has none, and only its
         // configuration can bring one.
         let env = self.env.as_ref().ok_or_else(|| {
+            if let Some(fallback) = self.python_fallback.get() {
+                return match fallback {
+                    Ok(_) => {
+                        anyhow!("Python chat rendering is available through /v1/chat/completions")
+                    }
+                    Err(error) => anyhow!(
+                        "The model has no chat template or usable Python chat renderer: {error}"
+                    ),
+                };
+            }
             anyhow!(
                 "The model has no chat template. One must be configured for the model; \
                  a request cannot supply it.",
@@ -4443,11 +5761,15 @@ impl ChatTemplateState {
         // Render the same way, so that a template whose two branches differ (a
         // separator after every part, a truthiness check on the content)
         // produces the engine's prompt for string content too. A tool result
-        // stays a string: the engine joins its text parts back into one.
-        let wrapped = (self.content_format == ChatTemplateContentFormat::OpenAI)
-            .then(|| string_content_as_text_parts(messages))
-            .flatten();
-        let messages = wrapped.as_deref().unwrap_or(messages);
+        // stays a string, and one of text parts alone becomes one: the engine
+        // joins a result's text parts back into one, a newline between them.
+        // Messages the caller handed over are wrapped where they stand;
+        // borrowed ones are copied first, and only when one needs the rewrite.
+        if self.content_format == ChatTemplateContentFormat::OpenAI
+            && messages.iter().any(needs_text_part_wrap)
+        {
+            wrap_string_content_in_place(messages.to_mut());
+        }
 
         // A template without a `root` branch (the MiniMax templates before
         // M3) has no branch that reads the role and would drop a root
@@ -4457,44 +5779,33 @@ impl ChatTemplateState {
         // into that one rather than being lost (the consolidation below).
         // Before the developer step, so a developer message merged next
         // comes after the root's text.
-        let root_converted;
-        let messages: &[serde_json::Value] = if self.root_role_supported {
-            messages
-        } else {
-            match root_messages_as_system(messages) {
-                Some(rewritten) => {
-                    root_converted = rewritten;
-                    &root_converted
-                }
-                None => messages,
+        if !self.root_role_supported {
+            if let Some(rewritten) = root_messages_as_system(&messages) {
+                messages = Cow::Owned(rewritten);
             }
-        };
+        }
 
         // A template without a `developer` branch renders nothing for a
         // developer message; the engine's renderer hands such a template the message
         // as a system message, and so does this one (`tools` on it dropped).
-        let converted;
-        let messages: &[serde_json::Value] = if self.developer_role_supported {
-            messages
-        } else {
-            match developer_messages_as_system(messages) {
-                Some(rewritten) => {
-                    converted = rewritten;
-                    &converted
-                }
-                None => messages,
+        if !self.developer_role_supported {
+            if let Some(rewritten) = developer_messages_as_system(&messages) {
+                messages = Cow::Owned(rewritten);
             }
-        };
+        }
 
-        // Apply the resolved thinking preference under the template's own toggle
-        // key (`enable_thinking` vs `thinking`, per detection). Skip entirely
-        // (no clone) when the caller already set that key explicitly — the
-        // explicit value wins.
-        if let (Some(thinking), Some(key)) = (params.thinking, self.thinking_key_name) {
+        // Apply the thinking preference under the template's own toggle key
+        // (`enable_thinking` vs `thinking`, per detection): the switch the
+        // kwargs set as the gateway's parser arming reads them (an alias, a
+        // mode word, or the key of the template the request was prepared by,
+        // where a `tool_use` or processor template renders it), else the
+        // resolved preference. Skip entirely (no clone) when the caller
+        // already set this template's key: the explicit value wins.
+        if let (Some(thinking), Some(key)) = (switch.or(params.thinking), self.thinking_key_name) {
             let kwarg_key = key.as_kwarg();
             if params
                 .template_kwargs
-                .is_none_or(|k| !k.contains_key(kwarg_key))
+                .is_none_or(|kwargs| !kwargs.contains_key(kwarg_key))
             {
                 let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
                 kwargs.insert(kwarg_key.to_string(), key.value(thinking));
@@ -4510,6 +5821,14 @@ impl ChatTemplateState {
         render_chat_template(env, messages, params, &self.output_len)
     }
 
+    /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
+    /// sees the original template and all observables other than render speed stay unchanged.
+    fn source_of<'a>(&'a self, tmpl: &'a Template<'_, '_>) -> &'a str {
+        self.original_source
+            .as_deref()
+            .unwrap_or_else(|| tmpl.source())
+    }
+
     /// Compiles the templates (this one, the `tool_use` one, the processor's)
     /// with every control spelling `controls` knows between the marks of
     /// `encoders::marks`, so a render tells the control tokens the template
@@ -4521,9 +5840,11 @@ impl ChatTemplateState {
     /// templates of such a family write their spellings only.
     pub(crate) fn mark_controls(&mut self, controls: &AddedTokens) -> Result<()> {
         if let Some(env) = &self.env {
-            let source = env.get_template("chat")?.source().to_owned();
+            let tmpl = env.get_template("chat")?;
+            let source = self.source_of(&tmpl).to_owned();
             if let Cow::Owned(marked) = marks::mark_controls(&source, controls) {
                 self.env = Some(build_environment(marked)?);
+                self.original_source = None;
             }
         }
         self.marked = true;
@@ -4664,6 +5985,7 @@ impl ChatTemplateState {
             envs.push(state.built_controls_marked(bindings, controls, &added, special_tokens)?);
         }
         self.env = Some(own);
+        self.original_source = None;
         self.marked = true;
         for (state, env) in [&mut self.tool_use, &mut self.processor]
             .into_iter()
@@ -4671,6 +5993,7 @@ impl ChatTemplateState {
             .zip(envs)
         {
             state.env = Some(env);
+            state.original_source = None;
             state.marked = true;
         }
         tracing::info!(
@@ -4688,9 +6011,12 @@ impl ChatTemplateState {
     fn twin(&self, env: Environment<'static>) -> Self {
         Self {
             env: Some(env),
+            python_fallback: OnceLock::new(),
             content_format: self.content_format,
             thinking_toggle: self.thinking_toggle,
             thinking_key_name: self.thinking_key_name,
+            enable_thinking_alias: self.enable_thinking_alias,
+            thinking_mode_words: self.thinking_mode_words,
             think_in_prefill: self.think_in_prefill,
             prefill_opens_think_block: self.prefill_opens_think_block,
             developer_role_supported: self.developer_role_supported,
@@ -4702,6 +6028,7 @@ impl ChatTemplateState {
             marked: false,
             names_read: None,
             writes_built_constants: false,
+            original_source: None,
         }
     }
 
@@ -4756,7 +6083,7 @@ impl ChatTemplateState {
         let Ok(template) = plain.get_template("chat") else {
             return Vec::new();
         };
-        let source = template.source();
+        let source = self.source_of(&template);
         let sets = root_sets(source);
         let namespaces = namespaces(&sets);
         let (mut computed, unsettled) = computed_statements(sets);
@@ -4903,7 +6230,7 @@ impl ChatTemplateState {
     ) -> Option<Environment<'static>> {
         let plain = self.env.as_ref()?;
         let template = plain.get_template("chat").ok()?;
-        let source = template.source();
+        let source = self.source_of(&template);
         if bindings.is_empty() {
             return None;
         }
@@ -5052,13 +6379,18 @@ impl ChatTemplateState {
             think_in_prefill,
             thinking_toggle,
             thinking_key_name,
+            boolean_toggle,
             prefill_opens_think_block,
             names_read,
             writes_built_constants,
+            lowered,
         } = detect_all(&template);
         let developer_role_supported = detect_developer_role_support(&template);
         let root_role_supported = detect_root_role_support(&template);
-        let env = build_environment(template)?;
+        let original_source = lowered
+            .as_ref()
+            .map(|_| plain_generation_blocks(&template).into_owned());
+        let env = build_environment_with_lowered(template, lowered)?;
         self.developer_role_supported = developer_role_supported;
         self.root_role_supported = root_role_supported;
         self.content_format = content_format;
@@ -5069,11 +6401,13 @@ impl ChatTemplateState {
         self.names_read = names_read;
         self.writes_built_constants = writes_built_constants;
         self.env = Some(env);
+        self.original_source = original_source;
+        self.python_fallback = OnceLock::new();
         // A replacement template stands alone, as a template file does.
         self.tool_use = None;
         self.processor = None;
         self.marked = false;
-        self.settle_by_behaviour();
+        self.settle_by_behaviour(boolean_toggle);
         Ok(())
     }
 
@@ -5087,6 +6421,46 @@ impl ChatTemplateState {
 
     pub fn thinking_key_name(&self) -> Option<ThinkingKeyName> {
         self.thinking_key_name
+    }
+
+    /// Whether the template takes `enable_thinking` as the alias of the
+    /// `thinking` switch it is keyed on: its render follows `enable_thinking`
+    /// where `thinking` is not given, and `thinking` where both are
+    /// (DeepSeek-V4.1's).
+    pub(crate) fn takes_enable_thinking_alias(&self) -> bool {
+        self.enable_thinking_alias
+    }
+
+    /// Whether a `thinking_mode` of `"thinking"` or `"chat"` decides the
+    /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's).
+    pub(crate) fn takes_thinking_mode_words(&self) -> bool {
+        self.thinking_mode_words
+    }
+
+    /// The thinking switch a request's kwargs set, read as the gateway reads
+    /// it under this template's answers: a `thinking_mode` of `"thinking"`
+    /// or `"chat"` where the template takes those words, else the boolean
+    /// under its key, else `enable_thinking` where that is the key's alias.
+    /// `None` where the kwargs set none, or the key takes words.
+    fn kwargs_switch(&self, kwargs: Option<&HashMap<String, serde_json::Value>>) -> Option<bool> {
+        let kwargs = kwargs?;
+        let boolean = |name: &str| kwargs.get(name).and_then(serde_json::Value::as_bool);
+        let words = self
+            .thinking_mode_words
+            .then(|| match kwargs.get("thinking_mode")?.as_str()? {
+                "thinking" => Some(true),
+                "chat" => Some(false),
+                _ => None,
+            })
+            .flatten();
+        words.or_else(|| match self.thinking_key_name? {
+            ThinkingKeyName::Thinking => boolean("thinking").or_else(|| {
+                self.enable_thinking_alias
+                    .then(|| boolean("enable_thinking"))?
+            }),
+            ThinkingKeyName::EnableThinking => boolean("enable_thinking"),
+            ThinkingKeyName::ReasoningEffort | ThinkingKeyName::ThinkingMode => None,
+        })
     }
 
     /// `reasoning_effort` values that turn thinking on for this template.
@@ -5152,7 +6526,9 @@ impl ChatTemplateState {
         // In a named pair the `tool_use` template is the one with the
         // tool-call branch, and every request that renders a tool call goes
         // through it; the default template (plain chat, as a rule) has no
-        // answer of its own.
+        // answer of its own, and a processor's template is taken as the
+        // default only when it answers as `tool_use` does (see
+        // `Self::from_checkpoint`).
         self.tool_use
             .as_ref()
             .map_or(self.raw_tool_call_arguments, |tool_use| {
@@ -5220,14 +6596,154 @@ impl ChatTemplateState {
         }
     }
 
+    /// Decide the thinking switch's key by the template's behaviour, as
+    /// Jinja scopes it, not by its source: one bare user turn with the
+    /// generation prompt, rendered with each boolean on and off, both given
+    /// against each other, and the words a key may take, at one instant.
+    ///
+    /// - A boolean switches the template where its on and off renders
+    ///   differ. One that alone switches it is the key; where both do, the
+    ///   key is the one whose value a render with both given follows, and
+    ///   `enable_thinking` is the alias of a `thinking` key.
+    /// - A tri-state text answer (`thinking_mode`) stands where
+    ///   `"enabled"` and `"disabled"` render apart, or no boolean switches;
+    ///   otherwise the boolean is the key (DeepSeek-V4.1's templates refuse
+    ///   those words), with the text's default for it (`boolean_toggle`).
+    /// - The template takes the mode words where a `thinking_mode` of
+    ///   `"chat"` renders the key's off prompt with the key on, and
+    ///   `"thinking"` its on prompt with the key off.
+    ///
+    /// `None` where the renders do not say (a bare turn that does not
+    /// render, no value that moves it, both booleans read together): the text
+    /// matcher's answer stands ([`detect_thinking_toggle`]).
+    fn rendered_thinking_key(&self, boolean_toggle: ThinkingToggle) -> Option<RenderedKey> {
+        let text_key = self.thinking_key_name?;
+        if text_key == ThinkingKeyName::ReasoningEffort {
+            return None;
+        }
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        // One instant for every render, as in `rendered_thinking_default`.
+        let now = render_instant();
+        let render = |kwargs: &[(&str, serde_json::Value)]| {
+            let kwargs: HashMap<String, serde_json::Value> = kwargs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), value.clone()))
+                .collect();
+            let params = ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: Some(&kwargs),
+                now: Some(now),
+                ..Default::default()
+            };
+            self.apply(&messages, params).ok()
+        };
+        let on_off = |name: &str| {
+            let on = render(&[(name, true.into())])?;
+            let off = render(&[(name, false.into())])?;
+            (on != off).then_some((on, off))
+        };
+        let thinking = on_off("thinking");
+        let enable_thinking = on_off("enable_thinking");
+        let tri_state = text_key == ThinkingKeyName::ThinkingMode;
+        if tri_state {
+            let words_switch = match (
+                render(&[("thinking_mode", "enabled".into())]),
+                render(&[("thinking_mode", "disabled".into())]),
+            ) {
+                (Some(enabled), Some(disabled)) => enabled != disabled,
+                _ => false,
+            };
+            if words_switch {
+                return None;
+            }
+        }
+        let alias = enable_thinking.is_some();
+        let (key, (on, off)) = match (thinking, enable_thinking) {
+            (Some(by_thinking), Some(by_enable)) => {
+                let both = |thinking: bool| {
+                    render(&[
+                        ("thinking", thinking.into()),
+                        ("enable_thinking", (!thinking).into()),
+                    ])
+                };
+                let (on_off, off_on) = (both(true), both(false));
+                if on_off.as_ref() == Some(&by_thinking.0)
+                    && off_on.as_ref() == Some(&by_thinking.1)
+                {
+                    (ThinkingKeyName::Thinking, by_thinking)
+                } else if on_off.as_ref() == Some(&by_enable.1)
+                    && off_on.as_ref() == Some(&by_enable.0)
+                {
+                    (ThinkingKeyName::EnableThinking, by_enable)
+                } else {
+                    return None;
+                }
+            }
+            (Some(by_thinking), None) => (ThinkingKeyName::Thinking, by_thinking),
+            (None, Some(by_enable)) => (ThinkingKeyName::EnableThinking, by_enable),
+            (None, None) => return None,
+        };
+        let name = key.as_kwarg();
+        let thinking_mode_words = render(&[("thinking_mode", "chat".into()), (name, true.into())])
+            .is_some_and(|chat| chat == off)
+            && render(&[("thinking_mode", "thinking".into()), (name, false.into())])
+                .is_some_and(|thinking| thinking == on);
+        Some(RenderedKey {
+            key,
+            toggle: tri_state.then_some(match boolean_toggle {
+                ThinkingToggle::None => ThinkingToggle::DefaultOn,
+                toggle => toggle,
+            }),
+            enable_thinking_alias: key == ThinkingKeyName::Thinking && alias,
+            thinking_mode_words,
+        })
+    }
+
     /// The answers read from the template's behaviour once its environment
-    /// is in place: how it writes a history tool call's arguments, and the
-    /// thinking switch's default where its renders say it.
-    fn settle_by_behaviour(&mut self) {
+    /// is in place: how it writes a history tool call's arguments, the
+    /// thinking switch's key and its default where its renders say them
+    /// (`boolean_toggle`: the default of the boolean switch the text names,
+    /// see [`Self::rendered_thinking_key`]), and whether the prefill opens a
+    /// `<think>` block the source walk missed (see
+    /// [`Self::rendered_prefill_opens_think_block`]).
+    fn settle_by_behaviour(&mut self, boolean_toggle: ThinkingToggle) {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
+        self.enable_thinking_alias = false;
+        self.thinking_mode_words = false;
+        if let Some(rendered) = self.rendered_thinking_key(boolean_toggle) {
+            self.thinking_key_name = Some(rendered.key);
+            if let Some(toggle) = rendered.toggle {
+                self.thinking_toggle = toggle;
+            }
+            self.enable_thinking_alias = rendered.enable_thinking_alias;
+            self.thinking_mode_words = rendered.thinking_mode_words;
+        }
         if let Some(default) = self.rendered_thinking_default() {
             self.thinking_toggle = default;
         }
+        if !self.prefill_opens_think_block {
+            self.prefill_opens_think_block = self.rendered_prefill_opens_think_block();
+        }
+    }
+
+    /// Whether one bare user turn's prompt, as the template renders it with
+    /// the generation prompt, ends in `<think>`, so the completion starts
+    /// inside it. The walk misses MiniMax M2's `<think>`, built by
+    /// concatenation (`']~b]ai' ~ '\n' ~ '<think>' ~ '\n'`), and ERNIE 4.5
+    /// 21B A3B Thinking's, written after its loop outside any
+    /// `add_generation_prompt` branch; both prompts end in it all the same. A
+    /// `<think>` the template writes anywhere else, as prose in a turn, opens
+    /// nothing. `false` where the turn does not render.
+    fn rendered_prefill_opens_think_block(&self) -> bool {
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        let params = ChatTemplateParams {
+            add_generation_prompt: true,
+            now: Some(render_instant()),
+            ..Default::default()
+        };
+        self.apply(&messages, params)
+            .ok()
+            .is_some_and(|prompt| prompt.trim_end().ends_with("<think>"))
     }
 }
 

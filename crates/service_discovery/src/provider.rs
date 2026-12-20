@@ -1,10 +1,3 @@
-//! The contract between a worker-discovery provider and the shared reconciler.
-//!
-//! A provider turns its source — Kubernetes Pods, a JSON manifest, Slurm jobs
-//! or a Consul service — into these types and nothing else. The reconciler
-//! sees only these, so it never learns which kind of source produced a worker
-//! beyond the [`DiscoveryKind`] it is handed.
-
 use std::collections::BTreeMap;
 #[cfg(any(feature = "consul", feature = "slurm"))]
 use std::net::Ipv6Addr;
@@ -23,12 +16,12 @@ use smg_worker::identity::endpoint::EndpointError;
 ))]
 use super::series;
 
-/// Which provider produced a snapshot. A kind stands in a build that holds
-/// its provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum DiscoveryKind {
     #[cfg(any(test, feature = "kubernetes"))]
     Kubernetes,
+    #[cfg(any(test, feature = "kubernetes"))]
+    InferencePool,
     #[cfg(any(test, feature = "file"))]
     File,
     #[cfg(any(test, feature = "slurm"))]
@@ -38,16 +31,15 @@ pub(super) enum DiscoveryKind {
 }
 
 impl DiscoveryKind {
-    /// The value written to the provider label on every worker this provider
-    /// registers, and matched to decide which workers it owns.
-    ///
-    /// A literal rather than the metric label, even though the two agree today:
-    /// this is an identity stamped on registered workers, and renaming a metric
-    /// must not silently orphan them.
+    /// Not the metric label: renaming a metric must not silently orphan registered workers.
     pub(super) fn as_label(self) -> &'static str {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
             DiscoveryKind::Kubernetes => "kubernetes",
+            #[cfg(any(test, feature = "kubernetes"))]
+            DiscoveryKind::InferencePool => {
+                smg_worker::inference_pool::INFERENCE_POOL_DISCOVERY_PROVIDER
+            }
             #[cfg(any(test, feature = "file"))]
             DiscoveryKind::File => "file",
             #[cfg(any(test, feature = "slurm"))]
@@ -57,11 +49,12 @@ impl DiscoveryKind {
         }
     }
 
-    /// The `discovery` value on discovery metrics.
     pub(super) fn metric_label(self) -> &'static str {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
             DiscoveryKind::Kubernetes => series::DISCOVERY_KUBERNETES,
+            #[cfg(any(test, feature = "kubernetes"))]
+            DiscoveryKind::InferencePool => series::DISCOVERY_INFERENCE_POOL,
             #[cfg(any(test, feature = "file"))]
             DiscoveryKind::File => series::DISCOVERY_FILE,
             #[cfg(any(test, feature = "slurm"))]
@@ -72,15 +65,11 @@ impl DiscoveryKind {
     }
 }
 
-/// The worker types a routing mode accepts, for a provider whose records name
-/// their own type.
+/// The worker types a routing mode accepts, for a provider whose records name their own type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Roles {
-    /// Regular workers alone.
     Regular,
-    /// Prefill and decode workers.
     PrefillDecode,
-    /// Encode, prefill and decode workers.
     EncodePrefillDecode,
 }
 
@@ -101,8 +90,6 @@ impl Roles {
         )
     }
 
-    /// The type of a record that names none. Regular routing has only one; a
-    /// disaggregated record must say which pool it joins.
     #[cfg(any(feature = "consul", feature = "file"))]
     pub(super) fn default_type(self) -> Option<WorkerType> {
         (self == Self::Regular).then_some(WorkerType::Regular)
@@ -118,9 +105,6 @@ impl Roles {
     }
 }
 
-/// The endpoint of a server on `host` (a name or an address, IPv6 bracketed
-/// or not) and `port`, with no scheme, so registration probes for HTTP and
-/// gRPC both.
 #[cfg(any(feature = "consul", feature = "slurm"))]
 pub(super) fn endpoint_at(host: &str, port: u16) -> Result<Endpoint, EndpointError> {
     let authority = if host.parse::<Ipv6Addr>().is_ok() {
@@ -131,30 +115,11 @@ pub(super) fn endpoint_at(host: &str, port: u16) -> Result<Endpoint, EndpointErr
     Endpoint::parse(&authority)
 }
 
-/// One worker exactly as a provider describes it: the whole contract between a
-/// provider and the reconciler.
-///
-/// Flat on purpose. Which fields count as the worker's *configuration* is
-/// decided in [`Self::fingerprint`], which names every field — so a new one
-/// cannot be added without choosing, at the hash, whether it belongs to the
-/// configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DiscoveredWorker {
-    /// The provider's stable identity for this worker instance, unique within a
-    /// snapshot. A different value at an endpoint means a different instance
-    /// there, which the reconciler removes and re-registers. The same instance
-    /// republished with a different [`Self::fingerprint`] is updated in place.
-    ///
-    /// Kubernetes uses `{pod_uid}:{port}`: one Pod can serve several ports, and
-    /// a Pod *recreated* at the same address — a rescheduled StatefulSet Pod,
-    /// say — gets a new UID. A container restart inside one Pod (a crash, an
-    /// OOM kill, a failed liveness probe) keeps the UID and the IP, so it is
-    /// the same instance here and is not replaced; recovering from it is the
-    /// health checker's job.
+    /// Stable identity of the worker instance, unique within a snapshot; a different value at an
+    /// endpoint is a different instance, which the reconciler removes and re-registers.
     pub(super) discovery_id: String,
-    /// Parsed once by the provider, so a bad address is reported against the
-    /// record that published it — and held parsed so a derived `Debug` goes
-    /// through [`Endpoint`]'s credential masking.
     pub(super) endpoint: Endpoint,
     pub(super) worker_type: WorkerType,
     pub(super) bootstrap_port: Option<u16>,
@@ -162,36 +127,19 @@ pub(super) struct DiscoveredWorker {
     pub(super) kv_connector: Option<String>,
     pub(super) kv_role: Option<String>,
     pub(super) kv_engine_id: Option<String>,
-    /// Labels a provider keeps writing for compatibility with what it wrote
-    /// before discovery became provider-neutral — Kubernetes' Pod name and UID.
-    /// The reconciler writes them verbatim and never interprets them. They are
-    /// not configuration, so they do not move the fingerprint.
+    pub(super) pairing_protocol: Option<String>,
+    pub(super) transport_tag: Option<String>,
+    pub(super) expected_pool_tls_digest: Option<[u8; 32]>,
+    /// They do not move the fingerprint, so a label whose value can change for the same instance
+    /// must derive from [`Self::discovery_id`] or become a typed field.
     pub(super) compat_labels: BTreeMap<String, String>,
 }
 
 impl DiscoveredWorker {
-    /// A deterministic BLAKE3 fingerprint of the worker's configuration.
-    ///
-    /// The encoding is explicit rather than derived: versioned, with each field
-    /// written as present-or-absent plus a length prefix, so no value can forge
-    /// a field boundary and a later change to the projection cannot silently
-    /// collide with this one.
-    ///
-    /// The endpoint is hashed as rendered — scheme included — because the
-    /// spelling decides how the worker is registered (`h:p` dual-probes HTTP
-    /// and gRPC; `grpc://h:p` does not). Two spellings that parse to the same
-    /// endpoint render, and so hash, identically.
-    ///
-    /// The reconciler stamps this on every worker it registers. When the stamp
-    /// on the same instance no longer matches the published record, it
-    /// re-registers the record with an Upsert, which updates the worker in
-    /// place: no removal and no drain, unlike a new `discovery_id`.
-    ///
-    /// Never log this next to the endpoint: the rendered form can carry
-    /// credentials, and the pair would let a reader test guesses offline.
+    /// Never log this next to the endpoint: the rendered form can carry credentials, and the pair
+    /// would let a reader test guesses offline.
     pub(super) fn fingerprint(&self) -> String {
-        // Exhaustive on purpose, with no `..`: adding a field is a compile
-        // error here until it is either hashed or explicitly set aside.
+        // Exhaustive, no `..`: a new field is a compile error until hashed or set aside.
         let DiscoveredWorker {
             discovery_id: _,  // identity, not configuration
             compat_labels: _, // provider compatibility, not configuration
@@ -202,6 +150,9 @@ impl DiscoveredWorker {
             kv_connector,
             kv_role,
             kv_engine_id,
+            pairing_protocol,
+            transport_tag,
+            expected_pool_tls_digest: _, // already hashed via `transport_tag`
         } = self;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"smg-discovered-worker-spec/v1");
@@ -215,14 +166,21 @@ impl DiscoveredWorker {
         hash_field(&mut hasher, kv_connector.as_deref());
         hash_field(&mut hasher, kv_role.as_deref());
         hash_field(&mut hasher, kv_engine_id.as_deref());
+        // Written only where stated, under a tag of its own, so a worker that states none keeps
+        // its fingerprint and adding the field re-registers nobody.
+        if let Some(protocol) = pairing_protocol {
+            hasher.update(b"pairing_protocol");
+            hash_field(&mut hasher, Some(protocol));
+        }
+        if let Some(tag) = transport_tag {
+            hasher.update(b"transport_tag");
+            hash_field(&mut hasher, Some(tag));
+        }
         hasher.finalize().to_hex().to_string()
     }
 }
 
-/// Write one field of the fingerprint: a presence byte, then — when present —
-/// the value's length and bytes. The presence byte separates absent from
-/// empty; the length is what stops a value containing that byte from forging
-/// the boundary to the next field.
+/// The length prefix stops a value from forging the boundary to the next field.
 fn hash_field(hasher: &mut blake3::Hasher, value: Option<&str>) {
     match value {
         None => {
@@ -237,139 +195,5 @@ fn hash_field(hasher: &mut blake3::Hasher, value: Option<&str>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Each provider's kind stamps its own name on a worker and on a series.
-    #[test]
-    fn each_kind_has_its_own_labels() {
-        let kinds = [
-            DiscoveryKind::Kubernetes,
-            DiscoveryKind::File,
-            DiscoveryKind::Slurm,
-            DiscoveryKind::Consul,
-        ];
-        let labels = kinds.map(|kind| (kind.as_label(), kind.metric_label()));
-        assert_eq!(
-            labels,
-            [
-                ("kubernetes", "kubernetes"),
-                ("file", "file"),
-                ("slurm", "slurm"),
-                ("consul", "consul"),
-            ]
-        );
-    }
-
-    fn worker_at(url: &str) -> DiscoveredWorker {
-        DiscoveredWorker {
-            discovery_id: "id-1".to_string(),
-            endpoint: Endpoint::parse_with_rank(url).expect(url).0,
-            worker_type: WorkerType::Regular,
-            bootstrap_port: None,
-            model_id_override: None,
-            kv_connector: None,
-            kv_role: None,
-            kv_engine_id: None,
-            compat_labels: BTreeMap::new(),
-        }
-    }
-
-    #[test]
-    fn fingerprint_is_deterministic_and_spelling_insensitive() {
-        let a = worker_at("10.0.0.1:8080");
-        assert_eq!(a.fingerprint(), a.clone().fingerprint());
-        // Two spellings that parse to one endpoint register identically.
-        assert_eq!(
-            worker_at("[::1]:8080").fingerprint(),
-            worker_at("[0:0:0:0:0:0:0:1]:8080").fingerprint()
-        );
-    }
-
-    /// Every configuration field moves the fingerprint, so a change to any of
-    /// them is a change the source made to this worker.
-    #[test]
-    fn every_configuration_field_moves_the_fingerprint() {
-        let base = worker_at("10.0.0.1:8080");
-        let variants = [
-            DiscoveredWorker {
-                endpoint: Endpoint::parse("grpc://10.0.0.1:8080").unwrap(),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                worker_type: WorkerType::Prefill,
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                bootstrap_port: Some(9000),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                model_id_override: Some("m".to_string()),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                kv_connector: Some("c".to_string()),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                kv_role: Some("r".to_string()),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                kv_engine_id: Some("e".to_string()),
-                ..base.clone()
-            },
-        ];
-        let mut seen = vec![base.fingerprint()];
-        for variant in &variants {
-            let hash = variant.fingerprint();
-            assert!(!seen.contains(&hash), "{variant:?} collided");
-            seen.push(hash);
-        }
-    }
-
-    /// Identity and compatibility labels are set aside in the hash. Otherwise a
-    /// new instance at the same address and an edit to the configuration would
-    /// be indistinguishable, and a provider's bookkeeping labels could force
-    /// replacements.
-    #[test]
-    fn identity_and_compat_labels_do_not_move_the_fingerprint() {
-        let base = worker_at("10.0.0.1:8080");
-        let renamed = DiscoveredWorker {
-            discovery_id: "id-2".to_string(),
-            compat_labels: BTreeMap::from([("k".to_string(), "v".to_string())]),
-            ..base.clone()
-        };
-        assert_eq!(base.fingerprint(), renamed.fingerprint());
-    }
-
-    /// The length prefix is what keeps a value from forging a field boundary.
-    /// The presence byte alone separates `"ab"|"c"` from `"a"|"bc"`, but not a
-    /// value that contains the presence byte itself: without lengths, both of
-    /// these encode as `\x01 a \x01 b \x01 c`. Provider input is operator-written
-    /// text, so a control byte in it is not hypothetical.
-    #[test]
-    fn a_value_cannot_forge_a_field_boundary() {
-        let left = DiscoveredWorker {
-            kv_connector: Some("a\u{1}b".to_string()),
-            kv_role: Some("c".to_string()),
-            ..worker_at("10.0.0.1:8080")
-        };
-        let right = DiscoveredWorker {
-            kv_connector: Some("a".to_string()),
-            kv_role: Some("b\u{1}c".to_string()),
-            ..worker_at("10.0.0.1:8080")
-        };
-        assert_ne!(left.fingerprint(), right.fingerprint());
-
-        // Absent and empty are different answers, which the presence byte
-        // (not the length) guarantees.
-        let absent = worker_at("10.0.0.1:8080");
-        let empty = DiscoveredWorker {
-            kv_role: Some(String::new()),
-            ..absent.clone()
-        };
-        assert_ne!(absent.fingerprint(), empty.fingerprint());
-    }
-}
+#[path = "../tests/unit/provider/tests.rs"]
+mod tests;

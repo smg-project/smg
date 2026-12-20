@@ -1,0 +1,1635 @@
+use super::*;
+use crate::{
+    document::spec::{ProfileNames, ShadowSpec},
+    engine::decision::{LiftedVeto, ShedReason},
+};
+
+pub(super) fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
+    decision.pick().map_or_else(Vec::new, |pick| {
+        pick.targets
+            .iter()
+            .map(|target| (target.position, target.id))
+            .collect()
+    })
+}
+
+type Answer = (
+    u8,
+    Option<ShedReason>,
+    &'static str,
+    Vec<(u32, WorkerId)>,
+    LiftedVeto,
+);
+
+pub(super) fn answer(decision: &Decision) -> Answer {
+    let (kind, reason, stage) = match decision {
+        Decision::Pick(_) => (0, None, ""),
+        Decision::Shed(shed) => (1, Some(shed.reason), shed.emptied_by),
+        Decision::Queue(_) => (2, None, ""),
+    };
+    (
+        kind,
+        reason,
+        stage,
+        targets(decision),
+        decision.trace().lifted,
+    )
+}
+
+pub(super) fn mixed_fleet(workers: usize) -> (Vec<Arc<dyn Worker>>, Arc<LoadSnapshot>) {
+    let fleet = fleet(workers);
+    for (at, worker) in fleet.iter().enumerate() {
+        if at % 7 == 3 {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+        if at % 11 == 5 {
+            worker.set_overloaded(true);
+        }
+        for _ in 0..at % 4 {
+            worker.increment_load();
+        }
+    }
+    let queued: Vec<i32> = (0..workers)
+        .map(|at| ((at * 37 + 11) % 97) as i32 * 40)
+        .collect();
+    let (loads, _) = reports(&queued, Duration::from_millis(5));
+    (fleet, loads)
+}
+
+fn assert_drawn_as_written(
+    document: &PolicySpec,
+    workers: &[Arc<dyn Worker>],
+    loads: &Arc<LoadSnapshot>,
+    named: Option<AffinityRows<'_>>,
+    seeds: u64,
+    converted: bool,
+) -> usize {
+    let (drawing, writing) = (applied_of(document.clone()), applied_of(document.clone()));
+    let clock = DecisionClock::new();
+    let drawn_pool = PoolRecords::new(workers, &drawing, &clock);
+    let written_pool = PoolRecords::new(workers, &writing, &clock);
+    let cx = Constraints::default();
+    let mut rows = Vec::new();
+    if converted {
+        let live = Live::at(drawing.engine(), &clock, Instant::now(), Some(loads), None);
+        let _ = drawn_pool.write(workers, &live, &mut rows);
+    }
+    assert_eq!(held(&drawn_pool).is_some(), converted);
+    let mut scratch = Scratch::default();
+    let mut draws = 0;
+    for seed in 0..seeds {
+        let now = Instant::now();
+        let request = RequestFacts {
+            seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            named,
+            ..single()
+        };
+
+        let live = Live::at(drawing.engine(), &clock, now, Some(loads), None);
+        let mut facts = request;
+        let unsaid = drawn_pool.facts(&live, false);
+        draws += usize::from(
+            drawing
+                .engine()
+                .drawn_for(&facts, &unsaid, drawn_pool.len())
+                .is_some(),
+        );
+        let drawn = decide(
+            drawing.engine(),
+            &drawn_pool,
+            workers,
+            &live,
+            &mut facts,
+            &cx,
+        );
+
+        let live = Live::at(writing.engine(), &clock, now, Some(loads), None);
+        let mut facts = request;
+        facts.now_micros = live.now_micros();
+        let (written, pool_facts) = written_pool.write(workers, &live, &mut rows);
+        let whole = writing
+            .engine()
+            .decide(&facts, &pool_facts, written, &cx, &mut scratch);
+
+        assert_eq!(
+            targets(&drawn),
+            targets(&whole),
+            "seed {seed}: the draw before the records and the whole write hand out the same targets"
+        );
+        assert_eq!(
+            matches!(drawn, Decision::Shed(_)),
+            matches!(whole, Decision::Shed(_))
+        );
+    }
+    if draws as u64 == seeds {
+        assert_eq!(drawn_pool.conversions(), 1);
+    }
+    draws
+}
+
+#[test]
+fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
+    let (workers, loads) = mixed_fleet(64);
+    let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
+    let mut count_first = preset("power_of_two");
+    for profile in count_first.profiles.values_mut() {
+        profile.pick = PickSpec::from("power-of-two-count-first");
+    }
+    for (name, document) in [
+        ("power_of_two", preset("power_of_two")),
+        ("power-of-two-count-first", count_first),
+        ("random", preset("random")),
+        ("passthrough", preset("passthrough")),
+        ("round_robin", preset("round_robin")),
+    ] {
+        for converted in [false, true] {
+            let draws = assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
+            assert_eq!(draws, 400, "{name}: every decision is its draw's");
+        }
+    }
+
+    let holders = [
+        AffinityHolder {
+            row: 9,
+            overlap_blocks: 12,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 40,
+            overlap_blocks: 3,
+            predicted_blocks: 0,
+        },
+    ];
+    let named = AffinityRows {
+        holders: &holders,
+        warming: &[17],
+        ..AffinityRows::default()
+    };
+    let document = preset("cache_aware");
+    for converted in [false, true] {
+        let draws =
+            assert_drawn_as_written(&document, &workers, &loads, Some(named), 400, converted);
+        assert_eq!(
+            draws, 400,
+            "cache_aware: a request that names rows is drawn for"
+        );
+    }
+    assert_eq!(
+        assert_drawn_as_written(&document, &workers, &loads, None, 50, false),
+        0
+    );
+}
+
+#[test]
+fn a_profile_that_weighs_every_holder_draws_before_the_records_within_its_sample() {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+
+    let (workers, loads) = mixed_fleet(64);
+    let holders: Vec<AffinityHolder> = (0..17)
+        .map(|at| AffinityHolder {
+            row: at * 3 + 1,
+            overlap_blocks: if at < 8 { 12 } else { 6 },
+            predicted_blocks: 0,
+        })
+        .collect();
+    let warming: Vec<u32> = (0..17).map(|at| at * 3 + 2).collect();
+    let named = |held: usize, warm: usize| AffinityRows {
+        holders: &holders[..held],
+        warming: &warming[..warm],
+        ..AffinityRows::default()
+    };
+    for (temperature, decay) in [(Some(1.0), None), (None, Some(0.5))] {
+        let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+        for profile in document.profiles.values_mut() {
+            for stage in &mut profile.score {
+                if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                    (prefix.temperature, prefix.decay) = (temperature, decay);
+                }
+            }
+        }
+        let sample = applied_of(document.clone())
+            .engine()
+            .sample_for(MODEL, Phase::Single);
+        assert_eq!(sample, 16, "{temperature:?} {decay:?}: the sample stands");
+        for converted in [false, true] {
+            let within = Some(named(16, 16));
+            let draws =
+                assert_drawn_as_written(&document, &workers, &loads, within, 400, converted);
+            assert_eq!(draws, 400, "{temperature:?} {decay:?}: within the sample");
+        }
+        for past in [named(17, 1), named(2, 17)] {
+            let draws =
+                assert_drawn_as_written(&document, &workers, &loads, Some(past), 100, false);
+            assert_eq!(draws, 0, "{temperature:?} {decay:?}: past the sample");
+        }
+    }
+}
+
+#[test]
+fn a_draw_that_keeps_nobody_widens_to_every_record() {
+    let (workers, loads) = mixed_fleet(64);
+    for (at, worker) in workers.iter().enumerate() {
+        if at != 29 {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+    }
+    let document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    assert_drawn_as_written(&document, &workers, &loads, None, 200, false);
+    assert_drawn_as_written(&document, &workers, &loads, None, 200, true);
+
+    let spec = applied_of(document);
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let mut facts = single();
+    let decision = decide(
+        spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut facts,
+        &Constraints::default(),
+    );
+    assert_eq!(picked(&decision).0, 29);
+}
+
+#[test]
+fn a_pick_of_two_draws_under_the_floor_only_over_a_list_that_stands() {
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let decided = |workers: &Vec<Arc<dyn Worker>>| {
+        let pool = PoolRecords::new(workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        decide(
+            spec.engine(),
+            &pool,
+            workers,
+            &live,
+            &mut single(),
+            &Constraints::default(),
+        )
+    };
+    for size in [WRITTEN_PAIR_FROM, DRAW_FROM - 1, DRAW_FROM] {
+        let workers = fleet(size);
+        let all = decided(&workers);
+        assert!(all.trace().drew_first(), "{size} workers, each available");
+        assert_eq!(all.pick().expect("a pick").targets.len(), 2);
+
+        workers[size - 1].set_status(WorkerStatus::NotReady);
+        let one_out = decided(&workers);
+        assert_eq!(
+            one_out.trace().drew_first(),
+            size >= DRAW_FROM,
+            "{size} workers, one not available"
+        );
+        assert_eq!(one_out.pick().expect("a pick").targets.len(), 2);
+    }
+}
+
+#[test]
+fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let engine = spec.engine();
+    let live = Live::at(engine, &clock, Instant::now(), None, None);
+    let cx = Constraints::default();
+    let mut facts = single();
+    facts.now_micros = live.now_micros();
+
+    let seven = fleet(7);
+    let pool = PoolRecords::new(&seven, &spec, &clock);
+    let unsaid = pool.facts(&live, false);
+    assert!(engine.drawn_for(&facts, &unsaid, pool.len()).is_none());
+    let whole = decide(engine, &pool, &seven, &live, &mut single(), &cx);
+    assert!(!whole.trace().drew_first(), "seven workers: the pass");
+    assert_eq!(whole.pick().expect("a pick").targets.len(), 2);
+
+    let eight = fleet(8);
+    let pool = PoolRecords::new(&eight, &spec, &clock);
+    let unsaid = pool.facts(&live, false);
+    let drawn = engine.drawn_for(&facts, &unsaid, pool.len());
+    let written = Cell::new(0);
+    let mut write = |fixed: &Candidate, row: &mut Candidate| {
+        written.set(written.get() + 1);
+        *row = *fixed;
+        live.write::<false>(&eight[fixed.position as usize], row);
+    };
+    let mut rows = vec![Candidate::default(); pool.len()];
+    let decision = engine.decide_drawn::<false>(
+        drawn.expect("a pick of two over eight workers is its draw's"),
+        &facts,
+        &unsaid,
+        pool.fixed(),
+        &mut rows,
+        &mut write,
+        &cx,
+        &mut Scratch::default(),
+    );
+    assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
+    assert_eq!(written.get(), 2, "two records of 8");
+    let drew = decide(engine, &pool, &eight, &live, &mut single(), &cx);
+    assert!(drew.trace().drew_first(), "eight workers: a draw");
+}
+
+const PAIR_MODEL: &str = "pair-model";
+
+fn pair_alone_and_beside() -> (AppliedSpec, AppliedSpec) {
+    pair_filtered_by(None)
+}
+
+pub(super) fn pair_filtered_by(filter: Option<FilterSpec>) -> (AppliedSpec, AppliedSpec) {
+    let mut alone = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    let mut mixed = PolicySpec::preset("least_load").expect("a built-in preset");
+    let mut bound = alone.bindings[0].clone();
+    let named = bound.profile.replace("pair".into());
+    let named = named.as_ref().and_then(ProfileNames::one);
+    let pair = alone
+        .profiles
+        .get_mut(named.expect("a binding of one profile"))
+        .expect("the profile it names");
+    pair.filter.extend(filter);
+    mixed.profiles.insert("pair".to_owned(), pair.clone());
+    PAIR_MODEL.clone_into(&mut bound.matcher.model);
+    mixed.bindings.insert(0, bound);
+    (applied_of(alone), applied_of(mixed))
+}
+
+#[test]
+fn a_request_that_refuses_a_row_is_the_whole_pass_under_the_floor_to_the_seed() {
+    let (alone, mixed) = pair_alone_and_beside();
+    let clock = DecisionClock::new();
+    for size in [WRITTEN_PAIR_FROM, WRITTEN_PAIR_FROM + 1, DRAW_FROM - 1] {
+        let workers = fleet(size);
+        let ids: Vec<WorkerId> = (0..2).map(|at| WorkerId::from_address(&url(at))).collect();
+        let decided = |spec: &AppliedSpec, facts: RequestFacts<'_>, cx: &Constraints<'_>| {
+            let pool = PoolRecords::new(&workers, spec, &clock);
+            let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+            let mut facts = facts;
+            decide(spec.engine(), &pool, &workers, &live, &mut facts, cx)
+        };
+        let plain = Constraints::default();
+        let excluded = Constraints {
+            excluded: &ids[..1],
+            ..Constraints::default()
+        };
+        let places = Constraints {
+            places: Some(&[1, 2, 5]),
+            ..Constraints::default()
+        };
+        let vetoed = Constraints {
+            stalled: &[0],
+            ..Constraints::default()
+        };
+        for seed in 0..64u64 {
+            let fresh = RequestFacts { seed, ..single() };
+            let retry = |tried: usize| RequestFacts {
+                attempt: 1,
+                tried: &ids[..tried],
+                ..fresh
+            };
+            let keyed = RequestFacts {
+                session_key: crate::engine::Identity::hashed(seed | 1),
+                ..fresh
+            };
+            let cases = [
+                ("nothing refused", fresh, &plain, true),
+                ("one tried", retry(1), &plain, false),
+                ("two tried", retry(2), &plain, false),
+                ("a session key", keyed, &plain, false),
+                ("one excluded", fresh, &excluded, false),
+                ("held to places", fresh, &places, false),
+                ("a veto of the host", fresh, &vetoed, false),
+            ];
+            for (case, facts, cx, draws) in cases {
+                let at = format!("{size} workers, seed {seed}, {case}");
+                let got = decided(&alone, facts, cx);
+                let beside = RequestFacts {
+                    model: PAIR_MODEL,
+                    ..facts
+                };
+                let want = decided(&mixed, beside, cx);
+                assert_eq!(got.trace().drew_first(), draws, "{at}: the road");
+                assert!(!want.trace().drew_first(), "{at}: the pass alone");
+                assert_eq!(targets(&got), targets(&want), "{at}: the pass's pick");
+                assert_eq!(targets(&got).len(), 2, "{at}: a pick and its alternate");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_retry_under_the_floor_leads_evenly_among_the_workers_not_tried() {
+    const SEEDS: u32 = 16_384;
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let workers = fleet(WRITTEN_PAIR_FROM + 1);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let (tried, cx) = ([WorkerId::from_address(&url(0))], Constraints::default());
+    let mut leads = [0u32; WRITTEN_PAIR_FROM + 1];
+    for seed in 0..u64::from(SEEDS) {
+        let mut facts = RequestFacts {
+            seed,
+            attempt: 1,
+            tried: &tried,
+            ..single()
+        };
+        let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+        leads[picked(&decision).0 as usize] += 1;
+    }
+    assert_eq!(leads[0], 0, "the tried worker leads no decision");
+    let band = SEEDS * 117 / 1000..=SEEDS * 133 / 1000;
+    for (at, count) in leads.iter().enumerate().skip(1) {
+        assert!(band.contains(count), "worker {at} leads {count} of {SEEDS}");
+    }
+}
+
+#[test]
+fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() {
+    let ((alone, mixed), clock) = (pair_alone_and_beside(), DecisionClock::new());
+    let decided = |spec: &AppliedSpec, model: &'static str, size: usize| {
+        let workers = fleet(size);
+        let pool = PoolRecords::new(&workers, spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        let mut facts = RequestFacts { model, ..single() };
+        let cx = Constraints::default();
+        decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx)
+    };
+    assert!(decided(&alone, MODEL, 8).trace().drew_first());
+    assert!(alone.engine().asks_standing(8));
+    for model in [PAIR_MODEL, MODEL] {
+        let whole = decided(&mixed, model, 8);
+        assert!(!whole.trace().drew_first(), "{model}: the pass");
+        assert!(whole.pick().is_some(), "{model}: a pick");
+    }
+    assert!(!mixed.engine().asks_standing(8));
+    assert!(decided(&mixed, PAIR_MODEL, DRAW_FROM).trace().drew_first());
+}
+
+#[test]
+fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_profile() {
+    let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
+        used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
+        capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
+        headroom: 0.0,
+        capacity: None,
+    }));
+    let ((alone, mixed), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
+    let decided = |spec: &AppliedSpec,
+                   model: &'static str,
+                   seed: u64,
+                   workers: &Vec<Arc<dyn Worker>>,
+                   loads: &Arc<LoadSnapshot>| {
+        let pool = PoolRecords::new(workers, spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), Some(loads), None);
+        let mut facts = RequestFacts {
+            model,
+            seed,
+            ..single()
+        };
+        let cx = Constraints::default();
+        decide(spec.engine(), &pool, workers, &live, &mut facts, &cx)
+    };
+    for size in [WRITTEN_PAIR_FROM, WRITTEN_PAIR_FROM + 1, DRAW_FROM - 1] {
+        let workers = fleet(size);
+        // The first worker holds more than the rule's capacity: the one row
+        // the rule refuses, of a list whose every worker is available.
+        let mut queued = vec![50; size];
+        queued[0] = 9_000;
+        let (loads, _) = reports(&queued, Duration::from_millis(5));
+        let (mut drew, mut differ, mut no_room) = (0, 0, 0);
+        for seed in 0..64 {
+            let got = decided(&alone, MODEL, seed, &workers, &loads);
+            let want = decided(&mixed, PAIR_MODEL, seed, &workers, &loads);
+            assert!(!want.trace().drew_first(), "{size} workers: the pass");
+            assert_eq!(targets(&want).len(), 2, "{size} workers: two targets");
+            drew += usize::from(got.trace().drew_first());
+            differ += usize::from(targets(&got) != targets(&want));
+            no_room += targets(&got).iter().filter(|target| target.0 == 0).count();
+        }
+        assert_eq!(
+            (drew, differ, no_room),
+            (0, 0, 0),
+            "{size} workers, of 64 seeds: decisions drawn first, decisions whose targets are \
+             not the whole pass's, targets with no room"
+        );
+    }
+    assert!(!alone.engine().asks_standing(WRITTEN_PAIR_FROM));
+    let workers = fleet(DRAW_FROM);
+    let (loads, _) = reports(&[50; DRAW_FROM], Duration::from_millis(5));
+    let from_the_floor = decided(&alone, MODEL, 7, &workers, &loads);
+    assert!(from_the_floor.trace().drew_first(), "{DRAW_FROM} workers");
+}
+
+#[test]
+fn a_pick_of_two_under_the_floor_hands_out_the_whole_writes_targets_over_loads_that_differ() {
+    let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
+    let mut count_first = preset("power_of_two");
+    for profile in count_first.profiles.values_mut() {
+        profile.pick = PickSpec::from("power-of-two-count-first");
+    }
+    for size in [WRITTEN_PAIR_FROM, WRITTEN_PAIR_FROM + 1, DRAW_FROM - 1] {
+        let workers = fleet(size);
+        for (at, worker) in workers.iter().enumerate() {
+            for _ in 0..at % 4 {
+                worker.increment_load();
+            }
+        }
+        let queued: Vec<i32> = (0..size)
+            .map(|at| ((at * 37 + 11) % 97) as i32 * 40)
+            .collect();
+        let (loads, _) = reports(&queued, Duration::from_millis(5));
+        for (name, document) in [
+            ("power_of_two", preset("power_of_two")),
+            ("power-of-two-count-first", count_first.clone()),
+        ] {
+            for converted in [false, true] {
+                let draws =
+                    assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
+                assert_eq!(draws, 400, "{name}, {size} workers, each available");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let workers = fleet(512);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let cx = Constraints::default();
+    let mut facts = single();
+    facts.now_micros = live.now_micros();
+    let unsaid = pool.facts(&live, false);
+    let drawn = spec
+        .engine()
+        .drawn_for(&facts, &unsaid, pool.len())
+        .expect("a pick of two over a large pool is its draw's");
+    let written = Cell::new(0);
+    let mut write = |fixed: &Candidate, row: &mut Candidate| {
+        written.set(written.get() + 1);
+        *row = *fixed;
+        live.write::<false>(&workers[fixed.position as usize], row);
+    };
+    let mut rows = vec![Candidate::default(); pool.len()];
+    let decision = spec.engine().decide_drawn::<false>(
+        drawn,
+        &facts,
+        &unsaid,
+        pool.fixed(),
+        &mut rows,
+        &mut write,
+        &cx,
+        &mut Scratch::default(),
+    );
+    assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
+    assert_eq!(written.get(), 2, "two records of 512");
+
+    let few = fleet(DRAW_FROM - 1);
+    let pool = PoolRecords::new(&few, &spec, &clock);
+    let unsaid = pool.facts(&live, false);
+    assert!(spec
+        .engine()
+        .drawn_for(&facts, &unsaid, pool.len())
+        .is_some());
+
+    let fewer = fleet(WRITTEN_PAIR_FROM - 1);
+    let pool = PoolRecords::new(&fewer, &spec, &clock);
+    let unsaid = pool.facts(&live, false);
+    assert!(spec
+        .engine()
+        .drawn_for(&facts, &unsaid, pool.len())
+        .is_none());
+
+    let scores = applied("least_load");
+    let pool = PoolRecords::new(&workers, &scores, &clock);
+    let unsaid = pool.facts(&live, false);
+    assert!(scores
+        .engine()
+        .drawn_for(&facts, &unsaid, pool.len())
+        .is_none());
+}
+
+#[test]
+fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
+    let by_sessions = |pick: &'static str| {
+        let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+        for profile in document.profiles.values_mut() {
+            profile.score = vec!["fewest-sessions".into()];
+            profile.pick = PickSpec::from(pick);
+        }
+        document
+    };
+    let keyed = |workers: &[Arc<dyn Worker>]| {
+        for (at, worker) in workers.iter().enumerate() {
+            for key in 0..at % 5 {
+                worker.increment_routing_key_load(&format!("talk-{at}-{key}"));
+            }
+        }
+    };
+    let (workers, loads) = mixed_fleet(64);
+    keyed(&workers);
+    for pick in ["power-of-two", "power-of-two-count-first"] {
+        let document = by_sessions(pick);
+        for converted in [false, true] {
+            let draws = assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
+            assert_eq!(draws, 400, "{pick}: every decision is its draw's");
+        }
+    }
+
+    let workers = fleet(512);
+    keyed(&workers);
+    let queued: Vec<i32> = (0..512).map(|at| (at * 37 + 11) % 97 * 40).collect();
+    let (loads, _) = reports(&queued, Duration::from_millis(5));
+    let cx = Constraints::default();
+    for pick in ["power-of-two", "power-of-two-count-first"] {
+        let (spec, clock) = (applied_of(by_sessions(pick)), DecisionClock::new());
+        assert!(spec.engine().needs().active_sessions);
+        for (reported, converted) in [(false, false), (true, false), (true, true)] {
+            let state = format!("{pick}, reported {reported}, rows held {converted}");
+            let loads = reported.then_some(&loads);
+            let pool = PoolRecords::new(&workers, &spec, &clock);
+            if converted {
+                let live = Live::at(spec.engine(), &clock, Instant::now(), loads, None);
+                let _ = pool.write(&workers, &live, &mut Vec::new());
+            }
+            assert_eq!(held(&pool).is_some(), converted, "{state}");
+            let mut apart = 0;
+            for seed in 0..64u64 {
+                let live = Live::at(spec.engine(), &clock, Instant::now(), loads, None);
+                let mut facts = RequestFacts {
+                    seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                    ..single()
+                };
+                RECORDS_WRITTEN.with(|written| written.set(0));
+                let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+                let records = RECORDS_WRITTEN.with(Cell::get);
+                assert_eq!(records, 2, "{state}, seed {seed}: of 512 workers");
+                assert!(decision.trace().drew_first(), "{state}, seed {seed}");
+                let keys: Vec<usize> = targets(&decision)
+                    .iter()
+                    .map(|&(at, _)| workers[at as usize].routing_key_load())
+                    .collect();
+                assert_eq!(keys.len(), 2, "{state}, seed {seed}: two targets");
+                assert!(
+                    keys[0] <= keys[1],
+                    "{state}, seed {seed}: the fewer of {keys:?} lead"
+                );
+                apart += u32::from(keys[0] != keys[1]);
+            }
+            assert!(apart > 0, "{state}: no two workers drawn held other counts");
+        }
+    }
+}
+
+fn with_second(
+    mut document: PolicySpec,
+    next: ProfileSpec,
+    canary_percent: Option<u8>,
+) -> PolicySpec {
+    document.profiles.insert("next".into(), next);
+    match canary_percent {
+        Some(percent) => {
+            let text = format!(r#"{{ "profile": "next", "percent": {percent} }}"#);
+            document.bindings[0].canary = Some(serde_json::from_str(&text).expect("a canary"));
+        }
+        None => {
+            document.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+        }
+    }
+    document
+}
+
+fn twin_power_of_two(canary_percent: Option<u8>) -> PolicySpec {
+    let document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    let own = document
+        .profiles
+        .get("power_of_two")
+        .expect("preset profile")
+        .clone();
+    with_second(document, own, canary_percent)
+}
+
+#[test]
+fn canary_draw_writes_only_the_drawn_workers_records() {
+    let canary_spec = applied_of(twin_power_of_two(Some(100)));
+    let clock = DecisionClock::new();
+    let cx = Constraints::default();
+
+    for size in [DRAW_FROM, 64, 512] {
+        let workers = fleet(size);
+        let canary_pool = PoolRecords::new(&workers, &canary_spec, &clock);
+        for seed in 1..=8u64 {
+            let live = Live::at(canary_spec.engine(), &clock, Instant::now(), None, None);
+            let mut facts = RequestFacts { seed, ..single() };
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let decision = decide_by_canary(
+                canary_spec.engine(),
+                &canary_pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+            );
+            let written = RECORDS_WRITTEN.with(Cell::get);
+            assert_eq!(
+                written, 2,
+                "canary size {size} seed {seed}: wrote {written} of {size}"
+            );
+            assert!(
+                decision.trace().drew_first(),
+                "canary size {size} seed {seed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shadow_draw_writes_only_the_drawn_workers_records() {
+    use crate::engine::{decision::ShadowKind, explain::shadow::Shadow};
+
+    let shadow_spec = applied_of(twin_power_of_two(None));
+    let clock = DecisionClock::new();
+    let cx = Constraints::default();
+
+    for size in [DRAW_FROM, 64, 512] {
+        let workers = fleet(size);
+        let shadow_pool = PoolRecords::new(&workers, &shadow_spec, &clock);
+        let (binding, rows) = shadow_spec
+            .engine()
+            .shadow_for(MODEL, Phase::Single)
+            .expect("the binding names a shadow");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+
+        for seed in 1..=8u64 {
+            let live = Live::at(shadow_spec.engine(), &clock, Instant::now(), None, None);
+            let mut facts = RequestFacts { seed, ..single() };
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let (decided, outcome) = with_shadow::decide(
+                shadow_spec.engine(),
+                &shadow_pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+                (binding, rows, lends),
+            );
+            let written = RECORDS_WRITTEN.with(Cell::get);
+            assert_eq!(
+                written, 2,
+                "shadow size {size} seed {seed}: wrote {written} of {size}"
+            );
+            assert!(
+                decided.trace().drew_first(),
+                "shadow size {size} seed {seed}"
+            );
+            let Shadow::Said(said) = outcome else {
+                panic!("shadow size {size} seed {seed}: expected Shadow::Said, got {outcome:?}");
+            };
+            assert_eq!(
+                said.kind,
+                ShadowKind::Agreed,
+                "shadow size {size} seed {seed}"
+            );
+            assert_eq!(
+                said.first,
+                decided
+                    .pick()
+                    .and_then(|pick| pick.targets.first())
+                    .map(|t| t.id),
+                "shadow size {size} seed {seed}"
+            );
+        }
+    }
+
+    let random_profile = PolicySpec::preset("random")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    let mixed_spec = applied_of(with_second(
+        PolicySpec::preset("power_of_two").expect("preset"),
+        random_profile,
+        None,
+    ));
+    let workers = fleet(64);
+    let pool = PoolRecords::new(&workers, &mixed_spec, &clock);
+    let (binding, rows) = mixed_spec
+        .engine()
+        .shadow_for(MODEL, Phase::Single)
+        .expect("binding names a shadow");
+    let lends: with_shadow::Lends<'_> = &|_| None;
+    for seed in 1..=16u64 {
+        let live = Live::at(mixed_spec.engine(), &clock, Instant::now(), None, None);
+        let mut facts = RequestFacts { seed, ..single() };
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let _ = with_shadow::decide(
+            mixed_spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut facts,
+            &cx,
+            (binding, rows, lends),
+        );
+        let written = RECORDS_WRITTEN.with(Cell::get);
+        assert!(
+            written <= 6,
+            "distinct draw-first shadow seed {seed}: wrote {written} of 64"
+        );
+    }
+}
+
+#[test]
+fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
+    use crate::engine::{
+        decision::ShadowKind,
+        explain::shadow::{budget_left, Shadow, SHADOW_FLOOR},
+        framework::ShadowRows,
+        view::Identity,
+    };
+
+    let shadow_pair = |outcome: Shadow| match outcome {
+        Shadow::Said(said) => (Some(said.kind), said.first),
+        Shadow::NotDue => (None, None),
+        Shadow::Faulted => panic!("unexpected shadow fault"),
+    };
+
+    let check_canary = |label: &str,
+                        document: PolicySpec,
+                        workers: &[Arc<dyn Worker>],
+                        loads: Option<&Arc<LoadSnapshot>>,
+                        named: Option<AffinityRows<'_>>,
+                        first_alone: bool,
+                        cx: &Constraints<'_>,
+                        seeds: u64| {
+        let (drawing, writing) = (applied_of(document.clone()), applied_of(document));
+        let clock = DecisionClock::new();
+        let draw_pool = PoolRecords::new(workers, &drawing, &clock);
+        let whole_pool = PoolRecords::new(workers, &writing, &clock);
+        let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
+        for seed in 0..seeds {
+            let now = Instant::now();
+            let base = RequestFacts {
+                seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                named,
+                ..single()
+            };
+            let live =
+                Live::at(drawing.engine(), &clock, now, loads, None).first_alone(first_alone);
+            let mut facts = base;
+            let got =
+                decide_by_canary(drawing.engine(), &draw_pool, workers, &live, &mut facts, cx);
+
+            let live = Live::at(writing.engine(), &clock, now, loads, None);
+            let mut facts = base;
+            facts.now_micros = live.now_micros();
+            let (written, pool_facts) = whole_pool.write(workers, &live, &mut rows);
+            let expected =
+                writing
+                    .engine()
+                    .decide_by_canary(&facts, &pool_facts, written, cx, &mut scratch);
+
+            assert_eq!(targets(&got), targets(&expected), "{label} seed {seed}");
+            assert_eq!(
+                matches!(got, Decision::Shed(_)),
+                matches!(expected, Decision::Shed(_)),
+                "{label} seed {seed}"
+            );
+        }
+    };
+
+    let check_shadow = |label: &str,
+                        document: PolicySpec,
+                        workers: &[Arc<dyn Worker>],
+                        loads: Option<&Arc<LoadSnapshot>>,
+                        named: Option<AffinityRows<'_>>,
+                        session_key: Option<&str>,
+                        budget_micros: u32,
+                        expect_whole: bool,
+                        seeds: u64| {
+        let (drawing, writing) = (applied_of(document.clone()), applied_of(document));
+        let clock = DecisionClock::new();
+        let draw_pool = PoolRecords::new(workers, &drawing, &clock);
+        let whole_pool = PoolRecords::new(workers, &writing, &clock);
+        let (binding, reads) = drawing
+            .engine()
+            .shadow_for(MODEL, Phase::Single)
+            .expect("binding names a shadow");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+        let cx = Constraints::default();
+        let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
+        let mut saw_fallback = false;
+        let mut saw_differ = false;
+        for seed in 0..seeds {
+            let now = Instant::now();
+            let base = RequestFacts {
+                seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                named,
+                budget_micros,
+                session_key: session_key.map_or(Identity::NONE, Identity::plain),
+                ..single()
+            };
+            let live = Live::at(drawing.engine(), &clock, now, loads, session_key);
+            let mut facts = base;
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            let (got, got_shadow) = with_shadow::decide(
+                drawing.engine(),
+                &draw_pool,
+                workers,
+                &live,
+                &mut facts,
+                &cx,
+                (binding, reads, lends),
+            );
+            let written_count = RECORDS_WRITTEN.with(Cell::get) as usize;
+            if expect_whole {
+                assert_eq!(
+                    written_count,
+                    workers.len(),
+                    "{label} seed {seed}: must keep whole write"
+                );
+            }
+            if !got.trace().drew_first() {
+                saw_fallback = true;
+            }
+
+            let live = Live::at(writing.engine(), &clock, now, loads, session_key);
+            let mut facts = base;
+            facts.now_micros = live.now_micros();
+            let (written, pool_facts) = whole_pool.write(workers, &live, &mut rows);
+            let expected =
+                writing
+                    .engine()
+                    .decide_keeping(&facts, &pool_facts, written, &cx, &mut scratch);
+            let expected_shadow = if budget_left(&facts) < SHADOW_FLOOR
+                || matches!(reads, ShadowRows::Own | ShadowRows::Apart)
+            {
+                (Some(ShadowKind::Skipped), None)
+            } else {
+                let s_facts = if reads == ShadowRows::Unnamed {
+                    RequestFacts {
+                        named: None,
+                        ..facts
+                    }
+                } else {
+                    facts
+                };
+                match writing
+                    .engine()
+                    .shadow(&s_facts, &pool_facts, written, &cx, &mut scratch)
+                {
+                    Some(decision) => (
+                        Some(ShadowKind::of(&expected, &decision)),
+                        decision
+                            .pick()
+                            .and_then(|p| p.targets.first())
+                            .map(|t| t.id),
+                    ),
+                    None => (None, None),
+                }
+            };
+
+            let got_pair = shadow_pair(got_shadow);
+            if matches!(got_pair.0, Some(ShadowKind::OtherTarget)) {
+                saw_differ = true;
+            }
+            assert_eq!(
+                targets(&got),
+                targets(&expected),
+                "{label} live seed {seed}"
+            );
+            assert_eq!(got_pair, expected_shadow, "{label} shadow seed {seed}");
+        }
+        (saw_fallback, saw_differ)
+    };
+
+    for size in [7, 8, 16, 64] {
+        let (workers, loads) = mixed_fleet(size);
+        let cx = Constraints::default();
+        check_canary(
+            &format!("canary-mixed-{size}"),
+            twin_power_of_two(Some(100)),
+            &workers,
+            Some(&loads),
+            None,
+            false,
+            &cx,
+            64,
+        );
+        check_shadow(
+            &format!("shadow-twin-mixed-{size}"),
+            twin_power_of_two(None),
+            &workers,
+            Some(&loads),
+            None,
+            None,
+            0,
+            size < DRAW_FROM,
+            64,
+        );
+    }
+
+    let sparse = fleet(64);
+    for (at, worker) in sparse.iter().enumerate() {
+        if at % 8 != 0 {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+    }
+    let cx = Constraints::default();
+    check_canary(
+        "canary-draw-bound-fallback",
+        twin_power_of_two(Some(100)),
+        &sparse,
+        None,
+        None,
+        false,
+        &cx,
+        128,
+    );
+    let (saw_fallback, _) = check_shadow(
+        "shadow-twin-draw-bound-fallback",
+        twin_power_of_two(None),
+        &sparse,
+        None,
+        None,
+        None,
+        0,
+        false,
+        128,
+    );
+    assert!(
+        saw_fallback,
+        "sparse fleet must exercise DRAW_BOUND fallback"
+    );
+
+    let random_profile = PolicySpec::preset("random")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    let p2_with_random = with_second(
+        PolicySpec::preset("power_of_two").expect("preset"),
+        random_profile.clone(),
+        None,
+    );
+    let (workers64, loads64) = mixed_fleet(64);
+    let (_, saw_differ) = check_shadow(
+        "shadow-random",
+        p2_with_random.clone(),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        false,
+        64,
+    );
+    assert!(
+        saw_differ,
+        "distinct draw-first shadow must exercise AnotherTarget"
+    );
+    let (saw_fallback, _) = check_shadow(
+        "shadow-random-fallback",
+        p2_with_random,
+        &sparse,
+        None,
+        None,
+        None,
+        0,
+        false,
+        64,
+    );
+    assert!(
+        saw_fallback,
+        "sparse fleet under distinct shadow must exercise fallback"
+    );
+
+    let rr_profile = PolicySpec::preset("round_robin")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    let p2_rr_canary = with_second(
+        PolicySpec::preset("power_of_two").expect("preset"),
+        rr_profile.clone(),
+        Some(100),
+    );
+    let ready32 = fleet(32);
+    check_canary(
+        "canary-rr-first-alone",
+        p2_rr_canary.clone(),
+        &ready32,
+        None,
+        None,
+        true,
+        &cx,
+        16,
+    );
+    let spec = applied_of(p2_rr_canary);
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&ready32, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None).first_alone(true);
+    let got = decide_by_canary(spec.engine(), &pool, &ready32, &live, &mut single(), &cx);
+    assert_eq!(
+        got.pick().expect("pick").targets.len(),
+        4,
+        "canary takes back first_alone"
+    );
+
+    let p2_rr_shadow = with_second(
+        PolicySpec::preset("power_of_two").expect("preset"),
+        rr_profile,
+        None,
+    );
+    check_shadow(
+        "shadow-round-robin",
+        p2_rr_shadow,
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        false,
+        32,
+    );
+
+    let best_profile = PolicySpec::preset("least_load")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    check_shadow(
+        "shadow-best-ranked",
+        with_second(
+            PolicySpec::preset("power_of_two").expect("preset"),
+            best_profile,
+            None,
+        ),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        true,
+        32,
+    );
+
+    let manual_profile = PolicySpec::preset("manual")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    check_shadow(
+        "shadow-assignment",
+        with_second(
+            PolicySpec::preset("power_of_two").expect("preset"),
+            manual_profile,
+            None,
+        ),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        true,
+        32,
+    );
+
+    let mut sessions_doc = PolicySpec::preset("manual").expect("preset");
+    let p2_profile = PolicySpec::preset("power_of_two")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    sessions_doc
+        .profiles
+        .insert("power_of_two".into(), p2_profile.clone());
+    sessions_doc.profiles.insert("next".into(), p2_profile);
+    sessions_doc.bindings[0].profile = Some(ProfileNames::One("power_of_two".into()));
+    sessions_doc.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+    check_shadow(
+        "shadow-sessions-keyed",
+        sessions_doc,
+        &workers64,
+        Some(&loads64),
+        None,
+        Some("talk-1"),
+        0,
+        true,
+        32,
+    );
+
+    check_shadow(
+        "shadow-skipped-budget",
+        twin_power_of_two(None),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        (SHADOW_FLOOR.as_micros() as u32).saturating_sub(1),
+        true,
+        16,
+    );
+
+    let cache_doc = PolicySpec::preset("cache_aware").expect("preset");
+    let p2_profile = PolicySpec::preset("power_of_two")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    let holders = [AffinityHolder {
+        row: 3,
+        overlap_blocks: 8,
+        predicted_blocks: 0,
+    }];
+    let named = Some(AffinityRows {
+        holders: &holders,
+        warming: &[],
+        ..AffinityRows::default()
+    });
+    check_canary(
+        "canary-unnamed",
+        with_second(cache_doc.clone(), p2_profile.clone(), Some(100)),
+        &workers64,
+        Some(&loads64),
+        named,
+        false,
+        &cx,
+        32,
+    );
+    check_shadow(
+        "shadow-unnamed-drawn",
+        with_second(cache_doc.clone(), p2_profile.clone(), None),
+        &workers64,
+        Some(&loads64),
+        named,
+        None,
+        0,
+        false,
+        32,
+    );
+    check_shadow(
+        "shadow-unnamed-whole",
+        with_second(cache_doc, p2_profile, None),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        true,
+        16,
+    );
+
+    let places = [1u32, 3, 7, 15];
+    let held_cx = Constraints {
+        places: Some(&places),
+        ..Constraints::default()
+    };
+    check_canary(
+        "canary-held-places",
+        twin_power_of_two(Some(100)),
+        &workers64,
+        Some(&loads64),
+        None,
+        false,
+        &held_cx,
+        32,
+    );
+}
+
+#[test]
+fn round_robin_retries_skip_canary_and_shadow_draws() {
+    use crate::engine::{decision::ShadowKind, explain::shadow::Shadow};
+
+    let rr_doc = PolicySpec::preset("round_robin").expect("preset");
+    let rr_profile = rr_doc.profiles.get("round_robin").expect("profile").clone();
+    let p2_doc = PolicySpec::preset("power_of_two").expect("preset");
+
+    let canary_spec = applied_of(with_second(rr_doc.clone(), rr_profile.clone(), Some(100)));
+    let shadow_twin_spec = applied_of(with_second(rr_doc, rr_profile.clone(), None));
+    let shadow_rr_only_spec = applied_of(with_second(p2_doc, rr_profile, None));
+
+    let workers = fleet(32);
+    let clock = DecisionClock::new();
+    let cx = Constraints::default();
+    let departed = [WorkerId(999)];
+
+    let canary_pool = PoolRecords::new(&workers, &canary_spec, &clock);
+    let live = Live::at(canary_spec.engine(), &clock, Instant::now(), None, None);
+    let unsaid = canary_pool.facts(&live, false);
+    assert!(
+        canary_spec
+            .engine()
+            .drawn_for_canary(&single(), &unsaid, workers.len())
+            .is_some(),
+        "first attempt on round_robin canary should draw"
+    );
+
+    let retry_attempt = RequestFacts {
+        attempt: 1,
+        ..single()
+    };
+    let retry_tried = RequestFacts {
+        tried: &departed,
+        ..single()
+    };
+    for (label, retry) in [("attempt=1", retry_attempt), ("tried=[999]", retry_tried)] {
+        assert!(
+            canary_spec
+                .engine()
+                .drawn_for_canary(&retry, &unsaid, workers.len())
+                .is_none(),
+            "canary round_robin retry ({label}) must skip draw-first"
+        );
+        let mut facts = retry;
+        let decision = decide_by_canary(
+            canary_spec.engine(),
+            &canary_pool,
+            &workers,
+            &live,
+            &mut facts,
+            &cx,
+        );
+        assert!(decision.pick().is_some(), "canary retry ({label}) picks");
+    }
+
+    for (name, spec) in [
+        ("twin-rr", &shadow_twin_spec),
+        ("p2-live-rr-shadow", &shadow_rr_only_spec),
+    ] {
+        let pool = PoolRecords::new(&workers, spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        let unsaid = pool.facts(&live, false);
+        let (binding, rows) = spec
+            .engine()
+            .shadow_for(MODEL, Phase::Single)
+            .expect("shadow");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+        assert!(
+            spec.engine()
+                .drawn_for_shadow(binding, false, &single(), &unsaid, workers.len())
+                .is_some(),
+            "{name}: first attempt should draw"
+        );
+        for (label, retry) in [("attempt=1", retry_attempt), ("tried=[999]", retry_tried)] {
+            assert!(
+                spec.engine()
+                    .drawn_for_shadow(binding, false, &retry, &unsaid, workers.len())
+                    .is_none(),
+                "{name}: round_robin retry ({label}) must skip draw-first"
+            );
+            let mut facts = retry;
+            let (decided, outcome) = with_shadow::decide(
+                spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+                (binding, rows, lends),
+            );
+            assert!(decided.pick().is_some(), "{name} retry ({label}) picks");
+            assert!(
+                matches!(
+                    outcome,
+                    Shadow::Said(said) if said.kind != ShadowKind::Skipped && said.first.is_some()
+                ),
+                "{name} retry ({label}) shadow picked: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn canary_round_robin_session_claim_pins_and_follows() {
+    use std::sync::atomic::Ordering;
+
+    use crate::engine::view::Identity;
+
+    let delegated_rr_canary = || {
+        let mut document = PolicySpec::preset("manual").expect("preset");
+        let p2 = PolicySpec::preset("power_of_two")
+            .expect("preset")
+            .profiles
+            .into_values()
+            .next()
+            .expect("profile");
+        let rr = PolicySpec::preset("round_robin")
+            .expect("preset")
+            .profiles
+            .into_values()
+            .next()
+            .expect("profile");
+        document.profiles.insert("power_of_two".into(), p2);
+        document.bindings[0].profile = Some(ProfileNames::One("power_of_two".into()));
+        document.rule_mut(0).expect("sessions rule").assignment = Assignment::Delegate;
+        with_second(document, rr, Some(100))
+    };
+
+    let (drawing, writing) = (
+        applied_of(delegated_rr_canary()),
+        applied_of(delegated_rr_canary()),
+    );
+    let workers = fleet(DRAW_FROM);
+    let clock = DecisionClock::new();
+    let draw_pool = PoolRecords::new(&workers, &drawing, &clock);
+    let whole_pool = PoolRecords::new(&workers, &writing, &clock);
+    let draw_word = AtomicU64::new(0);
+    let whole_word = AtomicU64::new(0);
+    let cx = Constraints::default();
+
+    let now = Instant::now();
+    let live = Live::at(drawing.engine(), &clock, now, None, None).turning(&draw_word);
+    let unsaid = draw_pool.facts(&live, false);
+    let first_facts = RequestFacts {
+        seed: 7,
+        session_key: Identity::hashed(7),
+        ..single()
+    };
+    let (drawn, unnamed) = drawing
+        .engine()
+        .drawn_for_canary(&first_facts, &unsaid, workers.len())
+        .expect("delegated round-robin canary claims");
+    assert!(drawn.claims() && !unnamed);
+
+    RECORDS_WRITTEN.with(|w| w.set(0));
+    let mut facts = first_facts;
+    let first = decide_by_canary(
+        drawing.engine(),
+        &draw_pool,
+        &workers,
+        &live,
+        &mut facts,
+        &cx,
+    );
+    let first_written = RECORDS_WRITTEN.with(Cell::get);
+    let first_pick = first.pick().expect("first request picks");
+    let claimed_id = first_pick.targets.first().expect("first target").id;
+    assert!(first_pick.trace.drew_first(), "first claim draws first");
+    assert_eq!(first_written, 4, "round-robin claim writes only 4 targets");
+    assert_eq!(
+        first_pick.session_verdict,
+        SessionVerdict::Claimed(claimed_id)
+    );
+    assert_eq!(draw_word.load(Ordering::Relaxed), 1);
+
+    let mut facts = first_facts;
+    let second = decide_by_canary(
+        drawing.engine(),
+        &draw_pool,
+        &workers,
+        &live,
+        &mut facts,
+        &cx,
+    );
+    let second_pick = second.pick().expect("second request picks");
+    assert_eq!(
+        second_pick.targets.first().expect("first target").id,
+        claimed_id
+    );
+    assert_eq!(second_pick.session_verdict, SessionVerdict::Pinned);
+    assert_eq!(
+        draw_word.load(Ordering::Relaxed),
+        1,
+        "following the pin must not advance rotation"
+    );
+
+    let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
+    let live = Live::at(writing.engine(), &clock, now, None, None).turning(&whole_word);
+    for (label, got) in [("first", &first), ("second", &second)] {
+        let mut facts = first_facts;
+        facts.now_micros = live.now_micros();
+        let (written, pool_facts) = whole_pool.write(&workers, &live, &mut rows);
+        let expected =
+            writing
+                .engine()
+                .decide_by_canary(&facts, &pool_facts, written, &cx, &mut scratch);
+        assert_eq!(targets(got), targets(&expected), "{label} targets");
+        assert_eq!(
+            got.pick().expect("pick").session_verdict,
+            expected.pick().expect("pick").session_verdict,
+            "{label} session verdict"
+        );
+    }
+    assert_eq!(
+        draw_word.load(Ordering::Relaxed),
+        whole_word.load(Ordering::Relaxed),
+        "rotation word matches whole write"
+    );
+}
+
+#[test]
+fn shadow_fallback_reuses_live_written_rows_without_rescanning() {
+    use crate::engine::{
+        decision::ShadowKind, explain::shadow::Shadow, framework::DRAWN_FALLBACK_SCANS,
+    };
+
+    let workers = fleet(DRAW_FROM);
+    for worker in &workers {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let (loads, _) = reports(&[0; DRAW_FROM], Duration::from_millis(5));
+    let clock = DecisionClock::new();
+    let cx = Constraints::default();
+
+    for (label, load_opt) in [("no-loads", None), ("with-loads", Some(&loads))] {
+        let drawing = applied_of(twin_power_of_two(None));
+        let writing = applied_of(twin_power_of_two(None));
+        let draw_pool = PoolRecords::new(&workers, &drawing, &clock);
+        let whole_pool = PoolRecords::new(&workers, &writing, &clock);
+        let (binding, reads) = drawing
+            .engine()
+            .shadow_for(MODEL, Phase::Single)
+            .expect("binding names a shadow");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+        let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
+
+        for seed in 1..=8u64 {
+            let now = Instant::now();
+            let base = RequestFacts { seed, ..single() };
+            let live = Live::at(drawing.engine(), &clock, now, load_opt, None);
+            let mut facts = base;
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+            let (got, got_shadow) = with_shadow::decide(
+                drawing.engine(),
+                &draw_pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+                (binding, reads, lends),
+            );
+            let written_count = RECORDS_WRITTEN.with(Cell::get);
+            let scans = DRAWN_FALLBACK_SCANS.with(Cell::get);
+            assert!(
+                !got.trace().drew_first(),
+                "{label} seed {seed}: live fell back"
+            );
+            assert_eq!(
+                written_count, DRAW_FROM as u32,
+                "{label} seed {seed}: each worker written once"
+            );
+            assert_eq!(
+                scans, 1,
+                "{label} seed {seed}: shadow must reuse live fallback rows without rescanning"
+            );
+
+            let live = Live::at(writing.engine(), &clock, now, load_opt, None);
+            let mut facts = base;
+            facts.now_micros = live.now_micros();
+            let (written, pool_facts) = whole_pool.write(&workers, &live, &mut rows);
+            let expected =
+                writing
+                    .engine()
+                    .decide_keeping(&facts, &pool_facts, written, &cx, &mut scratch);
+            let expected_shadow = writing
+                .engine()
+                .shadow(&facts, &pool_facts, written, &cx, &mut scratch)
+                .expect("shadow ran");
+            let Shadow::Said(said) = got_shadow else {
+                panic!("{label} seed {seed}: expected Shadow::Said, got {got_shadow:?}");
+            };
+            assert_eq!(targets(&got), targets(&expected), "{label} seed {seed}");
+            assert_eq!(
+                said.kind,
+                ShadowKind::of(&expected, &expected_shadow),
+                "{label} seed {seed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn canary_draw_fallback_writes_each_worker_once() {
+    let spec = applied_of(twin_power_of_two(Some(100)));
+    let workers = fleet(DRAW_FROM);
+    for worker in &workers {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let cx = Constraints::default();
+
+    for seed in 1..=8u64 {
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        let mut facts = RequestFacts { seed, ..single() };
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        let decision = decide_by_canary(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+        let written = RECORDS_WRITTEN.with(Cell::get);
+        assert!(
+            !decision.trace().drew_first(),
+            "seed {seed}: must fall back"
+        );
+        assert_eq!(
+            written, DRAW_FROM as u32,
+            "canary fallback seed {seed}: expected {DRAW_FROM} writes, got {written}"
+        );
+    }
+}

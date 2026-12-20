@@ -1,13 +1,7 @@
-//! The pipeline builder against its hand-transcribed descriptor per endpoint and mode, so a wrong
-//! mode mapping fails here.
-
 use super::*;
 use crate::routers::grpc::mode::Mode;
 
 impl RequestPipeline {
-    /// Mode-bearing construction descriptor for the parity test. Stage
-    /// ordering itself is structural (see `PipelineStages`), so only the
-    /// per-mode args and optional stages need freezing.
     fn signature(&self) -> String {
         format!(
             "{}|encode={}|{}",
@@ -18,12 +12,7 @@ impl RequestPipeline {
     }
 }
 
-/// Hand-transcribed expected construction descriptor + metrics backend
-/// label per endpoint/mode. Do not regenerate from `build()` output, or
-/// this stops guarding anything: it exists to catch a wrong
-/// `build`/`mode.rs` mapping (a flipped `inject_pd_metadata`, wrong
-/// `plan_kind`, or swapped `WorkerSelectionMode`). Stage ordering is
-/// structural in `PipelineStages` and needs no golden.
+/// Hand-transcribed on purpose: do not regenerate from `build()` output, or this guards nothing.
 fn golden(endpoint: Endpoint, mode: Mode) -> (String, &'static str) {
     const REGULAR: &str = metrics_labels::BACKEND_REGULAR;
     const PD: &str = metrics_labels::BACKEND_PD;
@@ -43,17 +32,12 @@ fn golden(endpoint: Endpoint, mode: Mode) -> (String, &'static str) {
         Endpoint::Completion => {
             format!("CompletionRequestBuildingStage(inject_pd_metadata={inject}, {plan})")
         }
-        Endpoint::Harmony => {
-            format!("HarmonyRequestBuildingStage(inject_pd_metadata={inject}, {plan})")
-        }
         Endpoint::Embeddings | Endpoint::Classify => {
             "EmbeddingRequestBuildingStage".to_string()
         }
         Endpoint::Transcription => "TranscriptionRequestBuildingStage".to_string(),
         Endpoint::Decisions => "DecisionsRequestBuildingStage".to_string(),
     };
-    // Harmony never carries the encode stage.
-    let encode = encode && !matches!(endpoint, Endpoint::Harmony);
     (
         format!("WorkerSelectionStage({selection})|encode={encode}|{build}"),
         backend,
@@ -89,13 +73,6 @@ fn build_matches_frozen_goldens() {
             assert_parity(endpoint, mode, &deps);
         }
     }
-
-    assert!(
-        RequestPipeline::build(Endpoint::Harmony, Mode::EncodePrefillDecode, &deps).is_none(),
-        "Harmony EPD must be invalid"
-    );
-    assert_parity(Endpoint::Harmony, Mode::Regular, &deps);
-    assert_parity(Endpoint::Harmony, Mode::PrefillDecode, &deps);
 
     for endpoint in [
         Endpoint::Embeddings,

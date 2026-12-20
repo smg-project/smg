@@ -1,18 +1,7 @@
-//! The vLLM engine service of the mock gRPC worker: this proto's `Generate`
-//! read into the core's input (its logprobs ride in the sampling params, its
-//! prompt in a `oneof` the gateway always fills with token ids) and the
-//! core's frames shaped into its chunks and completions; its info (a struct
-//! of named fields, not a bag of server args: the width is
-//! `data_parallel_size`, a role is `kv_role` behind `kv_connector` and, for
-//! the encoder-cache handoff, `ec_role` behind `ec_connector`), loads and
-//! KV-event subscription. An encode worker answers the encoder's completion
-//! alone ([`encoder_completion`]).
-//! The admin fan-out's flush and profile RPCs are answered by the core, the
-//! same on every wire.
-
 use std::pin::Pin;
 
 use futures::{Stream, StreamExt};
+use prost::Message;
 use serde_json::{json, Value};
 use smg_grpc_client::{common_proto as common, vllm_proto as vllm};
 use tonic::{Request, Response, Status};
@@ -21,35 +10,128 @@ use vllm::{
     vllm_engine_server::{VllmEngine, VllmEngineServer},
 };
 
-use super::{Frame, GenerateInput, LogProbs, MockScheduler, Rendezvous, TokenizerStream};
+use super::{
+    constraint, media_id, media_identity, media_of, Frame, GenerateInput, LogProbs, Media,
+    MediaSpan, MockScheduler, Rendezvous, Shaping, TokenizerStream,
+};
 use crate::{
     config::{Config, Role},
     drain::InFlight,
     engine::KvEventStream,
-    script::MatchedStop,
+    replay::f32_json,
+    script::{self, MatchedStop},
 };
+
+const MODEL_INFO_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetModelInfo";
+const SERVER_INFO_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetServerInfo";
+const TOKENIZER_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetTokenizer";
+
+pub(super) fn recorded_model() -> Option<super::RecordedModel> {
+    let recorded = script::recorded_info(MODEL_INFO_CALL)?;
+    let info = vllm::GetModelInfoResponse::decode(recorded).ok()?;
+    Some(super::RecordedModel {
+        max_context_length: i32::try_from(info.max_context_length).unwrap_or(i32::MAX),
+        max_req_input_len: info.max_req_input_len,
+        vocab_size: i32::try_from(info.vocab_size).unwrap_or(i32::MAX),
+        supports_vision: info.supports_vision,
+        model_type: info.model_type,
+        architectures: info.architectures,
+        eos_token_ids: info.eos_token_ids,
+        pad_token_id: info.pad_token_id,
+        bos_token_id: info.bos_token_id,
+        default_sampling_params_json: info.default_sampling_params_json,
+    })
+}
+
+pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
+    use vllm::sampling_params::Constraint;
+    let batches = || request.mm_inputs.iter().chain(&request.extra_mm_inputs);
+    let references = || request.media_refs.iter().flat_map(|refs| &refs.items);
+    let media: Vec<String> = batches()
+        .flat_map(|batch| {
+            let unstated = batch.mm_hashes.is_empty().then(|| media_id("", &[]));
+            let stated = batch.mm_hashes.iter().map(|hash| media_id(hash, &[]));
+            stated.chain(unstated)
+        })
+        .chain(references().map(|item| {
+            let hints = item.item_hints();
+            let key = match (
+                hints.max_long_side_pixel,
+                hints.fps,
+                hints.detail.as_deref(),
+            ) {
+                (None, None, None) => format!("{}\n{}", item.modality, item.url),
+                (cap, fps, None) => format!(
+                    "{}\n{}\nmax_long_side_pixel={cap:?}\nfps={fps:?}",
+                    item.modality, item.url
+                ),
+                (cap, fps, Some(detail)) => format!(
+                    "{}\n{}\nmax_long_side_pixel={cap:?}\nfps={fps:?}\ndetail={detail:?}",
+                    item.modality, item.url
+                ),
+            };
+            media_id("", key.as_bytes())
+        }))
+        .collect();
+    let unset = vllm::SamplingParams::default();
+    let params = request.sampling_params.as_ref().unwrap_or(&unset);
+    let shaping = Shaping {
+        min_p: params.min_p,
+        frequency_penalty: params.frequency_penalty,
+        presence_penalty: params.presence_penalty,
+        repetition_penalty: params.repetition_penalty,
+        min_new_tokens: params.min_tokens,
+        ignore_eos: params.ignore_eos,
+        no_stop_trim: params.include_stop_str_in_output,
+        logit_bias: (params.logit_bias.iter())
+            .map(|(token, bias)| (token.to_string(), *bias))
+            .collect(),
+        score_ids: &[],
+    };
+    let mut asked = shaping.join(json!({
+        "stream": request.stream,
+        "max_new_tokens": params.max_tokens,
+        "n": params.n,
+        "temperature": params.temperature.map(f32_json),
+        "top_p": f32_json(params.top_p),
+        "top_k": params.top_k,
+        "seed": params.seed,
+        "stop": params.stop,
+        "stop_token_ids": params.stop_token_ids,
+        "logprobs": params.logprobs,
+        "media": batches().map(|batch| batch.mm_hashes.len().max(1)).sum::<usize>()
+            + references().count(),
+        "media_ids": media,
+        "constraint": params.constraint.as_ref().map(|c| match c {
+            Constraint::JsonSchema(v) => constraint("json_schema", v.as_str()),
+            Constraint::Regex(v) => constraint("regex", v.as_str()),
+            Constraint::Grammar(v) => constraint("ebnf_grammar", v.as_str()),
+            Constraint::StructuralTag(v) => constraint("structural_tag", v.as_str()),
+            Constraint::JsonObject(v) => constraint("json_object", *v),
+            Constraint::Choice(v) => constraint("choice", v.choices.clone()),
+        }),
+    }));
+    if let Some(fields) = asked.as_object_mut() {
+        if params.grammar_from_first_token && params.constraint.is_some() {
+            fields.insert("grammar_from_first_token".to_string(), json!(true));
+        }
+        if let Some(kwargs) = &request.chat_template_kwargs_json {
+            match serde_json::from_str::<Value>(kwargs) {
+                Ok(parsed) => fields.insert("chat_template_kwargs".to_string(), parsed),
+                Err(_) => fields.insert("chat_template_kwargs_json".to_string(), json!(kwargs)),
+            };
+        }
+    }
+    asked
+}
 
 pub(super) type Server = VllmEngineServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<vllm::GenerateResponse, Status>> + Send>>;
 
-/// What this wire's servicer calls itself.
 const SERVER_TYPE: &str = "vllm-grpc";
-/// The connector a disaggregated mock worker advertises on this wire: the one
-/// that carries the mock's transport (`super::KV_TRANSPORT`), which the
-/// gateway reads the transport off.
 const KV_CONNECTOR: &str = "MooncakeConnector";
-/// The encoder-cache connector an encode worker and a prefill worker
-/// advertise on this wire: the pull connector, whose handles name the
-/// encoder's own address (`peer_host`, `peer_port`) and whose consumer
-/// advertises no destination list, so the gateway reserves nothing before
-/// the encode and validates the handles alone.
 const EC_CONNECTOR: &str = "ECCPUConnector";
-/// The media processor an encode worker advertises (`mm_processor`): the
-/// gateway forwards media references to a vLLM encoder that names one, and
-/// this worker turns each reference into a hash and a handle.
 const MOCK_PROCESSOR: &str = "mock";
-/// The reference schemes an encode worker takes (`mm_media_ref_schemes`):
-/// it fetches nothing, so any scheme the gateway forwards is fine.
 const MOCK_REF_SCHEMES: &str = "http,https,data";
 
 #[tonic::async_trait]
@@ -62,20 +144,17 @@ impl VllmEngine for MockScheduler {
         &self,
         request: Request<vllm::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        let traceparent = super::trace_context(request.metadata());
         let mut req = request.into_inner();
-        // An encode worker answers the encoder's completion alone: nothing
-        // reaches the core and no script is read, but the realistic engine's
-        // fault and admission hooks apply as to the prefill role, and the
-        // request counts in flight until its completion is out. The
-        // completion's own checks come first, as the prefill role checks its
-        // input before the hooks: a request sent to the wrong pool is refused
-        // without spending an armed fault.
+        let asked = script::recorded().then(|| asked(&req));
         if self.cfg.role == Some(Role::Encode) {
             let in_flight = InFlight::enter_on(&self.in_flight);
             let request_id = std::mem::take(&mut req.request_id);
             let pin = req.data_parallel_rank;
+            let taken = media_taken(&req);
+            // Checked before the hooks: a request sent to the wrong pool spends no armed fault.
             let mut complete = encoder_completion(&self.cfg, self.port(), req)?;
-            let finish_error = self.admit_without_tokens(&request_id, pin).await?;
+            let (finish_error, rank) = self.admit_without_tokens(&request_id, pin).await?;
             if finish_error {
                 if let Some(vllm::generate_response::Response::Complete(complete)) =
                     complete.response.as_mut()
@@ -84,10 +163,41 @@ impl VllmEngine for MockScheduler {
                 }
             }
             self.ops.record_encode();
+            if !finish_error {
+                self.encode_media(rank, &taken).await;
+            }
             let stream: GenStream =
                 Box::pin(in_flight.until_done(futures::stream::once(async move { Ok(complete) })));
             return Ok(Response::new(stream));
         }
+        // Where a batch carries tensors, the i-th hash of each such batch keys its i-th placeholder
+        // span; a batch without tensors keys nothing.
+        let batches = || req.mm_inputs.iter().chain(&req.extra_mm_inputs);
+        let tensors = |batch: &&vllm::MultimodalInputs| {
+            batch.pixel_values.is_some() || !batch.model_specific_tensors.is_empty()
+        };
+        let mut media: Vec<MediaSpan> = batches()
+            .filter(tensors)
+            .flat_map(|batch| {
+                let spans = batch.mm_hashes.iter().zip(&batch.mm_placeholders);
+                spans.map(|(hash, span)| MediaSpan {
+                    identity: media_identity(hash.as_bytes()),
+                    offset: span.offset,
+                    length: span.length,
+                    slot: batch.im_token_id,
+                })
+            })
+            .collect();
+        // Where no batch carries tensors, as on the decode side of a pair, every batch's hashes in
+        // order salt the prompt as a whole, folded with its first token into the key of that token.
+        let salt = if batches().any(|batch| tensors(&batch)) {
+            String::new()
+        } else {
+            batches()
+                .flat_map(|batch| batch.mm_hashes.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         let (prompt_ids, rendered) = match req.input {
             Some(vllm::generate_request::Input::Tokenized(tokenized)) => {
                 (tokenized.input_ids, tokenized.original_text)
@@ -101,11 +211,15 @@ impl VllmEngine for MockScheduler {
             }
             None => (Vec::new(), String::new()),
         };
+        if let Some(first) = prompt_ids.first().filter(|_| !salt.is_empty()) {
+            media.push(MediaSpan {
+                identity: media_identity(format!("{first}:{salt}").as_bytes()),
+                offset: 0,
+                length: 1,
+                slot: None,
+            });
+        }
         let params = req.sampling_params.unwrap_or_default();
-        // The pair's rendezvous on this wire is the connector's parameters,
-        // opaque to the mock: present in either form, or absent. A typed
-        // pair that names no host or port is carried, not absent: the check
-        // reports it under its own field, not as a missing JSON form.
         let rendezvous = if req
             .kv_transfer_params_json
             .as_deref()
@@ -133,13 +247,17 @@ impl VllmEngine for MockScheduler {
                 choices: usize::try_from(params.n).unwrap_or(usize::MAX),
                 max_new: params.max_tokens,
                 stream: req.stream,
-                // The alternatives per token; -1 (all) reads as none beyond
-                // the sampled token's own.
+                // -1 (all) reads as none beyond the sampled token's own.
                 logprobs: params.logprobs.map(|top| usize::try_from(top).unwrap_or(0)),
-                // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
+                named_logprobs: params.logprobs.map(i64::from),
+                named_score_ids: Vec::new(),
                 pin: req.data_parallel_rank,
                 rendezvous,
+                encode_items: 0,
+                media: Box::new(move || media),
+                asked,
+                traceparent,
             })
             .await?;
         Ok(Response::new(Box::pin(
@@ -147,8 +265,6 @@ impl VllmEngine for MockScheduler {
         )))
     }
 
-    /// One vector per request, deterministic from the input's ids
-    /// ([`super::embedding_of`]); the prompt tokens are the ids' count.
     async fn embed(
         &self,
         request: Request<vllm::EmbedRequest>,
@@ -216,16 +332,21 @@ impl VllmEngine for MockScheduler {
         _request: Request<vllm::GetModelInfoRequest>,
     ) -> Result<Response<vllm::GetModelInfoResponse>, Status> {
         self.overrides.model_info().refusal("model info")?;
-        Ok(Response::new(vllm::GetModelInfoResponse {
+        if let Some(recorded) = script::recorded_info(MODEL_INFO_CALL) {
+            let mut info = vllm::GetModelInfoResponse::decode(recorded)
+                .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
+            if super::own_tokenizer(&self.cfg) {
+                info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
+            }
+            return Ok(Response::new(info));
+        }
+        let mut info = vllm::GetModelInfoResponse {
             model_path: self.cfg.model_id.clone(),
             is_generation: true,
             max_context_length: self.cfg.context_length,
             vocab_size: 32000,
-            // On this wire the field is the servicer's own verdict, so the
-            // gateway reads a `false` as one: a text-only mock, unless the
-            // admin API says otherwise. An encode worker is the vision side
-            // of its fleet: it takes the media, so it reads as vision-capable
-            // unless the admin API says otherwise.
+            // On this wire the field is the servicer's own verdict, so the gateway reads a `false`
+            // as one; an encode worker reads as vision-capable unless the admin API says otherwise.
             supports_vision: self
                 .overrides
                 .info_bool("supports_vision")
@@ -239,7 +360,20 @@ impl VllmEngine for MockScheduler {
             bos_token_id: 1,
             max_req_input_len: self.cfg.context_length.min(i32::MAX as u32) as i32,
             default_sampling_params_json: self.cfg.default_sampling_params_json.clone(),
-        }))
+        };
+        if let Some(model) = super::recorded_model() {
+            info.max_context_length = u32::try_from(model.max_context_length).unwrap_or(0);
+            info.max_req_input_len = model.max_req_input_len;
+            info.vocab_size = u32::try_from(model.vocab_size).unwrap_or(0);
+            info.supports_vision = model.supports_vision;
+            info.model_type = model.model_type;
+            info.architectures = model.architectures;
+            info.eos_token_ids = model.eos_token_ids;
+            info.pad_token_id = model.pad_token_id;
+            info.bos_token_id = model.bos_token_id;
+            info.default_sampling_params_json = model.default_sampling_params_json;
+        }
+        Ok(Response::new(info))
     }
 
     async fn get_server_info(
@@ -247,19 +381,17 @@ impl VllmEngine for MockScheduler {
         _request: Request<vllm::GetServerInfoRequest>,
     ) -> Result<Response<vllm::GetServerInfoResponse>, Status> {
         self.overrides.server_info().refusal("server info")?;
+        if let Some(recorded) = script::recorded_info(SERVER_INFO_CALL) {
+            return vllm::GetServerInfoResponse::decode(recorded)
+                .map(Response::new)
+                .map_err(|e| Status::internal(format!("the recorded server info: {e}")));
+        }
         let mut info = vllm::GetServerInfoResponse {
             server_type: SERVER_TYPE.to_string(),
             data_parallel_size: i32::try_from(self.dp_size()).unwrap_or(i32::MAX),
             pairing_protocol: self.cfg.pairing_protocol.clone().unwrap_or_default(),
             ..Default::default()
         };
-        // A disaggregated worker advertises its role as this wire's servicer
-        // does: the connector of the KV handoff and its side of it (the
-        // prefill side produces, the decode side consumes), and the connector
-        // of the encoder-cache handoff and its side of it (an encode worker
-        // produces, a prefill worker consumes; a decode worker takes no
-        // part). The rendezvous port is the operator's to tell the gateway,
-        // as for the engine.
         if let Some(role) = self.cfg.role {
             let kv_role = match role {
                 Role::Prefill => Some("kv_producer"),
@@ -280,17 +412,11 @@ impl VllmEngine for MockScheduler {
                 info.ec_connector = EC_CONNECTOR.to_string();
                 info.ec_role = ec_role.to_string();
             }
-            // An encode worker processes the media references the gateway
-            // forwards to it (it names each one by a digest and hands out a
-            // handle), as an engine encoder with a worker-side processor
-            // does, so it advertises one and the schemes it takes.
             if role == Role::Encode {
                 info.mm_processor = MOCK_PROCESSOR.to_string();
                 info.mm_media_ref_schemes = MOCK_REF_SCHEMES.to_string();
             }
         }
-        // The configured server args and the admin API's info patch land in
-        // the fields they name.
         for (key, value) in &self.cfg.server_args {
             set_field(&mut info, key, &Value::String(value.clone()));
         }
@@ -304,30 +430,36 @@ impl VllmEngine for MockScheduler {
         &self,
         request: Request<vllm::GetLoadsRequest>,
     ) -> Result<Response<vllm::GetLoadsResponse>, Status> {
+        let wanted = request.into_inner().dp_rank;
         let loads: Vec<vllm::SchedulerLoad> = self
-            .load_rows(request.into_inner().dp_rank)
+            .load_rows(wanted)?
             .into_iter()
-            .map(|(dp_rank, s)| vllm::SchedulerLoad {
+            .map(|(dp_rank, s, fields)| vllm::SchedulerLoad {
+                is_placeholder: false,
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,
-                num_total_reqs: s.num_running_reqs + s.num_waiting_reqs,
+                num_total_reqs: s.num_running_reqs.saturating_add(s.num_waiting_reqs),
                 num_used_tokens: s.num_used_tokens,
                 max_total_num_tokens: s.max_total_num_tokens,
                 token_usage: s.token_usage,
+                active_token_usage: fields.active_token_usage.flatten(),
                 gen_throughput: s.gen_throughput,
                 prefill_throughput: s.prefill_throughput,
                 cache_hit_rate: s.cache_hit_rate,
                 utilization: s.token_usage,
                 max_running_requests: s.max_running_requests,
                 num_waiting_uncached_tokens: s.num_waiting_uncached_tokens,
+                values: fields.into_values(),
             })
             .collect();
+        let (dp_rank_count, dp_rank_count_verified) = self.load_rank_count(wanted, loads.len());
         Ok(Response::new(vllm::GetLoadsResponse {
             timestamp: String::new(),
             version: "mock".to_string(),
-            dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            dp_rank_count,
             loads,
+            dp_rank_count_verified,
         }))
     }
 
@@ -335,7 +467,10 @@ impl VllmEngine for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        Err(Status::unimplemented("mock-worker"))
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+            Some(chunks) => Ok(Response::new(chunks)),
+            None => Err(Status::unimplemented("mock-worker")),
+        }
     }
 
     async fn subscribe_kv_events(
@@ -346,11 +481,6 @@ impl VllmEngine for MockScheduler {
     }
 }
 
-/// A frame in this wire's shape (its responses carry no request id). A
-/// chunk carries the running counts and the completion the whole output and
-/// the totals, as the Rust servicer streams them; the deprecated Python
-/// servicer streamed per-chunk deltas, and the gateway sums the chunk ids
-/// under either shape.
 fn response(frame: Frame) -> vllm::GenerateResponse {
     let response = match frame {
         Frame::Chunk(chunk) => GenResp::Chunk(vllm::GenerateStreamChunk {
@@ -384,7 +514,6 @@ fn response(frame: Frame) -> vllm::GenerateResponse {
     }
 }
 
-/// The frame's logprobs in this wire's shape, one top entry per position.
 fn logprobs(logprobs: LogProbs) -> vllm::OutputLogProbs {
     vllm::OutputLogProbs {
         token_logprobs: logprobs.token_logprobs,
@@ -400,17 +529,25 @@ fn logprobs(logprobs: LogProbs) -> vllm::OutputLogProbs {
     }
 }
 
-/// An encode worker's answer to a `Generate`: the encoder's token-less
-/// completion the gateway consumes (`finish_reason` stop, no output), with
-/// the media identity (the prompt ids as sent, one hash per media item under
-/// its placeholder) and one encoder-cache transfer handle per hash in the
-/// pull connector's shape (`peer_host`, `peer_port`, `size_bytes`). The
-/// hashes are the request's own for router-preprocessed batches, whose
-/// tensors the identity drops, and a digest of each reference's URL for
-/// media references, so a repeated image repeats its hash and its handle.
-/// A request without transfer parameters, or without a media item, is
-/// refused: the gateway sends such a request to a worker it did not select
-/// as an encoder.
+fn media_taken(req: &vllm::GenerateRequest) -> [(Media, usize); 3] {
+    let mut taken = [(Media::Image, 0), (Media::Video, 0), (Media::Audio, 0)];
+    let mut take = |modality, references| taken[media_of(modality) as usize].1 += references;
+    if let Some(refs) = req
+        .media_refs
+        .as_ref()
+        .filter(|refs| !refs.items.is_empty())
+    {
+        for item in &refs.items {
+            take(item.modality(), 1);
+        }
+    } else {
+        for batch in req.mm_inputs.iter().chain(&req.extra_mm_inputs) {
+            take(batch.modality(), batch.mm_hashes.len());
+        }
+    }
+    taken
+}
+
 fn encoder_completion(
     cfg: &Config,
     port: u16,
@@ -511,16 +648,26 @@ fn encoder_completion(
     })
 }
 
-/// The hash an encode worker gives a media reference: a digest of its
-/// modality and URL (FNV-1a over the bytes), hex under a `mock-` prefix, the
-/// same for the same reference.
 fn reference_hash(item: &vllm::MediaRef) -> String {
+    let hints = item.item_hints();
+    let hinted = match (
+        hints.max_long_side_pixel,
+        hints.fps,
+        hints.detail.as_deref(),
+    ) {
+        (None, None, None) => None,
+        (cap, fps, None) => Some(format!("\nmax_long_side_pixel={cap:?}\nfps={fps:?}")),
+        (cap, fps, Some(detail)) => Some(format!(
+            "\nmax_long_side_pixel={cap:?}\nfps={fps:?}\ndetail={detail:?}"
+        )),
+    };
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in item
         .modality
         .to_le_bytes()
         .iter()
         .chain(item.url.as_bytes())
+        .chain(hinted.as_deref().unwrap_or_default().as_bytes())
     {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -528,8 +675,6 @@ fn reference_hash(item: &vllm::MediaRef) -> String {
     format!("mock-{hash:016x}")
 }
 
-/// A multimodal batch without its tensors: the hashes, placeholders, token id
-/// and modality a decode side reads, as a prefill side's identity carries them.
 fn without_tensors(batch: vllm::MultimodalInputs) -> vllm::MultimodalInputs {
     vllm::MultimodalInputs {
         im_token_id: batch.im_token_id,
@@ -540,11 +685,6 @@ fn without_tensors(batch: vllm::MultimodalInputs) -> vllm::MultimodalInputs {
     }
 }
 
-/// Set the field of `info` that `key` names, from a configured server arg
-/// or an admin info patch: the keys the gateway reads off this wire's info,
-/// with the other wires' spellings of the width and the running window
-/// taken too. A key naming no field of this info is dropped with a warning
-/// (the wires whose info is a struct of server args carry any key).
 fn set_field(info: &mut vllm::GetServerInfoResponse, key: &str, value: &Value) {
     let text = || match value {
         Value::String(text) => text.clone(),
@@ -622,7 +762,8 @@ fn set_field(info: &mut vllm::GetServerInfoResponse, key: &str, value: &Value) {
             }
         }
         "mm_device_do_normalize" => info.mm_device_do_normalize = flag(),
-        // The model info's, read there.
+        "mm_item_hints" => info.mm_item_hints = flag(),
+        "mm_item_detail" => info.mm_item_detail = flag(),
         "supports_vision" => {}
         other => tracing::warn!(
             "server info on the vllm wire has no field {other:?}; the entry is dropped"
@@ -649,8 +790,6 @@ mod tests {
         script::{self, Answer},
     };
 
-    /// The request with the connector parameters the gateway sets for a
-    /// disaggregated pair on this wire, opaque to the mock.
     fn disaggregated(mut req: vllm::GenerateRequest) -> vllm::GenerateRequest {
         req.kv_transfer_params_json = Some(r#"{"do_remote_decode":true}"#.to_string());
         req
@@ -684,10 +823,6 @@ mod tests {
         frames
     }
 
-    /// A scripted answer streams as this wire's chunks (one per token, the
-    /// running count on each) and ends with its completion; the logprobs
-    /// ride along with the alternatives the sampling params ask for, and
-    /// the matched stop text comes back in the proto's `oneof`.
     #[tokio::test]
     async fn a_scripted_answer_takes_this_wires_shape() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_201);
@@ -752,8 +887,6 @@ mod tests {
         }
     }
 
-    /// A request for two choices takes one scripted answer per choice, each
-    /// completion under its index, as a non-streaming request reads them.
     #[tokio::test]
     async fn a_request_for_several_choices_completes_each_under_its_index() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_202);
@@ -783,8 +916,91 @@ mod tests {
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
     }
 
-    /// The canned ids come as they do on every wire; a text prompt is the
-    /// one input this wire carries that the mock does not serve.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_474);
+        script::enqueue(
+            &service.name,
+            vec![
+                Answer::parse(&json!({"output_ids": [11], "logprobs": [-0.1]})).expect("an answer"),
+                Answer::parse(&json!({"output_ids": [12, 13], "logprobs": [-0.2, -0.3]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("vw-asked", &[7, 8], true);
+        req.sampling_params = Some(vllm::SamplingParams {
+            n: 2,
+            max_tokens: Some(4),
+            logprobs: Some(-1),
+            ..Default::default()
+        });
+        let frames = read_frames(&service, req).await;
+        assert!(!frames.is_empty(), "the scripted answers stream");
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "vw-asked",
+                "prompt_ids": [7, 8],
+                "n": 2,
+                "max_new_tokens": 4,
+                "stream": true,
+                "logprobs": -1,
+                "score_ids": [],
+            })])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scripted_call_keeps_its_trace_context() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_481);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut call = Request::new(request("vw-trace", &[7, 8], false));
+        call.metadata_mut()
+            .insert("traceparent", traceparent.parse().expect("an ASCII value"));
+        let mut stream = service.generate(call).await.expect("accepted").into_inner();
+        while let Some(item) = stream.next().await {
+            item.expect("a frame");
+        }
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "one scripted call");
+        assert_eq!(asked[0]["traceparent"], traceparent, "vLLM");
+    }
+
+    #[tokio::test]
+    async fn a_scripted_call_refused_at_the_encoding_is_kept() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_476);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_text": "no ids"})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let refused = match service
+            .generate(Request::new(request("vw-refused", &[7, 8], false)))
+            .await
+        {
+            Ok(stream) => stream
+                .into_inner()
+                .next()
+                .await
+                .expect("an item")
+                .expect_err("refused"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+        let status = script::status(&service.name).expect("a registered worker");
+        assert_eq!(status["hits"], 1, "{status}");
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["request_id"], "vw-refused");
+    }
+
     #[tokio::test]
     async fn the_canned_answer_streams_and_a_text_prompt_is_refused() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -806,9 +1022,6 @@ mod tests {
         assert_eq!(refused.code(), Code::InvalidArgument);
     }
 
-    /// A pinned request runs on its rank's engine, a pin past the ranks is
-    /// refused as the servicers refuse it, and the width is this wire's
-    /// `data_parallel_size`.
     #[tokio::test]
     async fn a_pinned_request_runs_on_its_rank_and_the_info_carries_the_width() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -878,12 +1091,6 @@ mod tests {
         assert_eq!((one.dp_rank_count, one.loads[0].dp_rank), (1, 1));
     }
 
-    /// A decode worker on this wire refuses a request without the connector
-    /// parameters the gateway sets for the pair, as the HTTP wire refuses a
-    /// request without its `bootstrap_room`. A prefill worker takes one: the
-    /// gateway names the pair to the decode side, and relays the parameters
-    /// to the prefill under some connectors alone. With either form of them
-    /// (the JSON, the typed host and port) both sides answer.
     #[tokio::test]
     async fn a_decode_worker_refuses_a_request_without_its_kv_transfer_params() {
         for (role, port) in [(Role::Prefill, 65_215), (Role::Decode, 65_216)] {
@@ -933,11 +1140,6 @@ mod tests {
         }
     }
 
-    /// A typed pair that names no host or no port is refused as that pair,
-    /// not as a missing `kv_transfer_params_json`: the legacy connector path
-    /// sends the typed pair, so an unresolved bootstrap host there reads under
-    /// its own field, with the port as the wire carried it. The prefill side
-    /// takes it, as it takes a request without the parameters.
     #[tokio::test]
     async fn an_emptied_typed_pair_is_refused_under_its_own_field() {
         let (decode, _stop) = MockScheduler::for_tests(
@@ -979,8 +1181,6 @@ mod tests {
             refused.message().contains("host \"10.0.0.9\", port 0"),
             "{refused:?}"
         );
-        // The other half of the guard, with a port the wire's uint32 carries
-        // and an i32 would not: the refusal names it whole.
         let mut no_host = request("vw-e4", &[1, 2, 3], false);
         no_host.kv_transfer_params = Some(vllm::KvTransferParams {
             remote_host: String::new(),
@@ -1014,12 +1214,6 @@ mod tests {
         );
     }
 
-    /// A prefill worker answers the prompt side's completion alone and
-    /// advertises its roles as this wire's servicer does: the KV connector
-    /// and the producer side of that handoff, the encoder-cache connector and
-    /// the consumer side of that one; a decode worker the KV consumer side
-    /// alone; an encode worker the encoder-cache producer side alone; a
-    /// regular worker none of them.
     #[tokio::test]
     async fn the_roles_are_advertised_as_kv_role_behind_the_connector() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -1134,14 +1328,6 @@ mod tests {
         assert!(!info.supports_ec_transfer && info.ec_role.is_empty());
     }
 
-    /// An encode worker answers the encoder's completion alone, in the shape
-    /// the gateway's encode stage consumes: no output, `stop`, the prompt
-    /// ids as sent, one hash per media item under its placeholder, and one
-    /// pull-connector handle per hash naming this worker's address. A
-    /// reference's hash is a digest of the reference, so a repeated image
-    /// repeats it; a router-preprocessed batch keeps its own hashes and
-    /// loses its tensors. A request without transfer parameters or without
-    /// a media item is refused.
     #[tokio::test]
     async fn an_encode_worker_answers_the_encoder_completion_with_a_handle_per_item() {
         let (encode, _stop) = MockScheduler::for_tests(
@@ -1158,6 +1344,7 @@ mod tests {
                 .map(|url| vllm::MediaRef {
                     modality: common::Modality::Image as i32,
                     url: (*url).to_string(),
+                    ..Default::default()
                 })
                 .collect(),
         };
@@ -1217,8 +1404,6 @@ mod tests {
             assert!(handle["size_bytes"].as_u64().is_some_and(|size| size > 0));
         }
 
-        // A router-preprocessed batch: its hashes and placeholders stay, its
-        // tensors go, the handles follow its hashes.
         let mut req = request("vw-encode-pixels", &[4, 5], false);
         req.mm_inputs = Some(vllm::MultimodalInputs {
             pixel_values: Some(vllm::TensorData::default()),
@@ -1255,7 +1440,6 @@ mod tests {
             vec!["h1", "h2"]
         );
 
-        // Refusals: no transfer parameters, and no media item.
         let plain = request("vw-encode-plain", &[1], false);
         let status = encode
             .generate(Request::new(plain))
@@ -1280,8 +1464,6 @@ mod tests {
         );
     }
 
-    /// A configured server arg or an admin info patch lands in the field it
-    /// names, the other wires' spellings included; an unknown key is dropped.
     #[test]
     fn server_args_and_info_patches_set_the_fields_they_name() {
         let mut info = vllm::GetServerInfoResponse::default();
@@ -1289,6 +1471,8 @@ mod tests {
         set_field(&mut info, "dp_size", &json!("4"));
         set_field(&mut info, "kv_engine_id", &json!("engine-a"));
         set_field(&mut info, "mm_device_do_normalize", &json!(true));
+        set_field(&mut info, "mm_item_hints", &json!("true"));
+        set_field(&mut info, "mm_item_detail", &json!("true"));
         set_field(&mut info, "supports_ec_transfer", &json!("true"));
         set_field(&mut info, "ec_role", &json!("ec_consumer"));
         set_field(&mut info, "ec_connector", &json!("ECMooncakeConnector"));
@@ -1303,6 +1487,8 @@ mod tests {
             (8, 4, "engine-a")
         );
         assert!(info.mm_device_do_normalize);
+        assert!(info.mm_item_hints);
+        assert!(info.mm_item_detail);
         assert_eq!(
             (
                 info.supports_ec_transfer,
@@ -1328,9 +1514,6 @@ mod tests {
         );
     }
 
-    /// The admin fan-out's three RPCs on this wire call the core's answers:
-    /// the flush succeeds, a profiling run starts and stops with one trace
-    /// file in the requested directory, and a second stop is refused.
     #[tokio::test]
     async fn the_admin_fan_out_rpcs_answer_on_this_wire() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_208);
@@ -1379,9 +1562,6 @@ mod tests {
         assert!(!again.success, "a stop with no run in progress is refused");
     }
 
-    /// The served worker answers this wire's health check and names its
-    /// service on the standard health service; the other wires' checks are
-    /// unimplemented there, which is how the gateway tells the runtime.
     #[tokio::test]
     async fn the_served_worker_answers_this_wires_health_check_alone() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1433,5 +1613,408 @@ mod tests {
             .await
             .expect_err("a service the worker does not serve");
         assert_eq!(unknown.code(), Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn a_media_items_tokens_are_cached_by_the_item() {
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                supports_vision: Some(true),
+                realistic: true,
+                engine: engine::EngineParams {
+                    timing: engine::TimingModel::linear(),
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            65_261,
+        );
+        let info = service
+            .get_model_info(Request::new(vllm::GetModelInfoRequest {}))
+            .await
+            .expect("model info")
+            .into_inner();
+        assert!(info.supports_vision, "the start flag's answer");
+        let ids: Vec<u32> = (100..116).chain([9; 32]).chain(200..219).collect();
+        let mut events = service
+            .subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest::default()))
+            .await
+            .expect("subscribed")
+            .into_inner();
+        let batch = |hashes: &[&str], spans: &[(u32, u32)], slot, pixels: bool| {
+            let span = |&(offset, length)| vllm::PlaceholderRange { offset, length };
+            vllm::MultimodalInputs {
+                im_token_id: slot,
+                mm_hashes: hashes.iter().map(ToString::to_string).collect(),
+                mm_placeholders: spans.iter().map(span).collect(),
+                pixel_values: pixels.then(vllm::TensorData::default),
+                ..Default::default()
+            }
+        };
+        let image = [(16, 32)];
+        let mut cached = Vec::new();
+        for (id, at, token, batches) in [
+            (
+                "vw-media-a1",
+                16,
+                9,
+                vec![batch(&["a"], &image, None, true)],
+            ),
+            (
+                "vw-media-a2",
+                16,
+                9,
+                vec![batch(&["a"], &image, None, true)],
+            ),
+            ("vw-media-b", 16, 9, vec![batch(&["b"], &image, None, true)]),
+            (
+                "vw-media-b2",
+                16,
+                9,
+                vec![batch(&["b", "c"], &[(16, 32), (16, 32)], None, true)],
+            ),
+            (
+                "vw-media-m7",
+                16,
+                7,
+                vec![batch(&["b"], &image, Some(9), true)],
+            ),
+            (
+                "vw-media-m8",
+                16,
+                8,
+                vec![batch(&["b"], &image, Some(9), true)],
+            ),
+            (
+                "vw-media-o-p",
+                16,
+                7,
+                vec![
+                    batch(&["b"], &image, Some(9), true),
+                    batch(&["p"], &[(16, 1)], Some(7), true),
+                ],
+            ),
+            (
+                "vw-media-o-q",
+                16,
+                7,
+                vec![
+                    batch(&["b"], &image, Some(9), true),
+                    batch(&["q"], &[(16, 1)], Some(7), true),
+                ],
+            ),
+            (
+                "vw-media-b-c",
+                16,
+                9,
+                vec![
+                    batch(&["b"], &[(16, 16)], None, true),
+                    batch(&["c"], &image, Some(9), true),
+                ],
+            ),
+            (
+                "vw-media-a-x",
+                16,
+                9,
+                vec![
+                    batch(&["a"], &image, None, true),
+                    batch(&["x"], &[], None, false),
+                ],
+            ),
+            (
+                "vw-media-d-a1",
+                16,
+                9,
+                vec![batch(&["a"], &[], None, false)],
+            ),
+            (
+                "vw-media-d-a2",
+                16,
+                9,
+                vec![batch(&["a"], &[], None, false)],
+            ),
+            (
+                "vw-media-d-b1",
+                16,
+                9,
+                vec![batch(&["b"], &image, None, false)],
+            ),
+            (
+                "vw-media-d-b2",
+                16,
+                9,
+                vec![batch(&["b"], &[], None, false)],
+            ),
+            (
+                "vw-media-d-a3",
+                0,
+                99,
+                vec![batch(&["a"], &[], None, false)],
+            ),
+        ] {
+            let mut ids = ids.clone();
+            ids[at] = token;
+            let mut req = request(id, &ids, false);
+            let mut batches = batches.into_iter();
+            req.mm_inputs = batches.next();
+            req.extra_mm_inputs = batches.collect();
+            read_frames(&service, req).await;
+            cached.push(
+                engine::records_since(0, usize::MAX)
+                    .into_iter()
+                    .find(|record| record.request_id == id)
+                    .map(|record| record.cached_tokens),
+            );
+        }
+        let expected = [0, 64, 16, 64, 16, 16, 16, 16, 32, 64, 0, 64, 0, 64, 0].map(Some);
+        assert_eq!(cached, expected);
+        let stored = loop {
+            let batch = events.next().await.expect("an item").expect("a batch");
+            let stored = batch.events.into_iter().find_map(|event| match event.data {
+                Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
+                _ => None,
+            });
+            if let Some(stored) = stored {
+                break stored;
+            }
+        };
+        assert_eq!(stored.blocks[1].token_ids, [9; 16]);
+    }
+
+    #[test]
+    fn a_media_reference_keys_on_its_modality_and_its_url() {
+        let asked_with = |modality: common::Modality, url: &str| {
+            let mut req = request("r", &[1, 2, 3], false);
+            req.media_refs = Some(vllm::MediaRefs {
+                items: vec![vllm::MediaRef {
+                    modality: modality as i32,
+                    url: url.to_string(),
+                    ..Default::default()
+                }],
+            });
+            asked(&req)
+        };
+        let image = asked_with(common::Modality::Image, "http://a/1");
+        assert_eq!(image, asked_with(common::Modality::Image, "http://a/1"));
+        assert_ne!(image, asked_with(common::Modality::Image, "http://a/2"));
+        assert_ne!(image, asked_with(common::Modality::Video, "http://a/1"));
+        assert!(!image.to_string().contains("http://"), "{image}");
+    }
+
+    #[test]
+    fn a_hinted_reference_hashes_apart_and_a_plain_one_as_before() {
+        let reference = |hints: smg_grpc_client::MediaItemHints| {
+            let mut item = vllm::MediaRef {
+                modality: common::Modality::Image as i32,
+                url: "http://a/1".to_string(),
+                ..Default::default()
+            };
+            item.set_item_hints(hints);
+            item
+        };
+        let plain = reference(smg_grpc_client::MediaItemHints::default());
+        let capped = |cap| {
+            reference(smg_grpc_client::MediaItemHints {
+                max_long_side_pixel: Some(cap),
+                fps: None,
+                detail: None,
+            })
+        };
+        let detailed = |detail: &str| {
+            reference(smg_grpc_client::MediaItemHints {
+                max_long_side_pixel: None,
+                fps: None,
+                detail: Some(detail.to_string()),
+            })
+        };
+        assert_ne!(reference_hash(&plain), reference_hash(&capped(504)));
+        assert_ne!(reference_hash(&capped(504)), reference_hash(&capped(1008)));
+        assert_ne!(reference_hash(&plain), reference_hash(&detailed("low")));
+        assert_ne!(
+            reference_hash(&detailed("low")),
+            reference_hash(&detailed("high"))
+        );
+        let mut legacy: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in plain
+            .modality
+            .to_le_bytes()
+            .iter()
+            .chain(plain.url.as_bytes())
+        {
+            legacy ^= u64::from(*byte);
+            legacy = legacy.wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(reference_hash(&plain), format!("mock-{legacy:016x}"));
+    }
+
+    #[test]
+    fn a_hinted_reference_keys_apart_from_the_plain_copy() {
+        let asked_with = |hints: smg_grpc_client::MediaItemHints| {
+            let mut item = vllm::MediaRef {
+                modality: common::Modality::Video as i32,
+                url: "http://a/1".to_string(),
+                ..Default::default()
+            };
+            item.set_item_hints(hints);
+            let mut req = request("r", &[1, 2, 3], false);
+            req.media_refs = Some(vllm::MediaRefs { items: vec![item] });
+            asked(&req)
+        };
+        let plain = asked_with(smg_grpc_client::MediaItemHints::default());
+        let capped = asked_with(smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: Some(504),
+            fps: None,
+            detail: None,
+        });
+        let sampled = asked_with(smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: None,
+            fps: Some(2.0),
+            detail: None,
+        });
+        let low_detail = asked_with(smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: None,
+            fps: None,
+            detail: Some("low".to_string()),
+        });
+        let high_detail = asked_with(smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: None,
+            fps: None,
+            detail: Some("high".to_string()),
+        });
+        assert_ne!(plain, capped);
+        assert_ne!(plain, sampled);
+        assert_ne!(capped, sampled);
+        assert_ne!(plain, low_detail);
+        assert_ne!(low_detail, high_detail);
+        assert_ne!(capped, low_detail);
+        let legacy = media_id(
+            "",
+            format!("{}\nhttp://a/1", common::Modality::Video as i32).as_bytes(),
+        );
+        assert_eq!(
+            plain["media_ids"][0],
+            Value::String(legacy),
+            "a plain reference folds as before hints existed"
+        );
+    }
+
+    #[test]
+    fn a_first_token_grammar_and_template_kwargs_key_apart() {
+        let first_token = |mut req: vllm::GenerateRequest| {
+            if let Some(params) = req.sampling_params.as_mut() {
+                params.grammar_from_first_token = true;
+            }
+            req
+        };
+        let mut plain = request("r", &[1, 2, 3], false);
+        if let Some(params) = plain.sampling_params.as_mut() {
+            params.constraint = Some(vllm::sampling_params::Constraint::Regex("a+".into()));
+        }
+        assert_ne!(
+            asked(&first_token(plain.clone())),
+            asked(&plain),
+            "a first-token grammar keys apart"
+        );
+        let free = request("r", &[1, 2, 3], false);
+        assert_eq!(asked(&first_token(free.clone())), asked(&free));
+        let kwargs = |text: &str| {
+            let mut req = plain.clone();
+            req.chat_template_kwargs_json = Some(text.to_string());
+            asked(&req)
+        };
+        let enabled = kwargs(r#"{"thinking_mode":"enabled"}"#);
+        assert_ne!(enabled, asked(&plain), "template kwargs key apart");
+        assert_eq!(enabled, kwargs(r#"{ "thinking_mode": "enabled" }"#));
+        assert_ne!(enabled, kwargs(r#"{"thinking_mode":"disabled"}"#));
+        assert_ne!(kwargs(""), asked(&plain));
+        let neither = asked(&plain);
+        for name in [
+            "grammar_from_first_token",
+            "chat_template_kwargs",
+            "chat_template_kwargs_json",
+        ] {
+            assert!(neither.get(name).is_none(), "{name}: {neither}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_encode_worker_takes_its_media_at_the_cost_per_item() {
+        use std::time::Duration;
+
+        use common::Modality::{Image, Video};
+        use futures::FutureExt;
+
+        use crate::grpc::encode_wait;
+
+        let encode = |items: &[(common::Modality, &str)]| {
+            let mut req = request("vw-encode-cost", &[1, 2, 3], false);
+            req.media_refs = Some(vllm::MediaRefs {
+                items: items
+                    .iter()
+                    .map(|(modality, url)| vllm::MediaRef {
+                        modality: *modality as i32,
+                        url: (*url).to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            });
+            req.ec_transfer_params_json = Some("{}".to_string());
+            req
+        };
+        let worker = |encode_ms_per_item, port| {
+            MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Encode),
+                    grpc_wire: SchedulerWire::Vllm,
+                    encode_ms_per_item,
+                    ..Config::default()
+                },
+                port,
+            )
+        };
+        let media = [(Image, "https://x/a.png"), (Video, "https://x/v.mp4")];
+        let (free, _stop) = worker(0, 65_415);
+        VllmEngine::generate(&free, Request::new(encode(&media)))
+            .now_or_never()
+            .expect("no cost per item: out at the first poll")
+            .expect("the encoder's completion");
+        let mut batch = request("vw-encode-batch", &[1, 2], false);
+        batch.mm_inputs = Some(vllm::MultimodalInputs {
+            mm_hashes: vec!["h-a".to_string(), "h-b".to_string()],
+            modality: Video as i32,
+            ..Default::default()
+        });
+        batch.ec_transfer_params_json = Some("{}".to_string());
+        read_frames(&free, batch).await;
+        let status = free.ops.status();
+        assert_eq!(status["encodes"], 2);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 1, "video": 3, "audio": 0})
+        );
+
+        let (priced, _stop) = worker(20, 65_416);
+        let call = VllmEngine::generate(&priced, Request::new(encode(&media)));
+        tokio::pin!(call);
+        assert!(
+            call.as_mut().now_or_never().is_none(),
+            "the completion waits for its media"
+        );
+        let status = priced.ops.status();
+        assert_eq!(status["encodes"], 1);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 1, "video": 1, "audio": 0})
+        );
+        assert_eq!(
+            encode_wait(20, 2),
+            Duration::from_millis(40),
+            "the wait: 20 ms for each of the two counted"
+        );
+        tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .expect("the priced completion comes")
+            .expect("the encoder's completion");
     }
 }

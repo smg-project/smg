@@ -1,6 +1,4 @@
-//! Benchmark: MiniMax-M3 image and video preprocessing.
-//!
-//! Run:  cargo bench -p llm-multimodal --bench minimax_m3_preprocess
+//! Run: `cargo bench -p llm-multimodal --bench minimax_m3_preprocess`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -24,7 +22,6 @@ fn config() -> PreProcessorConfig {
     PreProcessorConfig::from_json(r#"{"do_resize": true, "do_normalize": true}"#).unwrap()
 }
 
-/// How much of an image batch is spent deep-copying the decoded frames.
 fn bench_clone_overhead(c: &mut Criterion) {
     let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config()).unwrap();
 
@@ -45,8 +42,6 @@ fn bench_clone_overhead(c: &mut Criterion) {
             &images,
             |b, imgs| {
                 b.iter(|| {
-                    // What the gateway paid before it handed the processor
-                    // borrowed frames: one deep copy of every decoded image.
                     let copies: Vec<DynamicImage> =
                         imgs.iter().map(|image| (*image).clone()).collect();
                     processor
@@ -59,7 +54,6 @@ fn bench_clone_overhead(c: &mut Criterion) {
     group.finish();
 }
 
-/// Several video clips in one request: one at a time versus all at once.
 fn bench_video_clips(c: &mut Criterion) {
     let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config()).unwrap();
     let clip = VideoClipOptions::sampled_at(2.0);
@@ -99,9 +93,6 @@ criterion_group!(
 );
 criterion_main!(benches);
 
-/// Encoded-image fetching, lazy decode, resize, normalization and patchification.
-/// Both arms use the same large checkpoint budget; the old connector and processor
-/// remain available so the baseline is executable alongside the source policy.
 fn bench_source_resize(c: &mut Criterion) {
     use std::{hint::black_box, sync::Arc, time::Duration};
 
@@ -126,12 +117,12 @@ fn bench_source_resize(c: &mut Criterion) {
     for (w, h, cap, count, expected_grids) in [
         (224, 224, 2016, 1, [[16, 16], [16, 16]]),
         (1000, 500, 1008, 1, [[36, 72], [36, 72]]),
-        (1920, 1080, 1008, 1, [[40, 72], [40, 72]]),
-        (3840, 2160, 2016, 1, [[80, 144], [80, 144]]),
-        (1000, 50, 1008, 1, [[8, 160], [8, 160]]),
-        (2000, 100, 1008, 1, [[8, 162], [4, 72]]),
-        (1920, 1080, 1008, 4, [[40, 72], [40, 72]]),
-        (3840, 2160, 2016, 4, [[80, 144], [80, 144]]),
+        (1920, 1080, 1008, 1, [[40, 72], [42, 72]]),
+        (3840, 2160, 2016, 1, [[80, 144], [82, 144]]),
+        (1000, 50, 1008, 1, [[4, 72], [4, 72]]),
+        (2000, 100, 1008, 1, [[4, 72], [4, 72]]),
+        (1920, 1080, 1008, 4, [[40, 72], [42, 72]]),
+        (3840, 2160, 2016, 4, [[80, 144], [82, 144]]),
     ] {
         let mut encoded = std::io::Cursor::new(Vec::new());
         make_test_image(w, h)
@@ -191,8 +182,8 @@ fn bench_source_resize(c: &mut Criterion) {
                     futures::future::join_all(jobs).await
                 })
             };
-            // Pin token counts as well as timing: thin images deliberately differ
-            // because the mutually exclusive source branches replace two stages.
+            // The two thin rows end on the same grid on both arms: the raise puts their long side
+            // past the cap, and scaling back under it gives the size the processor rounds to.
             let [grid_h, grid_w] = expected_grids[usize::from(source_policy)];
             for out in run() {
                 assert_eq!(out.feature_token_counts, vec![grid_h * grid_w / 4]);
@@ -210,7 +201,6 @@ fn bench_source_resize(c: &mut Criterion) {
     group.finish();
 }
 
-/// Install the TLS provider before building the benchmark's media client.
 #[expect(
     clippy::disallowed_methods,
     reason = "benchmark client factory installs the TLS provider first"

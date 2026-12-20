@@ -8,12 +8,10 @@ const THINK: &str = "<|via|>notes<|body|>";
 const REPLY: &str = "<|via|>reply<|body|>";
 const HEADER: &str = "<|via|>tool<|body|>";
 
-/// A neutral table with addressed calls and distinct thought, answer and argument states.
 fn table(next_key_closes: bool) -> Format {
     table_stopping_at(next_key_closes, &["<|done|>", "<eos>"])
 }
 
-/// [`table`] with `stops` the tokens the engine stops on.
 fn table_stopping_at(next_key_closes: bool, stops: &[&str]) -> Format {
     let thought_closes = [
         "<|stop|><|head|>assistant",
@@ -58,7 +56,6 @@ fn lit(text: &str) -> Atom {
     Atom::Lit(text.into())
 }
 
-/// An addressed call with raw tagged parameters.
 fn shape(next_key_closes: bool) -> CallShape {
     let run = |class: Class, min: u16, greedy: bool, slot: Slot| Atom::Run {
         class,
@@ -327,7 +324,6 @@ fn an_answer_format_is_the_answers_body() {
         )))["elements"][1]["elements"][1]
             .clone()
     };
-    // A JSON answer is the schema's JSON alone.
     assert_eq!(
         body(OutputAnswer::Json(&schema)),
         json!({"type": "json_schema", "json_schema": schema})
@@ -432,6 +428,38 @@ fn auto_calls_include_one_undeclared_name_grammar() {
     assert_eq!(
         calls[tools.len()]["elements"][0]["elements"][1]["type"],
         "grammar"
+    );
+}
+
+/// A declared name of 100,000 characters spells its grammar of other names on a thread of
+/// 256 KiB: writing the rules and dropping the trie take the same stack for a name of any length.
+#[test]
+fn a_long_name_spells_its_other_names_on_a_small_stack() {
+    const LENGTH: usize = 100_000;
+    let name = "a".repeat(LENGTH);
+    let text = std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || other_names(&[name.as_str()], ">"))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(text.lines().count(), LENGTH + 3);
+}
+
+#[test]
+fn names_out_of_order_spell_the_rules_of_their_sorted_trie() {
+    assert_eq!(
+        other_names(&["ab", "a-c", "a", "ab"], ">"),
+        [
+            "root ::= n0",
+            r#"t ::= [^\f\n\r\t\v\u0020\u00a0<]* ">""#,
+            r#"n0 ::= [^\f\n\r\t\v\u0020\u00a0<a] t | "a" n1"#,
+            r#"n1 ::= [^\f\n\r\t\v\u0020\u00a0<\U0000002db] t | "-" n2 | "b" n4"#,
+            r#"n2 ::= [^\f\n\r\t\v\u0020\u00a0<c] t | "c" n3 | ">""#,
+            r"n3 ::= [^\f\n\r\t\v\u0020\u00a0<] t",
+            r"n4 ::= [^\f\n\r\t\v\u0020\u00a0<] t",
+        ]
+        .join("\n")
     );
 }
 
@@ -560,6 +588,59 @@ fn a_json_value_takes_its_keys_in_the_schemas_order() {
 }
 
 #[test]
+fn a_repeated_required_name_is_compared_once_a_parameter() {
+    let spelling = spelling();
+    let schema = |required: Vec<&str>| {
+        json!({"type": "object", "properties": {
+            "a": {"type": "integer"}, "b": {"type": "integer"}, "c": {"type": "integer"}
+        }, "required": required})
+    };
+    let (once, repeated) = (schema(vec!["a"]), schema(vec!["a"; 64]));
+    let comparisons = || REQUIRED_COMPARED.with(|compared| compared.replace(0));
+
+    comparisons();
+    let parameters = spelling.parameters(&repeated, Syntax::Closed);
+    assert_eq!(comparisons(), 3, "one comparison a declared parameter");
+    let required: Vec<(&str, bool)> = parameters
+        .declared
+        .iter()
+        .map(|parameter| (parameter.key.as_str(), parameter.required))
+        .collect();
+    assert_eq!(required, [("a", true), ("b", false), ("c", false)]);
+
+    let strict = |parameters: &Value| -> Tool {
+        serde_json::from_value(json!({"type": "function", "function": {
+            "name": "f", "strict": true, "parameters": parameters
+        }}))
+        .unwrap()
+    };
+    let unenforced = |tool: Tool| {
+        let tools = [tool];
+        spelling.unenforced(&output(
+            OutputPosition::Start,
+            &tools,
+            OutputChoice::Auto,
+            None,
+        ))
+    };
+    comparisons();
+    assert_eq!(unenforced(strict(&repeated)), None);
+    assert_eq!(comparisons(), 3, "one comparison a declared parameter");
+
+    let grammar = |parameters: &Value| {
+        let tools = [tool("f", parameters.clone())];
+        json_of(spelling.grammar(&output(
+            OutputPosition::Start,
+            &tools,
+            OutputChoice::Required,
+            None,
+        )))
+    };
+    assert_eq!(grammar(&repeated), grammar(&once));
+    assert_eq!(spelling.arguments(&repeated), spelling.arguments(&once));
+}
+
+#[test]
 fn free_keys_and_closed_values_where_the_next_key_closes_none() {
     let closed_table = table(false).output_spelling().unwrap();
     let arguments = closed_table.arguments(&json!({})).to_json();
@@ -603,7 +684,6 @@ fn the_length_is_the_written_tags_without_building_it() {
         ),
     ];
     for next_key_closes in [true, false] {
-        // The table as it is, and bounding the answer's whitespace: the bound's key is counted.
         for bound in [None, Some(12)] {
             let mut table = table(next_key_closes);
             if let Some(run) = bound {
@@ -780,8 +860,6 @@ fn a_strict_tool_whose_schema_the_calls_hold_loosely_is_told() {
     assert!(unenforced(&loose, OutputPosition::InThought, OutputChoice::Required).is_some());
 }
 
-/// What a request asks of [`Format::turn_grammar`]: `tools` declared and callable under `choice`,
-/// with `answer`, the prompt ending at `prompt`.
 fn turn<'a>(
     tools: &'a [Tool],
     choice: OutputChoice,
@@ -809,14 +887,12 @@ fn the_turns_grammar_is_the_spellings_where_the_prompt_leaves_the_model() {
     };
     let auto = format.turn_grammar(&turn(&tools, OutputChoice::Auto, None, &start));
     assert_eq!(json_of(auto.unwrap()), built(OutputChoice::Auto, None));
-    // A forced call writes no answer: it leaves the answer's format out, Lark's included.
     let lark = OutputAnswer::Ebnf("start: \"y\"");
     let forced = format.turn_grammar(&turn(&tools, OutputChoice::Required, Some(lark), &start));
     assert_eq!(
         json_of(forced.unwrap()),
         built(OutputChoice::Required, None)
     );
-    // An answer in Lark's syntax is refused; one in xgrammar's is held.
     let why = format
         .turn_grammar(&turn(&[], OutputChoice::Auto, Some(lark), &start))
         .unwrap_err();
@@ -824,19 +900,14 @@ fn the_turns_grammar_is_the_spellings_where_the_prompt_leaves_the_model() {
     let xgrammar = OutputAnswer::Ebnf("root ::= \"y\"");
     let held = format.turn_grammar(&turn(&[], OutputChoice::Auto, Some(xgrammar), &start));
     assert!(held.unwrap().is_some());
-    // Inside an answer a forced call starts no grammar, and the table's tags decide.
     let answering = format!("user{OPENER}{REPLY}The answer");
     let inside = format.turn_grammar(&turn(&tools, OutputChoice::Required, None, &answering));
     assert_eq!(inside, Ok(None));
-    // A table whose calls spell no turn has no grammar for one.
     let unaddressed = crate::formats::qwen3(CallSyntax::Json);
     let none = unaddressed.turn_grammar(&turn(&tools, OutputChoice::Auto, None, &start));
     assert_eq!(none, Ok(None));
 }
 
-/// What the turn's grammar cannot hold refuses the request only where that grammar is built:
-/// where none starts, or one would be over its limits, the table's tags decide and the request's
-/// own grammar goes to the engine as it came.
 #[test]
 fn the_turns_grammar_refuses_only_what_it_would_hold() {
     let format = table(true);
@@ -864,12 +935,76 @@ fn the_turns_grammar_refuses_only_what_it_would_hold() {
             ..turn(tools, OutputChoice::Auto, answer, prompt)
         })
     };
-    // Where the grammar starts, each is refused.
     assert!(at(&[], Some(lark), &start).is_err());
     assert!(at(&weather, Some(regex), &start).is_err());
-    // Past text no field holds, no grammar starts.
     assert_eq!(at(&[], Some(lark), &elsewhere), Ok(None));
     assert_eq!(at(&weather, Some(regex), &elsewhere), Ok(None));
-    // A strict tool the calls would hold loosely, over the parameter limit: no grammar is built.
     assert_eq!(at(&crowded, None, &start), Ok(None));
+}
+
+fn chained(parameters: usize, entries: usize) -> Tool {
+    let defs: Map<String, Value> = (0..entries)
+        .map(|k| {
+            let entry = if k + 1 < entries {
+                json!({"$ref": format!("#/$defs/d{}", k + 1)})
+            } else {
+                json!({"type": "integer"})
+            };
+            (format!("d{k}"), entry)
+        })
+        .collect();
+    let properties: Map<String, Value> = (0..parameters)
+        .map(|p| {
+            let member = json!({"$ref": "#/$defs/d0"});
+            (
+                format!("p{p}"),
+                json!({"type": "object", "properties": {"x": member}}),
+            )
+        })
+        .collect();
+    let required: Vec<&String> = properties.keys().collect();
+    tool(
+        "chained",
+        json!({"type": "object", "properties": properties, "required": required, "$defs": defs}),
+    )
+}
+
+#[test]
+fn a_long_chain_of_definitions_is_measured_and_built_in_one_walk() {
+    // Each definition is found by its name, so a chain costs its length, not its square; twice the
+    // chain must read about twice the names.
+    let names_read = |entries: usize| {
+        let tools = [chained(1, entries)];
+        let asked = output(OutputPosition::Start, &tools, OutputChoice::Required, None);
+        let before = build::names_read();
+        for next_key_closes in [true, false] {
+            let spelling = table(next_key_closes).output_spelling().unwrap();
+            let text = spelling.grammar(&asked).unwrap().payload_text();
+            assert_eq!(spelling.payload_len(&asked), Some(text.len()));
+            assert!(text.contains(&format!("d{}", entries - 1)));
+        }
+        build::names_read() - before
+    };
+    let (half, whole) = (names_read(15_000), names_read(30_000));
+    assert!(
+        whole < 3 * half,
+        "names read: {half} for 15,000 definitions, {whole} for 30,000"
+    );
+}
+
+#[test]
+fn values_past_the_size_bound_are_not_measured() {
+    // Each value is past a tenth of the bound, so at most ten are measured before the turn's
+    // measure stops.
+    let format = table(true);
+    let tools = [chained(1000, 20_000)];
+    let start = format!("user{OPENER}");
+    let forced = turn(&tools, OutputChoice::Required, None, &start);
+    let before = build::values_measured();
+    assert_eq!(format.turn_grammar(&forced), Ok(None));
+    let measured = build::values_measured() - before;
+    assert!(
+        measured <= 10,
+        "values measured: {measured}, of 1,000 values"
+    );
 }

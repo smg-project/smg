@@ -1,11 +1,5 @@
-//! An operator-triggered heap profile of this gateway process.
-//!
-//! `POST /heap_profile` asks the gateway's jemalloc for a `prof.dump` into
-//! the directory `--jemalloc-prof-dir` names and answers the file's path. It
-//! needs a binary built with the `jemalloc-profiling` feature, run with
-//! profiling on (`_RJEM_MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:19`);
-//! the file reads with `jeprof`. Any other build keeps the route and answers
-//! 501, so a client learns why rather than meeting a 404.
+//! Operator-triggered jemalloc heap profile; needs the `jemalloc-profiling` feature and `prof:true`
+//! at start, other builds answer 501.
 
 use std::path::{Path, PathBuf};
 
@@ -76,7 +70,8 @@ impl IntoResponse for HeapProfile {
     }
 }
 
-/// Write a heap profile into `dir` and count the attempt.
+/// Write a heap profile into `dir`, blocking the thread, and count each attempt that reaches
+/// jemalloc.
 pub fn dump(dir: Option<&Path>) -> HeapProfile {
     if !BUILT {
         return HeapProfile::NotBuilt;
@@ -94,15 +89,13 @@ pub fn dump(dir: Option<&Path>) -> HeapProfile {
     outcome
 }
 
-/// [`dump`] off the async runtime: jemalloc writes the whole profile before
-/// it returns.
+/// Runs off the async runtime: jemalloc writes the whole profile before it returns.
 pub async fn dump_blocking(dir: Option<String>) -> HeapProfile {
     tokio::task::spawn_blocking(move || dump(dir.as_deref().map(Path::new)))
         .await
         .unwrap_or_else(|join| HeapProfile::Failed(format!("dump task: {join}")))
 }
 
-/// The dump counter at zero, with its help text, on a build that can dump.
 /// Call once the recorder is installed.
 pub fn init_series() {
     if !BUILT {
@@ -133,9 +126,6 @@ mod jemalloc {
 
     use super::HeapProfile;
 
-    /// `prof.dump` and `prof.active` have no safe wrapper in
-    /// tikv-jemalloc-ctl: the raw mallctl writes the path as a `*const c_char`
-    /// and reads a `bool`, the types jemalloc documents for these keys.
     #[expect(
         unsafe_code,
         reason = "mallctl keys without a safe wrapper: the string behind the written pointer outlives the call and the read is bool-sized"
@@ -149,8 +139,7 @@ mod jemalloc {
         if let Err(error) = std::fs::create_dir_all(dir) {
             return HeapProfile::Failed(format!("{}: {error}", dir.display()));
         }
-        // The UTC second, the pid and a per-process sequence number: two dumps
-        // in the same second are two files.
+        // The per-process sequence number makes two dumps in the same second two files.
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let path = dir.join(format!(
             "smg-heap-{}-{}-{}.heap",
@@ -187,52 +176,5 @@ mod jemalloc {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::middleware::test_support::text_of;
-
-    /// Each refusal names its remedy: the feature, the flag, the conf.
-    #[tokio::test]
-    async fn every_refusal_names_its_remedy() {
-        for (outcome, status, remedy) in [
-            (
-                HeapProfile::NotBuilt,
-                StatusCode::NOT_IMPLEMENTED,
-                "--features jemalloc-profiling",
-            ),
-            (
-                HeapProfile::NoDirectory,
-                StatusCode::NOT_FOUND,
-                "--jemalloc-prof-dir",
-            ),
-            (HeapProfile::Inactive, StatusCode::CONFLICT, "prof:true"),
-            (
-                HeapProfile::Failed("disk full".to_string()),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "disk full",
-            ),
-        ] {
-            let response = outcome.into_response();
-            assert_eq!(response.status(), status);
-            let text = text_of(response).await;
-            assert!(text.contains(remedy), "{status}: {text}");
-        }
-    }
-
-    #[cfg(not(feature = "jemalloc-profiling"))]
-    #[tokio::test]
-    async fn a_build_without_the_feature_answers_501_whatever_the_flag() {
-        assert_eq!(dump(Some(Path::new("/tmp"))), HeapProfile::NotBuilt);
-        assert_eq!(dump(None), HeapProfile::NotBuilt);
-        let response = dump_blocking(Some("/tmp".to_string()))
-            .await
-            .into_response();
-        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-    }
-
-    #[cfg(feature = "jemalloc-profiling")]
-    #[test]
-    fn a_profiling_build_without_the_flag_answers_404() {
-        assert_eq!(dump(None), HeapProfile::NoDirectory);
-    }
-}
+#[path = "../../tests/unit/observability/heap_profile/tests.rs"]
+mod tests;

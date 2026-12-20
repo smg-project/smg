@@ -1,0 +1,75 @@
+shows: Under a consistent-hash scorer each of eight keys sent in a burst of four lands whole on one worker, as the ring places by the key alone.
+
+workers:
+  # Three passes of 100 ms a request: the four of a burst overlap.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: c
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  - send:
+      as: key-0
+      count: 4
+      at_once: true
+      headers: { x-conv: key-0 }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: key-1
+      count: 4
+      at_once: true
+      headers: { x-conv: key-1 }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: key-2
+      count: 4
+      at_once: true
+      headers: { x-conv: key-2 }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: key-3
+      count: 4
+      at_once: true
+      headers: { x-conv: key-3 }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: key-4
+      count: 4
+      at_once: true
+      headers: { x-conv: key-4 }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: key-5
+      count: 4
+      at_once: true
+      headers: { x-conv: key-5 }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: key-6
+      count: 4
+      at_once: true
+      headers: { x-conv: key-6 }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: key-7
+      count: 4
+      at_once: true
+      headers: { x-conv: key-7 }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Each key hashes to one worker, however many of its requests are in flight.
+  - answers: { of: key-0, status: 200, one_worker: true }
+  - answers: { of: key-1, status: 200, one_worker: true }
+  - answers: { of: key-2, status: 200, one_worker: true }
+  - answers: { of: key-3, status: 200, one_worker: true }
+  - answers: { of: key-4, status: 200, one_worker: true }
+  - answers: { of: key-5, status: 200, one_worker: true }
+  - answers: { of: key-6, status: 200, one_worker: true }
+  - answers: { of: key-7, status: 200, one_worker: true }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: ring }
+      is: 32

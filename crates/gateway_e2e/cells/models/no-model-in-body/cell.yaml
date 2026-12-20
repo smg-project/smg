@@ -1,0 +1,21 @@
+shows: A chat whose body names no model is refused with 400 missing_required_parameter, and reaches no worker of the two models served.
+
+workers:
+  - name: plain
+  - name: code
+    args: [--model, code-model]
+
+script:
+  - send:
+      as: no-model
+      count: 2
+      body: { max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # A chat's `model` is a required field of its body: the gateway refuses
+  # the body when it reads it, before any binding or worker is asked.
+  - answers:
+      of: no-model
+      status: 400
+      code: missing_required_parameter
+  - received: { plain: 0, code: 0 }

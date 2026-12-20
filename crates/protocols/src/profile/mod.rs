@@ -21,13 +21,13 @@ mod openai;
 mod zai;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock, RwLock},
 };
 
 use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
-    common::{invalid, Tool},
+    common::{invalid, Tool, ToolChoice},
     ext::retain_if,
 };
 
@@ -35,9 +35,9 @@ use crate::{
 /// into the request's model id before the response side reads it, so the
 /// served name has to select the profile its vendor-named alias does, or a
 /// request that entered under the vendor name loses the profile half-way; and
-/// a profile's reading of a version from the model name (DeepSeek V4 against
-/// V4.1) goes through the same record ([`served_under`]), so a request under
-/// an opaque alias of a versioned model is read as that model.
+/// a profile's reading of a version from the model name (Kimi K3, the Z.ai
+/// GLM-5.3 series) goes through the same record ([`served_under`]), so a
+/// request under an opaque alias of a versioned model is read as that model.
 enum Registered {
     /// A configured alias: the served model id it resolves to, that model's
     /// profile, recorded so a request under the alias finds it in one step,
@@ -146,6 +146,27 @@ impl ProviderProfile {
     /// unambiguous. Other profiles keep the parser gated on declared tools.
     pub fn parses_tool_calls_without_tools(self) -> bool {
         matches!(self, ProviderProfile::Minimax)
+    }
+
+    /// The tools this contract's prompt lists for a request that declares
+    /// `declared` under `choice`, where the contract fixes them: DeepSeek's
+    /// API lists only the tools the choice lets the model call (see
+    /// `deepseek.rs`). `None` where the prompt lists what the gateway renders
+    /// by default, and for a request that declares no tool. Only the prompt
+    /// follows it: the output constraint and the response reader read the
+    /// request's own tools.
+    pub fn prompt_tools(self, declared: &[Tool], choice: Option<&ToolChoice>) -> Option<Vec<Tool>> {
+        if declared.is_empty() {
+            return None;
+        }
+        match self {
+            ProviderProfile::DeepSeek => deepseek::prompt_tools(declared, choice?),
+            ProviderProfile::Kimi
+            | ProviderProfile::Minimax
+            | ProviderProfile::Zai
+            | ProviderProfile::OpenAi
+            | ProviderProfile::Generic => None,
+        }
     }
 
     /// Select the profile for a model id.
@@ -439,6 +460,9 @@ impl ProviderProfile {
     /// backend or a chat template. Runs from `Normalizable::normalize`, so it
     /// covers every request that enters through `ValidatedJson`; the HTTP
     /// router's streamed pass-through forwards the raw body and skips it.
+    /// `normalize` calls it after migrating the deprecated `functions` and
+    /// `function_call`, so a rule reads the tools and the tool choice from
+    /// `tools` and `tool_choice` alone; a direct caller migrates first.
     /// Only message-level extension structs
     /// are covered; see the module docs. Dropped extensions are logged once
     /// per request. The profile then applies its contract defaults to fields
@@ -491,13 +515,13 @@ impl ProviderProfile {
     }
 
     /// Shape a chat request for an upstream server that renders the prompt
-    /// itself, the way the HTTP routers forward it: a field the gateway's own
-    /// renderer and the vendor's API read differently goes out as the vendor
-    /// reads it. DeepSeek V4.1's `medium` effort is the one such field (the
-    /// checkpoint template's level for the gateway's renderer, the vendor's
-    /// alias of `high` for an upstream; the table lives with the profile);
-    /// every other profile forwards the request [`Self::normalize_chat`]
-    /// produced as it is.
+    /// itself, the way the HTTP routers forward it: a field the vendor's API
+    /// reads through an alias goes out as the level it reads. DeepSeek's effort
+    /// names `minimal`, `medium`, `xhigh` and `ultra` are such fields (sent as
+    /// `low`, `high`, `high` and `max`, the levels every upstream knows; the
+    /// table lives with the profile), held to that reading here whatever path
+    /// the body took; every other profile forwards the request
+    /// [`Self::normalize_chat`] produced as it is.
     pub fn normalize_chat_for_upstream(self, req: &mut ChatCompletionRequest) {
         match self {
             ProviderProfile::DeepSeek => deepseek::alias_effort_for_upstream(req),
@@ -510,42 +534,77 @@ impl ProviderProfile {
     }
 
     /// The call id of a tool result the assistant turn right before it did
-    /// not issue, under the contracts that refuse such a history (OpenAI's
-    /// and DeepSeek's); `None` otherwise. The rule a history the gateway
-    /// assembles (the Responses conversions build one from input items and
-    /// stored turns) is held to: every tool result answers a call of the
-    /// assistant turn right before it, so a result with no call before it at
-    /// all, whether it opens the history or follows another role, answers
-    /// nothing and is refused as the public API refuses it, not sent to the
-    /// engine as a turn the model never asked for. The gateway's history
-    /// loader keeps a stored turn with its calls and drops a stored result
-    /// whose call did not survive the reload (a chain cut at a depth cap, at
-    /// an expired or deleted record or at another tenant's; a conversation
-    /// window), so a result with no call before it is the client's. The chat
-    /// endpoint's own history gets the full pairing rule, unanswered calls
-    /// included, through [`Self::validate_chat`].
+    /// not issue, or already answered, under the contracts that refuse such a
+    /// history (OpenAI's and DeepSeek's); `None` otherwise. The rule a history
+    /// the gateway assembles (the Responses conversions build one from input
+    /// items and stored turns) is held to: every tool result answers a call of
+    /// the assistant turn right before it at most once, so a result with no
+    /// call before it at all, whether it opens the history or follows another
+    /// role, answers nothing and is refused as the public API refuses it, not
+    /// sent to the engine as a turn the model never asked for. The gateway's
+    /// history loader keeps a stored turn with its calls and drops a stored
+    /// result whose call did not survive the reload (a chain cut at a depth
+    /// cap, at an expired or deleted record or at another tenant's; a
+    /// conversation window), so a result with no call before it is the
+    /// client's. A stored chain that already holds a duplicate result (from
+    /// before this check or from a non-contract profile) is not rewritten on
+    /// reload and is refused here as well. The chat endpoint's own history
+    /// gets the full pairing rule, unanswered calls included, through
+    /// [`Self::validate_chat`].
     pub fn unanswerable_tool_result(self, messages: &[ChatMessage]) -> Option<&str> {
         if !matches!(self, ProviderProfile::OpenAi | ProviderProfile::DeepSeek) {
             return None;
         }
-        // The call ids of the assistant turn right before the current
-        // message: empty when it issued none or another role spoke since.
-        let mut issued: Vec<&str> = Vec::new();
+        // Unanswered call ids of the assistant turn right before the current
+        // message, for a turn of up to `SCANNED_CALL_IDS` calls: empty when
+        // it issued none, when another role spoke since, or when `index`
+        // holds them.
+        let mut pending: Vec<&str> = Vec::new();
+        // The unanswered ids as a set instead, for a turn of more than
+        // `SCANNED_CALL_IDS` calls: each of its results costs one probe, not
+        // a search of the list, so a turn of many calls is read in
+        // proportion to its size.
+        let mut index: Option<HashSet<&str>> = None;
         for message in messages {
             match message {
                 ChatMessage::Assistant { tool_calls, .. } => {
-                    issued = tool_calls
-                        .iter()
-                        .flatten()
-                        .map(|call| call.id.as_str())
-                        .collect();
-                }
-                ChatMessage::Tool { tool_call_id, .. } => {
-                    if !issued.contains(&tool_call_id.as_str()) {
-                        return Some(tool_call_id.as_str());
+                    pending.clear();
+                    let calls = tool_calls.as_deref().unwrap_or_default();
+                    if calls.len() > SCANNED_CALL_IDS {
+                        #[cfg(test)]
+                        count_call_ids_read(calls.len());
+                        index = Some(calls.iter().map(|call| call.id.as_str()).collect());
+                    } else {
+                        index = None;
+                        pending.extend(calls.iter().map(|call| call.id.as_str()));
                     }
                 }
-                _ => issued.clear(),
+                ChatMessage::Tool { tool_call_id, .. } => {
+                    let id = tool_call_id.as_str();
+                    let answered = match &mut index {
+                        Some(index) => {
+                            #[cfg(test)]
+                            count_call_ids_read(1);
+                            index.remove(id)
+                        }
+                        None => {
+                            let before = pending.len();
+                            pending.retain(|known| {
+                                #[cfg(test)]
+                                count_call_ids_read(1);
+                                *known != id
+                            });
+                            pending.len() != before
+                        }
+                    };
+                    if !answered {
+                        return Some(id);
+                    }
+                }
+                _ => {
+                    pending.clear();
+                    index = None;
+                }
             }
         }
         None
@@ -578,6 +637,30 @@ impl ProviderProfile {
             ProviderProfile::Generic => reject_root(req),
         }
     }
+}
+
+/// The count of call ids of one assistant turn up to which a tool result
+/// searches their list; a turn of more calls answers its results from a set.
+const SCANNED_CALL_IDS: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    /// The call ids this thread read to find the calls of tool results: the
+    /// work a unit test counts, with the harness running each test on a
+    /// thread of its own.
+    static CALL_IDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `ids` call ids read on this thread.
+#[cfg(test)]
+fn count_call_ids_read(ids: usize) {
+    CALL_IDS_READ.with(|count| count.set(count.get() + ids as u64));
+}
+
+/// The call ids this thread read to find the calls of tool results so far.
+#[cfg(test)]
+fn call_ids_read() -> u64 {
+    CALL_IDS_READ.with(std::cell::Cell::get)
 }
 
 /// Case-insensitive ASCII prefix test that does not allocate.
@@ -934,12 +1017,13 @@ mod tests {
     fn the_first_byte_reading_agrees_with_every_test_on_every_segment() {
         // Every name the rule knows, a few versions of each, and the same
         // names under another first letter, which must select nothing.
-        const NAMES: [&str; 24] = [
+        const NAMES: [&str; 25] = [
             "deepseek-flash",
             "deepseek-v4-flash",
             "deepseek-v4-pro",
             "deepseek-v4.1-flash",
             "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1214",
             "kimi",
             "moonshot",
             "minimax",
@@ -1125,6 +1209,7 @@ mod tests {
         let thinking_on = [
             serde_json::json!({}),
             serde_json::json!({"thinking": {"type": "enabled"}}),
+            serde_json::json!({"thinking": {"type": "adaptive"}}),
             serde_json::json!({"chat_template_kwargs": {"thinking": true}}),
             serde_json::json!({"reasoning_effort": "high"}),
         ];
@@ -1144,17 +1229,6 @@ mod tests {
                 }
             }
         }
-        // The adaptive thinking type is still no DeepSeek V4 setting.
-        let mut req = request(
-            "deepseek-v4.1-flash",
-            named,
-            serde_json::json!({"thinking": {"type": "adaptive"}}),
-        );
-        ProviderProfile::DeepSeek.normalize_chat(&mut req);
-        assert_eq!(
-            code(ProviderProfile::DeepSeek, &req).as_deref(),
-            Some("thinking_type_not_supported")
-        );
     }
 
     /// A tool result no call of the assistant turn right before it issued is
@@ -1283,5 +1357,196 @@ mod tests {
             ProviderProfile::Generic.unanswerable_tool_result(&orphan.messages),
             None
         );
+    }
+
+    /// A history whose assistant turn issued more calls than a search of
+    /// their list is worth answers its tool results from a set: each id is
+    /// read once to index it and each result probes once, two reads a call
+    /// at any size, where the search read the list once a result. A turn of
+    /// up to 128 calls keeps the search (128 results in order read 8,256
+    /// ids). Both name a result the turn did not issue and pass the others.
+    #[test]
+    fn a_turn_of_many_tool_calls_finds_each_result_in_two_reads_a_call() {
+        let history = |calls: usize, stray: Option<&str>| -> ChatCompletionRequest {
+            let ids: Vec<String> = (0..calls).map(|index| format!("call_{index:05}")).collect();
+            let issued: Vec<serde_json::Value> = ids
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id, "type": "function",
+                        "function": {"name": "add_integers", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            let mut messages = vec![
+                serde_json::json!({"role": "user", "content": "Add them."}),
+                serde_json::json!({"role": "assistant", "content": null, "tool_calls": issued}),
+            ];
+            messages.extend(ids.iter().map(String::as_str).chain(stray).map(
+                |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "42"}),
+            ));
+            serde_json::from_value(
+                serde_json::json!({"model": "local-model", "messages": messages}),
+            )
+            .expect("a chat request")
+        };
+        let profile = ProviderProfile::OpenAi;
+        let reads = [128usize, 129, 1_000, 8_000].map(|calls| {
+            let stray = history(calls, Some("call_stray"));
+            assert_eq!(
+                profile.unanswerable_tool_result(&stray.messages),
+                Some("call_stray"),
+                "{calls} calls and a result none of them issued"
+            );
+            let answered = history(calls, None);
+            let before = call_ids_read();
+            assert_eq!(
+                profile.unanswerable_tool_result(&answered.messages),
+                None,
+                "{calls} calls, each answered"
+            );
+            call_ids_read() - before
+        });
+        assert_eq!(reads, [8_256, 258, 2_000, 16_000]);
+    }
+
+    /// The set of a long turn ends with its turn, as the list does: a result
+    /// behind another role, or behind a later assistant turn that issued
+    /// other calls, is not answered from the set of the turn before.
+    #[test]
+    fn the_calls_of_a_long_turn_end_with_the_turn() {
+        let history = |between: serde_json::Value| -> ChatCompletionRequest {
+            let issued: Vec<serde_json::Value> = (0..129)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("call_{index:05}"), "type": "function",
+                        "function": {"name": "add_integers", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({"model": "local-model", "messages": [
+                {"role": "user", "content": "Add them."},
+                {"role": "assistant", "content": null, "tool_calls": issued},
+                between,
+                {"role": "tool", "tool_call_id": "call_00000", "content": "42"}
+            ]}))
+            .expect("a chat request")
+        };
+        let profile = ProviderProfile::OpenAi;
+        let user_between = history(serde_json::json!({"role": "user", "content": "Never mind."}));
+        assert_eq!(
+            profile.unanswerable_tool_result(&user_between.messages),
+            Some("call_00000"),
+            "another role spoke since the turn of 129 calls"
+        );
+        let short_turn_between = history(serde_json::json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{
+                "id": "call_other", "type": "function",
+                "function": {"name": "add_integers", "arguments": "{}"}
+            }]
+        }));
+        assert_eq!(
+            profile.unanswerable_tool_result(&short_turn_between.messages),
+            Some("call_00000"),
+            "a later turn of one call issued another id"
+        );
+    }
+
+    #[test]
+    fn duplicate_tool_results_for_an_answered_call_id_are_refused() {
+        let history = |calls: &[&str], results: &[&str]| -> ChatCompletionRequest {
+            let tool_calls: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id, "type": "function",
+                        "function": {"name": "add_integers", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            let mut messages = vec![
+                serde_json::json!({"role": "user", "content": "Run tools."}),
+                serde_json::json!({"role": "assistant", "content": null, "tool_calls": tool_calls}),
+            ];
+            messages.extend(results.iter().map(
+                |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "ok"}),
+            ));
+            serde_json::from_value(
+                serde_json::json!({"model": "local-model", "messages": messages}),
+            )
+            .expect("a chat request")
+        };
+
+        let duplicate_with_unanswered = history(&["call_a", "call_b"], &["call_a", "call_a"]);
+        let duplicate_single = history(&["call_a"], &["call_a", "call_a"]);
+        let duplicate_issued_id = history(&["call_a", "call_a"], &["call_a", "call_a"]);
+        let in_order = history(&["call_a", "call_b"], &["call_a", "call_b"]);
+        let out_of_order = history(&["call_a", "call_b"], &["call_b", "call_a"]);
+        let partial = history(&["call_a", "call_b"], &["call_b"]);
+
+        let long_ids: Vec<String> = (0..=SCANNED_CALL_IDS)
+            .map(|index| format!("call_{index:05}"))
+            .collect();
+        let long_refs: Vec<&str> = long_ids.iter().map(String::as_str).collect();
+        let long_duplicate = history(&long_refs, &["call_00000", "call_00000"]);
+        let long_reverse_refs: Vec<&str> = long_refs.iter().copied().rev().collect();
+        let long_out_of_order = history(&long_refs, &long_reverse_refs);
+
+        for profile in [ProviderProfile::OpenAi, ProviderProfile::DeepSeek] {
+            assert_eq!(
+                profile.unanswerable_tool_result(&duplicate_with_unanswered.messages),
+                Some("call_a"),
+                "{profile:?}: duplicate result with another call unanswered"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&duplicate_single.messages),
+                Some("call_a"),
+                "{profile:?}: duplicate result for a single call"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&duplicate_issued_id.messages),
+                Some("call_a"),
+                "{profile:?}: duplicate result when assistant repeated a call id"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&long_duplicate.messages),
+                Some("call_00000"),
+                "{profile:?}: duplicate result above SCANNED_CALL_IDS"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&in_order.messages),
+                None,
+                "{profile:?}: normal pairing"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&out_of_order.messages),
+                None,
+                "{profile:?}: out-of-order pairing"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&partial.messages),
+                None,
+                "{profile:?}: partial result"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&long_out_of_order.messages),
+                None,
+                "{profile:?}: out-of-order pairing above SCANNED_CALL_IDS"
+            );
+        }
+
+        for profile in [
+            ProviderProfile::Kimi,
+            ProviderProfile::Minimax,
+            ProviderProfile::Zai,
+            ProviderProfile::Generic,
+        ] {
+            assert_eq!(
+                profile.unanswerable_tool_result(&duplicate_with_unanswered.messages),
+                None,
+                "{profile:?} leaves tool-result pairing to the engine"
+            );
+        }
     }
 }

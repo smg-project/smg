@@ -1,14 +1,5 @@
-//! Templates compiled into symphony tables.
-//!
-//! - Every public template of `fixtures/compiled/` either compiles or is refused with the
-//!   constructs `corpus.tsv` pins, and every template of `fixtures/hf/` that is read, with those
-//!   `to_symphony.tsv` pins (`TO_SYMPHONY_WRITE=1` rewrites them). A refusal lists every construct
-//!   no table reads, with its code.
-//! - A call's value reads as transformers' `_sub_parse`, `_coerce` and `_coerce_tool_calls` read
-//!   it, over every row `fixtures/compiled/values.jsonl` records with transformers' own functions.
-//! - Templates written for these tests on abstract tags compile into tables that read random
-//!   outputs as the template's reader in this crate does, at every chunking, keeping symphony's
-//!   contract.
+//! Templates compiled into symphony tables, checked against pinned fixtures, transformers' value
+//! reading, and random outputs read as the template's reader does.
 
 #![expect(
     clippy::unwrap_used,
@@ -35,7 +26,6 @@ use symphony::{
     Declared, EngineFinish, ValueRead,
 };
 
-/// One line for a pinned list: the table's summary, or every refusal.
 fn outcome(id: &str, result: Option<&Result<Compiled, Refusals>>) -> String {
     match result {
         None => format!("{id}\tnot read\n"),
@@ -77,6 +67,32 @@ fn the_fixture_templates_compile_or_are_refused_as_pinned() {
 }
 
 #[test]
+fn a_compiled_table_keeps_the_tags_of_a_thought_the_request_does_not_separate() {
+    // Every field has an open, so the table starts in a framing state as a registry table does; the
+    // thought stays in the content with its tags.
+    let row = rows(&fixtures_dir())
+        .into_iter()
+        .find(|row| row.id == "hf-tests/qwen3_template");
+    let Some(Some(Ok(table))) = row.as_ref().map(compiled) else {
+        panic!("the template compiles");
+    };
+    let kept = table.format.without_reasoning();
+    let events = run(
+        &kept,
+        &Declared::default(),
+        "",
+        "<think>Hm.</think>",
+        &[],
+        &EngineFinish::Stop,
+    );
+    let said = Said::of(&events);
+    assert_eq!(
+        (said.content.as_str(), said.reasoning.concat().as_str()),
+        ("<think>Hm.</think>", "")
+    );
+}
+
+#[test]
 fn a_refusal_is_displayed_as_the_first_and_lists_every_construct() {
     let template = read_response_template(&json!({
         "start_anchor_pattern": "<a>\\s*",
@@ -106,8 +122,6 @@ fn a_refusal_is_displayed_as_the_first_and_lists_every_construct() {
     );
 }
 
-/// A template for each construct of a field, a delimiter or a call that no table reads, refused
-/// with its code.
 #[test]
 fn each_construct_no_table_reads_is_refused_by_name() {
     let call = |field: Value| json!({"start_anchor": "<a>", "fields": {"tool_calls": field}});
@@ -137,7 +151,9 @@ fn each_construct_no_table_reads_is_refused_by_name() {
         ),
         (
             Construct::RepeatedTextField,
-            text(json!({"content": {"open": "<c>", "close": "</c>", "repeats": true, "join": ""}})),
+            text(json!({
+                "content": {"open": "<c>", "close": "</c>", "repeats": true, "join": "\n"}
+            })),
         ),
         (
             Construct::Default,
@@ -253,7 +269,7 @@ fn each_construct_no_table_reads_is_refused_by_name() {
             Construct::JsonEnvelope,
             call(json!({
                 "open": "<c>", "close": "</c>", "repeats": true, "content": "json",
-                "transform": {"function": "{content}"},
+                "content_args": {"allow_non_json": true}, "transform": {"function": "{content}"},
             })),
         ),
         (
@@ -272,7 +288,6 @@ fn each_construct_no_table_reads_is_refused_by_name() {
             })),
         ),
         (
-            // A tag pattern this crate's reader does not run (a lookbehind).
             Construct::TagPattern,
             call(json!({
                 "open_pattern": "<c>(?P<name>\\w+)>", "close": "</c>", "repeats": true,
@@ -282,7 +297,6 @@ fn each_construct_no_table_reads_is_refused_by_name() {
             })),
         ),
         (
-            // A value with nothing after it to end it.
             Construct::TagPattern,
             call(json!({
                 "open_pattern": "<c>(?P<name>\\w+)>", "close": "</c>", "repeats": true,
@@ -292,7 +306,6 @@ fn each_construct_no_table_reads_is_refused_by_name() {
             })),
         ),
         (
-            // A greedy value of any character, which only the call's end decides.
             Construct::TagPattern,
             call(json!({
                 "open_pattern": "<c>(?P<name>\\w+)>", "close": "</c>", "repeats": true,
@@ -302,7 +315,6 @@ fn each_construct_no_table_reads_is_refused_by_name() {
             })),
         ),
         (
-            // No literal to find a parameter by.
             Construct::TagPattern,
             call(json!({
                 "open_pattern": "<c>(?P<name>\\w+)>", "close": "</c>", "repeats": true,
@@ -312,8 +324,6 @@ fn each_construct_no_table_reads_is_refused_by_name() {
             })),
         ),
         (
-            // A value that ends where the next tag begins, in a call with text before its
-            // closing marker.
             Construct::EndBeforeTrailer,
             call(json!({
                 "open": "<c>", "close_pattern": "</f>\\s*</c>", "repeats": true,
@@ -387,8 +397,6 @@ fn each_construct_no_table_reads_is_refused_by_name() {
     }
 }
 
-/// A value parser as the fixture writes it (`value_parser` of `content_args`), as a table's shape
-/// holds it.
 fn value_parser(spec: &Value) -> ValueParser {
     if spec.is_null() {
         return ValueParser::Raw;
@@ -426,13 +434,10 @@ fn value_parser(spec: &Value) -> ValueParser {
     }
 }
 
-/// What the reader writes, read back as JSON.
 fn json_of(written: &str) -> Value {
     serde_json::from_str(written).unwrap_or_else(|e| panic!("{written:?} is no JSON: {e}"))
 }
 
-/// The value transformers recorded, or, where it raised, the text: the reader writes the text
-/// where transformers raises.
 fn recorded(row: &Value) -> Value {
     match row.get("output") {
         Some(output) => untag(output),
@@ -440,10 +445,6 @@ fn recorded(row: &Value) -> Value {
     }
 }
 
-/// A tagged value reads as `_sub_parse` and then `_coerce` with `_schema_types` read it, a string
-/// member of JSON arguments is cast the same way when it closes, and held until then only when a
-/// cast could change it; over every schema and text `fixtures/compiled/values.jsonl` records,
-/// recorded with transformers' own functions.
 #[test]
 fn values_are_typed_as_transformers_types_them() {
     let dir = compiled_dir();
@@ -494,10 +495,8 @@ fn values_are_typed_as_transformers_types_them() {
                     let schema = declared
                         .parameter(name, key)
                         .map(|(root, property)| Schema { root, property });
-                    // A tagged value whose text reads as this JSON is typed as the argument is.
                     let read = TRANSFORMERS.read(&ValueParser::json(), &value.to_string(), schema);
                     assert_eq!(json_of(&read), expected[key], "{call} {key} as a value");
-                    // A string member of JSON arguments is cast when it closes.
                     if value.is_string() {
                         let member = TRANSFORMERS
                             .member(&value.to_string(), schema)
@@ -509,7 +508,6 @@ fn values_are_typed_as_transformers_types_them() {
             other => panic!("no kind {other}"),
         }
     }
-    // A member waits until it is whole only where a cast could change it.
     for (key, cast) in &casts {
         let schema = Schema {
             root,
@@ -533,11 +531,8 @@ fn values_are_typed_as_transformers_types_them() {
     );
 }
 
-/// Templates written for these tests on abstract tags, each with the pieces its outputs are made
-/// of: the constructs a compiled table reads, one or two at a time.
 fn synthetic() -> Vec<(&'static str, Value, Vec<&'static str>)> {
     let filler = ["hi", " ", "\n", "x<", "<e", "turn", "é", "\u{a0}", "\u{1c}"];
-    // The markers three times over, so that most outputs open a field.
     let with = |pieces: &[&'static str]| -> Vec<&'static str> {
         pieces
             .iter()
@@ -549,7 +544,6 @@ fn synthetic() -> Vec<(&'static str, Value, Vec<&'static str>)> {
     };
     vec![
         (
-            // Nothing outside the fields is kept; a close of two markers; a close list.
             "framing",
             json!({
                 "start_anchor": "<turn>",
@@ -561,8 +555,6 @@ fn synthetic() -> Vec<(&'static str, Value, Vec<&'static str>)> {
             with(&["<t>", "<e><turn>", "<e>", "<c>", "<turn>"]),
         ),
         (
-            // Content outside the thought, trimmed; whitespace the delimiters take; a close of
-            // the content that is no stop, dropped; two anchors.
             "slack",
             json!({
                 "start_anchor": ["<turn>", "<turn2>"],
@@ -574,8 +566,6 @@ fn synthetic() -> Vec<(&'static str, Value, Vec<&'static str>)> {
             with(&["<t>", "</t>", "<end>", "<turn>", "  ", "\n\n"]),
         ),
         (
-            // A field the message has no place for; content kept as written; an anchor pattern
-            // of three literals.
             "kept",
             json!({
                 "start_anchor_pattern": "<a>(?:<b>|<c>)?",
@@ -588,8 +578,6 @@ fn synthetic() -> Vec<(&'static str, Value, Vec<&'static str>)> {
             with(&["<n>", "</n>", "<c>", "</c>", "<a>", "<b>"]),
         ),
         (
-            // The text outside the thought is a field the message has no place for, closed by the
-            // marker that opens the thought: the open wins.
             "outside-field",
             json!({
                 "start_anchor": "<s>",
@@ -603,8 +591,6 @@ fn synthetic() -> Vec<(&'static str, Value, Vec<&'static str>)> {
     ]
 }
 
-/// What the template's reader closes in each field, every value joined: a thought's and the
-/// content's text as a stream gives them, which joins a field written twice.
 fn read_joined(template: &ResponseTemplate, output: &str) -> Option<(String, String)> {
     let mut parser = ResponseParser::new(template, "", &[]).ok()?;
     let mut events = parser.feed(output).ok()?;
@@ -622,9 +608,6 @@ fn read_joined(template: &ResponseTemplate, output: &str) -> Option<(String, Str
     Some((reasoning, content))
 }
 
-/// Templates on abstract tags compile into tables that read random outputs made of their own
-/// literals as the template's reader in this crate does, every field written more than once
-/// joined, whole and at every chunking, keeping the contract.
 #[test]
 fn compiled_tables_read_random_outputs_as_the_template_reader_does() {
     for (name, spec, pieces) in synthetic() {
@@ -664,13 +647,8 @@ fn compiled_tables_read_random_outputs_as_the_template_reader_does() {
     }
 }
 
-/// A message as the template's reader and a compiled table both give it: the thought and the
-/// content, every value of a field joined, and each call's name and arguments.
 type Read = (String, String, Vec<(String, Value)>);
 
-/// What the template's reader gives for `output` with `tools`, every value of a text field joined
-/// (a stream joins a field written twice), each call's name and arguments as its region closes
-/// them; `None` where it raises.
 fn read_message(template: &ResponseTemplate, output: &str, tools: &[Value]) -> Option<Read> {
     let mut parser = ResponseParser::new(template, "", tools).ok()?;
     let mut events = parser.feed(output).ok()?;
@@ -693,9 +671,6 @@ fn read_message(template: &ResponseTemplate, output: &str, tools: &[Value]) -> O
     Some((reasoning, content, calls))
 }
 
-/// What a client assembles from a table's events. With `cut`, a call the stream cut is closed:
-/// its arguments' object closed, as the template's reader closes the region at the end of the
-/// text. Without it, every call's arguments must be whole.
 fn said_message(said: &Said, cut: bool) -> Read {
     let calls = said
         .calls
@@ -720,8 +695,6 @@ fn said_message(said: &Said, cut: bool) -> Read {
     (said.reasoning.concat(), said.content.clone(), calls)
 }
 
-/// The tools the outputs of the call templates call: `f` on abstract tags, and the weather tool
-/// of the public templates' sessions.
 fn call_tools() -> Vec<Value> {
     let tools = json!([
         {"type": "function", "function": {"name": "f", "parameters": {
@@ -741,9 +714,6 @@ fn call_tools() -> Vec<Value> {
     tools.as_array().cloned().unwrap()
 }
 
-/// Templates whose calls compile, each with the texts of its stop tokens and the pieces its
-/// outputs are made of: two written for these tests on abstract tags, and the public templates
-/// of `fixtures/compiled/` whose calls are tagged parameters.
 fn call_templates() -> Vec<(String, Value, Vec<String>, Vec<&'static str>)> {
     let filler = ["hi", " ", "\n", "x<", "é", "\u{a0}"];
     let with = |pieces: &[&'static str]| -> Vec<&'static str> {
@@ -758,9 +728,6 @@ fn call_templates() -> Vec<(String, Value, Vec<String>, Vec<&'static str>)> {
         json!({"type": "function", "function": {"name": "{name}", "arguments": "{content}"}});
     let mut templates = vec![
         (
-            // Nothing outside the fields is kept. A call's name ends its header; a value ends at
-            // its close or where the next parameter begins, and reads as JSON where it is JSON; a
-            // call closes at its marker or at the stream's stop.
             "abstract/calls-ahead".to_owned(),
             json!({
                 "start_anchor": "<turn>",
@@ -805,9 +772,6 @@ fn call_templates() -> Vec<(String, Value, Vec<String>, Vec<&'static str>)> {
             ]),
         ),
         (
-            // Content outside the call, trimmed, its close dropped. The template writes the
-            // call's name; a value is the text as written; text before the call's closing
-            // marker is its trailer.
             "abstract/calls-text".to_owned(),
             json!({
                 "start_anchor": "<turn>",
@@ -970,11 +934,6 @@ fn call_templates() -> Vec<(String, Value, Vec<String>, Vec<&'static str>)> {
     templates
 }
 
-/// Templates whose calls compile read random outputs made of their own literals as the template's
-/// reader in this crate does, every field written more than once joined, whole and at every
-/// chunking, keeping the contract: a stream that stops closes every call, as the end of the text
-/// closes the reader's region, and one cut for length leaves a call cut, which reads the same once
-/// closed.
 #[test]
 fn compiled_calls_read_random_outputs_as_the_template_reader_does() {
     let tools = call_tools();
@@ -1012,4 +971,135 @@ fn compiled_calls_read_random_outputs_as_the_template_reader_does() {
         }
     }
     assert!(read > 3000, "{read} outputs read");
+}
+
+#[test]
+fn joined_content_and_calls_that_name_themselves_compile_and_read_a_turn() {
+    const OPEN: &str = "u<end>\n<turn><t>";
+    const CLOSED: &str = "u<end>\n<turn><t></t>";
+    const PARIS: &str = r#"<c>{"name": "get_weather", "arguments": {"city": "Paris"}}</c>"#;
+    const ROME: &str = r#"<c>{"name": "get_weather", "arguments": {"city": "Rome"}}</c>"#;
+    const BARE: &str = r#"<c>{"name": "get_time"}</c>"#;
+    const COMPACT: &str = r#"<c>{"name":"get_weather","arguments":{"city":"Paris"}}</c>"#;
+    const OTHER_KEYS: &str = r#"<c>{"tool_name": "get_time", "parameters": {"city": "Rome"}, "name": "get_weather", "arguments": {"city": "Paris"}}</c>"#;
+    const KEYS_FIRST: &str = r#"<c>{"name": "get_weather", "arguments": {"city": "Paris"}, "tool_name": "get_time", "parameters": {"city": "Rome"}}</c>"#;
+    // A key written twice: the first is read.
+    const NAME_TWICE: &str =
+        r#"<c>{"name": "get_weather", "name": "get_time", "arguments": {"city": "Paris"}}</c>"#;
+    let template = load_response_template(&json!({
+        "start_anchor": "<turn>",
+        "fields": {
+            "reasoning_content": {
+                "open": "<t>", "close": "</t>", "content_args": {"strip": false},
+            },
+            "tool_calls": {
+                "open": "<c>", "close": "</c>", "repeats": true, "content": "json",
+                "transform": {"type": "function", "function": "{content}"},
+            },
+            "content": {
+                "close": ["<end>", "<stop>"], "repeats": true, "join": "",
+                "content_args": {"strip": false},
+            },
+        },
+    }))
+    .unwrap();
+    let format = compile(&template, &["<stop>"])
+        .unwrap_or_else(|why| panic!("{why}"))
+        .format;
+    let paris = ("get_weather", r#"{"city": "Paris"}"#);
+    let rome = ("get_weather", r#"{"city": "Rome"}"#);
+    let compact = ("get_weather", r#"{"city":"Paris"}"#);
+    let rows = [
+        (
+            OPEN,
+            "I think.</t>The answer.".to_owned(),
+            "I think.",
+            "The answer.",
+            vec![],
+        ),
+        (OPEN, format!("t</t>{PARIS}"), "t", "", vec![paris]),
+        (OPEN, format!("t</t>{COMPACT}"), "t", "", vec![compact]),
+        (OPEN, format!("t</t>{OTHER_KEYS}"), "t", "", vec![paris]),
+        (OPEN, format!("t</t>{KEYS_FIRST}"), "t", "", vec![paris]),
+        (OPEN, format!("t</t>{NAME_TWICE}"), "t", "", vec![paris]),
+        (
+            OPEN,
+            format!("t</t>{PARIS}{ROME}"),
+            "t",
+            "",
+            vec![paris, rome],
+        ),
+        (
+            OPEN,
+            format!("t</t>{BARE}"),
+            "t",
+            "",
+            vec![("get_time", "{}")],
+        ),
+        (CLOSED, "The answer.".to_owned(), "", "The answer.", vec![]),
+        (
+            OPEN,
+            "</t>The answer.".to_owned(),
+            "",
+            "The answer.",
+            vec![],
+        ),
+        (
+            OPEN,
+            format!("t</t>{PARIS}After."),
+            "t",
+            "After.",
+            vec![paris],
+        ),
+        (
+            OPEN,
+            format!("t</t>Before.{PARIS}"),
+            "t",
+            "Before.",
+            vec![paris],
+        ),
+        (
+            "",
+            "t</t>The answer.".to_owned(),
+            "",
+            "t</t>The answer.",
+            vec![],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (prompt, output, thought, content, calls) in &rows {
+        for cut in 0..output.len() {
+            let cuts = if cut == 0 { vec![] } else { vec![cut] };
+            let events = run(
+                &format,
+                &Declared::default(),
+                prompt,
+                output,
+                &cuts,
+                &EngineFinish::Stop,
+            );
+            check_contract(output, output, &events);
+            let said = Said::of(&events);
+            let read: Vec<(&str, &str)> = said
+                .calls
+                .iter()
+                .map(|(index, _, name)| {
+                    let arguments = said
+                        .arguments
+                        .iter()
+                        .find(|(at, _)| at == index)
+                        .map_or("", |(_, json)| json.as_str());
+                    (name.as_str(), arguments)
+                })
+                .collect();
+            if said.reasoning.concat() != *thought || said.content != *content || read != *calls {
+                wrong.push(format!(
+                    "{output:?} cut at {cut}: {:?}, {:?}, {read:?}",
+                    said.reasoning, said.content
+                ));
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

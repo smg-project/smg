@@ -49,7 +49,8 @@ setup_cuda_env() {
     # ``ci_install_sglang.sh``. On the prebuilt image the toolkit is already
     # baked in, so this only resolves and exports the env.
     CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
-    if [ ! -x "${CUDA_HOME}/bin/nvcc" ] && [ ! -x "/usr/local/cuda-13.0/bin/nvcc" ]; then
+    CUDA13_DEFAULT_DIR="${TOKENSPEED_CUDA13_DIR:-/usr/local/cuda-13.0}"
+    if [ ! -x "${CUDA_HOME}/bin/nvcc" ] && [ ! -x "${CUDA13_DEFAULT_DIR}/bin/nvcc" ]; then
         echo "Installing CUDA toolkit (nvcc not found)..."
         $RETRY 3 10 curl -fsSL -o /tmp/cuda-keyring.deb \
             https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
@@ -61,7 +62,7 @@ setup_cuda_env() {
         # ci_install_trtllm.sh) so the system headers -- which the kernel build
         # compiles against -- are a complete, self-consistent 13.0.88 set matching
         # the system nvcc.
-        $RETRY 3 10 $SUDO apt-get install -y cuda-toolkit-13-0
+        $RETRY 3 10 $SUDO apt-get install -y --no-install-recommends cuda-toolkit-13-0
     fi
     # Point CUDA_HOME at the versioned toolkit dir directly (mirrors
     # ci_install_trtllm.sh). The job env sets CUDA_HOME=/usr/local/cuda, but on this
@@ -69,8 +70,8 @@ setup_cuda_env() {
     # crt/host_runtime.h, so the kernel's host-stub compile falls through to torch's
     # mismatched bundled crt and dies with "'__cudaLaunch' was not declared". The
     # apt-installed /usr/local/cuda-13.0 is complete (ships cuda-crt-13-0).
-    if [ -x "/usr/local/cuda-13.0/bin/nvcc" ]; then
-        CUDA_HOME="/usr/local/cuda-13.0"
+    if [ -x "${CUDA13_DEFAULT_DIR}/bin/nvcc" ]; then
+        CUDA_HOME="${CUDA13_DEFAULT_DIR}"
     fi
     export CUDA_HOME
     export PATH="$CUDA_HOME/bin:$PATH"
@@ -131,14 +132,32 @@ install_tokenspeed() {
         fi
     fi
     # The exact pins, runtime and engine package in one resolver call so that
-    # neither moves the other: on the carrier's payload pip finds both
-    # installed and changes nothing; a bare runner installs them from the
-    # nightly index.
+    # neither moves the other: on a prebuilt carrier payload whose installed
+    # versions already match both pins, skip the network pip round-trip; a bare
+    # runner (or a PR bumping the pins ahead of a carrier rebuild) installs them
+    # from the nightly index.
     requirement="tokenspeed==${TOKENSPEED_VERSION}"
     engine_requirement="tokenspeed-engine==${TOKENSPEED_ENGINE_VERSION}"
-    echo "Installing ${requirement} ${engine_requirement}"
-    $RETRY 3 10 python3 -m pip install --upgrade "$requirement" "$engine_requirement" \
-        --extra-index-url https://lightseek.org/whl/nightly
+    if python3 - <<'PY'
+import os
+from importlib import metadata
+
+try:
+    matches = (
+        metadata.version("tokenspeed") == os.environ["TOKENSPEED_VERSION"]
+        and metadata.version("tokenspeed-engine") == os.environ["TOKENSPEED_ENGINE_VERSION"]
+    )
+except metadata.PackageNotFoundError:
+    matches = False
+raise SystemExit(0 if matches else 1)
+PY
+    then
+        echo "${requirement} ${engine_requirement} already installed; skipping pip install"
+    else
+        echo "Installing ${requirement} ${engine_requirement}"
+        $RETRY 3 10 python3 -m pip install --upgrade "$requirement" "$engine_requirement" \
+            --extra-index-url https://lightseek.org/whl/nightly
+    fi
     python3 - <<'PY'
 import os
 import re
@@ -164,9 +183,25 @@ PY
     # scheduler to the nightly's lower bound: the release it was built against.
     scheduler="$(python3 "${SCRIPT_DIR}/ci_tokenspeed_scheduler_pin.py")"
     if [ -n "$scheduler" ]; then
-        echo "Pinning ${scheduler} (the nightly's lower bound)"
-        $RETRY 3 10 python3 -m pip install "$scheduler" \
-            --extra-index-url https://lightseek.org/whl/nightly
+        scheduler_version="${scheduler#tokenspeed-scheduler==}"
+        if [ "$scheduler" != "$scheduler_version" ] \
+            && SCHEDULER_VERSION="$scheduler_version" python3 - <<'PY'
+import os
+from importlib import metadata
+
+try:
+    matches = metadata.version("tokenspeed-scheduler") == os.environ["SCHEDULER_VERSION"]
+except metadata.PackageNotFoundError:
+    matches = False
+raise SystemExit(0 if matches else 1)
+PY
+        then
+            echo "${scheduler} already installed; skipping pip install"
+        else
+            echo "Pinning ${scheduler} (the nightly's lower bound)"
+            $RETRY 3 10 python3 -m pip install "$scheduler" \
+                --extra-index-url https://lightseek.org/whl/nightly
+        fi
     fi
     python3 -c "from importlib import metadata; \
         print('Installed tokenspeed-scheduler==' + metadata.version('tokenspeed-scheduler'))"
@@ -253,6 +288,9 @@ print('quack version   ->', getattr(quack, '__version__', '?'))
 
 # ── Verification ──────────────────────────────────────────────────────────
 echo "=== TokenSpeed verification ==="
+# Run all verification imports in one interpreter so torch and tokenspeed are
+# loaded once instead of six times (~25s saved per job) while keeping every
+# import and shadowing check intact.
 # The engine's ranks run on its Rust control plane behind a headless
 # launcher; the Rust gRPC servicer starts them through it. The in-process
 # Python frontend (AsyncLLM) is gone from the engine, so nothing imports it
@@ -260,40 +298,43 @@ echo "=== TokenSpeed verification ==="
 # (python3 -m smg_grpc_servicer.tokenspeed) is imported whole: its
 # module-level imports are every path's, so an engine bump that removes what
 # one of them reads fails here, not twenty minutes into a lane.
-python3 -c "from tokenspeed.runtime.entrypoints.engine import launch_scheduler_headless; \
-    print('headless launcher: importable')"
-python3 -c "import smg_grpc_servicer.tokenspeed.__main__; \
-    print('worker entrypoint: importable')"
-python3 -c "from smg_grpc_servicer.tokenspeed import serve_rust; \
-    print('Rust gRPC servicer: importable')"
-python3 -c "from smg_grpc_servicer.tokenspeed.servicer import TokenSpeedSchedulerServicer; \
-    print('gRPC servicer: importable')"
-python3 -c "from smg_grpc_servicer.tokenspeed.encoder_servicer import _lazy_encode_request; \
-    print('EncodeRequest:', _lazy_encode_request())"
+python3 - <<'PY'
+import importlib.util
+import pathlib
+
+from tokenspeed.runtime.entrypoints.engine import launch_scheduler_headless  # noqa: F401
+print("headless launcher: importable", flush=True)
+
+import smg_grpc_servicer.tokenspeed.__main__  # noqa: F401
+print("worker entrypoint: importable", flush=True)
+
+from smg_grpc_servicer.tokenspeed import serve_rust  # noqa: F401
+print("Rust gRPC servicer: importable", flush=True)
+
+from smg_grpc_servicer.tokenspeed.servicer import TokenSpeedSchedulerServicer  # noqa: F401
+print("gRPC servicer: importable", flush=True)
+
+from smg_grpc_servicer.tokenspeed.encoder_servicer import _lazy_encode_request
+print("EncodeRequest:", _lazy_encode_request(), flush=True)
+
 # Prove Mooncake's native extension loads here rather than 20 minutes later
 # inside the EPD lane, where TokenSpeed reduces the dlopen failure to a
 # generic "please install mooncake". Lanes without the package skip it.
-python3 -c "
-import importlib.util
-
-if importlib.util.find_spec('mooncake') is None:
-    print('mooncake: not installed, skipping')
+if importlib.util.find_spec("mooncake") is None:
+    print("mooncake: not installed, skipping", flush=True)
 else:
-    import torch  # bundled CUDA libraries must load first
-    from mooncake.engine import TransferEngine
+    import torch  # noqa: F401  # bundled CUDA libraries must load first
+    from mooncake.engine import TransferEngine  # noqa: F401
+    print("mooncake TransferEngine: importable", flush=True)
 
-    print('mooncake TransferEngine: importable')
-"
-python3 -c "
-import pathlib
 import smg_grpc_proto
 import smg_grpc_servicer
 
 repo = pathlib.Path.cwd().resolve()
 paths = [pathlib.Path(m.__file__).resolve() for m in (smg_grpc_proto, smg_grpc_servicer)]
 shadowed = [str(p) for p in paths if repo not in p.parents]
-assert not shadowed, f'smg gRPC modules shadowed by site-packages copies: {shadowed}'
-print('smg gRPC modules resolve to repo source: OK')
-"
+assert not shadowed, f"smg gRPC modules shadowed by site-packages copies: {shadowed}"
+print("smg gRPC modules resolve to repo source: OK", flush=True)
+PY
 
 echo "TokenSpeed installation complete"

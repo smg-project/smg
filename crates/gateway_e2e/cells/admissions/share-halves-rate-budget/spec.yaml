@@ -1,0 +1,16 @@
+# A budget of eight requests a minute, enforced. This host takes half of it.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    share: 0.5
+    rate_limits:
+      - by: admission
+        requests_per_minute: 8
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

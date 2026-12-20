@@ -1,6 +1,3 @@
-//! Transcription response processing: decode plain text (no tool/reasoning
-//! parsing), post-process with the family parser, store the transcript.
-
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -9,6 +6,7 @@ use axum::response::Response;
 use crate::{
     observability::metrics::metrics_labels,
     routers::{
+        common::retry::mark_non_retryable,
         error,
         grpc::{
             common::{response_formatting::TokenCounts, stages::ProcessStage},
@@ -21,7 +19,6 @@ use crate::{
 
 const FUNCTION: &str = "TranscriptionResponseProcessingStage::process";
 
-/// Transcription response processing stage.
 pub(crate) struct TranscriptionResponseProcessingStage {
     processor: processor::ResponseProcessor,
 }
@@ -51,15 +48,13 @@ impl ProcessStage for TranscriptionResponseProcessingStage {
 
         let stop_decoder = stage_output(ctx.response.stop_decoder.as_mut(), FUNCTION)?;
 
-        // Plain-text decode via the generate processor — no tool/reasoning
-        // parsing, whole-file (transcription rejects streaming in preparation).
         let responses = self
             .processor
             .process_non_streaming_generate_response(
                 execution_result,
                 dispatch,
                 stop_decoder,
-                /* request_logprobs */ false,
+                None,
                 start_time,
                 metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
             )
@@ -72,15 +67,17 @@ impl ProcessStage for TranscriptionResponseProcessingStage {
             .map(|response| response.text.as_str())
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| {
-                error::internal_error(
+                // Never retried: the engine answered whole, so another attempt would run the engine
+                // again on the same audio for the same reading.
+                let mut response = error::internal_error(
                     "empty_transcription_response",
                     format!("{} returned no transcription text", spec.family.name()),
-                )
+                );
+                mark_non_retryable(&mut response);
+                response
             })?;
 
         let text = spec.family.parse_transcript(raw);
-        // The transcript, and the engine's counters for the settlement: the
-        // answer itself carries no usage.
         ctx.response.engine_counts = Some(TokenCounts::of_generated(&responses));
         ctx.response.final_response = Some(FinalResponse::Transcription {
             text,

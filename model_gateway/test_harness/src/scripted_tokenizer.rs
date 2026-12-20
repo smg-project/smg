@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use llm_tokenizer::{
-    chat_template::ChatTemplateParams, traits::Tokenizer, Decoder, Encoder, Encoding,
-    MockTokenizer, SpecialTokens,
+    chat_template::ChatTemplateParams,
+    traits::{MediaHandling, RendererCapabilities, Tokenizer},
+    Decoder, Encoder, Encoding, MockTokenizer, SpecialTokens,
 };
 
 /// Decode the canned worker's generated tokens starting at 100 as chosen chunks.
@@ -11,15 +12,14 @@ pub struct ScriptedTokenizer {
     chunks: Vec<String>,
     final_answer: Option<(usize, String)>,
     use_final_answer: AtomicBool,
-    /// Chunk ids that decoding with `skip_special` drops.
     special_ids: Vec<u32>,
     eos_ids: Vec<u32>,
     response_template: Option<serde_json::Value>,
-    /// Appended to the rendered prompt.
+    rendered: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
     prompt_tail: String,
-    /// The rendered prompt ends inside a `<think>` block the model closes, as the gateway reads
-    /// it from a tokenizer ([`Tokenizer::think_in_prefill`]).
     think_in_prefill: bool,
+    encodes_chunks: bool,
+    media_as_text: bool,
 }
 
 impl ScriptedTokenizer {
@@ -27,7 +27,6 @@ impl ScriptedTokenizer {
         Self::from_chunks(vec![output.to_string()])
     }
 
-    /// Keep model chunks separate so a streamed batch exercises every tool call.
     pub fn from_chunks(chunks: Vec<String>) -> Self {
         Self {
             base: MockTokenizer::new(),
@@ -37,8 +36,11 @@ impl ScriptedTokenizer {
             special_ids: Vec::new(),
             eos_ids: Vec::new(),
             response_template: None,
+            rendered: None,
             prompt_tail: String::new(),
             think_in_prefill: false,
+            encodes_chunks: false,
+            media_as_text: false,
         }
     }
 
@@ -49,36 +51,49 @@ impl ScriptedTokenizer {
         self
     }
 
-    /// Treat chunks that look like `<|...|>` as special tokens, and the
-    /// chunks equal to `eos` as EOS tokens.
     pub fn with_special_tokens(mut self, eos: &str) -> Self {
         self.special_ids = self.ids_where(|chunk| chunk.starts_with("<|") && chunk.ends_with("|>"));
         self.eos_ids = self.ids_where(|chunk| chunk == eos);
         self
     }
 
-    /// Report `template` from `response_template()`.
+    pub fn with_eos_tokens(mut self, stops: &[&str]) -> Self {
+        self.eos_ids = self.ids_where(|chunk| stops.contains(&chunk));
+        self
+    }
+
+    pub fn encoding_chunks(mut self) -> Self {
+        self.encodes_chunks = true;
+        self
+    }
+
     pub fn with_response_template(mut self, template: serde_json::Value) -> Self {
         self.response_template = Some(template);
         self
     }
 
-    /// Render prompts with the Jinja `template`, as a checkpoint's tokenizer would.
+    pub fn recording_prompts(mut self, log: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+        self.rendered = Some(log);
+        self
+    }
+
     pub fn with_chat_template(mut self, template: &str) -> anyhow::Result<Self> {
         self.base = std::mem::take(&mut self.base).with_chat_template(template)?;
         Ok(self)
     }
 
-    /// End every rendered prompt with `tail`.
     pub fn with_prompt_tail(mut self, tail: &str) -> Self {
         self.prompt_tail = tail.to_string();
         self
     }
 
-    /// Report the rendered prompt as ending inside a `<think>` block the model closes, as the
-    /// gateway reads it from a tokenizer whose template opens one.
     pub fn with_think_in_prefill(mut self) -> Self {
         self.think_in_prefill = true;
+        self
+    }
+
+    pub fn rendering_media_as_text(mut self) -> Self {
+        self.media_as_text = true;
         self
     }
 
@@ -92,6 +107,13 @@ impl ScriptedTokenizer {
 
 impl Encoder for ScriptedTokenizer {
     fn encode(&self, text: &str, add_special: bool) -> anyhow::Result<Encoding> {
+        let chunk = self
+            .chunks
+            .iter()
+            .position(|chunk| self.encodes_chunks && chunk == text);
+        if let Some(index) = chunk {
+            return Ok(Encoding::Plain(vec![100 + index as u32]));
+        }
         self.base.encode(text, add_special)
     }
 
@@ -125,6 +147,14 @@ impl Decoder for ScriptedTokenizer {
 impl Tokenizer for ScriptedTokenizer {
     fn think_in_prefill(&self) -> bool {
         self.think_in_prefill
+    }
+
+    fn renderer_capabilities(&self) -> RendererCapabilities {
+        let mut capabilities = RendererCapabilities::default();
+        if self.media_as_text {
+            capabilities.media_handling = MediaHandling::TemplateText;
+        }
+        capabilities
     }
 
     fn vocab_size(&self) -> usize {
@@ -175,7 +205,12 @@ impl Tokenizer for ScriptedTokenizer {
             self.use_final_answer
                 .store(results >= *limit, Ordering::Relaxed);
         }
-        let prompt = self.base.apply_chat_template(messages, params)?;
-        Ok(prompt + &self.prompt_tail)
+        let prompt = self.base.apply_chat_template(messages, params)? + &self.prompt_tail;
+        if let Some(log) = &self.rendered {
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(prompt.clone());
+        }
+        Ok(prompt)
     }
 }

@@ -1,9 +1,11 @@
 use std::{
-    borrow::Cow,
+    borrow::{Borrow, Cow},
     cell::OnceCell,
     collections::{HashMap, HashSet},
+    hash::Hash,
+    mem,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use anyhow::{Error, Result};
@@ -17,12 +19,13 @@ use tiktoken_rs::{
 
 use crate::{
     byte_level::{
-        cut_start, ByteLevelIncremental, ByteLevelTable, ByteLevelTableBuilder, UnknownId,
+        cut_start, ByteLevelIncremental, ByteLevelTable, ByteLevelTableBuilder, TextIndex,
+        UnknownId,
     },
     chat_template::{
         load_chat_template_from_file, python_isspace, ChatTemplateContentFormat,
-        ChatTemplateParams, ChatTemplateState, ConfigChatTemplates, PreparedTools, ThinkingKeyName,
-        ThinkingToggle,
+        ChatTemplateParams, ChatTemplateState, ConfigChatTemplates, PreparedTools, TemplateFailure,
+        ThinkingKeyName, ThinkingToggle,
     },
     encode_path::{self, EncodePath},
     encoders::{
@@ -30,19 +33,20 @@ use crate::{
         kimi_k25_tools::apply_kimi_k25_tools,
         kimi_k3_xtml::{
             apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt, KimiXtml,
-            RenderedXtml,
+            RenderedXtml, SYSTEM_REWRITES,
         },
-        marks, PromptSegment, RendererProfile, TemplateAnswers,
+        marks, mistral_v15, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
-    factory::{discover_chat_template_in_dir, processor_chat_template},
+    factory::{discover_chat_template_in_dir, processor_chat_template, Readings},
     kimi_k2_tokenizer,
     native::{Added, AddedTokens, NativeEncoder},
+    python_chat::PythonChatRenderer,
     tekken,
     traits::{
         past_emitted, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob, Encoder, Encoding,
         IncrementalDecoder, PromptEncoding, RendererCapabilities, SpecialTokens, TokenIdType,
-        Tokenizer as TokenizerTrait,
+        Tokenizer as TokenizerTrait, ToolTurn,
     },
 };
 
@@ -53,6 +57,11 @@ enum Renderer {
     /// Kimi-K3 and Kimi-K3.1 render their prompt entirely in the native XTML
     /// encoder (no Jinja chat template). See [`crate::encoders::kimi_k3_xtml`].
     KimiXtml(KimiXtml),
+    /// Mistral v15 `tekken.json` checkpoints (`config.version == "v15"`) that
+    /// ship no chat template (NemoChonk) render prompts natively with
+    /// `[MODEL_SETTINGS]`; a template shipped, given at load or set later takes
+    /// precedence. See [`crate::encoders::mistral_v15`].
+    MistralV15,
 }
 
 impl Renderer {
@@ -62,6 +71,7 @@ impl Renderer {
         match self {
             Self::Jinja | Self::KimiK25Tools => None,
             Self::KimiXtml(model) => Some(model.profile()),
+            Self::MistralV15 => Some(mistral_v15::PROFILE),
         }
     }
 }
@@ -71,6 +81,16 @@ impl Renderer {
 /// This pattern is correct for OpenAI models and most open-source tiktoken models. Models
 /// with a tokenizer-specific regex specialize the pattern inside `load_from_path`.
 const CL100K_BASE_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// The split patterns the crate ships. A test builds the file's own encoder
+/// from each, so a load that leaves that encoder unbuilt takes one of them
+/// as it is; any other pattern is compiled at such a load.
+const SHIPPED_PATTERNS: [&str; 4] = [
+    CL100K_BASE_PATTERN,
+    kimi_k2_tokenizer::KIMI_K2_PATTERN,
+    tekken::PATTERN,
+    tekken::V15_PATTERN,
+];
 
 type Rank = u32;
 
@@ -199,23 +219,153 @@ fn parse_special_tokens(config: &serde_json::Value) -> SpecialTokens {
     }
 }
 
+/// The tokens of a rank file (a tiktoken file, a `tekken.json`) in one
+/// buffer, in the file's order: a token ends at its entry of `ends` and
+/// starts where the one before it ends. A load reads them through a map
+/// that borrows its keys here, so it asks the allocator for no block a
+/// token, and keeps nothing of them.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct RankFile {
+    pub(crate) bytes: Vec<u8>,
+    ends: Vec<u32>,
+    pub(crate) ranks: Vec<Rank>,
+}
+
+impl RankFile {
+    /// A file of `tokens` tokens over `bytes` bytes at the most, sized
+    /// before it is filled.
+    pub(crate) fn with_capacity(tokens: usize, bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(bytes),
+            ends: Vec::with_capacity(tokens),
+            ranks: Vec::with_capacity(tokens),
+        }
+    }
+
+    /// Ends the token whose bytes were appended last, under `rank`.
+    pub(crate) fn end_token(&mut self, rank: Rank) -> Result<()> {
+        let end = u32::try_from(self.bytes.len())
+            .map_err(|_| Error::msg("the tokens of a rank file pass 4 GiB"))?;
+        self.ends.push(end);
+        self.ranks.push(rank);
+        Ok(())
+    }
+
+    pub(crate) fn tokens(&self) -> impl Iterator<Item = (&[u8], Rank)> {
+        let mut start = 0;
+        self.ends.iter().zip(&self.ranks).map(move |(&end, &rank)| {
+            let token = &self.bytes[start..end as usize];
+            start = end as usize;
+            (token, rank)
+        })
+    }
+
+    /// The ranks by their token: of two lines with one token the later
+    /// stands, as in a map that owns its keys.
+    fn by_token(&self) -> FxHashMap<&[u8], Rank> {
+        let mut ranks = FxHashMap::with_capacity_and_hasher(self.ranks.len(), Default::default());
+        ranks.extend(self.tokens());
+        ranks
+    }
+}
+
+/// A waiting encoder's ranks, read back from the decode table at the first
+/// need: the bytes of every id below `ids_end` are a rank's token, but for
+/// the ids of `from_special`, where the table holds a special token's text.
+#[derive(Default)]
+struct OwnRanks {
+    table: Arc<ByteLevelTable>,
+    ids_end: usize,
+    from_special: HashSet<TokenIdType>,
+}
+
+/// What a first need builds the encoder from: the ranks, the special tokens,
+/// the split pattern.
+type OwnEncoderParts = (OwnRanks, FxHashMap<String, Rank>, String);
+
+/// The file's own encoder (the `tiktoken_rs` one). A load builds it where
+/// encodes or decodes run on it: a built-in encoding, a file the direct
+/// encoder declines, a vocabulary too sparse for the decode table. Behind
+/// the direct encoder and the decode table no call asks it (the direct
+/// encoder hands no piece back, the table answers every decode) and its
+/// build is a quarter of such a load: there it waits for a first need.
+struct OwnEncoder {
+    /// A build the library refuses answers every later call as well.
+    built: OnceLock<Result<CoreBPE, String>>,
+    /// The ranks, the special tokens and the split pattern a first need
+    /// builds the encoder from.
+    parts: Mutex<OwnEncoderParts>,
+    /// The special tokens' texts, as `CoreBPE::special_tokens` gives them.
+    specials: Box<[String]>,
+}
+
+impl OwnEncoder {
+    fn built(core: CoreBPE) -> Self {
+        Self {
+            specials: core
+                .special_tokens()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            built: OnceLock::from(Ok(core)),
+            parts: Mutex::default(),
+        }
+    }
+
+    fn on_first_need(ranks: OwnRanks, specials: FxHashMap<String, Rank>, pattern: String) -> Self {
+        Self {
+            built: OnceLock::new(),
+            specials: specials.keys().cloned().collect(),
+            parts: Mutex::new((ranks, specials, pattern)),
+        }
+    }
+
+    /// The encoder, built now if it was not yet; a second caller waits for
+    /// the first one's build.
+    fn get(&self) -> Result<&CoreBPE> {
+        self.built
+            .get_or_init(|| {
+                let (ranks, specials, pattern) =
+                    mem::take(&mut *self.parts.lock().unwrap_or_else(PoisonError::into_inner));
+                let ranks = (0..)
+                    .take(ranks.ids_end)
+                    .filter(|id| !ranks.from_special.contains(id))
+                    .filter_map(|id| Some((ranks.table.token_bytes(id)?.0.to_vec(), id)))
+                    .collect();
+                CoreBPE::new(ranks, specials, &pattern).map_err(|refused| refused.to_string())
+            })
+            .as_ref()
+            .map_err(|refused| Error::msg(refused.clone()))
+    }
+
+    fn special_tokens(&self) -> HashSet<&str> {
+        self.specials.iter().map(String::as_str).collect()
+    }
+}
+
 /// Tiktoken tokenizer wrapper — supports the built-in OpenAI encodings, hub-loaded
 /// tiktoken models and `tekken.json` vocabularies (see `tekken.rs`).
 pub struct TiktokenTokenizer {
     /// Shared so a deferred chat encode can own a handle and run on another
     /// thread after the render call returned.
-    tokenizer: Arc<CoreBPE>,
+    tokenizer: Arc<OwnEncoder>,
     /// The crate's direct byte-level encoder over the file's ranks, when the
     /// file fits it (see [`NativeEncoder::from_ranks`]): every encode of
-    /// text goes through it, decode stays with `tokenizer`. `None` keeps
-    /// every encode in `tokenizer`. Shared as `tokenizer` is.
+    /// text goes through it; a decode reads `byte_level`, or `tokenizer`
+    /// where no table is. `None` keeps every encode in `tokenizer`. Shared
+    /// as `tokenizer` is.
     native: Option<Arc<NativeEncoder>>,
     special_tokens: SpecialTokens,
+    /// The ids by their text where no `text_index` is; beside one, only the
+    /// added tokens it does not answer (see [`text_id`]).
     vocab: HashMap<String, TokenIdType>,
-    /// The added tokens' texts by id (`added_tokens_decoder`), read before
-    /// the encoder by `id_to_token`: an added token shadows a rank sharing
-    /// its id, as `vocab` and the other backend order them. Empty for a
-    /// built-in encoding.
+    /// The ids by their text over `byte_level`, for a vocabulary file with
+    /// that table.
+    text_index: Option<TextIndex>,
+    /// The added tokens' texts by id (`added_tokens_decoder`), read first
+    /// by `id_to_token`: an added token shadows a rank sharing its id, as
+    /// `vocab` and the other backend order them. Empty for a built-in
+    /// encoding.
     added_texts: HashMap<TokenIdType, String>,
     vocab_size: usize,
     chat_template: ChatTemplateState,
@@ -268,6 +418,12 @@ pub struct TiktokenTokenizer {
     /// `controls`): its templates are marked by their source, a replaced
     /// one too. Any other vocabulary's template is judged by itself.
     structural_controls: bool,
+    /// The `model_settings_builder` block from a v15 `tekken.json`, read by
+    /// [`Renderer::MistralV15`].
+    model_settings_builder: Option<tekken::ModelSettingsBuilder>,
+    /// The first of [`mistral_v15::CONTROLS`] a v15 file does not name: a
+    /// render under [`Renderer::MistralV15`] fails on it.
+    missing_control: Option<&'static str>,
 }
 
 /// The matcher over `spellings`, the added tokens of a vocabulary with their
@@ -288,9 +444,9 @@ fn controls_matcher<'a>(
 /// is read: the engines are built over these; the chat template, the EOS ids
 /// and the renderer come from the directory (see
 /// [`TiktokenTokenizer::from_vocabulary`]).
-struct FileVocabulary {
+struct FileVocabulary<K> {
     /// Token bytes to id.
-    ranks: FxHashMap<Vec<u8>, Rank>,
+    ranks: FxHashMap<K, Rank>,
     /// The split pattern the ranks were trained under.
     pattern: Cow<'static, str>,
     /// Special token spellings to id: recognized in text, decoded by spelling.
@@ -311,6 +467,10 @@ struct FileVocabulary {
     /// render under the backend's structural form (see
     /// [`TiktokenTokenizer::controls`]).
     structural_controls: bool,
+    /// `tekken.json`'s `config.version`, when present (e.g. `"v15"`).
+    tekken_version: Option<String>,
+    /// `tekken.json`'s `model_settings_builder` block as written, when present.
+    model_settings_builder: Option<Box<serde_json::value::RawValue>>,
 }
 
 /// Supported Tiktoken models
@@ -332,7 +492,7 @@ impl TiktokenTokenizer {
     /// Create a new Tiktoken tokenizer for the specified built-in model
     pub fn new(model: TiktokenModel) -> Result<Self> {
         let tokenizer =
-            Arc::new(match model {
+            match model {
                 TiktokenModel::O200kBase => o200k_base()
                     .map_err(|e| Error::msg(format!("Failed to load o200k_base: {e}")))?,
                 TiktokenModel::Cl100kBase => cl100k_base()
@@ -346,7 +506,7 @@ impl TiktokenTokenizer {
                 TiktokenModel::R50kBase => {
                     r50k_base().map_err(|e| Error::msg(format!("Failed to load r50k_base: {e}")))?
                 }
-            });
+            };
 
         let special_tokens = Self::get_special_tokens_for_model(model);
         // Built-in encodings have no tokenizer_config.json; every token the
@@ -363,14 +523,19 @@ impl TiktokenTokenizer {
             TiktokenModel::P50kBase | TiktokenModel::P50kEdit => 50281,
             TiktokenModel::R50kBase => 50257,
         };
-        let byte_level = byte_level_table(&tokenizer, vocab_size, &skip_token_ids);
+        let byte_level = byte_level_ids(vocab_size, &skip_token_ids).map(|ids_end| {
+            byte_level_table(ids_end, &skip_token_ids, |id| {
+                tokenizer.decode_bytes(&[id]).ok()
+            })
+        });
 
         Ok(TiktokenTokenizer {
-            tokenizer,
+            tokenizer: Arc::new(OwnEncoder::built(tokenizer)),
             // A built-in encoding keeps its ranks to itself.
             native: None,
             special_tokens,
             vocab: HashMap::new(),
+            text_index: None,
             added_texts: HashMap::new(),
             vocab_size,
             chat_template: ChatTemplateState::empty(),
@@ -386,6 +551,8 @@ impl TiktokenTokenizer {
             special_tokens_marked: None,
             kept: None,
             structural_controls: false,
+            model_settings_builder: None,
+            missing_control: None,
         })
     }
 
@@ -400,8 +567,17 @@ impl TiktokenTokenizer {
         dir: &Path,
         chat_template_path: Option<&str>,
     ) -> Result<Self> {
+        Self::from_dir_reading(dir, chat_template_path, Readings::Current)
+    }
+
+    /// [`Self::from_dir_with_chat_template`] with the readings of the load.
+    pub(crate) fn from_dir_reading(
+        dir: &Path,
+        chat_template_path: Option<&str>,
+        readings: Readings,
+    ) -> Result<Self> {
         let tiktoken_path = find_tiktoken_file(dir)?;
-        Self::load_from_path(&tiktoken_path, chat_template_path)
+        Self::load_from_path(&tiktoken_path, chat_template_path, readings)
     }
 
     /// Create from an exact tiktoken file path (`.tiktoken` or `tiktoken.model`).
@@ -415,16 +591,21 @@ impl TiktokenTokenizer {
         tiktoken_path: &Path,
         chat_template_path: Option<&str>,
     ) -> Result<Self> {
-        Self::load_from_path(tiktoken_path, chat_template_path)
+        Self::load_from_path(tiktoken_path, chat_template_path, Readings::Current)
     }
 
     /// Core loading logic shared by `from_dir` and `from_file` constructors.
-    fn load_from_path(tiktoken_path: &Path, chat_template_path: Option<&str>) -> Result<Self> {
+    pub(crate) fn load_from_path(
+        tiktoken_path: &Path,
+        chat_template_path: Option<&str>,
+        readings: Readings,
+    ) -> Result<Self> {
         // 1. Load BPE encoder from the exact file
         let tiktoken_path_str = tiktoken_path
             .to_str()
             .ok_or_else(|| Error::msg("Tiktoken file path is not valid UTF-8"))?;
-        let ranks = load_tiktoken_bpe(tiktoken_path_str)?;
+        let file = load_tiktoken_bpe(tiktoken_path_str)?;
+        let ranks = file.by_token();
 
         // 2. Parse tokenizer_config.json from the same directory
         let dir = tiktoken_path
@@ -433,20 +614,26 @@ impl TiktokenTokenizer {
         let (mut config, tokenizer_config_value) = load_tiktoken_config_from_dir(dir)?;
 
         // Kimi-K2/K2.5/K2.6 specialize the regex and pre-fill 256 reserved
-        // special-token slots starting at `len(mergeable_ranks)`; all other
-        // tiktoken models use the cl100k pattern unchanged. Reuse the
-        // already-parsed tokenizer_config.json so we don't re-read it.
+        // special-token slots starting at `len(mergeable_ranks)`. Other
+        // checkpoints can record their BPE split pattern in tokenizer_config.json.
         let kimi = kimi_k2_tokenizer::matches(tokenizer_config_value.as_ref(), dir);
         let pattern = if kimi {
             kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, ranks.len());
-            kimi_k2_tokenizer::KIMI_K2_PATTERN
+            Cow::Borrowed(kimi_k2_tokenizer::KIMI_K2_PATTERN)
         } else {
-            CL100K_BASE_PATTERN
+            tokenizer_config_value
+                .as_ref()
+                .filter(|_| readings == Readings::Current)
+                .and_then(|config| config.get("pretokenize_regex"))
+                .and_then(serde_json::Value::as_str)
+                .map_or(Cow::Borrowed(CL100K_BASE_PATTERN), |pattern| {
+                    Cow::Owned(pattern.to_string())
+                })
         };
         Self::from_vocabulary(
             FileVocabulary {
                 ranks,
-                pattern: Cow::Borrowed(pattern),
+                pattern,
                 specials: config.added_tokens,
                 skip_token_ids: config.skip_token_ids,
                 special_tokens: config.special_tokens,
@@ -455,10 +642,13 @@ impl TiktokenTokenizer {
                 // The same file gives the pattern and the piece rule.
                 checkpoint_pieces: kimi,
                 structural_controls: false,
+                tekken_version: None,
+                model_settings_builder: None,
             },
             dir,
             chat_template_path,
             config.chat_template,
+            readings,
         )
     }
 
@@ -481,6 +671,15 @@ impl TiktokenTokenizer {
         path: &Path,
         chat_template_path: Option<&str>,
     ) -> Result<Self> {
+        Self::from_tekken_file_reading(path, chat_template_path, Readings::Current)
+    }
+
+    /// [`Self::from_tekken_file_with_chat_template`] with the readings of the load.
+    pub(crate) fn from_tekken_file_reading(
+        path: &Path,
+        chat_template_path: Option<&str>,
+        readings: Readings,
+    ) -> Result<Self> {
         let file = tekken::read(path)?;
         let dir = path
             .parent()
@@ -499,7 +698,12 @@ impl TiktokenTokenizer {
         let bos = file.special(tekken::BOS);
         Self::from_vocabulary(
             FileVocabulary {
-                ranks: file.ranks,
+                ranks: tekken::by_token(&file.ranks).map_err(|error| {
+                    error.context(format!(
+                        "{} is not a valid tekken vocabulary",
+                        path.display()
+                    ))
+                })?,
                 pattern: Cow::Owned(file.pattern),
                 specials: file.specials,
                 skip_token_ids,
@@ -508,10 +712,13 @@ impl TiktokenTokenizer {
                 checkpoint_pieces: false,
                 // The file's own reader writes control tokens structurally.
                 structural_controls: true,
+                tekken_version: file.version,
+                model_settings_builder: file.model_settings_builder,
             },
             dir,
             chat_template_path,
             config.chat_template,
+            readings,
         )
     }
 
@@ -520,11 +727,12 @@ impl TiktokenTokenizer {
     /// beside it gives (the chat
     /// template from an explicit path, else the configuration's, else a file
     /// beside the vocabulary; the EOS ids; the renderer).
-    fn from_vocabulary(
-        vocabulary: FileVocabulary,
+    fn from_vocabulary<K: Borrow<[u8]> + Eq + Hash>(
+        vocabulary: FileVocabulary<K>,
         dir: &Path,
         chat_template_path: Option<&str>,
         config_chat_template: ConfigChatTemplates,
+        readings: Readings,
     ) -> Result<Self> {
         let FileVocabulary {
             ranks,
@@ -535,6 +743,8 @@ impl TiktokenTokenizer {
             bos,
             checkpoint_pieces,
             structural_controls,
+            tekken_version,
+            model_settings_builder,
         } = vocabulary;
 
         // The added tokens by text: the order the direct encoder takes them
@@ -569,7 +779,7 @@ impl TiktokenTokenizer {
 
         // Calculate true vocab size from max token ID (handles sparse/reserved IDs),
         // build the text-to-id map (borrowing the ranks) and the added tokens' texts
-        // by id, then pass the ranks by value to CoreBPE
+        // by id, then pass the ranks by value to the file's own encoder
         let vocab_size = ranks
             .values()
             .copied()
@@ -577,24 +787,99 @@ impl TiktokenTokenizer {
             .max()
             .map(|id| id as usize + 1)
             .unwrap_or(0);
-        let vocab = build_vocab_map(&ranks, &specials);
         let added_texts: HashMap<TokenIdType, String> = specials
             .iter()
             .map(|(text, &id)| (id, text.clone()))
             .collect();
         let native = Self::native_encoder(&ranks, &pattern, &by_text);
-        let tokenizer = Arc::new(CoreBPE::new(ranks, special_tokens_encoder, &pattern)?);
-        // Counted and announced once the file's own encoder has loaded too,
-        // the point the Hugging Face path counts at as well (before the chat
-        // template is read).
+        // The decode table holds every id's text already: an index over it
+        // answers a text's id, and a map by text is built only where no
+        // table is (it would hold every text a second time).
+        let ids_end = byte_level_ids(vocab_size, &skip_token_ids);
+        let text_map = ids_end
+            .is_none()
+            .then(|| build_vocab_map(&ranks, &specials));
+        // Every id's bytes as the file's own encoder decodes one: a rank's
+        // token, else the special token its map by id holds.
+        // `one_token_a_rank`: no two tokens share a rank (the own encoder
+        // refuses such a set with a panic).
+        let mut one_token_a_rank = true;
+        let mut from_special = HashSet::new();
+        let byte_level = ids_end.map(|ids_end| {
+            let mut by_id: Vec<Option<&[u8]>> = vec![None; ids_end];
+            for (token, &rank) in &ranks {
+                if let Some(slot) = by_id.get_mut(rank as usize) {
+                    one_token_a_rank &= slot.is_none();
+                    *slot = Some(token.borrow());
+                }
+            }
+            let special_by_id: FxHashMap<Rank, &str> = special_tokens_encoder
+                .iter()
+                .map(|(text, &id)| (id, text.as_str()))
+                .collect();
+            for (&id, text) in &special_by_id {
+                if let Some(slot @ None) = by_id.get_mut(id as usize) {
+                    *slot = Some(text.as_bytes());
+                    from_special.insert(id);
+                }
+            }
+            byte_level_table(ids_end, &skip_token_ids, |id| {
+                by_id.get(id as usize).copied().flatten()
+            })
+        });
+        // The own encoder at load only where an encode or a decode runs on
+        // it. Where it waits for a first need the library compiles a split
+        // pattern the crate does not ship here, as an encoder over no ranks:
+        // a pattern it refuses fails the load as before.
+        let tokenizer = Arc::new(match byte_level.as_ref().zip(ids_end) {
+            Some((table, ids_end)) if native.is_some() && one_token_a_rank => {
+                if !SHIPPED_PATTERNS.contains(&&*pattern) {
+                    CoreBPE::new(FxHashMap::default(), FxHashMap::default(), &pattern)?;
+                }
+                // The table holds every rank's token: nothing of the file
+                // is kept for the first need.
+                drop(ranks);
+                OwnEncoder::on_first_need(
+                    OwnRanks {
+                        table: Arc::clone(table),
+                        ids_end,
+                        from_special,
+                    },
+                    special_tokens_encoder,
+                    String::from(&*pattern),
+                )
+            }
+            _ => {
+                let ranks = ranks
+                    .into_iter()
+                    .map(|(token, rank)| (<K as Borrow<[u8]>>::borrow(&token).to_vec(), rank))
+                    .collect();
+                OwnEncoder::built(CoreBPE::new(ranks, special_tokens_encoder, &pattern)?)
+            }
+        });
+        let text_index = byte_level.as_deref().map(|table| TextIndex::build(table).0);
+        // Beside the index the map keeps only an added token the index does
+        // not answer with its own id (one whose id a rank holds in the
+        // table, or whose text a lower id has): none, as a rule.
+        let vocab = match (text_map, &text_index, byte_level.as_deref()) {
+            (Some(map), _, _) => map,
+            (None, Some(index), Some(table)) => specials
+                .iter()
+                .filter(|(text, &id)| index.get(table, text.as_bytes()) != Some(id))
+                .map(|(text, &id)| (text.clone(), id))
+                .collect(),
+            _ => HashMap::new(),
+        };
+        // Counted and announced once the file's own encoder has loaded or is
+        // left for a first need, the point the Hugging Face path counts at
+        // as well (before the chat template is read).
         if native.is_some() {
             encode_path::note_load(EncodePath::Native);
             tracing::info!(path = %EncodePath::Native, "tiktoken encode path");
         }
 
-        // Load chat template — propagate errors for explicit paths,
-        // silently fall back for auto-discovery
-        // A template file stands alone (no `tool_use` beside it).
+        // A template file stands alone (no `tool_use` beside it). A discovered
+        // file that fails to load is still a checkpoint template.
         let chat_template = if let Some(p) = chat_template_path {
             ConfigChatTemplates {
                 default: load_chat_template_from_file(p)?,
@@ -605,7 +890,13 @@ impl TiktokenTokenizer {
         } else {
             ConfigChatTemplates {
                 default: discover_chat_template_in_dir(dir)
-                    .and_then(|p| load_chat_template_from_file(&p).ok().flatten()),
+                    .map(|path| load_chat_template_from_file(&path))
+                    .transpose()
+                    .or_else(|error| match readings {
+                        Readings::Current => Err(error),
+                        Readings::Released => Ok(None),
+                    })?
+                    .flatten(),
                 tool_use: None,
             }
         };
@@ -614,15 +905,37 @@ impl TiktokenTokenizer {
         // plus the tokenizer's own eos_token (structured-output grammars end on it).
         let eos_token_ids = with_tokenizer_eos(
             load_eos_token_ids(dir),
-            special_tokens
-                .eos_token
-                .as_deref()
-                .and_then(|token| vocab.get(token).copied()),
+            special_tokens.eos_token.as_deref().and_then(|token| {
+                text_id(&vocab, text_index.as_ref(), byte_level.as_deref(), token)
+            }),
         );
 
-        // Detect which chat-template renderer to use based on config.json::architectures
-        let renderer = detect_renderer_from_config(dir);
-        let byte_level = byte_level_table(&tokenizer, vocab_size, &skip_token_ids);
+        // Detect which chat-template renderer to use: a v15 file with no chat
+        // template (the caller's, the config's or the directory's) selects the
+        // native Mistral v15 renderer; a v15 checkpoint that ships a template
+        // (Mistral Medium 3.5, Small 4) renders through it, as the reference
+        // of the checkpoints that ship one is their template. Other files fall
+        // back to `config.json::architectures`.
+        let renderer = if tekken::is_v15(tekken_version.as_deref()) && !chat_template.is_some() {
+            tracing::debug!(?dir, "selected MistralV15 chat-template renderer");
+            Renderer::MistralV15
+        } else {
+            detect_renderer_from_config(dir)
+        };
+        // Only the native renderer reads the builder: checked here, so a v15
+        // checkpoint that renders through its template loads whatever it holds.
+        let model_settings_builder = match renderer {
+            Renderer::MistralV15 => Some(tekken::model_settings_builder(
+                model_settings_builder.as_deref(),
+            )?),
+            Renderer::Jinja | Renderer::KimiK25Tools | Renderer::KimiXtml(_) => None,
+        };
+        let missing_control = match renderer {
+            Renderer::MistralV15 => mistral_v15::CONTROLS
+                .into_iter()
+                .find(|control| !specials.contains_key(*control)),
+            Renderer::Jinja | Renderer::KimiK25Tools | Renderer::KimiXtml(_) => None,
+        };
 
         // The templates of a vocabulary whose own reader writes control
         // tokens structurally are compiled marked over the special spellings
@@ -650,6 +963,7 @@ impl TiktokenTokenizer {
             native,
             special_tokens,
             vocab,
+            text_index,
             added_texts,
             vocab_size,
             chat_template,
@@ -661,7 +975,7 @@ impl TiktokenTokenizer {
             checkpoint_pieces,
             tools_key_sorted: match renderer {
                 Renderer::KimiK25Tools => true,
-                Renderer::KimiXtml(_) => false,
+                Renderer::KimiXtml(_) | Renderer::MistralV15 => false,
                 Renderer::Jinja => checkpoint_pieces,
             },
             bos,
@@ -669,8 +983,13 @@ impl TiktokenTokenizer {
             special_tokens_marked,
             kept: None,
             structural_controls,
+            model_settings_builder,
+            missing_control,
         };
         tokenizer.mark_built_controls();
+        if let Some(native) = &tokenizer.native {
+            native.rehearse(None);
+        }
         Ok(tokenizer)
     }
 
@@ -687,10 +1006,10 @@ impl TiktokenTokenizer {
             return;
         }
         let (vocab, added_texts) = (&self.vocab, &self.added_texts);
+        let (index, table) = (self.text_index.as_ref(), self.byte_level.as_deref());
         let is_added = |text: &str| {
-            vocab
-                .get(text)
-                .is_some_and(|id| added_texts.get(id).is_some_and(|added| added == text))
+            text_id(vocab, index, table, text)
+                .is_some_and(|id| added_texts.get(&id).is_some_and(|added| added == text))
         };
         let matcher = OnceCell::new();
         // This file's reader takes an added token as it stands: no flag of
@@ -748,8 +1067,8 @@ impl TiktokenTokenizer {
     /// it (see [`NativeEncoder::from_ranks`]); the choice is logged once and
     /// counted with the Hugging Face loads ([`encode_path::encode_path_loads`]).
     /// A file it declines keeps its own encoder for every encode.
-    fn native_encoder(
-        ranks: &FxHashMap<Vec<u8>, Rank>,
+    fn native_encoder<K: Borrow<[u8]> + Eq + Hash>(
+        ranks: &FxHashMap<K, Rank>,
         pattern: &str,
         specials: &[(String, TokenIdType)],
     ) -> Option<Arc<NativeEncoder>> {
@@ -819,6 +1138,13 @@ impl TiktokenTokenizer {
         }
     }
 
+    /// Whether [`Self::render`] writes control tokens between marks (`marks::START`
+    /// and `marks::END`), either because the Jinja template was compiled marked or
+    /// because the native Mistral v15 renderer emits marked controls directly.
+    fn uses_marked_render(&self) -> bool {
+        self.chat_template.marked() || matches!(self.renderer, Renderer::MistralV15)
+    }
+
     /// `apply_chat_template`, also saying whether the prompt continues the
     /// final message (see `ChatTemplateState::apply_with_continuation`).
     fn apply_with_continuation(
@@ -829,7 +1155,7 @@ impl TiktokenTokenizer {
         let (text, continued_final_message) = self.render(messages, params)?;
         // A marked render (see `controls`) is the flat prompt once its marks
         // are gone.
-        let text = if self.chat_template.marked() {
+        let text = if self.uses_marked_render() {
             marks::strip(&text).into_owned()
         } else {
             text
@@ -850,15 +1176,15 @@ impl TiktokenTokenizer {
         // (messages, tools, documents, template kwargs) with its marks
         // removed, so no request can forge one; else the tokenizer's special
         // tokens stand in when the caller passed none.
-        let inputs = marks::TemplateInputs::new(
-            messages,
+        let (messages, inputs) = marks::TemplateInputs::new(
+            Cow::Borrowed(messages),
             &params,
             self.special_tokens_marked
                 .as_ref()
-                .filter(|_| self.chat_template.marked()),
+                .filter(|_| self.uses_marked_render()),
             &self.special_tokens,
         );
-        let (messages, params) = inputs.split(params);
+        let params = inputs.split(params);
         // The checkpoint's own class sorts the tools' keys before anything
         // reads them: so here, from the kept sorted form of the prepared set
         // when the caller hands one (made once per set), else sorted now.
@@ -884,15 +1210,26 @@ impl TiktokenTokenizer {
             None => params,
         };
         match self.renderer {
-            Renderer::Jinja => self.chat_template.apply_with_continuation(messages, params),
-            Renderer::KimiK25Tools => apply_kimi_k25_tools(&self.chat_template, messages, params),
+            Renderer::Jinja => self.chat_template.apply_messages(messages, params),
+            Renderer::KimiK25Tools => apply_kimi_k25_tools(&self.chat_template, &messages, params),
             // This is the layer the checkpoint's own `apply_chat_template` sits
             // at, so it applies that wrapper's `thinking_effort` default. K3 does
             // not continue a final message (its prefill is the assistant prefix).
             Renderer::KimiXtml(model) => Ok((
-                apply_kimi_k3_xtml_with_effort_default(model, messages, &params)?,
+                apply_kimi_k3_xtml_with_effort_default(model, &messages, &params)?,
                 false,
             )),
+            Renderer::MistralV15 => {
+                // The checkpoint's fault, whatever the request: a template
+                // failure, as a template that cannot render is.
+                if let Some(control) = self.missing_control {
+                    return Err(TemplateFailure::new(format!(
+                        "tekken.json names no {control} special token, which the Mistral v15 renderer writes"
+                    ))
+                    .into());
+                }
+                mistral_v15::render_marked(&messages, &params, self.model_settings_builder.as_ref())
+            }
         }
     }
 
@@ -952,26 +1289,66 @@ impl TiktokenTokenizer {
 /// Parse a .tiktoken / tiktoken.model file into a BPE encoder.
 ///
 /// Format: each line is `<base64-encoded-token-bytes> <rank>`
-fn load_tiktoken_bpe(path: &str) -> Result<FxHashMap<Vec<u8>, Rank>> {
+fn load_tiktoken_bpe(path: &str) -> Result<RankFile> {
     let content = std::fs::read_to_string(path)?;
-    let mut encoder =
-        FxHashMap::with_capacity_and_hasher(content.lines().count(), Default::default());
+    // As many as `lines()` counts: one a line feed, and a last line without one.
+    let lines = content.bytes().filter(|&byte| byte == b'\n').count()
+        + usize::from(!content.is_empty() && !content.ends_with('\n'));
+    // Four characters of a line decode to three bytes at the most.
+    let mut file = RankFile::with_capacity(lines, content.len() / 4 * 3);
     for line in content.lines() {
         if line.is_empty() {
             continue;
         }
-        let mut parts = line.split_whitespace();
-        let token_b64 = parts
-            .next()
-            .ok_or_else(|| Error::msg("missing token in tiktoken file"))?;
-        let rank_str = parts
-            .next()
-            .ok_or_else(|| Error::msg("missing rank in tiktoken file"))?;
-        let token_bytes = STANDARD.decode(token_b64)?;
-        let rank: Rank = rank_str.parse()?;
-        encoder.insert(token_bytes, rank);
+        let start = file.bytes.len();
+        // The format's line has ONE space between its two fields; a line
+        // that does not read so takes the general split, errors included.
+        let direct = line
+            .split_once(' ')
+            .filter(|(token, _)| !token.is_empty())
+            .and_then(|(token, rank)| {
+                STANDARD.decode_vec(token, &mut file.bytes).ok()?;
+                rank.parse().ok()
+            });
+        let rank: Rank = match direct {
+            Some(rank) => rank,
+            None => {
+                file.bytes.truncate(start);
+                let mut parts = line.split_whitespace();
+                let token_b64 = parts
+                    .next()
+                    .ok_or_else(|| Error::msg("missing token in tiktoken file"))?;
+                let rank_str = parts
+                    .next()
+                    .ok_or_else(|| Error::msg("missing rank in tiktoken file"))?;
+                STANDARD.decode_vec(token_b64, &mut file.bytes)?;
+                rank_str.parse()?
+            }
+        };
+        file.end_token(rank)?;
     }
-    Ok(encoder)
+    file.bytes.shrink_to_fit();
+    Ok(file)
+}
+
+/// The id of `text`. Without an index, the map's. With one, the map's too
+/// when it holds any (the added tokens the index does not answer), then the
+/// index's over the decode table.
+fn text_id(
+    vocab: &HashMap<String, TokenIdType>,
+    index: Option<&TextIndex>,
+    table: Option<&ByteLevelTable>,
+    text: &str,
+) -> Option<TokenIdType> {
+    let (Some(index), Some(table)) = (index, table) else {
+        return vocab.get(text).copied();
+    };
+    if !vocab.is_empty() {
+        if let Some(&id) = vocab.get(text) {
+            return Some(id);
+        }
+    }
+    index.get(table, text.as_bytes())
 }
 
 /// Build string-level vocab from byte-level encoder + added tokens.
@@ -979,13 +1356,13 @@ fn load_tiktoken_bpe(path: &str) -> Result<FxHashMap<Vec<u8>, Rank>> {
 /// entry), the added tokens with them. The other direction, an id's text,
 /// is read from the file's own encoder (`id_to_token`), which holds every
 /// rank's bytes and the special tokens already.
-fn build_vocab_map(
-    encoder: &FxHashMap<Vec<u8>, Rank>,
+fn build_vocab_map<K: Borrow<[u8]>>(
+    encoder: &FxHashMap<K, Rank>,
     added_tokens: &HashMap<String, TokenIdType>,
 ) -> HashMap<String, TokenIdType> {
     let mut vocab = HashMap::with_capacity(encoder.len() + added_tokens.len());
     for (token_bytes, &rank) in encoder {
-        if let Ok(token_str) = std::str::from_utf8(token_bytes) {
+        if let Ok(token_str) = std::str::from_utf8(token_bytes.borrow()) {
             vocab.insert(token_str.to_string(), rank);
         }
     }
@@ -1004,16 +1381,10 @@ fn build_vocab_map(
 /// ids over such a file is bounded the same way.
 pub(crate) const MAX_BYTE_LEVEL_TABLE_IDS: usize = 1 << 22;
 
-/// The bytes every id decodes to, read back from the BPE: a rank's byte
-/// string, a special token's text. Every id up to the largest rank or special
-/// id gets an entry; `skip_token_ids` marks the ones `skip_special_tokens`
-/// strips, as `decode` strips them. `None` when the ids reach past
+/// How many ids the per-id byte table of a vocabulary holds: every id up to
+/// the largest rank, special or skipped id. `None` when the ids reach past
 /// [`MAX_BYTE_LEVEL_TABLE_IDS`].
-fn byte_level_table(
-    bpe: &CoreBPE,
-    vocab_size: usize,
-    skip_token_ids: &HashSet<TokenIdType>,
-) -> Option<Arc<ByteLevelTable>> {
+fn byte_level_ids(vocab_size: usize, skip_token_ids: &HashSet<TokenIdType>) -> Option<usize> {
     let ids_end = skip_token_ids
         .iter()
         .map(|&id| id as usize + 1)
@@ -1027,17 +1398,41 @@ fn byte_level_table(
         );
         return None;
     }
+    Some(ids_end)
+}
+
+/// The bytes every id below `ids_end` decodes to, as `bytes_of` gives them (a
+/// rank's byte string, a special token's text; `None` for an id neither
+/// holds). `skip_token_ids` marks the ones `skip_special_tokens` strips, as
+/// `decode` strips them.
+fn byte_level_table<B: AsRef<[u8]>>(
+    ids_end: usize,
+    skip_token_ids: &HashSet<TokenIdType>,
+    bytes_of: impl Fn(TokenIdType) -> Option<B>,
+) -> Arc<ByteLevelTable> {
+    // An id is asked of the set only where the set has ids and the id lies
+    // between the least and the greatest of them: no other id is in it. The
+    // emptiness is a test of its own, read once: an empty set's range holds
+    // no id either, but each id would still be held against that range.
+    let (least, greatest) = skip_token_ids.iter().fold(
+        (TokenIdType::MAX, TokenIdType::MIN),
+        |(least, greatest), &id| (least.min(id), greatest.max(id)),
+    );
+    let skips = !skip_token_ids.is_empty();
     let mut table = ByteLevelTableBuilder::with_capacity(ids_end);
     for id in 0..ids_end {
         let Ok(id) = TokenIdType::try_from(id) else {
             break;
         };
-        match bpe.decode_bytes(&[id]) {
-            Ok(bytes) => table.push(&bytes, skip_token_ids.contains(&id)),
-            Err(_) => table.push_absent(),
+        match bytes_of(id) {
+            Some(bytes) => table.push(
+                bytes.as_ref(),
+                skips && (least..=greatest).contains(&id) && skip_token_ids.contains(&id),
+            ),
+            None => table.push_absent(),
         }
     }
-    Some(table.finish())
+    table.finish()
 }
 
 /// Find a tiktoken model file in the given directory.
@@ -1203,7 +1598,7 @@ fn last_run_start(window: &str, from: usize, reach: usize) -> Option<usize> {
 /// The ids are the segments' own encodes, one after another: a prompt's ids
 /// are the ids of any split of its segments, encoded apart and joined.
 fn encode_segments(
-    bpe: &CoreBPE,
+    bpe: &OwnEncoder,
     native: Option<&NativeEncoder>,
     segments: &[PromptSegment],
     checkpoint_pieces: bool,
@@ -1237,7 +1632,7 @@ fn ids_capacity(segments: &[PromptSegment]) -> usize {
 /// holds some of the segments' ids already writes the rest around them into
 /// one buffer.
 fn encode_segments_into(
-    bpe: &CoreBPE,
+    bpe: &OwnEncoder,
     native: Option<&NativeEncoder>,
     allowed: &HashSet<&str>,
     segments: &[PromptSegment],
@@ -1268,7 +1663,7 @@ fn encode_segments_into(
 /// encoder when the vocabulary has one, else through the file's.
 #[inline(always)]
 fn encode_piece(
-    bpe: &CoreBPE,
+    bpe: &OwnEncoder,
     native: Option<&NativeEncoder>,
     allowed: &HashSet<&str>,
     piece: &str,
@@ -1290,31 +1685,36 @@ fn encode_piece(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
-    if allow_special {
-        let (ids_of_piece, _) = bpe
-            .encode(piece, allowed)
-            .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
-        ids.extend(ids_of_piece);
-    } else {
-        ids.extend(bpe.encode_ordinary(piece));
-    }
+    let none = HashSet::new();
+    let recognized = if allow_special { allowed } else { &none };
+    let (ids_of_piece, _) = bpe
+        .get()?
+        .encode(piece, recognized)
+        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
+    ids.extend(ids_of_piece);
     Ok(())
 }
 
 /// The ids of one piece with the special tokens recognized: on the direct
-/// encoder when the vocabulary has one, else through the file's.
+/// encoder when the vocabulary has one, else through the file's, by its
+/// fallible encode over the set the library's own wrapper builds, so a
+/// limit of its pattern engine answers an error as on [`encode_piece`].
 fn encode_with_special_tokens(
-    bpe: &CoreBPE,
+    bpe: &OwnEncoder,
     native: Option<&NativeEncoder>,
     piece: &str,
-) -> Vec<TokenIdType> {
+) -> Result<Vec<TokenIdType>> {
     if let Some(native) = native {
         match native.encode(None, piece, false) {
-            Ok(ids) => return ids,
+            Ok(ids) => return Ok(ids),
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
-    bpe.encode_with_special_tokens(piece)
+    let bpe = bpe.get()?;
+    let (ids, _) = bpe
+        .encode(piece, &bpe.special_tokens())
+        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
+    Ok(ids)
 }
 
 impl Encoder for TiktokenTokenizer {
@@ -1329,16 +1729,17 @@ impl Encoder for TiktokenTokenizer {
         let mut tokens: Vec<TokenIdType> = if self.checkpoint_pieces && may_cut(input) {
             // The first piece's ids take the later pieces': a text of one piece, as most
             // long texts are, is not copied.
-            checkpoint_pieces(input)
-                .into_iter()
-                .map(|piece| encode_with_special_tokens(&self.tokenizer, native, piece))
-                .reduce(|mut ids, piece_ids| {
-                    ids.extend(piece_ids);
-                    ids
-                })
-                .unwrap_or_default()
+            let mut pieces = checkpoint_pieces(input).into_iter();
+            let mut ids = match pieces.next() {
+                Some(piece) => encode_with_special_tokens(&self.tokenizer, native, piece)?,
+                None => Vec::new(),
+            };
+            for piece in pieces {
+                ids.extend(encode_with_special_tokens(&self.tokenizer, native, piece)?);
+            }
+            ids
         } else {
-            encode_with_special_tokens(&self.tokenizer, native, input)
+            encode_with_special_tokens(&self.tokenizer, native, input)?
         };
         if let Some(bos) = self.bos.filter(|_| add_special_tokens) {
             tokens.insert(0, bos);
@@ -1378,21 +1779,49 @@ impl TiktokenTokenizer {
     /// The bytes known ids stand for, in order: what `decode` renders before
     /// the UTF-8 validation.
     fn bytes_of(&self, token_ids: &[TokenIdType]) -> Vec<u8> {
-        self.tokenizer
-            ._decode_native_and_split(token_ids.to_vec())
-            .flatten()
-            .collect()
+        let Some(table) = &self.byte_level else {
+            // No table: the load built the own encoder.
+            return self.tokenizer.get().map_or_else(
+                |_| Vec::new(),
+                |core| {
+                    core._decode_native_and_split(token_ids.to_vec())
+                        .flatten()
+                        .collect()
+                },
+            );
+        };
+        let mut bytes = Vec::new();
+        for &id in token_ids {
+            if let Some((token, _)) = table.token_bytes(id) {
+                bytes.extend_from_slice(token);
+            }
+        }
+        bytes
     }
 }
 
 impl Decoder for TiktokenTokenizer {
+    fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
+        if self.added_texts.contains_key(&token_id) || self.skip_token_ids.contains(&token_id) {
+            return None;
+        }
+        match &self.byte_level {
+            Some(table) => match table.token_bytes(token_id)? {
+                (_, true) => None,
+                (bytes, false) => Some(bytes.to_vec()),
+            },
+            None => self.tokenizer.get().ok()?.decode_bytes(&[token_id]).ok(),
+        }
+    }
+
     /// A vocabulary with the per-id table decodes through it, as its streams
-    /// do: every id's bytes concatenated, specials dropped by the table's
-    /// per-id marks when asked, one UTF-8 conversion, in place of the crate's
-    /// lookup per id; bytes that are not UTF-8 render lossily and are logged
-    /// as the crate path logs its fallback. An id the table lacks, or a
-    /// vocabulary too sparse for one, takes the crate's decode below, with
-    /// its unknown-id error and its lossy fallback.
+    /// do: whole tokens appended as text, the other bytes converted per run,
+    /// specials dropped by the table's per-id marks when asked, in place of
+    /// the crate's lookup per id; bytes that are not UTF-8 render lossily and
+    /// are logged as the crate path logs its fallback. An id the table lacks
+    /// is answered here with the crate's unknown-id error; a vocabulary too
+    /// sparse for a table takes the crate's decode below, with that error
+    /// and its lossy fallback.
     fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
         if let Some((text, lossy)) = self
             .byte_level
@@ -1408,7 +1837,20 @@ impl Decoder for TiktokenTokenizer {
             return Ok(text);
         }
         let token_ids = self.kept_ids(token_ids, skip_special_tokens);
-        match self.tokenizer.decode(&token_ids) {
+        let decoded = match &self.byte_level {
+            // The table holds every id the own encoder decodes: the first
+            // id it lacks is the one the library names, in its words. With
+            // none (a skipped id was the one), the kept ids decode above.
+            Some(table) => match token_ids
+                .iter()
+                .find(|&&id| table.token_bytes(id).is_none())
+            {
+                Some(&token) => Err(Error::from(DecodeKeyError { token })),
+                None => return self.decode(&token_ids, false),
+            },
+            None => self.tokenizer.get()?.decode(&token_ids),
+        };
+        match decoded {
             Ok(text) => Ok(text),
             Err(err) if is_unknown_tiktoken_decode_error(&err) => Err(Error::msg(format!(
                 "tiktoken decode failed for unknown token id: {err}"
@@ -1489,6 +1931,11 @@ impl TiktokenTokenizer {
             template: &self.chat_template,
         }
     }
+
+    pub(crate) fn missing_chat_renderer(&self) -> Option<&ChatTemplateState> {
+        (matches!(self.renderer, Renderer::Jinja) && !self.chat_template.has_jinja())
+            .then_some(&self.chat_template)
+    }
 }
 
 impl TokenizerTrait for TiktokenTokenizer {
@@ -1496,26 +1943,50 @@ impl TokenizerTrait for TiktokenTokenizer {
         self.vocab_size
     }
 
+    /// The largest of the ranks' last id (`vocab_size - 1`), the special
+    /// tokens' and the added tokens': a built-in encoding's size counts its
+    /// ranks only (`cl100k_base` is 100256 while `<|endoftext|>` is 100257).
+    fn max_token_id(&self) -> Option<TokenIdType> {
+        let ranks = self
+            .vocab_size
+            .checked_sub(1)
+            .map(|id| TokenIdType::try_from(id).unwrap_or(TokenIdType::MAX));
+        let specials = self.skip_token_ids.iter().copied().max();
+        let added = self.added_texts.keys().copied().max();
+        ranks.max(specials).max(added)
+    }
+
     fn get_special_tokens(&self) -> &SpecialTokens {
         &self.special_tokens
     }
 
     fn token_to_id(&self, token: &str) -> Option<TokenIdType> {
-        self.vocab.get(token).copied()
+        text_id(
+            &self.vocab,
+            self.text_index.as_ref(),
+            self.byte_level.as_deref(),
+            token,
+        )
     }
 
     fn id_to_token(&self, id: TokenIdType) -> Option<String> {
         // An added token first (it shadows a rank sharing its id, as the
-        // text-to-id map ordered them), then the file's encoder, which holds
-        // every rank's bytes and the special tokens; an id whose bytes are
-        // not text has no token string, as before.
+        // text-to-id map ordered them), then the decode table or, where none
+        // is, the file's encoder: each holds every rank's bytes and the
+        // special tokens; an id whose bytes are not text has no token
+        // string, as before.
         if let Some(text) = self.added_texts.get(&id) {
             return Some(text.clone());
         }
-        self.tokenizer
-            .decode_bytes(&[id])
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
+        match &self.byte_level {
+            Some(table) => table.token_bytes(id).map(|(bytes, _)| bytes.to_vec()),
+            None => self
+                .tokenizer
+                .get()
+                .ok()
+                .and_then(|core| core.decode_bytes(&[id]).ok()),
+        }
+        .and_then(|bytes| String::from_utf8(bytes).ok())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1531,6 +2002,14 @@ impl TokenizerTrait for TiktokenTokenizer {
             .map(|(text, _)| text)
     }
 
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.chat_template.python_chat_renderer()
+    }
+
+    fn python_chat_startup_failed(&self) -> bool {
+        self.chat_template.python_chat_startup_failed()
+    }
+
     fn apply_chat_template_with_encoding(
         &self,
         messages: &[serde_json::Value],
@@ -1538,10 +2017,10 @@ impl TokenizerTrait for TiktokenTokenizer {
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
         let Renderer::KimiXtml(model) = self.renderer else {
-            // A marked template (see `controls`): the prompt is encoded by
-            // segments, so that a control spelling typed in a message stays
-            // text.
-            if self.chat_template.marked() {
+            // A marked template or native marked renderer (see `controls`):
+            // the prompt is encoded by segments, so that a control spelling
+            // typed in a message stays text.
+            if self.uses_marked_render() {
                 return self.apply_marked_with_encoding(messages, params, assistant_prefix);
             }
             let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
@@ -1611,6 +2090,29 @@ impl TokenizerTrait for TiktokenTokenizer {
         self.template_answers().content_format_for_tools(has_tools)
     }
 
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        let has_tools = tools.is_some();
+        match self.renderer {
+            Renderer::Jinja | Renderer::KimiK25Tools => {
+                self.chat_template.rendered_message_order(roles, has_tools)
+            }
+            Renderer::KimiXtml(_) => crate::chat_template::rendered_message_order(
+                roles,
+                SYSTEM_REWRITES,
+                self.chat_template_content_format_for_request(has_tools)
+                    == ChatTemplateContentFormat::String,
+            ),
+            Renderer::MistralV15 => None,
+        }
+    }
+
+    fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+        match self.renderer {
+            Renderer::MistralV15 => mistral_v15::rendered_tool_result_order(turns),
+            Renderer::Jinja | Renderer::KimiK25Tools | Renderer::KimiXtml(_) => None,
+        }
+    }
+
     fn thinking_toggle(&self) -> ThinkingToggle {
         self.template_answers().thinking_toggle()
     }
@@ -1667,6 +2169,14 @@ impl TokenizerTrait for TiktokenTokenizer {
         let controls = self.controls.as_ref().filter(|_| self.structural_controls);
         self.chat_template.replace_marked(template, controls)?;
         self.mark_built_controls();
+        // A template given to a v15 checkpoint renders as one given at load
+        // does: through the template, not the native renderer.
+        if matches!(self.renderer, Renderer::MistralV15) {
+            self.renderer = Renderer::Jinja;
+            self.profile = self.renderer.profile();
+            self.tools_key_sorted = self.checkpoint_pieces;
+            self.missing_control = None;
+        }
         Ok(())
     }
 }
@@ -1743,6 +2253,76 @@ mod tests {
         sequence::Sequence,
         traits::{Decoder, Encoder, Tokenizer},
     };
+
+    /// The table marks skipped exactly the ids of the set, whether they lie
+    /// below, inside or above the other ids, at the two ends of the range,
+    /// or spread over all of it; an empty set marks none, a set of one marks
+    /// that id. Each id decodes to a text of its own, so a skipped id's text
+    /// is the one `decode` strips with `skip_special_tokens`.
+    #[test]
+    fn the_byte_table_skips_exactly_the_ids_of_the_set() {
+        let ids_end = 600u32;
+        for skipped in [
+            vec![],
+            vec![0],
+            vec![599],
+            vec![300],
+            vec![0, 599],
+            vec![0, 1, 2],
+            vec![597, 598, 599],
+            vec![1, 598],
+            vec![17, 250, 251, 433],
+            (0..600).step_by(3).collect(),
+            (0..600).collect(),
+        ] {
+            let set: HashSet<TokenIdType> = skipped.iter().copied().collect();
+            let table = byte_level_table(ids_end as usize, &set, |id| Some(format!("<{id}>")));
+            for id in 0..ids_end {
+                assert_eq!(
+                    table.decode(&[id], true).is_empty(),
+                    set.contains(&id),
+                    "{skipped:?}: {id}"
+                );
+                assert_eq!(table.decode(&[id], false), format!("<{id}>"), "{id}");
+            }
+        }
+    }
+
+    /// A limit of the file's own pattern engine met on a text piece answers
+    /// the encode error, as it does on a control piece.
+    #[test]
+    fn a_limit_of_the_own_pattern_engine_answers_an_error() {
+        let ranks: FxHashMap<Vec<u8>, Rank> =
+            (0u8..=255).map(|b| (vec![b], Rank::from(b))).collect();
+        let core = CoreBPE::new(
+            ranks,
+            FxHashMap::default(),
+            r"\d{1,3}(?=(?:\d{3})*\b)|[a-z]+|\s",
+        )
+        .unwrap();
+        let bpe = OwnEncoder::built(core);
+        let piece = "7".repeat(10_000) + "x";
+        let mut ids = Vec::new();
+        let encoded = encode_piece(&bpe, None, &HashSet::new(), &piece, false, &mut ids);
+        assert!(encoded.is_err());
+    }
+
+    /// The same limit met through `Encoder::encode`, the path a request
+    /// takes, answers the encode error too.
+    #[test]
+    fn a_limit_of_the_own_pattern_engine_answers_an_error_through_encode() {
+        let model: String = (0u8..=255)
+            .map(|b| format!("{} {b}\n", STANDARD.encode([b])))
+            .collect();
+        let dir = write_tiktoken_dir(
+            &model,
+            r#"{"pretokenize_regex": "\\d{1,3}(?=(?:\\d{3})*\\b)|[a-z]+|\\s"}"#,
+            None,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let text = "7".repeat(10_000) + "x";
+        assert!(tokenizer.encode(&text, false).is_err());
+    }
 
     const MINIMAL_TIKTOKEN_MODEL: &str = "YQ== 0\nYg== 1\n";
 
@@ -1855,6 +2435,89 @@ mod tests {
         dir
     }
 
+    /// A Kimi-K3 checkpoint that carries a chat template renders with its
+    /// XTML encoder, with the encoder's answers (its native effort words),
+    /// not through the template.
+    #[test]
+    fn a_kimi_k3_checkpoint_with_a_chat_template_renders_with_its_encoder() {
+        let templated = write_minimal_tiktoken_dir(
+            r#"{"chat_template": "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"}"#,
+            Some(r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#),
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(templated.path()).unwrap();
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        assert_ne!(
+            tokenizer
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "[user]Hi",
+            "the XTML encoder renders the prompt"
+        );
+        assert!(!tokenizer.native_reasoning_effort_values().is_empty());
+    }
+
+    /// A Kimi-K2.5 checkpoint that carries a chat template keeps its tool
+    /// wrapping, which renders through the template.
+    #[test]
+    fn a_kimi_k25_checkpoint_with_a_chat_template_renders_through_it() {
+        let templated = write_minimal_tiktoken_dir(
+            r#"{"chat_template": "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"}"#,
+            Some(r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#),
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(templated.path()).unwrap();
+        assert!(matches!(tokenizer.renderer, Renderer::KimiK25Tools));
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        assert_eq!(
+            tokenizer
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "[user]Hi"
+        );
+    }
+
+    /// A configuration that names only a `tool_use` template takes the
+    /// processor's `chat_template.json` beside it as its default (see
+    /// `ChatTemplateState::from_checkpoint`), a Kimi-K2.5 checkpoint's and
+    /// one of any other architecture alike: a request without tools renders
+    /// through the processor's template and one with tools through
+    /// `tool_use`.
+    #[test]
+    fn a_tool_use_only_checkpoint_takes_the_processor_template_as_its_default() {
+        let k25 = r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#;
+        let tool_use_only = r#"{"chat_template": [{"name": "tool_use", "template": "tool_use:{{ tools | length }}"}]}"#;
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        let tools =
+            [serde_json::json!({"type": "function", "function": {"name": "f", "parameters": {}}})];
+        let with_tools = || ChatTemplateParams {
+            tools: Some(tools.as_slice()),
+            ..ChatTemplateParams::default()
+        };
+
+        for model_config in [Some(k25), None] {
+            let dir = write_minimal_tiktoken_dir(tool_use_only, model_config);
+            std::fs::write(
+                dir.path().join("chat_template.json"),
+                r#"{"chat_template": "processor:{{ messages[0]['content'] }}"}"#,
+            )
+            .unwrap();
+            let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template(&messages, ChatTemplateParams::default())
+                    .unwrap(),
+                "processor:Hi",
+                "{model_config:?}"
+            );
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template(&messages, with_tools())
+                    .unwrap(),
+                "tool_use:1",
+                "{model_config:?}"
+            );
+        }
+    }
+
     /// The tiktoken loader reads a configuration's named templates the same
     /// way: `default` for a plain request, `tool_use` for one that declares
     /// tools; a template file stands alone for both.
@@ -1929,6 +2592,32 @@ mod tests {
             tokenizer.chat_template_content_format_for_request(true),
             ChatTemplateContentFormat::OpenAI
         );
+    }
+
+    /// The order of a request's media follows that template too, and a
+    /// declared tools list picks the `tool_use` template also where it
+    /// holds no tool, as the Hugging Face tokenizer answers it. The
+    /// `default` template here has a branch for the `developer` role and
+    /// the `tool_use` one has none, so only a request that declares a list
+    /// has its developer message merged to the front.
+    #[test]
+    fn a_declared_empty_tools_list_orders_the_media_by_the_tool_use_template() {
+        let dir = write_minimal_tiktoken_dir(
+            r#"{"chat_template": [
+                {"name": "default", "template": "{% for message in messages %}{% if message['role'] == 'developer' %}<dev>{% endif %}{{ message['content'] }}{% endfor %}"},
+                {"name": "tool_use", "template": "{% for message in messages %}{{ message['content'] }}{% endfor %}"}]}"#,
+            None,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+
+        let roles = ["user", "developer"];
+        assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
+        for declared in [0, 1] {
+            assert_eq!(
+                tokenizer.rendered_message_order(&roles, Some(declared)),
+                Some(vec![1, 0])
+            );
+        }
     }
 
     #[test]
@@ -2057,10 +2746,27 @@ mod tests {
         writeln!(f, "IQ== 0").unwrap();
         writeln!(f, "Ig== 1").unwrap();
 
-        let encoder = load_tiktoken_bpe(file_path.to_str().unwrap()).unwrap();
+        let file = load_tiktoken_bpe(file_path.to_str().unwrap()).unwrap();
+        let encoder = file.by_token();
         assert_eq!(encoder.len(), 2);
-        assert_eq!(encoder.get(&vec![0x21u8]), Some(&0));
-        assert_eq!(encoder.get(&vec![0x22u8]), Some(&1));
+        assert_eq!(encoder.get(&[0x21u8][..]), Some(&0));
+        assert_eq!(encoder.get(&[0x22u8][..]), Some(&1));
+    }
+
+    #[test]
+    fn a_rank_line_that_is_not_one_space_reads_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.tiktoken");
+        std::fs::write(&path, "IQ==\t0\nIg==  1\nIw== 2 extra\n").unwrap();
+        let file = load_tiktoken_bpe(path.to_str().unwrap()).unwrap();
+        let encoder = file.by_token();
+        assert_eq!(encoder.get(&[0x21u8][..]), Some(&0));
+        assert_eq!(encoder.get(&[0x22u8][..]), Some(&1));
+        assert_eq!(encoder.get(&[0x23u8][..]), Some(&2));
+
+        std::fs::write(&path, " 0\n").unwrap();
+        let error = load_tiktoken_bpe(path.to_str().unwrap()).unwrap_err();
+        assert_eq!(error.to_string(), "missing rank in tiktoken file");
     }
 
     #[test]
@@ -2111,7 +2817,8 @@ mod tests {
 
     /// An id that is both a rank and an added token answers the added token,
     /// as the text map did (it inserted the added tokens last) and as the
-    /// other backend orders them; the text-to-id map keeps both texts.
+    /// other backend orders them; both texts answer the id. The table holds
+    /// the ranks' texts already, so the map by text keeps that token alone.
     #[test]
     fn an_added_token_shadows_a_rank_sharing_its_id() {
         let dir = tempfile::tempdir().unwrap();
@@ -2132,6 +2839,7 @@ mod tests {
         assert_eq!(tokenizer.id_to_token(66).as_deref(), Some("B"));
         assert_eq!(tokenizer.token_to_id("<|shadow|>"), Some(65));
         assert_eq!(tokenizer.token_to_id("A"), Some(65));
+        assert_eq!(tokenizer.vocab.keys().collect::<Vec<_>>(), ["<|shadow|>"]);
     }
 
     #[test]
@@ -2304,6 +3012,65 @@ mod tests {
         dir
     }
 
+    /// A file the direct encoder takes loads without its own encoder and
+    /// no call builds it: not an encode, a decode, a token's text or a
+    /// stream's end, and not an id outside the vocabulary, whose error the
+    /// table writes in the words the own encoder gives it.
+    #[test]
+    fn a_taken_file_answers_without_its_own_encoder() {
+        let dir = split_vocabulary_dir();
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let encoding = tokenizer.encode("a中<|open|>", false).unwrap();
+        let ids = encoding.token_ids();
+        assert_eq!(ids, [97, 256, 0xAD, 301]);
+        assert_eq!(tokenizer.decode(ids, false).unwrap(), "a中<|open|>");
+        assert_eq!(tokenizer.id_to_token(97).as_deref(), Some("a"));
+        // The end of a stream on a cut character reads the ids' bytes.
+        tokenizer
+            .finish_decode(&mut vec![97, 256], &mut String::new(), &mut 0, false)
+            .unwrap();
+        let unknown = tokenizer.decode(&[97, 302, 303], false).unwrap_err();
+        assert!(tokenizer.tokenizer.built.get().is_none());
+
+        let own = tokenizer.tokenizer.get().unwrap();
+        assert_eq!(
+            unknown.to_string(),
+            format!(
+                "tiktoken decode failed for unknown token id: {}",
+                own.decode(&[97, 302, 303]).unwrap_err()
+            )
+        );
+        assert_eq!(own.encode_with_special_tokens("a中<|open|>"), ids);
+        assert_eq!(own.decode(ids).unwrap(), "a中<|open|>");
+    }
+
+    /// A load that leaves the own encoder unbuilt compiles only a pattern the
+    /// crate does not ship: this test is that compile for the shipped ones,
+    /// and another pattern the library refuses still fails the load.
+    #[test]
+    fn a_load_compiles_only_a_pattern_the_crate_does_not_ship() {
+        for pattern in SHIPPED_PATTERNS {
+            CoreBPE::new(FxHashMap::default(), FxHashMap::default(), pattern).unwrap();
+        }
+        // The direct encoder takes this pattern; the library refuses its size.
+        let unshipped = tekken::PATTERN.replace(r"|\p{N}|", r"|\p{N}{2000}|");
+        let mut file: serde_json::Value =
+            serde_json::from_str(&tekken::testing::minimal()).unwrap();
+        file["config"]["pattern"] = unshipped.into();
+        let dir = tekken::testing::dir_with(&file.to_string());
+        let path = dir.path().join(tekken::FILE_NAME);
+        let read = tekken::read(&path).unwrap();
+        let mut specials: Vec<_> = read.specials.into_iter().collect();
+        specials.sort();
+        assert!(NativeEncoder::from_ranks(
+            &tekken::by_token(&read.ranks).unwrap(),
+            &read.pattern,
+            &specials
+        )
+        .is_ok());
+        assert!(TiktokenTokenizer::from_tekken_file(&path).is_err());
+    }
+
     /// A tiktoken-file checkpoint reads the processor's legacy
     /// `chat_template.json` beside it as the conversion of a checkpoint
     /// does: a request without tools renders through the processor's
@@ -2467,6 +3234,105 @@ mod tests {
         let (pieces, finish) = stream_then_finish(&tokenizer, &[5], false);
         assert_eq!(pieces, [""]);
         assert_eq!(finish, " ");
+    }
+
+    /// Direct `ByteLevelIncremental::seed` on a tiktoken vocabulary suppresses
+    /// seed-held bytes on an immediate `finish_into`, leaves the decoder clean
+    /// afterward, clears the guard on a slow `step` or `step_into` so a
+    /// subsequent withheld tail still flushes, and keeps `main`'s pre-existing
+    /// continuation behavior
+    /// (`seed([5]) + step(3) -> " é"`, matching both `Sequence` and the window
+    /// step — kept as `main`'s behavior, not endorsed).
+    #[test]
+    fn seeded_tiktoken_incremental_suppresses_immediate_finish_and_keeps_mains_continuation() {
+        let dir = write_tiktoken_dir(
+            PARTIAL_BYTE_TIKTOKEN_MODEL,
+            r#"{"added_tokens_decoder": {"6": {"content": "[EOS]", "special": true}}}"#,
+            None,
+        );
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(TiktokenTokenizer::from_dir(dir.path()).unwrap());
+
+        for skip in [false, true] {
+            // Immediate finish after seed releases nothing and leaves decoder clean.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("immediate finish"));
+            assert_eq!(out, "");
+
+            let mut fresh = tokenizer.sequence_decoder(skip).expect("fresh");
+            for &id in &[0u32, 2, 3] {
+                assert_eq!(dec.step(id).expect("after"), fresh.step(id).expect("fresh"));
+            }
+            let (mut after_tail, mut fresh_tail) = (String::new(), String::new());
+            assert_eq!(
+                dec.finish_into(&mut after_tail).expect("after tail"),
+                fresh.finish_into(&mut fresh_tail).expect("fresh tail")
+            );
+            assert_eq!(after_tail, fresh_tail);
+
+            // Continuing stream keeps `main`'s bytes (" é") on direct decoder,
+            // `Sequence::with_tokens_and_options`, and generic `decode_step`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            assert_eq!(dec.step(3).expect("step 3"), " \u{00E9}");
+
+            let mut seq = Sequence::with_tokens_and_options(Arc::clone(&tokenizer), vec![5], skip);
+            let mut seq_out = String::new();
+            assert!(seq.append_token_into(3, &mut seq_out).expect("seq step"));
+            assert_eq!(seq_out, " \u{00E9}");
+
+            let mut win_ids = vec![5u32];
+            let mut win_prefix = String::new();
+            let mut win_idx = win_ids.len();
+            let win_out = tokenizer
+                .decode_step(3, &mut win_ids, &mut win_prefix, &mut win_idx, skip)
+                .expect("window step");
+            assert_eq!(win_out.as_deref(), Some(" \u{00E9}"));
+
+            // Slow step after seed clears the immediate-finish guard so a tail
+            // held after a generated token still flushes at `finish_into`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            assert_eq!(dec.step(2).expect("step 2"), "");
+            let mut tail = String::new();
+            assert!(dec.finish_into(&mut tail).expect("tail after step"));
+            assert_eq!(tail, " \u{FFFD}");
+
+            // `step_into` clears the guard as `step` does.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            let mut tail = String::new();
+            assert!(!dec.step_into(2, &mut tail).expect("step_into 2"));
+            assert!(dec.finish_into(&mut tail).expect("tail after step_into"));
+            assert_eq!(tail, " \u{FFFD}");
+
+            // A seed-held lead byte the next token completes streams at once,
+            // and bytes withheld after it still flush at `finish_into`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[2]).expect("seed");
+            let mut out = String::new();
+            assert!(dec.step_into(3, &mut out).expect("step_into 3"));
+            assert_eq!(out, "\u{00E9}");
+            assert!(!dec.step_into(4, &mut out).expect("step_into 4"));
+            assert!(dec.finish_into(&mut out).expect("finish after step_into"));
+            assert_eq!(out, "\u{00E9}\u{FFFD}");
+
+            // A failed `seed` (`[5, u32::MAX]`) resets pending bytes so
+            // `finish_into` emits nothing and an immediate step without
+            // `finish_into` first also matches a fresh stream.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            assert!(dec.seed(&[5, u32::MAX]).is_err());
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("finish after failed seed"));
+            assert_eq!(out, "");
+            assert!(dec.seed(&[5, u32::MAX]).is_err());
+            let mut fresh = tokenizer.sequence_decoder(skip).expect("fresh");
+            for &id in &[0u32, 2, 3] {
+                assert_eq!(dec.step(id).expect("after"), fresh.step(id).expect("fresh"));
+            }
+        }
     }
 
     /// The same end through the generic decoder (no per-id table because an
@@ -2904,7 +3770,11 @@ mod tests {
         ] {
             assert_eq!(
                 tokenizer.encode(text, false).unwrap().token_ids(),
-                tokenizer.tokenizer.encode_with_special_tokens(text),
+                tokenizer
+                    .tokenizer
+                    .get()
+                    .unwrap()
+                    .encode_with_special_tokens(text),
                 "{text:?}"
             );
         }
@@ -3529,7 +4399,12 @@ mod tests {
         assert_eq!(other.encode(&text, false).unwrap().token_ids(), &whole[..]);
         let expected: Vec<TokenIdType> = checkpoint_pieces(&text)
             .into_iter()
-            .flat_map(|piece| kimi.tokenizer.encode_with_special_tokens(piece))
+            .flat_map(|piece| {
+                kimi.tokenizer
+                    .get()
+                    .unwrap()
+                    .encode_with_special_tokens(piece)
+            })
             .collect();
         assert_eq!(expected, pieces);
     }
@@ -3880,12 +4755,12 @@ mod tests {
         assert!(ids.contains(&100257));
         assert_eq!(
             tokenizer.decode(&ids, false).unwrap(),
-            tokenizer.tokenizer.decode(&ids).unwrap()
+            tokenizer.tokenizer.get().unwrap().decode(&ids).unwrap()
         );
         let kept: Vec<TokenIdType> = ids.iter().copied().filter(|id| *id != 100257).collect();
         assert_eq!(
             tokenizer.decode(&ids, true).unwrap(),
-            tokenizer.tokenizer.decode(&kept).unwrap()
+            tokenizer.tokenizer.get().unwrap().decode(&kept).unwrap()
         );
     }
 
@@ -3914,5 +4789,15 @@ mod tests {
                 .contains("tiktoken decode failed for unknown token id"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A built-in encoding's size counts its ranks only; its special tokens
+    /// lie past them, and `max_token_id` reaches the largest
+    /// (`<|endofprompt|>`, 100276, on `cl100k_base`).
+    #[test]
+    fn max_token_id_reaches_a_built_in_encodings_special_tokens() {
+        let tokenizer = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
+        assert_eq!(tokenizer.vocab_size(), 100256);
+        assert_eq!(tokenizer.max_token_id(), Some(100276));
     }
 }

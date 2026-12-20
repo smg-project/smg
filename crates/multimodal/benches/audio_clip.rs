@@ -1,35 +1,22 @@
-//! Benchmark: a 30 s audio clip through the request path: the clip's bytes decoded to mono
-//! samples, and the samples through the audio frontend's batch entry, the one the gateway calls
-//! with a request's clips (it takes the decoded samples by copy today). One clip alone, both
-//! steps together, and eight clips at once on the runtime, as a loaded gateway runs them. Beside
-//! the rows, the allocation calls one clip makes on each step, counted by this binary's own
-//! allocator.
-//!
-//! The clip is a 16 kHz PCM WAV written in memory (a tone with a little broadband content, the
-//! same bytes every run), so the decode row prices the container walk and the sample conversion,
-//! not a codec; a compressed clip costs more inside the decoder and the same after it. The
-//! frontend's inner loops (the STFT and the mel projection on decoded samples) have rows of their
-//! own in the frontend bench; this file prices the clip's path around them.
-//!
-//! Run:  cargo bench -p llm-multimodal --bench audio_clip
+//! Run: `cargo bench -p llm-multimodal --bench audio_clip`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-#![expect(
-    unsafe_code,
-    reason = "a counting global allocator reports the allocation calls of a clip beside its time"
+
+#[path = "../tests/common/counting_alloc.rs"]
+#[expect(
+    dead_code,
+    reason = "the bench reads the counters, not the pins' refusal or recording"
 )]
+mod counting_alloc;
 
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
     hint::black_box,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
 use bytes::Bytes;
+use counting_alloc::{Counting, CALLS};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use llm_multimodal::{
     audio::{
@@ -39,34 +26,9 @@ use llm_multimodal::{
     AudioClip, AudioSource, PreprocessedEncoderInputs,
 };
 
-/// Allocation and reallocation calls made through the global allocator so far.
-static CALLS: AtomicUsize = AtomicUsize::new(0);
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        CALLS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the layout is the caller's, handed to the system allocator unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        CALLS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The allocation calls `work` makes, on whichever thread (the runtime is idle otherwise).
 fn allocations_during<T>(work: impl FnOnce() -> T) -> usize {
     let before = CALLS.load(Ordering::Relaxed);
     black_box(work());
@@ -76,8 +38,6 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> usize {
 const SAMPLE_RATE: u32 = 16_000;
 const SECONDS: u32 = 30;
 
-/// A 30 s mono 16-bit PCM WAV: a tone plus a little broadband content, so the mel filter bank
-/// sees energy across its bins; no clock-seeded randomness, two runs decode the same bytes.
 fn wav() -> Vec<u8> {
     let count = SAMPLE_RATE * SECONDS;
     let data_bytes = count * 2;
@@ -107,15 +67,12 @@ fn wav() -> Vec<u8> {
     bytes
 }
 
-/// The bytes decoded as the media connector decodes them: the clip's buffer handed over by
-/// reference count, read in place.
 fn decode(runtime: &tokio::runtime::Runtime, bytes: &Bytes) -> DecodedAudio {
     runtime
         .block_on(decode_audio_mono_f32(bytes.clone()))
         .unwrap()
 }
 
-/// The decoded clip as the gateway holds it for the frontend.
 fn clip(decoded: DecodedAudio) -> Arc<AudioClip> {
     Arc::new(AudioClip::new(
         Bytes::new(),
@@ -125,13 +82,10 @@ fn clip(decoded: DecodedAudio) -> Arc<AudioClip> {
     ))
 }
 
-/// A frontend's batch entry over the clips, the one the gateway calls.
 fn mel(processor: &dyn AudioPreProcessor, clips: &[Arc<AudioClip>]) -> PreprocessedEncoderInputs {
     processor.preprocess(clips).unwrap()
 }
 
-/// `count` clips at once: each decoded on the runtime and run through the frontend on its
-/// blocking pool, as a gateway under load runs them.
 fn concurrent(
     runtime: &tokio::runtime::Runtime,
     processor: &Arc<Qwen3AudioProcessor>,
@@ -212,8 +166,6 @@ fn bench_audio_clip(c: &mut Criterion) {
     );
     group.finish();
 
-    // The sibling frontends on the same clip: the dMel bins of the Inkling
-    // family and the log-mel frames of the Parakeet family.
     let inkling = InklingAudioProcessor::new();
     let parakeet = ParakeetAudioProcessor::default();
     println!(

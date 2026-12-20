@@ -889,12 +889,13 @@ fn settling_a_normalized_tie_keeps_decoding_and_leaves_other_vocabularies_alone(
     );
 }
 
-/// The DeepSeek V4 encoder port stands in for the encoder module those
-/// checkpoints ship in place of a chat template. A checkpoint of the
-/// architecture that ships a template of its own renders through the
-/// template, as the engine's own renderer does.
+/// The architecture alone picks the renderer, as vLLM's and SGLang's servers
+/// pick it: a DeepSeek V4 checkpoint renders with the V4 encoder even when it
+/// ships a chat template of its own (`HuggingFaceTB/nanowhale-100m` writes
+/// DeepSeek-V3's turns there). Before, a template's presence alone switched
+/// the checkpoint to it.
 #[test]
-fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
+fn a_v4_architecture_checkpoint_renders_with_the_encoder_even_beside_a_template() {
     let temp = TempDir::new().unwrap();
     let tokenizer_path = temp.path().join("tokenizer.json");
     fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
@@ -904,14 +905,12 @@ fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
             .to_string(),
     )
     .unwrap();
-    assert!(matches!(
-        detect_renderer_from_config(temp.path(), false),
-        Renderer::DeepseekV4
-    ));
-    assert!(matches!(
-        detect_renderer_from_config(temp.path(), true),
-        Renderer::Jinja
-    ));
+    for has_template in [false, true] {
+        assert!(matches!(
+            detect_renderer_from_config(temp.path(), has_template),
+            Renderer::DeepseekV4
+        ));
+    }
 
     fs::write(
         temp.path().join("chat_template.jinja"),
@@ -919,14 +918,90 @@ fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
     )
     .unwrap();
     let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
-    assert_eq!(
+    let encoded = tokenizer
+        .apply_chat_template(
+            &[json!({"role": "user", "content": "Hi"})],
+            ChatTemplateParams::default(),
+        )
+        .unwrap();
+    assert!(encoded.contains("<｜User｜>Hi"), "{encoded}");
+}
+
+/// A replacement chat template on a GLM-5.3 checkpoint picks the renderer,
+/// as the load's template does: another template renders through Jinja,
+/// and GLM-5.3's own template brings GLM-5.3's encoder back.
+#[test]
+fn a_glm53_replacement_template_picks_the_renderer() {
+    const GLM53: &str = include_str!("../../../tests/fixtures/glm53/chat_template.jinja");
+    const PLAIN: &str = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}";
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        json!({"architectures": ["GlmMoeDsaForCausalLM"], "model_type": "glm_moe_dsa"}).to_string(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("chat_template.jinja"), GLM53).unwrap();
+    let load = || HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    let render = |tokenizer: &HuggingFaceTokenizer| {
         tokenizer
             .apply_chat_template(
                 &[json!({"role": "user", "content": "Hi"})],
-                ChatTemplateParams::default()
+                ChatTemplateParams::default(),
             )
+            .unwrap()
+    };
+
+    let mut tokenizer = load();
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+    tokenizer.set_chat_template(PLAIN.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Jinja));
+    assert_eq!(render(&tokenizer), "<user>Hi");
+    tokenizer.set_chat_template(GLM53.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+}
+
+/// A configuration that names only a `tool_use` template takes the
+/// processor's `chat_template.json` beside it as its default: the engine's
+/// server renders a request without tools through the processor's template
+/// and one with tools through `tool_use`, and so does the tokenizer.
+#[test]
+fn a_tool_use_only_checkpoint_takes_the_processor_template_as_its_default() {
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"chat_template": [
+            {"name": "tool_use", "template": "tool_use:{{ tools | length }}"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("chat_template.json"),
+        json!({"chat_template": "processor:{{ messages[0]['content'] }}"}).to_string(),
+    )
+    .unwrap();
+    let messages = [json!({"role": "user", "content": "Hi"})];
+    let tools = [json!({"type": "function", "function": {"name": "f", "parameters": {}}})];
+    let with_tools = || ChatTemplateParams {
+        tools: Some(&tools),
+        ..Default::default()
+    };
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        tokenizer
+            .apply_chat_template(&messages, ChatTemplateParams::default())
             .unwrap(),
-        "<user>Hi"
+        "processor:Hi"
+    );
+    assert_eq!(
+        tokenizer
+            .apply_chat_template(&messages, with_tools())
+            .unwrap(),
+        "tool_use:1"
     );
 }
 
@@ -987,6 +1062,41 @@ fn the_loader_reads_a_named_template_list_and_a_template_file_stands_alone() {
             .unwrap(),
         "f"
     );
+}
+
+/// The order of a request's media follows the template the request renders
+/// through, and a declared tools list picks the `tool_use` template of a
+/// named pair also where it holds no tool. The `default` template here has
+/// a branch for the `developer` role and the `tool_use` one has none, so
+/// only a request that declares a list has its developer message merged to
+/// the front.
+#[test]
+fn a_declared_empty_tools_list_orders_the_media_by_the_tool_use_template() {
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    let tool_use = "{% for message in messages %}{{ message['content'] }}{% endfor %}";
+    let default = "{% for message in messages %}{% if message['role'] == 'developer' %}<dev>\
+                   {% endif %}{{ message['content'] }}{% endfor %}";
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"chat_template": [
+            {"name": "default", "template": default},
+            {"name": "tool_use", "template": tool_use}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+
+    let roles = ["user", "developer"];
+    assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
+    for declared in [0, 1] {
+        assert_eq!(
+            tokenizer.rendered_message_order(&roles, Some(declared)),
+            Some(vec![1, 0])
+        );
+    }
 }
 
 /// A multimodal checkpoint may ship the processor's legacy
@@ -1274,4 +1384,318 @@ fn an_owned_render_of_a_string_format_template_leaves_the_strings_alone() {
         .unwrap();
     assert_eq!(owned.text, borrowed.text, "the same prompt either way");
     assert_eq!(borrowed.text, "system:Be brief.\nuser:Hi\n");
+}
+
+#[test]
+fn an_id_asks_the_model_itself_and_the_set_remembers_a_token() {
+    // The model's own lookup answers for an id, and the set remembers the
+    // ids it answered for with a token: a second pass asks only for the ids
+    // the set does not hold. So the gap of a word vocabulary reads as no
+    // token, and both ids of a text a list holds twice read as tokens,
+    // though a map of that list keeps one of them alone. Built in memory,
+    // the load read no largest id and the set ends with the word of 64 ids
+    // that holds the count of tokens: `far` (200) of the word vocabulary
+    // lies past it and asks every time.
+    use super::model_lookups;
+    let word = serde_json::json!({
+        "type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "x": 1, "far": 200}
+    });
+    let list = serde_json::json!({
+        "type": "Unigram", "unk_id": 0,
+        "vocab": [["[UNK]", 0.0], ["x", -1.0], ["x", -2.0], ["far", -3.0]]
+    });
+    let models = [
+        ("a word vocabulary with a gap", word),
+        ("a list with one text twice", list),
+    ];
+    for (name, model) in models {
+        let definition = serde_json::json!({
+            "version": "1.0", "added_tokens": [], "model": model, "decoder": {"type": "Fuse"}
+        });
+        let native =
+            tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+        let wrapped = HuggingFaceTokenizer::from_tokenizer(native.clone());
+        let model = native.get_model();
+        // The tokens of either model under 64: the one word of its set.
+        let remembered = (0..64u32)
+            .filter(|&id| tokenizers::Model::id_to_token(model, id).is_some())
+            .count() as u64;
+        assert!(wrapped.dense_end().is_none(), "{name}: no largest id read");
+        for (pass, asks) in [(1, 256), (2, 256 - remembered)] {
+            let before = model_lookups();
+            for id in 0..256u32 {
+                let answered = tokenizers::Model::id_to_token(model, id).is_some();
+                assert_eq!(
+                    !wrapped.model_has_no_token(id),
+                    answered,
+                    "{name} id={id} pass={pass}"
+                );
+            }
+            assert_eq!(
+                model_lookups() - before,
+                asks,
+                "{name} pass={pass}: the lookups of the model"
+            );
+        }
+    }
+}
+
+#[test]
+fn ids_read_at_the_load_ask_the_model_only_across_a_gap() {
+    // A byte-pair model behind a bare `ByteFallback` decoder, loaded from a
+    // file: no table reads it, and the load read its largest id. Where the
+    // ids have no gap a compare answers and the model is asked nothing; two
+    // texts on one id hide a gap from it, and the hidden id (2) reads as a
+    // token. Across a gap a set up to the largest id remembers the tokens:
+    // each id asks the model once, an id without a token every time. Where
+    // the largest id lies more than 64 ids a token up there is no set, and
+    // every id asks every time. Those answers are the model's own.
+    use super::model_lookups;
+    // Each vocabulary, the end of its ids where a compare answers, and the
+    // lookups of a first and a second pass over 64 ids and one far past.
+    let vocabularies = [
+        ("no gap", json!({"a": 0, "b": 1, "c": 2}), Some(3), [0, 0]),
+        (
+            "a hidden gap",
+            json!({"a": 0, "b": 1, "twin": 1, "c": 3}),
+            Some(4),
+            [0, 0],
+        ),
+        ("a gap", json!({"a": 0, "b": 1, "far": 20}), None, [65, 62]),
+        (
+            "a gap too wide for a set",
+            json!({"a": 0, "b": 1, "far": 5_000}),
+            None,
+            [65, 65],
+        ),
+    ];
+    for (name, vocab, end, asks) in vocabularies {
+        let definition = json!({
+            "version": "1.0", "added_tokens": [],
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "decoder": {"type": "ByteFallback"}
+        });
+        let definition = serde_json::to_vec(&definition).unwrap();
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("tokenizer.json");
+        fs::write(&path, &definition).unwrap();
+        let wrapped = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+        let native = tokenizers::Tokenizer::from_bytes(definition).unwrap();
+        let model = native.get_model();
+        assert_eq!(wrapped.dense_end(), end, "{name}: the end of the ids");
+        for (pass, asks) in (1..).zip(asks) {
+            let before = model_lookups();
+            for id in (0..64u32).chain([5_000]) {
+                let token = match end {
+                    Some(end) => id < end,
+                    None => tokenizers::Model::id_to_token(model, id).is_some(),
+                };
+                assert_eq!(
+                    !wrapped.model_has_no_token(id),
+                    token,
+                    "{name} id={id} pass={pass}"
+                );
+            }
+            assert_eq!(
+                model_lookups() - before,
+                asks,
+                "{name} pass={pass}: the lookups of the model"
+            );
+        }
+    }
+}
+
+/// The DeepSeek V4 and V4.1 renderers write the request's response format
+/// (the gateway's `response_format` kwarg) as the encoder's
+/// `## Response Format:` block after the tools on the system message that
+/// carries them, or, without tools, on a system message at the very start
+/// (V4 puts both there in any case). The prompts compared whole (thinking off) are DeepSeek's API's
+/// for these requests (deepseek-recipe 0.2.3, whose prompt token counts the
+/// live API matched); the other checks pin where the block goes.
+/// V4 writes nothing for a `json_object`, for which the API writes a sentence
+/// of its own, and V3.2, which the API does not serve, writes nothing at all;
+/// nor does a `text` format, a `null` kwarg or an empty schema.
+#[test]
+fn the_deepseek_renderers_write_the_requests_response_format() {
+    let render = |config: &serde_json::Value,
+                  messages: &[serde_json::Value],
+                  tools: Option<&[serde_json::Value]>,
+                  format: Option<serde_json::Value>,
+                  thinking: Option<bool>|
+     -> String {
+        let temp = TempDir::new().unwrap();
+        let tokenizer_path = temp.path().join("tokenizer.json");
+        fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+        fs::write(temp.path().join("config.json"), config.to_string()).unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+        let kwargs: HashMap<String, serde_json::Value> = format
+            .into_iter()
+            .map(|format| ("response_format".to_string(), format))
+            .collect();
+        tokenizer
+            .apply_chat_template(
+                messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    thinking,
+                    tools,
+                    template_kwargs: Some(&kwargs),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let block = |schema: &str| {
+        format!(
+            "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
+        )
+    };
+    let schema =
+        r#"{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}"#;
+    let json_schema = json!({"type": "json_schema", "json_schema": {
+        "name": "answer",
+        "schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+    }});
+    let json_object = json!({"type": "json_object"});
+    let v41 = json!({"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"});
+    let v4 = json!({"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"});
+    let v32 = json!({"architectures": ["DeepseekV32ForCausalLM"], "model_type": "deepseek_v32"});
+    let user = [json!({"role": "user", "content": "USR1 json"})];
+    let system_user = [
+        json!({"role": "system", "content": "SYS1 json"}),
+        json!({"role": "user", "content": "USR2 json"}),
+    ];
+    let off = Some(false);
+
+    // DeepSeek's API's prompts.
+    assert_eq!(
+        render(&v41, &user, None, Some(json_object.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
+            block(r#"{"type": "json_object"}"#)
+        )
+    );
+    assert_eq!(
+        render(&v41, &user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+    assert_eq!(
+        render(&v41, &system_user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>SYS1 json{}<｜User｜>USR2 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+    assert_eq!(
+        render(&v4, &user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+    assert_eq!(
+        render(&v4, &system_user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜>SYS1 json{}<｜User｜>USR2 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+
+    // With thinking on, the block still ends the system message, after
+    // V4.1's effort line.
+    for config in [&v41, &v4] {
+        let text = render(config, &user, None, Some(json_schema.clone()), None);
+        assert!(
+            text.contains(&format!("{}<｜User｜>USR1 json", block(schema))),
+            "{config}: {text}"
+        );
+    }
+    let text = render(&v41, &user, None, Some(json_schema.clone()), None);
+    let effort_at = text.find("Reasoning Effort").expect("V4.1's effort line");
+    let format_at = text.find("## Response Format:").expect("the format block");
+    assert!(effort_at < format_at, "{text}");
+
+    // With tools, the block follows them on the same system message, also
+    // where V4.1's first system message stands past the conversation's start.
+    let tool = [
+        json!({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}),
+    ];
+    for config in [&v41, &v4] {
+        let text = render(config, &user, Some(&tool), Some(json_schema.clone()), off);
+        let tools_at = text.find("get_weather").expect("the tools block");
+        let format_at = text.find("## Response Format:").expect("the format block");
+        assert!(tools_at < format_at, "{config}: {text}");
+        assert!(
+            text.contains(&format!("{}<｜User｜>", block(schema))),
+            "{config}: {text}"
+        );
+    }
+    let later_system = [
+        json!({"role": "user", "content": "USR1 json"}),
+        json!({"role": "system", "content": "SYS2 json"}),
+        json!({"role": "user", "content": "USR3 json"}),
+    ];
+    let text = render(
+        &v41,
+        &later_system,
+        Some(&tool),
+        Some(json_schema.clone()),
+        off,
+    );
+    let system_at = text.find("<｜System｜>SYS2 json").expect("the system turn");
+    let tools_at = text.find("get_weather").expect("the tools block");
+    let format_at = text.find("## Response Format:").expect("the format block");
+    assert!(system_at < tools_at && tools_at < format_at, "{text}");
+    assert!(
+        text.contains(&format!("{}<｜User｜>USR3 json", block(schema))),
+        "{text}"
+    );
+
+    // Without tools, V4.1's block goes on a system message at the very
+    // start, an empty one put first, even where the conversation holds a
+    // system message further on: DeepSeek's API's prompt.
+    assert_eq!(
+        render(&v41, &later_system, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜System｜>SYS2 json\
+             <｜User｜>USR3 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+
+    // Nothing is written for V4's JSON object or for V3.2.
+    assert_eq!(
+        render(&v4, &user, None, Some(json_object.clone()), off),
+        "<｜begin▁of▁sentence｜><｜User｜>USR1 json<｜Assistant｜></think>"
+    );
+    let v32_text = render(&v32, &user, Some(&tool), Some(json_schema.clone()), off);
+    assert!(v32_text.contains("get_weather"), "{v32_text}");
+    assert!(!v32_text.contains("## Response Format"), "{v32_text}");
+
+    // A text format, a `null` kwarg and an empty schema render the prompt of
+    // the request without one, no system turn added: a conversation that
+    // opens with an assistant turn shows one on V4 too, which writes no
+    // system token.
+    let empty_schema =
+        json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": {}}});
+    let assistant_first = [
+        json!({"role": "assistant", "content": "ANS1 json"}),
+        json!({"role": "user", "content": "USR2 json"}),
+    ];
+    for config in [&v41, &v4] {
+        for messages in [&user[..], &assistant_first[..]] {
+            let plain = render(config, messages, None, None, off);
+            for format in [json!({"type": "text"}), json!(null), empty_schema.clone()] {
+                assert_eq!(
+                    render(config, messages, None, Some(format.clone()), off),
+                    plain,
+                    "{config} {format}"
+                );
+            }
+        }
+    }
 }

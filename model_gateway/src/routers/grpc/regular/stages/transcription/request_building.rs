@@ -1,6 +1,3 @@
-//! Transcription request building: reuse the chat backend-request build path
-//! on the request synthesized in preparation, producing a transcription spec.
-
 use async_trait::async_trait;
 use axum::response::Response;
 use openai_protocol::profile::ProviderProfile;
@@ -19,11 +16,8 @@ use crate::routers::{
     },
 };
 
-/// Transcription request building stage.
-///
-/// Transcription is Regular-only (the pipeline is never built under PD/EPD),
-/// so the backend plan is always a single request with no PD metadata — this
-/// stage carries no disaggregation parameters.
+/// Transcription is Regular-only (never built under PD/EPD), so the plan is a single request with
+/// no PD metadata.
 pub(crate) struct TranscriptionRequestBuildingStage;
 
 impl TranscriptionRequestBuildingStage {
@@ -55,15 +49,11 @@ impl BuildStage for TranscriptionRequestBuildingStage {
             ));
         };
 
-        // The backend request is chat-shaped: reuse the chat build path on the
-        // request synthesized in preparation. Regular-only, so a single-plan
-        // request with no PD metadata and no tool constraints. The profile is
-        // the one the shared chat preparation derived for that request.
         let provider = ctx
             .state
             .provider
             .unwrap_or_else(|| ProviderProfile::for_model(&chat_request.model));
-        let (plan, stamp, _) = build_chat_backed_plan(
+        let (plan, stamp) = build_chat_backed_plan(
             ctx,
             &chat_request,
             provider,
@@ -75,6 +65,7 @@ impl BuildStage for TranscriptionRequestBuildingStage {
             FormatSetAside::default(),
             None,
             false,
+            Vec::new(),
             "transcription-",
             PlanSettings {
                 inject_pd_metadata: false,

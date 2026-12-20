@@ -1,11 +1,7 @@
 //! Compact serializable snapshot of a radix tree.
 //!
-//! Used by the mesh sync protocol as an alternative to the flat `TreeState`
-//! operation list. The structure-preserving format shares common prefixes,
-//! reducing wire size from ~40 MB to ~2-4 MB for a tree with 2048 entries
-//! sharing 80% prefixes. Receivers in `controller.rs` and `ping_server.rs`
-//! accept both `TreeState` and `TreeSnapshot` payloads under the
-//! `tree_state_lz4` policy type.
+//! `StringTree::snapshot` writes it; `StringTree::from_snapshot` and `StringTree::merge_snapshot`
+//! read it.
 //!
 //! Wire format: flattened pre-order node list.  Each node stores its
 //! edge label and tenant list.  Children are implicitly ordered by
@@ -23,9 +19,6 @@ pub struct TreeSnapshot {
 /// A single node in the serialized tree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SnapshotNode {
-    /// Edge label — the text on this edge from parent.
-    /// For string trees: UTF-8 string of the shared prefix segment.
-    /// For token trees: will use a separate type.
     pub edge: String,
     /// Tenants (workers) that have this prefix cached,
     /// with their last-access epoch.
@@ -35,7 +28,6 @@ pub struct SnapshotNode {
 }
 
 impl TreeSnapshot {
-    /// Create an empty snapshot.
     pub fn empty() -> Self {
         Self { nodes: Vec::new() }
     }
@@ -62,49 +54,5 @@ impl TreeSnapshot {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_snapshot_round_trip() {
-        let snapshot = TreeSnapshot {
-            nodes: vec![
-                SnapshotNode {
-                    edge: String::new(),
-                    tenants: vec![("worker-1".to_string(), 100)],
-                    child_count: 2,
-                },
-                SnapshotNode {
-                    edge: "Hello ".to_string(),
-                    tenants: vec![("worker-1".to_string(), 100)],
-                    child_count: 1,
-                },
-                SnapshotNode {
-                    edge: "world".to_string(),
-                    tenants: vec![("worker-1".to_string(), 100)],
-                    child_count: 0,
-                },
-                SnapshotNode {
-                    edge: "Goodbye".to_string(),
-                    tenants: vec![("worker-2".to_string(), 200)],
-                    child_count: 0,
-                },
-            ],
-        };
-
-        let bytes = snapshot.to_bytes().unwrap();
-        let restored = TreeSnapshot::from_bytes(&bytes).unwrap();
-        assert_eq!(snapshot, restored);
-    }
-
-    #[test]
-    fn test_empty_snapshot() {
-        let snapshot = TreeSnapshot::empty();
-        assert_eq!(snapshot.node_count(), 0);
-        assert_eq!(snapshot.total_edge_bytes(), 0);
-
-        let bytes = snapshot.to_bytes().unwrap();
-        let restored = TreeSnapshot::from_bytes(&bytes).unwrap();
-        assert_eq!(snapshot, restored);
-    }
-}
+#[path = "../tests/unit/snapshot/tests.rs"]
+mod tests;

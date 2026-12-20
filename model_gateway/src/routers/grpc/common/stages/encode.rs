@@ -1,63 +1,72 @@
-//! EPD encode stage: plan the encode handoff the selection's runtime takes.
-//!
-//! Runs after client acquisition and before request building and lands its
-//! plan in `ProcessingState::encode_outputs`:
-//!
-//! - a rendezvous handoff: borrows the multimodal intermediate, mints one
-//!   bootstrap room per encode item and serializes the encode payload with
-//!   pixels for the encode workers; request building injects the per-item
-//!   bootstrap info into the prefill request and drops the prefill pixels,
-//!   request execution dispatches the encode jobs alongside the prefill/decode
-//!   dispatch;
-//! - a push handoff: names the encoder the built prompt goes to first (under
-//!   an image anchor, the encoders its images fan out to) and the consumer
-//!   destination its transfers go to, and refuses what the handoff cannot
-//!   carry; request execution runs that encode call before the
-//!   prefill/decode dispatch.
-//!
-//! Also owns the rendezvous items' assembly and transport-specific tensor
-//! payloads; the sends to the encode workers live in the backend layer.
-
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use axum::response::Response;
-use rand::RngExt;
+use futures::future::try_join_all;
+use llm_multimodal::{ImageDetail, MediaContentPart};
+use sha2::{Digest, Sha256};
+#[cfg(test)]
+use smg_grpc_client::sglang_managed::proto;
 use smg_grpc_client::{
-    common_proto, tokenspeed_encoder::tokenspeed_encoder_proto as tokenspeed_encoder,
+    common_proto,
+    sglang_encoder_proto::EncodeRequest,
+    sglang_managed::{Limits, PreparedAttempt, PreparedDetail, PreparedMedia},
+    sglang_proto,
+    tokenspeed_encoder::tokenspeed_encoder_proto as tokenspeed_encoder,
+    vllm_proto as vllm,
 };
-use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
+#[cfg(test)]
+use smg_worker::identity::basic::WorkerType;
+use smg_worker::{
+    connection::http_client::STALE_POOL_TLS_POLICY,
+    identity::basic::{
+        is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard,
+    },
+    pd::prepared_input,
+    worker::EngineDial,
+};
 use tracing::error;
 use uuid::Uuid;
 
-use super::{helpers::bootstrap_rendezvous, pd_protocol::EncodeHandoff, PipelineStage};
+use super::{
+    helpers::{bootstrap_rendezvous, mint_room},
+    pd_protocol::{DpPlacement, EncodeHandoff},
+    PipelineStage,
+};
+#[cfg(test)]
+use crate::routers::grpc::context;
 use crate::routers::{
+    common::placement::CountAtSend,
     error,
     grpc::{
         backend_client::{
-            backend_client_if_initialized, send_tokenspeed_encode_frame,
-            send_tokenspeed_encode_rpc, BackendClient,
+            backend_client_if_initialized, send_sglang_encode_rpc, send_tokenspeed_encode_frame,
+            send_tokenspeed_encode_rpc, BackendClient, EncodeDispatchFailure,
         },
         client::GrpcClient,
-        context::{ClientSelection, EncodeOutputs, RequestContext, WorkerSelection},
+        context::{ClientSelection, EncodeOutputs, RequestContext, RequestType, WorkerSelection},
         multimodal::{
-            assemble_tokenspeed_for_encode, assembly_error_response,
+            assemble_media_refs, assemble_tokenspeed_for_encode, assembly_error_response,
+            check_forwarded_references,
             ec_push::{push_destination, ImageFanout, PushEncodePlan},
-            mm_rdma_exporter, worker_supports_ec_transfer, MultimodalIntermediate,
+            media_plan_chat, media_plan_messages, mm_rdma_exporter, worker_supports_ec_transfer,
+            MmRefsError, MultimodalIntermediate,
         },
         proto_wrapper::{
             cleanup_mm_shm_handles, cleanup_tokenspeed_items_encoder_shm,
             collect_tokenspeed_multimodal_inputs_shm_handles, stage_tokenspeed_tensor_rdma,
             EncodeItemBootstrapInfo, TokenSpeedMultimodalData, TokenSpeedMultimodalItem,
         },
+        utils::tonic_ext::TonicStatusExt,
         zmq_client::EncodeRendezvous,
     },
 };
 
-/// No-op unless the request is multimodal and worker selection produced encode
-/// assignments; otherwise `encode_outputs` stays `None` and downstream stages
-/// take the plain prefill path.
 pub(crate) struct EncodeStage;
 
 impl EncodeStage {
@@ -68,8 +77,6 @@ impl EncodeStage {
 
 #[async_trait]
 impl PipelineStage for EncodeStage {
-    /// Plan the handoff the selection takes: the rendezvous rooms and encode
-    /// jobs, or the push arm's encoder and destination.
     async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
         let Some(workers) = ctx.state.workers.as_ref() else {
             return Ok(());
@@ -81,10 +88,21 @@ impl PipelineStage for EncodeStage {
             return Ok(());
         }
 
-        // Under a push handoff the encoder takes the built prompt during
-        // request execution; the stage names the encoder and the consumer
-        // destination and refuses what the handoff cannot carry. There is no
-        // per-item bootstrap rendezvous.
+        // If a prepared-input encoder is selected without the SGLang EPD adapter enabled, refuse
+        // explicitly instead of falling through to Rendezvous.
+        if workers.encode_handoff() == Some(EncodeHandoff::PreparedInput) {
+            if matches!(
+                ctx.state.encode_outputs,
+                Some(EncodeOutputs::PreparedInput(_))
+            ) {
+                return Ok(());
+            }
+            return Err(error::bad_request(
+                "sglang_epd_not_enabled",
+                "SGLang prepared-input EPD requires --epd-disaggregation with --backend sglang",
+            ));
+        }
+
         if workers.encode_handoff() == Some(EncodeHandoff::Push) {
             let plan = plan_push(
                 ctx.input.request_type.sampling_n(),
@@ -109,9 +127,8 @@ impl PipelineStage for EncodeStage {
             assembly_error_response(&e)
         })?;
 
-        // No items resolved to encode work: leave `encode_outputs` unset so
-        // request building takes the plain prefill path (with pixels) rather
-        // than the pixel-drop encode path.
+        // No items resolved to encode work: leave `encode_outputs` unset so request building takes
+        // the plain prefill path (with pixels).
         if plan.is_empty() {
             return Ok(());
         }
@@ -141,21 +158,16 @@ pub(crate) struct EncodeDispatchPlan {
 pub(crate) struct PreparedEncodeJob {
     item: PreparedEncodeItem,
     target: EncodeTarget,
+    worker: Arc<dyn Worker>,
     bootstrap_room: i64,
 }
 
-/// The encode worker a job goes to, by the transport that reaches it.
 pub(crate) enum EncodeTarget {
     /// A gRPC encode worker, by its URL.
-    Grpc(String),
-    /// A TokenSpeed encode server on the direct ZMQ lane: its worker, whose
-    /// connection carries the request, and the rendezvous the request names
-    /// (the server's own bootstrap address, which the prefill side pulls the
-    /// embedding from).
-    Zmq {
-        worker: Arc<dyn Worker>,
-        rendezvous: EncodeRendezvous,
-    },
+    Grpc,
+    /// On the ZMQ lane the rendezvous is the server's own bootstrap address, which the prefill side
+    /// pulls the embedding from.
+    Zmq { rendezvous: EncodeRendezvous },
 }
 
 impl EncodePlan {
@@ -187,8 +199,16 @@ impl EncodeDispatchPlan {
 }
 
 impl PreparedEncodeJob {
-    pub(crate) async fn dispatch(self) -> std::result::Result<(), String> {
-        self.item.dispatch(self.target, self.bootstrap_room).await
+    pub(crate) async fn dispatch(self, count: CountAtSend) -> std::result::Result<(), String> {
+        let _load = WorkerLoadGuard::with_key(Arc::clone(&self.worker), None);
+        self.item
+            .dispatch(
+                self.worker.as_ref(),
+                self.target,
+                self.bootstrap_room,
+                count,
+            )
+            .await
     }
 }
 
@@ -213,8 +233,10 @@ impl PreparedEncodeItem {
 
     pub(crate) async fn dispatch(
         mut self,
+        worker: &dyn Worker,
         target: EncodeTarget,
         bootstrap_room: i64,
+        count: CountAtSend,
     ) -> std::result::Result<(), String> {
         match &mut self {
             Self::TokenSpeed {
@@ -227,10 +249,9 @@ impl PreparedEncodeItem {
                     .take()
                     .ok_or_else(|| "encode item was already dispatched".to_string())?;
                 *cleanup_on_drop = false;
-                // Stage with bootstrap_room as the slot key (load-bearing), so
-                // into_proto(false) below does not re-stage with a random key.
-                // The ZMQ lane carries the tensor inline, never a remote pull.
-                if let (EncodeTarget::Grpc(_), Some(exporter)) = (&target, mm_rdma_exporter()) {
+                // Stage with bootstrap_room as the slot key (load-bearing), so into_proto(false)
+                // below does not re-stage with a random key.
+                if let (EncodeTarget::Grpc, Some(exporter)) = (&target, mm_rdma_exporter()) {
                     item.encoder_input =
                         stage_tokenspeed_tensor_rdma(exporter, bootstrap_room, item.encoder_input);
                 }
@@ -253,11 +274,21 @@ impl PreparedEncodeItem {
                     .unwrap_or_default();
                 let _shm_guard = TokenSpeedShmCleanupGuard(shm_handles);
                 match target {
-                    EncodeTarget::Grpc(endpoint) => {
-                        send_tokenspeed_encode_rpc(endpoint, request).await
+                    // Refuse before checkout too, so a revoked worker cannot replace a keyed pool.
+                    EncodeTarget::Grpc if !is_tls_policy_current(worker) => {
+                        Err(STALE_POOL_TLS_POLICY.to_string())
                     }
-                    EncodeTarget::Zmq { worker, rendezvous } => {
-                        send_tokenspeed_encode_frame(worker.as_ref(), &rendezvous, request).await
+                    EncodeTarget::Grpc => {
+                        send_tokenspeed_encode_rpc(
+                            worker.base_url(),
+                            EngineDial::for_worker(worker)?,
+                            request,
+                            count,
+                        )
+                        .await
+                    }
+                    EncodeTarget::Zmq { rendezvous } => {
+                        send_tokenspeed_encode_frame(worker, &rendezvous, request, count).await
                     }
                 }
             }
@@ -286,11 +317,6 @@ impl Drop for PreparedEncodeItem {
     }
 }
 
-/// The push arm's plan from the selection: the encoder of the prompt (under
-/// an image anchor, the encoders its images fan out to) and the consumer
-/// side's destination, refused where the handoff cannot carry the request
-/// (more than one sample, more than one encoder without an anchor to fan out
-/// on, a consumer without the transfer).
 fn plan_push(
     sampling_n: u32,
     workers: &WorkerSelection,
@@ -365,8 +391,7 @@ fn build_plan(
     let encode_assignments = workers
         .encode_assignments()
         .filter(|assignments| !assignments.is_empty())
-        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?
-        .to_vec();
+        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?;
 
     if encode_assignments.len() != items.len() {
         return Err(anyhow!(
@@ -388,11 +413,10 @@ fn build_plan(
             ));
         }
 
-        // 63-bit room: no in-flight dedup, so a 2^31 space birthday-collides
-        // under load (silent embedding cross-wire). See the proto field doc.
-        let bootstrap_room = rand::rng().random_range(0..i64::MAX);
-
         let worker = &assignment.worker;
+        // The encoder and prefill use the same room for the embedding. Its
+        // residue sends a rank-aware assignment to the selected encoder.
+        let bootstrap_room = mint_room(DpPlacement::RoomResidue, worker, i64::MAX);
         let backend = backend_client_if_initialized(worker.as_ref())?;
         let (bootstrap_host, bootstrap_port) = bootstrap_rendezvous(
             worker.bootstrap_host(),
@@ -409,19 +433,17 @@ fn build_plan(
         });
         let target = match worker.connection_mode() {
             ConnectionMode::Zmq => EncodeTarget::Zmq {
-                worker: Arc::clone(worker),
                 rendezvous: EncodeRendezvous {
                     bootstrap_host: bootstrap_host.to_string(),
                     bootstrap_port: i32::from(bootstrap_port),
                 },
             },
-            ConnectionMode::Grpc | ConnectionMode::Http => {
-                EncodeTarget::Grpc(worker.url().to_string())
-            }
+            ConnectionMode::Grpc | ConnectionMode::Http => EncodeTarget::Grpc,
         };
         jobs.push(PreparedEncodeJob {
             item,
             target,
+            worker: Arc::clone(worker),
             bootstrap_room,
         });
     }
@@ -432,10 +454,6 @@ fn build_plan(
     })
 }
 
-/// The encode items of an EPD request, assembled for its encode workers
-/// (`inline`: without /dev/shm, for an encode server on the ZMQ lane). A
-/// TokenSpeed prefill worker takes the items' embeddings out of band over
-/// either transport.
 fn prepare_items(
     intermediate: &MultimodalIntermediate,
     clients: Option<&ClientSelection>,
@@ -479,9 +497,6 @@ fn prepare_tokenspeed_items(
         .collect())
 }
 
-/// Display name of the engine runtime behind a client, for diagnostics. Keyed on
-/// the runtime, not the transport: a ZMQ worker reports its engine runtime
-/// (vLLM or TokenSpeed) the same as a gRPC worker for that engine.
 fn backend_name(client: &BackendClient) -> &'static str {
     match client.runtime_type() {
         RuntimeType::Sglang => "SGLang",
@@ -489,488 +504,364 @@ fn backend_name(client: &BackendClient) -> &'static str {
         RuntimeType::Trtllm => "TRT-LLM",
         RuntimeType::Mlx => "MLX",
         RuntimeType::TokenSpeed => "TokenSpeed",
-        // A gRPC/ZMQ worker is always a local runtime; External (an upstream
-        // OpenAI-compatible API, HTTP-proxied), Generic (an unidentified
-        // OpenAI-compatible HTTP backend), and Unspecified never reach here.
+        // A gRPC/ZMQ worker is always a local runtime; External, Generic and Unspecified never
+        // reach here.
         RuntimeType::External | RuntimeType::Generic | RuntimeType::Unspecified => "unknown",
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::routers::grpc::{
-        backend_client::BasicWorkerBuilder, context::EncodeWorkerAssignment,
-    };
+/// Grand Central's `tracking::lease::REMEMBERED_FOR` follows this budget: raise the two together.
+const PREPARED_INPUT_TIMEOUT: Duration = Duration::from_secs(120);
 
-    fn ec_worker(url: &str, role: &str, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
-        let mut builder = BasicWorkerBuilder::new(url)
-            .runtime_type(RuntimeType::Vllm)
-            .label("ec_role", role)
-            .label("ec_connector", "ECMooncakeConnector");
-        for (key, value) in labels {
-            builder = builder.label(*key, *value);
-        }
-        Arc::new(builder.build())
-    }
+/// 256 MiB encoder control budget minus 1 MiB protobuf/JSON framing headroom.
+const MAX_MEDIA_REF_BYTES: usize = 255 * 1024 * 1024;
 
-    fn push_selection(encoders: Vec<Arc<dyn Worker>>, prefill: Arc<dyn Worker>) -> WorkerSelection {
-        WorkerSelection::Disaggregated {
-            encode_assignments: Some(
-                encoders
-                    .into_iter()
-                    .enumerate()
-                    .map(|(item_index, worker)| EncodeWorkerAssignment { item_index, worker })
-                    .collect(),
-            ),
-            decode: Arc::clone(&prefill),
-            prefill,
-            runtime_type: RuntimeType::Vllm,
-        }
-    }
+#[derive(Debug)]
+pub(crate) enum PreparedInputError {
+    MediaRefs(MmRefsError),
+    Capability(tonic::Status),
+}
 
-    const CONSUMER: [(&str, &str); 2] = [
-        ("supports_ec_transfer", "true"),
-        ("ec_zmq_addrs", r#"["tcp://127.0.0.1:9101"]"#),
-    ];
-
-    /// A push handoff plans the one encoder and the consumer's destination;
-    /// a pull connector plans no destination.
-    #[test]
-    fn a_push_handoff_plans_one_encoder_and_the_consumers_destination() {
-        let encoder = ec_worker("grpc://127.0.0.1:9000", "ec_producer", &[]);
-        let consumer = ec_worker("grpc://127.0.0.1:9001", "ec_consumer", &CONSUMER);
-        let plan = plan_push(1, &push_selection(vec![encoder], consumer), None).expect("a plan");
-        assert_eq!(plan.encoder.url(), "grpc://127.0.0.1:9000");
-        assert_eq!(plan.destination.as_deref(), Some("tcp://127.0.0.1:9101"));
-        assert!(plan.fanout.is_none());
-
-        let pull = ec_worker(
-            "grpc://127.0.0.1:9002",
-            "ec_consumer",
-            &[
-                ("supports_ec_transfer", "true"),
-                ("ec_connector", "ECCPUConnector"),
-            ],
-        );
-        let encoder = ec_worker("grpc://127.0.0.1:9000", "ec_producer", &[]);
-        let plan = plan_push(1, &push_selection(vec![encoder], pull), None).expect("a plan");
-        assert!(plan.destination.is_none());
-    }
-
-    /// The push arm refuses what the handoff cannot carry: more than one
-    /// sample, more than one encoder without an anchor to fan out on, a
-    /// consumer without the transfer; under an anchor the encoders are the
-    /// fan-out.
-    #[test]
-    fn a_push_handoff_refuses_what_it_cannot_carry() {
-        use axum::http::StatusCode;
-        let producer = || ec_worker("grpc://127.0.0.1:9000", "ec_producer", &[]);
-        let consumer = ec_worker("grpc://127.0.0.1:9001", "ec_consumer", &CONSUMER);
-        let refused = |n, encoders, prefill, anchor| {
-            plan_push(n, &push_selection(encoders, prefill), anchor)
-                .err()
-                .expect("refused")
-                .status()
-        };
-        assert_eq!(
-            refused(2, vec![producer()], Arc::clone(&consumer), None),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            refused(1, vec![producer(), producer()], Arc::clone(&consumer), None),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-        let no_transfer = ec_worker("grpc://127.0.0.1:9003", "ec_consumer", &[]);
-        assert_eq!(
-            refused(1, vec![producer()], no_transfer, None),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        let fanned = plan_push(
-            1,
-            &push_selection(vec![producer(), producer()], consumer),
-            Some(7),
-        )
-        .expect("a fan-out plan");
-        assert_eq!(
-            fanned.fanout.map(|fanout| fanout.assignments.len()),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn empty_plan_is_empty_and_yields_no_jobs() {
-        let plan = EncodePlan {
-            bootstrap_info: Vec::new(),
-            dispatch: EncodeDispatchPlan::new(Vec::new()),
-        };
-        assert!(plan.is_empty());
-        let (bootstrap_info, dispatch) = plan.into_parts();
-        assert!(bootstrap_info.is_empty());
-        assert_eq!(dispatch.len(), 0);
-        assert!(dispatch.into_jobs().is_empty());
-    }
-
-    /// An EPD plan whose encode server is on the direct ZMQ lane assembles
-    /// its items inline (no /dev/shm), targets the server over its own
-    /// connection with the rendezvous its engine declared, and the dispatch
-    /// sends the encode frame on that connection with the rendezvous in it;
-    /// a prefill side on the same lane takes the TokenSpeed items.
-    #[tokio::test]
-    async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous() {
-        use std::time::Duration;
-
-        use engine_zmq_client::{
-            mock_engine::{connect_to_frontend, default_ready_response},
-            protocol::{
-                handshake::EngineCoreReadyResponse, tokenspeed::request::TokenSpeedRequestType,
-            },
-            EngineId,
-        };
-        use smg_worker::identity::basic::WorkerType;
-
-        use crate::routers::grpc::{
-            backend_client::BasicWorkerBuilder,
-            context::EncodeWorkerAssignment,
-            multimodal::single_image_intermediate,
-            proto_wrapper::TokenSpeedTensorStorage,
-            zmq_client::{EosTokenIds, ZmqEngineClient},
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        // A rank that declared `ready`, behind a direct-ZMQ worker of `role`,
-        // the backend injected as the connect driver leaves it.
-        let connected = |name: &'static str, role: WorkerType, ready: EngineCoreReadyResponse| {
-            let dir = dir.path().join(name);
-            async move {
-                std::fs::create_dir_all(&dir).unwrap();
-                let ep = |socket: &str| format!("ipc://{}", dir.join(socket).display());
-                let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-                let (client, rank) = tokio::join!(
-                    ZmqEngineClient::connect(
-                        &handshake,
-                        &input,
-                        &output,
-                        1,
-                        "m".to_string(),
-                        EosTokenIds::default(),
-                        RuntimeType::TokenSpeed,
-                        Duration::from_secs(10)
-                    ),
-                    connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready),
-                );
-                let client = BackendClient::Zmq(client.expect("adapter connect"));
-                let worker = BasicWorkerBuilder::new(ep("worker.ipc"))
-                    .connection_mode(ConnectionMode::Zmq)
-                    .runtime_type(RuntimeType::TokenSpeed)
-                    .worker_type(role)
-                    .build();
-                worker
-                    .engine_connection
-                    .load_full()
-                    .set(Arc::new(client.clone()))
-                    .ok()
-                    .expect("cell empty");
-                (
-                    Arc::new(worker) as Arc<dyn Worker>,
-                    client,
-                    rank.expect("mock engine"),
-                )
+impl PreparedInputError {
+    pub(crate) fn into_response(self) -> Response {
+        match self {
+            Self::MediaRefs(err) => err.into_response(),
+            Self::Capability(status) => {
+                status.to_http_error("sglang_epd_capability", status.message().to_owned())
             }
-        };
-        let encoder_ready = EngineCoreReadyResponse {
-            request_types: vec!["encode".to_string()],
-            disaggregation_mode: Some("encode".to_string()),
-            bootstrap_host: Some("10.0.0.9".to_string()),
-            bootstrap_port: Some(8998),
-            ..default_ready_response()
-        };
-        let (encoder, _, mut encoder_rank) =
-            connected("encode", WorkerType::Encode, encoder_ready).await;
-        let (prefill, prefill_client, _prefill_rank) =
-            connected("prefill", WorkerType::Prefill, default_ready_response()).await;
-        let (decode, decode_client, _decode_rank) =
-            connected("decode", WorkerType::Decode, default_ready_response()).await;
-        let workers = WorkerSelection::Disaggregated {
-            encode_assignments: Some(vec![EncodeWorkerAssignment {
-                item_index: 0,
-                worker: Arc::clone(&encoder),
-            }]),
-            prefill,
-            decode,
-            runtime_type: RuntimeType::TokenSpeed,
-        };
-        let clients = ClientSelection::Disaggregated {
-            prefill: prefill_client,
-            decode: decode_client,
-        };
-        let intermediate =
-            MultimodalIntermediate::try_new(vec![single_image_intermediate()]).unwrap();
-
-        let plan = build_plan(&intermediate, Some(&clients), Some(&workers)).expect("the plan");
-        let (bootstrap_info, dispatch) = plan.into_parts();
-        assert_eq!(bootstrap_info.len(), 1);
-        assert_eq!(
-            (
-                bootstrap_info[0].item_index,
-                bootstrap_info[0].bootstrap_host.as_str(),
-                bootstrap_info[0].bootstrap_port
-            ),
-            (0, "10.0.0.9", 8998)
-        );
-        let mut jobs = dispatch.into_jobs();
-        assert_eq!(jobs.len(), 1);
-        let job = jobs.pop().unwrap();
-        assert_eq!(job.bootstrap_room, bootstrap_info[0].bootstrap_room);
-        match &job.target {
-            EncodeTarget::Zmq { worker, rendezvous } => {
-                assert_eq!(worker.url(), encoder.url());
-                assert_eq!(
-                    (
-                        rendezvous.bootstrap_host.as_str(),
-                        rendezvous.bootstrap_port
-                    ),
-                    ("10.0.0.9", 8998)
-                );
-            }
-            EncodeTarget::Grpc(endpoint) => panic!("a gRPC target {endpoint}"),
-        }
-        let PreparedEncodeItem::TokenSpeed {
-            item: Some(item),
-            shm_enabled,
-            ..
-        } = &job.item
-        else {
-            panic!("an item")
-        };
-        assert!(!*shm_enabled, "inline on the ZMQ lane");
-        assert!(matches!(
-            item.encoder_input.storage,
-            TokenSpeedTensorStorage::Inline(_)
-        ));
-
-        let (sent, frames) = tokio::join!(job.dispatch(), encoder_rank.recv_request());
-        sent.expect("the frame left on the server's connection");
-        let frames = frames.unwrap();
-        assert_eq!(
-            TokenSpeedRequestType::from_frame(frames[0].as_ref()),
-            Some(TokenSpeedRequestType::Encode)
-        );
-        assert!(
-            frames[1].windows(8).any(|window| window == b"10.0.0.9"),
-            "the rendezvous rides the frame"
-        );
-    }
-
-    /// An encode send that fails names its worker with the address masked:
-    /// its text is the line the dispatch's supervisor writes at error level.
-    /// Every worker here is registered with a password and a token in its
-    /// query. The encoder call meets a refused connection, a failed call and
-    /// a declined request; the frame's sender meets a worker out of reach,
-    /// one without a backend connection and one off the ZMQ lane.
-    #[tokio::test]
-    async fn a_failed_encode_send_names_its_worker_masked() {
-        use tokenspeed_encoder::token_speed_encoder_server::{
-            TokenSpeedEncoder, TokenSpeedEncoderServer,
-        };
-        use tonic::transport::Server;
-
-        use crate::routers::grpc::test_engine::serve_on_loopback;
-
-        /// An encoder that fails every call, or declines it.
-        struct Encoder {
-            fails: bool,
-        }
-
-        #[tonic::async_trait]
-        impl TokenSpeedEncoder for Encoder {
-            async fn encode(
-                &self,
-                _request: tonic::Request<tokenspeed_encoder::EncodeRequest>,
-            ) -> std::result::Result<
-                tonic::Response<tokenspeed_encoder::EncodeResponse>,
-                tonic::Status,
-            > {
-                if self.fails {
-                    return Err(tonic::Status::internal("the encoder failed"));
-                }
-                Ok(tonic::Response::new(tokenspeed_encoder::EncodeResponse {
-                    accepted: false,
-                }))
-            }
-        }
-
-        let serving = |fails| async move {
-            let service = TokenSpeedEncoderServer::new(Encoder { fails });
-            let (address, _server) =
-                serve_on_loopback(Server::builder().add_service(service)).await;
-            address.port()
-        };
-        let (failing, declining) = (serving(true).await, serving(false).await);
-        // Nothing listens on port 1: the connection is refused.
-        let refusing = 1;
-        let with_secrets = |port: u16| format!("http://user:s3cret@127.0.0.1:{port}/?token=s3cret");
-        let worker = |port, mode| {
-            BasicWorkerBuilder::new(with_secrets(port))
-                .connection_mode(mode)
-                .runtime_type(RuntimeType::TokenSpeed)
-                .build()
-        };
-        let request = tokenspeed_encoder::EncodeRequest::default;
-        let rendezvous = EncodeRendezvous {
-            bootstrap_host: "10.0.0.9".to_string(),
-            bootstrap_port: 8998,
-        };
-
-        let mut failures = Vec::new();
-        for (what, port) in [
-            ("a refused connection", refusing),
-            ("a failed call", failing),
-            ("a declined request", declining),
-        ] {
-            let sent = send_tokenspeed_encode_rpc(with_secrets(port), request()).await;
-            failures.push((what, port, sent.expect_err(what)));
-        }
-        for (what, port, mode) in [
-            ("a worker out of reach", refusing, ConnectionMode::Grpc),
-            (
-                "a worker without a backend connection",
-                refusing,
-                ConnectionMode::Http,
-            ),
-            ("a worker off the ZMQ lane", declining, ConnectionMode::Grpc),
-        ] {
-            let sent =
-                send_tokenspeed_encode_frame(&worker(port, mode), &rendezvous, request()).await;
-            failures.push((what, port, sent.expect_err(what)));
-        }
-        let unmasked: Vec<_> = failures
-            .iter()
-            .filter(|(_, port, text)| {
-                text.contains("s3cret") || !text.contains(&format!("http://***@127.0.0.1:{port}"))
-            })
-            .collect();
-        assert!(
-            unmasked.is_empty(),
-            "encode failures that do not name their worker masked: {unmasked:#?}"
-        );
-    }
-
-    /// Real `/dev/shm` segments back the encode jobs, so these run only on
-    /// Linux. They prove the encode jobs' SHM Drop guards move with the owning
-    /// state: dropping it before dispatch reclaims the segment, while a
-    /// dispatched item transfers ownership off the guard.
-    #[cfg(target_os = "linux")]
-    mod shm_lifecycle {
-        use std::collections::HashMap;
-
-        use smg_grpc_client::common_proto::ShmHandle;
-
-        use super::*;
-        use crate::routers::grpc::{
-            context::{EncodeOutputs, ProcessingState},
-            proto_wrapper::{
-                mm_shm_dev_writable, write_tokenspeed_shm_with, TokenSpeedModality,
-                TokenSpeedTensor,
-            },
-        };
-
-        fn shm_path(name: &str) -> std::path::PathBuf {
-            std::path::PathBuf::from("/dev/shm").join(name)
-        }
-
-        /// Build a `PreparedEncodeItem` whose encoder input is a freshly-created
-        /// `/dev/shm` segment, plus the path to that segment. The item's `Drop`
-        /// (cleanup_on_drop=true) is expected to unlink the segment.
-        fn tokenspeed_item_backed_by_shm() -> (PreparedEncodeItem, std::path::PathBuf) {
-            let payload = vec![7u8; 4096];
-            let handle: ShmHandle = write_tokenspeed_shm_with(payload.len(), |out| {
-                out.copy_from_slice(&payload);
-                Ok(())
-            })
-            .expect("write /dev/shm segment");
-            let path = shm_path(&handle.name);
-            assert!(path.exists(), "SHM segment must exist after creation");
-
-            let item = TokenSpeedMultimodalItem {
-                modality: TokenSpeedModality::Image,
-                encoder_input: TokenSpeedTensor::shm(handle, vec![1, 4096], "float32".to_string()),
-                model_specific_tensors: HashMap::new(),
-                placeholder_token_id: None,
-                mm_placeholders: Vec::new(),
-                content_hash: vec![1, 2, 3],
-            };
-            (
-                PreparedEncodeItem::tokenspeed(
-                    item, /*shm_enabled=*/ true, /*shm_min_bytes=*/ 0,
-                ),
-                path,
-            )
-        }
-
-        /// Dropping the owning `ProcessingState` (as a `RequestContext` drop
-        /// would, on early return / cancellation) before dispatch must reclaim
-        /// the encode jobs' `/dev/shm` segments via `PreparedEncodeItem`'s `Drop`.
-        #[test]
-        fn dropping_state_before_dispatch_reclaims_encode_shm() {
-            if !mm_shm_dev_writable() {
-                // Linux container without a usable /dev/shm; skip rather than fail.
-                return;
-            }
-
-            let (item, path) = tokenspeed_item_backed_by_shm();
-            let dispatch = EncodeDispatchPlan::new(vec![PreparedEncodeJob {
-                item,
-                target: EncodeTarget::Grpc("http://encode-worker:9000".to_string()),
-                bootstrap_room: 42,
-            }]);
-            assert!(!dispatch.is_empty());
-
-            let state = ProcessingState {
-                encode_outputs: Some(EncodeOutputs::Rendezvous {
-                    bootstrap_info: Vec::new(),
-                    dispatch,
-                }),
-                ..ProcessingState::default()
-            };
-
-            // Segment is still live while the state owns the plan.
-            assert!(
-                path.exists(),
-                "SHM segment must stay live until the owning state drops"
-            );
-
-            // Drop the state without ever dispatching (cancellation / early return).
-            drop(state);
-
-            assert!(
-                !path.exists(),
-                "dropping the owning state before dispatch must unlink the encode SHM segment"
-            );
-        }
-
-        /// dispatch() disarms the item's own Drop (cleanup_on_drop=false) and
-        /// hands cleanup to the send-path guard, which reclaims the segment after
-        /// the send attempt — so even a failed dispatch reclaims exactly once
-        /// (no leak, and the disarmed Drop cannot double-unlink).
-        #[tokio::test]
-        async fn dispatch_reclaims_shm_via_send_path_guard() {
-            if !mm_shm_dev_writable() {
-                return;
-            }
-
-            let (item, path) = tokenspeed_item_backed_by_shm();
-
-            // Bogus endpoint: the encode RPC fails, but the send-path guard still
-            // reclaims the segment when dispatch() returns.
-            let _ = item
-                .dispatch(EncodeTarget::Grpc("http://127.0.0.1:1".to_string()), 7)
-                .await;
-
-            assert!(
-                !path.exists(),
-                "dispatch must reclaim the encode SHM segment (no leak, no double-unlink)"
-            );
         }
     }
 }
+
+#[derive(Clone)]
+pub(crate) struct PreparedInputPlan {
+    refs: vllm::MediaRefs,
+    details: Vec<Option<ImageDetail>>,
+    digests: Vec<Vec<u8>>,
+    deadline: Instant,
+}
+
+pub(crate) fn plan_prepared_input(
+    ctx: &RequestContext,
+) -> Result<Option<PreparedInputPlan>, PreparedInputError> {
+    let (plan, unsupported_flags, names_adapter) = match &ctx.input.request_type {
+        RequestType::Chat(body) => (
+            media_plan_chat(&body.messages, &body.other),
+            body.session_params.is_some() || body.return_hidden_states,
+            body.lora_path
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty()),
+        ),
+        RequestType::Messages(body) => (media_plan_messages(&body.messages), false, false),
+        _ => return Ok(None),
+    };
+    if plan.is_empty() {
+        return Ok(None);
+    }
+    let mut details = Vec::with_capacity(plan.parts().len());
+    for part in plan.parts() {
+        match part {
+            MediaContentPart::ImageUrl { detail, .. }
+            | MediaContentPart::ImageBase64 { detail, .. }
+            | MediaContentPart::VideoUrl { detail, .. } => details.push(*detail),
+            MediaContentPart::AudioUrl { .. }
+            | MediaContentPart::AudioBase64 { .. }
+            | MediaContentPart::AudioData { .. } => {
+                return Err(PreparedInputError::Capability(
+                    tonic::Status::invalid_argument("backend sglang does not support audio inputs"),
+                ))
+            }
+            _ => details.push(None),
+        }
+    }
+    let max_items = Limits::default().images;
+    if unsupported_flags || details.len() > max_items {
+        return Err(PreparedInputError::Capability(tonic::Status::invalid_argument(format!(
+            "prepared-input requires at most {max_items} media items without session params or hidden states"
+        ))));
+    }
+    // The engine refuses a LoRA adapter on a prepared request at the generate call, behind the
+    // encode; refuse here before an encoder works.
+    if names_adapter {
+        return Err(PreparedInputError::Capability(
+            tonic::Status::invalid_argument("prepared-input does not support a LoRA adapter"),
+        ));
+    }
+    check_forwarded_references(&plan).map_err(PreparedInputError::MediaRefs)?;
+    let refs = assemble_media_refs(&plan).map_err(PreparedInputError::MediaRefs)?;
+    // The prepared-input wire carries only a reference's URL and detail, so a request with sizing
+    // hints is refused, never served unsized.
+    if refs.items.iter().any(vllm::MediaRef::has_sizing_hints) {
+        return Err(PreparedInputError::MediaRefs(MmRefsError::HintUnsupported));
+    }
+    let mut total_bytes: usize = 0;
+    for item in &refs.items {
+        total_bytes = total_bytes.saturating_add(item.url.len());
+    }
+    if total_bytes > MAX_MEDIA_REF_BYTES {
+        return Err(PreparedInputError::Capability(
+            tonic::Status::invalid_argument(
+                "managed media references exceed the 255 MiB control payload limit",
+            ),
+        ));
+    }
+    let digests: Vec<Vec<u8>> = refs
+        .items
+        .iter()
+        .zip(&details)
+        .map(|(item, detail)| item_digest(item, *detail))
+        .collect();
+    Ok(Some(PreparedInputPlan {
+        refs,
+        details,
+        digests,
+        deadline: Instant::now() + PREPARED_INPUT_TIMEOUT,
+    }))
+}
+
+fn to_prepared_detail(detail: ImageDetail) -> PreparedDetail {
+    match detail {
+        ImageDetail::Low => PreparedDetail::Low,
+        ImageDetail::High => PreparedDetail::High,
+        ImageDetail::Auto => PreparedDetail::Auto,
+    }
+}
+
+fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(item.modality.to_le_bytes());
+    hasher.update((item.url.len() as u64).to_le_bytes());
+    hasher.update(item.url.as_bytes());
+    hasher.update([match detail {
+        None | Some(ImageDetail::Auto) => 0,
+        Some(ImageDetail::Low) => 1,
+        Some(ImageDetail::High) => 2,
+    }]);
+    hasher.finalize().to_vec()
+}
+
+impl PreparedInputPlan {
+    pub(crate) fn hashes(&self) -> &[Vec<u8>] {
+        &self.digests
+    }
+
+    pub(crate) fn job(
+        self,
+        generation: &mut sglang_proto::GenerateRequest,
+        workers: &WorkerSelection,
+    ) -> Result<PreparedInputJob, tonic::Status> {
+        let prefill = workers
+            .prefill_worker()
+            .ok_or_else(|| tonic::Status::internal("missing P"))?;
+        let decode = workers
+            .decode_worker()
+            .ok_or_else(|| tonic::Status::internal("missing D"))?;
+        let assignments = workers
+            .encode_assignments()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| tonic::Status::unavailable("missing E"))?;
+        let p = prefill
+            .prepared_input()
+            .ok_or_else(|| tonic::Status::unavailable("missing P capability"))?;
+        decode
+            .prepared_input()
+            .ok_or_else(|| tonic::Status::unavailable("missing D capability"))?;
+        let mut seen_urls = HashSet::with_capacity(assignments.len());
+        let mut encoders: Vec<Arc<dyn Worker>> = Vec::with_capacity(assignments.len());
+        let mut encoder_receive_endpoints = Vec::with_capacity(assignments.len());
+        for assignment in assignments {
+            if !seen_urls.insert(assignment.worker.url()) {
+                continue;
+            }
+            let e = assignment
+                .worker
+                .prepared_input()
+                .ok_or_else(|| tonic::Status::unavailable("missing E capability"))?;
+            if !prepared_input::pipeline_fits(
+                assignment.worker.as_ref(),
+                prefill.as_ref(),
+                decode.as_ref(),
+            ) {
+                return Err(tonic::Status::failed_precondition(
+                    "selected prepared-input contracts differ",
+                ));
+            }
+            encoder_receive_endpoints.push(e.receive_endpoint.clone());
+            encoders.push(Arc::clone(&assignment.worker));
+        }
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| tonic::Status::deadline_exceeded("prepared request expired"))?;
+        let attempt = Uuid::now_v7().to_string();
+        let rendezvous = generation
+            .disaggregated_params
+            .clone()
+            .ok_or_else(|| tonic::Status::internal("missing shared PD rendezvous"))?;
+        let bootstrap_room = rendezvous.bootstrap_room;
+        let prefill_rid = format!("{attempt}-p");
+        let decode_rid = format!("{attempt}-d");
+        if self.refs.items.is_empty() {
+            return Err(tonic::Status::invalid_argument(
+                "prepared input has no media items",
+            ));
+        }
+        let media = self
+            .refs
+            .items
+            .into_iter()
+            .zip(self.details)
+            .map(|(item, detail)| {
+                if item.modality == common_proto::Modality::Video as i32 {
+                    PreparedMedia::Video {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
+                } else {
+                    PreparedMedia::Image {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
+                }
+            });
+        let parts: Vec<PreparedInputPart> = PreparedAttempt {
+            prefill_rid: &prefill_rid,
+            decode_rid: &decode_rid,
+            timeout: remaining,
+            rendezvous,
+            model_revision: p.model_revision.clone(),
+            processor_contract: p.processor_contract.clone(),
+            prefill_host: &p.bootstrap_host,
+            encoder_receive_endpoints,
+        }
+        .lay_on(generation, media)
+        .into_iter()
+        .map(|part| {
+            // The wire module names the encoder of a part by its place in the list it got.
+            let worker = Arc::clone(&encoders[part.encoder]);
+            PreparedInputPart {
+                request: part.request,
+                // Hold a load guard per dispatched part so bounded-load encoder policies
+                // observe exact in-flight encode concurrency on every selected encoder.
+                _load_guard: WorkerLoadGuard::with_key(Arc::clone(&worker), None),
+                worker,
+            }
+        })
+        .collect();
+        tracing::debug!(
+            logical_request_id = %generation.request_id,
+            prefill_rid = %prefill_rid,
+            decode_rid = %decode_rid,
+            num_parts = parts.len(),
+            num_encoders = parts
+                .iter()
+                .map(|part| part.worker.url())
+                .collect::<HashSet<_>>()
+                .len(),
+            bootstrap_room,
+            "Prepared EPD plan request mapping"
+        );
+        Ok(PreparedInputJob {
+            parts,
+            timeout: remaining,
+            deadline: tokio::time::Instant::from_std(self.deadline),
+        })
+    }
+}
+
+pub(crate) struct PreparedInputPart {
+    worker: Arc<dyn Worker>,
+    request: EncodeRequest,
+    _load_guard: WorkerLoadGuard,
+}
+
+impl PreparedInputPart {
+    async fn dispatch(
+        self,
+        timeout: Duration,
+        count: CountAtSend,
+    ) -> Result<(), EncodeDispatchFailure> {
+        send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count).await
+    }
+}
+
+/// Dropping the dispatch future cancels all in-flight RPCs and releases every encoder's load guard.
+pub(crate) struct PreparedInputJob {
+    parts: Vec<PreparedInputPart>,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+}
+
+impl PreparedInputJob {
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    pub(crate) async fn dispatch(
+        mut self,
+        count: CountAtSend,
+    ) -> Result<(), EncodeDispatchFailure> {
+        let timeout = self.timeout;
+        if self.parts.len() == 1 {
+            if let Some(part) = self.parts.pop() {
+                return part.dispatch(timeout, count).await;
+            }
+        }
+        let counts = count.legs(self.parts.len());
+        let sends = self.parts.into_iter().zip(counts);
+        try_join_all(sends.map(|(part, count)| part.dispatch(timeout, count)))
+            .await
+            .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_capability(role: WorkerType, tp_size: u32) -> proto::Capabilities {
+    use smg_grpc_client::sglang_managed::{LAYOUT, VERSION};
+    proto::Capabilities {
+        version: VERSION,
+        role: match role {
+            WorkerType::Encode => "encoder",
+            WorkerType::Prefill => "prefill",
+            WorkerType::Decode => "decode",
+            WorkerType::Regular => panic!("expected an EPD role"),
+        }
+        .into(),
+        model_revision: "weights".into(),
+        processor_contract: "qwen3-vl".into(),
+        layout_contract: LAYOUT.into(),
+        embedding_dtype: "bfloat16".into(),
+        kv_backend: "mooncake".into(),
+        embedding_backend: "mooncake".into(),
+        topology_contract: format!("single-host-tp{tp_size}"),
+        tp_size,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_components() -> Arc<context::SharedComponents> {
+    use llm_tokenizer::TokenizerRegistry;
+
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            context::SharedComponents, regular::symphony::template::Templates,
+            utils::ParserResolver,
+        },
+    };
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    Arc::new(SharedComponents {
+        templates: Arc::new(Templates::new(Arc::clone(&tokenizers))),
+        tokenizer_registry: tokenizers,
+        worker_registry: Arc::new(WorkerRegistry::new()),
+        parser_resolver: ParserResolver::disabled(),
+        multimodal: None,
+        tokenizer_autoload: true,
+        tokenizer_load_failures: Arc::default(),
+    })
+}
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/encode/tests.rs"]
+mod tests;

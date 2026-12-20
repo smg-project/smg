@@ -1,0 +1,84 @@
+{{- if (.Values.router.gatewayApi).enabled }}
+{{- $gw := .Values.router.gatewayApi }}
+{{- $gwNamespace := $gw.gatewayNamespace | default .Release.Namespace }}
+{{- $gwClassName := $gw.gatewayClassName | default "smg" }}
+{{- /* Every Gateway API RBAC object and the default Lease are named with the
+     release namespace, so same-named releases in different namespaces do not
+     collide, even when they share one gatewayNamespace. */}}
+{{- $rbacName := printf "%s.%s-gateway-api" .Release.Namespace (include "smg.fullname" .) }}
+{{- $leaseName := $gw.leaseName | default $rbacName }}
+{{- /* Minimal ClusterRole for cluster-scoped GatewayClass resources only.
+     All namespace-scoped Gateway API and core resources stay in the
+     single-namespace Role below. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $rbacName }}
+  labels:
+    {{- include "smg.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses/status"]
+    resourceNames: [{{ $gwClassName | quote }}]
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $rbacName }}
+  namespace: {{ $gwNamespace | quote }}
+  labels:
+    {{- include "smg.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways", "httproutes", "referencegrants", "backendtlspolicies"]
+    verbs: ["get", "list", "watch"]
+  {{- if $gw.gatewayName }}
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways/status"]
+    resourceNames: [{{ $gw.gatewayName | quote }}]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes/status", "backendtlspolicies/status"]
+    verbs: ["get", "patch", "update"]
+  {{- else }}
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways/status", "httproutes/status", "backendtlspolicies/status"]
+    verbs: ["get", "patch", "update"]
+  {{- end }}
+  - apiGroups: ["inference.networking.k8s.io"]
+    resources: ["inferencepools"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["inference.networking.k8s.io"]
+    resources: ["inferencepools/status"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps"]
+    verbs: ["get", "list", "watch"]
+  {{- if $gw.secretResourceNames }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      {{- range $gw.secretResourceNames }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: ["get", "list", "watch"]
+  {{- else if $gw.allowAllSecrets }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: [{{ $leaseName | quote }}]
+    verbs: ["get", "update", "patch"]
+{{- end }}

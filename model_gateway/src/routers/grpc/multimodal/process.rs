@@ -1,20 +1,25 @@
-//! Multimodal processing core: fetch media → preprocess pixels → expand
-//! placeholder tokens → build the lightweight [`MultimodalIntermediate`].
-//!
-//! Protocol adapters first normalize media into a [`MediaPlan`], so this module
-//! has one request-independent processing entry point.
+//! Multimodal processing core: fetch media, preprocess pixels, expand placeholder tokens, build the
+//! lightweight [`MultimodalIntermediate`].
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{collections::HashMap, mem, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
-use futures::{future::try_join_all, StreamExt, TryStreamExt};
+use futures::{
+    future::{join_all, try_join_all},
+    StreamExt, TryStreamExt,
+};
 use llm_multimodal::{
-    AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, FrameSampling,
-    ImageFrame, MediaItemInfo, Modality, ModelMetadata, ModelProcessorSpec, PlaceholderRange,
-    PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement, TrackedMedia, TrackerOutput,
+    vision::processor::{with_video_memory_reservation, VideoMemoryReservation},
+    AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, EncoderInput,
+    FrameSampling, ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata,
+    ModelProcessorSpec, ModelSpecificValue, PlaceholderRange, PreProcessorConfig,
+    PreprocessedEncoderInputs, PromptReplacement, TrackedMedia, TrackerOutput, TransformError,
     TransparencyPolicy, VideoClip, VideoClipOptions, VisionPreProcessor,
 };
 use llm_tokenizer::TokenizerTrait;
+use ndarray::ArrayD;
+use openai_protocol::worker::RuntimeType;
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use tracing::{debug, info, warn};
 
@@ -46,10 +51,22 @@ struct PreparedMultimodalPart {
     encoder_input_key: Option<String>,
 }
 
-/// What every step of a plan's processing reads: the components, the model
-/// and its type, the processor spec and the model config the registry
-/// resolved for it with the vision processors the spec built from it, the
-/// tokenizer the cache keys by, and the wire's dtype and transparency policy.
+pub(super) trait PreprocessAdmission: Send {
+    fn connector(&self, connector: &MediaConnector) -> Arc<MediaConnector>;
+
+    fn video_memory(&self) -> Option<VideoMemoryReservation> {
+        None
+    }
+
+    /// Admit the prepared shapes before any processor materializes pixels.
+    fn admit(
+        &mut self,
+        batches: &[MediaBatch],
+        processors: &VisionProcessors,
+        resizes_source_images: bool,
+    ) -> Result<()>;
+}
+
 struct PlanContext<'a> {
     components: &'a MultimodalComponents,
     model_id: &'a str,
@@ -59,21 +76,14 @@ struct PlanContext<'a> {
     model_config: &'a MultimodalModelConfig,
     vision_processors: Arc<VisionProcessors>,
     image_wire_dtype: Option<EncoderDtype>,
-    /// The byte bound the images' pixel tensors must fit before any is
-    /// decoded, when the caller knows they ride inline in the gateway's own
-    /// gRPC message (see [`check_image_wire_cap`]); `None` where they travel
-    /// beside it, and the framing of that hop answers.
+    /// `None` where the tensors travel beside the gateway's gRPC message, and the framing of that
+    /// hop answers.
     image_wire_cap: Option<usize>,
     transparency: TransparencyPolicy,
-    /// The engine's per-item bound in feature tokens, when known (see
-    /// [`super::encoder_budget`]): held to on an image's header size before
-    /// anything is decoded, and on every item's produced count after its
-    /// preprocessing.
+    /// The engine's per-item bound in feature tokens, when known.
     encoder_budget: Option<usize>,
 }
 
-/// The milliseconds each step of a plan's processing took, filled by the
-/// processor as it goes and read by its timing log.
 #[derive(Default)]
 struct Timings {
     config_lookup_ms: f64,
@@ -82,17 +92,40 @@ struct Timings {
     token_expand_ms: f64,
 }
 
-/// The refusal of a video part by a process that cannot decode video
-/// (`llm_multimodal::missing_video_decoder`): the request's own answer, a
-/// 400 under the media stage's code like a modality the model does not
-/// take, known at start-up and never a server error per request.
+/// Preserves [`TransformError`] so worker-side classification can tell client media/shape refusals
+/// from internal allocator/budget failures.
+#[derive(Debug, thiserror::Error)]
+#[error("{stage}: {source}")]
+pub(crate) struct PreprocessingError {
+    stage: &'static str,
+    #[source]
+    source: TransformError,
+}
+
+impl PreprocessingError {
+    pub(crate) fn new(stage: &'static str, source: TransformError) -> Self {
+        Self { stage, source }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Image preprocessing failed: {0}")]
+pub(crate) struct ImageSizeRefused(pub(crate) String);
+
+impl ImageSizeRefused {
+    pub(crate) fn is(error: &anyhow::Error) -> bool {
+        error
+            .chain()
+            .any(|cause| cause.downcast_ref::<Self>().is_some())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct VideoDecoderUnavailable {
     pub(crate) why: &'static str,
 }
 
 impl VideoDecoderUnavailable {
-    /// Whether `error` is this refusal, at any depth of its chain.
     pub(crate) fn is(error: &anyhow::Error) -> bool {
         error
             .chain()
@@ -116,15 +149,12 @@ fn elapsed_ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
-/// What the tracker fetched and decoded for the plan, per modality, in the
-/// plan's order.
 struct Fetched {
     images: Vec<Arc<ImageFrame>>,
     videos: Vec<Arc<VideoClip>>,
     audios: Vec<Arc<AudioClip>>,
 }
 
-/// The counts the timing log reports.
 struct MediaCounts {
     images: usize,
     videos: usize,
@@ -133,7 +163,6 @@ struct MediaCounts {
 }
 
 impl Fetched {
-    /// The tracker's media of one modality, in order; `pick` reads the variant.
     fn tracked<T>(
         output: &TrackerOutput,
         modality: Modality,
@@ -180,8 +209,6 @@ impl Fetched {
         }
     }
 
-    /// One batch per modality present, images then videos then audios; a
-    /// plan whose fetch yielded nothing is an error.
     fn batches(self) -> Result<Vec<MediaBatch>> {
         let mut media_batches = Vec::with_capacity(3);
         if !self.images.is_empty() {
@@ -202,13 +229,6 @@ impl Fetched {
     }
 }
 
-/// Process a protocol-independent, ordered media plan.
-///
-/// `encoder_budget` is the engine's per-item bound in feature tokens, when
-/// known (see [`super::encoder_budget`]): an image above it on its header
-/// size alone is refused before any of its batch is decoded or any tensor
-/// built, and any item above it on its produced count is refused once its
-/// features are counted; nothing above it reaches the engine.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn process_multimodal_plan(
     plan: MediaPlan,
@@ -218,13 +238,49 @@ pub(crate) async fn process_multimodal_plan(
     components: &MultimodalComponents,
     tokenizer_id: &str,
     tokenizer_source: &str,
+    model_config: Option<Arc<MultimodalModelConfig>>,
     image_wire_dtype: Option<EncoderDtype>,
     image_wire_cap: Option<usize>,
     transparency: TransparencyPolicy,
+    runtime: Option<RuntimeType>,
     encoder_budget: Option<usize>,
 ) -> Result<MultimodalOutput> {
-    // A video part needs a decoder this process may lack, known at
-    // start-up: refused up front, before any fetch or decode.
+    process_multimodal_plan_with_admission(
+        plan,
+        model_id,
+        tokenizer,
+        token_ids,
+        components,
+        tokenizer_id,
+        tokenizer_source,
+        model_config,
+        image_wire_dtype,
+        image_wire_cap,
+        transparency,
+        runtime,
+        encoder_budget,
+        None,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) async fn process_multimodal_plan_with_admission(
+    plan: MediaPlan,
+    model_id: &str,
+    tokenizer: &dyn TokenizerTrait,
+    token_ids: Vec<u32>,
+    components: &MultimodalComponents,
+    tokenizer_id: &str,
+    tokenizer_source: &str,
+    model_config: Option<Arc<MultimodalModelConfig>>,
+    image_wire_dtype: Option<EncoderDtype>,
+    image_wire_cap: Option<usize>,
+    transparency: TransparencyPolicy,
+    runtime: Option<RuntimeType>,
+    encoder_budget: Option<usize>,
+    admission: Option<&mut dyn PreprocessAdmission>,
+) -> Result<MultimodalOutput> {
     if plan.count(Modality::Video) > 0 {
         if let Some(why) = llm_multimodal::missing_video_decoder() {
             return Err(VideoDecoderUnavailable { why }.into());
@@ -234,12 +290,16 @@ pub(crate) async fn process_multimodal_plan(
     let total_started = Instant::now();
     let mut timings = Timings::default();
 
-    // Step 1: Resolve the model spec; it decides how media is fetched.
     let config_started = Instant::now();
-    let model_config = components
-        .config_registry
-        .get_or_load(tokenizer_id, tokenizer_source)
-        .await?;
+    let model_config = match model_config {
+        Some(config) => config,
+        None => {
+            components
+                .config_registry
+                .get_or_load(tokenizer_id, tokenizer_source)
+                .await?
+        }
+    };
     let model_type = model_config
         .config
         .get("model_type")
@@ -254,9 +314,9 @@ pub(crate) async fn process_multimodal_plan(
         .model_registry
         .lookup(&metadata)
         .ok_or_else(|| anyhow::anyhow!("Multimodal not supported for model: {model_id}"))?;
+    let overlay = runtime.and_then(|runtime| model_config.for_runtime(spec, runtime));
+    let model_config = overlay.as_ref().unwrap_or(&model_config);
     let vision_processors = model_config.vision_processors(spec);
-    // The frames decode under the destination engine's transparency policy,
-    // unless the processor takes the image as decoded and handles alpha itself.
     let transparency = frame_transparency(
         vision_processors.image().ok().map(|processor| &**processor),
         transparency,
@@ -268,7 +328,7 @@ pub(crate) async fn process_multimodal_plan(
         model_type,
         spec,
         tokenizer_id,
-        model_config: &model_config,
+        model_config,
         vision_processors,
         image_wire_dtype,
         image_wire_cap,
@@ -277,7 +337,13 @@ pub(crate) async fn process_multimodal_plan(
     };
 
     let media_started = Instant::now();
-    let fetched = fetch_media(plan, &ctx).await?;
+    let fetched = match &admission {
+        Some(admission) => {
+            let connector = admission.connector(&components.media_connector);
+            fetch_media_from(plan, &ctx, connector).await?
+        }
+        None => fetch_media(plan, &ctx).await?,
+    };
     timings.media_fetch_decode_ms = elapsed_ms(media_started);
     let counts = fetched.counts();
     let media_batches = fetched.batches()?;
@@ -287,22 +353,41 @@ pub(crate) async fn process_multimodal_plan(
         .collect::<Vec<_>>();
     log_fetched(&media_batches, counts.video_frames);
 
-    // Step 2: Preprocess media.
     let preprocess_started = Instant::now();
-    let prepared_parts = prepare_parts(media_batches, &ctx, &metadata, tokenizer).await?;
+    let managed = admission.is_some();
+    let video_memory = if let Some(admission) = admission {
+        admission.admit(
+            &media_batches,
+            &ctx.vision_processors,
+            spec.resizes_source_images(),
+        )?;
+        if present_modalities.contains(&Modality::Video) {
+            admission.video_memory()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let prepared_parts = prepare_parts(
+        media_batches,
+        &ctx,
+        &metadata,
+        tokenizer,
+        managed,
+        video_memory.as_ref(),
+    )
+    .await?;
     timings.preprocess_ms = elapsed_ms(preprocess_started);
 
-    // Step 3: Compute prompt replacements and expand tokens.
     let expansion_started = Instant::now();
     let expanded = expand_prompt(&token_ids, &prepared_parts)?;
     timings.token_expand_ms = elapsed_ms(expansion_started);
     let original_tokens = token_ids.len();
     let expanded_tokens = expanded.token_ids.len();
 
-    // Step 4: Build lightweight intermediate (defers tensor serialization to assembly)
     let intermediate = intermediate_of(prepared_parts, expanded.bindings, spec)?;
 
-    // The stages' time as series, from the clock reads the timing log makes.
     let total_ms = elapsed_ms(total_started);
     for (stage, ms) in [
         ("config_lookup", timings.config_lookup_ms),
@@ -337,33 +422,63 @@ pub(crate) async fn process_multimodal_plan(
     })
 }
 
-/// The spec's view of a clip for this model: its sampling rate and frame
-/// placement, read from the config its video processor is built from (see
-/// [`preprocessor_config_for`]) so the frames the connector picks and the
-/// frames the processor groups answer one config whatever files the
-/// checkpoint ships; the placement under the engine's frame budget.
 fn video_sampling(
     spec: &dyn ModelProcessorSpec,
     model_config: &MultimodalModelConfig,
     frame_budget: Option<usize>,
+    start_fps: Option<f64>,
+    request_fps: Option<f64>,
+    request_frames: Option<usize>,
 ) -> (Option<f64>, FrameSampling) {
     let config = preprocessor_config_for(model_config, Modality::Video);
+    let sampling = spec
+        .video_frame_sampling_with(config)
+        .with_frame_budget(frame_budget);
+    let lowered = match (&sampling, request_frames) {
+        (FrameSampling::UpTo { max_frames }, Some(count)) => (1..*max_frames).contains(&count),
+        _ => false,
+    };
+    let request_fps = request_fps.filter(|fps| {
+        matches!(sampling, FrameSampling::UpTo { .. }) || llm_multimodal::sample_fps_in_range(*fps)
+    });
     (
-        spec.default_video_sample_fps_with(config),
-        spec.video_frame_sampling_with(config)
-            .with_frame_budget(frame_budget),
+        request_fps
+            .or(start_fps)
+            .or_else(|| spec.default_video_sample_fps_with(config)),
+        if lowered {
+            sampling.with_frame_budget(request_frames)
+        } else {
+            sampling
+        },
     )
 }
 
-/// Fetch and decode the plan's media through the tracker, under the spec's
-/// video sampling and the frames' transparency policy.
 async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> {
+    fetch_media_from(plan, ctx, ctx.components.media_connector.clone()).await
+}
+
+async fn fetch_media_from(
+    plan: MediaPlan,
+    ctx: &PlanContext<'_>,
+    connector: Arc<MediaConnector>,
+) -> Result<Fetched> {
     let (sample_fps, frame_sampling) = video_sampling(
         ctx.spec,
         ctx.model_config,
         ctx.components.video_frame_budget,
+        ctx.components.video_start_fps,
+        plan.stated_video_fps(),
+        plan.request_video_frames(),
     );
-    let mut tracker = AsyncMultiModalTracker::new(ctx.components.media_connector.clone())
+    let resizes = ctx.spec.resizes_source_images();
+    let selected_resize = resizes
+        && ctx
+            .model_config
+            .preprocessor_config
+            .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
+            .unwrap_or(false);
+    let aligned_sizes = resizes && !selected_resize;
+    let mut tracker = AsyncMultiModalTracker::new(connector)
         .with_drain_on_error(ctx.components.drain_fetches_on_error)
         .with_fetch_observer(
             Metrics::interned_model_label(ctx.model_id),
@@ -372,24 +487,10 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
         .with_default_video_sample_fps(sample_fps)
         .with_video_frame_sampling(frame_sampling)
         .with_image_transparency(ctx.transparency)
-        .with_minimax_sglang_resize(
-            ctx.spec.resizes_source_images()
-                && ctx
-                    .model_config
-                    .preprocessor_config
-                    .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
-                    .unwrap_or(false),
-        )
-        .with_minimax_image_resize(
-            ctx.spec.resizes_source_images()
-                && !ctx
-                    .model_config
-                    .preprocessor_config
-                    .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
-                    .unwrap_or(false),
-        );
+        .with_minimax_sglang_resize(selected_resize)
+        .with_minimax_image_resize(aligned_sizes);
 
-    for part in plan.into_parts() {
+    for part in plan.into_parts(aligned_sizes) {
         tracker
             .push_part(part)
             .context("Failed to push content part")?;
@@ -402,7 +503,6 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
     Ok(Fetched::of(&tracker_output))
 }
 
-/// What was fetched, per batch, in the debug log.
 fn log_fetched(media_batches: &[MediaBatch], video_frame_count: usize) {
     for batch in media_batches {
         match batch {
@@ -430,23 +530,26 @@ fn log_fetched(media_batches: &[MediaBatch], video_frame_count: usize) {
     }
 }
 
-/// Preprocess every batch and pair each with its prompt replacements and
-/// placeholder tokens. Every modality batch is independent until prompt
-/// expansion: all preprocessors are polled concurrently and the batch order
-/// is preserved, so the media/preprocessed zip stays exact for any
-/// model-validated modality combination.
 async fn prepare_parts(
     media_batches: Vec<MediaBatch>,
     ctx: &PlanContext<'_>,
     metadata: &ModelMetadata<'_>,
     tokenizer: &dyn TokenizerTrait,
+    managed: bool,
+    video_memory: Option<&VideoMemoryReservation>,
 ) -> Result<Vec<PreparedMultimodalPart>> {
-    let preprocessed_parts = try_join_all(
-        media_batches
-            .iter()
-            .map(|media| preprocess_modality(media, ctx)),
-    )
-    .await?;
+    let tasks = media_batches
+        .iter()
+        .map(|media| preprocess_modality(media, ctx, managed, video_memory));
+    let preprocessed_parts = if managed && media_batches.len() > 1 {
+        // A sibling's blocking work can still hold the managed request's lease.
+        join_all(tasks)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        try_join_all(tasks).await?
+    };
 
     media_batches
         .into_iter()
@@ -455,9 +558,6 @@ async fn prepare_parts(
         .collect()
 }
 
-/// One batch's prepared part: its preprocessed inputs checked against its
-/// item count, its prompt replacements, its placeholder tokens and the spec's
-/// layouts for the modality.
 fn prepared_part(
     media: MediaBatch,
     preprocessed: PreprocessedEncoderInputs,
@@ -475,8 +575,6 @@ fn prepared_part(
     );
 
     let media_info = media_item_infos(&media);
-    // The engine never places an item above its encoder budget: refuse one
-    // here, on the count the expansion below uses.
     check_item_feature_budget(
         modality,
         &preprocessed.feature_token_counts,
@@ -507,9 +605,8 @@ fn prepared_part(
         prompt_replacements.len()
     );
 
-    // Two token IDs may differ for the same placeholder:
-    // - search_token_id: what the tokenizer actually emits (e.g. 200090 for "<|image|>")
-    // - placeholder_token_id: what the model config declares (e.g. image_token_id/video_token_id)
+    // The tokenizer's emitted ID (search_token_id) may differ from the model config's declared
+    // placeholder_token_id for the same placeholder.
     let placeholder_token = spec
         .placeholder_token_for(metadata, modality)
         .map_err(|e| anyhow::anyhow!("Failed to get placeholder token: {e}"))?;
@@ -541,8 +638,6 @@ fn prepared_part(
     })
 }
 
-/// The prompt expanded with every part's replacements, and the bindings of
-/// each part's items to the expanded positions.
 fn expand_prompt(
     token_ids: &[u32],
     prepared_parts: &[PreparedMultimodalPart],
@@ -569,8 +664,6 @@ fn expand_prompt(
     Ok(expanded)
 }
 
-/// The lightweight intermediate of the prepared parts and their bindings;
-/// tensor serialization is deferred to assembly.
 fn intermediate_of(
     prepared_parts: Vec<PreparedMultimodalPart>,
     bindings: Vec<Vec<PromptBinding>>,
@@ -586,7 +679,7 @@ fn intermediate_of(
         .zip(bindings)
         .map(|(part, bindings)| PrecomputedMultimodalIntermediate {
             preprocessed: part.preprocessed,
-            media: part.media,
+            media: assembly_media(part.media),
             bindings,
             placeholder_token_id: part.placeholder_token_id,
             field_layouts: part.field_layouts,
@@ -596,14 +689,22 @@ fn intermediate_of(
         .collect::<Vec<_>>();
     Ok(MultimodalIntermediate::try_new(batches)?
         .with_encoder_input_format(spec.encoder_input_format())
-        .with_image_prompt_tokens(image_prompt_tokens))
+        .with_image_prompt_tokens(image_prompt_tokens)
+        .with_language_model_reads_grids(spec.language_model_reads_grids()))
 }
 
-/// The tokens the expansion writes into the prompt for the request's images:
-/// the image part's replacements summed, each the whole run that stands in
-/// for one image anchor and that the engine counts as prompt tokens; what the
-/// chat usage reports as `prompt_tokens_details.image_tokens`. `None` when no
-/// part is images: the other modalities' placeholders are not image tokens.
+/// Assembly reads an audio clip for its hash alone; a solely held clip drops its bytes and samples
+/// here so they are not held through worker selection.
+fn assembly_media(mut media: MediaBatch) -> MediaBatch {
+    if let MediaBatch::Audios(clips) = &mut media {
+        for clip in clips.iter_mut().filter_map(Arc::get_mut) {
+            clip.raw_bytes = Default::default();
+            clip.decoded.samples = Vec::new();
+        }
+    }
+    media
+}
+
 fn image_prompt_tokens<'a>(
     parts: impl IntoIterator<Item = (Modality, &'a [PromptReplacement])>,
 ) -> Option<u32> {
@@ -617,22 +718,16 @@ fn image_prompt_tokens<'a>(
         })
 }
 
-/// Preprocess one modality's batch, using the pixel cache for eligible images.
-/// An image the engine can
-/// never place is refused first, on the size its header gave and the
-/// processor's own size-to-count rule, before any of the batch is decoded
-/// or any tensor built; the counts the preprocessing produces are held to
-/// the same budget in [`prepared_part`]. A batch whose pixel tensors could
-/// not ride in one message to the engine is refused at the same point, on
-/// the same sizes, as the request's own, where the caller knows they ride
-/// inline in the gateway's own message ([`check_image_wire_cap`]).
 async fn preprocess_modality(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
+    managed: bool,
+    video_memory: Option<&VideoMemoryReservation>,
 ) -> Result<PreprocessedEncoderInputs> {
     if let MediaBatch::Images(images) = media {
         if let Ok(processor) = ctx.vision_processors.image() {
-            check_image_size_feature_budget(processor.as_ref(), images, ctx.encoder_budget)?;
+            let refused =
+                check_image_size_feature_budget(processor.as_ref(), images, ctx.encoder_budget)?;
             check_image_wire_cap(
                 processor.as_ref(),
                 images,
@@ -640,19 +735,21 @@ async fn preprocess_modality(
                 ctx.image_wire_cap,
             )
             .map_err(llm_multimodal::MultiModalError::Media)?;
+            if let Some(refused) = refused {
+                return Err(ImageSizeRefused(refused.to_string()).into());
+            }
         }
     }
-    if let Some(preprocessed) = cached_images(media, ctx).await? {
+    if let Some(preprocessed) = cached_images(media, ctx, managed).await? {
         return Ok(preprocessed);
     }
-    preprocess_batch(media, ctx).await
+    preprocess_batch(media, ctx, video_memory).await
 }
 
-/// Batch misses for processors that support slicing the result into cache
-/// entries. Use the per-image path for other eligible requests.
 async fn cached_images(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
+    managed: bool,
 ) -> Result<Option<PreprocessedEncoderInputs>> {
     let MediaBatch::Images(images) = media else {
         return Ok(None);
@@ -675,8 +772,6 @@ async fn cached_images(
         return Ok(None);
     }
     let fingerprint = image_cache_fingerprint(ctx)?;
-    // Deduplicate within the request even if the result cannot fit
-    // in the cache. Record every position before scheduling work.
     let mut unique = HashMap::new();
     let mut positions: Vec<Vec<usize>> = Vec::new();
     let tasks = images
@@ -709,11 +804,15 @@ async fn cached_images(
             )
         })
         .collect::<Vec<_>>();
-    let parts = futures::stream::iter(tasks)
-        // Keep unique results aligned with their recorded positions.
-        .buffered(4)
-        .try_collect::<Vec<_>>()
-        .await?;
+    // Keep unique results aligned with their recorded positions.
+    let parts = if managed {
+        collect_started_images(tasks).await?
+    } else {
+        futures::stream::iter(tasks)
+            .buffered(4)
+            .try_collect::<Vec<_>>()
+            .await?
+    };
     let layouts = ctx
         .spec
         .encoder_field_layouts_for(Modality::Image)
@@ -748,9 +847,6 @@ async fn cached_images(
     .map(Some)
 }
 
-/// Identify the model, wire format and image policy in the pixel cache:
-/// hashed by the first request of a loaded config with this model, wire
-/// and policy, read back by every later one.
 fn image_cache_fingerprint(ctx: &PlanContext<'_>) -> Result<u64> {
     ctx.model_config.image_fingerprint(
         ctx.tokenizer_id,
@@ -775,11 +871,6 @@ fn image_cache_fingerprint(ctx: &PlanContext<'_>) -> Result<u64> {
     )
 }
 
-/// `work` on the blocking pool, with the time its task waited in the pool's
-/// queue (the gap between the spawn and the closure's first instruction)
-/// recorded as the `pool_queue` stage of `model_id`: one observation per
-/// task, so a burst that queues behind the pool's threads is seen as waiting,
-/// apart from the work itself.
 async fn on_pool<T: Send + 'static>(
     model_id: &str,
     work: impl FnOnce() -> T + Send + 'static,
@@ -791,30 +882,71 @@ async fn on_pool<T: Send + 'static>(
     .await
 }
 
-/// `work` on the blocking pool; `record` takes the seconds its task waited
-/// for a pool thread, measured at the closure's first instruction on that
-/// thread. The record happens there and not on the awaiting side, so a task
-/// whose request was dropped while it queued, or whose work panics, still
-/// records its wait: under a burst those are the long tail this stage is
-/// for.
+/// The wait is recorded on the pool thread, not the awaiting side, so dropped or panicking tasks
+/// still record it; a request dropped while queued withdraws `work`.
 async fn on_pool_recording<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     record: impl FnOnce(f64) + Send + 'static,
 ) -> std::result::Result<T, tokio::task::JoinError> {
     let queued_at = Instant::now();
-    tokio::task::spawn_blocking(move || {
-        record(queued_at.elapsed().as_secs_f64());
-        work()
-    })
-    .await
+    withdrawable(work, move || record(queued_at.elapsed().as_secs_f64())).await
 }
 
-/// The whole batch preprocessed on the blocking pool: the CPU-intensive
-/// preprocessing must not block the tokio async runtime under concurrent
-/// load. TODO: consider making the thread pool size configurable.
+pub(super) async fn on_pool_unrecorded<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    withdrawable(work, || {}).await
+}
+
+async fn withdrawable<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    first: impl FnOnce() + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    let queued = Arc::new(Mutex::new(Some(work)));
+    let mut withdrawn_at_drop = Withdraw(Some(Arc::clone(&queued)));
+    let done = tokio::task::spawn_blocking(move || {
+        first();
+        // The lock is released before the work runs.
+        let work = queued.lock().take();
+        work.map(|work| work())
+    })
+    .await;
+    withdrawn_at_drop.0 = None;
+    match done {
+        Ok(Some(value)) => Ok(value),
+        // Only the drop of this future empties the cell, and a dropped future
+        // reads no result, so no caller is answered here.
+        Ok(None) => cancelled().await,
+        Err(error) => Err(error),
+    }
+}
+
+struct Withdraw<W>(Option<Arc<Mutex<Option<W>>>>);
+
+impl<W> Drop for Withdraw<W> {
+    fn drop(&mut self) {
+        if let Some(queued) = self.0.take() {
+            // Taken under the lock, freed behind it.
+            let _work = queued.lock().take();
+        }
+    }
+}
+
+async fn cancelled<T: Send + 'static>() -> std::result::Result<T, tokio::task::JoinError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the task is aborted and awaited on the spot: nothing outlives this call"
+    )]
+    let never_run = tokio::spawn(std::future::pending::<T>());
+    never_run.abort();
+    never_run.await
+}
+
+/// TODO: consider making the thread pool size configurable.
 async fn preprocess_batch(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
+    video_memory: Option<&VideoMemoryReservation>,
 ) -> Result<PreprocessedEncoderInputs> {
     let vision_processors = ctx.vision_processors.clone();
     let media_for_preprocess = media.clone(); // cheap Arc refcount bumps
@@ -823,29 +955,12 @@ async fn preprocess_batch(
         .encoder_field_layouts_for(Modality::Video)
         .model_specific;
     let audio_processor = if media.modality() == Modality::Audio {
-        Some(
-            ctx.spec
-                .audio_processor(
-                    &ctx.model_config.config,
-                    &ctx.model_config.preprocessor_config,
-                )
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "The audio processor of model spec {} cannot be built: {error}",
-                        ctx.spec.name()
-                    )
-                })?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "No audio processor registered for model spec: {}",
-                        ctx.spec.name()
-                    )
-                })?,
-        )
+        Some(ctx.model_config.audio_processor(ctx.spec)?)
     } else {
         None
     };
     let image_wire_dtype = ctx.image_wire_dtype;
+    let video_memory = video_memory.cloned();
 
     on_pool(ctx.model_id, move || match media_for_preprocess {
         MediaBatch::Images(images) => {
@@ -853,71 +968,90 @@ async fn preprocess_batch(
         }
         MediaBatch::Videos(videos) => {
             let processor = vision_processors.video()?;
-            // The processor takes one decoded clip at a time; the clips are
-            // joined into one batch afterwards, laid out as if processed together.
-            let preprocess_clip = |video: &VideoClip| -> Result<PreprocessedEncoderInputs> {
-                let clip = video_clip_options(video);
 
-                if !video.frames().is_empty() {
-                    return processor
-                        .preprocess_video(video.frames(), &clip)
-                        .map_err(|e| anyhow::anyhow!("Video preprocessing failed: {e}"));
-                }
-
-                if let Some(rgb_video) = video.rgb_video() {
-                    match rgb_video.frame_refs() {
-                        Ok(frame_refs) => match processor.preprocess_video_rgb(&frame_refs, &clip) {
-                            Ok(preprocessed) => return Ok(preprocessed),
-                            Err(error) => {
-                                warn!(
-                                    error = %error,
-                                    "RGB video preprocessing fast path failed; falling back to materialized frames"
-                                );
-                            }
-                        },
-                        Err(error) => {
-                            warn!(
-                                error = %error,
-                                "RGB video frame refs are invalid; falling back to materialized frames"
-                            );
-                        }
-                    }
-                }
-
-                let frames = video
-                    .materialized_frames()
-                    .map_err(|e| anyhow::anyhow!("Video frame materialization failed: {e}"))?;
-                processor
-                    .preprocess_video(&frames, &clip)
-                    .map_err(|e| anyhow::anyhow!("Video preprocessing failed: {e}"))
-            };
-
-            // Clips are independent until the concat below, and each one is
-            // frames' worth of work, so they go wide the way the image batch
-            // does. `collect` keeps request order, which the concat relies on.
+            // `collect` keeps request order, which the concat relies on.
             let parts = videos
                 .par_iter()
-                .map(|video| preprocess_clip(video))
+                .map(|video| {
+                    with_video_memory_reservation(video_memory.clone(), || {
+                        preprocess_clip(processor.as_ref(), video)
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
             PreprocessedEncoderInputs::concat(parts, &video_layouts)
                 .map_err(|e| anyhow::anyhow!("Video batch assembly failed: {e}"))
         }
         MediaBatch::Audios(audios) => {
-            let processor = audio_processor.ok_or_else(|| {
-                anyhow::anyhow!("Model did not provide an audio processor")
-            })?;
+            let processor = audio_processor
+                .ok_or_else(|| anyhow::anyhow!("Model did not provide an audio processor"))?;
             processor
                 .preprocess(&audios)
-                .map_err(|e| anyhow::anyhow!("Audio preprocessing failed: {e}"))
+                .map_err(|e| PreprocessingError::new("Audio preprocessing failed", e).into())
         }
     })
     .await
     .map_err(|e| anyhow::Error::new(e).context("Preprocessing task panicked"))?
 }
 
-/// What the processor reads about one clip besides its frames: its sampled
-/// frame rate and, when the caller named a `max_long_side_pixel` tier, that
-/// tier, so the processor can size the frames the way the caller asked.
+fn preprocess_clip(
+    processor: &dyn VisionPreProcessor,
+    video: &VideoClip,
+) -> Result<PreprocessedEncoderInputs> {
+    let clip = video_clip_options(video);
+
+    if !video.frames().is_empty() {
+        return processor
+            .preprocess_video(video.frames(), &clip)
+            .map_err(video_preprocessing_error);
+    }
+
+    if let Some(rgb_video) = video.rgb_video() {
+        let sampling = video.sampling();
+        match rgb_video.frame_refs() {
+            Ok(refs) => match processor.preprocess_video_rgb_sampled(&refs, &clip, sampling) {
+                Ok(preprocessed) => return Ok(preprocessed),
+                // The frame path reads the same sizes through the same plan:
+                // it would refuse the same shape or ask for the same output
+                // again.
+                Err(
+                    error @ (TransformError::ShapeError(_)
+                    | TransformError::ReserveRefused(_)
+                    | TransformError::CpuBudgetExhausted(_)),
+                ) => {
+                    return Err(video_preprocessing_error(error));
+                }
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        "RGB video preprocessing fast path failed; falling back to materialized frames"
+                    );
+                }
+            },
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "RGB video frame refs are invalid; falling back to materialized frames"
+                );
+            }
+        }
+    }
+
+    let frames = video
+        .materialized_frames()
+        .map_err(|e| anyhow::anyhow!("Video frame materialization failed: {e}"))?;
+    processor
+        .preprocess_video(&frames, &clip)
+        .map_err(video_preprocessing_error)
+}
+
+fn video_preprocessing_error(error: TransformError) -> anyhow::Error {
+    if matches!(error, TransformError::CpuBudgetExhausted(_)) {
+        error.into()
+    } else {
+        PreprocessingError::new("Video preprocessing failed", error).into()
+    }
+}
+
 fn video_clip_options(video: &VideoClip) -> VideoClipOptions {
     VideoClipOptions {
         sample_fps: video.sample_fps(),
@@ -925,7 +1059,6 @@ fn video_clip_options(video: &VideoClip) -> VideoClipOptions {
     }
 }
 
-/// The config a modality is preprocessed with: video's own when the checkpoint ships one.
 pub(super) fn preprocessor_config_for(
     model_config: &MultimodalModelConfig,
     modality: Modality,
@@ -939,7 +1072,6 @@ pub(super) fn preprocessor_config_for(
     }
 }
 
-/// One descriptor per media item, in batch order; only decoded clips carry sampling.
 fn media_item_infos(media: &MediaBatch) -> Vec<MediaItemInfo> {
     match media {
         MediaBatch::Videos(videos) => videos
@@ -954,7 +1086,40 @@ fn media_item_infos(media: &MediaBatch) -> Vec<MediaItemInfo> {
     }
 }
 
-/// Pixel-cache lookup and preprocessing for one image.
+/// A managed request keeps its budget until already-started blocking work has drained.
+async fn collect_started_images<T>(
+    tasks: Vec<impl std::future::Future<Output = Result<T>>>,
+) -> Result<Vec<T>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut parts = Vec::with_capacity(tasks.len());
+    let failed = AtomicBool::new(false);
+    let mut tasks = tasks.into_iter().map(|task| {
+        let failed = &failed;
+        async move {
+            if failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            Some(task.await)
+        }
+    });
+    let mut running: futures::stream::FuturesOrdered<_> = tasks.by_ref().take(4).collect();
+    while let Some(Some(result)) = running.next().await {
+        match result {
+            Ok(part) => parts.push(part),
+            Err(error) => {
+                failed.store(true, Ordering::Relaxed);
+                while running.next().await.is_some() {}
+                return Err(error);
+            }
+        }
+        if let Some(task) = tasks.next() {
+            running.push_back(task);
+        }
+    }
+    Ok(parts)
+}
+
 async fn preprocess_image_cached(
     cache: Arc<PixelCache>,
     image: Arc<ImageFrame>,
@@ -973,22 +1138,38 @@ async fn preprocess_image_cached(
     }
     Metrics::record_mm_pixel_cache_lookup(&model_id, false);
 
-    let preprocessed = preprocess_image_batch(
+    let mut preprocessed = preprocess_image_batch(
         &model_id,
         vision_processors,
         std::slice::from_ref(&image),
         image_wire_dtype,
     )
     .await?;
-    // The entry is the form the request is sent in: the wire bytes when a
-    // dtype was resolved (twice the neutral bytes at the half widths, four
-    // times at float32, against the same budget), so a hit skips the write
-    // pass; the neutral patches otherwise.
+    // A full-budget allocation leaves no room for its cache entry, so it stays owned.
+    preprocessed
+        .encoder_input
+        .share_wire(cache.max_bytes().saturating_sub(1));
     let cached = Arc::new(CachedPreprocessedItem { preprocessed });
     cache.insert(key, cached.clone());
     Ok(cached)
 }
 
+fn shrink_to_fit<T: Clone + Default>(array: &mut ArrayD<T>) -> Result<()> {
+    if !array.is_standard_layout() {
+        *array = array.as_standard_layout().into_owned();
+        return Ok(());
+    }
+    let (shape, len) = (array.raw_dim(), array.len());
+    let (mut values, start) = mem::take(array).into_raw_vec_and_offset();
+    let start = start.unwrap_or(0);
+    values.truncate(start + len);
+    values.drain(..start);
+    values.shrink_to_fit();
+    *array = ArrayD::from_shape_vec(shape, values)?;
+    Ok(())
+}
+
+/// The per-image cache charges vectors and arrays by length, and shared wire backing by capacity.
 async fn preprocess_image_batch(
     model_id: &str,
     vision_processors: Arc<VisionProcessors>,
@@ -996,8 +1177,7 @@ async fn preprocess_image_batch(
     image_wire_dtype: Option<EncoderDtype>,
 ) -> Result<PreprocessedEncoderInputs> {
     let images = images.to_vec();
-    on_pool(model_id, move || {
-        // Borrowed from the frames' own cells, as the batch path borrows them.
+    on_pool(model_id, move || -> Result<_> {
         let decoded: Vec<&image::DynamicImage> = images
             .iter()
             .map(|frame| {
@@ -1007,26 +1187,54 @@ async fn preprocess_image_batch(
             })
             .collect::<Result<_, _>>()?;
         let processor = vision_processors.image()?;
-        preprocess_images(processor.as_ref(), &decoded, image_wire_dtype)
+        let mut preprocessed = preprocess_images(processor.as_ref(), &decoded, image_wire_dtype)?;
+        match &mut preprocessed.encoder_input {
+            EncoderInput::Wire { bytes, shape, .. } => {
+                bytes.shrink_to_fit();
+                shape.shrink_to_fit();
+            }
+            EncoderInput::F32(array) => shrink_to_fit(array)?,
+            EncoderInput::U8 { patches, .. } => shrink_to_fit(patches)?,
+            EncoderInput::SharedWire { shape, .. } => shape.shrink_to_fit(),
+        }
+        preprocessed.feature_token_counts.shrink_to_fit();
+        preprocessed.item_sizes.shrink_to_fit();
+        for value in preprocessed.model_specific.values_mut() {
+            match value {
+                ModelSpecificValue::Tensor { data, shape } => {
+                    data.shrink_to_fit();
+                    shape.shrink_to_fit();
+                }
+                ModelSpecificValue::IntTensor { data, shape } => {
+                    data.shrink_to_fit();
+                    shape.shrink_to_fit();
+                }
+                ModelSpecificValue::UintTensor { data, shape } => {
+                    data.shrink_to_fit();
+                    shape.shrink_to_fit();
+                }
+                ModelSpecificValue::IntVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::UintVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::FloatVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::TupleVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::Int(_)
+                | ModelSpecificValue::Float(_)
+                | ModelSpecificValue::Bool(_) => {}
+            }
+        }
+        Ok(preprocessed)
     })
     .await
     .map_err(|e| anyhow::Error::new(e).context("Preprocessing task panicked"))?
 }
 
-/// Decode a batch in parallel and borrow its frames for the vision processor.
 fn preprocess_image_frames(
     images: &[Arc<ImageFrame>],
     vision_processors: &VisionProcessors,
     image_wire_dtype: Option<EncoderDtype>,
 ) -> Result<PreprocessedEncoderInputs> {
-    // Decode every frame first, in parallel on the preprocessing
-    // pool, rather than one photo after another on this thread.
     ImageFrame::decode_all(images).map_err(llm_multimodal::MultiModalError::Media)?;
     let processor = vision_processors.image()?;
-    // The frames' own pixels, borrowed from the cells `decode_all`
-    // just filled: no processor owns, consumes or mutates its input,
-    // so the batch costs one pointer per image instead of a deep copy
-    // of every decoded image.
     let decoded: Vec<&image::DynamicImage> = images
         .iter()
         .map(|frame| {
@@ -1038,9 +1246,6 @@ fn preprocess_image_frames(
     preprocess_images(processor.as_ref(), &decoded, image_wire_dtype)
 }
 
-/// The images preprocessed: laid out in `wire_dtype` in one pass when the
-/// dtype is known and the processor writes it, through the per-destination
-/// write otherwise. Both arms produce the same bytes on the wire.
 fn preprocess_images(
     processor: &dyn VisionPreProcessor,
     images: &[&image::DynamicImage],
@@ -1049,7 +1254,7 @@ fn preprocess_images(
     wire_dtype
         .and_then(|dtype| processor.preprocess_wire(images, dtype))
         .unwrap_or_else(|| processor.preprocess(images))
-        .map_err(|e| anyhow::anyhow!("Image preprocessing failed: {e}"))
+        .map_err(|e| PreprocessingError::new("Image preprocessing failed", e).into())
 }
 
 struct ModalityExpansion<'a> {
@@ -1069,7 +1274,7 @@ fn expand_tokens_for_modalities(
     token_ids: &[u32],
     expansions: &[ModalityExpansion<'_>],
 ) -> Result<ExpandedMultimodalTokens> {
-    let mut anchor_to_expansion = HashMap::with_capacity(expansions.len());
+    let mut anchors: Vec<(u32, usize)> = Vec::with_capacity(expansions.len());
     for (idx, expansion) in expansions.iter().enumerate() {
         let Some(anchor_id) = expansion.search_token_id else {
             anyhow::ensure!(
@@ -1080,13 +1285,14 @@ fn expand_tokens_for_modalities(
             );
             continue;
         };
-        if let Some(previous_idx) = anchor_to_expansion.insert(anchor_id, idx) {
+        if let Some(&(_, previous_idx)) = anchors.iter().find(|(anchor, _)| *anchor == anchor_id) {
             return Err(anyhow::anyhow!(
                 "Prompt anchor token ID {anchor_id} is shared by {} and {}; anchors must be unique",
                 expansions[previous_idx].modality,
                 expansion.modality
             ));
         }
+        anchors.push((anchor_id, idx));
         for (item_index, replacement) in expansion.replacements.iter().enumerate() {
             anyhow::ensure!(
                 replacement.modality == expansion.modality,
@@ -1108,7 +1314,7 @@ fn expand_tokens_for_modalities(
     let mut prompt_ordinal = 0usize;
 
     for (prompt_offset, &token) in token_ids.iter().enumerate() {
-        if let Some(&idx) = anchor_to_expansion.get(&token) {
+        if let Some(&(_, idx)) = anchors.iter().find(|(anchor, _)| *anchor == token) {
             let expansion = &expansions[idx];
             let item_index = replacement_indices[idx];
             let replacement = expansion.replacements.get(item_index).ok_or_else(|| {
@@ -1254,898 +1460,9 @@ fn explicit_feature_ranges(
 }
 
 #[cfg(test)]
-mod tests {
-    use bytes::Bytes;
-    use llm_multimodal::{
-        ImageDetail, ImageSource, ModelRegistry, Tokenizer, VideoSamplingInfo, VideoSource,
-    };
-
-    use super::*;
-    use crate::observability::metrics::test_support::global_recorder;
-
-    /// The queue wait is measured on the pool thread before the work and
-    /// recorded there: a task behind the one held thread records at least
-    /// the time from its queueing to the hold's release and at most the time
-    /// from just before its queueing to the drain's end, once every record is
-    /// in (the test's own instants bracket each wait from both sides, so a
-    /// wait measured from an instant taken too early fails too), a task whose
-    /// awaiting future was dropped while it queued records its wait all the
-    /// same, and the record is taken before the work runs.
-    #[test]
-    fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
-        use std::{
-            collections::BTreeMap,
-            future::Future,
-            sync::{
-                atomic::{AtomicBool, Ordering},
-                mpsc as std_mpsc,
-            },
-            task::Poll,
-        };
-
-        use tokio::sync::{mpsc, oneshot};
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .expect("a runtime");
-        runtime.block_on(async {
-            // Each record: who, the wait, and whether the work had run.
-            let (tx, mut rx) = mpsc::unbounded_channel::<(&'static str, f64, bool)>();
-            // The hold takes the pool's one thread, says so, and keeps it
-            // until the test releases it once both tasks are queued behind.
-            let (taken_tx, taken_rx) = oneshot::channel();
-            let (release_tx, release_rx) = std_mpsc::channel::<()>();
-            let hold = tokio::task::spawn_blocking(move || {
-                let _ = taken_tx.send(());
-                let _ = release_rx.recv();
-            });
-            taken_rx.await.expect("the hold took the thread");
-
-            // Polled once, so its task is queued behind the hold, then dropped.
-            let dropped_tx = tx.clone();
-            let mut dropped = Box::pin(on_pool_recording(
-                || (),
-                move |waited| {
-                    let _ = dropped_tx.send(("dropped", waited, false));
-                },
-            ));
-            // Stamped before the poll, so the task's own clock starts after it.
-            let dropped_before = Instant::now();
-            std::future::poll_fn(|cx| {
-                let _ = dropped.as_mut().poll(cx);
-                Poll::Ready(())
-            })
-            .await;
-            // Stamped after the poll, so the task's own clock started first.
-            let dropped_queued = Instant::now();
-            drop(dropped);
-
-            // Queued behind both, then awaited; its work sets a flag the
-            // record closure reads, so the order of the two is recorded.
-            let worked = Arc::new(AtomicBool::new(false));
-            let worked_by_work = Arc::clone(&worked);
-            let worked_by_record = Arc::clone(&worked);
-            let awaited_tx = tx.clone();
-            let mut awaited = Box::pin(on_pool_recording(
-                move || {
-                    worked_by_work.store(true, Ordering::SeqCst);
-                    7
-                },
-                move |waited| {
-                    let _ = awaited_tx.send((
-                        "awaited",
-                        waited,
-                        worked_by_record.load(Ordering::SeqCst),
-                    ));
-                },
-            ));
-            let awaited_before = Instant::now();
-            std::future::poll_fn(|cx| {
-                let _ = awaited.as_mut().poll(cx);
-                Poll::Ready(())
-            })
-            .await;
-            let awaited_queued = Instant::now();
-
-            // Stamped before the release, so no record can precede it.
-            let released = Instant::now();
-            release_tx.send(()).expect("the hold is waiting");
-            let value = awaited.await.expect("the work ran");
-            assert_eq!(value, 7);
-            hold.await.expect("the hold ran");
-            drop(tx);
-
-            let mut seen = BTreeMap::new();
-            while let Some((who, waited, worked_first)) = rx.recv().await {
-                seen.insert(who, (waited, worked_first));
-            }
-            // Stamped once every sender is gone: each record was sent before
-            // its sender dropped, whatever order the pool ran the tasks in.
-            let done = Instant::now();
-            for (who, before, queued) in [
-                ("dropped", dropped_before, dropped_queued),
-                ("awaited", awaited_before, awaited_queued),
-            ] {
-                let (waited, _) = seen
-                    .get(who)
-                    .unwrap_or_else(|| panic!("{who}: no wait recorded"));
-                let held = released.duration_since(queued).as_secs_f64();
-                assert!(
-                    *waited >= held,
-                    "{who}: waited {waited} s, queued {held} s before the release"
-                );
-                let bracket = done.duration_since(before).as_secs_f64();
-                assert!(
-                    *waited <= bracket,
-                    "{who}: waited {waited} s, but {bracket} s passed from before its queueing to the drain's end"
-                );
-            }
-            let (_, worked_first) = seen["awaited"];
-            assert!(!worked_first, "the wait was recorded after the work ran");
-        });
-    }
-
-    /// The production wiring: `on_pool` records the wait as the `pool_queue`
-    /// stage of the model's histogram. The record happens on the pool thread,
-    /// so the test reads the binary's one process-wide recorder
-    /// (`test_support::global_recorder`), which the local recorders of the
-    /// other tests take precedence over on their threads.
-    #[test]
-    fn the_pool_queue_stage_is_recorded_under_the_models_label() {
-        let handle = global_recorder();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a runtime");
-        let value = runtime
-            .block_on(on_pool("the-pool-queue-model", || 11))
-            .expect("the work ran");
-        assert_eq!(value, 11);
-        let rendered = handle.render();
-        let counted = rendered.lines().any(|line| {
-            line.starts_with("smg_mm_processing_seconds_count{")
-                && line.contains("model=\"the-pool-queue-model\"")
-                && line.contains("stage=\"pool_queue\"")
-                && line.rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()) >= Some(1)
-        });
-        assert!(
-            counted,
-            "no pool_queue count under the model in:\n{rendered}"
-        );
-    }
-
-    #[test]
-    fn decoded_video_sample_fps_overrides_processor_default() {
-        let video = VideoClip::new_with_sample_fps(
-            Vec::new(),
-            Bytes::new(),
-            VideoSource::InlineBytes,
-            "video-hash".to_string(),
-            0.8,
-        );
-
-        let clip = video_clip_options(&video);
-
-        assert_eq!(clip.sample_fps, 0.8);
-        assert!(clip.max_long_side_pixel.is_none());
-    }
-
-    #[test]
-    fn decoded_video_tier_reaches_the_processor() {
-        let video = VideoClip::new_with_sample_fps(
-            Vec::new(),
-            Bytes::new(),
-            VideoSource::InlineBytes,
-            "video-hash".to_string(),
-            2.0,
-        )
-        .with_max_long_side_pixel(Some(1008));
-
-        let clip = video_clip_options(&video);
-
-        assert_eq!(clip.max_long_side_pixel, Some(1008));
-    }
-
-    #[test]
-    fn media_item_infos_carry_video_sampling_per_clip() {
-        let sampling = VideoSamplingInfo {
-            source_fps: 30.0,
-            frame_indices: vec![0, 15, 30],
-        };
-        let sampled = VideoClip::new(
-            Vec::new(),
-            Bytes::new(),
-            VideoSource::InlineBytes,
-            "sampled".to_string(),
-        )
-        .with_sampling(Some(sampling.clone()));
-        let unsampled = VideoClip::new(
-            Vec::new(),
-            Bytes::new(),
-            VideoSource::InlineBytes,
-            "unsampled".to_string(),
-        );
-
-        let infos = media_item_infos(&MediaBatch::Videos(vec![
-            Arc::new(sampled),
-            Arc::new(unsampled),
-        ]));
-
-        assert_eq!(
-            infos,
-            vec![
-                MediaItemInfo {
-                    video_sampling: Some(sampling)
-                },
-                MediaItemInfo::default()
-            ]
-        );
-    }
-
-    #[test]
-    fn media_item_infos_default_for_every_image() {
-        let image = || {
-            Arc::new(ImageFrame::new(
-                image::DynamicImage::new_rgb8(1, 1),
-                Bytes::new(),
-                ImageDetail::Auto,
-                ImageSource::InlineBytes,
-                "hash".to_string(),
-            ))
-        };
-
-        let infos = media_item_infos(&MediaBatch::Images(vec![image(), image(), image()]));
-
-        assert_eq!(infos, vec![MediaItemInfo::default(); 3]);
-    }
-
-    #[test]
-    fn preprocessor_config_for_video_is_the_video_config_when_shipped() {
-        let image_config = PreProcessorConfig {
-            temporal_patch_size: Some(2),
-            ..Default::default()
-        };
-        let video_config = PreProcessorConfig {
-            temporal_patch_size: Some(4),
-            ..Default::default()
-        };
-        let with_video = MultimodalModelConfig::new(
-            serde_json::json!({}),
-            image_config.clone(),
-            Some(video_config),
-        );
-        let without_video = MultimodalModelConfig::new(serde_json::json!({}), image_config, None);
-
-        let temporal = |config: &MultimodalModelConfig, modality| {
-            preprocessor_config_for(config, modality).temporal_patch_size
-        };
-        assert_eq!(temporal(&with_video, Modality::Video), Some(4));
-        assert_eq!(temporal(&with_video, Modality::Image), Some(2));
-        assert_eq!(temporal(&with_video, Modality::Audio), Some(2));
-        assert_eq!(temporal(&without_video, Modality::Video), Some(2));
-    }
-
-    /// The samplers read the config the video processor is built from: the
-    /// checkpoint's video config when it ships one, else its shared one, so a
-    /// family whose reference reads its rate and frame budget from that config
-    /// samples a clip the way its processor groups it.
-    #[test]
-    fn video_sampling_reads_the_processors_config() {
-        struct NoTokenizer;
-        impl Tokenizer for NoTokenizer {
-            fn token_to_id(&self, _token: &str) -> Option<u32> {
-                None
-            }
-            fn id_to_token(&self, _id: u32) -> Option<String> {
-                None
-            }
-            fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
-                None
-            }
-        }
-        let model = serde_json::json!({
-            "model_type": "muse_spark", "image_token_id": 1, "video_token_id": 2
-        });
-        let registry = ModelRegistry::new();
-        let spec = registry
-            .lookup(&ModelMetadata {
-                model_id: "muse-spark",
-                tokenizer: &NoTokenizer,
-                config: &model,
-            })
-            .expect("a family whose sampler reads its processor config");
-        let config = |fps: f64, num_frames: usize| {
-            PreProcessorConfig::from_value(
-                serde_json::json!({"fps": fps, "num_frames": num_frames}),
-            )
-            .unwrap()
-        };
-        let shared_only = MultimodalModelConfig::new(serde_json::json!({}), config(1.0, 8), None);
-        let with_video = MultimodalModelConfig::new(
-            serde_json::json!({}),
-            config(1.0, 8),
-            Some(config(2.0, 600)),
-        );
-
-        assert_eq!(
-            video_sampling(spec, &shared_only, None),
-            (
-                Some(1.0),
-                FrameSampling::TemporalGroups {
-                    frame_factor: 2,
-                    max_frames: 8,
-                }
-            )
-        );
-        assert_eq!(
-            video_sampling(spec, &with_video, None),
-            (
-                Some(2.0),
-                FrameSampling::TemporalGroups {
-                    frame_factor: 2,
-                    max_frames: 600,
-                }
-            )
-        );
-    }
-
-    #[test]
-    fn test_explicit_feature_ranges_keep_non_uniform_strides() {
-        let replacements =
-            vec![
-                PromptReplacement::sequence(Modality::Video, "<video>", vec![7; 48])
-                    .with_feature_ranges(vec![
-                        PlaceholderRange {
-                            offset: 5,
-                            length: 4,
-                        },
-                        PlaceholderRange {
-                            offset: 19,
-                            length: 4,
-                        },
-                        PlaceholderRange {
-                            offset: 40,
-                            length: 4,
-                        },
-                    ]),
-            ];
-        let expansion = ModalityExpansion {
-            modality: Modality::Video,
-            search_token_id: Some(100),
-            placeholder_token_id: Some(7),
-            replacements: &replacements,
-        };
-
-        let result = expand_tokens_for_modalities(&[1, 2, 100, 3], &[expansion]).unwrap();
-
-        assert_eq!(result.token_ids.len(), 3 + 48);
-        assert_eq!(result.bindings[0][0].structural.offset, 2);
-        assert_eq!(result.bindings[0][0].structural.length, 48);
-        assert_eq!(
-            result.bindings[0][0].patches,
-            vec![
-                PlaceholderRange {
-                    offset: 7,
-                    length: 4,
-                },
-                PlaceholderRange {
-                    offset: 21,
-                    length: 4,
-                },
-                PlaceholderRange {
-                    offset: 42,
-                    length: 4,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn test_expand_tokens_basic() {
-        let token_ids = vec![1, 2, 100, 3, 4]; // 100 is the placeholder
-        let replacements = vec![PromptReplacement {
-            modality: Modality::Image,
-            placeholder_token: "<image>".to_string(),
-            tokens: vec![50, 50, 50, 50], // Expand to 4 tokens
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-
-        let expansion = ModalityExpansion {
-            modality: Modality::Image,
-            search_token_id: Some(100),
-            placeholder_token_id: None,
-            replacements: &replacements,
-        };
-        let result = expand_tokens_for_modalities(&token_ids, &[expansion]).unwrap();
-
-        assert_eq!(result.token_ids, vec![1, 2, 50, 50, 50, 50, 3, 4]);
-        assert_eq!(result.bindings[0].len(), 1);
-        assert_eq!(result.bindings[0][0].structural.offset, 2);
-        assert_eq!(result.bindings[0][0].structural.length, 4);
-        assert!(result.bindings[0][0].patches.is_empty());
-    }
-
-    #[test]
-    fn test_expand_tokens_structural_prefix_folds_leading_marker() {
-        // Qwen video: the chat template emits <VS><video_pad><VE> (777, 100, 778).
-        // The replacement declares structural_prefix=1, so the reported range must
-        // start on the leading <VS> (offset 2, not 3) and grow by one, letting a
-        // backend that scans the range for <VS> (vLLM's per-frame video mrope) find
-        // it. The token stream is unchanged — the marker is not re-emitted.
-        let token_ids = vec![1, 2, 777, 100, 778, 3]; // 100 is the placeholder
-        let replacements = vec![PromptReplacement {
-            modality: Modality::Video,
-            placeholder_token: "<|video_pad|>".to_string(),
-            tokens: vec![50, 50, 50], // expands to 3 video tokens
-            feature_ranges: None,
-            structural_prefix: 1,
-        }];
-
-        let expansion = ModalityExpansion {
-            modality: Modality::Video,
-            search_token_id: Some(100),
-            placeholder_token_id: None,
-            replacements: &replacements,
-        };
-        let result = expand_tokens_for_modalities(&token_ids, &[expansion]).unwrap();
-
-        assert_eq!(result.token_ids, vec![1, 2, 777, 50, 50, 50, 778, 3]);
-        assert_eq!(result.bindings[0].len(), 1);
-        // Range starts on <VS> (index 2) and covers it + the 3 video tokens.
-        assert_eq!(result.bindings[0][0].structural.offset, 2);
-        assert_eq!(result.bindings[0][0].structural.length, 4);
-    }
-
-    #[test]
-    fn test_expand_tokens_no_placeholder() {
-        let token_ids = vec![1, 2, 3];
-        let replacements = Vec::new();
-        let expansion = ModalityExpansion {
-            modality: Modality::Image,
-            search_token_id: None,
-            placeholder_token_id: None,
-            replacements: &replacements,
-        };
-        let result = expand_tokens_for_modalities(&token_ids, &[expansion]).unwrap();
-
-        assert_eq!(result.token_ids, vec![1, 2, 3]);
-        assert!(result.bindings[0].is_empty());
-    }
-
-    #[test]
-    fn test_expand_tokens_multiple_images() {
-        let token_ids = vec![1, 100, 2, 100, 3]; // Two placeholder tokens
-        let replacements = vec![
-            PromptReplacement {
-                modality: Modality::Image,
-                placeholder_token: "<image>".to_string(),
-                tokens: vec![50, 50], // 2 tokens for first image
-                feature_ranges: None,
-                structural_prefix: 0,
-            },
-            PromptReplacement {
-                modality: Modality::Image,
-                placeholder_token: "<image>".to_string(),
-                tokens: vec![60, 60, 60], // 3 tokens for second image
-                feature_ranges: None,
-                structural_prefix: 0,
-            },
-        ];
-
-        let expansion = ModalityExpansion {
-            modality: Modality::Image,
-            search_token_id: Some(100),
-            placeholder_token_id: None,
-            replacements: &replacements,
-        };
-        let result = expand_tokens_for_modalities(&token_ids, &[expansion]).unwrap();
-
-        assert_eq!(result.token_ids, vec![1, 50, 50, 2, 60, 60, 60, 3]);
-        assert_eq!(result.bindings[0].len(), 2);
-        assert_eq!(result.bindings[0][0].structural.offset, 1);
-        assert_eq!(result.bindings[0][0].structural.length, 2);
-        assert_eq!(result.bindings[0][1].structural.offset, 4);
-        assert_eq!(result.bindings[0][1].structural.length, 3);
-    }
-
-    #[test]
-    fn image_prompt_tokens_are_the_image_replacements_alone() {
-        let images =
-            PromptReplacement::repeated_per_item(Modality::Image, "<image>", 7, &[324, 576]);
-        let video = PromptReplacement::repeated_per_item(Modality::Video, "<video>", 8, &[48]);
-        assert_eq!(
-            image_prompt_tokens([
-                (Modality::Video, video.as_slice()),
-                (Modality::Image, images.as_slice()),
-            ]),
-            Some(900)
-        );
-        assert_eq!(
-            image_prompt_tokens([(Modality::Video, video.as_slice())]),
-            None,
-            "a video's placeholders are not image tokens"
-        );
-        assert_eq!(image_prompt_tokens(std::iter::empty()), None);
-    }
-
-    #[test]
-    fn test_expand_tokens_patch_offsets_with_structural() {
-        // Simulates Llama-4: placeholder expands to structural + patch tokens
-        // 88=image_start, 92=patch(im_token_id), 93=separator, 89=image_end
-        let token_ids = vec![1, 100, 2]; // 100 is the placeholder
-        let replacements = vec![PromptReplacement {
-            modality: Modality::Image,
-            placeholder_token: "<image>".to_string(),
-            tokens: vec![88, 92, 92, 92, 93, 92, 92, 92, 89], // start + patches + sep + patches + end
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-
-        let expansion = ModalityExpansion {
-            modality: Modality::Image,
-            search_token_id: Some(100),
-            placeholder_token_id: Some(92),
-            replacements: &replacements,
-        };
-        let result = expand_tokens_for_modalities(&token_ids, &[expansion]).unwrap();
-
-        // Full structural range
-        assert_eq!(result.bindings[0].len(), 1);
-        assert_eq!(result.bindings[0][0].structural.offset, 1);
-        assert_eq!(result.bindings[0][0].structural.length, 9);
-
-        // Patch-only offsets: two runs of token 92
-        let patch = &result.bindings[0][0].patches;
-        assert_eq!(patch.len(), 2);
-        assert_eq!((patch[0].offset, patch[0].length), (2, 3));
-        assert_eq!((patch[1].offset, patch[1].length), (6, 3));
-    }
-
-    #[test]
-    fn test_explicit_feature_range_excludes_same_id_structural_header() {
-        let replacements = vec![PromptReplacement::sequence(
-            Modality::Image,
-            "<|content_image|>",
-            vec![200005, 200005, 200005, 200005],
-        )
-        .with_feature_span(1, 3)];
-        let expansion = ModalityExpansion {
-            modality: Modality::Image,
-            search_token_id: Some(200005),
-            placeholder_token_id: Some(200005),
-            replacements: &replacements,
-        };
-
-        let result = expand_tokens_for_modalities(&[1, 200005, 2], &[expansion]).unwrap();
-
-        assert_eq!(result.token_ids, vec![1, 200005, 200005, 200005, 200005, 2]);
-        assert_eq!(result.bindings[0][0].structural.offset, 1);
-        assert_eq!(result.bindings[0][0].structural.length, 4);
-        assert_eq!(result.bindings[0][0].patches.len(), 1);
-        assert_eq!(result.bindings[0][0].patches[0].offset, 2);
-        assert_eq!(result.bindings[0][0].patches[0].length, 3);
-    }
-
-    #[test]
-    fn test_explicit_feature_range_must_fit_replacement() {
-        let replacements =
-            vec![
-                PromptReplacement::sequence(Modality::Image, "<image>", vec![50, 50])
-                    .with_feature_span(1, 2),
-            ];
-        let expansion = ModalityExpansion {
-            modality: Modality::Image,
-            search_token_id: Some(100),
-            placeholder_token_id: Some(50),
-            replacements: &replacements,
-        };
-
-        let error = expand_tokens_for_modalities(&[100], &[expansion]).unwrap_err();
-        assert!(format!("{error:#}").contains("exceeds replacement length"));
-    }
-
-    #[test]
-    fn test_expand_tokens_preserves_template_owned_audio_end() {
-        // The template owns the audio end marker. Expansion preserves the
-        // anchor, adds feature tokens, and must not inject another end marker.
-        let audio_anchor: u32 = 100;
-        let audio_placeholder: u32 = 101;
-        let audio_end: u32 = 102;
-        let message_end: u32 = 103;
-        let token_ids = vec![1, audio_anchor, audio_end, message_end];
-        let replacements = vec![PromptReplacement {
-            modality: Modality::Audio,
-            placeholder_token: "<audio>".to_string(),
-            tokens: vec![
-                audio_anchor as i32,
-                audio_placeholder as i32,
-                audio_placeholder as i32,
-            ],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-
-        let expansion = ModalityExpansion {
-            modality: Modality::Audio,
-            search_token_id: Some(audio_anchor),
-            placeholder_token_id: Some(audio_placeholder),
-            replacements: &replacements,
-        };
-        let result = expand_tokens_for_modalities(&token_ids, &[expansion]).unwrap();
-
-        assert_eq!(
-            result.token_ids,
-            vec![
-                1,
-                audio_anchor,
-                audio_placeholder,
-                audio_placeholder,
-                audio_end,
-                message_end
-            ]
-        );
-        assert_eq!(
-            result
-                .token_ids
-                .iter()
-                .filter(|&&token| token == audio_end)
-                .count(),
-            1
-        );
-        assert_eq!(result.bindings[0][0].patches.len(), 1);
-        assert_eq!(result.bindings[0][0].patches[0].offset, 2);
-        assert_eq!(result.bindings[0][0].patches[0].length, 2);
-    }
-
-    #[test]
-    fn test_expand_tokens_mixed_image_audio_offsets_follow_final_prompt() {
-        let audio_anchor: u32 = 100;
-        let audio_placeholder: u32 = 101;
-        let audio_end: u32 = 102;
-        let image_anchor: u32 = 200;
-        let image_placeholder: u32 = 201;
-        let message_end: u32 = 103;
-        let token_ids = vec![
-            1,
-            audio_anchor,
-            audio_end,
-            message_end,
-            2,
-            image_anchor,
-            message_end,
-        ];
-        let audio_replacements = vec![PromptReplacement {
-            modality: Modality::Audio,
-            placeholder_token: "<audio>".to_string(),
-            tokens: vec![
-                audio_anchor as i32,
-                audio_placeholder as i32,
-                audio_placeholder as i32,
-            ],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-        let image_replacements = vec![PromptReplacement {
-            modality: Modality::Image,
-            placeholder_token: "<image>".to_string(),
-            tokens: vec![
-                image_anchor as i32,
-                image_placeholder as i32,
-                image_placeholder as i32,
-                image_placeholder as i32,
-            ],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-        let expansions = vec![
-            ModalityExpansion {
-                modality: Modality::Image,
-                search_token_id: Some(image_anchor),
-                placeholder_token_id: Some(image_placeholder),
-                replacements: &image_replacements,
-            },
-            ModalityExpansion {
-                modality: Modality::Audio,
-                search_token_id: Some(audio_anchor),
-                placeholder_token_id: Some(audio_placeholder),
-                replacements: &audio_replacements,
-            },
-        ];
-
-        let result = expand_tokens_for_modalities(&token_ids, &expansions).unwrap();
-
-        assert_eq!(
-            result.token_ids,
-            vec![
-                1,
-                audio_anchor,
-                audio_placeholder,
-                audio_placeholder,
-                audio_end,
-                message_end,
-                2,
-                image_anchor,
-                image_placeholder,
-                image_placeholder,
-                image_placeholder,
-                message_end,
-            ]
-        );
-        assert_eq!(result.bindings[0][0].structural.offset, 7);
-        assert_eq!(result.bindings[0][0].structural.length, 4);
-        assert_eq!(result.bindings[0][0].patches[0].offset, 8);
-        assert_eq!(result.bindings[0][0].patches[0].length, 3);
-        assert_eq!(result.bindings[0][0].prompt_ordinal, 1);
-        assert_eq!(result.bindings[1][0].structural.offset, 1);
-        assert_eq!(result.bindings[1][0].structural.length, 3);
-        assert_eq!(result.bindings[1][0].patches[0].offset, 2);
-        assert_eq!(result.bindings[1][0].patches[0].length, 2);
-        assert_eq!(result.bindings[1][0].prompt_ordinal, 0);
-    }
-
-    #[test]
-    fn test_expand_tokens_three_modalities_follow_final_prompt() {
-        let image_replacements = vec![PromptReplacement {
-            modality: Modality::Image,
-            placeholder_token: "<image>".to_string(),
-            tokens: vec![110, 101, 111],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-        let video_replacements = vec![PromptReplacement {
-            modality: Modality::Video,
-            placeholder_token: "<video>".to_string(),
-            tokens: vec![210, 201, 201, 211],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-        let audio_replacements = vec![PromptReplacement {
-            modality: Modality::Audio,
-            placeholder_token: "<audio>".to_string(),
-            tokens: vec![310, 301, 301],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-        let expansions = vec![
-            ModalityExpansion {
-                modality: Modality::Image,
-                search_token_id: Some(100),
-                placeholder_token_id: Some(101),
-                replacements: &image_replacements,
-            },
-            ModalityExpansion {
-                modality: Modality::Video,
-                search_token_id: Some(200),
-                placeholder_token_id: Some(201),
-                replacements: &video_replacements,
-            },
-            ModalityExpansion {
-                modality: Modality::Audio,
-                search_token_id: Some(300),
-                placeholder_token_id: Some(301),
-                replacements: &audio_replacements,
-            },
-        ];
-
-        let result = expand_tokens_for_modalities(&[300, 9, 100, 8, 200], &expansions).unwrap();
-
-        assert_eq!(
-            result.token_ids,
-            vec![310, 301, 301, 9, 110, 101, 111, 8, 210, 201, 201, 211]
-        );
-        let image = &result.bindings[0][0];
-        let video = &result.bindings[1][0];
-        let audio = &result.bindings[2][0];
-        assert_eq!(image.prompt_ordinal, 1);
-        assert_eq!((image.structural.offset, image.patches[0].offset), (4, 5));
-        assert_eq!(video.prompt_ordinal, 2);
-        assert_eq!((video.structural.offset, video.patches[0].offset), (8, 9));
-        assert_eq!(audio.prompt_ordinal, 0);
-        assert_eq!((audio.structural.offset, audio.patches[0].offset), (0, 1));
-    }
-
-    #[test]
-    fn test_expand_tokens_more_placeholders_than_replacements() {
-        // Two prompt anchors for one replacement must fail instead of silently
-        // binding user/template text to the wrong media item.
-        let token_ids = vec![1, 100, 2, 100, 3];
-        let replacements = vec![PromptReplacement {
-            modality: Modality::Image,
-            placeholder_token: "<image>".to_string(),
-            tokens: vec![50, 50],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-
-        let expansion = ModalityExpansion {
-            modality: Modality::Image,
-            search_token_id: Some(100),
-            placeholder_token_id: None,
-            replacements: &replacements,
-        };
-        let error = expand_tokens_for_modalities(&token_ids, &[expansion]).unwrap_err();
-        assert!(error.to_string().contains("Extra prompt anchor"));
-    }
-
-    #[test]
-    fn test_expand_tokens_rejects_missing_anchor() {
-        let replacements = vec![PromptReplacement {
-            modality: Modality::Image,
-            placeholder_token: "<image>".to_string(),
-            tokens: vec![50, 50],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-
-        let expansion = ModalityExpansion {
-            modality: Modality::Image,
-            search_token_id: Some(100),
-            placeholder_token_id: None,
-            replacements: &replacements,
-        };
-        let error = expand_tokens_for_modalities(&[1, 2, 3], &[expansion]).unwrap_err();
-        assert!(error.to_string().contains("Missing prompt anchors"));
-    }
-
-    #[test]
-    fn test_expand_tokens_rejects_shared_anchor_id() {
-        let image_replacements = vec![PromptReplacement {
-            modality: Modality::Image,
-            placeholder_token: "<image>".to_string(),
-            tokens: vec![50],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-        let audio_replacements = vec![PromptReplacement {
-            modality: Modality::Audio,
-            placeholder_token: "<audio>".to_string(),
-            tokens: vec![60],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-        let expansions = [
-            ModalityExpansion {
-                modality: Modality::Image,
-                search_token_id: Some(100),
-                placeholder_token_id: Some(50),
-                replacements: &image_replacements,
-            },
-            ModalityExpansion {
-                modality: Modality::Audio,
-                search_token_id: Some(100),
-                placeholder_token_id: Some(60),
-                replacements: &audio_replacements,
-            },
-        ];
-
-        let error = expand_tokens_for_modalities(&[100, 100], &expansions).unwrap_err();
-        assert!(error.to_string().contains("anchors must be unique"));
-    }
-
-    #[test]
-    fn test_expand_tokens_rejects_negative_replacement_token() {
-        let replacements = vec![PromptReplacement {
-            modality: Modality::Image,
-            placeholder_token: "<image>".to_string(),
-            tokens: vec![50, -1],
-            feature_ranges: None,
-            structural_prefix: 0,
-        }];
-
-        let expansion = ModalityExpansion {
-            modality: Modality::Image,
-            search_token_id: Some(100),
-            placeholder_token_id: Some(50),
-            replacements: &replacements,
-        };
-        let error = expand_tokens_for_modalities(&[100], &[expansion]).unwrap_err();
-        assert!(error.to_string().contains("Invalid negative token ID"));
-    }
-}
+#[path = "../../../../tests/unit/routers/grpc/multimodal/process/tests.rs"]
+mod tests;
 
 #[cfg(test)]
-#[path = "image_cache_tests.rs"]
+#[path = "../../../../tests/unit/routers/grpc/multimodal/process/image_cache_tests.rs"]
 mod image_cache_tests;

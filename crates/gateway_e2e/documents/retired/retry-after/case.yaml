@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch.retry_after_s"
+  - "the word is written `scheduler.retry_after_s`"

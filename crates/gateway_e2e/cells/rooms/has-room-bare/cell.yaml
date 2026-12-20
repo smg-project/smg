@@ -1,0 +1,24 @@
+shows: A bare has-room passes over no worker that answers alone, though one is overloaded, so the two serve in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # a is over both default overload thresholds: eight waiting requests and
+  # 900 thousandths of KV. The bare filter reads neither.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 8, token_usage: 0.9 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 4, waiting: 8 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 0 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { a: 3, b: 3 }
+      in_turn: true
+  - received: { a: 3, b: 3 }

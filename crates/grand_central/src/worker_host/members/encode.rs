@@ -1,0 +1,55 @@
+use super::Cut;
+use crate::{engine::EncoderFacts, store::EncodeHandoff};
+
+/// Each column holds one entry per worker of its list, in its order as lent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EncodeColumns {
+    facts: Box<[EncoderFacts]>,
+    prefill_classes: Box<[u32]>,
+    prepared_input: bool,
+}
+
+impl EncodeColumns {
+    pub(in crate::worker_host) fn new(
+        facts: Box<[EncoderFacts]>,
+        prefill_classes: Box<[u32]>,
+    ) -> Self {
+        let prepared_input = facts
+            .iter()
+            .any(|of| of.handoff == EncodeHandoff::PreparedInput);
+        Self {
+            facts,
+            prefill_classes,
+            prepared_input,
+        }
+    }
+
+    /// What the encode side reads of each encoder beside its record: its encode class, the form its
+    /// registration states and whether it takes an item's references.
+    #[must_use]
+    pub fn facts(&self) -> &[EncoderFacts] {
+        &self.facts
+    }
+
+    /// The encode class each prefill names: `0` for a prefill no encoder hands to.
+    #[must_use]
+    pub fn prefill_classes(&self) -> &[u32] {
+        &self.prefill_classes
+    }
+
+    /// Whether any encoder of the list states [`EncodeHandoff::PreparedInput`]
+    /// ([`EncodeLists::prepared_input`](crate::engine::EncodeLists::prepared_input)).
+    #[must_use]
+    pub fn prepared_input(&self) -> bool {
+        self.prepared_input
+    }
+}
+
+impl Cut {
+    pub(in crate::worker_host) fn encode_columns(
+        &self,
+        derive: impl FnOnce() -> EncodeColumns,
+    ) -> &EncodeColumns {
+        self.encode.get_or_init(|| Box::new(derive()))
+    }
+}

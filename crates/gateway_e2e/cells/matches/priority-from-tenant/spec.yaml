@@ -1,0 +1,20 @@
+# Requests in band 100 or above use the profile raised; every other
+# request uses rest. The tenant gold asks band 100 where its request names
+# no priority; a request's band is the first stated of its header's value,
+# its tenant's priority and the default, 0, and is then cut to its
+# tenant's cap. The match reads the cut band.
+apiVersion: smg.policy/v1
+tenants:
+  "header:gold": { priority: 100, max_priority: 100 }
+  # Every other caller keeps the default cap, 0.
+  "*": {}
+profiles:
+  raised:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*", priority: { min: 100 } }
+    profile: raised
+  - match: { model: "*" }
+    profile: rest

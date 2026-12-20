@@ -1,10 +1,3 @@
-//! Axum extractors for multipart/form-data inference endpoints.
-//!
-//! JSON endpoints get `validated::ValidatedJson`; the
-//! `/v1/audio/transcriptions` endpoint uses multipart/form-data and gets
-//! `AudioTranscriptionMultipart`, which parses the form into a typed
-//! `(TranscriptionRequest, AudioFile)` pair before the handler runs.
-
 #[cfg(feature = "axum")]
 use axum::{
     extract::{multipart::MultipartError, FromRequest, Multipart, Request},
@@ -17,12 +10,6 @@ use crate::transcription::{AudioFile, TranscriptionRequest};
 #[cfg(feature = "axum")]
 use crate::validated::rejection;
 
-/// Extractor for `/v1/audio/transcriptions` requests.
-///
-/// Parses `multipart/form-data` into a [`TranscriptionRequest`] (text fields)
-/// plus an [`AudioFile`] (the `file` part). Returns `400 Bad Request` on
-/// malformed parts, missing/empty `file`, missing/blank `model`, or
-/// out-of-range `temperature`.
 #[cfg(feature = "axum")]
 pub struct AudioTranscriptionMultipart {
     pub request: TranscriptionRequest,
@@ -45,7 +32,7 @@ impl<S: Send + Sync> FromRequest<S> for AudioTranscriptionMultipart {
         let mut timestamp_granularities: Vec<String> = Vec::new();
 
         loop {
-            let field = match multipart.next_field().await {
+            let mut field = match multipart.next_field().await {
                 Ok(Some(f)) => f,
                 Ok(None) => break,
                 Err(e) => {
@@ -133,9 +120,16 @@ impl<S: Send + Sync> FromRequest<S> for AudioTranscriptionMultipart {
                         Err(e) => return Err(bad_text_field("stream", e)),
                     }
                 }
+                _ if name.is_empty() || field.file_name().is_some() => {
+                    while let Ok(Some(_)) = field.chunk().await {}
+                }
                 _ => {
-                    // Unknown field; drain to free resources but otherwise ignore.
-                    let _ = field.bytes().await;
+                    // A text part the type does not model rides to the worker
+                    // under its own name, in order.
+                    match field.text().await {
+                        Ok(t) => request.other.push((name, t)),
+                        Err(e) => return Err(bad_text_field(&name, e)),
+                    }
                 }
             }
         }
@@ -181,9 +175,6 @@ impl<S: Send + Sync> FromRequest<S> for AudioTranscriptionMultipart {
     }
 }
 
-/// The refusal of a form the parser cannot take: the gateway's JSON error
-/// object, written as a JSON body's rejection is, with `param` the field the
-/// refusal is about when there is one.
 #[cfg(feature = "axum")]
 fn bad_request(code: &str, param: Option<&str>, message: String) -> Response {
     rejection(
@@ -213,8 +204,6 @@ mod tests {
 
     use super::*;
 
-    /// The parser's refusal of `form` (CRLF line ends, boundary `cut`): its
-    /// status and JSON body.
     async fn refusal(form: &str) -> (StatusCode, serde_json::Value) {
         let request = Request::builder()
             .method("POST")
@@ -224,7 +213,6 @@ mod tests {
         refusal_of(request).await
     }
 
-    /// The parser's refusal of `request`: its status and JSON body.
     async fn refusal_of(request: Request) -> (StatusCode, serde_json::Value) {
         let response = match AudioTranscriptionMultipart::from_request(request, &()).await {
             Ok(_) => panic!("the form was taken"),
@@ -240,9 +228,6 @@ mod tests {
         )
     }
 
-    /// A request that is no multipart form at all (a JSON body here) is
-    /// refused by the extractor before any part is read, with the same JSON
-    /// error object and code as a part the parser cannot read.
     #[tokio::test]
     async fn a_request_that_is_not_a_form_is_refused_with_the_json_error_object() {
         let request = Request::builder()
@@ -308,6 +293,60 @@ mod tests {
         assert!(
             message.starts_with("Invalid 'temperature' value:"),
             "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_text_parts_the_type_does_not_model_are_kept_in_order() {
+        let part = |name: &str, value: &str| {
+            format!("--cut\nContent-Disposition: form-data; name=\"{name}\"\n\n{value}\n")
+        };
+        let form = [
+            "--cut\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\nContent-Type: audio/wav\n\nRIFF\n".to_string(),
+            part("model", "gpt-4o-transcribe-diarize"),
+            part("include[]", "logprobs"),
+            part("chunking_strategy[type]", "server_vad"),
+            part("chunking_strategy[prefix_padding_ms]", "300"),
+            part("known_speaker_names[]", "agent"),
+            part("known_speaker_references[]", "data:audio/wav;base64,UklGRg=="),
+            "--cut\nContent-Disposition: form-data; name=\"attachment\"; filename=\"b.wav\"\n\nRIFF\n".to_string(),
+            part("known_speaker_names[]", "customer"),
+            part("response_format", "diarized_json"),
+            "--cut--\n".to_string(),
+        ]
+        .concat();
+        let request = Request::builder()
+            .method("POST")
+            .header("content-type", "multipart/form-data; boundary=cut")
+            .body(Body::from(form.replace('\n', "\r\n")))
+            .expect("a request");
+        let Ok(taken) = AudioTranscriptionMultipart::from_request(request, &()).await else {
+            panic!("the form is taken");
+        };
+        assert_eq!(taken.request.model, "gpt-4o-transcribe-diarize");
+        assert_eq!(
+            taken.request.response_format.as_deref(),
+            Some("diarized_json")
+        );
+        let other: Vec<(&str, &str)> = taken
+            .request
+            .other
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            other,
+            [
+                ("include[]", "logprobs"),
+                ("chunking_strategy[type]", "server_vad"),
+                ("chunking_strategy[prefix_padding_ms]", "300"),
+                ("known_speaker_names[]", "agent"),
+                (
+                    "known_speaker_references[]",
+                    "data:audio/wav;base64,UklGRg=="
+                ),
+                ("known_speaker_names[]", "customer"),
+            ]
         );
     }
 }

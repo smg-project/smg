@@ -1,0 +1,36 @@
+shows: A canary of a labelled binding takes the labelled workers in turn and never the unlabelled one, as the binding's own profile does.
+
+workers:
+  - name: a
+    args: [--context-length, "65536"]
+  - name: b
+    args: [--context-length, "65536"]
+  - name: c
+
+script:
+  - send:
+      as: canary
+      count: 6
+      headers: { x-canary: "on" }
+  - send: { as: bare, count: 4 }
+
+expect:
+  # Round robin over all three would give c two of the six.
+  - answers:
+      of: canary
+      status: 200
+      worker: { a: 3, b: 3 }
+      in_turn: true
+  - answers:
+      of: bare
+      status: 200
+      one_worker: true
+  - received: { c: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 6
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 4

@@ -1,14 +1,3 @@
-//! Mark Ready workers and wait for drained workers before removal.
-//!
-//! Marking a worker `Draining` keeps policies from selecting it. The wait
-//! uses the longest settle window among the workers marked. Workers in
-//! other states can go straight to removal.
-//!
-//! A pinned removal (`WorkerRemovalRequest::expected_revisions`) reads its
-//! pins again here: a worker whose pin moved since the selection is a
-//! different incarnation and leaves the job, so the steps after this one
-//! touch nothing of it.
-
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -28,11 +17,8 @@ use crate::{
 /// What a removal's pins make of the worker at a URL in the live registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pin {
-    /// The registry holds no worker there.
     Absent,
-    /// The id is missing from the supplied pins, so the worker is left alone.
     LeftAlone,
-    /// The id and the revision to check, either pinned or read from the registry.
     Held { id: WorkerId, revision: u64 },
 }
 
@@ -67,11 +53,11 @@ pub fn pin<G: Generation>(
     }
 }
 
-/// Step that transitions Ready workers to `Draining` and waits for the
-/// resolved drain settle window before downstream steps remove them.
+/// Moves the job's `Ready` workers to `Draining` and waits out their drain settle window before
+/// later steps remove them.
 pub struct DrainWorkersStep;
 
-/// Waits for the settle windows of the workers the host's drain marked.
+/// Waits out the longest drain settle window among the workers the job marked drained.
 pub struct SettleDrainedWorkersStep;
 
 async fn settle_drained_workers(workers: &[Arc<dyn Worker>]) {
@@ -123,16 +109,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
 
         let registry = host.worker_registry();
         let pins = context.data.config.expected_revisions.as_ref();
-        // The workers that stay the job's. A worker whose pin moved since the
-        // selection (replaced under its id, or a registration under its URL)
-        // is left out, and the job's lists are rewritten without it below.
         let mut kept: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_remove.len());
 
         for snapshot in &workers_to_remove {
-            // Resolve the worker against the live registry: a worker that
-            // became `Ready` after `find_workers_to_remove` ran would
-            // otherwise bypass the drain and start serving traffic up until
-            // the remove step runs.
+            // Resolve against the live registry: a worker that became `Ready` after
+            // `find_workers_to_remove` ran would otherwise bypass the drain.
             let url = snapshot.url();
             let (worker_id, revision) = match pin(registry, pins, url) {
                 Pin::Absent => {
@@ -152,25 +133,25 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
                 }
                 Pin::Held { id, revision } => (id, revision),
             };
-            // Check Ready under the same lock as the write so a probe's
-            // demotion stands. Keep the worker from inside the lock so the
-            // settle uses the settings of the worker that was marked.
+            // Check Ready under the same lock as the write so a probe's demotion stands.
             let drained = registry.apply_if_revision(&worker_id, revision, |worker| {
-                let ready = worker.status() == WorkerStatus::Ready;
-                (Arc::clone(worker), ready.then_some(WorkerStatus::Draining))
+                let status = worker.status();
+                (
+                    (Arc::clone(worker), status == WorkerStatus::Draining),
+                    (status == WorkerStatus::Ready).then_some(WorkerStatus::Draining),
+                )
             });
             match drained {
-                Some((worker, transition)) => {
-                    if transition.is_some() {
+                Some(((worker, draining), transition)) => {
+                    // Another removal may already be settling this worker; waiting keeps this job
+                    // from removing it inside that removal's drain window.
+                    if transition.is_some() || draining {
                         context.data.drained_workers.push(worker);
                     }
                     kept.push(Arc::clone(snapshot));
                 }
-                // A revision pin that no longer holds: the worker under the
-                // id is a replacement, which the job leaves alone (the next
-                // pass re-evaluates it). A worker gone altogether stays the
-                // job's, as a worker gone under any other pin does: the
-                // registry step finds nothing and the policy step prunes it.
+                // A revision the request pinned that no longer holds means a replacement, which the
+                // job leaves alone; otherwise the worker stays the job's.
                 None => match (
                     pins.and_then(|pins| pins.get(worker_id.as_str()).copied().flatten()),
                     registry.get(&worker_id),
@@ -310,7 +291,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_drain_workers_step_skips_when_no_ready_workers() {
-        // Failed worker: should not transition or sleep.
         let worker = build_worker("http://w1:8080", 30, WorkerStatus::Failed);
         let host = make_host(&[Arc::clone(&worker)]);
         let mut ctx = make_context(Arc::clone(&host), vec![Arc::clone(&worker)]);
@@ -324,7 +304,6 @@ mod tests {
             elapsed < Duration::from_millis(1),
             "non-Ready workers should not trigger sleep, elapsed={elapsed:?}"
         );
-        // Status unchanged: still Failed.
         assert_eq!(worker.status(), WorkerStatus::Failed);
     }
 
@@ -340,12 +319,9 @@ mod tests {
         )]
         let step_handle = tokio::spawn(async move { DrainWorkersStep.execute(&mut ctx).await });
 
-        // Yield so the step starts and reaches the sleep.
         tokio::task::yield_now().await;
-        // Transition is immediate.
         assert_eq!(worker.status(), WorkerStatus::Draining);
 
-        // Step should still be sleeping.
         assert!(!step_handle.is_finished(), "step should still be in sleep");
 
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -367,16 +343,13 @@ mod tests {
         let step_handle = tokio::spawn(async move { DrainWorkersStep.execute(&mut ctx).await });
 
         tokio::task::yield_now().await;
-        // Both transitioned.
         assert_eq!(w1.status(), WorkerStatus::Draining);
         assert_eq!(w2.status(), WorkerStatus::Draining);
 
-        // After 3s: still sleeping (max=7s).
         tokio::time::advance(Duration::from_secs(3)).await;
         tokio::task::yield_now().await;
         assert!(!step_handle.is_finished(), "step should still be in sleep");
 
-        // After total 7s: done.
         tokio::time::advance(Duration::from_secs(4)).await;
         let result = step_handle.await.unwrap().unwrap();
         assert_eq!(result, StepResult::Success);
@@ -435,19 +408,11 @@ mod tests {
         assert!(Arc::ptr_eq(retained, &drained));
     }
 
-    /// Regression: status/revision must come from the live registry, not
-    /// the snapshot taken in `find_workers_to_remove`. A worker that was
-    /// non-Ready at snapshot time but became Ready before this step runs
-    /// would otherwise bypass the drain and start serving traffic right
-    /// up until removal.
     #[tokio::test(start_paused = true)]
     async fn test_drain_workers_step_uses_live_registry_status_not_snapshot() {
         let worker = build_worker("http://w-live:8080", 5, WorkerStatus::Pending);
         let host = make_host(&[Arc::clone(&worker)]);
-        // Snapshot was taken while Pending — the step must NOT trust this.
         let snapshot = vec![Arc::clone(&worker)];
-        // Live state flips to Ready before the step runs (e.g. a probe
-        // succeeded between find_workers_to_remove and drain_workers).
         worker.set_status(WorkerStatus::Ready);
 
         let mut ctx = make_context(Arc::clone(&host), snapshot);
@@ -459,7 +424,6 @@ mod tests {
         let step_handle = tokio::spawn(async move { DrainWorkersStep.execute(&mut ctx).await });
 
         tokio::task::yield_now().await;
-        // Live status Ready → step did transition us to Draining.
         assert_eq!(worker.status(), WorkerStatus::Draining);
 
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -469,9 +433,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_drain_workers_step_drain_secs_zero_skips_sleep() {
-        // drain_settle_secs == 0 means "no drain window" — even Ready
-        // workers transition to Draining (so policies stop selecting
-        // them) but the step does not sleep.
+        // drain_settle_secs == 0 means no drain window: Ready workers still become Draining, so
+        // policies stop selecting them, but the step does not sleep.
         let worker = build_worker("http://w1:8080", 0, WorkerStatus::Ready);
         let host = make_host(&[Arc::clone(&worker)]);
         let mut ctx = make_context(Arc::clone(&host), vec![Arc::clone(&worker)]);
@@ -485,16 +448,9 @@ mod tests {
             elapsed < Duration::from_millis(1),
             "drain_secs=0 should not sleep, elapsed={elapsed:?}"
         );
-        // Worker was still transitioned to Draining (so the policies stop
-        // selecting it during the brief window before remove_from_*).
         assert_eq!(worker.status(), WorkerStatus::Draining);
     }
 
-    /// The step's Ready check and its write are one step under the worker's
-    /// mutation lock, so a probe that demotes the worker after the step
-    /// looked at it and before it writes is not written over: the worker
-    /// stays NotReady, nothing is drained and no `Draining` is published.
-    /// Checked outside the lock, the step wrote `NotReady -> Draining` here.
     #[tokio::test]
     async fn test_drain_workers_step_keeps_a_demotion_written_between_its_read_and_its_write() {
         use crate::registry::event::WorkerEvent;
@@ -554,8 +510,6 @@ mod tests {
         );
     }
 
-    /// The context of a pinned removal: the request's pins beside the workers
-    /// the selection found.
     fn make_pinned_context(
         host: Arc<RegistryHost>,
         workers: Vec<Arc<dyn Worker>>,
@@ -566,11 +520,6 @@ mod tests {
         ctx
     }
 
-    /// The pin the selection passed is read again at the drain: a worker
-    /// replaced under its id since (its revision moved) is a different
-    /// incarnation, which the step neither drains nor keeps in the job, so
-    /// the steps after it leave the replacement standing. Before, the step
-    /// resolved the live worker and drained it at its live revision.
     #[tokio::test(start_paused = true)]
     async fn a_worker_replaced_after_the_selection_is_left_out_of_a_pinned_removal() {
         let url = "http://w1:8080";
@@ -583,7 +532,6 @@ mod tests {
             vec![Arc::clone(&found)],
             HashMap::from([(id.as_str().to_string(), Some(pinned))]),
         );
-        // The replacement lands between the selection and the drain.
         let replacement = build_worker(url, 5, WorkerStatus::Ready);
         assert!(
             host.worker_registry.replace(&id, Arc::clone(&replacement)),
@@ -625,10 +573,6 @@ mod tests {
         );
     }
 
-    /// A replacement written between the drain's read of its pin and its
-    /// write lands first under the worker's lock (the registry's seam hook,
-    /// as the demotion test uses it): the pin no longer holds, the step
-    /// writes nothing and leaves the replacement out of the job.
     #[tokio::test]
     async fn a_replacement_written_between_the_drains_read_and_its_write_is_left_out() {
         let url = "http://w1:8080";
@@ -672,9 +616,6 @@ mod tests {
         );
     }
 
-    /// A registration under the URL since the selection (the worker found
-    /// left the registry in between) is not in a pinned removal's map: the
-    /// step leaves it alone and out of the job.
     #[tokio::test(start_paused = true)]
     async fn a_registration_under_the_url_since_the_selection_is_left_out_of_a_pinned_removal() {
         let url = "http://w1:8080";
@@ -712,9 +653,6 @@ mod tests {
         );
     }
 
-    /// An id pinned at no revision (a `DELETE`'s pin) is drained as it
-    /// stands: a worker rebuilt under the id since the selection is the one
-    /// the `DELETE` named, so it is drained and stays in the job.
     #[tokio::test(start_paused = true)]
     async fn a_worker_pinned_at_no_revision_is_drained_as_it_stands() {
         let url = "http://w1:8080";
@@ -757,5 +695,56 @@ mod tests {
             vec![url.to_string()],
             "the worker stays in the job"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_removal_waits_for_a_worker_the_first_is_draining() {
+        for (first_pinned, second_pinned) in [(false, true), (true, false)] {
+            let worker = build_worker("http://w1:8080", 20, WorkerStatus::Ready);
+            let host = make_host(&[Arc::clone(&worker)]);
+            let context = |pinned: bool| {
+                let mut ctx = make_context(Arc::clone(&host), vec![Arc::clone(&worker)]);
+                let id = host.worker_registry.get_id_by_url(worker.url()).unwrap();
+                ctx.data.config.expected_revisions = Some(HashMap::from([(
+                    id.as_str().to_string(),
+                    pinned.then(|| worker.revision()),
+                )]));
+                ctx
+            };
+            let (mut first, mut second) = (context(first_pinned), context(second_pinned));
+
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only spawn awaited via the JoinHandle below"
+            )]
+            let first_step =
+                tokio::spawn(async move { DrainWorkersStep.execute(&mut first).await });
+            tokio::task::yield_now().await;
+            assert_eq!(worker.status(), WorkerStatus::Draining);
+
+            tokio::time::advance(Duration::from_secs(3)).await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only spawn awaited via the JoinHandle below"
+            )]
+            let second_step =
+                tokio::spawn(async move { DrainWorkersStep.execute(&mut second).await });
+            tokio::task::yield_now().await;
+            assert!(
+                !second_step.is_finished(),
+                "the second removal went on at once (first pinned: {first_pinned})"
+            );
+
+            // One second before the first removal's window ends, both wait.
+            tokio::time::advance(Duration::from_secs(16)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                !first_step.is_finished() && !second_step.is_finished(),
+                "a removal went on inside the drain window (first pinned: {first_pinned})"
+            );
+
+            assert_eq!(first_step.await.unwrap().unwrap(), StepResult::Success);
+            assert_eq!(second_step.await.unwrap().unwrap(), StepResult::Success);
+        }
     }
 }

@@ -1,19 +1,10 @@
-//! Mock ZMQ EngineCore worker: plays the vLLM `EngineCoreProc` role over ZMQ so
-//! SMG's `engine-zmq-client` connector can be exercised without a GPU. Unlike
-//! the HTTP/gRPC workers (which bind and are dialed by the gateway), a ZMQ mock
-//! engine *dials* the frontend's `ipc://` handshake address, then registers,
-//! receives `EngineCoreRequest`s, and pushes `EngineCoreOutputs` — driven by the
-//! same continuous-batching [`Engine`] simulator the other protocols use. With
-//! `--zmq-lockstep` the ranks of one process step as one data-parallel group
-//! and play the engine side of the wave protocol (`LockstepGroup`).
-
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     future::{pending, Future},
     pin::pin,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
     time::Duration,
 };
@@ -53,6 +44,7 @@ use crate::{
     engine::{Engine, GenEvent, LoadSnapshot, NewRequest},
     kv_zmq,
     script::{self, Answer, MatchedStop},
+    stated_load,
 };
 
 // zeromq queues sends and exposes no flush/linger operation. Keep both sockets
@@ -62,22 +54,10 @@ use crate::{
 // process-wide drain deadline still bounds shutdown if the frontend is stuck.
 const OUTPUT_LINGER: Duration = Duration::from_secs(1);
 
-/// How many waits for the frontend's handshake endpoint (one mock deadline,
-/// 30 s, each) a rank makes before it gives up. An engine's handshake socket
-/// dials until the frontend binds, however late; a gateway binds the
-/// handshake of a worker it was started with at that worker's first health
-/// probe, which can come one check interval (60 s by default) after the
-/// gateway's start. Three rounds outlive that. A rank still without an
-/// endpoint after them ends, and the process with it when it was the last
-/// worker, so a launcher reads the failure instead of waiting on it.
+/// A gateway binds a worker's handshake at its first health probe, up to one check interval (60 s
+/// by default) after start; three 30 s rounds outlive that.
 const DIAL_ROUNDS: u32 = 3;
 
-/// What a rank has pushed on its output socket: the messages that carried
-/// request outputs and the outputs in them (a utility reply is neither); and,
-/// for a rank of a lockstep group, its side of the wave protocol: the waves
-/// it parked on, the wave starts it accepted and its current wave. The admin
-/// API reads them (`GET /admin/zmq/{worker}`), where a test tells a step of
-/// many outputs from one message per token, and a park from a wake.
 #[derive(Default)]
 pub struct OutputCounts {
     batch_messages: AtomicU64,
@@ -88,7 +68,6 @@ pub struct OutputCounts {
 }
 
 impl OutputCounts {
-    /// Count one pushed message.
     fn pushed(&self, message: &EngineCoreOutputs) {
         if let Some(batch) = message.as_request_batch() {
             self.batch_messages.fetch_add(1, Ordering::Relaxed);
@@ -97,19 +76,16 @@ impl OutputCounts {
         }
     }
 
-    /// The rank parked on a drained wave and moved on to `next`.
     fn parked(&self, next: u64) {
         self.parks.fetch_add(1, Ordering::Relaxed);
         self.wave.store(next, Ordering::Relaxed);
     }
 
-    /// The rank accepted the start of `wave`.
     fn woken(&self, wave: u64) {
         self.wakes.fetch_add(1, Ordering::Relaxed);
         self.wave.store(wave, Ordering::Relaxed);
     }
 
-    /// The messages that carried request outputs, and the outputs in them.
     pub fn read(&self) -> (u64, u64) {
         (
             self.batch_messages.load(Ordering::Relaxed),
@@ -117,8 +93,6 @@ impl OutputCounts {
         )
     }
 
-    /// The waves the rank parked on, the wave starts it accepted and its
-    /// current wave; zero on an independent rank.
     pub fn waves(&self) -> (u64, u64, u64) {
         (
             self.parks.load(Ordering::Relaxed),
@@ -130,7 +104,6 @@ impl OutputCounts {
 
 static OUTPUT_COUNTS: OnceLock<Mutex<HashMap<String, Arc<OutputCounts>>>> = OnceLock::new();
 
-/// The counts of the rank named `name` (`zmq:<index>`), created on first use.
 fn output_counts(name: &str) -> Arc<OutputCounts> {
     OUTPUT_COUNTS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -141,7 +114,6 @@ fn output_counts(name: &str) -> Arc<OutputCounts> {
         .clone()
 }
 
-/// The counts of a rank that has served in this process, by its name.
 pub fn rank_output_counts(name: &str) -> Option<Arc<OutputCounts>> {
     OUTPUT_COUNTS
         .get()?
@@ -151,40 +123,24 @@ pub fn rank_output_counts(name: &str) -> Option<Arc<OutputCounts>> {
         .cloned()
 }
 
-/// The ranks of one process that step as one data-parallel group
-/// (`--zmq-lockstep`), the engine side of the wave protocol the gateway's
-/// connector drives. Every rank joins one sync per step, as the ranks of an
-/// engine group all-reduce every step, and a rank that is not stepping (it
-/// parked) holds the others at the sync until a wave start brings it back,
-/// as the collective holds an engine whose peers are asleep. A sync in which
-/// a rank has work runs the step; one in which none has parks the group:
-/// every rank reports the drained wave and moves its clock past it.
 struct LockstepGroup {
     state: Mutex<SyncState>,
-    /// The number of completed syncs, for the ranks waiting on one.
     completed: watch::Sender<u64>,
 }
 
 struct SyncState {
-    /// The ranks the group was made for.
     size: usize,
-    /// The ranks that have joined so far; the group is full at `size`.
     joined: usize,
-    /// The ranks still in the group; a rank that ends leaves.
     members: usize,
     arrived: usize,
     with_work: usize,
-    /// The sync being gathered, and the outcome of the last one.
     round: u64,
     outcome: Step,
 }
 
-/// What a sync decided for the step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    /// A rank has work: the step runs on every rank, dummies on the idle ones.
     Run,
-    /// No rank has work: the group parks on the drained wave.
     Park,
 }
 
@@ -204,9 +160,6 @@ impl LockstepGroup {
         })
     }
 
-    /// Join the step's sync, saying whether this rank has work, and wait for
-    /// the whole group: the step runs when any rank has work, the group parks
-    /// otherwise.
     async fn sync(&self, has_work: bool) -> Step {
         let mut completed = self.completed.subscribe();
         let round = {
@@ -231,10 +184,8 @@ impl LockstepGroup {
             .outcome
     }
 
-    /// Join one more rank, unless the group is full (the ranks it was made
-    /// for have joined) or ending (a rank has left). Either way a rank set
-    /// started at the same address gets a group of its own: never a place
-    /// among the leavers, never a share of a set that is complete.
+    /// A rank set started at the same address gets a group of its own: never a place among leavers,
+    /// never a share of a complete set.
     fn join(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.joined < state.size && state.members == state.size {
@@ -245,8 +196,6 @@ impl LockstepGroup {
         }
     }
 
-    /// A rank ended: the group's syncs no longer wait for it. Returns whether
-    /// it was the last one, which drains the group.
     fn leave(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.members = state.members.saturating_sub(1);
@@ -256,7 +205,6 @@ impl LockstepGroup {
         state.members == 0
     }
 
-    /// Every member is in: decide the step and release the waiting ranks.
     fn complete(&self, state: &mut SyncState) -> Step {
         state.outcome = if state.with_work > 0 {
             Step::Run
@@ -271,9 +219,6 @@ impl LockstepGroup {
     }
 }
 
-/// A rank's membership of its group, given up when the rank's writer ends.
-/// The last membership to go drains the group and takes it out of the
-/// registry.
 struct Membership {
     group: Arc<LockstepGroup>,
     handshake_address: String,
@@ -293,11 +238,6 @@ fn lockstep_groups() -> &'static Mutex<HashMap<String, Arc<LockstepGroup>>> {
     LOCKSTEP_GROUPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The lockstep group of the `size` ranks of this process that dial
-/// `handshake_address`: the one under that address while it is not full
-/// and none of its ranks has left, else a new one in its place. The rank
-/// joins under the registry's lock, so two ranks arriving together cannot
-/// both start a group.
 fn lockstep_group(handshake_address: &str, size: usize) -> Arc<LockstepGroup> {
     let mut groups = lockstep_groups()
         .lock()
@@ -313,7 +253,6 @@ fn lockstep_group(handshake_address: &str, size: usize) -> Arc<LockstepGroup> {
     group
 }
 
-/// Forget a drained `group`, unless a newer one has taken its address.
 fn forget_lockstep_group(handshake_address: &str, group: &Arc<LockstepGroup>) {
     let mut groups = lockstep_groups()
         .lock()
@@ -326,8 +265,6 @@ fn forget_lockstep_group(handshake_address: &str, group: &Arc<LockstepGroup>) {
     }
 }
 
-/// A rank's side of its lockstep group, in the hands of its writer: the
-/// group, the rank's wave clock and the count of its unfinished requests.
 struct Lockstep {
     group: Arc<LockstepGroup>,
     _membership: Membership,
@@ -335,9 +272,6 @@ struct Lockstep {
     unfinished: Arc<AtomicUsize>,
 }
 
-/// A request among the rank's unfinished ones, from the moment its add
-/// reaches the rank's loop until its forwarder ends (its last output in the
-/// writer's channel by then).
 struct Unfinished(Arc<AtomicUsize>);
 
 impl Unfinished {
@@ -353,12 +287,8 @@ impl Drop for Unfinished {
     }
 }
 
-/// When an add reaches the rank's loop: as it is read, or after the hand-over
-/// delay of `--zmq-add-delay-ms`, as an engine's input thread decodes and
-/// preprocesses a request before its loop sees it (a wave start it hands
-/// over at once). Until then the request is not among the rank's unfinished
-/// ones, so a group with nothing else to do parks with the add on its way:
-/// the drain racing the submit, which the connector's re-wake answers.
+/// An add not yet handed over is not among the rank's unfinished requests, so a group with nothing
+/// else to do parks with the add on its way; the connector's re-wake answers that race.
 enum HandOver {
     Now(Unfinished),
     After(Duration, Arc<AtomicUsize>),
@@ -373,7 +303,6 @@ impl HandOver {
         }
     }
 
-    /// The add in the loop's hands: the request is unfinished from here on.
     async fn landed(self) -> Unfinished {
         match self {
             Self::Now(unfinished) => unfinished,
@@ -385,15 +314,56 @@ impl HandOver {
     }
 }
 
-/// Whether a wave start is for this rank. A frontend may name the one rank it
-/// excludes, the rank that started the wave on its own add; every other rank
-/// wakes. The gateway's connector wakes every rank and names none, so the rule
-/// is pinned here as a unit.
+#[derive(Clone)]
+struct OpenRequests(Option<Arc<Mutex<Landings>>>);
+
+type Landings = HashMap<String, Option<Instant>>;
+
+impl OpenRequests {
+    fn of(canned: bool) -> Self {
+        Self(canned.then(Arc::default))
+    }
+
+    fn ids(&self) -> Option<MutexGuard<'_, Landings>> {
+        let ids = self.0.as_ref()?;
+        Some(ids.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn take_in(&self, request_id: &str, lands: Option<Instant>) {
+        if let Some(mut ids) = self.ids() {
+            ids.entry(request_id.to_string()).or_default();
+        }
+        if let Some(at) = lands {
+            self.land(request_id, at);
+        }
+    }
+
+    fn land(&self, request_id: &str, at: Instant) {
+        if let Some(lands) = self.ids().as_mut().and_then(|ids| ids.get_mut(request_id)) {
+            *lands = Some(lands.map_or(at, |known| known.min(at)));
+        }
+    }
+
+    fn count(&self) -> usize {
+        let now = Instant::now();
+        let landed = |lands: &&Option<Instant>| lands.is_some_and(|at| at <= now);
+        self.ids()
+            .map_or(0, |ids| ids.values().filter(landed).count())
+    }
+
+    fn end<'a>(&self, finished: impl IntoIterator<Item = &'a String>) {
+        if let Some(mut ids) = self.ids() {
+            for request_id in finished {
+                ids.remove(request_id);
+            }
+        }
+    }
+}
+
 fn wave_start_is_for(engine_index: u32, exclude_engine_index: Option<u32>) -> bool {
     exclude_engine_index != Some(engine_index)
 }
 
-/// The rank's report of a drained wave (vLLM `wave_complete`).
 fn wave_complete(engine_index: u32, wave: u64) -> EngineCoreOutputs {
     EngineCoreOutputs::DpControl(DpControlOutput {
         engine_index,
@@ -402,8 +372,6 @@ fn wave_complete(engine_index: u32, wave: u64) -> EngineCoreOutputs {
     })
 }
 
-/// Stops a prefill rank's bootstrap acceptor when the rank's serve returns,
-/// whichever way it returns.
 struct StopOnDrop(watch::Sender<bool>);
 
 impl Drop for StopOnDrop {
@@ -412,16 +380,10 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Run one mock ZMQ EngineCore rank: connect to `handshake_address`, then serve
-/// requests until the frontend disconnects.
 pub async fn serve(cfg: Arc<Config>, handshake_address: String, engine_index: u32) {
     serve_until(cfg, handshake_address, engine_index, pending()).await;
 }
 
-/// [`serve`] until `shutdown` resolves as well: from then on the rank admits
-/// no request and returns once the ones in flight have finished and their
-/// last outputs have had a bounded transport linger (the drain of a signal), as an
-/// engine process does under SIGTERM.
 pub async fn serve_until(
     cfg: Arc<Config>,
     handshake_address: String,
@@ -432,31 +394,22 @@ pub async fn serve_until(
         tracing::error!("zmq engine {engine_index} cannot load script: {e}");
         return;
     }
-    // The rank's name in the process (`zmq:<index>`): what the admin API and
-    // the script store address it by.
     let name = format!("zmq:{engine_index}");
+    let _stated = stated_load::register(&name, 1);
     script::register(&name);
     let mut ready = default_ready_response();
     ready.data_parallel_rank = engine_index;
     ready.instance_id = format!("mock-zmq-{engine_index}");
-    // A lockstep group says its size, in its HELLO (a frontend not told the
-    // count awaits the whole group) and in the ready response (what makes the
-    // connector wake the group); independent ranks are groups of one.
+    // A lockstep group states its size in its HELLO (a frontend not told the count awaits the whole
+    // group) and in the ready response (which makes the connector wake the group).
     let group_size = cfg.zmq_lockstep.then(|| usize::from(cfg.zmq_count));
     if let Some(size) = group_size {
         ready.data_parallel_size = size as u64;
     }
-    // The request types this rank takes and its disaggregation role, as an
-    // engine declares them in its handshake: a worker registered for a role
-    // is checked against the role here (a rank listing no types predates the
-    // field, which skips that check).
     ready.request_types = vec![REQUEST_KIND_ADD.to_string(), "abort".to_string()];
     if let Some(role) = cfg.role {
         ready.disaggregation_mode = Some(role.as_str().to_string());
     }
-    // A prefill rank binds its bootstrap port, numbered after the gRPC
-    // workers as its KV publisher is, and declares it: a prefill registration
-    // whose engine declares none is refused. The acceptor ends with the rank.
     let bootstrap_port = u16::try_from(engine_index)
         .ok()
         .and_then(|index| cfg.grpc_count.checked_add(index))
@@ -482,9 +435,6 @@ pub async fn serve_until(
         ready.bootstrap_port = Some(port);
     }
 
-    // The frontend's handshake endpoint, waited for in rounds: a round that
-    // ends without it is logged, the last one ends the rank; a stop during
-    // the wait ends it at once, as a signal ends an engine still dialing.
     let mut shutdown = pin!(shutdown);
     for round in 1..=DIAL_ROUNDS {
         let waited = tokio::select! {
@@ -509,9 +459,6 @@ pub async fn serve_until(
         }
     }
 
-    // The handshake is raced against the stop as well, the stop first: a stop
-    // that lands together with the endpoint ends the rank here, not after a
-    // handshake that would run on into the drain.
     let mock = tokio::select! {
         biased;
         () = &mut shutdown => {
@@ -543,8 +490,6 @@ pub async fn serve_until(
     let engine = cfg
         .realistic
         .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), true));
-    // The rank's KV-event publisher, numbered after the gRPC workers and
-    // stamping the batches with the rank this engine advertised.
     let publisher = engine.as_ref().and_then(|engine| {
         let index = cfg
             .grpc_count
@@ -559,22 +504,28 @@ pub async fn serve_until(
     )]
     let _publisher = publisher.map(|(engine, kv)| tokio::spawn(kv_zmq::serve(engine, kv)));
 
-    // A single writer owns the output PUSH socket; per-request forwarders funnel
-    // their outputs here so concurrent requests serialize onto the one socket.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<EngineCoreOutputs>();
-    // The frontend's aborts take their own lane to the writer: a request's
-    // outputs still waiting for a step stand for steps not taken, and only
-    // the frontend's abort drops them (an answer the engine itself ends with
-    // `Abort` keeps its tokens, as without a period).
+    // The frontend's aborts take their own lane to the writer so that only they drop a request's
+    // waiting outputs; an answer the engine ends with `Abort` keeps its tokens.
     let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<(String, EngineCoreOutputs)>();
-    // The wave starts the loop reads, for the writer, which steps the rank;
-    // only a rank of a lockstep group keeps the sender.
     let (wake_tx, mut wakes) = mpsc::unbounded_channel::<u64>();
     let wake_tx = cfg.zmq_lockstep.then_some(wake_tx);
     let step = (cfg.zmq_step_ms > 0).then(|| Duration::from_millis(cfg.zmq_step_ms));
     let counts = output_counts(&name);
-    // The rank's unfinished requests: its vote at the group's sync.
     let unfinished = Arc::new(AtomicUsize::new(0));
+    let open = OpenRequests::of(engine.is_none());
+    let going_out = {
+        let (name, engine, open) = (name.clone(), engine.clone(), open.clone());
+        move |message: &mut EngineCoreOutputs| state_out(message, &name, engine.as_ref(), &open)
+    };
+    let next_step = {
+        let going_out = going_out.clone();
+        move |queue: &mut StepQueue| {
+            let mut step = queue.next_step()?;
+            going_out(&mut step);
+            Some(step)
+        }
+    };
     let add_delay = Duration::from_millis(cfg.zmq_add_delay_ms);
     let mut lockstep = group_size.map(|size| {
         let group = lockstep_group(&handshake_address, size);
@@ -594,13 +545,6 @@ pub async fn serve_until(
     )]
     let writer = tokio::spawn(async move {
         let mut output = output;
-        // With a period, an engine's step clock: what the forwarders push
-        // waits in the step queue and every period one message goes out with
-        // the next output of every request that has one; a utility reply
-        // goes as it came. Without one, every message goes as it came. A
-        // rank of a lockstep group steps at the period too, but the group's
-        // sync decides every step first: the step's outputs go out when a
-        // rank of the group has work, and an idle group parks instead.
         let mut steps = step.map(|period| (StepQueue::default(), period));
         let mut next_step_at: Option<Instant> = None;
         let (mut outputs_open, mut aborts_open) = (true, true);
@@ -621,12 +565,9 @@ pub async fn serve_until(
                         continue;
                     };
                     if let Some(group) = lockstep.as_mut() {
-                        // The step's sync. The count of forwards in flight is
-                        // read before the channels are drained: a forwarder
-                        // sends its terminal and only then lets the count go,
-                        // so a count of zero means the terminal, if any, is
-                        // already in a channel for the drain below; then the
-                        // group decides.
+                        // The count of forwards in flight is read before the channels are drained:
+                        // a forwarder sends its terminal and only then lets the count go, so zero
+                        // means the terminal is already in a channel.
                         let unfinished = group.unfinished.load(Ordering::SeqCst) > 0;
                         loop {
                             match out_rx.try_recv() {
@@ -664,9 +605,6 @@ pub async fn serve_until(
                         }
                         let has_work = unfinished || !queue.is_empty();
                         if group.group.sync(has_work).await == Step::Park {
-                            // The group drained the wave: report it, move the
-                            // clock past it and stop stepping until a wave
-                            // start or an add of this rank's own.
                             let drained = group.wave;
                             group.wave += 1;
                             counts.parked(group.wave);
@@ -677,9 +615,7 @@ pub async fn serve_until(
                             next_step_at = None;
                             continue;
                         }
-                        // The step: its outputs, or a dummy step with none;
-                        // the next sync one period on.
-                        if let Some(message) = queue.next_step() {
+                        if let Some(message) = next_step(queue) {
                             if !push(&mut output, &counts, &message).await {
                                 return;
                             }
@@ -687,7 +623,7 @@ pub async fn serve_until(
                         next_step_at = Some(Instant::now() + *period);
                         continue;
                     }
-                    match queue.next_step() {
+                    match next_step(queue) {
                         Some(message) => {
                             if !push(&mut output, &counts, &message).await {
                                 return;
@@ -698,10 +634,6 @@ pub async fn serve_until(
                     }
                 }
                 Some(wave) = wakes.recv(), if lockstep.is_some() => {
-                    // A start of a wave at or above the rank's own is obeyed:
-                    // the clock moves to it and a parked rank steps again (a
-                    // dummy step first, as an engine woken with nothing to
-                    // run); a stale one is dropped, as an engine drops it.
                     if let (Some(group), Some((_, period))) = (lockstep.as_mut(), steps.as_ref()) {
                         if wave >= group.wave {
                             group.wave = wave;
@@ -724,7 +656,8 @@ pub async fn serve_until(
                             next_step_at = Some(Instant::now() + *period);
                         }
                     }
-                    (Some(message), _) => {
+                    (Some(mut message), _) => {
+                        going_out(&mut message);
                         if !push(&mut output, &counts, &message).await {
                             return;
                         }
@@ -746,7 +679,8 @@ pub async fn serve_until(
                             next_step_at = Some(Instant::now() + *period);
                         }
                     }
-                    (Some((_, terminal)), None) => {
+                    (Some((_, mut terminal)), None) => {
+                        going_out(&mut terminal);
                         if !push(&mut output, &counts, &terminal).await {
                             return;
                         }
@@ -763,13 +697,8 @@ pub async fn serve_until(
     });
 
     let mut stopped = false;
-    // The forwarders of the admitted requests, and their abort handles by
-    // request id. A stop admits nothing more and keeps reading the input
-    // (an Abort still lands) until the last forwarder is done.
     let mut forwarders = JoinSet::new();
     let mut inflight: HashMap<String, AbortHandle> = HashMap::new();
-    // Whether the loop ended with the last forwarder of a stop (drained) or
-    // with the frontend gone.
     let drained = loop {
         let inbound = tokio::select! {
             inbound = input.recv() => inbound,
@@ -781,9 +710,7 @@ pub async fn serve_until(
                 stopped = true;
                 continue;
             }
-            // Finished forwarders are reaped as they go; after the stop the
-            // last of them ends the rank (the guard keeps an empty set from
-            // yielding `None` before it).
+            // The guard keeps an empty set from yielding `None` before a stop.
             joined = forwarders.join_next(), if stopped || !forwarders.is_empty() => {
                 match joined {
                     Some(Ok(())) => continue,
@@ -791,8 +718,6 @@ pub async fn serve_until(
                         tracing::error!("zmq engine {engine_index} forwarder panicked: {e}");
                         continue;
                     }
-                    // Aborted through its handle (the frontend's Abort below):
-                    // the normal end of a cancelled request, not a fault.
                     Some(Err(_)) => continue,
                     None => break true,
                 }
@@ -800,8 +725,6 @@ pub async fn serve_until(
         };
         match inbound {
             Ok(EngineInbound::Add(request)) if stopped => {
-                // Nothing is admitted during the drain: the frontend's stream
-                // for the request ends with a terminal Abort.
                 let _ = out_tx.send(terminal_batch(
                     engine_index,
                     request.request_id,
@@ -811,11 +734,9 @@ pub async fn serve_until(
             Ok(EngineInbound::Add(request)) => {
                 inflight.retain(|_, forwarder| !forwarder.is_finished());
                 let request_id = request.request_id.clone();
-                // A prefill rank's answer: the prompt side's completion alone,
-                // as on the gRPC wires. The decode side of the pair has the
-                // prompt and generates the output, so nothing is scripted
-                // here and nothing counts as a miss.
+                let read_at = Instant::now();
                 if cfg.role == Some(Role::Prefill) {
+                    open.take_in(&request_id, Some(read_at + add_delay));
                     let _ = out_tx.send(terminal_batch(
                         engine_index,
                         request_id,
@@ -824,7 +745,6 @@ pub async fn serve_until(
                     continue;
                 }
                 let prompt = request.prompt_token_ids.clone().unwrap_or_default();
-                // Honor the request's max_tokens; fall back to the worker default.
                 let max_new = request
                     .sampling_params
                     .as_ref()
@@ -833,16 +753,17 @@ pub async fn serve_until(
                     .unwrap_or(cfg.output_tokens);
 
                 let in_flight = InFlight::enter();
-                // When the add reaches the rank's loop: now, or after the
-                // hand-over delay ([`HandOver`]).
                 let hand_over = HandOver::new(add_delay, &unfinished);
-                // A scripted answer, ahead of either engine mode: the rank's
-                // queue or the prompt's key decides ([`crate::script`]).
+                let lands = matches!(hand_over, HandOver::Now(_)).then_some(read_at);
+                open.take_in(&request_id, lands);
+                let land = {
+                    let (open, request_id) = (open.clone(), request_id.clone());
+                    move || open.land(&request_id, Instant::now())
+                };
                 let scripted = match script::take_ids(&cfg, &name, &prompt) {
                     Ok(scripted) => scripted,
                     Err(_) => {
-                        // The reason is in the log; the request ends as one
-                        // an engine failed, which the gateway reports.
+                        open.land(&request_id, read_at + add_delay);
                         let _ = out_tx.send(terminal_batch(
                             engine_index,
                             request_id,
@@ -852,8 +773,6 @@ pub async fn serve_until(
                     }
                 };
                 if let Some(answer) = scripted {
-                    // The request's limit ends the answer as it would an
-                    // engine's; the worker default is the canned path's.
                     let answer = answer.cut_to(
                         request
                             .sampling_params
@@ -861,9 +780,6 @@ pub async fn serve_until(
                             .map(|params| params.max_tokens)
                             .filter(|&max| max > 0),
                     );
-                    // `logprobs: n` asks for the n most likely tokens per
-                    // position beside the sampled one's own column; `0` for
-                    // the sampled one alone; unset for none.
                     let top_logprobs = request
                         .sampling_params
                         .as_ref()
@@ -881,15 +797,12 @@ pub async fn serve_until(
                     );
                     let forwarder = forwarders.spawn(async move {
                         let _unfinished = hand_over.landed().await;
+                        land();
                         scripted.await;
                     });
                     inflight.insert(request_id, forwarder);
                     continue;
                 }
-                // The simulated or canned engine takes the request when the
-                // add lands: now, in the loop and in arrival order, as a loop
-                // hands its scheduler one add after another; or in the
-                // forwarder's task once a late add is in.
                 let (gen_tx, gen_rx) = mpsc::unbounded_channel::<GenEvent>();
                 let start = {
                     let (engine, request_id) = (engine.clone(), request_id.clone());
@@ -930,6 +843,7 @@ pub async fn serve_until(
                     }
                     late @ HandOver::After(..) => forwarders.spawn(async move {
                         let _unfinished = late.landed().await;
+                        land();
                         start();
                         forward.await;
                     }),
@@ -941,8 +855,6 @@ pub async fn serve_until(
                     if let Some(handle) = inflight.remove(&request_id) {
                         handle.abort();
                     }
-                    // A terminal Abort output ends the frontend's stream; the
-                    // writer drops what the request still had waiting.
                     let terminal = terminal_batch(
                         engine_index,
                         request_id.clone(),
@@ -955,18 +867,13 @@ pub async fn serve_until(
                 wave,
                 exclude_engine_index,
             }) => match &wake_tx {
-                // A rank of a lockstep group starts the wave unless it is the
-                // one excluded; the writer, which steps the rank, reads it.
                 Some(wake_tx) if wave_start_is_for(engine_index, exclude_engine_index) => {
                     let _ = wake_tx.send(wave);
                 }
                 Some(_) => {}
-                // An independent engine never pauses and has no wave to start.
                 None => tracing::debug!("zmq engine {engine_index} ignoring start of wave {wave}"),
             },
             Ok(EngineInbound::Utility(call)) => {
-                // A prefix-cache reset is acknowledged and leaves the simulated
-                // engine's cache as it is; no other EngineCore method exists here.
                 let outcome = if call.method == "reset_prefix_cache" {
                     Ok(OpaqueValue::from(true))
                 } else {
@@ -981,10 +888,8 @@ pub async fn serve_until(
                     output: UtilityOutput::from_outcome(call.call_id, outcome),
                 }));
             }
-            // The mock module's read bound, not a disconnect: a rank that
-            // heard nothing for that long waits on for the next request or a
-            // stop, as an engine does. (The process ends when its last rank
-            // does, so an idle rank must not count as a stopped one.)
+            // A handshake timeout is the mock module's read bound, not a disconnect; an idle rank
+            // must keep waiting, because the process ends when its last rank does.
             Err(Error::HandshakeTimeout { .. }) => {}
             Err(error) => {
                 tracing::info!("zmq engine {engine_index} input closed: {error}");
@@ -993,10 +898,8 @@ pub async fn serve_until(
         }
     };
     if drained {
-        // The last forwarder's terminal batch is only in the funnel so far.
-        // Closing the funnel queues the remaining batches and starts the
-        // writer's transport linger. Keep the input alive until that finishes:
-        // dropping it early makes the frontend fail even queued final outputs.
+        // Keep the input alive until the writer's linger finishes: dropping it early makes the
+        // frontend fail even queued final outputs.
         drop(out_tx);
         drop(abort_tx);
         if let Err(e) = writer.await {
@@ -1004,26 +907,21 @@ pub async fn serve_until(
         }
         return;
     }
-    // The input closed with forwarders still running: they finish on their
-    // own, as before (their outputs go nowhere once the writer fails).
     forwarders.detach_all();
 }
 
-/// Forward one request's generation events to the output funnel as
-/// `EngineCoreOutputs`, attaching the engine's load snapshot as `scheduler_stats`.
 async fn forward_request(
     request_id: String,
     engine_index: u32,
     mut gen_rx: mpsc::UnboundedReceiver<GenEvent>,
     out_tx: mpsc::UnboundedSender<EngineCoreOutputs>,
     engine: Option<Engine>,
-    // Held until the forwarder is done or aborted: the request's share of
-    // the in-flight count.
     _in_flight: InFlight,
 ) {
     while let Some(event) = gen_rx.recv().await {
         let load = engine
             .as_ref()
+            .filter(|engine| !engine.load_muted())
             .map(|engine| to_scheduler_stats(&engine.load()));
         match event {
             GenEvent::Token { token_id, .. } => {
@@ -1046,15 +944,8 @@ async fn forward_request(
             }
         }
     }
-    // Channel closed without Done (the request was aborted); nothing to send.
 }
 
-/// Push one scripted answer as `EngineCoreOutputs`: a batch per frame with
-/// the answer's pause before every frame but the first, the prompt's prefill
-/// stats on the first batch, the finish reason and the matched stop on the
-/// last (a batch of its own when the answer has no tokens); the logprobs
-/// ride along when the request asked for them, in the engine's columns
-/// ([`wire_columns`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "one request's wire facts, handed to its forwarder task"
@@ -1067,8 +958,6 @@ async fn scripted_request(
     top_logprobs: Option<usize>,
     out_tx: mpsc::UnboundedSender<EngineCoreOutputs>,
     engine: Option<Engine>,
-    // Held until the last batch is in the funnel: the request's share of
-    // the in-flight count.
     _in_flight: InFlight,
 ) {
     let mut frames = answer.token_frames();
@@ -1087,18 +976,23 @@ async fn scripted_request(
         num_cached_tokens: answer.cached_tokens,
         ..Default::default()
     };
+    if !answer.stall.is_zero() {
+        tokio::time::sleep(answer.stall).await;
+    }
+    let mut top = script::TopTable::new(top_logprobs.map_or(0, |n| n.max(1)));
     for (n, frame) in frames.into_iter().enumerate() {
         if n > 0 && !answer.delay.is_zero() {
             tokio::time::sleep(answer.delay).await;
         }
         let load = engine
             .as_ref()
+            .filter(|engine| !engine.load_muted())
             .map(|engine| to_scheduler_stats(&engine.load()));
         let new_logprobs = top_logprobs
             .filter(|_| !frame.ids.is_empty() && frame.logprobs.len() == frame.ids.len())
             .map(|n| Logprobs {
                 positions: answer
-                    .top_logprobs(&frame.ids, &frame.logprobs, n.max(1))
+                    .top_logprobs_in(&mut top, &frame.ids, &frame.logprobs)
                     .into_iter()
                     .map(|position| PositionLogprobs {
                         entries: wire_columns(&position, n),
@@ -1137,13 +1031,6 @@ async fn scripted_request(
     }
 }
 
-/// One position's logprob columns as the engine fills them under
-/// `logprobs: n`: the sampled token's own column first, at its rank among
-/// the candidates (1 on the mock, whose sampled token is always the most
-/// likely), then the `n` ranked columns from rank 1 up, the sampled token in
-/// its ranked column as well (the gateway's shaping skips the repeat). `n`
-/// of 0 leaves the own column alone. `position` holds the candidates in rank
-/// order, the sampled token first: at least that one, at most `max(n, 1)`.
 fn wire_columns(position: &script::TopAlternatives, n: usize) -> Vec<TokenLogprob> {
     let candidates = position
         .ids
@@ -1169,8 +1056,6 @@ fn wire_columns(position: &script::TopAlternatives, n: usize) -> Vec<TokenLogpro
     own.into_iter().chain(ranked).collect()
 }
 
-/// Canned generator for non-realistic mode: emit `output_tokens` tokens (the
-/// configured prefix first, then synthetic ids) then a terminal Done.
 async fn canned_generate(
     gen_tx: mpsc::UnboundedSender<GenEvent>,
     output_tokens: u32,
@@ -1198,7 +1083,6 @@ async fn canned_generate(
     });
 }
 
-/// Build a single-request output batch.
 fn token_batch(
     engine_index: u32,
     request_id: String,
@@ -1221,8 +1105,6 @@ fn token_batch(
     })
 }
 
-/// One message on the output socket, counted; `false` once the socket has
-/// failed and the writer is done.
 async fn push(
     output: &mut MockEngineOutput,
     counts: &OutputCounts,
@@ -1236,36 +1118,19 @@ async fn push(
     true
 }
 
-/// An output waiting for its step, and whether the batch it came in named
-/// its request finished (a finish without an output of its own, an abort's
-/// acknowledgement, waits as an output-less entry).
 struct Pending {
     output: Option<EngineCoreOutput>,
     finished: bool,
 }
 
-/// The step queue of a rank with a step period: the forwarders' batches are
-/// taken apart into per-request queues, and every step takes the oldest
-/// waiting output of every request that has one, in the order the requests
-/// first appeared, as an engine's step carries one output per running
-/// request. A request that produced faster than the period waits its turn,
-/// one output per step; its finish rides with the output its batch named
-/// (an answer the engine ends with `Abort` keeps its tokens like any other);
-/// the frontend's abort ([`StepQueue::abort`]) drops the outputs still
-/// waiting for its request, which stand for steps that have not happened,
-/// so the terminal that follows goes out on the next step alone; the latest
-/// load, KV-transfer samples and timestamp go on the next step.
 #[derive(Default)]
 struct StepQueue {
     waiting: HashMap<String, VecDeque<Pending>>,
     order: Vec<String>,
-    /// The next step's header: the engine index, the latest load, samples
-    /// and timestamp, outputs and finished set empty.
     header: RequestBatchOutputs,
 }
 
 impl StepQueue {
-    /// Queue a forwarder's batch.
     fn push(&mut self, batch: RequestBatchOutputs) {
         let finished = batch.finished_requests.unwrap_or_default();
         let mut named = BTreeSet::new();
@@ -1294,13 +1159,10 @@ impl StepQueue {
         self.header.timestamp = batch.timestamp;
     }
 
-    /// Whether nothing waits for a step.
     fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
 
-    /// The frontend aborted `request_id`: what it still had waiting stood
-    /// for steps not taken and is dropped.
     fn abort(&mut self, request_id: &str) {
         if let Some(queue) = self.waiting.get_mut(request_id) {
             queue.clear();
@@ -1314,7 +1176,6 @@ impl StepQueue {
         self.waiting.entry(request_id).or_default()
     }
 
-    /// The next step, or `None` when nothing waits.
     fn next_step(&mut self) -> Option<EngineCoreOutputs> {
         if self.order.is_empty() {
             return None;
@@ -1359,7 +1220,6 @@ impl StepQueue {
     }
 }
 
-/// A terminal batch carrying only a finish reason (for aborts).
 fn terminal_batch(
     engine_index: u32,
     request_id: String,
@@ -1374,8 +1234,6 @@ fn terminal_batch(
     )
 }
 
-/// Map the simulator's load snapshot onto the piggybacked scheduler stats SMG
-/// uses as its DP routing signal.
 fn to_scheduler_stats(snapshot: &LoadSnapshot) -> SchedulerStats {
     SchedulerStats {
         num_running_reqs: snapshot.num_running_reqs.max(0) as u64,
@@ -1383,6 +1241,37 @@ fn to_scheduler_stats(snapshot: &LoadSnapshot) -> SchedulerStats {
         kv_cache_usage: snapshot.token_usage,
         ..Default::default()
     }
+}
+
+fn state_out(
+    message: &mut EngineCoreOutputs,
+    name: &str,
+    engine: Option<&Engine>,
+    open: &OpenRequests,
+) {
+    let EngineCoreOutputs::RequestBatch(batch) = message else {
+        return;
+    };
+    if let Some(stated) = stated_stats(name, engine, open) {
+        batch.scheduler_stats = Some(stated);
+    }
+    if let Some(finished) = &batch.finished_requests {
+        open.end(finished);
+    }
+}
+
+fn stated_stats(
+    name: &str,
+    engine: Option<&Engine>,
+    open: &OpenRequests,
+) -> Option<SchedulerStats> {
+    let stated = stated_load::current(name);
+    if !stated.stated_once() || engine.is_some_and(Engine::load_muted) {
+        return None;
+    }
+    let mut snapshot = engine.map_or_else(|| LoadSnapshot::canned(open.count()), Engine::load);
+    stated.overlay(0, &mut snapshot, Vec::new);
+    Some(to_scheduler_stats(&snapshot))
 }
 
 fn map_finish(reason: &str) -> EngineCoreFinishReason {
@@ -1397,7 +1286,16 @@ fn map_finish(reason: &str) -> EngineCoreFinishReason {
 #[cfg(test)]
 mod tests {
     use engine_zmq_client::{
-        connect_handshake, protocol::vllm::request::EngineCoreRequest, EngineCoreClient,
+        connect_handshake,
+        protocol::{
+            vllm::{
+                request::{EngineCoreRequest, EngineCoreRequestType},
+                VllmProtocol,
+            },
+            EngineProtocol,
+        },
+        transport::{run_output_loop, send_message},
+        EngineCoreClient,
     };
     use futures::StreamExt;
     use tokio::io::AsyncReadExt;
@@ -1457,9 +1355,6 @@ mod tests {
             .collect()
     }
 
-    /// A step carries the next output of every request that has one, in the
-    /// order the requests first appeared; a request that produced faster
-    /// than the period waits its turn, one output per step.
     #[test]
     fn a_step_carries_one_output_per_request_and_a_fast_request_waits_its_turn() {
         let mut queue = StepQueue::default();
@@ -1487,9 +1382,6 @@ mod tests {
         );
     }
 
-    /// A finish rides with the output its batch named, a finish without an
-    /// output of its own ends its request in the next step, and the latest
-    /// load goes on the next step and on that step only.
     #[test]
     fn a_finish_rides_with_its_output_and_the_load_with_the_next_step() {
         let mut queue = StepQueue::default();
@@ -1542,10 +1434,71 @@ mod tests {
         assert!(queue.next_step().is_none());
     }
 
-    /// The frontend's abort drops the outputs still waiting for its request,
-    /// which stand for steps that have not happened, so the terminal that
-    /// follows goes out on the next step alone; the other requests' outputs
-    /// are untouched.
+    #[test]
+    fn a_step_states_its_open_requests_and_the_load_as_it_goes_out() {
+        let name = "zmq:a-step-states";
+        let _serving = stated_load::register(name, 1);
+        let open = OpenRequests::of(true);
+        let step = |queue: &mut StepQueue| {
+            let mut out = queue.next_step().expect("a step");
+            state_out(&mut out, name, None, &open);
+            let stats = out.as_request_batch().expect("a batch").scheduler_stats;
+            stats.map(|stats| (stats.num_running_reqs, stats.kv_cache_usage))
+        };
+        let state = |usage: f64| {
+            let usage = serde_json::json!({"token_usage": usage});
+            stated_load::replace(name, Some(usage)).expect("a statement");
+        };
+        let stop = Some(EngineCoreFinishReason::Stop);
+        let abort = Some(EngineCoreFinishReason::Abort);
+        let now = Some(Instant::now());
+        let later = now.map(|now| now + Duration::from_secs(3600));
+        let mut queue = StepQueue::default();
+        open.take_in("early", now);
+        queue.push(batch("early", vec![9], stop, None));
+        assert_eq!(step(&mut queue), None, "nothing was stated");
+        assert_eq!(open.count(), 0, "its last output went out");
+
+        state(0.25);
+        open.take_in("a", now);
+        queue.push(batch("a", vec![1], None, None));
+        queue.push(batch("a", vec![2], None, None));
+        queue.push(batch("a", vec![3], stop, None));
+        assert_eq!(step(&mut queue), Some((1, 0.25)));
+        state(0.5);
+        open.take_in("b", None);
+        assert_eq!(step(&mut queue), Some((1, 0.5)), "`b` has not landed");
+        open.land("b", Instant::now());
+        assert_eq!(step(&mut queue), Some((2, 0.5)), "the last step of `a`");
+        queue.push(batch("b", vec![4], stop, None));
+        queue.abort("a");
+        queue.push(batch("a", Vec::new(), abort, None));
+        assert_eq!(step(&mut queue), Some((1, 0.5)), "`b` alone is open");
+        assert_eq!(open.count(), 0);
+        open.take_in("c", now);
+        queue.push(batch("c", vec![5], None, None));
+        queue.push(batch("c", vec![6], None, None));
+        assert_eq!(step(&mut queue), Some((1, 0.5)));
+        queue.abort("c");
+        queue.push(batch("c", Vec::new(), abort, None));
+        assert_eq!(step(&mut queue), Some((1, 0.5)), "its acknowledgement");
+        open.take_in("d", None);
+        queue.push(batch("d", Vec::new(), abort, None));
+        assert_eq!(step(&mut queue), Some((0, 0.5)));
+        open.land("d", Instant::now());
+        assert_eq!(open.count(), 0);
+        open.take_in("q", later);
+        queue.push(batch("q", Vec::new(), stop, None));
+        assert_eq!(step(&mut queue), Some((0, 0.5)));
+        assert!(queue.is_empty(), "nothing waits");
+        open.take_in("p", now);
+        queue.push(batch("p", Vec::new(), stop, None));
+        assert_eq!(step(&mut queue), Some((1, 0.5)));
+        let none = OpenRequests::of(false);
+        none.take_in("e", now);
+        assert_eq!(none.count(), 0);
+    }
+
     #[test]
     fn the_frontends_abort_drops_the_outputs_still_waiting_for_its_request() {
         let mut queue = StepQueue::default();
@@ -1579,9 +1532,6 @@ mod tests {
         );
     }
 
-    /// An answer the engine itself ends with `Abort` (a scripted finish
-    /// reason) keeps every token it produced: the period changes the wire's
-    /// shape and nothing else.
     #[test]
     fn an_abort_the_engine_answers_with_keeps_its_waiting_tokens() {
         let mut queue = StepQueue::default();
@@ -1608,9 +1558,6 @@ mod tests {
         assert!(queue.next_step().is_none());
     }
 
-    /// The output counts tell a step of many outputs from one message per
-    /// token: a batch message counts once, its outputs by their number, a
-    /// utility reply not at all.
     #[test]
     fn output_counts_read_batch_messages_and_their_outputs() {
         let counts = OutputCounts::default();
@@ -1628,8 +1575,6 @@ mod tests {
         assert_eq!(counts.read(), (2, 4));
     }
 
-    /// End-to-end over ipc://: the engine-zmq-client connector (frontend) drives
-    /// a full generate against this mock ZMQ engine.
     #[tokio::test]
     async fn end_to_end_generate_over_ipc() {
         let dir = tempfile::tempdir().unwrap();
@@ -1641,7 +1586,6 @@ mod tests {
         );
 
         let cfg = Arc::new(test_config());
-        // Engine dials the frontend; it waits for the handshake endpoint to bind.
         #[expect(
             clippy::disallowed_methods,
             reason = "serve loops until the test drops its handles"
@@ -1681,10 +1625,6 @@ mod tests {
         );
     }
 
-    /// A rank of a role declares it in its handshake, with its request types
-    /// and, for a prefill, the bootstrap port it binds (numbered after the
-    /// gRPC workers), and a prefill rank answers the prompt side alone: the
-    /// decode side of the pair has the prompt and generates.
     #[tokio::test]
     async fn a_prefill_rank_declares_its_role_binds_its_bootstrap_port_and_answers_the_prompt_side_alone(
     ) {
@@ -1695,23 +1635,21 @@ mod tests {
             endpoint("in.sock"),
             endpoint("out.sock"),
         );
-        // A free port for the rank's bootstrap server, released before it binds.
         let bootstrap_port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
+        let index: u16 = 219;
         let mut cfg = test_config();
         cfg.role = Some(Role::Prefill);
-        // Two gRPC workers (none spawned here) hold the first two ports: the
-        // rank's port is numbered after them.
         cfg.grpc_count = 2;
-        cfg.bootstrap_base_port = Some(bootstrap_port - 2);
+        cfg.bootstrap_base_port = Some(bootstrap_port - 2 - index);
         #[expect(
             clippy::disallowed_methods,
             reason = "serve loops until the test drops its handles"
         )]
-        let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), 0));
+        let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
 
         let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
             .await
@@ -1725,13 +1663,17 @@ mod tests {
         );
         assert_eq!(ready.request_types, ["add", "abort"]);
 
-        // The bootstrap port accepts and closes, which is what the gateway's
-        // probe of a prefill worker's port asks.
         let mut probe = tokio::net::TcpStream::connect(("127.0.0.1", bootstrap_port))
             .await
             .expect("the bootstrap port accepts");
         let mut byte = [0u8; 1];
         assert_eq!(probe.read(&mut byte).await.expect("the acceptor closes"), 0);
+
+        let name = format!("zmq:{index}");
+        let scripted = Answer::parse(&serde_json::json!({"output_ids": [7, 8, 9]}))
+            .expect("a scripted answer");
+        let queued = script::enqueue(&name, vec![scripted]).expect("the rank is known");
+        assert_eq!(queued["queued"].as_u64(), Some(1), "{queued}");
 
         let mut stream = client
             .submit(EngineCoreRequest {
@@ -1741,16 +1683,134 @@ mod tests {
             })
             .await
             .expect("submit");
-        let first = stream.next().await.expect("an output").expect("output ok");
-        assert!(first.finished(), "the prompt side's completion: {first:?}");
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("an answer in ten seconds")
+            .expect("an output")
+            .expect("output ok");
+        assert_eq!(
+            first.finish_reason,
+            Some(EngineCoreFinishReason::Stop),
+            "the prompt side's completion: {first:?}"
+        );
         assert!(
             first.new_token_ids.is_empty(),
             "no output tokens: {first:?}"
         );
+        let state = script::status(&name).expect("the rank is known");
+        assert_eq!(
+            (
+                state["queued"].as_u64(),
+                state["hits"].as_u64(),
+                state["misses"].as_u64()
+            ),
+            (Some(1), Some(0), Some(0)),
+            "the answer stays queued and counts as no hit: {state}"
+        );
+
+        script::clear(&name).expect("the rank is known");
+        let mut second = client
+            .submit(EngineCoreRequest {
+                request_id: "p2".to_string(),
+                prompt_token_ids: Some(vec![4, 5, 6]),
+                ..Default::default()
+            })
+            .await
+            .expect("submit");
+        let again = tokio::time::timeout(Duration::from_secs(10), second.next())
+            .await
+            .expect("an answer in ten seconds")
+            .expect("an output")
+            .expect("output ok");
+        assert_eq!(
+            again.finish_reason,
+            Some(EngineCoreFinishReason::Stop),
+            "the prompt side's completion: {again:?}"
+        );
+        let state = script::status(&name).expect("the rank is known");
+        assert_eq!(
+            (
+                state["queued"].as_u64(),
+                state["hits"].as_u64(),
+                state["misses"].as_u64()
+            ),
+            (Some(0), Some(0), Some(0)),
+            "an empty queue counts no miss on a prefill rank: {state}"
+        );
     }
 
-    /// The rank `--worker-kv-tokens` names, by its engine index, runs its
-    /// engine with its own KV pool.
+    #[tokio::test]
+    async fn a_prefill_ranks_answer_counts_its_request_once_the_add_has_landed() {
+        let rows = [(220_u16, 0, 10, 1), (221, 60_000, 10, 0), (222, 1, 100, 1)];
+        for (index, add_delay_ms, step_ms, running) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (handshake, input, output) = (
+                endpoint("hs.sock"),
+                endpoint("in.sock"),
+                endpoint("out.sock"),
+            );
+            let mut cfg = test_config();
+            cfg.realistic = false;
+            cfg.role = Some(Role::Prefill);
+            cfg.zmq_step_ms = step_ms;
+            cfg.zmq_add_delay_ms = add_delay_ms;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "serve loops until the test drops its handles"
+            )]
+            let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
+            let mut transport =
+                connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
+                    .await
+                    .expect("frontend handshake");
+            let usage = serde_json::json!({"token_usage": 0.5});
+            stated_load::replace(&format!("zmq:{index}"), Some(usage))
+                .expect("a statement")
+                .expect("the rank is known");
+
+            let engine_id = transport.engines[0].engine_id.clone();
+            let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+            let request = EngineCoreRequest {
+                request_id: "p".to_string(),
+                prompt_token_ids: Some(vec![1, 2, 3]),
+                ..Default::default()
+            };
+            let (payload, aux) = VllmProtocol::encode_add(&request, &layout).expect("an add");
+            send_message(
+                &mut transport.input_send,
+                &engine_id,
+                EngineCoreRequestType::Add.to_frame(),
+                payload.into(),
+                aux,
+            )
+            .await
+            .expect("the add is sent");
+            let (tx, mut batches) = mpsc::channel(4);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the loop ends with the socket, when the test drops the rank"
+            )]
+            let _outputs = tokio::spawn(run_output_loop::<VllmProtocol>(
+                transport.output_socket,
+                tx,
+                layout,
+            ));
+            let batch = tokio::time::timeout(Duration::from_secs(10), batches.recv())
+                .await
+                .expect("an answer in ten seconds")
+                .expect("the output loop runs")
+                .expect("a batch");
+            assert_eq!(batch.finished_request_ids.len(), 1, "the one answer");
+            let load = batch.load.expect("the answer states the rank's load");
+            assert_eq!(
+                (load.num_running, load.kv_cache_usage),
+                (running, 0.5),
+                "an add delay of {add_delay_ms} ms, a step of {step_ms} ms"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_rank_an_override_names_runs_its_engine_with_its_own_pool() {
         let dir = tempfile::tempdir().unwrap();
@@ -1760,8 +1820,6 @@ mod tests {
             endpoint("in.sock"),
             endpoint("out.sock"),
         );
-        // An index no other test's rank takes: the fleet registry is
-        // process-wide.
         let index = 4_217;
         let name = format!("zmq:{index}");
         let cfg = Config {
@@ -1794,8 +1852,44 @@ mod tests {
         assert_eq!(engine.load().max_total_num_tokens, 65_536);
     }
 
-    /// A decode rank declares its role, binds no bootstrap port, and
-    /// generates as a regular rank does.
+    #[tokio::test]
+    async fn a_load_mute_withholds_a_ranks_scheduler_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (
+            endpoint("hs.sock"),
+            endpoint("in.sock"),
+            endpoint("out.sock"),
+        );
+        let index = 4_218;
+        let name = format!("zmq:{index}");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "serve loops until the test drops its handles"
+        )]
+        let _engine = tokio::spawn(serve(Arc::new(test_config()), handshake.clone(), index));
+        let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
+            .await
+            .expect("frontend handshake");
+        let client = EngineCoreClient::new(transport);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let engine = loop {
+            let found = fleet_engines()
+                .into_iter()
+                .find(|engine| engine.name() == name);
+            if let Some(engine) = found {
+                break engine;
+            }
+            assert!(Instant::now() < deadline, "the rank's engine did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        for (on, stated) in [(true, false), (false, true)] {
+            engine.fault_load_mute(on);
+            prompt(&client, &format!("mute-{on}"), index).await;
+            assert_eq!(client.engine_load(index).is_some(), stated, "on: {on}");
+        }
+    }
+
     #[tokio::test]
     async fn a_decode_rank_declares_its_role_and_generates() {
         let dir = tempfile::tempdir().unwrap();
@@ -1823,8 +1917,6 @@ mod tests {
         assert_eq!(prompt(&client, "d1", 0).await, 4);
     }
 
-    /// A rank without a role lists its request types and declares no role
-    /// and no bootstrap port: a regular worker's handshake.
     #[tokio::test]
     async fn a_rank_without_a_role_lists_its_request_types_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1850,10 +1942,6 @@ mod tests {
         assert_eq!(ready.bootstrap_address(), None);
     }
 
-    /// Two mock ranks dial one socket set — the grouped-worker topology the
-    /// gateway registers for `--zmq-engine-count`. Each rank must complete its
-    /// own rank-pinned request off the shared output socket, tagging its
-    /// outputs with its own engine index.
     #[tokio::test]
     async fn two_ranks_share_one_socket_set() {
         let dir = tempfile::tempdir().unwrap();
@@ -1909,9 +1997,6 @@ mod tests {
         }
     }
 
-    /// A lockstep group of two ranks, `start` and `start + 1`, stepping every
-    /// `step_ms` milliseconds with the add hand-over delayed by `add_delay_ms`,
-    /// and the frontend connected to it.
     async fn lockstep_pair(
         dir: &tempfile::TempDir,
         start: u32,
@@ -1953,8 +2038,6 @@ mod tests {
         client
     }
 
-    /// One prompt pinned to `rank`, streamed to its end within ten seconds;
-    /// the tokens it got.
     async fn prompt(client: &EngineCoreClient, request_id: &str, rank: u32) -> usize {
         let mut stream = client
             .submit(EngineCoreRequest {
@@ -1980,8 +2063,6 @@ mod tests {
         .unwrap_or_else(|_| panic!("{request_id}: no answer in ten seconds, the group hangs"))
     }
 
-    /// A rank's waves once it has parked `parks` times or more and every
-    /// wave start it accepted ended in a park: (parks, wakes, wave).
     async fn at_rest(name: &str, parks: u64) -> (u64, u64, u64) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1997,11 +2078,6 @@ mod tests {
         .unwrap_or_else(|_| panic!("{name} did not come to rest after {parks} park(s)"))
     }
 
-    /// A lockstep group starts parked. A prompt to one rank wakes both (the
-    /// connector's one wave start each): the holder answers it while its
-    /// peer steps dummies, and once the answer is out the group parks again,
-    /// every rank reporting the drained wave. The next prompt, to the other
-    /// rank, does it once more at the next wave.
     #[tokio::test]
     async fn a_lockstep_group_wakes_for_a_prompt_and_parks_after_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -2026,13 +2102,6 @@ mod tests {
         }
     }
 
-    /// With the add's hand-over delayed past the first sync after the wake
-    /// (by a step and three quarters: well past the first sync, well before
-    /// the fourth, where the connector's three re-wakes per prompt run out),
-    /// the group parks with the add on its way (the drain racing the submit)
-    /// and the holder, once it reads the add, steps alone. The prompt is
-    /// answered because the connector wakes the group again: both ranks
-    /// count a second wave start and a second park.
     #[tokio::test]
     async fn a_prompt_whose_add_lands_after_the_park_is_served_through_the_rewake() {
         let dir = tempfile::tempdir().unwrap();
@@ -2048,8 +2117,6 @@ mod tests {
         }
     }
 
-    /// A wave start wakes every rank but the one the frontend excludes, the
-    /// rank that started the wave on its own add.
     #[test]
     fn a_wave_start_wakes_every_rank_but_the_excluded_one() {
         assert!(wave_start_is_for(3, None));
@@ -2057,8 +2124,6 @@ mod tests {
         assert!(!wave_start_is_for(3, Some(3)));
     }
 
-    /// The group's sync: the step runs when any member has work, the group
-    /// parks when none has, and a member that left no longer holds the sync.
     #[tokio::test]
     async fn a_sync_runs_on_any_work_parks_an_idle_group_and_lets_a_leaver_go() {
         let group = LockstepGroup::new(2);
@@ -2071,7 +2136,6 @@ mod tests {
             (Step::Park, Step::Park)
         );
 
-        // One member in, the other asleep: the sync holds.
         let alone = {
             let group = group.clone();
             #[expect(
@@ -2086,7 +2150,6 @@ mod tests {
             "a sync completed without every member"
         );
 
-        // The other member leaves: the sync completes for the one in it.
         group.leave();
         let outcome = tokio::time::timeout(Duration::from_secs(1), alone)
             .await
@@ -2095,8 +2158,6 @@ mod tests {
         assert_eq!(outcome, Step::Run);
     }
 
-    /// A drained group leaves the registry: a rank set started at the same
-    /// address after the last one ended syncs among its own ranks.
     #[tokio::test]
     async fn a_rank_set_started_after_the_last_one_ended_gets_a_group_of_its_own() {
         let address = "lockstep-registry-two-waves";
@@ -2141,9 +2202,6 @@ mod tests {
         assert_eq!(outcome, Step::Park);
     }
 
-    /// A group one of whose ranks has left takes no new rank: a set started
-    /// while the last one ends gets a group of its own, and the ending
-    /// group's last leave does not take the new group out of the registry.
     #[tokio::test]
     async fn a_rank_joining_while_the_last_set_ends_gets_a_group_of_its_own() {
         let address = "lockstep-registry-overlapping-waves";
@@ -2167,10 +2225,6 @@ mod tests {
         );
     }
 
-    /// A full group takes no new rank either: a set whose joins straddle the
-    /// last set's first leave shares one group of its own, instead of one
-    /// rank placed among the old set and the other waiting alone in a new
-    /// group.
     #[tokio::test]
     async fn a_set_whose_joins_straddle_the_last_sets_first_leave_shares_one_group() {
         let address = "lockstep-registry-straddling-waves";

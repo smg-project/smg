@@ -1,0 +1,118 @@
+use std::{
+    collections::BTreeSet,
+    net::TcpListener,
+    sync::{Mutex, PoisonError},
+};
+#[cfg(test)]
+use std::{collections::VecDeque, sync::Arc};
+
+#[cfg(test)]
+use anyhow::ensure;
+use anyhow::{Context, Result};
+
+use super::HOST;
+
+/// A port is free when picked and the program binds it a moment later; until then the system may
+/// offer it again, so handed ports are tracked.
+#[derive(Debug)]
+pub(crate) struct Handed(Mutex<BTreeSet<u16>>);
+
+pub(crate) static HANDED: Handed = Handed::new();
+
+impl Handed {
+    const fn new() -> Self {
+        Self(Mutex::new(BTreeSet::new()))
+    }
+
+    pub(crate) fn pick(&'static self, count: usize) -> Result<Ports> {
+        // Declared first, so that a failure gives the ports back once the lock below is let go.
+        let mut ports = Ports {
+            numbers: Vec::with_capacity(count),
+            from: Source::Handed(self),
+        };
+        let mut handed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut listeners = Vec::new();
+        while ports.numbers.len() < count {
+            let listener = TcpListener::bind((HOST, 0)).context("binding a free loopback port")?;
+            let port = listener.local_addr()?.port();
+            if handed.insert(port) {
+                ports.numbers.push(port);
+            }
+            listeners.push(listener);
+        }
+        Ok(ports)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Source {
+    Handed(&'static Handed),
+    #[cfg(test)]
+    Fixed(Arc<Mutex<VecDeque<u16>>>),
+}
+
+impl Source {
+    pub(crate) fn pick(&self, count: usize) -> Result<Ports> {
+        match self {
+            Self::Handed(handed) => handed.pick(count),
+            #[cfg(test)]
+            Self::Fixed(queue) => {
+                let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                ensure!(
+                    queue.len() >= count,
+                    "too few preset ports: needed {count}, had {}",
+                    queue.len()
+                );
+                let numbers = queue.drain(..count).collect();
+                Ok(Ports {
+                    numbers,
+                    from: self.clone(),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn preset(numbers: impl IntoIterator<Item = u16>) -> Source {
+    Source::Fixed(Arc::new(Mutex::new(numbers.into_iter().collect())))
+}
+
+#[derive(Debug)]
+pub(crate) struct Ports {
+    numbers: Vec<u16>,
+    from: Source,
+}
+
+impl Ports {
+    pub(crate) fn numbers(&self) -> &[u16] {
+        &self.numbers
+    }
+
+    pub(crate) fn pick_more(&mut self, count: usize) -> Result<Vec<u16>> {
+        let mut picked = self.from.pick(count)?;
+        // Moved out, so that `picked` gives none of them back when it goes.
+        let numbers = std::mem::take(&mut picked.numbers);
+        self.numbers.extend(&numbers);
+        Ok(numbers)
+    }
+}
+
+impl Drop for Ports {
+    fn drop(&mut self) {
+        match &self.from {
+            Source::Handed(from) => {
+                let mut handed = from.0.lock().unwrap_or_else(PoisonError::into_inner);
+                for port in &self.numbers {
+                    handed.remove(port);
+                }
+            }
+            #[cfg(test)]
+            Source::Fixed(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/bed/ports/tests.rs"]
+mod tests;

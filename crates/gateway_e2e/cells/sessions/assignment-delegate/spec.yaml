@@ -1,0 +1,25 @@
+# A least-requests profile; the sessions rule leaves a new key's first
+# request to it. `x-pin` requests go to one worker each and carry no key.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin, x-session-id]
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-requests]
+    pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    assignment: delegate
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
+    profile: default
+  - match: { model: "*" }
+    profile: default
+    sessions: sticky

@@ -1,9 +1,5 @@
-//! The engine load record (`common_proto::EngineLoad`, pushed on
-//! `KvEventBatch.load`) read as the per-rank snapshot of a load report, and
-//! as the record the worker's load report and its liveness read
-//! ([`LoadRecord`]). `smg-grpc-client` holds the other direction, each
-//! engine's `GetLoads` shape into the record, and the cases that hold the two
-//! together.
+//! The engine load record read as the per-rank snapshot of a load report and as the record the
+//! worker's load report and liveness read.
 
 use std::{sync::Arc, time::Duration};
 
@@ -16,37 +12,36 @@ use crate::{
     },
 };
 
-/// The record's named values under the report's bounds: of the record's
-/// first `MAX_VALUES` entries, those that stand by the test every list is
-/// held to, in a list sized for them once. What is left out here is
-/// counted where the record is taken: the record's list less this one
-/// ([`LoadRecord::values_sent`]).
 fn read_values(values: &[common::NamedValue]) -> Vec<NamedValue> {
     let mut named: Vec<NamedValue> = Vec::with_capacity(values.len().min(MAX_VALUES));
     for sample in values.iter().take(MAX_VALUES) {
         if stands(&sample.name, &sample.unit, sample.value, &named) {
-            named.push(NamedValue {
-                name: Arc::from(sample.name.as_str()),
-                unit: Arc::from(sample.unit.as_str()),
-                value: sample.value,
-                age_ms: sample.age_ms,
-            });
+            named.push(NamedValue::from(sample));
         }
     }
     named
 }
 
-/// A record's fixed fields take the shape of a poll's. The two
-/// disaggregation queue depths roll up the per-stage counters, utilization
-/// is KV usage, and the request total is the sum of running and waiting
-/// requests. The caller sets the rank and can merge fixed telemetry the
-/// record omitted with the last figures it received.
+impl From<&common::NamedValue> for NamedValue {
+    fn from(stated: &common::NamedValue) -> Self {
+        Self {
+            name: Arc::from(stated.name.as_str()),
+            unit: Arc::from(stated.unit.as_str()),
+            value: stated.value,
+            age_ms: stated.age_ms,
+        }
+    }
+}
+
+/// A part the record left out is at the type's default and bears no mark; a reader of named values
+/// takes the record's entry from [`LoadRecord::snapshot`], which marks it.
 impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
-    /// Read input capacity directly, including absence after the samples expire.
     fn from(record: &common::EngineLoad) -> Self {
+        let values = read_values(&record.values);
         let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
         let disagg = record.disaggregation.as_ref();
         Self {
+            is_placeholder: record.dp_rank_count == Some(0),
             active_token_usage: record.active_token_usage,
             num_resident_tokens: record
                 .num_resident_tokens
@@ -64,6 +59,8 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
             token_usage: record.token_usage,
             gen_throughput: record.gen_throughput,
             prefill_throughput: record.prefill_throughput,
+            estimated_running_prefill_tokens: record.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: record.estimated_prefill_token_rate,
             cache_hit_rate: record.cache_hit_rate.unwrap_or(0.0),
             utilization: record.token_usage,
             max_running_requests: signed(record.max_running_requests),
@@ -97,17 +94,14 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
                     .saturating_add(d.decode_retracted_queue_reqs)
             }),
             disagg_mode: disagg.map(|d| d.mode.clone()),
-            values: read_values(&record.values),
+            values,
             ..Default::default()
         }
     }
 }
 
-/// The record as the worker's load report and its liveness read it.
-///
-/// The readers are named apart from the record's fields: a generated
-/// accessor of a field's name would shadow the trait's method on this type
-/// and answer the field's default where the trait says absent.
+/// Readers are named apart from the record's fields: a generated accessor of a field's name would
+/// shadow the trait's method and answer the field's default where the trait says absent.
 impl LoadRecord for common::EngineLoad {
     #[inline]
     fn age(&self) -> Duration {
@@ -130,7 +124,7 @@ impl LoadRecord for common::EngineLoad {
     }
 
     #[inline]
-    fn snapshot(&self) -> SchedulerLoadSnapshot {
+    fn fields(&self) -> SchedulerLoadSnapshot {
         SchedulerLoadSnapshot::from(self)
     }
 
@@ -153,6 +147,11 @@ impl LoadRecord for common::EngineLoad {
     #[inline]
     fn prefill_pending(&self) -> Option<u64> {
         self.prefill_pending_tokens.map(u64::from)
+    }
+
+    #[inline]
+    fn dp_rank_count(&self) -> Option<u32> {
+        self.dp_rank_count
     }
 }
 
@@ -209,6 +208,42 @@ mod tests {
         assert_eq!(serde_json::to_string(&snapshot).unwrap(), legacy);
         let decoded: SchedulerLoadSnapshot = serde_json::from_str(legacy).unwrap();
         assert!(decoded.values.is_empty());
+    }
+
+    #[test]
+    fn a_records_snapshot_is_marked_with_what_the_record_did_not_state() {
+        let offered = |snapshot: &SchedulerLoadSnapshot| -> Vec<(String, f64)> {
+            snapshot
+                .named_values()
+                .map(|value| (value.name.to_string(), value.value))
+                .collect()
+        };
+        let record = |held: Option<i32>, capacity: Option<i32>| common::EngineLoad {
+            running_requests: 2,
+            num_used_tokens: held,
+            max_total_num_tokens: capacity,
+            ..Default::default()
+        };
+        let capacity = ("kv_tokens_capacity".to_owned(), 8_192.0);
+        let idle = record(Some(0), Some(8_192)).snapshot();
+        assert_eq!(
+            offered(&idle),
+            [("kv_tokens_used".to_owned(), 0.0), capacity.clone()]
+        );
+        assert!(idle
+            .kept
+            .contains(LoadTelemetry::MEMORY | LoadTelemetry::QUEUES));
+        let core = record(None, Some(8_192)).snapshot();
+        assert_eq!(offered(&core), [capacity]);
+        for (held, capacity) in [
+            (Some(0), Some(0)),
+            (Some(211), Some(-1)),
+            (Some(211), None),
+            (None, None),
+        ] {
+            let snapshot = record(held, capacity).snapshot();
+            assert!(offered(&snapshot).is_empty(), "{held:?} {capacity:?}");
+        }
     }
 
     fn sample(name: &str, unit: &str, value: f64) -> common::NamedValue {
@@ -303,9 +338,6 @@ mod tests {
         assert_eq!((kept.len(), kept[0].value), (1, 5.0));
     }
 
-    /// A polled answer's list and a pushed record's are held to one test:
-    /// of the same entries the same ones stand, in the same order, and as
-    /// many leave.
     #[test]
     fn a_polled_list_keeps_what_a_pushed_record_of_its_entries_keeps() {
         let mut values: Vec<_> = (0..70)

@@ -1,29 +1,20 @@
-//! Events from one tool-call object as it arrives.
-//!
-//! [`Assembler`] takes a call's JSON object in pieces, as the format cuts it out of the model's
-//! text, and turns it into the events of one call: `ToolCallStart` once the name is whole and the
-//! arguments value has begun (or the object has closed without one), `ToolCallArguments` for every
-//! run of new argument bytes, `ToolCallEnd` when the object closes. The fragments are the model's
-//! own bytes: what a client receives, concatenated, is exactly what the model wrote as the
-//! arguments value, spacing included, but for a raw control character inside a string, which JSON
-//! forbids and the fragment writes as its escape (`Prefix::escaped`), and no fragment ever has to
-//! be revised; arguments that stop being JSON are said to, once, by a `Malformed` event of no
-//! bytes where they stop, and the call still carries every byte of them (`json::fragments`); an
-//! object that ends
-//! without an arguments member is a call with none, `{}`, one fragment of no bytes, as every
-//! other syntax writes a call with nothing in it. The old crate had no
-//! equivalent; it parsed the partial object on every chunk, re-serialized the arguments and emitted
-//! the difference, which is how `{"city": "Paris"}` reached clients as `{"city":"Paris"}`.
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
+//! Turns a tool-call object's JSON, arriving in pieces, into one call's events; argument fragments
+//! are never revised and are the model's bytes, but for `{}` where no arguments came and a raw
+//! control character inside a string, written as its escape.
 
 use crate::{
-    event::{Event, Events, MalformedReason, Text},
+    event::{CallEnd, Event, Events, MalformedReason, Text},
     json::{
         fragments::{Arrived, Fragments},
         outline::{Scanner, Span},
     },
 };
+
+/// A delta of at most this many bytes goes to an object whole; a longer one goes in pieces, each
+/// at most as long as the larger of this and what the object then holds ([`Assembler::feed`]).
+const FIRST_PIECE: usize = 1024;
+
+const FIRST_ROOM: usize = 256;
 
 /// The events of one tool call, from the bytes of its object.
 #[derive(Clone, Debug)]
@@ -31,19 +22,15 @@ pub struct Assembler {
     index: u32,
     id: String,
     text: String,
-    /// The outline of `text`, read as it grows.
     scanner: Scanner,
     started: bool,
-    /// The argument bytes, sent, held or reported as they arrive.
+    at_name: bool,
+    unsaid: Option<usize>,
     fragments: Fragments,
     done: bool,
-    /// Whether the object ends where its bytes stop being a call's object: where its arguments
-    /// stop being a JSON prefix, or where its outline stops short of the closing brace (the brace
-    /// left off, text where a member should be, another member's value that stops being JSON).
-    /// The bytes from there on are then the caller's
-    /// ([`Self::refused_tail`]), for a shaped call's trailer to read, rather than the object's.
+    /// Whether the object ends where its bytes stop being a call's object; the bytes from there on
+    /// are then the caller's ([`Self::refused_tail`]).
     ends_where_refused: bool,
-    /// Where in `text` the object ended so, until the bytes from there were handed back.
     ended_at: Option<usize>,
 }
 
@@ -56,6 +43,8 @@ impl Assembler {
             text: String::new(),
             scanner: Scanner::default(),
             started: false,
+            at_name: false,
+            unsaid: None,
             fragments: Fragments::default(),
             done: false,
             ends_where_refused: false,
@@ -63,38 +52,44 @@ impl Assembler {
         }
     }
 
-    /// Whether the arguments stopped being a JSON prefix.
+    pub(crate) fn start_at_name(&mut self, at_name: bool) {
+        self.at_name = at_name;
+    }
+
     #[cfg(test)]
     pub fn refused(&self) -> bool {
         self.fragments.refused()
     }
 
-    /// The object ends where its bytes stop being a call's object: where its arguments stop being
-    /// a JSON prefix, or where its outline stops short of the closing brace, the other members'
-    /// values judged as JSON too (see [`Self::refused_tail`]).
+    /// The object ends where its bytes stop being a call's object, its arguments and other members'
+    /// values judged as JSON (see [`Self::refused_tail`]).
     pub fn ending_where_refused(mut self) -> Self {
         self.ends_where_refused = true;
         self.scanner = std::mem::take(&mut self.scanner).judging_values();
         self
     }
 
+    /// The object names the call at the key `name` alone and holds its arguments at the key
+    /// `arguments` alone, as the shape of an envelope names them.
+    pub fn keyed(mut self, name: &str, arguments: &str) -> Self {
+        self.scanner = std::mem::take(&mut self.scanner).keyed(name, arguments);
+        self
+    }
+
     /// Whether the object ended where its arguments stopped being a JSON prefix: it ends there
-    /// ([`Self::ending_where_refused`]), and they did. An object that ended where its outline
-    /// stopped, or one that closed after its arguments broke, did not.
+    /// ([`Self::ending_where_refused`]), and they did.
     pub fn ended_where_refused(&self) -> bool {
         self.ends_where_refused && self.fragments.refused()
     }
 
-    /// Where the outline stopped short of the object's close, for an object that ends there.
     fn stopped_at(&self) -> Option<usize> {
         self.scanner
             .stopped_at()
             .filter(|_| self.ends_where_refused)
     }
 
-    /// For an object that ends where refused: the bytes from where it ended on, which the object
-    /// took before that was known, handed back once with the character before them, for the
-    /// caller to read as what follows the arguments. `None` otherwise.
+    /// For an object that ended where refused: the bytes from there on, handed back once with the
+    /// character before them, for the caller to read as what follows the arguments; else `None`.
     pub fn refused_tail(&mut self) -> Option<(String, Option<char>)> {
         let at = self.ended_at.take()?;
         let tail = self.text.split_off(at);
@@ -103,48 +98,62 @@ impl Assembler {
     }
 
     /// Whether the object has closed, as a call or as an object that named none; `feed` takes
-    /// nothing after that, so the format stops here.
+    /// nothing after that.
     pub fn done(&self) -> bool {
         self.done
     }
 
-    /// Whether a call has started, that is, whether `ToolCallStart` has been pushed. A format counts
-    /// its calls and advances their index by this, not by the markers it saw.
+    /// Whether a call has started, that is, whether `ToolCallStart` has been pushed. A format
+    /// counts its calls and advances their index by this, not by the markers it saw.
     pub fn started(&self) -> bool {
         self.started
     }
 
-    /// Append the next bytes of the object, push the events they complete, and return how many of
-    /// the bytes the object took: all of them before the close, up to the closing brace in the
-    /// piece that carries it, none after it. An argument fragment that lies within `bytes`
-    /// borrows them (`'d`, the delta's life, as the events of a text delta borrow it).
+    /// Returns how many of the bytes the object took: all before the close (maybe fewer for one
+    /// that ends where refused), up to the closing brace in the piece that carries it, none after.
     pub fn feed<'d>(&mut self, bytes: &'d str, out: &mut Events<'d>) -> usize {
         if self.done {
             return 0;
         }
         let before = self.text.len();
-        self.text.push_str(bytes);
-        self.scanner.advance(&self.text);
+        let mut fed = bytes.len();
+        if bytes.len() <= FIRST_PIECE {
+            let first = self.text.capacity() == 0 && !bytes.is_empty();
+            self.text.push_str(bytes);
+            self.scanner.advance(&self.text);
+            if first && self.scanner.found().close.is_none() {
+                self.text
+                    .reserve(FIRST_ROOM.saturating_sub(self.text.len()));
+            }
+        } else {
+            // A long delta goes in pieces until the object closes, since what follows the close is
+            // the caller's; appending it whole would copy the rest once per object of a run.
+            fed = 0;
+            while fed < bytes.len() && self.scanner.found().close.is_none() {
+                let end = bytes.floor_char_boundary(fed + self.text.len().max(FIRST_PIECE));
+                self.text.push_str(&bytes[fed..end]);
+                self.scanner.advance(&self.text);
+                fed = end;
+                if self.stopped_at().is_some() {
+                    break;
+                }
+            }
+        }
         let taken = match self.scanner.found().close {
             Some(close) => {
-                // The scanner stopped at the brace; what follows it is not the object's.
                 self.text.truncate(close);
                 close - before
             }
-            None => bytes.len(),
+            None => fed,
         };
         let arrived = Arrived {
             at: before,
             text: &bytes[..taken],
         };
-        // Two offsets and a span: nothing of the outline is copied per piece but what this
-        // piece needs, and the name only once, when the call starts.
         let close = self.scanner.found().close;
         let arguments = self.scanner.found().arguments.clone();
         if !self.started {
             let Some(name) = self.scanner.found().name.clone() else {
-                // Closed, or stopped short of its close, without a name: not a call. Said now, so
-                // `done` is true at the close or the stop.
                 if let Some(end) = close.or_else(|| self.stopped_at()) {
                     if end > 0 {
                         out.push(Event::Malformed {
@@ -153,27 +162,36 @@ impl Assembler {
                         });
                     }
                     if close.is_none() {
-                        // The bytes from the stop on are the caller's (`refused_tail`).
                         self.ended_at = Some(end);
                     }
                     self.done = true;
                 }
                 return taken;
             };
-            let head_end = match (&arguments, close) {
-                (Some(span), _) => span.start,
-                (None, Some(close)) => close,
-                // Stopped short of its close before any arguments: a call without them.
-                (None, None) => match self.stopped_at() {
-                    Some(at) => at,
-                    None => return taken,
-                },
+            let head_end = if self.at_name {
+                let name_end = self.scanner.found().name_end;
+                match &arguments {
+                    Some(span) if span.start < name_end => span.start,
+                    _ => {
+                        self.unsaid = Some(name_end);
+                        name_end
+                    }
+                }
+            } else {
+                match (&arguments, close) {
+                    (Some(span), _) => span.start,
+                    (None, Some(close)) => close,
+                    (None, None) => match self.stopped_at() {
+                        Some(at) => at,
+                        None => return taken,
+                    },
+                }
             };
             out.push(Event::ToolCallStart {
                 index: self.index,
                 id: self.id.clone(),
                 name,
-                source: Text::uncounted(self.text[..head_end].to_owned()),
+                source: Text::uncounted(Arrived::bytes(&self.text, 0, head_end, Some(arrived))),
             });
             self.started = true;
         }
@@ -182,29 +200,24 @@ impl Assembler {
             self.ended_at = self.stopped_at();
         }
         if let Some(at) = self.ended_at {
-            // The object ends short of its close, unterminated: at the arguments' break, with
-            // nothing after them, or where its outline stopped, with what the outline read after
-            // them. The call ends with what arrived, and the bytes from there on are the caller's
-            // (`refused_tail`).
             self.send_held(arguments.as_ref(), Some(arrived), out);
             self.no_arguments(arguments.as_ref(), out);
-            // An object that ended where its arguments broke said so at the break
-            // (`Fragments::send`) and handed the bytes from there back; one whose outline
-            // stopped with arguments that are no whole value says so here, by a `Malformed`
-            // event of no bytes before the end.
             if !self.fragments.refused() && !self.arguments_whole(arguments.as_ref()) {
                 out.push(Event::Malformed {
                     text: Text::default(),
                     why: MalformedReason::InvalidArguments,
                 });
             }
-            let tail_start = arguments
-                .as_ref()
-                .and_then(|span| span.end)
-                .map_or(at, |end| end.min(at));
+            let tail_start = self.unsaid.take().unwrap_or_else(|| {
+                arguments
+                    .as_ref()
+                    .and_then(|span| span.end)
+                    .map_or(at, |end| end.min(at))
+            });
             out.push(Event::ToolCallEnd {
                 index: self.index,
-                source: Text::uncounted(self.text[tail_start..at].to_owned()),
+                source: Text::uncounted(Arrived::bytes(&self.text, tail_start, at, Some(arrived))),
+                ended: CallEnd::Closed,
             });
             self.done = true;
             return taken;
@@ -212,37 +225,35 @@ impl Assembler {
         if let Some(close) = close {
             self.send_held(arguments.as_ref(), Some(arrived), out);
             self.no_arguments(arguments.as_ref(), out);
-            // The object closed, and the arguments value with it. A value the judge refused said
-            // so at the break, where the first byte a strict reader refuses stands; one the
-            // outline ended whole for the partial parser and cut short for a strict reader (a
-            // number or a word the object's brace stops, `12.`, `nu`) is said to be none by a
-            // `Malformed` event of no bytes, as at the stream's end, so that a client is told
-            // rather than handed arguments its own reader refuses.
             if !self.fragments.refused() && !self.arguments_whole(arguments.as_ref()) {
                 out.push(Event::Malformed {
                     text: Text::default(),
                     why: MalformedReason::InvalidArguments,
                 });
             }
-            let tail_start = arguments
-                .as_ref()
-                .and_then(|span| span.end)
-                .unwrap_or(close);
+            let tail_start = self.unsaid.take().unwrap_or_else(|| {
+                arguments
+                    .as_ref()
+                    .and_then(|span| span.end)
+                    .unwrap_or(close)
+            });
             out.push(Event::ToolCallEnd {
                 index: self.index,
-                source: Text::uncounted(self.text[tail_start..close].to_owned()),
+                source: Text::uncounted(Arrived::bytes(
+                    &self.text,
+                    tail_start,
+                    close,
+                    Some(arrived),
+                )),
+                ended: CallEnd::Closed,
             });
             self.done = true;
         }
         taken
     }
 
-    /// The call ends without an arguments member, its key never having come: it is a call with
-    /// none, `{}`, one fragment that accounts for no bytes, so that a client reads the same
-    /// arguments for it as for one written `"arguments": {}`, and the other syntaxes' call with
-    /// nothing in it. Pushed before the end, where the object closed or ended short of its close.
-    /// A member whose key came and whose value never began is not one: the call ends with what
-    /// arrived, as before, and nothing is made up for a value the model botched.
+    /// A member whose key came and whose value never began gets no `{}`: the call ends with what
+    /// arrived.
     fn no_arguments(&self, arguments: Option<&Span>, out: &mut Events) {
         if arguments.is_none() && !self.scanner.found().arguments_named {
             out.push(Event::ToolCallArguments {
@@ -253,55 +264,37 @@ impl Assembler {
         }
     }
 
-    /// No more bytes will come, and the object never closed. A call that started is closed with
-    /// what arrived, the bytes after its arguments value returned as `Malformed`; an arguments
-    /// value the close cut short is said to be one, by a `Malformed` event of no bytes before the
-    /// end; an object that never named its call comes back as `Malformed` whole. Either way no
-    /// byte is lost.
+    /// Ends the object at the end of the stream, sending what it held and reporting a call left
+    /// open; does nothing once the object has closed.
     pub fn finish(self, out: &mut Events) {
         self.end(returned, out);
     }
 
-    /// [`Self::finish`] for the list a schema holds the output to
-    /// ([`Framing::Forced`](super::list::Framing::Forced)), where no byte of an open object is
-    /// prose: the bytes `finish` returns as `Malformed` (a started call's behind its arguments
-    /// value, an object the end cut before its call started) are refused
-    /// ([`crate::tagged::refuse`]). The call itself ends as `finish` ends it.
     pub(super) fn finish_forced(self, out: &mut Events) {
         self.end(crate::tagged::refuse, out);
     }
 
-    /// The end of an object that never closed. `left_over` takes the bytes that are no call's:
-    /// it returns them ([`Self::finish`]) or refuses them ([`Self::finish_forced`]).
     fn end(mut self, left_over: fn(String, MalformedReason, &mut Events), out: &mut Events) {
         if self.done {
             return;
         }
         let found = self.scanner.found().clone();
         if self.started {
-            // `feed` has emitted every argument byte that arrived as fragments, but for a word it
-            // still held; that goes first, as the prefix it is. The object
-            // never closed, so what follows the arguments value is the tail of an unterminated
-            // region: a comma cut short, a complete member, or bytes that are no member at all. A
-            // closed object's tail is the source of its `ToolCallEnd` instead.
             self.send_held(found.arguments.as_ref(), None, out);
-            // The arguments value itself may be what the close cut: a string or a container left
-            // open, a word or a number the bytes end on. The fragments sent are not revised and
-            // no value is made up for one the model never finished: the call ends as it stands,
-            // and a `Malformed` event of no bytes, before its end, says that its arguments are no
-            // whole value, where a client would otherwise take them for one. The engine names the
-            // reason for a region a marker closed.
-            if !self.fragments.refused() && !self.arguments_whole(found.arguments.as_ref()) {
+            let whole = found.arguments.is_some() && self.fragments.whole();
+            if !self.fragments.refused() && !whole {
                 out.push(Event::Malformed {
                     text: Text::default(),
                     why: MalformedReason::UnterminatedRegion,
                 });
             }
-            let tail_start = found
-                .arguments
-                .as_ref()
-                .and_then(|span| span.end)
-                .unwrap_or(self.text.len());
+            let tail_start = self.unsaid.take().unwrap_or_else(|| {
+                found
+                    .arguments
+                    .as_ref()
+                    .and_then(|span| span.end)
+                    .unwrap_or(self.text.len())
+            });
             if tail_start < self.text.len() {
                 left_over(
                     self.text[tail_start..].to_owned(),
@@ -312,21 +305,15 @@ impl Assembler {
             out.push(Event::ToolCallEnd {
                 index: self.index,
                 source: Text::default(),
+                ended: CallEnd::Closed,
             });
             return;
         }
-        // `feed` answers an object that closed without a name at its brace, so what is left here
-        // never closed.
         if !self.text.is_empty() {
             left_over(self.text, MalformedReason::UnterminatedRegion, out);
         }
     }
 
-    /// Whether the arguments the call has said are one whole JSON value a strict reader takes:
-    /// the value's bytes are one by the judge's account ([`Prefix::whole`]), or none came and `{}`
-    /// stands for them ([`Self::no_arguments`]).
-    ///
-    /// [`Prefix::whole`]: crate::json::Prefix::whole
     fn arguments_whole(&self, arguments: Option<&Span>) -> bool {
         match arguments {
             Some(_) => self.fragments.whole(),
@@ -334,8 +321,6 @@ impl Assembler {
         }
     }
 
-    /// The argument bytes held back ([`Self::emit_new_argument_bytes`]), sent as the prefix they
-    /// are when the value can take no more bytes: at its end, or the stream's.
     fn send_held<'d>(
         &mut self,
         arguments: Option<&Span>,
@@ -343,19 +328,55 @@ impl Assembler {
         out: &mut Events<'d>,
     ) {
         if let Some(span) = arguments {
+            let from = out.len();
             self.fragments.send_held(
                 span.text(&self.text),
                 arrived.map(|arrived| arrived.from(span.start)),
                 self.index,
                 out,
             );
+            if let Some(gap) = self.unsaid {
+                self.unsaid = self.say_the_gap(gap, span, from, arrived, out);
+            }
         }
     }
 
-    /// The argument bytes that arrived since the last call: a fragment for the part that keeps the
-    /// arguments a valid JSON prefix, the break said once where they stop being one, the rest as
-    /// the model wrote it, and the bytes the judge may still go back to held while the value is
-    /// open ([`Fragments::send`], [`Fragments::send_rest`]).
+    /// Says the bytes between the name and the arguments value (`unsaid`) in front of the value's
+    /// first event, where it can; returns the mark that still stands, none once they are said.
+    #[cold]
+    #[inline(never)]
+    fn say_the_gap<'d>(
+        &self,
+        gap: usize,
+        span: &Span,
+        from: usize,
+        arrived: Option<Arrived<'d>>,
+        out: &mut Events<'d>,
+    ) -> Option<usize> {
+        if matches!(out.as_slice().get(from), Some(Event::Malformed { .. })) {
+            if self.ended_where_refused() {
+                return Some(gap);
+            }
+            let Some(broke) = out.pop() else {
+                return Some(gap);
+            };
+            out.push(Event::ToolCallArguments {
+                index: self.index,
+                json: "".into(),
+                source: Text::uncounted(Arrived::bytes(&self.text, gap, span.start, arrived)),
+            });
+            out.push(broke);
+        } else if let Some(Event::ToolCallArguments { source, .. }) =
+            out.as_mut_slice().get_mut(from)
+        {
+            let end = span.start + source.text.len();
+            source.text = Arrived::bytes(&self.text, gap, end, arrived);
+        } else {
+            return Some(gap);
+        }
+        None
+    }
+
     fn emit_new_argument_bytes<'d>(
         &mut self,
         arguments: Option<&Span>,
@@ -366,25 +387,25 @@ impl Assembler {
             return;
         };
         let bytes = span.text(&self.text);
-        let arrived = Some(arrived.from(span.start));
-        let Some(sent_to) =
-            self.fragments
-                .send(bytes, arrived, span.end.is_none(), self.index, out)
-        else {
+        let from = out.len();
+        let within = Some(arrived.from(span.start));
+        let sent_to = self
+            .fragments
+            .send(bytes, within, span.end.is_none(), self.index, out);
+        if let Some(gap) = self.unsaid {
+            self.unsaid = self.say_the_gap(gap, span, from, Some(arrived), out);
+        }
+        let Some(sent_to) = sent_to else {
             return;
         };
         if self.ends_where_refused && self.fragments.refused() {
-            // The object ends at the break; what follows is handed back, not sent as the rest of
-            // its arguments.
             self.ended_at = Some(span.start + sent_to);
             return;
         }
-        self.fragments.send_rest(bytes, arrived, self.index, out);
+        self.fragments.send_rest(bytes, within, self.index, out);
     }
 }
 
-/// The bytes an object that never closed still held, returned as `Malformed` text
-/// ([`Assembler::finish`]).
 fn returned(text: String, why: MalformedReason, out: &mut Events) {
     out.push(Event::Malformed {
         text: Text::uncounted(text),
@@ -400,6 +421,10 @@ impl crate::engine::CallAssembler for Assembler {
         out: &mut Events<'d>,
     ) -> usize {
         self.feed(text, out)
+    }
+
+    fn start_at_name(&mut self) {
+        self.at_name = true;
     }
 
     /// The object closed the call at its brace; the region's closing marker is the region's.
@@ -454,7 +479,6 @@ mod tests {
             .collect()
     }
 
-    /// The malformed text of the events, joined.
     fn malformed(events: &[Event]) -> String {
         events
             .iter()
@@ -465,7 +489,6 @@ mod tests {
             .collect()
     }
 
-    /// The fragments sent before the first `Malformed` event, joined; `None` when none came.
     fn said_before(events: &[Event]) -> Option<String> {
         let at = events
             .iter()
@@ -475,13 +498,6 @@ mod tests {
 
     #[test]
     fn a_top_level_string_a_surrogate_breaks_says_the_same_whole_and_in_pieces() {
-        // A string-valued arguments streams as written (a stringified call object is one), and
-        // the judge refuses the whole value when a surrogate escape breaks inside it: the pieces
-        // have sent the string's bytes before the escape (held from its backslash until it is
-        // decided) by the time it is decided, where the whole sends none before the break. Both
-        // say the break once, with no bytes, and both carry every byte of the value as the
-        // call's own, so what the call says is the same; only where the break stands among the
-        // fragments differs. Nothing a piece said is taken back.
         let object = r#"{"name": "f", "arguments": "ab\udc00"}"#;
         let per_char: Vec<&str> = object
             .char_indices()
@@ -500,14 +516,6 @@ mod tests {
 
     #[test]
     fn a_word_under_way_is_held_so_the_pieces_say_of_it_what_the_whole_says() {
-        // A word that is no literal is refused from its first letter, so the break stands before
-        // it however the bytes were cut; a literal, whole or cut short at the end, is sent once
-        // it is spelled or once nothing more can come; a number is sent as far as it is one. A
-        // surrogate escape that breaks behind its backslash breaks from the backslash. Every byte
-        // of the value is the call's own either way, and a value that broke or was cut short says
-        // so once, with no bytes: `said_before` is what the call had sent by then, `None` where it
-        // had nothing to say. Open values end with the stream, closed ones at their object's
-        // brace.
         let cases = [
             ("nosuch", Some("")),
             ("trash", Some("")),
@@ -581,10 +589,35 @@ mod tests {
                 Event::ToolCallEnd {
                     index: 0,
                     source: Text::uncounted("}"),
+                    ended: CallEnd::Closed,
                 },
             ]
         );
         assert_eq!(sources(&events), CALL);
+    }
+
+    #[test]
+    fn the_start_and_the_end_of_a_whole_object_borrow_its_delta() {
+        let mut assembler = Assembler::new(0, "call_0");
+        let mut out = Events::new();
+        assembler.feed(CALL, &mut out);
+        let delta = CALL.as_bytes().as_ptr_range();
+        let borrowed = out
+            .as_slice()
+            .iter()
+            .filter(|event| match event {
+                Event::ToolCallStart { source, .. } | Event::ToolCallEnd { source, .. } => {
+                    delta.contains(&source.text.as_ptr())
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            borrowed,
+            2,
+            "the start or the end copied the bytes of its delta: {:?}",
+            out.as_slice()
+        );
     }
 
     #[test]
@@ -640,6 +673,7 @@ mod tests {
             Some(&Event::ToolCallEnd {
                 index: 1,
                 source: Text::uncounted(r#", "name": "get_weather"}"#),
+                ended: CallEnd::Closed,
             })
         );
         assert_eq!(sources(&events), text);
@@ -648,9 +682,6 @@ mod tests {
     #[test]
     fn an_object_without_arguments_is_a_call_with_an_empty_object_that_starts_and_ends_at_its_close(
     ) {
-        // The call starts at the close, since nothing before it says the object has no arguments
-        // member; its arguments are `{}`, one fragment of no bytes, as a call written
-        // `"arguments": {}` reads, and as every other syntax reads a call with nothing in it.
         let expected = vec![
             Event::ToolCallStart {
                 index: 0,
@@ -666,6 +697,7 @@ mod tests {
             Event::ToolCallEnd {
                 index: 0,
                 source: Text::default(),
+                ended: CallEnd::Closed,
             },
         ];
         let text = r#"{"name": "f"}"#;
@@ -675,9 +707,6 @@ mod tests {
             .map(|(i, c)| &text[i..i + c.len_utf8()])
             .collect();
         assert_eq!(run(&per_char), expected, "byte by byte");
-        // Other members do not make arguments: the call still has `{}`; without an arguments
-        // value the start's source is the whole object and the end's is empty, and the
-        // arguments written `{}` read the same.
         for (text, expected, end) in [
             (r#"{"name": "f", "id": 7}"#, "{}", ""),
             (r#"{"id": 7, "name": "f"}"#, "{}", ""),
@@ -690,6 +719,7 @@ mod tests {
                 Some(&Event::ToolCallEnd {
                     index: 0,
                     source: Text::uncounted(end),
+                    ended: CallEnd::Closed,
                 }),
                 "{text}"
             );
@@ -710,6 +740,67 @@ mod tests {
         assert_eq!(
             starts(out.as_slice()),
             vec![("f", r#"{"name": "f", "arguments": "#)]
+        );
+    }
+
+    #[test]
+    fn under_an_engine_that_starts_calls_at_the_name_the_call_starts_before_its_arguments() {
+        use crate::engine::CallAssembler;
+        const CUT: &str = r#"{"name": "f", "argu"#;
+        let declared = crate::Declared::default();
+        let mut assembler = Assembler::new(0, "call_0");
+        CallAssembler::start_at_name(&mut assembler);
+        let mut out = Events::new();
+        for piece in ["{\"", "name", "\": \"", "f", "\""] {
+            CallAssembler::feed(&mut assembler, piece, &declared, &mut out);
+        }
+        assert_eq!(
+            starts(out.as_slice()),
+            vec![("f", r#"{"name": "f""#)],
+            "the name is whole: the call starts before the arguments' key comes"
+        );
+        for piece in [",", " \"", "arguments", "\":"] {
+            CallAssembler::feed(&mut assembler, piece, &declared, &mut out);
+        }
+        assert_eq!(out.len(), 1, "the key says nothing");
+        CallAssembler::feed(&mut assembler, " {", &declared, &mut out);
+        assert_eq!(arguments(out.as_slice()), "{");
+        assert_eq!(sources(out.as_slice()), r#"{"name": "f", "arguments": {"#);
+        let mut cut = Assembler::new(0, "call_0");
+        CallAssembler::start_at_name(&mut cut);
+        let mut out = Events::new();
+        CallAssembler::feed(&mut cut, CUT, &declared, &mut out);
+        cut.finish(&mut out);
+        assert_eq!(
+            out.into_owned().drain(),
+            vec![
+                Event::ToolCallStart {
+                    index: 0,
+                    id: "call_0".into(),
+                    name: "f".into(),
+                    source: Text::uncounted(r#"{"name": "f""#),
+                },
+                Event::Malformed {
+                    text: Text::default(),
+                    why: MalformedReason::UnterminatedRegion,
+                },
+                Event::Malformed {
+                    text: Text::uncounted(r#", "argu"#),
+                    why: MalformedReason::UnterminatedRegion,
+                },
+                Event::ToolCallEnd {
+                    index: 0,
+                    source: Text::default(),
+                    ended: CallEnd::Closed,
+                },
+            ]
+        );
+        assert_eq!(
+            run(&[CUT]),
+            vec![Event::Malformed {
+                text: Text::uncounted(CUT),
+                why: MalformedReason::UnterminatedRegion,
+            }]
         );
     }
 
@@ -781,6 +872,7 @@ mod tests {
                 Event::ToolCallEnd {
                     index: 0,
                     source: Text::default(),
+                    ended: CallEnd::Closed,
                 },
             ],
             "the value was cut: the call says so before its end"
@@ -797,16 +889,12 @@ mod tests {
                 Event::ToolCallEnd {
                     index: 0,
                     source: Text::default(),
+                    ended: CallEnd::Closed,
                 },
             ]
         );
     }
 
-    /// A call cut inside its arguments value, by the next call's opener, the region's closing
-    /// marker or the end of the stream: the fragments sent stand, nothing is made up, and a
-    /// `Malformed` event of no bytes before the end says that the arguments are no whole value,
-    /// whole and in pieces alike. A value that is whole when the object's brace is left off
-    /// needs no word.
     #[test]
     fn a_call_cut_inside_its_arguments_says_so_before_its_end() {
         let said_cut = |events: &[Event]| {
@@ -819,7 +907,6 @@ mod tests {
             )
         };
         let cases = [
-            // The raw newlines the model wrote inside the strings reach the client escaped.
             (
                 "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par\n",
                 "{\"city\": \"Par\\n",
@@ -845,13 +932,11 @@ mod tests {
             assert!(said_cut(&streamed), "{object:?} per character");
             assert_eq!(sources(&streamed), object);
         }
-        // The arguments are whole, the object's brace is missing: a call, with no word.
         let whole = run(&[r#"{"name": "f", "arguments": {"a": 1}"#]);
         assert_eq!(arguments(&whole), r#"{"a": 1}"#);
         assert!(!whole
             .iter()
             .any(|event| matches!(event, Event::Malformed { .. })));
-        // Arguments that broke have said so already, at the byte that broke them, and carry it.
         let broken = run(&[r#"{"name": "f", "arguments": {"a": 12abc"#]);
         assert_eq!(arguments(&broken), r#"{"a": 12abc"#);
         assert_eq!(said_before(&broken), Some(r#"{"a": 12"#.to_string()));
@@ -865,10 +950,6 @@ mod tests {
         );
     }
 
-    /// A raw control character inside a string, which JSON forbids: the fragment writes it as its
-    /// escape, the source keeps the model's bytes, and the arguments a client assembles are JSON a
-    /// strict reader accepts, whole and in pieces alike. A newline between tokens is whitespace
-    /// and stays; a call cut after one is still said to be cut.
     #[test]
     fn a_raw_control_character_inside_a_string_reaches_the_client_escaped() {
         let object = "{\"name\": \"f\", \"arguments\": {\"city\": \"Pa\nris\", \"k\u{12}\": \"\\\n\",\n\"days\": 3}}";
@@ -907,14 +988,6 @@ mod tests {
         );
     }
 
-    /// What the partial parser tolerates and a strict reader refuses (a value left out, a trailing
-    /// comma after a value and after a member, list items left out, an escape JSON lacks, a `\u`
-    /// escape short of four hex digits, a bracket of the wrong kind, whitespace JSON lacks, a
-    /// number and a word cut short before a close) closed a call as whole with arguments no JSON
-    /// reader takes. The break is said at the first byte a strict reader refuses, by one
-    /// `Malformed { InvalidArguments }` event of no bytes, the fragments before it a prefix such a
-    /// reader takes, the rest of the value fragments as written; the object's brace ends the
-    /// call, and the cut changes nothing of it.
     #[test]
     fn arguments_a_strict_reader_refuses_are_said_to_at_the_first_such_byte_and_kept_whole() {
         let strict_prefix = |text: &str| match serde_json::from_str::<serde_json::Value>(text) {
@@ -1023,6 +1096,7 @@ mod tests {
                     Some(&Event::ToolCallEnd {
                         index: 0,
                         source: Text::uncounted("}"),
+                        ended: CallEnd::Closed,
                     }),
                     "{text:?} {how}"
                 );
@@ -1035,9 +1109,6 @@ mod tests {
         }
     }
 
-    /// A value the object's own brace cuts short of whole for a strict reader (a number, a word)
-    /// is said to be none before the end, by a `Malformed` event of no bytes, where the brace
-    /// closed the call without a word before.
     #[test]
     fn a_value_the_objects_brace_cuts_short_is_said_to_be_none_before_the_end() {
         for (text, expected_arguments) in [
@@ -1057,12 +1128,69 @@ mod tests {
                     Event::ToolCallEnd {
                         index: 0,
                         source: Text::uncounted("}"),
+                        ended: CallEnd::Closed,
                     },
                 ],
                 "{text:?}: {events:#?}"
             );
             assert_eq!(sources(&events), text, "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_first_short_delta_takes_room_for_a_usual_object_at_once() {
+        assert!(CALL.len() <= FIRST_ROOM);
+        let mut assembler = Assembler::new(0, "call_0");
+        let mut out = Events::new();
+        let mut room = None;
+        for piece in CALL.as_bytes().chunks(8) {
+            let piece = std::str::from_utf8(piece).expect("the call is ASCII");
+            assert_eq!(assembler.feed(piece, &mut out), piece.len());
+            let now = assembler.text.capacity();
+            assert!(now >= FIRST_ROOM, "{now} bytes of room after {piece:?}");
+            let first = *room.get_or_insert(now);
+            assert_eq!(first, now, "the text took new room at {piece:?}");
+        }
+        assert!(assembler.done());
+        assert_eq!(sources(out.as_slice()), CALL);
+        let mut whole = Assembler::new(0, "call_0");
+        assert_eq!(whole.feed(CALL, &mut Events::new()), CALL.len());
+        assert!(
+            whole.text.capacity() < FIRST_ROOM,
+            "a whole object took more than its length"
+        );
+    }
+
+    #[test]
+    fn an_empty_first_piece_takes_no_room() {
+        let long = format!(
+            r#"{{"name": "f", "arguments": {{"q": "{}"}}}}"#,
+            "x".repeat(FIRST_ROOM)
+        );
+        let mut whole = Assembler::new(0, "call_0");
+        assert_eq!(whole.feed("", &mut Events::new()), 0);
+        assert_eq!(whole.text.capacity(), 0, "an empty piece took room");
+        assert_eq!(whole.feed(&long, &mut Events::new()), long.len());
+        assert!(whole.done());
+        assert_eq!(
+            whole.text.capacity(),
+            long.len(),
+            "a whole object took more than its length"
+        );
+        let mut pieces = Assembler::new(0, "call_0");
+        assert_eq!(pieces.feed("", &mut Events::new()), 0);
+        let mut out = Events::new();
+        for piece in CALL.as_bytes().chunks(8) {
+            let piece = std::str::from_utf8(piece).expect("the call is ASCII");
+            assert_eq!(pieces.feed(piece, &mut out), piece.len());
+            assert_eq!(
+                pieces.text.capacity(),
+                FIRST_ROOM,
+                "the room after {piece:?}"
+            );
+        }
+        assert!(pieces.done());
+        assert_eq!(sources(out.as_slice()), CALL);
     }
 
     #[test]
@@ -1077,6 +1205,7 @@ mod tests {
             Some(&Event::ToolCallEnd {
                 index: 0,
                 source: Text::uncounted("}"),
+                ended: CallEnd::Closed,
             }),
             "the surplus after the brace is the format's, not the end's"
         );
@@ -1124,11 +1253,10 @@ mod tests {
                 Event::ToolCallEnd {
                     index: 0,
                     source: Text::uncounted("}"),
+                    ended: CallEnd::Closed,
                 },
             ]
         );
-        // Byte by byte, with the junk after the value rather than inside it: the arguments stay
-        // whole, the object never closes, and the junk comes back as the unterminated region's tail.
         let text = r#"{"name": "f", "arguments": {"a": 1} junk}"#;
         let pieces: Vec<&str> = text
             .char_indices()
@@ -1149,10 +1277,6 @@ mod tests {
 
     #[test]
     fn a_word_refused_hands_the_same_tail_back_whole_and_in_pieces() {
-        // The shaped calls' assembler ends where its arguments stop being a value and hands the
-        // bytes from there on back for the trailer to read. A word under way is held, so the
-        // bytes handed back start at the word's first letter whole and in pieces alike, and so
-        // do the arguments sent before them.
         let feed = |text: &str, by_char: bool| {
             let mut assembler = Assembler::new(0, "call_0").ending_where_refused();
             let mut out = Events::new();
@@ -1177,8 +1301,6 @@ mod tests {
         };
         for (text, expected_arguments, expected_back) in [
             (r#"{"name": "f", "arguments": nosuch</f>"#, "", "nosuch</f>"),
-            // A word the trailer cuts short of a literal is no JSON to a strict reader: held, it
-            // is handed back whole, as a word that is no literal is.
             (r#"{"name": "f", "arguments": nul</f>"#, "", "nul</f>"),
             (r#"{"name": "f", "arguments": null</f>"#, "null", "</f>"),
             (
@@ -1195,11 +1317,6 @@ mod tests {
         }
     }
 
-    /// With `ending_where_refused`, an object whose outline stops short of its closing brace (the
-    /// brace left off, text where a member should be) ends there, as one whose arguments break
-    /// does: the call ends with what the outline read after the arguments, and the bytes from the
-    /// stop on are handed back. Stopped before its name, the object named no call, and its bytes
-    /// come back malformed.
     #[test]
     fn an_object_ending_where_refused_ends_where_its_outline_stops() {
         let feed = |text: &str, by_char: bool| {
@@ -1230,6 +1347,7 @@ mod tests {
         let end = |source: &str| Event::ToolCallEnd {
             index: 0,
             source: Text::uncounted(source.to_owned()),
+            ended: CallEnd::Closed,
         };
         let head = r#"{"name": "f", "arguments": "#;
         let value = Event::ToolCallArguments {
@@ -1291,10 +1409,6 @@ mod tests {
         );
         assert_eq!(tail, Some(("</f>".to_string(), Some('"'))));
 
-        // An arguments member whose value never began is not a call with none: its key came, so
-        // no `{}` is made up for it; the call ends with what arrived, a `Malformed` event of no
-        // bytes saying that it has no whole arguments, and the bytes from the stop on are the
-        // caller's, as before.
         let (events, tail) = feed(r#"{"name": "f", "arguments": }</f>"#, false);
         assert_eq!(
             events,
@@ -1321,7 +1435,6 @@ mod tests {
         );
         assert_eq!(tail, Some(("x</f>".to_string(), Some(' '))));
 
-        // A plain object keeps every byte, as before: its region's close ends it.
         let mut assembler = Assembler::new(0, "call_0");
         let mut out = Events::new();
         assert_eq!(assembler.feed(text, &mut out), text.len());
@@ -1331,9 +1444,6 @@ mod tests {
 
     #[test]
     fn a_long_arguments_string_fed_by_the_character_costs_time_linear_in_its_length() {
-        // 200 KB of arguments, the size of a code patch a model writes as one call. Read once per
-        // byte, this takes well under a second in a debug build; read again on every piece, as
-        // the first version did, it took minutes.
         let patch: String = (0..4_000)
             .map(|i| format!("line {i}: let value = compute(input[{i}]) + {i};\\n"))
             .collect();
@@ -1361,6 +1471,28 @@ mod tests {
         assert!(
             elapsed.as_secs() < 10,
             "a character at a time took {elapsed:?}; the cost is not linear"
+        );
+    }
+
+    #[test]
+    fn an_object_that_ends_where_refused_takes_a_piece_of_a_long_delta_past_its_stop() {
+        let behind = "x".repeat(200_000);
+        let text = format!(r#"{{"arguments": {{"a": 1}}, x</f>{behind}"#);
+        let mut assembler = Assembler::new(0, "call_0").ending_where_refused();
+        let mut out = Events::new();
+        let taken = assembler.feed(&text, &mut out);
+        assert!(assembler.done());
+        let (tail, before) = assembler.refused_tail().expect("it ended where refused");
+        assert_eq!(before, Some(' '));
+        assert_eq!(
+            format!("{tail}{}", &text[taken..]),
+            format!("x</f>{behind}")
+        );
+        assert!(
+            taken <= 2 * FIRST_PIECE && tail.len() <= 2 * FIRST_PIECE,
+            "of {} bytes the object took {taken} and handed {} back",
+            text.len(),
+            tail.len()
         );
     }
 

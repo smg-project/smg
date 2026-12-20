@@ -1,18 +1,60 @@
-//! SGLang day-0 aligns video frames to the nearest grid with Pillow bicubic resizing.
-
 use super::MiniMaxM3VisionProcessor;
 use crate::{
     encoder_inputs::PreprocessedEncoderInputs,
-    minimax_resize::sglang_dimensions,
+    minimax_resize::{check_video_pixel_budget, sglang_dimensions},
     types::RgbFrameRef,
     vision::{
-        processor::{VideoClipOptions, VisionPreProcessor},
-        transforms::{resize_bicubic_pil_rgb, TransformError},
+        processor::{reserve_video_buffer, VideoBuffer, VideoClipOptions, VisionPreProcessor},
+        transforms::{resize_bicubic_pil_rgb, ClipBicubic, TransformError},
     },
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SglangVideoDimensions {
+    stage: (usize, usize),
+    output: (usize, usize),
+}
+
 impl MiniMaxM3VisionProcessor {
-    /// Mirror SGLang `get_video_tensor` followed by the builtin day-0 processor.
+    fn plan_sglang_video_dimensions(
+        &self,
+        width: u32,
+        height: u32,
+        frame_count: usize,
+        clip: &VideoClipOptions,
+    ) -> Result<SglangVideoDimensions, TransformError> {
+        let factor = self.inner.get_factor();
+        let cap = self.inner.video_max_pixels().isqrt() / factor * factor;
+        if cap == 0 {
+            return Err(TransformError::ShapeError(
+                "MiniMax video pixel budget is below one patch group".into(),
+            ));
+        }
+        let cap = clip.max_long_side_pixel.unwrap_or(cap as u32);
+        let (stage_w, stage_h) = sglang_dimensions(width, height, cap)
+            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        let (stage_w, stage_h) = (stage_w as usize, stage_h as usize);
+        let (out_h, out_w) = if self.inner.resizes() {
+            self.inner
+                .smart_resize_video(frame_count, stage_h, stage_w)?
+        } else {
+            (stage_h, stage_w)
+        };
+        let (Ok(out_w_u32), Ok(out_h_u32)) = (u32::try_from(out_w), u32::try_from(out_h)) else {
+            return Err(TransformError::ShapeError(
+                "MiniMax video output dimensions overflow u32".into(),
+            ));
+        };
+        // Enforce MiniMax's API video pixel budget (`temporal_patch_size = 2`):
+        // `scaled_width * scaled_height * ceil(frames / 2) <= 301,056,000`.
+        check_video_pixel_budget(out_w_u32, out_h_u32, frame_count)
+            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        Ok(SglangVideoDimensions {
+            stage: (stage_w, stage_h),
+            output: (out_w, out_h),
+        })
+    }
+
     pub(super) fn preprocess_sglang_video(
         &self,
         frames: &[RgbFrameRef<'_>],
@@ -35,41 +77,46 @@ impl MiniMaxM3VisionProcessor {
                 "MiniMax video fps must be positive and finite".into(),
             ));
         }
-        let factor = self.inner.get_factor();
-        let cap = self.inner.video_max_pixels().isqrt() / factor * factor;
-        if cap == 0 {
-            return Err(TransformError::ShapeError(
-                "MiniMax video pixel budget is below one patch group".into(),
-            ));
-        }
-        let cap = clip.max_long_side_pixel.unwrap_or(cap as u32);
-        let (stage_w, stage_h) = sglang_dimensions(width, height, cap)
-            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
-        let total_pixels = u64::from(stage_w) * u64::from(stage_h) * frames.len() as u64;
-        if total_pixels > 301_056_000 {
-            return Err(TransformError::ShapeError(format!(
-                "MiniMax video has {total_pixels} pixels, exceeding 301056000"
-            )));
-        }
-        let (stage_w, stage_h) = (stage_w as usize, stage_h as usize);
-        let (out_h, out_w) = if self.inner.resizes() {
-            self.inner
-                .smart_resize_video(frames.len(), stage_h, stage_w)?
+        let SglangVideoDimensions {
+            stage: (stage_w, stage_h),
+            output: (out_w, out_h),
+        } = self.plan_sglang_video_dimensions(width, height, frames.len(), clip)?;
+        let output_frames = out_w.saturating_mul(out_h).saturating_mul(frames.len());
+        // Only the current frame's first resize can overlap the materialized output frames.
+        let intermediate = if (stage_w, stage_h) == (out_w, out_h) {
+            0
         } else {
-            (stage_h, stage_w)
+            stage_w.saturating_mul(stage_h)
         };
+        reserve_video_buffer(VideoBuffer::ScratchBytes(
+            output_frames.saturating_add(intermediate).saturating_mul(3),
+        ))?;
+        let (stage, grid) = (
+            (stage_w as u32, stage_h as u32),
+            (out_w as u32, out_h as u32),
+        );
+        let regrid = self.inner.resizes() && (stage_w != out_w || stage_h != out_h);
+        let to_stage = ClipBicubic::pil(frames.len(), (width, height), stage);
+        let to_grid = if regrid {
+            ClipBicubic::pil(frames.len(), stage, grid)
+        } else {
+            None
+        };
+        let resize =
+            |shared: &Option<ClipBicubic>, data: &[u8], from: (u32, u32), to: (u32, u32)| {
+                shared
+                    .as_ref()
+                    .and_then(|kernels| kernels.resize_image(from.0, from.1, data))
+                    .map_or_else(
+                        || resize_bicubic_pil_rgb(data, from.0, from.1, to.0, to.1),
+                        Ok,
+                    )
+            };
         let mut resized = Vec::with_capacity(frames.len());
         for frame in frames {
-            let mut pixels =
-                resize_bicubic_pil_rgb(frame.data, width, height, stage_w as u32, stage_h as u32)?;
-            if self.inner.resizes() && (stage_w != out_w || stage_h != out_h) {
-                pixels = resize_bicubic_pil_rgb(
-                    pixels.as_raw(),
-                    stage_w as u32,
-                    stage_h as u32,
-                    out_w as u32,
-                    out_h as u32,
-                )?;
+            let mut pixels = resize(&to_stage, frame.data, (width, height), stage)?;
+            if regrid {
+                pixels = resize(&to_grid, pixels.as_raw(), stage, grid)?;
             }
             resized.push(pixels);
         }
@@ -103,7 +150,6 @@ mod tests {
         vision::{PreProcessorConfig, VisionPreProcessor},
     };
 
-    /// Compare frame alignment, patch order and Pillow pixels with SGLang/HF output.
     #[test]
     fn sglang_video_matches_independent_torch_reference() {
         let golden: serde_json::Value = serde_json::from_str(include_str!(
@@ -173,8 +219,6 @@ mod tests {
         assert_eq!(fast.encoder_input.flat_f32(), flat);
     }
 
-    /// Frames whose containers are longer than their pixels are resized as
-    /// the exact frames are.
     #[test]
     fn frames_in_longer_containers_resize_as_their_images() {
         let mut config = PreProcessorConfig {
@@ -203,7 +247,6 @@ mod tests {
         );
     }
 
-    /// An explicit loader cap survives byte patchification without an area resize.
     #[test]
     fn sglang_explicit_video_cap_keeps_source_size_and_loader_grid() {
         let mut config = PreProcessorConfig {
@@ -244,5 +287,90 @@ mod tests {
             .unwrap();
         assert_eq!(output.encoder_input.shape(), [64, 1176]);
         assert_eq!(output.feature_token_counts, [16]);
+    }
+
+    #[test]
+    fn sglang_video_enforces_temporal_pixel_budget() {
+        let mut config = PreProcessorConfig {
+            do_resize: Some(false),
+            ..PreProcessorConfig::default()
+        };
+        config.extra.insert(SGLANG_RESIZE_KEY.into(), true.into());
+        let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
+        let clip = VideoClipOptions {
+            sample_fps: 2.0,
+            max_long_side_pixel: Some(1288),
+        };
+        // 1288x1288 * ceil(364 / 2) = 301,927,808 > 301,056,000.
+        let one_frame = vec![0u8; 1288 * 1288 * 3];
+        let rgb = vec![
+            RgbFrameRef {
+                width: 1288,
+                height: 1288,
+                data: &one_frame,
+            };
+            364
+        ];
+        let err = processor
+            .preprocess_video_rgb(&rgb, &clip)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("301056000"),
+            "expected video pixel budget refusal, got: {err}"
+        );
+
+        let mut enlarging_config = PreProcessorConfig {
+            do_resize: Some(true),
+            min_pixels: Some(451_584),
+            ..PreProcessorConfig::default()
+        };
+        enlarging_config
+            .extra
+            .insert(SGLANG_RESIZE_KEY.into(), true.into());
+        let enlarging =
+            MiniMaxM3VisionProcessor::from_preprocessor_config(&enlarging_config).unwrap();
+        let small_clip = VideoClipOptions {
+            sample_fps: 2.0,
+            max_long_side_pixel: Some(504),
+        };
+        let small_frame = vec![0u8; 504 * 504 * 3];
+        let small_rgb = vec![
+            RgbFrameRef {
+                width: 504,
+                height: 504,
+                data: &small_frame,
+            };
+            1340
+        ];
+        let enlarged_err = enlarging
+            .preprocess_video_rgb(&small_rgb, &small_clip)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            enlarged_err.contains("301056000"),
+            "expected enlarged video pixel budget refusal, got: {enlarged_err}"
+        );
+
+        let mut downscaling_config = PreProcessorConfig {
+            do_resize: Some(true),
+            max_pixels: Some(3_136),
+            ..PreProcessorConfig::default()
+        };
+        downscaling_config
+            .extra
+            .insert(SGLANG_RESIZE_KEY.into(), true.into());
+        let downscaling =
+            MiniMaxM3VisionProcessor::from_preprocessor_config(&downscaling_config).unwrap();
+        let dims = downscaling
+            .plan_sglang_video_dimensions(1288, 1288, 364, &clip)
+            .expect("explicit max_pixels downscaling into budget must be admitted");
+        assert_eq!(
+            dims,
+            SglangVideoDimensions {
+                stage: (1288, 1288),
+                output: (56, 56),
+            }
+        );
     }
 }

@@ -1,0 +1,25 @@
+shows: A binding whose label no worker carries sheds every request for want of a worker, and no later binding takes it.
+
+workers:
+  - name: a
+  - name: b
+    args: [--context-length, "65536"]
+
+script:
+  - send: { as: refused, count: 4 }
+
+expect:
+  # The gateway refuses each request itself, so no answer names a worker.
+  - answers:
+      of: refused
+      status: 503
+      code: no_available_workers
+      headers:
+        retry-after: "1"
+        x-smg-routed-worker-id: { present: false }
+  - received: { a: 0, b: 0 }
+  # The engine names the shed by the labels that took the last worker.
+  - metric:
+      name: smg_policy_sheds_total
+      labels: { reason: no-endpoints, name: binding-labels }
+      is: 4

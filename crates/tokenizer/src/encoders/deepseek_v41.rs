@@ -9,6 +9,8 @@
 // mid-conversation system messages count as user turns, and image content
 // parts collapse to [`IMAGE_PLACEHOLDER`].
 
+use std::borrow::Cow;
+
 use serde_json::{json, Value};
 
 // `DsEncodingError` lives in `deepseek_common` (one type for the three
@@ -16,6 +18,9 @@ use serde_json::{json, Value};
 // API, and `pub(super)` items are not reachable from outside `encoders` on
 // their own.
 pub use super::deepseek_common::DsEncodingError;
+use super::deepseek_common::{
+    drop_thinking_would_change_keeping, merge_tool_messages_would_change, tool_results_need_sorting,
+};
 pub use super::deepseek_common::{
     BOS_TOKEN, DSML_TOKEN, EOS_TOKEN, THINKING_END_TOKEN, THINKING_START_TOKEN,
 };
@@ -29,10 +34,11 @@ pub use super::deepseek_v32::ThinkingMode;
 // own doc comments.
 use super::{
     deepseek_common::{
-        after_last_user, at_or_after_last_user, drop_thinking_messages, encode_arguments_to_dsml,
-        has_tools, merge_tool_messages, push_tools_and_response_format, render_system_message,
-        render_v4_tools_template, sort_tool_results_by_call_order, task_sp_token, text, to_json,
-        tool_schemas, DsmlTags, IncomingBlocks, Turn,
+        after_last_user, at_or_after_last_user, drop_thinking_messages_keeping, has_tools,
+        merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
+        render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
+        task_sp_token, text, to_json, tool_schemas, tools_from_openai_format, DsmlTags,
+        IncomingBlocks, Turn, KEPT_ROLES,
     },
     truthy, RendererProfile,
 };
@@ -41,8 +47,8 @@ use super::{
 // every `use` in this block; the version's own constants follow the imports).
 use super::{
     deepseek_common::{
-        mark_grounding_tokens, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER, THINKING_END,
-        THINKING_START, USER,
+        mark_grounding_tokens, PromptScratchHold, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER,
+        THINKING_END, THINKING_START, USER,
     },
     marks::{self, control},
 };
@@ -76,10 +82,14 @@ const DSML_TAGS: DsmlTags = DsmlTags {
 // ---------------------------------------------------------------------------
 // Reasoning effort
 // ---------------------------------------------------------------------------
-/// The effort names the renderer takes as levels: the checkpoint's chat
-/// template's (`low`/`medium`/`high`/`max`) and the `xhigh` of its first
-/// published encoder (`REASONING_EFFORT_MAPPINGS`).
-pub const NATIVE_EFFORT_VALUES: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// The effort names the renderer takes as levels, as DeepSeek's API reads
+/// them: the encoder's own `low`, `high` and `max`, and the names the API
+/// accepts for compatibility, `minimal` as `low`, `medium` and `xhigh` as
+/// `high` (<https://api-docs.deepseek.com/api/create-chat-completion/>) and
+/// `ultra` as `max` (the API's list of accepted values names it; its prompt
+/// is `max`'s). `none` is the API's switch to non-thinking mode, not a level.
+pub const NATIVE_EFFORT_VALUES: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// What this renderer answers around a render (see [`RendererProfile`]).
 pub(crate) const PROFILE: RendererProfile = RendererProfile {
@@ -95,8 +105,10 @@ pub(crate) const PROFILE: RendererProfile = RendererProfile {
     thinking_toggle: ThinkingToggle::DefaultOn,
     thinking_key_name: Some(ThinkingKeyName::Thinking),
     native_effort_values: NATIVE_EFFORT_VALUES,
-    // Switches off on the protocol's `none` / `minimal`: no words of its own.
-    native_effort_off_values: &[],
+    // `none` is chat mode; every level, `minimal` included, keeps thinking
+    // on, as DeepSeek's API reads them. Declaring the off word keeps the
+    // gateway's parser arming on that rule.
+    native_effort_off_values: &["none"],
     // `<｜Assistant｜><think>` ends the prompt when thinking is on.
     think_in_prefill: true,
     // The shim honours the engine's `enable_thinking` alias, renders a
@@ -119,18 +131,18 @@ const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 /// (`encoding/encoding.py`, its `REASONING_EFFORT_MAPPINGS`) moved them once.
 ///
 /// The first published encoder mapped low/high/xhigh/max to 25/50/75/100.
-/// The refresh that followed maps low/high/max to 50/75/100 and has no
-/// `xhigh`; the chat template the checkpoint ships since carries the same
-/// numbers and a `medium` of its own at 62. A checkpoint directory without
-/// its encoder (a tokenizer directory streamed from a worker carries none)
-/// gets the rescaled table, the one the checkpoint carries today.
+/// The refresh that followed, the one DeepSeek's API serves, maps
+/// low/high/max to 50/75/100 and has no `xhigh`. Under either table `xhigh`
+/// is read as DeepSeek's API reads it, `high`, so a request renders the same
+/// budget whether or not a DeepSeek profile aliased it first. A checkpoint
+/// directory without its encoder (a tokenizer directory streamed from a
+/// worker carries none) gets the rescaled table, the one the checkpoint
+/// carries today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EffortTable {
-    /// low 25, high 50, xhigh 75, max 100; `medium`, which this encoder
-    /// has no budget for, renders `high`'s.
+    /// low 25, high 50, max 100.
     Original,
-    /// low 50, medium 62, high 75, max 100 (the chat template's numbers);
-    /// `xhigh` renders `high`'s budget.
+    /// low 50, high 75, max 100.
     #[default]
     Rescaled,
 }
@@ -142,11 +154,15 @@ impl EffortTable {
             (_, ReasoningEffort::Budget(budget)) => budget,
             (_, ReasoningEffort::Max) => 100,
             (Self::Original, ReasoningEffort::Low) => 25,
-            (Self::Original, ReasoningEffort::Medium | ReasoningEffort::High) => 50,
-            (Self::Original, ReasoningEffort::XHigh) => 75,
+            (
+                Self::Original,
+                ReasoningEffort::High | ReasoningEffort::Medium | ReasoningEffort::XHigh,
+            ) => 50,
             (Self::Rescaled, ReasoningEffort::Low) => 50,
-            (Self::Rescaled, ReasoningEffort::Medium) => 62,
-            (Self::Rescaled, ReasoningEffort::High | ReasoningEffort::XHigh) => 75,
+            (
+                Self::Rescaled,
+                ReasoningEffort::High | ReasoningEffort::Medium | ReasoningEffort::XHigh,
+            ) => 75,
         }
     }
 
@@ -184,23 +200,26 @@ impl EffortTable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReasoningEffort {
     Low,
-    Medium,
     High,
-    XHigh,
     Max,
-    /// A raw budget, as accepted by the API in `1..=100`.
+    /// A raw budget, as the encoder accepts it in `1..=100`.
     Budget(u8),
+    /// `medium`, which DeepSeek's API reads as `high`: it renders `High`'s
+    /// budget. Kept so code built against earlier releases still builds;
+    /// the parser reads the name as [`Self::High`].
+    Medium,
+    /// `xhigh`, read as `high` as DeepSeek's API reads it (see [`Self::Medium`]).
+    XHigh,
 }
 
 impl ReasoningEffort {
-    /// Parse one of [`NATIVE_EFFORT_VALUES`].
+    /// Parse one of [`NATIVE_EFFORT_VALUES`]: the encoder's own names, and
+    /// the API's compatibility names read as the API reads them.
     fn from_native(value: &str) -> Option<Self> {
         match value {
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "xhigh" => Some(Self::XHigh),
-            "max" => Some(Self::Max),
+            "minimal" | "low" => Some(Self::Low),
+            "medium" | "high" | "xhigh" => Some(Self::High),
+            "max" | "ultra" => Some(Self::Max),
             _ => None,
         }
     }
@@ -208,12 +227,11 @@ impl ReasoningEffort {
 
 /// Parse the request's `reasoning_effort` field.
 ///
-/// `None` = not present. Strings low/medium/high/xhigh/max, integers 1..=100. The
-/// thinking switch (`"none"`/`"minimal"`, see
-/// `openai_protocol::chat::thinking_from_reasoning_effort`) is handled by the
-/// caller — those mean "thinking off", not an effort level — so they land here
-/// only by mistake. Anything else — floats, booleans, unknown names,
-/// out-of-range integers — is [`DsEncodingError::InvalidReasoningEffort`].
+/// `None` = not present. The names of [`NATIVE_EFFORT_VALUES`], integers
+/// 1..=100. The thinking switch `"none"` is handled by the caller (it means
+/// non-thinking mode, not a level), so it lands here only by mistake.
+/// Anything else (floats, booleans, unknown names, out-of-range integers) is
+/// [`DsEncodingError::InvalidReasoningEffort`].
 pub fn parse_reasoning_effort(value: &Value) -> Result<Option<ReasoningEffort>, DsEncodingError> {
     match value {
         Value::Null => Ok(None),
@@ -252,7 +270,7 @@ fn render_reasoning_effort(
 // ---------------------------------------------------------------------------
 /// Mirrors V4.1's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name and spaced tags.
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
 }
 
@@ -265,6 +283,54 @@ fn render_tools(tools: &[Value]) -> String {
 // The image payloads themselves are not collected here — SMG's multimodal path
 // carries them separately, the prompt only needs the marker.
 
+/// Validates `messages` against image-placeholder rules and reports whether
+/// [`process_image_messages`] needs to mutate any message.
+fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingError> {
+    for msg in messages {
+        validate_no_image_sp_tokens(msg)?;
+        let content_is_text = matches!(msg.get("content"), Some(Value::String(_)));
+        if matches!(msg.get("content"), Some(Value::Array(_))) {
+            return Ok(true);
+        }
+        if let Some(blocks) = msg.get("content_blocks").and_then(Value::as_array) {
+            if (!content_is_text && !blocks.is_empty())
+                || content_blocks_need_rewrite(text(msg, "role"), blocks)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Validates `blocks` in place and returns whether [`process_content_blocks`] would rewrite any.
+fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsEncodingError> {
+    let mut rewrite = false;
+    for block in blocks {
+        match text(block, "type") {
+            "image" | "image_url" if image_has_source(block) => rewrite = true,
+            "image" | "image_url" => {
+                return Err(DsEncodingError::InvalidMessage {
+                    role: role.to_string(),
+                    msg: "Image block does not contain a valid source".to_string(),
+                });
+            }
+            "tool_result" => {
+                if let Some(Value::Array(items)) = block.get("content") {
+                    if content_blocks_need_rewrite(role, items)? {
+                        rewrite = true;
+                    }
+                }
+            }
+            "text" if text(block, "text").contains(IMAGE_PLACEHOLDER) => {
+                return Err(DsEncodingError::PlaceholderInText);
+            }
+            _ => {}
+        }
+    }
+    Ok(rewrite)
+}
+
 /// Mirrors the engine's `_normalize_messages` flattening plus the HF
 /// `_validate_no_image_sp_tokens` check (see the header comment above): list
 /// content collapses to the text V4.1 encodes, and no text may carry the image
@@ -272,23 +338,21 @@ fn render_tools(tools: &[Value]) -> String {
 /// image pass, and when they are its only content (no string content), their
 /// text blocks joined by a blank line become its content, as the reference
 /// fills it for every role.
-fn process_image_messages(messages: &[Value]) -> Result<Vec<Value>, DsEncodingError> {
-    let mut processed: Vec<Value> = Vec::with_capacity(messages.len());
-    for msg in messages {
-        let mut msg = msg.clone();
-        validate_no_image_sp_tokens(&msg)?;
+fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEncodingError> {
+    for msg in &mut messages {
+        validate_no_image_sp_tokens(msg)?;
         let content_is_text = matches!(msg.get("content"), Some(Value::String(_)));
-        let flattened = match msg.get("content") {
-            Some(Value::Array(parts)) => Some(flatten_content_parts(parts)?),
+        let flattened = match msg.get_mut("content") {
+            Some(Value::Array(parts)) => Some(flatten_content_parts_owned(parts)?),
             _ => None,
         };
         let blocks = match msg.get("content_blocks") {
-            Some(Value::Array(blocks)) => Some(process_content_blocks(text(&msg, "role"), blocks)?),
+            Some(Value::Array(blocks)) => Some(process_content_blocks(text(msg, "role"), blocks)?),
             _ => None,
         };
         if let Some(obj) = msg.as_object_mut() {
             if let Some(text) = flattened {
-                obj.insert("content".to_string(), Value::String(text));
+                obj.insert("content".to_string(), text);
             }
             if let Some(blocks) = blocks {
                 if !content_is_text && !blocks.is_empty() {
@@ -297,9 +361,30 @@ fn process_image_messages(messages: &[Value]) -> Result<Vec<Value>, DsEncodingEr
                 obj.insert("content_blocks".to_string(), Value::Array(blocks));
             }
         }
-        processed.push(msg);
     }
-    Ok(processed)
+    Ok(messages)
+}
+
+/// Flattens owned content parts, moving a sole text part out without copying its string.
+fn flatten_content_parts_owned(parts: &mut [Value]) -> Result<Value, DsEncodingError> {
+    if parts.is_empty() {
+        return Ok(Value::String(String::new()));
+    }
+    if parts.len() == 1
+        && matches!(
+            text(&parts[0], "type"),
+            "text" | "input_text" | "output_text"
+        )
+    {
+        if text(&parts[0], "text").contains(IMAGE_PLACEHOLDER) {
+            return Err(DsEncodingError::PlaceholderInText);
+        }
+        return Ok(match parts[0].get_mut("text") {
+            Some(v @ Value::String(_)) => v.take(),
+            _ => Value::String(String::new()),
+        });
+    }
+    Ok(Value::String(flatten_content_parts(parts)?))
 }
 
 /// The text of processed content blocks as the reference writes it into a
@@ -319,7 +404,7 @@ fn blocks_text(blocks: &[Value]) -> String {
 /// becomes a text block holding the placeholder and one without is refused,
 /// a tool result's list content is walked the same way, and a text block may
 /// not carry the placeholder; any other block stays as it is, for
-/// `render_content_block` to mark.
+/// `push_content_block` to mark.
 fn process_content_blocks(role: &str, blocks: &[Value]) -> Result<Vec<Value>, DsEncodingError> {
     blocks
         .iter()
@@ -411,34 +496,67 @@ fn flatten_content_parts(parts: &[Value]) -> Result<String, DsEncodingError> {
 /// mid-conversation system message counts as a user turn here. Returns
 /// `None` where Python returns -1.
 fn find_last_turn_index(messages: &[Value]) -> Option<usize> {
-    for index in (0..messages.len()).rev() {
-        let role = messages[index].get("role").and_then(|v| v.as_str());
+    (0..messages.len()).rev().find(|&index| {
+        let message = &messages[index];
+        let role = message.get("role").and_then(|v| v.as_str());
         let counts = matches!(role, Some("user") | Some("developer"))
             || (role == Some("system") && index > 0);
-        if counts {
-            return Some(index);
-        }
-    }
-    None
+        counts && !holds_tool_results_alone(message)
+    })
+}
+
+/// Whether a processed message holds an image: its content, or one of its
+/// content blocks, carries the image token the image pass wrote for it. The
+/// thinking drop keeps such a message (a developer turn before the last user
+/// turn), since the gateway plans every image a request carries: dropped,
+/// the image would leave the prompt one anchor short of the plan.
+fn holds_image(message: &Value) -> bool {
+    text(message, "content").contains(IMAGE)
+        || message
+            .get("content_blocks")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| text(block, "text").contains(IMAGE))
+            })
+}
+
+fn holds_tool_results_alone(message: &Value) -> bool {
+    message
+        .get("content_blocks")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            !blocks.is_empty()
+                && !blocks
+                    .iter()
+                    .any(|block| matches!(text(block, "type"), "text" | "image" | "image_url"))
+        })
 }
 
 /// Mirrors the reference's `render_message`: one turn's text, by role in the
 /// reference's order, then the transition to the next turn.
-fn render_message(
+#[expect(clippy::too_many_arguments)]
+fn render_message<'m>(
+    prompt: &mut String,
     index: usize,
-    messages: &[Value],
+    messages: &'m [Value],
+    carried_tools: Option<&Option<Vec<&'m Value>>>,
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
+    last_user_idx: Option<usize>,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
-) -> Result<String, DsEncodingError> {
-    let turn = Turn::read(index, messages)?;
-    let last_user_idx = find_last_turn_index(messages);
-    let mut prompt = render_prefix(&turn, thinking_mode, reasoning_effort, effort_table);
+) -> Result<(), DsEncodingError> {
+    let mut turn = Turn::read(index, messages)?;
+    if let Some(tools) = carried_tools {
+        turn.tools.clone_from(tools);
+    }
+    push_prefix(prompt, &turn, thinking_mode, reasoning_effort, effort_table);
     match turn.role {
-        "system" => render_system(&turn, &mut prompt),
-        "developer" => render_developer(&turn, &mut prompt)?,
-        "user" => render_user(&turn, &mut prompt),
+        "system" => render_system(&turn, prompt),
+        "developer" => render_developer(&turn, prompt)?,
+        "user" => render_user(&turn, prompt),
         "latest_reminder" => {
             prompt.push_str(LATEST_REMINDER);
             prompt.push_str(turn.content);
@@ -450,7 +568,7 @@ fn render_message(
             thinking_mode,
             drop_thinking,
             last_user_idx,
-            &mut prompt,
+            prompt,
         ),
         other => return Err(DsEncodingError::UnknownRole(other.to_string())),
     }
@@ -460,28 +578,26 @@ fn render_message(
         thinking_mode,
         drop_thinking,
         last_user_idx,
-        &mut prompt,
-    )?;
-    Ok(prompt)
+        prompt,
+    )
 }
 
-/// The system token when the conversation opens with a reasoning-effort
-/// prompt or a system message, then the reasoning-effort prompt (index 0,
-/// thinking mode only).
-fn render_prefix(
+/// Writes the system token when the conversation opens with a
+/// reasoning-effort prompt or a system message, then the reasoning-effort
+/// prompt (index 0, thinking mode only).
+fn push_prefix(
+    prompt: &mut String,
     turn: &Turn<'_>,
     thinking_mode: ThinkingMode,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
-) -> String {
+) {
     let reasoning_effort_prompt =
         render_reasoning_effort(turn.index, thinking_mode, reasoning_effort, effort_table);
-    let mut prompt = String::new();
     if turn.index == 0 && (!reasoning_effort_prompt.is_empty() || turn.role == "system") {
         prompt.push_str(SYSTEM);
     }
     prompt.push_str(&reasoning_effort_prompt);
-    prompt
 }
 
 /// A system turn: a mid-conversation one carries its own system token; the
@@ -518,23 +634,32 @@ fn render_user(turn: &Turn<'_>, prompt: &mut String) {
         .filter(|blocks| !blocks.is_empty());
     match blocks {
         Some(blocks) => {
-            let parts: Vec<String> = blocks.iter().map(render_content_block).collect();
-            prompt.push_str(&parts.join("\n\n"));
+            for (index, block) in blocks.iter().enumerate() {
+                if index > 0 {
+                    prompt.push_str("\n\n");
+                }
+                push_content_block(prompt, block);
+            }
         }
         None => prompt.push_str(turn.content),
     }
 }
 
-/// One content block: its text, a tool result in its tags, or an
-/// `[Unsupported ...]` marker, as the reference renders them.
-fn render_content_block(block: &Value) -> String {
+/// Appends one content block to `prompt`: its text, a tool result in its
+/// tags, or an `[Unsupported ...]` marker, as the reference renders them.
+fn push_content_block(prompt: &mut String, block: &Value) {
     match text(block, "type") {
-        "text" => text(block, "text").to_string(),
-        "tool_result" => format!(
-            "<tool_result>{}</tool_result>",
-            tool_result_text(block.get("content"))
-        ),
-        other => format!("[Unsupported {other}]"),
+        "text" => prompt.push_str(text(block, "text")),
+        "tool_result" => {
+            prompt.push_str("<tool_result>");
+            prompt.push_str(&tool_result_text(block.get("content")));
+            prompt.push_str("</tool_result>");
+        }
+        other => {
+            prompt.push_str("[Unsupported ");
+            prompt.push_str(other);
+            prompt.push(']');
+        }
     }
 }
 
@@ -585,30 +710,29 @@ fn render_assistant(
     }
     prompt.push_str(&mark_grounding_tokens(turn.content));
     if let Some(tool_calls) = &turn.tool_calls {
-        prompt.push_str(&tool_calls_block(tool_calls));
+        push_tool_calls_block(prompt, tool_calls);
     }
     if !turn.wo_eos() {
         prompt.push_str(EOS);
     }
 }
 
-/// The tool calls block after a blank line: each call's invoke tags around
-/// its DSML arguments, inside the dialect's block tags.
-fn tool_calls_block(tool_calls: &[Value]) -> String {
-    let calls: Vec<String> = tool_calls
-        .iter()
-        .map(|tool_call| {
-            let name = text(tool_call, "name");
-            let arguments = tool_call.get("arguments").unwrap_or(&Value::Null);
-            let args = encode_arguments_to_dsml(arguments, &DSML_TAGS);
-            format!(
-                "<{DSML}{invoke} name=\"{name}\">\n{args}\n</{DSML}{invoke}>",
-                invoke = DSML_TAGS.invoke,
-            )
-        })
-        .collect();
-    let joined = calls.join("\n");
-    format!("\n\n<{DSML}{TOOL_CALLS_BLOCK_NAME}>\n{joined}\n</{DSML}{TOOL_CALLS_BLOCK_NAME}>")
+/// The tool calls block after a blank line, written onto the end of
+/// `prompt`: each call's invoke tags around its DSML arguments, inside the
+/// dialect's block tags.
+fn push_tool_calls_block(prompt: &mut String, tool_calls: &[Value]) {
+    prompt.extend(["\n\n<", DSML, TOOL_CALLS_BLOCK_NAME, ">\n"]);
+    for (index, tool_call) in tool_calls.iter().enumerate() {
+        if index > 0 {
+            prompt.push('\n');
+        }
+        let name = text(tool_call, "name");
+        let arguments = tool_call.get("arguments").unwrap_or(&Value::Null);
+        prompt.extend(["<", DSML, DSML_TAGS.invoke, " name=\"", name, "\">\n"]);
+        push_arguments_dsml(prompt, arguments, &DSML_TAGS);
+        prompt.extend(["\n</", DSML, DSML_TAGS.invoke, ">"]);
+    }
+    prompt.extend(["\n</", DSML, TOOL_CALLS_BLOCK_NAME, ">"]);
 }
 
 /// What follows the turn: nothing when a next message exists and is not an
@@ -698,7 +822,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages, thinking_mode, params)
+    render_messages(Cow::Borrowed(messages), None, None, thinking_mode, params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -708,47 +832,139 @@ pub fn encode_messages(
 /// lose any mark a client wrote into them first.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
-    reason = "the same signature as `encode_messages`"
+    reason = "borrows `params` as `encode_messages` does"
 )]
 pub(crate) fn render_messages(
-    messages: &[Value],
+    mut messages: Cow<'_, [Value]>,
+    request_tools: Option<&[Value]>,
+    request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
-) -> Result<String, DsEncodingError> {
+) -> Result<PromptScratchHold, DsEncodingError> {
+    // The request's tools ride on the first system message, or on an empty
+    // system message put ahead of the conversation when none stands (the
+    // engine's rule); they are read where they lie, never copied into it.
+    // The carrier keeps its rank among the system turns: no step below drops
+    // or moves a system turn while tools are defined, and a turn that reads
+    // as a system turn only once its marks (in a key or a value) are stripped
+    // stands ahead of it. The request's response format goes on the same
+    // message, as the message's own `response_format`, which the turn writes
+    // after the tools (DeepSeek's API writes it there); without tools it goes
+    // on a system message at the very start, an empty one put first when the
+    // conversation does not open with one (DeepSeek's API's rule). System
+    // turns survive the thinking drop, so it stays with them.
+    let request_tools = request_tools.filter(|tools| !tools.is_empty());
+    let request_response_format = request_response_format.filter(truthy);
+    let mut carrier_rank = 0;
+    let carrier_index = if request_tools.is_some() {
+        Some(
+            match messages.iter().position(|m| text(m, "role") == "system") {
+                Some(index) => {
+                    carrier_rank = marks::without_marks(&messages[..index])
+                        .iter()
+                        .filter(|m| text(m, "role") == "system")
+                        .count();
+                    index
+                }
+                None => {
+                    messages
+                        .to_mut()
+                        .insert(0, json!({ "role": "system", "content": "" }));
+                    0
+                }
+            },
+        )
+    } else if request_response_format.is_some() {
+        if messages.first().is_none_or(|m| text(m, "role") != "system") {
+            messages
+                .to_mut()
+                .insert(0, json!({ "role": "system", "content": "" }));
+        }
+        Some(0)
+    } else {
+        None
+    };
+    if let (Some(format), Some(index)) = (request_response_format, carrier_index) {
+        if let Some(carrier) = messages.to_mut()[index].as_object_mut() {
+            carrier.insert("response_format".into(), format);
+        }
+    }
+    let request_tools = request_tools.map(marks::without_marks);
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
     // encoding's own rules apply: dropped before the last user-like turn with
-    // the thinking, a user turn otherwise.
-    let messages = marks::without_marks(messages);
-    let normalized = process_image_messages(&messages)?;
-    let merged = merge_tool_messages(&normalized, IncomingBlocks::Kept);
-    let mut full_messages = sort_tool_results_by_call_order(merged);
-    let mut prompt = if params.add_default_bos_token {
-        BOS.to_string()
-    } else {
-        String::new()
+    // the thinking (unless it holds an image, see `holds_image`), a user turn
+    // otherwise.
+    let mut full_messages: Cow<'_, [Value]> = match messages {
+        Cow::Owned(owned) => Cow::Owned(marks::into_without_marks(owned)),
+        Cow::Borrowed(slice) => marks::without_marks(slice),
     };
+    if image_messages_need_rewrite(&full_messages)? {
+        full_messages = Cow::Owned(process_image_messages(full_messages.into_owned())?);
+    }
+    if merge_tool_messages_would_change(&full_messages, IncomingBlocks::Kept) {
+        full_messages = Cow::Owned(merge_tool_messages(
+            full_messages.into_owned(),
+            IncomingBlocks::Kept,
+        ));
+    }
+    if tool_results_need_sorting(&full_messages) {
+        full_messages = Cow::Owned(sort_tool_results_by_call_order(full_messages.into_owned()));
+    }
     // Thinking is never dropped from a conversation that defines tools.
     let mut effective_drop_thinking = params.drop_thinking;
-    if full_messages.iter().any(has_tools) {
+    if request_tools.is_some() || full_messages.iter().any(has_tools) {
         effective_drop_thinking = false;
     }
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
         let last_user_idx = find_last_turn_index(&full_messages);
-        full_messages = drop_thinking_messages(&full_messages, last_user_idx);
+        if drop_thinking_would_change_keeping(
+            &full_messages,
+            last_user_idx,
+            KEPT_ROLES,
+            holds_image,
+        ) {
+            full_messages = Cow::Owned(drop_thinking_messages_keeping(
+                full_messages.into_owned(),
+                last_user_idx,
+                KEPT_ROLES,
+                holds_image,
+            ));
+        }
     }
+    let mut scratch = PromptScratchHold::take();
+    let prompt = scratch.buf();
+    if params.add_default_bos_token {
+        prompt.push_str(BOS);
+    }
+    let carrier = request_tools.as_ref().and_then(|_| {
+        full_messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| text(m, "role") == "system")
+            .nth(carrier_rank)
+            .map(|(index, _)| index)
+    });
+    let carried_tools: Option<Vec<&Value>> = request_tools
+        .as_deref()
+        .map(tools_from_openai_format)
+        .filter(|tools| !tools.is_empty());
+    let last_user_idx = find_last_turn_index(&full_messages);
     for idx in 0..full_messages.len() {
-        prompt.push_str(&render_message(
+        render_message(
+            prompt,
             idx,
             &full_messages,
+            (carrier == Some(idx)).then_some(&carried_tools),
             thinking_mode,
             effective_drop_thinking,
+            last_user_idx,
             params.reasoning_effort,
             params.effort_table,
-        )?);
+        )?;
     }
-    Ok(prompt)
+    Ok(scratch)
 }
 
 // ---------------------------------------------------------------------------
@@ -773,6 +989,35 @@ mod tests {
         }
     }
 
+    /// With thinking on and no tools, a developer turn before the last user
+    /// turn is dropped with the thinking, unless it holds an image: the
+    /// gateway plans every image a request carries, so the turn stays and its
+    /// image keeps its one anchor in the prompt.
+    #[test]
+    fn the_thinking_drop_keeps_a_turn_that_holds_an_image() {
+        let render = |developer: Value| {
+            let messages = [
+                json!({ "role": "developer", "content": developer }),
+                user("q"),
+            ];
+            encode_messages(&messages, ThinkingMode::Thinking, &params(None)).unwrap()
+        };
+
+        let text_only = render(json!("Be brief."));
+        assert!(!text_only.contains("Be brief."), "{text_only}");
+
+        let with_image = render(json!([
+            { "type": "text", "text": "Describe it." },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+        ]));
+        assert_eq!(
+            with_image.matches(IMAGE_PLACEHOLDER).count(),
+            1,
+            "{with_image}"
+        );
+        assert!(with_image.contains("Describe it."), "{with_image}");
+    }
+
     #[test]
     fn chat_mode_no_system_has_no_system_token() {
         let out = encode_messages(&[user("q")], ThinkingMode::Chat, &params(None)).unwrap();
@@ -785,7 +1030,7 @@ mod tests {
     #[test]
     fn thinking_mode_prefixes_effort_line_with_the_tables_default() {
         // No effort given: `high` of the table, 75 under the rescaled one
-        // (what the checkpoint's template writes) and 50 under the original.
+        // (DeepSeek's API's default level) and 50 under the original.
         let out = encode_messages(&[user("q")], ThinkingMode::Thinking, &params(None)).unwrap();
         assert_eq!(out, "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜><think>");
         let original = EncodeParams {
@@ -799,18 +1044,14 @@ mod tests {
     #[test]
     fn effort_tiers_follow_the_checkpoints_table() {
         // The first published encoder's table and the rescaled one the
-        // checkpoint carries since (its chat template agrees, and adds
-        // `medium` at 62; the first encoder has no `medium`, so it renders
-        // `high`'s budget there); an integer budget renders as given under
+        // checkpoint carries since; an integer budget renders as given under
         // both.
         for (table, tiers) in [
             (
                 EffortTable::Original,
                 [
                     (ReasoningEffort::Low, 25),
-                    (ReasoningEffort::Medium, 50),
                     (ReasoningEffort::High, 50),
-                    (ReasoningEffort::XHigh, 75),
                     (ReasoningEffort::Max, 100),
                     (ReasoningEffort::Budget(42), 42),
                 ],
@@ -819,9 +1060,7 @@ mod tests {
                 EffortTable::Rescaled,
                 [
                     (ReasoningEffort::Low, 50),
-                    (ReasoningEffort::Medium, 62),
                     (ReasoningEffort::High, 75),
-                    (ReasoningEffort::XHigh, 75),
                     (ReasoningEffort::Max, 100),
                     (ReasoningEffort::Budget(42), 42),
                 ],
@@ -876,12 +1115,29 @@ mod tests {
         assert_eq!(EffortTable::default(), EffortTable::Rescaled);
     }
 
+    /// `Medium` and `XHigh`, kept for code built against earlier releases,
+    /// render `High`'s budget under either table, as DeepSeek's API reads
+    /// `medium` and `xhigh`.
     #[test]
-    fn parse_effort_rejects_minimal_none_floats_and_out_of_range() {
+    fn the_kept_medium_and_xhigh_variants_render_highs_budget() {
+        for table in [EffortTable::Original, EffortTable::Rescaled] {
+            for kept in [ReasoningEffort::Medium, ReasoningEffort::XHigh] {
+                assert_eq!(
+                    table.budget(kept),
+                    table.budget(ReasoningEffort::High),
+                    "{table:?} {kept:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_effort_reads_the_apis_names_and_rejects_none_floats_and_out_of_range() {
         for bad in [
-            json!("minimal"),
             json!("none"),
             json!("turbo"),
+            json!("High"),
+            json!("42"),
             json!(0),
             json!(101),
             json!(1.5),
@@ -892,12 +1148,17 @@ mod tests {
         }
         assert_eq!(
             parse_reasoning_effort(&json!("xhigh")).unwrap(),
-            Some(ReasoningEffort::XHigh)
+            Some(ReasoningEffort::High)
         );
-        // The chat template's own level.
+        // The names DeepSeek's API accepts for compatibility read as it
+        // reads them: `minimal` as `low`, `medium` as `high`.
+        assert_eq!(
+            parse_reasoning_effort(&json!("minimal")).unwrap(),
+            Some(ReasoningEffort::Low)
+        );
         assert_eq!(
             parse_reasoning_effort(&json!("medium")).unwrap(),
-            Some(ReasoningEffort::Medium)
+            Some(ReasoningEffort::High)
         );
         assert_eq!(
             parse_reasoning_effort(&json!(7)).unwrap(),
@@ -988,6 +1249,43 @@ mod tests {
         assert!(kept.contains(
             "<｜User｜>q1<｜Assistant｜><think>r1</think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>"
         ));
+    }
+
+    #[test]
+    fn a_turn_in_progress_keeps_its_reasoning_across_tool_results() {
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"},
+        });
+        let tool_round = vec![
+            user("q1"),
+            json!({"role": "assistant", "reasoning_content": "r1", "content": "a1"}),
+            user("q2"),
+            json!({"role": "assistant", "reasoning_content": "r2", "tool_calls": [call]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "value"}),
+        ];
+        let out = encode_messages(&tool_round, ThinkingMode::Thinking, &params(None)).unwrap();
+        assert!(out.contains("<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜>"));
+        assert!(!out.contains("r1"), "{out}");
+        assert!(
+            out.contains("<｜User｜>q2<｜Assistant｜><think>r2</think>"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("<｜User｜><tool_result>value</tool_result><｜Assistant｜><think>"),
+            "{out}"
+        );
+
+        let mut next_turn = tool_round;
+        next_turn.push(user("q3"));
+        let out = encode_messages(&next_turn, ThinkingMode::Thinking, &params(None)).unwrap();
+        assert!(!out.contains("r2"), "{out}");
+        assert!(out.contains("<｜User｜>q2<｜Assistant｜></think>"), "{out}");
+        assert!(
+            out.ends_with("<tool_result>value</tool_result>\n\nq3<｜Assistant｜><think>"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1173,11 +1471,15 @@ mod tests {
     #[test]
     fn bare_tool_role_reaching_render_message_errors() {
         let msgs = [json!({"role": "tool", "content": "x"})];
+        let mut prompt = String::new();
         let err = render_message(
+            &mut prompt,
             0,
             &msgs,
+            None,
             ThinkingMode::Chat,
             true,
+            find_last_turn_index(&msgs),
             None,
             EffortTable::Rescaled,
         )
@@ -1203,7 +1505,7 @@ mod tests {
 
         let doc: Value = serde_json::from_str(FIXTURES).unwrap();
         let cases = doc["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 32, "fixture case count");
+        assert_eq!(cases.len(), 33, "fixture case count");
         let recorded_low = |tiers: &Value| tiers["low"].as_u64().unwrap();
         let table_of = |tiers: &Value| match recorded_low(tiers) {
             25 => EffortTable::Original,
@@ -1238,11 +1540,10 @@ mod tests {
                 messages = rewritten;
             }
 
-            // Rule D4, as the generator and the shim's
-            // `inject_tools_into_first_system_message` apply it: the request's
-            // tools land on the first system message wherever it sits; without
-            // one, an empty system message is inserted up front and carries
-            // them.
+            // Rule D4, as the generator and `render_messages` apply it: the
+            // request's tools land on the first system message wherever it
+            // sits; without one, an empty system message is inserted up front
+            // and carries them.
             if let Some(tools) = case.get("tools").filter(|t| !t.is_null()) {
                 let system_index = messages.iter().position(|m| m["role"] == json!("system"));
                 let index = system_index.unwrap_or_else(|| {
@@ -1455,6 +1756,332 @@ mod tests {
                     if msg == "Image block does not contain a valid source"
             ),
             "{err}"
+        );
+    }
+
+    /// The image step edits the conversation it consumes in place: a message
+    /// with nothing to flatten keeps the very text it came with.
+    #[test]
+    fn the_image_step_keeps_a_plain_message_as_it_came() {
+        let conversation = vec![json!({ "role": "user", "content": "plain text" })];
+        let text = conversation[0]["content"].as_str().map(str::as_ptr);
+        let processed = process_image_messages(conversation).expect("no image token in the text");
+        assert_eq!(processed[0]["content"].as_str().map(str::as_ptr), text);
+    }
+
+    /// A tool message's image sits in its tool result, and the placeholder
+    /// spelled in a tool message's text is refused, as the 1214 encoder does.
+    #[test]
+    fn a_tool_messages_image_and_spelled_placeholder_are_written_as_1214_writes_them() {
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "f", "arguments": "{}"},
+        });
+        let answered = |content: Value| {
+            vec![
+                user("q"),
+                json!({"role": "assistant", "content": "", "tool_calls": [call.clone()]}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": content}),
+            ]
+        };
+        let image = answered(json!([
+            { "type": "text", "text": "seen" },
+            { "type": "image_url", "image_url": { "url": "http://x/1" } },
+        ]));
+        let out = encode_messages(&image, ThinkingMode::Chat, &params(None)).unwrap();
+        assert!(
+            out.ends_with(
+                "<｜User｜><tool_result>seen\n\n<｜deepseek_image｜></tool_result><｜Assistant｜></think>"
+            ),
+            "{out}"
+        );
+        for content in [
+            json!("a <｜deepseek_image｜> b"),
+            json!([{ "type": "text", "text": "x<｜deepseek_image｜>" }]),
+        ] {
+            let err =
+                encode_messages(&answered(content), ThinkingMode::Chat, &params(None)).unwrap_err();
+            assert!(matches!(err, DsEncodingError::PlaceholderInText), "{err}");
+        }
+    }
+
+    fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
+        render_messages(
+            Cow::Owned(messages),
+            tools,
+            None,
+            ThinkingMode::Chat,
+            &params(None),
+        )
+        .unwrap()
+        .to_owned()
+    }
+
+    fn weather_tools() -> Vec<Value> {
+        vec![json!({ "type": "function", "function": {
+            "name": "lookup_weather",
+            "description": "The weather of a city.",
+            "parameters": { "type": "object", "properties": { "city": { "type": "string" } } },
+        } })]
+    }
+
+    #[test]
+    fn request_tools_render_where_a_copy_would_lay_them() {
+        let tools = weather_tools();
+        let system = json!({ "role": "system", "content": "S" });
+        for (case, messages) in [
+            ("first", vec![system.clone(), user("q")]),
+            ("middle", vec![user("q"), system.clone(), user("r")]),
+            ("absent", vec![user("q")]),
+            (
+                "behind turns that read system once their marks go",
+                vec![
+                    json!({ "role": "sys\u{FDD0}tem", "content": "A" }),
+                    json!({ "ro\u{FDD0}le": "system", "content": "B" }),
+                    system.clone(),
+                    user("q"),
+                ],
+            ),
+        ] {
+            let mut laid = messages.clone();
+            let index = laid
+                .iter()
+                .position(|m| m["role"] == "system")
+                .unwrap_or_else(|| {
+                    laid.insert(0, json!({ "role": "system", "content": "" }));
+                    0
+                });
+            laid[index]["tools"] = Value::Array(tools.clone());
+            assert_eq!(
+                render(messages, Some(&tools)),
+                render(laid, None),
+                "case {case}"
+            );
+        }
+    }
+
+    /// Runs the post-merge V4.1 pipeline on `messages` without calling `merge_tool_messages`.
+    fn render_after_merge(
+        messages: &[Value],
+        thinking_mode: ThinkingMode,
+        params: EncodeParams,
+    ) -> Result<String, DsEncodingError> {
+        let mut full: Cow<'_, [Value]> = Cow::Borrowed(messages);
+        if tool_results_need_sorting(&full) {
+            full = Cow::Owned(sort_tool_results_by_call_order(full.into_owned()));
+        }
+        let effective_drop = params.drop_thinking && !full.iter().any(has_tools);
+        if thinking_mode == ThinkingMode::Thinking && effective_drop {
+            let last = find_last_turn_index(&full);
+            if drop_thinking_would_change_keeping(&full, last, KEPT_ROLES, holds_image) {
+                full = Cow::Owned(drop_thinking_messages_keeping(
+                    full.into_owned(),
+                    last,
+                    KEPT_ROLES,
+                    holds_image,
+                ));
+            }
+        }
+        let mut prompt = String::new();
+        if params.add_default_bos_token {
+            prompt.push_str(BOS);
+        }
+        let last = find_last_turn_index(&full);
+        for idx in 0..full.len() {
+            render_message(
+                &mut prompt,
+                idx,
+                &full,
+                None,
+                thinking_mode,
+                effective_drop,
+                last,
+                params.reasoning_effort,
+                params.effort_table,
+            )?;
+        }
+        Ok(prompt)
+    }
+
+    /// Over 500 generated V4.1 conversations, whenever `merge_tool_messages_would_change` returns
+    /// false the unmerged prompt equals the prompt rendered from `merge_tool_messages(..., Kept)`.
+    #[test]
+    fn merge_fast_road_matches_merged_prompt_across_generated_conversations() {
+        let mut rng = 0x5EED_D541_9988_7766u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let roles = [
+            "system",
+            "developer",
+            "user",
+            "assistant",
+            "tool",
+            "latest_reminder",
+        ];
+        let mut fast_ok_user_chat = 0usize;
+        let mut fast_ok_user_thinking = 0usize;
+        let mut fast_dev_before_last_user = 0usize;
+        let mut fast_mid_system = 0usize;
+        let mut slow_count = 0usize;
+        let mut slow_tool_count = 0usize;
+        for case in 0..500usize {
+            let len = 1 + (next() as usize % 6);
+            let mut msgs = Vec::with_capacity(len);
+            let clean_shape = case % 2 == 0;
+            for t in 0..len {
+                let role = if clean_shape {
+                    match t {
+                        0 if case % 4 == 0 => "system",
+                        _ if t % 2 == 0 => "user",
+                        _ => "assistant",
+                    }
+                } else {
+                    roles[next() as usize % roles.len()]
+                };
+                let mut m = serde_json::Map::new();
+                m.insert("role".into(), json!(role));
+                match next() % 8 {
+                    0 => {
+                        m.insert("content".into(), json!(format!("msg-{case}-{t}")));
+                    }
+                    1 => {
+                        m.insert("content".into(), json!(""));
+                    }
+                    2 => {
+                        m.insert("content".into(), Value::Null);
+                    }
+                    3 => {
+                        m.insert("content".into(), json!(42));
+                    }
+                    4 => {} // absent content
+                    5 => {
+                        m.insert("content".into(), json!([{ "type": "text", "text": "p1" }]));
+                    }
+                    6 => {
+                        m.insert(
+                            "content".into(),
+                            json!([{ "type": "input_text", "text": "in" }]),
+                        );
+                    }
+                    _ => {
+                        m.insert(
+                            "content".into(),
+                            json!([{ "type": "text", "text": "a" }, { "type": "output_text", "text": "b" }]),
+                        );
+                    }
+                }
+                if role == "user" {
+                    match next() % 6 {
+                        0 => {
+                            m.insert("content_blocks".into(), json!([]));
+                        }
+                        1 => {
+                            m.insert(
+                                "content_blocks".into(),
+                                json!([{ "type": "text", "text": "blk" }]),
+                            );
+                        }
+                        2 => {
+                            m.insert("content_blocks".into(), json!("not-array"));
+                        }
+                        _ => {}
+                    }
+                    match next() % 5 {
+                        0 => {
+                            m.insert("task".into(), Value::Null);
+                        }
+                        1 => {
+                            m.insert("task".into(), json!("query"));
+                        }
+                        _ => {}
+                    }
+                }
+                if role == "tool" {
+                    m.insert("tool_call_id".into(), json!("c1"));
+                }
+                if role == "assistant" && next() % 3 == 0 {
+                    m.insert("reasoning_content".into(), json!("thought"));
+                }
+                msgs.push(Value::Object(m));
+            }
+            let normalized = process_image_messages(marks::into_without_marks(msgs))
+                .expect("generated shapes are valid");
+            let mode = if next() % 2 == 0 {
+                ThinkingMode::Thinking
+            } else {
+                ThinkingMode::Chat
+            };
+            let p = EncodeParams {
+                add_default_bos_token: case % 3 != 0,
+                drop_thinking: case % 4 != 0,
+                ..EncodeParams::default()
+            };
+            let has_tool = normalized.iter().any(|m| text(m, "role") == "tool");
+            if merge_tool_messages_would_change(&normalized, IncomingBlocks::Kept) {
+                slow_count += 1;
+                if has_tool {
+                    slow_tool_count += 1;
+                }
+                continue;
+            }
+            let merge_rewrites_user = normalized.iter().any(|m| {
+                text(m, "role") == "user" && !m.get("content_blocks").is_some_and(Value::is_array)
+            });
+            let last_user = find_last_turn_index(&normalized);
+            let dev_before_last = last_user.is_some_and(|last| {
+                normalized[..last]
+                    .iter()
+                    .any(|m| text(m, "role") == "developer")
+            });
+            let mid_sys = normalized
+                .iter()
+                .skip(1)
+                .any(|m| text(m, "role") == "system");
+            let direct = render_after_merge(&normalized, mode, p).map_err(|e| e.to_string());
+            let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
+            let via_merge = render_after_merge(&merged, mode, p).map_err(|e| e.to_string());
+            assert_eq!(direct, via_merge, "case {case} diverged");
+            if direct.is_ok() && merge_rewrites_user {
+                match mode {
+                    ThinkingMode::Chat => fast_ok_user_chat += 1,
+                    ThinkingMode::Thinking => fast_ok_user_thinking += 1,
+                }
+                if dev_before_last {
+                    fast_dev_before_last_user += 1;
+                }
+                if mid_sys {
+                    fast_mid_system += 1;
+                }
+            }
+        }
+        assert!(
+            fast_ok_user_chat >= 80,
+            "expected >= 80 Ok fast Chat cases with a rewritten user turn, got {fast_ok_user_chat}"
+        );
+        assert!(
+            fast_ok_user_thinking >= 90,
+            "expected >= 90 Ok fast Thinking cases with a rewritten user turn, got {fast_ok_user_thinking}"
+        );
+        assert!(
+            fast_dev_before_last_user >= 5,
+            "expected >= 5 Ok fast cases with developer before last user and rewritten user, got {fast_dev_before_last_user}"
+        );
+        assert!(
+            fast_mid_system >= 12,
+            "expected >= 12 Ok fast cases with mid-conversation system and rewritten user, got {fast_mid_system}"
+        );
+        assert!(
+            slow_tool_count >= 80,
+            "expected >= 80 slow tool cases, got {slow_tool_count}"
+        );
+        assert!(
+            slow_count >= 90,
+            "expected >= 90 slow cases, got {slow_count}"
         );
     }
 }

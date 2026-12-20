@@ -1,29 +1,49 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Read, path::Path};
 
 use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use smg_grand_central::document::operator::{Format, SpecRejected, MAX_DOCUMENT_BYTES};
 use smg_mcp::McpConfig;
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
 
 use super::{
     validation::ConfigValidator, AccessLogField, CircuitBreakerConfig, ConfigError, ConfigResult,
     DiscoveryConfig, GroupedDpSticky, HealthCheckConfig, HistoryBackend, KubernetesDiscoveryConfig,
-    MemoryConfig, MetricsConfig, OracleConfig, ParserChoice, PdPairingMode, PdReadinessConfig,
-    PolicyConfig, PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig,
-    RoutingMode, TenantApiKeyEntry, TokenizerCacheConfig, TraceConfig,
+    MemoryConfig, MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
+    PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
+    ServerClientTlsConfig, TenantApiKeyEntry, TlsClientAuthMode, TokenizerCacheConfig, TraceConfig,
+    WorkerTlsCaSource,
 };
+use crate::worker_tls_reload::combine_client_identity_pem;
 
-/// Builder for RouterConfig that wraps the config itself
-/// This eliminates field duplication and stays in sync automatically
+/// A file over [`MAX_DOCUMENT_BYTES`] is refused by its stated size, unread; a file may grow behind
+/// its metadata, so the read takes one byte past the bound for [`Format::read`] to refuse.
+fn bounded_document(stated: u64, source: impl Read) -> std::io::Result<Vec<u8>> {
+    if stated > MAX_DOCUMENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            SpecRejected::TooLarge(stated).to_string(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    source
+        .take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Builds a [`RouterConfig`] by setting its fields in place; [`RouterConfigBuilder::build`] also
+/// reads the files it names.
 #[derive(Debug, Clone, Default)]
 pub struct RouterConfigBuilder {
     config: RouterConfig,
-    // Temporary fields for certificate paths (read during build)
     client_cert_path: Option<String>,
     client_key_path: Option<String>,
     ca_cert_paths: Vec<String>,
     server_cert_path: Option<String>,
     server_key_path: Option<String>,
+    server_client_ca_paths: Vec<String>,
+    server_client_auth: Option<TlsClientAuthMode>,
     mcp_config_path: Option<String>,
 }
 
@@ -31,8 +51,6 @@ impl RouterConfigBuilder {
     pub fn new() -> Self {
         Self::default()
     }
-
-    // ==================== Routing Mode ====================
 
     pub fn regular_mode(mut self, worker_urls: Vec<String>) -> Self {
         self.config.mode = RoutingMode::Regular { worker_urls };
@@ -63,16 +81,38 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Policy ====================
-
     pub fn policy(mut self, policy: PolicyConfig) -> Self {
         self.config.policy = policy;
         self
     }
 
-    /// Choose the policy controller for the whole process when `on`.
-    pub fn policy_controller(mut self, on: bool) -> Self {
-        self.config.policy_controller = on;
+    /// Routes with Grand Central instead of the classic policies when `on`.
+    pub fn grand_central(mut self, on: bool) -> Self {
+        self.config.grand_central = on;
+        self
+    }
+
+    /// Set the controller's gateway listeners as comma-separated `host:port` addresses.
+    pub fn maybe_grand_central_address(mut self, address: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_address = address.map(Into::into);
+        self
+    }
+
+    pub fn grand_central_answer_wait_ms(mut self, ms: i64) -> Self {
+        self.config.grand_central_answer_wait_ms = ms;
+        self
+    }
+
+    /// Dial that controller under TLS, trusting the root in the PEM file at
+    /// this path alone. With none the dial is plain.
+    pub fn maybe_grand_central_ca_cert_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_ca_cert_path = path.map(Into::into);
+        self
+    }
+
+    #[cfg(feature = "gateway-api")]
+    pub fn gateway_api(mut self, gateway_api: crate::gateway_api::GatewayApiConfig) -> Self {
+        self.config.gateway_api = gateway_api;
         self
     }
 
@@ -116,19 +156,42 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Connection ====================
-
-    /// Explicit runtime for startup workers over ZMQ (`None` keeps
-    /// auto-detection for HTTP/gRPC; see `RouterConfig::startup_worker_runtime_type`).
+    /// Declares the startup workers' runtime, which a ZMQ connection cannot probe; other HTTP and
+    /// gRPC workers detect theirs.
     pub fn startup_worker_runtime_type(mut self, runtime: Option<RuntimeType>) -> Self {
         self.config.startup_worker_runtime_type = runtime;
         self
     }
 
-    /// DP engines per startup ZMQ worker (grouped worker; see
-    /// `RouterConfig::zmq_engine_count`).
+    #[doc(hidden)]
     pub fn zmq_engine_count(mut self, count: Option<usize>) -> Self {
         self.config.zmq_engine_count = count;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn decode_zmq_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_zmq_engine_count = count;
+        self
+    }
+
+    pub fn engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.engine_count = count;
+        self
+    }
+
+    pub fn prefill_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.prefill_engine_count = count;
+        self
+    }
+
+    pub fn decode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_engine_count = count;
+        self
+    }
+
+    pub fn encode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.encode_engine_count = count;
         self
     }
 
@@ -163,8 +226,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// The admin listener's port; `None` keeps the control plane on the
-    /// data listener.
+    /// `None` keeps the control plane on the data listener.
     pub fn admin_port(mut self, admin_port: Option<u16>) -> Self {
         self.config.admin_port = admin_port;
         self
@@ -180,8 +242,6 @@ impl RouterConfigBuilder {
         self.config.runtime_worker_threads = threads;
         self
     }
-
-    // ==================== Request ====================
 
     pub fn max_payload_size(mut self, size: usize) -> Self {
         self.config.max_payload_size = size;
@@ -208,15 +268,18 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Most client connections the HTTP listener holds open at once; `0` is
-    /// no bound.
+    /// `0` is no bound.
     pub fn max_connections(mut self, max_connections: usize) -> Self {
         self.config.max_connections = max_connections;
         self
     }
 
-    /// Most client connections the admin listener holds open at once; `0`
-    /// is no bound.
+    pub fn enable_responses_websocket(mut self, enable: bool) -> Self {
+        self.config.enable_responses_websocket = enable;
+        self
+    }
+
+    /// `0` is no bound.
     pub fn admin_max_connections(mut self, admin_max_connections: usize) -> Self {
         self.config.admin_max_connections = admin_max_connections;
         self
@@ -232,8 +295,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// The bound on a request to a gRPC worker, from its dispatch to its last
-    /// message; `0` arms no deadline.
+    /// Bounds a request from its dispatch to its last message; `0` arms no deadline.
     pub fn grpc_request_timeout_secs(mut self, secs: u64) -> Self {
         self.config.grpc_request_timeout_secs = secs;
         self
@@ -279,6 +341,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn load_monitor_interval_ms(mut self, interval: Option<u64>) -> Self {
+        self.config.load_monitor_interval_ms = interval;
+        self
+    }
+
     pub fn worker_stall_secs(mut self, secs: u64) -> Self {
         self.config.worker_stall_secs = secs;
         self
@@ -312,6 +379,11 @@ impl RouterConfigBuilder {
 
     pub fn pd_admission_wait_secs(mut self, secs: u64) -> Self {
         self.config.pd_admission_wait_secs = secs;
+        self
+    }
+
+    pub fn disable_pd_admission(mut self, disabled: bool) -> Self {
+        self.config.disable_pd_admission = disabled;
         self
     }
 
@@ -393,29 +465,45 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Serve cached pixels over RDMA (legacy switch for the RDMA lane).
+    /// Maximum retries for transient media URL fetch failures (`0` disables retries).
+    pub fn mm_fetch_max_retries(mut self, max_retries: Option<u32>) -> Self {
+        self.config.mm_fetch_max_retries = max_retries;
+        self
+    }
+
+    /// Initial backoff delay before the first media URL fetch retry, in milliseconds.
+    pub fn mm_fetch_initial_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_initial_backoff_ms = backoff_ms;
+        self
+    }
+
+    /// Maximum backoff delay between media URL fetch retries, in milliseconds.
+    pub fn mm_fetch_max_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_max_backoff_ms = backoff_ms;
+        self
+    }
+
+    /// Serves cached pixels over RDMA, as `multimodal_tensor_transport` set to `rdma` also does.
     pub fn mm_pixel_rdma(mut self, enabled: bool) -> Self {
         self.config.mm_pixel_rdma = enabled;
         self
     }
 
-    /// What the router's own media pipeline does when libjpeg-turbo cannot be
-    /// loaded: `prefer` (the fallback decoder) or `require` (no start-up).
+    /// What the router's own media pipeline does when libjpeg-turbo cannot be loaded: `prefer` (the
+    /// fallback decoder) or `require` (no start-up).
     pub fn mm_turbojpeg(mut self, policy: Option<TurboJpegPolicy>) -> Self {
         self.config.mm_turbojpeg = policy;
         self
     }
 
-    /// Hosts the router's own media pipeline may fetch client-supplied media
-    /// URLs from, by name (every redirect hop included); `None` is any host
-    /// the address policy passes.
+    /// Matched by name on every redirect hop; `None` is any host the address policy passes.
     pub fn mm_allowed_media_domains(mut self, domains: Option<Vec<String>>) -> Self {
         self.config.mm_allowed_media_domains = domains;
         self
     }
 
-    /// Allow client-supplied media URLs on loopback, link-local or private
-    /// addresses (a deployment whose media origin is internal).
+    /// Allow client-supplied media URLs on loopback, link-local or private addresses (a deployment
+    /// whose media origin is internal).
     pub fn mm_allow_private_media_hosts(mut self, allowed: bool) -> Self {
         self.config.mm_allow_private_media_hosts = allowed;
         self
@@ -438,8 +526,6 @@ impl RouterConfigBuilder {
         self.config.log_mm_timing = enabled;
         self
     }
-
-    // ==================== Rate Limiting ====================
 
     pub fn max_concurrent_requests(mut self, max: i32) -> Self {
         self.config.max_concurrent_requests = max;
@@ -482,8 +568,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Priority Scheduler ====================
-
     pub fn priority_scheduler_enabled(mut self, enabled: bool) -> Self {
         self.config.priority_scheduler_enabled = enabled;
         self
@@ -504,8 +588,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Tenant Rate Limit ====================
-
     pub fn tenant_rate_limit_enabled(mut self, enabled: bool) -> Self {
         self.config.tenant_rate_limit_enabled = enabled;
         self
@@ -516,7 +598,10 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Security & CORS ====================
+    pub fn tenant_token_metrics_enabled(mut self, enabled: bool) -> Self {
+        self.config.tenant_token_metrics_enabled = enabled;
+        self
+    }
 
     pub fn api_key<S: Into<String>>(mut self, key: S) -> Self {
         self.config.api_key = Some(key.into());
@@ -533,8 +618,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Retry ====================
-
     pub fn retry_config(mut self, retry: RetryConfig) -> Self {
         self.config.retry = retry;
         self
@@ -544,8 +627,6 @@ impl RouterConfigBuilder {
         self.config.disable_retries = true;
         self
     }
-
-    // ==================== Circuit Breaker ====================
 
     pub fn circuit_breaker_config(mut self, circuit_breaker: CircuitBreakerConfig) -> Self {
         self.config.circuit_breaker = circuit_breaker;
@@ -557,22 +638,16 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Health Check ====================
-
     pub fn health_check_config(mut self, health_check: HealthCheckConfig) -> Self {
         self.config.health_check = health_check;
         self
     }
 
-    // ==================== Discovery ====================
-
-    /// Kubernetes discovery with default settings
+    /// Kubernetes discovery with default settings.
     pub fn enable_discovery(mut self) -> Self {
         self.config.discovery = Some(KubernetesDiscoveryConfig::default().into());
         self
     }
-
-    // ==================== Metrics ====================
 
     pub fn metrics_config(mut self, metrics: MetricsConfig) -> Self {
         self.config.metrics = Some(metrics);
@@ -587,8 +662,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ===================== Otel Trace ====================
-
     pub fn enable_trace<S: Into<String>>(mut self, endpoint: S) -> Self {
         self.config.trace_config = Some(TraceConfig {
             enable_trace: true,
@@ -596,8 +669,6 @@ impl RouterConfigBuilder {
         });
         self
     }
-
-    // ==================== Logging ====================
 
     pub fn log_dir<S: Into<String>>(mut self, dir: S) -> Self {
         self.config.log_dir = Some(dir.into());
@@ -612,6 +683,12 @@ impl RouterConfigBuilder {
     /// The optional fields of the access-log record (none by default).
     pub fn access_log_fields(mut self, fields: Vec<AccessLogField>) -> Self {
         self.config.access_log_fields = fields;
+        self
+    }
+
+    /// Send the debug response headers: the routed worker and the parser (off by default).
+    pub fn debug_headers(mut self, enabled: bool) -> Self {
+        self.config.debug_headers = enabled;
         self
     }
 
@@ -635,8 +712,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== IGW Mode ====================
-
     pub fn enable_igw(mut self) -> Self {
         self.config.enable_igw = true;
         self
@@ -646,8 +721,6 @@ impl RouterConfigBuilder {
         self.config.upstream_http2 = enable;
         self
     }
-
-    // ==================== WASM ====================
 
     pub fn enable_wasm(mut self, enable: bool) -> Self {
         self.config.enable_wasm = enable;
@@ -664,7 +737,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Overrides model_path tokenizer
+    /// The tokenizer to load in place of the one at `model_path`.
     pub fn tokenizer_path<S: Into<String>>(mut self, path: S) -> Self {
         self.config.tokenizer_path = Some(path.into());
         self
@@ -675,7 +748,12 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Alias → canonical model ID map applied to locally created workers.
+    pub fn trust_remote_code(mut self, trust: bool) -> Self {
+        self.config.trust_remote_code = trust;
+        self
+    }
+
+    /// Alias → canonical model ID map applied to the workers of startup URLs and of discovery.
     pub fn model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
         self.config.model_aliases = aliases;
         self
@@ -685,14 +763,6 @@ impl RouterConfigBuilder {
         self.config.disable_tokenizer_autoload = disable;
         self
     }
-
-    /// Which parser reads a chat completion's output unless a request's header says otherwise.
-    pub fn parser(mut self, parser: ParserChoice) -> Self {
-        self.config.parser = parser;
-        self
-    }
-
-    // ==================== History Backend ====================
 
     pub fn history_backend(mut self, backend: HistoryBackend) -> Self {
         self.config.history_backend = backend;
@@ -705,8 +775,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Parsers ====================
-
     pub fn reasoning_parser<S: Into<String>>(mut self, parser: S) -> Self {
         self.config.reasoning_parser = Some(parser.into());
         self
@@ -717,18 +785,32 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Tokenizer Cache ====================
-
     pub fn tokenizer_cache(mut self, cache: TokenizerCacheConfig) -> Self {
         self.config.tokenizer_cache = cache;
         self
     }
 
-    // ==================== Boolean Setters ====================
-    // Accept bool parameters to conditionally set flags without if statements
-
+    /// The deprecated global DP-awareness switch, which only makes start-up warn.
     pub fn dp_aware(mut self, enable: bool) -> Self {
         self.config.dp_aware = enable;
+        self
+    }
+
+    /// Whether the prefill pool exposes each routable DP rank as a worker.
+    pub fn prefill_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.prefill_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the decode pool exposes each routable DP rank as a worker.
+    pub fn decode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.decode_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the encode pool exposes each routable DP rank as a worker.
+    pub fn encode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.encode_dp_aware = enabled;
         self
     }
 
@@ -747,13 +829,13 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Inverse of disable_retries field
+    /// Turns retries on or off: `disable_retries` becomes `!enable`.
     pub fn retries(mut self, enable: bool) -> Self {
         self.config.disable_retries = !enable;
         self
     }
 
-    /// Inverse of disable_circuit_breaker field
+    /// Turns the circuit breaker on or off: `disable_circuit_breaker` becomes `!enable`.
     pub fn circuit_breaker(mut self, enable: bool) -> Self {
         self.config.disable_circuit_breaker = !enable;
         self
@@ -773,9 +855,6 @@ impl RouterConfigBuilder {
         self.config.dp_minimum_tokens_scheduler = enable;
         self
     }
-
-    // ==================== Option Setters ====================
-    // Accept Option<T> and only set if Some
 
     pub fn maybe_api_key(mut self, key: Option<impl Into<String>>) -> Self {
         if let Some(k) = key {
@@ -887,9 +966,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== mTLS ====================
-
-    /// Files read during build()
+    /// Paths of the client certificate and key the gateway presents to workers, read by `build()`.
     pub fn maybe_client_cert_and_key(
         mut self,
         cert_path: Option<impl Into<String>>,
@@ -920,6 +997,23 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Client CA certificate files read during build() for inbound mTLS.
+    pub fn add_server_client_ca_paths<I, S>(mut self, ca_paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.server_client_ca_paths
+            .extend(ca_paths.into_iter().map(Into::into));
+        self
+    }
+
+    /// Inbound client certificate verification mode (`required` or `optional`).
+    pub fn maybe_server_client_auth(mut self, mode: Option<TlsClientAuthMode>) -> Self {
+        self.server_client_auth = mode;
+        self
+    }
+
     // ==================== MCP ====================
 
     /// Config file loaded during build()
@@ -928,7 +1022,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Config file loaded during build()
+    /// Path of the MCP configuration file, if any, loaded by `build()`.
     pub fn maybe_mcp_config_path(mut self, path: Option<impl Into<String>>) -> Self {
         self.mcp_config_path = path.map(|p| p.into());
         self
@@ -940,8 +1034,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Build ====================
-
     pub fn build(self) -> ConfigResult<RouterConfig> {
         self.build_with_validation(true)
     }
@@ -950,10 +1042,7 @@ impl RouterConfigBuilder {
         self.into()
     }
 
-    /// The configuration of a builder that holds the routing part alone,
-    /// checked by the validator's routing rules alone. No file is read: no
-    /// certificate, no key, no MCP configuration and no policy document.
-    /// What `--print-policy-spec` converts.
+    /// No file is read: no certificate, no key, no MCP configuration and no policy document.
     pub fn build_routing(self) -> ConfigResult<RouterConfig> {
         let config: RouterConfig = self.into();
         ConfigValidator::validate_routing(&config)?;
@@ -961,13 +1050,10 @@ impl RouterConfigBuilder {
     }
 
     pub fn build_with_validation(mut self, validate: bool) -> ConfigResult<RouterConfig> {
-        // Read mTLS certificates from paths if provided
         self = self.read_mtls_certificates()?;
 
-        // Read Server TLS certificates from paths if provided
         self = self.read_server_certificates()?;
 
-        // Read MCP config from path if provided
         self = self.read_mcp_config()?;
         self = self.read_policy_spec()?;
 
@@ -978,42 +1064,46 @@ impl RouterConfigBuilder {
         Ok(config)
     }
 
-    /// Internal method to read mTLS certificates from paths
     fn read_mtls_certificates(mut self) -> ConfigResult<Self> {
         let pair = cert_and_key(
             self.client_cert_path.as_deref(),
             self.client_key_path.as_deref(),
             "--client-cert-path and --client-key-path",
         )?;
+        let mut tls_sources = self
+            .config
+            .worker_tls_source_paths
+            .take()
+            .map(|b| *b)
+            .unwrap_or_default();
         if let Some((cert_path, key_path)) = pair {
             let cert = read_file(cert_path, "client certificate")?;
             let key = read_file(key_path, "client key")?;
 
-            // Combine cert and key into single PEM for reqwest::Identity
-            // When using rustls, certificate must come first, then key
-            // Ensure proper PEM formatting with newlines
-            let mut combined = cert;
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-            combined.extend_from_slice(&key);
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-
-            self.config.client_identity = Some(combined);
-            self.config.client_key_path = Some(key_path.to_string());
+            // With rustls the certificate must come first, then the key.
+            self.config.client_identity = Some(combine_client_identity_pem(cert, &key));
+            tls_sources.client_cert_path = Some(cert_path.to_string());
+            tls_sources.client_key_path = Some(key_path.to_string());
         }
 
         for path in &self.ca_cert_paths {
             let cert = read_file(path, "CA certificate")?;
+            tls_sources
+                .ca_certs
+                .push(WorkerTlsCaSource::new(path.clone(), &cert));
             self.config.ca_certificates.push(cert);
+        }
+
+        if tls_sources.client_cert_path.is_some()
+            || tls_sources.client_key_path.is_some()
+            || !tls_sources.ca_certs.is_empty()
+        {
+            self.config.worker_tls_source_paths = Some(Box::new(tls_sources));
         }
 
         Ok(self)
     }
 
-    /// Internal method to read Server TLS certificates from paths
     fn read_server_certificates(mut self) -> ConfigResult<Self> {
         let pair = cert_and_key(
             self.server_cert_path.as_deref(),
@@ -1022,13 +1112,42 @@ impl RouterConfigBuilder {
         )?;
         if let Some((cert_path, key_path)) = pair {
             self.config.server_cert = Some(read_file(cert_path, "server certificate")?);
+            self.config.server_cert_path = Some(cert_path.into());
             self.config.server_key = Some(read_file(key_path, "server key")?);
             self.config.server_key_path = Some(key_path.to_string());
+        } else if !self.server_client_ca_paths.is_empty() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-ca-paths requires --tls-cert-path and --tls-key-path"
+                    .to_string(),
+            });
+        } else if self.server_client_auth.is_some() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-auth requires --tls-client-ca-paths (with --tls-cert-path and --tls-key-path)"
+                    .to_string(),
+            });
+        }
+
+        if !self.server_client_ca_paths.is_empty() {
+            let mut ca_certs = Vec::with_capacity(self.server_client_ca_paths.len());
+            for ca_path in &self.server_client_ca_paths {
+                ca_certs.push(read_file(ca_path, "server client CA certificate")?);
+            }
+            let ca_paths = std::mem::take(&mut self.server_client_ca_paths);
+            self.config.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+                ca_paths,
+                ca_certs,
+                auth_mode: self.server_client_auth,
+            }));
+        } else if self.server_client_auth.is_some()
+            && self.config.server_client_ca_certs().is_empty()
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-auth requires --tls-client-ca-paths".to_string(),
+            });
         }
         Ok(self)
     }
 
-    /// Internal method to read MCP config from path
     fn read_mcp_config(mut self) -> ConfigResult<Self> {
         if let Some(mcp_config_path) = &self.mcp_config_path {
             let contents = std::fs::read_to_string(mcp_config_path).map_err(|e| {
@@ -1048,15 +1167,32 @@ impl RouterConfigBuilder {
 
     fn read_policy_spec(mut self) -> ConfigResult<Self> {
         if let Some(path) = &self.config.policy_spec_path {
-            let text =
-                std::fs::read_to_string(path).map_err(|error| ConfigError::ValidationFailed {
-                    reason: format!("{path}: could not read the policy document ({error})"),
+            let refused = |reason: String| ConfigError::ValidationFailed {
+                reason: format!("Grand Central: {path}: {reason}"),
+            };
+            let document = std::fs::File::open(path)
+                .and_then(|file| Ok((file.metadata()?.len(), file)))
+                .and_then(|(stated, file)| bounded_document(stated, file))
+                .map_err(|error| {
+                    refused(format!("could not read the policy document ({error})"))
                 })?;
-            self.config.policy_spec = Some(serde_yaml::from_str(&text).map_err(|error| {
-                ConfigError::ValidationFailed {
-                    reason: format!("{path}: {error}"),
-                }
-            })?);
+            let format = Format::of(Path::new(path));
+            let spec = format.read(&document).map_err(|rejected| {
+                // The file's name alone made it JSON, and it does not read
+                // as JSON at all: it may be a YAML document.
+                let named = matches!(
+                    &rejected,
+                    SpecRejected::Unparsed { path, .. } if format == Format::Json && path.is_empty()
+                );
+                refused(if named {
+                    format!(
+                        "{rejected}: a file named .json is read as JSON, any other name as YAML"
+                    )
+                } else {
+                    rejected.to_string()
+                })
+            })?;
+            self.config.policy_spec = Some(spec);
         }
         Ok(self)
     }
@@ -1089,160 +1225,11 @@ impl From<RouterConfigBuilder> for RouterConfig {
 }
 
 impl RouterConfig {
-    /// Create a builder for RouterConfig
     pub fn builder() -> RouterConfigBuilder {
         RouterConfigBuilder::new()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use smg_policy_controller::PolicySpec;
-    use tempfile::tempdir;
-
-    use super::*;
-
-    #[test]
-    fn a_document_that_cannot_be_read_stops_the_build_by_its_path() {
-        let dir = tempdir().expect("a temporary directory");
-        let path = dir.path().join("missing.yaml");
-        let path = path.to_str().expect("a UTF-8 path");
-        let io_error = std::fs::read_to_string(path).expect_err("the file is absent");
-        let refusal = RouterConfig::builder()
-            .policy_controller(true)
-            .maybe_policy_spec_path(Some(path))
-            .build()
-            .expect_err("an unreadable file is refused");
-        assert!(matches!(
-            refusal,
-            ConfigError::ValidationFailed { reason } if reason.contains(path)
-                && reason.contains(&io_error.to_string())
-        ));
-    }
-
-    #[test]
-    fn a_document_the_reader_refuses_stops_the_build_in_its_words() {
-        let dir = tempdir().expect("a temporary directory");
-        let path = dir.path().join("invalid.yaml");
-        let path = path.to_str().expect("a UTF-8 path");
-        let text = "apiVersion: smg.policy/v1\nprofiles: {}\nunknown: true\n";
-        std::fs::write(path, text).expect("the document is written");
-        let read_error = serde_yaml::from_str::<PolicySpec>(text).expect_err("unknown field");
-        let refusal = RouterConfig::builder()
-            .policy_controller(true)
-            .maybe_policy_spec_path(Some(path))
-            .build()
-            .expect_err("an invalid document is refused");
-        assert!(matches!(
-            refusal,
-            ConfigError::ValidationFailed { reason } if reason.contains(path)
-                && reason.contains(&read_error.to_string())
-        ));
-    }
-
-    #[test]
-    fn a_document_with_the_switch_off_is_refused() {
-        let dir = tempdir().expect("a temporary directory");
-        let path = dir.path().join("routing.yaml");
-        let path = path.to_str().expect("a UTF-8 path");
-        std::fs::write(
-            path,
-            "apiVersion: smg.policy/v1\nprofiles: {default: {pick: random}}\n",
-        )
-        .expect("the document is written");
-        let refusal = RouterConfig::builder()
-            .igw(true)
-            .maybe_policy_spec_path(Some(path))
-            .build()
-            .expect_err("the document needs the controller");
-        assert!(matches!(
-            refusal,
-            ConfigError::InvalidValue { field, value, reason }
-                if field == "policy_spec" && value == path
-                    && reason == "a policy document is run by the policy controller: set --policy-controller on"
-        ));
-    }
-
-    #[test]
-    fn a_document_given_without_its_path_needs_the_switch_too() {
-        // A host hands the document itself, and no launcher stands before it.
-        let document = PolicySpec::preset("random").expect("the preset");
-        let config = RouterConfig {
-            enable_igw: true,
-            policy_spec: Some(document),
-            ..RouterConfig::default()
-        };
-        assert!(matches!(
-            config.validate().expect_err("the document needs the controller"),
-            ConfigError::InvalidValue { field, value, reason }
-                if field == "policy_spec" && value == "the given document"
-                    && reason == "a policy document is run by the policy controller: set --policy-controller on"
-        ));
-    }
-
-    #[test]
-    fn a_path_with_no_loaded_document_is_refused() {
-        let config = RouterConfig {
-            enable_igw: true,
-            policy_controller: true,
-            policy_spec_path: Some("routing.yaml".to_owned()),
-            ..RouterConfig::default()
-        };
-        assert!(matches!(
-            config.validate().expect_err("the document was never read"),
-            ConfigError::InvalidValue { field, value, reason }
-                if field == "policy_spec" && value == "routing.yaml"
-                    && reason.starts_with("the policy document of this path is not loaded")
-        ));
-    }
-
-    /// Test complex routing mode helper method
-    #[test]
-    fn test_builder_prefill_decode_mode() {
-        let config = RouterConfigBuilder::new()
-            .prefill_decode_mode(
-                vec![("http://prefill:8000".to_string(), Some(8001))],
-                vec!["http://decode:8000".to_string()],
-            )
-            .power_of_two_policy()
-            .build()
-            .unwrap();
-
-        assert!(config.mode.is_pd_mode());
-        assert_eq!(config.mode.worker_count(), 2);
-    }
-
-    /// Test complex policy helper method with multiple parameters
-    #[test]
-    fn test_builder_cache_aware_policy() {
-        let config = RouterConfigBuilder::new()
-            .regular_mode(vec!["http://worker1:8000".to_string()])
-            .cache_aware_policy(0.8, 10, 1.5, 300, 1000)
-            .build()
-            .unwrap();
-
-        match config.policy {
-            PolicyConfig::CacheAware {
-                cache_threshold, ..
-            } => {
-                assert!((cache_threshold - 0.8).abs() < 0.0001);
-            }
-            _ => panic!("Expected CacheAware policy"),
-        }
-    }
-
-    #[test]
-    fn test_builder_storage_context_headers_round_trip() {
-        let headers = HashMap::from([("x-tenant-id".to_string(), "tenant_id".to_string())]);
-
-        let config = RouterConfigBuilder::new()
-            .regular_mode(vec!["http://worker1:8000".to_string()])
-            .storage_context_headers(headers.clone())
-            .build()
-            .unwrap();
-
-        assert_eq!(config.storage_context_headers, headers);
-    }
-}
+#[path = "../../tests/unit/config/builder/tests.rs"]
+mod tests;

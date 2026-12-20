@@ -1,0 +1,89 @@
+shows: A burst sent at once over a full load limit is held whole past the engine's sweep, and every request of it is placed once the worker reports room.
+
+workers:
+  # One decode pass every 250 ms. The first token comes in the prefill, so
+  # a request of N output tokens runs N - 1 passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 19 passes of 250 ms: these two run about 4.75 seconds and fill the limit.
+  - send:
+      as: fill
+      count: 2
+      open: true
+      body: { model: mock-model, max_tokens: 20, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 2 }
+      within_ms: 2000
+  # Stated, the two running hold the limit full however late the burst is
+  # first seen held, until the worker states room.
+  - state_load: { worker: a, load: { num_running_reqs: 2 } }
+  # A report sampled after a send ends its count, and the engine reads a
+  # report a moment after the worker list shows it: its own use says full.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  - send:
+      as: burst
+      count: 6
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 6
+  # Past the engine's one-second sweep of held requests: a full limit
+  # places none of them.
+  - wait: { ms: 1500 }
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 6
+  # Placed once the worker states room, each answered in one pass. The
+  # held gauge drops when a request is placed, before it is sent: the
+  # gateway's count of sends to a shows that each one left.
+  - state_load: { worker: a, load: { num_running_reqs: 0 } }
+  - until:
+      metric:
+        name: smg_worker_requests_total
+        labels: { worker: "${a}" }
+        is: 9
+  - until:
+      metric:
+        name: smg_worker_requests_active
+        labels: { worker: "${a}" }
+        is: 0
+
+expect:
+  - answers: { of: prime, status: 200 }
+  # fill found room and the whole burst found none. prime went in the bulk
+  # band, which no count here reads.
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 6

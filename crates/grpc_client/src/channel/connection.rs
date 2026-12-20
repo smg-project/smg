@@ -8,13 +8,14 @@
 
 use std::{
     fmt,
-    future::poll_fn,
+    future::{poll_fn, Future},
     io,
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 
@@ -30,7 +31,7 @@ use tokio::{
 use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
-use super::BoxError;
+use super::{keep_alive_timeout_status, BoxError};
 
 /// HTTP/2 keepalive: a ping every 30 seconds, answered within 10. The
 /// interval is bounded from below by the engines' gRPC servers, not by how
@@ -52,46 +53,25 @@ use super::BoxError;
 pub(super) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 pub(super) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// HTTP/2 receive window per stream (one in-flight RPC).
-///
-/// These windows only govern what the worker sends back; requests flow under
-/// the worker's own settings. The stream window caps how much of a response h2
-/// buffers while SMG is not reading it, e.g. while a slow SSE client keeps the
-/// bounded body channel full. Beyond that, flow control pauses the worker.
-///
-/// h2 charges every buffered DATA frame under 256 bytes against a single
-/// budget per *connection*, and a streamed token chunk is a few dozen bytes.
-/// Once the budget is gone the client sends
-/// `GOAWAY ENHANCE_YOUR_CALM too_many_data_frames`, failing every RPC on the
-/// connection. A 16 MiB stream window let one unread high-rate stream (an
-/// `n=128` request behind a slow client) do that in about 90 seconds.
+/// h2 charges every buffered DATA frame under 256 bytes against one per-connection budget; once it
+/// is gone the client sends GOAWAY ENHANCE_YOUR_CALM, failing every RPC on the connection.
 pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 
-/// HTTP/2 receive window per connection.
-///
-/// Every stream is already capped at [`STREAM_WINDOW`], so this does not bound
-/// memory in practice. It sizes h2's small-DATA-frame budget, which is half of
-/// this window.
+/// It sizes h2's small-DATA-frame budget, which is half of this window.
 pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 
-// A stream window packed with 1-byte DATA frames costs `STREAM_WINDOW * 255`
-// budget units. Require room for four of them, so a few stalled streams
-// cannot tear down the connection they share.
+// A stream window of 1-byte DATA frames costs `STREAM_WINDOW * 255` budget units; room for four
+// keeps a few stalled streams from tearing down the connection.
 const _: () = assert!((STREAM_WINDOW as usize) * 255 * 4 <= (CONNECTION_WINDOW as usize) / 2);
 
-/// The largest header block the connection takes from the peer, advertised
-/// in its SETTINGS and enforced on receipt. hyper advertised and enforced
-/// the same; h2 left to itself advertises nothing and decodes up to 16 MiB.
 pub(super) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 
-/// How many streams the connection opens before the peer's SETTINGS have
-/// arrived. hyper's bound; h2 left to itself opens any number, and a burst
-/// of calls right after a dial could run past the peer's limit and have its
-/// streams refused.
+pub(super) const HEADER_TABLE_SIZE: u32 = 1024;
+
+/// h2 left to itself opens any number of streams before the peer's SETTINGS arrive, and a burst
+/// right after a dial could exceed the peer's limit and have streams refused.
 pub(super) const INITIAL_MAX_SEND_STREAMS: usize = 100;
 
-/// A connection as the calls hold it: the stream opener, and the record of
-/// how the connection ended, for the calls that fail with it.
 #[derive(Clone, Debug)]
 pub(super) struct Connection {
     pub(super) requests: SendRequest<Bytes>,
@@ -123,13 +103,12 @@ impl End {
             return Box::new(error);
         }
         if self.keep_alive_timed_out.load(Ordering::Acquire) {
-            return Box::new(tonic::Status::unavailable("keep-alive timed out"));
+            return Box::new(keep_alive_timeout_status());
         }
         Box::new(TransportError(error))
     }
 }
 
-/// The socket under a call failing, in tonic's words, the h2 error behind it.
 #[derive(Debug)]
 pub(super) struct TransportError(pub(super) h2::Error);
 
@@ -145,10 +124,17 @@ impl std::error::Error for TransportError {
     }
 }
 
-/// A dial's failure with the peer it came from. Its text names the peer: the
-/// log line of a failed call on a gateway with many workers says which one
-/// refused. [`DialFailure::without_peer`] is the same failure for a reader
-/// that is not to learn the address, an answer to a client.
+#[derive(Debug)]
+pub(super) struct KeepAliveTimeout;
+
+impl fmt::Display for KeepAliveTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("keep-alive timed out")
+    }
+}
+
+impl std::error::Error for KeepAliveTimeout {}
+
 #[derive(Debug, Clone)]
 pub(super) struct DialFailure {
     with_peer: String,
@@ -156,7 +142,6 @@ pub(super) struct DialFailure {
 }
 
 impl DialFailure {
-    /// `error` met on the way to `peer`.
     fn at(peer: &dyn fmt::Display, error: &io::Error) -> io::Error {
         io::Error::new(
             error.kind(),
@@ -167,7 +152,6 @@ impl DialFailure {
         )
     }
 
-    /// No connection to `peer` within `within`.
     fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
@@ -178,7 +162,6 @@ impl DialFailure {
         )
     }
 
-    /// `host` resolves, to no address.
     fn no_address(host: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -189,7 +172,6 @@ impl DialFailure {
         )
     }
 
-    /// The dial's failure `error` is, or carries as an I/O error's payload.
     pub(super) fn of<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Self> {
         error.downcast_ref::<Self>().or_else(|| {
             error
@@ -199,10 +181,6 @@ impl DialFailure {
         })
     }
 
-    /// A failed dial's error as the callers that queued behind the dial get
-    /// it again: the dial's own failure when it is one, the peer kept apart
-    /// from its words; any other failure (the handshake's) by its text, which
-    /// names no peer.
     pub(super) fn replay_of(error: &(dyn std::error::Error + 'static)) -> Self {
         Self::of(error).cloned().unwrap_or_else(|| {
             let text = error.to_string();
@@ -213,7 +191,6 @@ impl DialFailure {
         })
     }
 
-    /// The failure as the dial worded it, less the peer's address.
     pub(super) fn without_peer(&self) -> &str {
         &self.without_peer
     }
@@ -249,20 +226,9 @@ pub(super) async fn connect(
     connect_io(socket, peer).await
 }
 
-/// The TCP connection to `host:port` within `within`: each address the host
-/// resolves to in turn, under an equal share of the time, so one that
-/// black-holes does not spend it all (the connector before this one split
-/// the time the same way; its 300 ms race between the address families is
-/// left out: a worker's endpoint is one address). The socket gets nodelay
-/// and the TCP keep-alive flag (the idle time is the kernel's); an address
-/// whose socket the host cannot give (a family it lacks) is skipped for the
-/// next, as one that refuses the connection is. The error kept for the
-/// caller names the address it came from, as the timeout's does: a gateway
-/// with many workers logs which one refused.
 async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
-    // A socket of the address's family with the keep-alive flag alone (the
-    // idle time stays the kernel's: setting it needs socket2, kept out of
-    // this crate) and nodelay.
+    // The keep-alive idle time stays the kernel's: setting it needs socket2, kept out of this
+    // crate.
     fn socket_for(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
         let socket = if address.is_ipv4() {
             tokio::net::TcpSocket::new_v4()?
@@ -280,8 +246,6 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
     let each = within / u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1);
     let mut last = DialFailure::no_address(host);
     for address in addresses {
-        // No socket for this address (a family the host lacks) is this
-        // address's failure, as a refused connection is: the next is tried.
         let socket = match socket_for(address) {
             Ok(socket) => socket,
             Err(e) => {
@@ -341,17 +305,47 @@ where
         .initial_window_size(stream_window)
         .initial_connection_window_size(connection_window)
         .max_header_list_size(MAX_HEADER_LIST_SIZE)
+        .header_table_size(HEADER_TABLE_SIZE)
         .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS)
         .enable_push(false)
         .handshake(io)
         .await
 }
 
-/// Drives one connection to its end: the socket future, with a ping every
-/// `interval` and the connection dropped when its pong is `timeout` late,
-/// which `end` records first. Dropping it fails the connection's streams
-/// with the broken pipe h2 reports for a connection that went away, and the
-/// next call re-dials.
+#[cfg(test)]
+thread_local! {
+    pub(super) static CLOCK_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct ClockWaker {
+    woke: AtomicBool,
+    task: Waker,
+}
+
+impl ClockWaker {
+    /// The load keeps a locked write off the polls that do not ask.
+    fn takes_wake(&self) -> bool {
+        self.woke.load(Ordering::Acquire) && self.woke.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Wake for ClockWaker {
+    fn wake(self: Arc<Self>) {
+        self.woke.store(true, Ordering::Release);
+        self.task.wake_by_ref();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn spent_clock_waker(task: Waker) -> (Waker, impl Fn() -> bool + Send + Sync) {
+    let clock = Arc::new(ClockWaker {
+        woke: AtomicBool::new(false),
+        task,
+    });
+    let asked = Arc::clone(&clock);
+    (Waker::from(clock), move || asked.takes_wake())
+}
+
 pub(super) async fn drive<IO>(
     connection: client::Connection<IO, Bytes>,
     mut pings: PingPong,
@@ -365,9 +359,39 @@ where
     let mut connection = pin!(connection);
     let mut clock = pin!(sleep(interval));
     loop {
-        tokio::select! {
-            ended = &mut connection => return ended.map_err(Into::into),
-            () = &mut clock => {}
+        // A timer takes its waker again at every poll, so the clock is asked under its own waker
+        // and again only once that waker was woken.
+        let mut armed: Option<Arc<ClockWaker>> = None;
+        let ended = poll_fn(|cx| {
+            if armed
+                .as_ref()
+                .is_some_and(|waker| !waker.task.will_wake(cx.waker()))
+            {
+                armed = None;
+            }
+            let clock_waker = armed.get_or_insert_with(|| {
+                Arc::new(ClockWaker {
+                    woke: AtomicBool::new(true),
+                    task: cx.waker().clone(),
+                })
+            });
+            if clock_waker.takes_wake() {
+                #[cfg(test)]
+                CLOCK_POLLS.with(|polls| polls.set(polls.get() + 1));
+                let waker = Waker::from(Arc::clone(clock_waker));
+                if clock
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_ready()
+                {
+                    return Poll::Ready(None);
+                }
+            }
+            connection.as_mut().poll(cx).map(Some)
+        })
+        .await;
+        if let Some(ended) = ended {
+            return ended.map_err(Into::into);
         }
         pings.send_ping(Ping::opaque())?;
         clock.as_mut().reset(Instant::now() + timeout);

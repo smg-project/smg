@@ -3,7 +3,6 @@ use std::hint::black_box;
 use aho_corasick::AhoCorasick;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
-/// Naive implementation using nested loops with find()
 fn find_stop_sequence_naive(text: &str, stop_sequences: &[String]) -> Option<(usize, usize)> {
     for stop_seq in stop_sequences {
         if let Some(pos) = text.find(stop_seq) {
@@ -13,7 +12,6 @@ fn find_stop_sequence_naive(text: &str, stop_sequences: &[String]) -> Option<(us
     None
 }
 
-/// Optimized implementation using Aho-Corasick automaton
 fn find_stop_sequence_aho(text: &str, ac: &AhoCorasick) -> Option<(usize, usize)> {
     ac.find(text).map(|mat| (mat.start(), mat.end()))
 }
@@ -25,7 +23,6 @@ fn find_stop_sequence_aho(text: &str, ac: &AhoCorasick) -> Option<(usize, usize)
 fn bench_stop_sequence_search(c: &mut Criterion) {
     let mut group = c.benchmark_group("stop_sequence_search");
 
-    // Simulate realistic streaming text from LLM
     let text = "User: Hello! Assistant: How can I help you today? ".repeat(1000);
     group.throughput(Throughput::Bytes(text.len() as u64));
 

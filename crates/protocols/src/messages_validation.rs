@@ -1,44 +1,23 @@
-//! The public Messages API's own request rules, applied with the field-level
-//! validation of [`CreateMessageRequest`]: the shapes the public API refuses
-//! with `invalid_request_error` are refused here before any rendering, each
-//! message naming the field as the public API names it.
-//!
-//! Deliberately not enforced, as documented extensions of this gateway:
-//! unknown top-level fields and `rid` (forwarded to the engine), a `system`
-//! role inside `messages` (kept in place for the clients that send one), the
-//! vendor's model-specific couplings of thinking with `temperature` or a
-//! forced `tool_choice` (a served model may take both), and the per-model
-//! output-token cap. The rules that read the request's betas beside its body
-//! (`thinking.budget_tokens` under `max_tokens` unless the interleaved-thinking
-//! beta is named; `thread` only with the message-threads beta) are
-//! [`validate_with_betas`], applied by the gateway's Messages handler with the
-//! betas it parsed from the `anthropic-beta` header.
-//!
-//! Tighter than the public API in one place, on purpose: `top_p` is refused
-//! at 0.0 and `top_k` outside 1 to `i32::MAX`, the bounds this gateway's Chat
-//! and Responses APIs apply to the same fields and the engines behind it
-//! enforce, because their wires cannot carry either zero as the request
-//! meant it and carry `top_k` as a signed 32-bit integer, which a larger
-//! value would wrap (`validate_sampling`). The Chat and Responses field is
-//! signed and takes -1 as "disabled"; the Messages field is unsigned, so -1
-//! is a type error there, refused by the deserializer before this validation
-//! runs.
+//! Refuses the shapes the public Messages API refuses with `invalid_request_error`, before
+//! rendering. Tighter on purpose: `top_p` 0 and `top_k` outside 1 to `i32::MAX` are refused, as the
+//! engines' wires cannot tell a zero from a field left out and carry `top_k` as an `i32`.
+//! Thinking beside `temperature` or a forced `tool_choice`, and the per-model output-token cap, are
+//! not refused: a served model may take them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use validator::ValidationError;
 
 use crate::{
-    common::{invalid, json_type_name},
+    common::{invalid, json_type_name, validate_stop_sequence_len},
     messages::{
         CreateMessageRequest, InputContent, InputContentBlock, InputMessage, MessageThread,
         MessagesBetas, Role, ThinkingConfig, Tool,
     },
 };
 
-/// Fields of a custom tool definition the public API accepts that the typed
-/// definition does not model yet; they pass through, anything else is refused
-/// as the public API refuses it.
+/// Custom-tool fields the public API accepts that the typed definition does not model; they pass
+/// through, anything else is refused as the public API refuses it.
 const PASSTHROUGH_CUSTOM_TOOL_FIELDS: &[&str] = &[
     "strict",
     "input_examples",
@@ -56,10 +35,8 @@ pub(crate) fn validate(req: &CreateMessageRequest) -> Result<(), ValidationError
     validate_thinking(req)
 }
 
-/// The rules that read the request's betas ([`MessagesBetas`], the
-/// `anthropic-beta` header parsed once) beside its body, applied by the
-/// gateway's Messages handler after the field-level validation and refused
-/// with the public API's own codes.
+/// The rules that read the request's betas ([`MessagesBetas`]) beside its body, refused with the
+/// public API's own codes. The caller applies them after the field-level validation.
 pub fn validate_with_betas(
     req: &CreateMessageRequest,
     betas: MessagesBetas,
@@ -68,10 +45,8 @@ pub fn validate_with_betas(
     validate_thread_beta(req, betas)
 }
 
-/// `thinking.budget_tokens` must leave room under `max_tokens` for the
-/// answer, unless the interleaved-thinking beta is on: then the budget covers
-/// every thinking block of the turn and the public API takes a budget at or
-/// above `max_tokens`.
+/// Under the interleaved-thinking beta the budget covers every thinking block of the turn, and the
+/// public API takes a budget at or above `max_tokens`.
 fn validate_thinking_budget(
     req: &CreateMessageRequest,
     betas: MessagesBetas,
@@ -89,12 +64,8 @@ fn validate_thinking_budget(
     }
 }
 
-/// A thread turn names the message-threads beta, as the public API requires
-/// (`anthropic-beta: message-threads-2026-08-12`). That header is what tells
-/// the gateway's body layer to parse the request before the route, so a
-/// `thread` field without it is refused on the parsed (buffered) path with
-/// the public API's own 400. A header-less turn on the raw pass-through path
-/// never reaches this rule: it is forwarded unparsed, `thread` and all.
+/// A header-less `thread` turn on the raw pass-through path never reaches this rule and is
+/// forwarded unparsed.
 fn validate_thread_beta(
     req: &CreateMessageRequest,
     betas: MessagesBetas,
@@ -109,24 +80,8 @@ fn validate_thread_beta(
     }
 }
 
-/// `temperature` takes the public API's range, 0 to 1; `top_p` the same range
-/// without its zero, and `top_k` from 1 to `i32::MAX`: the bounds the Chat
-/// and Responses requests apply to the same fields
-/// ([`crate::sampling_params::validate_top_p_value`],
-/// [`crate::sampling_params::validate_top_k_value`]). Every engine refuses a
-/// nucleus of nothing, and a `top_k` of 0 is "disabled" on some engines and
-/// an error on the others (never a top of nothing); the wire the engines read
-/// cannot tell either zero from a field the client left out, so such a request
-/// is refused here, with the engine's answer, instead of being sampled over
-/// the whole distribution or failing at the engine. The lower bound of
-/// `top_p` and the ceiling of `top_k` are judged on the values the wires
-/// carry, a 32-bit float and a signed 32-bit integer: a positive `top_p`
-/// below the smallest 32-bit float would arrive as the zero, and a `top_k`
-/// above `i32::MAX` would wrap to "disabled" (-1) or to a negative number the
-/// engine refuses. The upper bound of `top_p` stays on the value given, as
-/// the public API states it; the Chat and Responses requests read the field
-/// as a 32-bit float, so a value within one rounding step above 1 passes
-/// there as 1.0 and is refused here.
+/// The `top_p` lower bound is judged on the `f32` the engines' wires carry, the `top_k` ceiling on
+/// `i32`; a value within one rounding step above 1 is refused here.
 fn validate_sampling(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     if req.temperature.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
         return Err(invalid(
@@ -152,12 +107,8 @@ fn validate_sampling(req: &CreateMessageRequest) -> Result<(), ValidationError> 
     Ok(())
 }
 
-/// A `continue` request carries the messages since the answer it continues
-/// and nothing the thread keeps from its create request: `system` and
-/// `tools` are refused, as the public API refuses them. Its tool pairing is
-/// judged on the conversation the gateway rebuilds (a `tool_result` that
-/// opens the request answers the stored answer's `tool_use`); every other
-/// request's pairing is judged here.
+/// A `continue` request's tool pairing is judged on the conversation the gateway rebuilds, where an
+/// opening `tool_result` answers the stored answer's `tool_use`.
 fn validate_thread(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     if !matches!(req.thread, Some(MessageThread::Continue { .. })) {
         return validate_tool_pairing(&req.messages);
@@ -184,11 +135,6 @@ fn role_name(role: &Role) -> &'static str {
     }
 }
 
-/// Every message carries content, except the optional final assistant
-/// message (a prefill), which may be empty but may not end in whitespace;
-/// every text block carries text, and every `tool_use` block's `input` is
-/// an object. A `system` message in the array is this gateway's extension
-/// and is left to its own rules.
 fn validate_message_contents(messages: &[InputMessage]) -> Result<(), ValidationError> {
     let last = messages.len().saturating_sub(1);
     for (index, message) in messages.iter().enumerate() {
@@ -219,10 +165,6 @@ fn validate_message_contents(messages: &[InputMessage]) -> Result<(), Validation
                     format!("messages.{index}: text content blocks must be non-empty"),
                 ));
             }
-            // A `tool_use` block's `input` is the object the tool was called
-            // with: the public API refuses any other JSON value, and so does
-            // this gateway, before a string would be rendered as the call's
-            // arguments and answered as if the history were well-formed.
             let not_an_object =
                 blocks
                     .iter()
@@ -266,17 +208,12 @@ fn validate_message_contents(messages: &[InputMessage]) -> Result<(), Validation
     Ok(())
 }
 
-/// A conversation turn: consecutive messages of one role, which the public
-/// API combines into a single turn, with the index of the first.
 struct Turn<'a> {
     role: Role,
     at: usize,
     messages: Vec<(usize, &'a InputMessage)>,
 }
 
-/// The user and assistant turns of `messages`, consecutive same-role
-/// messages combined; a `system` message of this gateway's extension is
-/// transparent.
 fn turns(messages: &[InputMessage]) -> Vec<Turn<'_>> {
     let mut turns: Vec<Turn<'_>> = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -311,13 +248,6 @@ fn tool_use_ids<'a>(turn: &Turn<'a>) -> Vec<&'a str> {
         .collect()
 }
 
-/// A `tool_use` block is answered by a `tool_result` block in the very next
-/// user turn, one per id, and a `tool_result` answers a `tool_use` of the
-/// assistant turn right before it: the public API refuses a result nobody
-/// asked for, a call nobody answered, and a call answered twice, naming the
-/// message. Consecutive messages of one role form one turn, as the public
-/// API combines them (parallel results split over two user messages answer
-/// one assistant turn); a `system` message in between is skipped.
 fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationError> {
     let unanswered = |at: usize, ids: &[&str]| {
         invalid(
@@ -343,7 +273,11 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                 pending_at = turn.at;
             }
             Role::User => {
-                let mut answered: HashSet<&str> = HashSet::new();
+                #[cfg(test)]
+                count_pending_ids_read(pending.len());
+                let mut answered: HashMap<&str, bool> =
+                    pending.iter().map(|id| (*id, false)).collect();
+                let mut open = answered.len();
                 for (index, message) in &turn.messages {
                     let InputContent::Blocks(blocks) = &message.content else {
                         continue;
@@ -353,7 +287,9 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                             continue;
                         };
                         let id = result.tool_use_id.as_str();
-                        if !pending.contains(&id) {
+                        #[cfg(test)]
+                        count_pending_ids_read(1);
+                        let Some(done) = answered.get_mut(id) else {
                             return Err(invalid(
                                 "unexpected_tool_use_id",
                                 format!(
@@ -363,8 +299,8 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                                      message."
                                 ),
                             ));
-                        }
-                        if !answered.insert(id) {
+                        };
+                        if std::mem::replace(done, true) {
                             return Err(invalid(
                                 "duplicate_tool_result",
                                 format!(
@@ -373,14 +309,15 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                                 ),
                             ));
                         }
+                        open -= 1;
                     }
                 }
-                let missing: Vec<&str> = pending
-                    .iter()
-                    .copied()
-                    .filter(|id| !answered.contains(id))
-                    .collect();
-                if !missing.is_empty() {
+                if open != 0 {
+                    let missing: Vec<&str> = pending
+                        .iter()
+                        .copied()
+                        .filter(|id| answered.get(id) == Some(&false))
+                        .collect();
                     return Err(unanswered(pending_at, &missing));
                 }
                 pending.clear();
@@ -394,19 +331,45 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
     }
 }
 
-/// A stop sequence is matched against generated text, so it needs text.
+#[cfg(test)]
+thread_local! {
+    /// Kept per thread because the test harness runs each test on its own thread.
+    static PENDING_IDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_pending_ids_read(ids: usize) {
+    PENDING_IDS_READ.with(|count| count.set(count.get() + ids as u64));
+}
+
+#[cfg(test)]
+fn pending_ids_read() -> u64 {
+    PENDING_IDS_READ.with(std::cell::Cell::get)
+}
+
+const MAX_STOP_SEQUENCES: usize = 64;
+
 fn validate_stop_sequences(sequences: Option<&[String]>) -> Result<(), ValidationError> {
-    if sequences
-        .unwrap_or_default()
-        .iter()
-        .any(|sequence| sequence.trim().is_empty())
-    {
+    let sequences = sequences.unwrap_or_default();
+    if sequences.len() > MAX_STOP_SEQUENCES {
+        return Err(invalid(
+            "too_many_stop_sequences",
+            format!(
+                "stop_sequences: at most {MAX_STOP_SEQUENCES} stop sequences are allowed, but \
+                 the request has {}",
+                sequences.len()
+            ),
+        ));
+    }
+    if sequences.iter().any(|sequence| sequence.trim().is_empty()) {
         return Err(invalid(
             "invalid_stop_sequence",
             "stop_sequences: each stop sequence must contain non-whitespace".to_owned(),
         ));
     }
-    Ok(())
+    sequences
+        .iter()
+        .try_for_each(|sequence| validate_stop_sequence_len("stop_sequences", sequence))
 }
 
 fn tool_name(tool: &Tool) -> Option<&str> {
@@ -420,9 +383,6 @@ fn tool_name(tool: &Tool) -> Option<&str> {
     }
 }
 
-/// Tool names are unique; a custom tool's name matches
-/// `^[a-zA-Z0-9_-]{1,128}$`, its input schema describes an object, and its
-/// definition carries only the public API's fields.
 fn validate_tools(tools: Option<&[Tool]>) -> Result<(), ValidationError> {
     let mut names: HashSet<&str> = HashSet::new();
     for (index, tool) in tools.unwrap_or_default().iter().enumerate() {
@@ -476,9 +436,6 @@ fn validate_tools(tools: Option<&[Tool]>) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// An output format's schema is a JSON object, under either field it comes
-/// in ([`CreateMessageRequest::output_schema`]); the format's `type` is the
-/// deserializer's to refuse.
 fn validate_output_format(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     let under = [
         (
@@ -578,19 +535,14 @@ mod tests {
 
     #[test]
     fn a_nucleus_of_nothing_and_a_top_k_of_zero_are_refused() {
-        // Every engine rejects a top_p of 0.0; a top_k of 0 is "disabled" on
-        // some engines and an error on the others; and the wire cannot tell
-        // either zero from a field the client left out, so the request gets
-        // the engine's answer here instead of a whole-distribution sample.
         assert!(rejection(json!({"top_p": 0.0})).contains("top_p: range: (0, 1]"));
         assert!(rejection(json!({"top_k": 0})).contains("top_k: range: 1..2147483647"));
     }
 
     #[test]
     fn a_top_p_the_wires_would_carry_as_zero_is_refused() {
-        // The engines' wires carry top_p as a 32-bit float: a positive value
-        // below its smallest magnitude arrives as the zero the engines read
-        // as a field left out, so it is refused like the zero itself.
+        // The engines' wires carry top_p as an f32: a positive value below its smallest magnitude
+        // arrives as the zero the engines read as an omitted field.
         assert_eq!((1e-46_f64 as f32).to_bits(), 0);
         assert!((1e-45_f64 as f32) > 0.0);
         accepted(json!({"top_p": 1e-45}));
@@ -599,9 +551,8 @@ mod tests {
 
     #[test]
     fn a_top_k_above_the_wires_signed_range_is_refused() {
-        // The engines' wires carry top_k as a signed 32-bit integer: u32::MAX
-        // would wrap to -1 ("disabled": the whole distribution) and i32::MAX + 1
-        // to i32::MIN (an engine error), neither what the client asked for.
+        // The engines' wires carry top_k as an i32: u32::MAX wraps to -1 ("disabled") and
+        // i32::MAX + 1 to i32::MIN (an engine error).
         accepted(json!({"top_k": i32::MAX}));
         assert!(rejection(json!({"top_k": i32::MAX as u32 + 1}))
             .contains("top_k: range: 1..2147483647"));
@@ -610,12 +561,8 @@ mod tests {
 
     #[test]
     fn the_bounds_are_the_chat_and_responses_bounds() {
-        // The same JSON value is accepted or refused alike on the three
-        // request paths (the Chat and Responses requests read these fields
-        // as f32 and i32 and apply the shared validators), with one
-        // difference: a value within one rounding step above 1 is 1.0 as an
-        // f32 and passes there, while the Messages request keeps the public
-        // API's bound on the value given.
+        // A value within a rounding step above 1 is 1.0 as an f32 and passes Chat and Responses;
+        // Messages keeps the public API's bound as given.
         for (value, chat_accepts, messages_accepts) in [
             (json!(0.0), false, false),
             (json!(1e-46), false, false),
@@ -672,7 +619,6 @@ mod tests {
             {"role": "user", "content": [{"type": "text", "text": ""}]}
         ]}))
         .contains("messages.0: text content blocks must be non-empty"));
-        // The optional final assistant message may be empty, not end in whitespace.
         accepted(json!({"messages": [
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": ""}
@@ -687,8 +633,6 @@ mod tests {
             {"role": "assistant", "content": [{"type": "text", "text": "The answer is\n"}]}
         ]}))
         .contains("final assistant content cannot end with trailing whitespace"));
-        // A system message in the array is this gateway's extension: untouched,
-        // empty blocks and empty text alike.
         accepted(json!({"messages": [
             {"role": "user", "content": "hi"},
             {"role": "system", "content": []},
@@ -756,10 +700,52 @@ mod tests {
         );
     }
 
-    /// A `tool_use` block's `input` is the arguments object: a string, or any
-    /// other value, is refused naming the block; an object of any shape is
-    /// accepted, and a system prompt in its own field stays accepted beside
-    /// it.
+    #[test]
+    fn a_call_id_that_stands_twice_in_a_turn_is_one_id_to_answer() {
+        accepted(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a")]}
+        ]}));
+        let again = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a"), tool_result("toolu_a")]}
+        ]}));
+        assert!(
+            again.contains("messages.2.content.1: `tool_result` blocks must each answer a different `tool_use_id`: toolu_a is answered twice."),
+            "{again}"
+        );
+        let open = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "user", "content": [tool_result("toolu_b")]}
+        ]}));
+        assert!(
+            open.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a, toolu_a. Each `tool_use` block"),
+            "{open}"
+        );
+    }
+
+    /// Pairing costs two reads a call: index each pending id once, probe once per result.
+    #[test]
+    fn a_turn_of_many_tool_calls_pairs_up_in_two_reads_a_call() {
+        let reads = [1_000usize, 8_000].map(|calls| {
+            let ids: Vec<String> = (0..calls).map(|i| format!("toolu_{i:06}")).collect();
+            let uses: Vec<Value> = ids.iter().map(|id| tool_use(id)).collect();
+            let results: Vec<Value> = ids.iter().map(|id| tool_result(id)).collect();
+            let req = request(json!({"messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": uses},
+                {"role": "user", "content": results}
+            ]}));
+            let before = pending_ids_read();
+            req.validate().expect("every call is answered once");
+            pending_ids_read() - before
+        });
+        assert_eq!(reads, [2_000, 16_000]);
+    }
+
     #[test]
     fn a_tool_use_input_is_an_object() {
         let with_input = |input: Value| {
@@ -798,11 +784,6 @@ mod tests {
         accepted(with_input(json!({})));
     }
 
-    /// Consecutive messages of one role are one turn, as the public API
-    /// combines them: parallel results split over two user messages answer
-    /// one assistant turn, and a tool_use followed by more assistant text is
-    /// answered after the whole assistant turn; a system message in between
-    /// changes nothing.
     #[test]
     fn consecutive_same_role_messages_pair_as_one_turn() {
         accepted(json!({"messages": [
@@ -834,6 +815,19 @@ mod tests {
         accepted(json!({"stop_sequences": ["END", " stop "]}));
     }
 
+    #[test]
+    fn stop_sequences_are_bounded_in_count_and_length() {
+        accepted(json!({"stop_sequences": vec!["s".repeat(1024); 64]}));
+
+        assert!(rejection(json!({"stop_sequences": vec!["END"; 65]}))
+            .contains("stop_sequences: at most 64 stop sequences are allowed"));
+        assert!(
+            rejection(json!({"stop_sequences": ["END", "s".repeat(1025)]})).contains(
+                "Invalid 'stop_sequences': each stop sequence must be at most 1024 bytes"
+            )
+        );
+    }
+
     fn custom_tool(name: &str) -> Value {
         json!({"name": name, "description": "d", "input_schema": {"type": "object", "properties": {}}})
     }
@@ -856,7 +850,6 @@ mod tests {
             {"name": "a", "input_schema": {"type": "object"}, "banana": 1}
         ]}))
         .contains("tools.0.custom.banana: Extra inputs are not permitted"));
-        // The public API's own newer tool fields pass through.
         accepted(json!({"tools": [
             {"name": "a", "input_schema": {"type": "object"}, "strict": true}
         ]}));
@@ -877,16 +870,12 @@ mod tests {
         accepted(
             json!({"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 1024}}),
         );
-        // The vendor's couplings of thinking with sampling and tool_choice are
-        // model-specific: a served model takes both.
+        // Thinking beside `temperature` is accepted: a served model may take both.
         accepted(
             json!({"max_tokens": 4096, "temperature": 0.6, "thinking": {"type": "enabled", "budget_tokens": 1024}}),
         );
     }
 
-    /// The betas of a request are its header's dated names: a header that
-    /// repeats or lists several, a longer name that begins with a known one
-    /// and a token without the dated suffix read as the public API reads them.
     #[test]
     fn betas_are_the_headers_dated_names() {
         let none = MessagesBetas::from_header_values([]);
@@ -925,9 +914,6 @@ mod tests {
         ));
     }
 
-    /// A thinking budget at or above `max_tokens` is refused as the public
-    /// API refuses it, except under the interleaved-thinking beta, where the
-    /// public API takes it.
     #[test]
     fn thinking_budget_must_stay_under_max_tokens_unless_interleaved() {
         let with_budget = |max_tokens: u32, budget_tokens: u32| {
@@ -951,8 +937,6 @@ mod tests {
         assert!(validate_with_betas(&with_budget(1024, 8192), interleaved).is_ok());
     }
 
-    /// A `thread` field needs the message-threads beta, as the public API
-    /// requires; a request without `thread` needs no beta.
     #[test]
     fn a_thread_field_needs_the_message_threads_beta() {
         let thread = request(json!({"thread": {"type": "create"}}));
@@ -981,9 +965,6 @@ mod tests {
         assert!(err.contains("extra"), "{err}");
     }
 
-    /// `between_tools` passes with `type` alone and is refused, naming each
-    /// field the way the module's other refusals do, with anything else
-    /// beside it.
     #[test]
     fn between_tools_takes_no_other_field() {
         assert!(request(json!({"thinking": {"type": "between_tools"}}))
@@ -1001,8 +982,6 @@ mod tests {
         );
     }
 
-    /// An output format's schema is a JSON object, under either field it
-    /// comes in; the field is named as the public API names it.
     #[test]
     fn an_output_formats_schema_is_an_object() {
         for field in ["output_config.format", "output_format"] {
@@ -1023,9 +1002,6 @@ mod tests {
         }
     }
 
-    /// The `thread` field reads the public shapes: a create, a continue
-    /// naming its previous message (one without it is refused as the
-    /// field's deserializer refuses a missing field).
     #[test]
     fn the_thread_field_reads_the_public_shapes() {
         assert_eq!(
@@ -1049,9 +1025,6 @@ mod tests {
         assert!(refused.contains("previous_message_id"), "{refused}");
     }
 
-    /// A continue request sends the messages since the answer it continues,
-    /// not the `system` or `tools` the thread keeps; its tool pairing waits
-    /// for the rebuilt conversation, every other request's is judged here.
     #[test]
     fn a_continue_request_sends_no_system_or_tools() {
         let cont = json!({"type": "continue", "previous_message_id": "msg_1"});
@@ -1083,7 +1056,6 @@ mod tests {
         assert!(rejection(json!({"messages": result_first})).contains("unexpected `tool_use_id`"));
     }
 
-    /// A count reads the whole conversation: `thread` is refused there.
     #[test]
     fn a_count_takes_no_thread() {
         let body = json!({

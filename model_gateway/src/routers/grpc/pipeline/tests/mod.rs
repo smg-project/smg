@@ -5,6 +5,9 @@ mod embeddings;
 mod generate_body;
 mod glm53;
 mod model_label;
+mod outcome;
+mod pair_outcome;
+mod partition;
 mod pretokenized;
 mod rate_limit_reserve;
 mod refusal_lines;
@@ -38,27 +41,23 @@ use smg_grpc_client::{
     tokenspeed_proto as ts, vllm_proto,
 };
 use smg_mcp::{McpConfig, McpOrchestrator};
-use smg_policy_controller::{
-    lease::TransportClass,
-    store::{GatewayId, HealthSink, LeasesStore, MemoryStore, WorkersStore},
-    view::WorkerId,
-};
 use smg_worker::{
     health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
-    identity::basic::{ConnectionMode, RequestCompletionSink, RuntimeType, Worker, WorkerType},
+    identity::basic::{
+        BasicWorker, ConnectionMode, RequestCompletionSink, RuntimeType, Worker, WorkerType,
+    },
     labels::SUPPORTS_VISION_LABEL,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
-use tracing::instrument::WithSubscriber;
 use tracing_subscriber::prelude::*;
 use ts::token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer};
 
 use super::*;
 use crate::{
     config::types::PolicyConfig,
-    policy_controller::host::testing as host_testing,
+    observability::logging::test_support::test_subscriber,
     routers::{
         common::{
             openai_bridge::FormatRegistry, prefill_admission::test_support::select_worker,
@@ -68,10 +67,8 @@ use crate::{
             backend_client::BasicWorkerBuilder,
             common::responses::{
                 background::{queued_response, store_record},
-                BackgroundResponses, BackgroundStream,
+                BackgroundResponses, BackgroundStream, ResponsesContext,
             },
-            context::test_support::{assert_end, dispatch_context, dispatched, place_worker},
-            harmony::serve_harmony_responses_stream,
             multimodal::{MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings},
             proto_wrapper::ENGINE_ERROR_MESSAGE,
             regular::{
@@ -80,111 +77,17 @@ use crate::{
             },
             test_engine::serve_on_loopback,
             testing::unreadable_model_dir,
-            tokenizer_cache,
-            utils::{tonic_ext::TonicStatusExt, WorkerDecoding},
+            tokenizer_cache, utils,
+            utils::tonic_ext::TonicStatusExt,
         },
     },
     tenant::TenantKey,
 };
 
 const MODEL: &str = "request-release-test-model";
-
-#[tokio::test]
-async fn a_placed_answer_settles_with_its_tokens() {
-    let (placed, store) = place_worker().await;
-    let mut ctx = dispatch_context(placed);
-    let guards = dispatched(ctx.placed.take().expect("a placement"), Instant::now());
-    let ends = guards.placement().expect("a dispatched placement").ends();
-    ctx.load_guards = Some(guards);
-    RequestPipeline::settle_success(
-        &ctx,
-        UsageSettlement {
-            actual_input_tokens: 23,
-            completion_tokens: 7,
-            cached_input_tokens: 11,
-            reasoning_tokens: 3,
-        },
-    )
-    .await;
-    assert_end(&ends, &store, 200, TransportClass::Ok, 23, 7);
-}
-
-#[tokio::test]
-async fn a_failed_attempt_ends_its_lease_before_its_guards_go() {
-    use smg_grpc_client::h2::{Error, Reason};
-
-    // The answers a collected stream's reader makes of the worker's own
-    // failure and of its connection failing under the call.
-    for (status, http, class) in [
-        (
-            Status::internal("worker failed"),
-            500,
-            TransportClass::ServerError,
-        ),
-        (
-            Status::from_error(Box::new(Error::from(Reason::PROTOCOL_ERROR))),
-            502,
-            TransportClass::ConnectFailed,
-        ),
-    ] {
-        let (placed, store) = place_worker().await;
-        let row = placed.id();
-        let worker = Arc::clone(placed.worker());
-        let mut ctx = dispatch_context(placed);
-        let guards = dispatched(ctx.placed.take().expect("a placement"), Instant::now());
-        let ends = guards.placement().expect("a dispatched placement").ends();
-        ctx.load_guards = Some(guards);
-        let failure = status.to_http_error("stream_failed", String::new());
-        assert_eq!(worker.load(), 1);
-        ctx.release_attempt(&failure, Instant::now());
-        assert_eq!(*ctx.tried_rows, [row]);
-        assert_end(&ends, &store, http, class, 0, 0);
-        assert!(ctx.load_guards.is_none());
-        assert_eq!(worker.load(), 0);
-    }
-}
-
-#[tokio::test]
-async fn a_retry_the_selection_cannot_place_does_not_follow() {
-    let pipeline_over = |host| {
-        let deps = PipelineDeps::pair(
-            Arc::new(WorkerRegistry::new()),
-            Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
-            None,
-            None,
-            Duration::from_secs(60),
-        )
-        .with_host(host);
-        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
-            .expect("completion pipeline")
-    };
-    let (host, _, _) = host_testing::bed(&[]);
-    let hosted = pipeline_over(Some(Arc::new(host)));
-
-    let (placed, _store) = place_worker().await;
-    let plain = dispatch_context(placed);
-    assert!(hosted.retry_follows(false, &plain));
-    assert!(!hosted.retry_follows(true, &plain));
-
-    // A retry under a decoding rule would be refused by name: no next
-    // attempt, so the failed attempt's own answer stands.
-    let (placed, _store) = place_worker().await;
-    let mut under_rule = dispatch_context(placed);
-    under_rule.constraint_decided_on = Some(WorkerDecoding::of(None));
-    assert!(!hosted.retry_follows(false, &under_rule));
-
-    // The classic selection answers every retry itself.
-    assert!(pipeline_over(None).retry_follows(false, &under_rule));
-}
-
-/// A valid 1x1 PNG, as a client sends an inline image.
 const ONE_PIXEL_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-/// The worker label of an engine without a vision encoder (vLLM
-/// `--language-model-only`, or a text-only model).
 const LANGUAGE_MODEL_ONLY: &[(&str, &str)] = &[(SUPPORTS_VISION_LABEL, "false")];
 
-/// The labels discovery derives from a servicer's `GetModelInfo`, as
-/// `(key, value)` pairs for the worker builders of these tests.
 fn labels_of(info: &ModelInfo) -> Vec<(String, String)> {
     let mut labels: Vec<(String, String)> = info.to_labels().into_iter().collect();
     labels.sort();
@@ -198,33 +101,13 @@ fn label_pairs(labels: &[(String, String)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// The `(offset, length)` placeholder ranges of one generate call.
 type PlaceholderRanges = Vec<(u32, u32)>;
-/// A bias map as the stub received it, sorted by token.
 type ReceivedBias = Vec<(String, f32)>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<ts::GenerateResponse, Status>> + Send>>;
 type KvEventStream = Pin<Box<dyn Stream<Item = Result<common::KvEventBatch, Status>> + Send>>;
 type TokenizerStream =
     Pin<Box<dyn Stream<Item = Result<common::GetTokenizerChunk, Status>> + Send>>;
 
-/// TokenSpeed stub gated on the parsed request's drop probe: it withholds
-/// its tokens (or, with `gate_rpc`, the generate RPC itself) until the
-/// probe reaches zero strong references or a deadline passes, recording
-/// the outcome in `released`. An ungated stub (no probe) answers
-/// immediately -- used for the PD prefill side. `fail_first` makes the
-/// first generate call return UNAVAILABLE, for retry-replay tests;
-/// `fail_always` fails every call, `fail_internal` answers every call with
-/// INTERNAL (an engine that took the request and failed on it),
-/// `fail_mid_stream` ends the stream with the engine's own error after
-/// its first frame, `fail_constraint` admits the request and ends the
-/// stream with the engine's report that it could not continue the
-/// request under its constraint, `fail_engine_report` admits it and ends
-/// the stream with the engine's own report before any frame, and
-/// `answer_after` stalls the generate RPC, standing in for an engine that
-/// answers only at its own deadline; `frame_gap` paces the response frames,
-/// for a stream that outlasts its dispatch. Every call's input token ids,
-/// prompt text, stop sequences, bias map and engine request id are
-/// recorded, as is every aborted request id.
 #[derive(Clone, Default)]
 struct GatedScheduler {
     probe: Option<Weak<CompletionRequest>>,
@@ -234,16 +117,28 @@ struct GatedScheduler {
     fail_always: bool,
     fail_internal: bool,
     fail_mid_stream: bool,
+    /// The call of this place, counted from zero, ends its stream with the
+    /// engine's own error a pace behind its first frame: the calls beside
+    /// it have ended by then.
+    fail_late: Option<usize>,
+    fail_call: Option<usize>,
+    fail_sample: Option<u32>,
+    fail_behind_last: Option<u32>,
+    fail_after: Option<Duration>,
+    call_gate: Option<Arc<AtomicBool>>,
+    started: Arc<AtomicUsize>,
     fail_constraint: bool,
     fail_engine_report: bool,
-    /// Send the first frame, then hold the stream open with nothing on
-    /// it: an engine whose generation wedged after its first token.
+    /// Every call is refused as a gRPC server refuses a request above its receive limit
+    /// (`grpc.max_receive_message_length`): `RESOURCE_EXHAUSTED` before the handler runs.
+    fail_receive_limit: bool,
     hold_after_first: bool,
-    /// Send the first frame, then hold the next until the flag is set:
-    /// a generation whose end the test times itself.
     gate_after_first: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
     frame_gap: Option<Duration>,
+    /// Each call's frames state that this many of its prompt's tokens came
+    /// from the engine's cache.
+    cached: u32,
     calls: Arc<AtomicUsize>,
     seen_input_ids: Arc<Mutex<Vec<Vec<u32>>>>,
     seen_original_texts: Arc<Mutex<Vec<String>>>,
@@ -264,11 +159,10 @@ impl GatedScheduler {
     }
 }
 
-/// The stub's two frames for `request_id`: one token, then the finish, both counting
-/// `prompt_tokens` as the prompt the request carried, as an engine reports it.
 fn generate_frames(
     request_id: &str,
     prompt_tokens: u32,
+    cached_tokens: u32,
 ) -> Vec<Result<ts::GenerateResponse, Status>> {
     use ts::generate_response::Response as GenResp;
     vec![
@@ -278,7 +172,7 @@ fn generate_frames(
                 token_ids: vec![100],
                 prompt_tokens,
                 completion_tokens: 1,
-                cached_tokens: 0,
+                cached_tokens,
                 output_logprobs: None,
                 index: 0,
                 weight_version: None,
@@ -291,7 +185,7 @@ fn generate_frames(
                 finish_reason: "stop".to_string(),
                 prompt_tokens,
                 completion_tokens: 1,
-                cached_tokens: 0,
+                cached_tokens,
                 output_logprobs: None,
                 matched_stop: None,
                 index: 0,
@@ -379,25 +273,44 @@ impl TokenSpeedScheduler for GatedScheduler {
                     })
                     .unwrap_or_default(),
             );
-        if self.fail_always || (self.fail_first && self.calls.fetch_add(1, Ordering::SeqCst) == 0) {
+        let place = self.started.fetch_add(1, Ordering::SeqCst);
+        // A fan-out names each sample's request by the sample's index.
+        let of_sample = |index: Option<u32>| {
+            index.is_some_and(|index| request.request_id.ends_with(&format!("-{index}")))
+        };
+        let fail_sample = of_sample(self.fail_sample);
+        let fail_behind_last = of_sample(self.fail_behind_last);
+        if let Some(wait) = self.fail_after {
+            tokio::time::sleep(wait).await;
+            return Err(Status::unavailable("release-test induced late failure"));
+        }
+        if let Some(gate) = &self.call_gate {
+            while !gate.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        if self.fail_always
+            || self.fail_call == Some(place)
+            || fail_sample
+            || (self.fail_first && self.calls.fetch_add(1, Ordering::SeqCst) == 0)
+        {
             return Err(Status::unavailable("release-test induced failure"));
         }
         if self.fail_internal {
             return Err(Status::internal("release-test induced engine failure"));
         }
+        if self.fail_receive_limit {
+            return Err(Status::resource_exhausted(
+                "SERVER: Received message larger than max (268435516 vs. 268435456)",
+            ));
+        }
         if self.fail_constraint {
-            // The engine admitted the request and could not continue it
-            // under its constraint: the call succeeds and the stream ends
-            // with the report before any frame, as the wires end it.
             let items: Vec<Result<ts::GenerateResponse, Status>> = vec![Err(
                 constraint_failed_status("release-test induced grammar failure"),
             )];
             return Ok(TonicResponse::new(Box::pin(futures::stream::iter(items))));
         }
         if self.fail_engine_report {
-            // The engine failed the request and named no cause: the
-            // report the ZMQ wires end their streams with for an `error`
-            // finish, before any frame.
             let items: Vec<Result<ts::GenerateResponse, Status>> =
                 vec![Err(Status::internal(ENGINE_ERROR_MESSAGE))];
             return Ok(TonicResponse::new(Box::pin(futures::stream::iter(items))));
@@ -415,19 +328,24 @@ impl TokenSpeedScheduler for GatedScheduler {
         let probe = (!self.gate_rpc).then(|| self.probe.clone()).flatten();
         let released = Arc::clone(&self.released);
         let frame_gap = self.frame_gap;
-        let fail_mid_stream = self.fail_mid_stream;
+        let fail_late = self.fail_late == Some(place);
+        let fail_mid_stream = self.fail_mid_stream || fail_late;
         let hold_after_first = self.hold_after_first;
         let gate_after_first = self.gate_after_first.clone();
+        let cached = self.cached;
         tokio::spawn(async move {
             if let Some(probe) = probe {
                 Self::await_probe(&probe, &released).await;
             }
-            for (index, frame) in generate_frames(&request_id, prompt_tokens)
+            for (index, frame) in generate_frames(&request_id, prompt_tokens, cached)
                 .into_iter()
                 .enumerate()
             {
                 if let Some(gap) = frame_gap {
                     tokio::time::sleep(gap).await;
+                }
+                if fail_late && index == 1 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
                 let frame = if fail_mid_stream && index == 1 {
                     Err(Status::internal(ENGINE_ERROR_MESSAGE))
@@ -438,8 +356,7 @@ impl TokenSpeedScheduler for GatedScheduler {
                     return;
                 }
                 if hold_after_first && index == 0 {
-                    // The stream stays open, with nothing more on it,
-                    // for longer than any wait a test sets.
+                    // Longer than any wait of a test: the stream's end brings no abort in time.
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     return;
                 }
@@ -448,6 +365,11 @@ impl TokenSpeedScheduler for GatedScheduler {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
+            }
+            if fail_behind_last {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let failure = Status::unavailable("release-test induced failure behind the end");
+                let _ = tx.send(Err(failure)).await;
             }
         });
         Ok(TonicResponse::new(Box::pin(ReceiverStream::new(rx))))
@@ -554,9 +476,8 @@ impl TokenSpeedScheduler for GatedScheduler {
     }
 }
 
-/// A current-thread runtime for a test that drives its pipeline by hand: the
-/// metrics recorder is thread-local, so what the pipeline records is read on
-/// the thread that ran it.
+/// The metrics recorder is thread-local, so what the pipeline records is read on the thread that
+/// ran it.
 fn current_thread_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -564,7 +485,6 @@ fn current_thread_runtime() -> tokio::runtime::Runtime {
         .expect("a current-thread runtime")
 }
 
-/// The stub engine served on a loopback port bound before it is handed out.
 async fn spawn_stub(scheduler: GatedScheduler) -> u16 {
     let router = Server::builder().add_service(TokenSpeedSchedulerServer::new(scheduler));
     serve_on_loopback(router).await.0.port()
@@ -587,9 +507,6 @@ fn register_worker_with_labels(
     register_worker_of_runtime(registry, port, worker_type, RuntimeType::TokenSpeed, labels)
 }
 
-/// [`register_worker_with_labels`] for a worker typed as another engine:
-/// the capability matrix reads the runtime, and a request refused before
-/// dispatch never speaks to the stub.
 fn register_worker_of_runtime(
     registry: &WorkerRegistry,
     port: u16,
@@ -616,7 +533,6 @@ fn register_worker_of_runtime(
     worker
 }
 
-/// [`register_worker`] with a circuit breaker opening at `failure_threshold`.
 fn register_worker_with_breaker(
     registry: &WorkerRegistry,
     port: u16,
@@ -650,12 +566,6 @@ async fn components(worker_registry: Arc<WorkerRegistry>) -> Arc<SharedComponent
     components_with_multimodal(worker_registry, None).await
 }
 
-/// Components over `tokenizer_registry` and `worker_registry` with the
-/// legacy parser choice; `with_multimodal` adds the multimodal bundle
-/// (default settings) so media reaches the multimodal path instead of the
-/// "not available" refusal. The bundle's model config is read from the
-/// tokenizer's source, so the caller's tokenizer decides whether there is
-/// a model directory.
 fn shared_components(
     tokenizer_registry: Arc<TokenizerRegistry>,
     worker_registry: Arc<WorkerRegistry>,
@@ -676,19 +586,13 @@ fn shared_components(
         templates: Arc::new(Templates::new(tokenizer_registry.clone())),
         tokenizer_registry,
         worker_registry,
-        tool_parser_factory: ToolParserFactory::default(),
-        reasoning_parser_factory: ReasoningParserFactory::default(),
         parser_resolver: utils::ParserResolver::disabled(),
         multimodal,
         tokenizer_autoload: true,
         tokenizer_load_failures: Arc::default(),
-        parser: ParserChoice::Legacy,
     })
 }
 
-/// [`shared_components`] over the mock tokenizer. `model_dir` adds the
-/// multimodal bundle and is the tokenizer's source, so the bundle's config
-/// lookup stays on this disk; without it the source is no model directory.
 async fn components_with_multimodal(
     worker_registry: Arc<WorkerRegistry>,
     model_dir: Option<&Path>,
@@ -708,12 +612,6 @@ async fn components_with_multimodal(
     shared_components(tokenizer_registry, worker_registry, model_dir.is_some())
 }
 
-/// A worker whose servicer left `supports_vision` unset (the SGLang and
-/// TokenSpeed protos carry the field; only vLLM's servicer sets it on
-/// purpose) is not a language-model-only worker: its labels carry no
-/// vision verdict, and an image request goes on past the refusal into
-/// multimodal processing (here, to the config lookup the test's model
-/// directory cannot satisfy) instead of a `multimodal_not_supported`.
 #[tokio::test]
 async fn image_to_a_worker_without_a_vision_verdict_is_not_refused() {
     let labels = labels_of(&ModelInfo::Sglang(Box::default()));
@@ -737,12 +635,6 @@ async fn image_to_a_worker_without_a_vision_verdict_is_not_refused() {
     );
 }
 
-/// An SGLang servicer that carries no media to its engine says so with a
-/// deliberate `supports_vision=false` in its `server_args` (its
-/// `GetModelInfo` bool is no verdict for this runtime): with the labels
-/// discovery merges from both, the worker reads as language model only,
-/// and an image is refused at the gate before anything is decoded or
-/// dispatched, instead of after the media was fetched.
 #[tokio::test]
 async fn image_to_an_sglang_worker_that_carries_no_media_is_refused_before_dispatch() {
     use std::collections::BTreeMap;
@@ -788,11 +680,6 @@ async fn image_to_an_sglang_worker_that_carries_no_media_is_refused_before_dispa
     );
 }
 
-/// An image to a model whose only worker runs without a vision encoder
-/// is refused with a prompt 400 that names the modality and the model,
-/// before any media is decoded and before anything reaches the worker
-/// (an engine without an encoder admits such a request and never
-/// schedules it, which the client saw as a hang).
 #[tokio::test]
 async fn image_to_a_language_model_only_pool_is_refused_before_dispatch() {
     let model_dir = unreadable_model_dir();
@@ -826,8 +713,6 @@ async fn image_to_a_language_model_only_pool_is_refused_before_dispatch() {
     );
 }
 
-/// The chat request of one text part and the one-pixel image, as the
-/// vision tests send it.
 fn one_pixel_image_chat() -> serde_json::Value {
     serde_json::json!({
         "model": MODEL,
@@ -842,9 +727,6 @@ fn one_pixel_image_chat() -> serde_json::Value {
     })
 }
 
-/// The chat pipeline over one stub worker typed as `runtime` that carries
-/// `labels`, and the ids the stub saw. The mock tokenizer's source is
-/// `model_dir`.
 async fn chat_pipeline_over(
     runtime: RuntimeType,
     labels: &[(&str, &str)],
@@ -862,7 +744,7 @@ async fn chat_pipeline_over(
     .await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker_of_runtime(&worker_registry, port, WorkerType::Regular, runtime, labels);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -875,7 +757,6 @@ async fn chat_pipeline_over(
     (pipeline, components, seen_ids)
 }
 
-/// The chat pipeline's answer to `request`, within its budget.
 async fn chat_response(
     pipeline: &RequestPipeline,
     components: Arc<SharedComponents>,
@@ -900,8 +781,6 @@ async fn chat_response(
     .expect("the pipeline answers within its budget")
 }
 
-/// The error body of a chat request the pipeline answered within its
-/// budget.
 async fn chat_error_body(
     pipeline: &RequestPipeline,
     components: Arc<SharedComponents>,
@@ -918,14 +797,6 @@ async fn chat_error_body(
     )
 }
 
-/// A video to a model whose only worker runs an engine without video in
-/// the capability matrix is refused in preparation, before the model's
-/// media config is read and before any byte of the clip is fetched or
-/// decoded, with the code and the sentence the selection-time check gave
-/// after the decode; with and without a sampling hint on the part (the
-/// hint decides between router-side and worker-side processing, both
-/// after this refusal). The clip is deliberately undecodable: a request
-/// that reached the decoder would be answered differently.
 #[tokio::test]
 async fn video_to_a_pool_whose_engine_takes_no_video_is_refused_before_any_media_is_touched() {
     for video_url in [
@@ -973,10 +844,6 @@ async fn video_to_a_pool_whose_engine_takes_no_video_is_refused_before_any_media
     }
 }
 
-/// An image to the same worker is not the matrix's refusal: it goes on
-/// into multimodal processing (here, to the config lookup the test's
-/// model directory cannot satisfy, as for the worker without a vision
-/// verdict).
 #[tokio::test]
 async fn image_to_a_pool_whose_engine_takes_images_goes_on_into_media_processing() {
     let model_dir = unreadable_model_dir();
@@ -991,10 +858,6 @@ async fn image_to_a_pool_whose_engine_takes_images_goes_on_into_media_processing
     );
 }
 
-/// The Messages route shares the refusal: an image block to a model
-/// whose only worker runs an engine without image input in the matrix
-/// is refused before any media is touched, with the same sentence; the
-/// same block to an engine that takes images goes on.
 #[tokio::test]
 async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_any_media_is_touched(
 ) {
@@ -1015,7 +878,11 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
         }],
     });
     let model_dir = unreadable_model_dir();
-    for (runtime, refused) in [(RuntimeType::Mlx, true), (RuntimeType::Sglang, false)] {
+    for (runtime, refused, prepared) in [
+        (RuntimeType::Mlx, true, false),
+        (RuntimeType::Sglang, false, false),
+        (RuntimeType::Sglang, false, true),
+    ] {
         let seen_ids = Arc::new(Mutex::new(Vec::new()));
         let port = spawn_stub(GatedScheduler {
             seen_input_ids: Arc::clone(&seen_ids),
@@ -1024,15 +891,18 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
         .await;
         let worker_registry = Arc::new(WorkerRegistry::new());
         register_worker_of_runtime(&worker_registry, port, WorkerType::Regular, runtime, &[]);
-        let deps = PipelineDeps::pair(
+        let deps = PipelineDeps::new(
             worker_registry.clone(),
             Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
             None,
             None,
             Duration::from_secs(60),
         );
-        let pipeline = RequestPipeline::build(Endpoint::Messages, Mode::Regular, &deps)
+        let mut pipeline = RequestPipeline::build(Endpoint::Messages, Mode::Regular, &deps)
             .expect("messages pipeline");
+        if prepared {
+            pipeline.prepared_input = true;
+        }
         let components = components_with_multimodal(worker_registry, Some(model_dir.path())).await;
         let request: Arc<CreateMessageRequest> =
             Arc::new(serde_json::from_value(request.clone()).expect("messages request"));
@@ -1065,10 +935,8 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
                 "{body}"
             );
         } else {
-            // Past the matrix the request goes on into media resolution, to
-            // the config lookup the test's model directory cannot satisfy:
-            // the deployment's fault, answered in the server's class.
             assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            let _ = prepared;
             assert_eq!(
                 body["error"]["code"], "multimodal_processing_failed",
                 "{body}"
@@ -1104,7 +972,7 @@ fn completion_pipeline_with_admission(
     mode: Mode,
     prefill_admission: Option<Arc<PrefillAdmission>>,
 ) -> RequestPipeline {
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         prefill_admission,
@@ -1118,7 +986,7 @@ fn completion_pipeline_with_policy(
     worker_registry: &Arc<WorkerRegistry>,
     policy: PolicyConfig,
 ) -> RequestPipeline {
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(policy)),
         None,
@@ -1128,11 +996,14 @@ fn completion_pipeline_with_policy(
     RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps).expect("completion pipeline")
 }
 
-/// A request pinned by a routing key whose engine cannot start it
-/// (UNAVAILABLE) is retried on another engine, not replayed on the one
-/// that just refused: one call there, one on the other engine, 200.
 #[tokio::test]
 async fn a_pinned_retry_moves_to_another_engine_after_an_unavailable_start() {
+    for prepared in [false, true] {
+        text_retry_with_optional_prepared_adapter(prepared).await;
+    }
+}
+
+async fn text_retry_with_optional_prepared_adapter(prepared: bool) {
     let seen_refusing = Arc::new(Mutex::new(Vec::new()));
     let seen_serving = Arc::new(Mutex::new(Vec::new()));
     let refusing_port = spawn_stub(GatedScheduler {
@@ -1152,13 +1023,82 @@ async fn a_pinned_retry_moves_to_another_engine_after_an_unavailable_start() {
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, refusing_port, WorkerType::Regular);
     register_worker(&worker_registry, serving_port, WorkerType::Regular);
-    let pipeline =
+    let mut pipeline =
         completion_pipeline_with_policy(&worker_registry, PolicyConfig::ConsistentHashing);
+    if prepared {
+        pipeline.prepared_input = true;
+    }
     let components = components(worker_registry).await;
     let retry = fast_retry_config(3);
 
-    // Keys hash to either engine; the first one owned by the refusing
-    // engine is the case under test (the others succeed in one call).
+    for key in (0..64).map(|i| format!("session-{i}")) {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-smg-routing-key", key.parse().unwrap());
+        let refused_before = calls(&seen_refusing);
+        let served_before = calls(&seen_serving);
+        let response = pipeline
+            .execute_completion(
+                completion_request(false),
+                Some(headers),
+                MODEL.to_string(),
+                Arc::clone(&components),
+                None,
+                None,
+                Some(&retry),
+            )
+            .await;
+        assert_eq!(response.status(), http::StatusCode::OK, "key {key}");
+        let refused_now = calls(&seen_refusing) - refused_before;
+        let served_now = calls(&seen_serving) - served_before;
+        if refused_now == 0 {
+            assert_eq!(served_now, 1, "a key owned by the serving engine: one call");
+            continue;
+        }
+        assert_eq!(
+            refused_now, 1,
+            "the refusing engine sees the request once, not once per retry"
+        );
+        assert_eq!(served_now, 1, "the retry landed on the other engine");
+        return;
+    }
+    panic!("no key hashed to the refusing engine");
+}
+
+#[tokio::test]
+async fn a_pinned_pd_retry_moves_to_another_prefill_after_an_unavailable_start() {
+    let seen_refusing = Arc::new(Mutex::new(Vec::new()));
+    let seen_serving = Arc::new(Mutex::new(Vec::new()));
+    let refusing_port = spawn_stub(GatedScheduler {
+        fail_always: true,
+        seen_request_ids: Arc::clone(&seen_refusing),
+        ..Default::default()
+    })
+    .await;
+    let serving_port = spawn_stub(GatedScheduler {
+        seen_request_ids: Arc::clone(&seen_serving),
+        ..Default::default()
+    })
+    .await;
+    let decode_port = spawn_stub(GatedScheduler::default()).await;
+    let calls =
+        |seen: &Mutex<Vec<String>>| seen.lock().unwrap_or_else(PoisonError::into_inner).len();
+
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    register_worker(&worker_registry, refusing_port, WorkerType::Prefill);
+    register_worker(&worker_registry, serving_port, WorkerType::Prefill);
+    register_worker(&worker_registry, decode_port, WorkerType::Decode);
+    let deps = PipelineDeps::new(
+        worker_registry.clone(),
+        Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+        .expect("completion pipeline");
+    let components = components(worker_registry).await;
+    let retry = fast_retry_config(3);
+
     for key in (0..64).map(|i| format!("session-{i}")) {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-smg-routing-key", key.parse().unwrap());
@@ -1216,8 +1156,6 @@ async fn run_and_drain(
         .expect("drain SSE body")
 }
 
-/// The spans the OpenTelemetry layer exported, as a trace backend sees
-/// them: name, start and end.
 #[derive(Clone, Debug, Default)]
 struct ExportedSpans(Arc<Mutex<Vec<opentelemetry_sdk::trace::SpanData>>>);
 
@@ -1234,9 +1172,6 @@ impl opentelemetry_sdk::trace::SpanExporter for ExportedSpans {
     }
 }
 
-/// The exported upstream span covers the response stream, not the
-/// dispatch alone: with the stub pacing its two frames 100 ms apart,
-/// `grpc_execute` ends after the stream's end, not before its first frame.
 #[tokio::test]
 async fn upstream_span_closes_with_the_response_stream() {
     use opentelemetry::trace::TracerProvider as _;
@@ -1251,49 +1186,36 @@ async fn upstream_span_closes_with_the_response_stream() {
     register_worker(&worker_registry, port, WorkerType::Regular);
     let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
     let components = components(worker_registry).await;
-    // `tracing` rebuilds a callsite's cached interest from the current
-    // thread's default alone while it knows of a single dispatcher; a
-    // parallel test dispatching first, under no subscriber, would then
-    // cache "never" for `grpc_execute`. A second live dispatcher keeps
-    // every rebuild over all of them.
-    let _second_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
     let exported = ExportedSpans::default();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(exported.clone())
         .build();
-    // The gateway's exporter setup: the OpenTelemetry layer over the
-    // gateway's own spans alone (see `CustomOtelFilter`).
-    let subscriber = tracing_subscriber::registry()
-        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")))
-        .with(tracing_subscriber::filter::Targets::new().with_target(
-            "smg::otel-trace",
-            tracing::level_filters::LevelFilter::TRACE,
-        ));
+    let _subscriber = test_subscriber(
+        tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer("test"))
+            .and_then(tracing_subscriber::filter::Targets::new().with_target(
+                "smg::otel-trace",
+                tracing::level_filters::LevelFilter::TRACE,
+            )),
+    );
 
-    let (dispatched, drained) = async {
-        // A callsite's interest cached before this subscriber existed
-        // is rebuilt over the live dispatchers, this one included.
-        tracing::callsite::rebuild_interest_cache();
-        let response = pipeline
-            .execute_completion(
-                request,
-                None,
-                MODEL.to_string(),
-                components,
-                None,
-                None,
-                None,
-            )
-            .await;
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let dispatched = Instant::now();
-        axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("drain SSE body");
-        (dispatched, Instant::now())
-    }
-    .with_subscriber(subscriber)
-    .await;
+    let response = pipeline
+        .execute_completion(
+            request,
+            None,
+            MODEL.to_string(),
+            components,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let dispatched = Instant::now();
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("drain SSE body");
+    let drained = Instant::now();
 
     let upstream_spans = || -> Vec<Duration> {
         exported
@@ -1331,9 +1253,6 @@ async fn upstream_span_closes_with_the_response_stream() {
     );
 }
 
-/// The stream task must run off the response spec: the stub refuses to
-/// emit tokens until the parsed request has been freed, so a stream that
-/// still pinned it would stall past the stub's deadline.
 #[tokio::test]
 async fn streaming_releases_parsed_request_before_first_token() {
     let request = completion_request(true);
@@ -1366,9 +1285,6 @@ async fn streaming_releases_parsed_request_before_first_token() {
     assert!(body.contains("data: [DONE]"), "stream must finish: {body}");
 }
 
-/// A text-only request puts its token ids on the wire and not a second
-/// copy of the rendered prompt: the worker generates from the ids, and a
-/// million-token prompt's text would triple the Generate.
 #[tokio::test]
 async fn text_only_request_sends_its_ids_without_the_prompt_text() {
     let request = completion_request(false);
@@ -1405,8 +1321,6 @@ async fn text_only_request_sends_its_ids_without_the_prompt_text() {
     );
 }
 
-/// grpc_pd twin: the decode side's stream task must not pin the parsed
-/// request either (the prefill stub answers immediately).
 #[tokio::test]
 async fn pd_streaming_releases_parsed_request_before_first_token() {
     let request = completion_request(true);
@@ -1441,9 +1355,6 @@ async fn pd_streaming_releases_parsed_request_before_first_token() {
     assert!(body.contains("data: [DONE]"), "stream must finish: {body}");
 }
 
-/// The parsed request dies at the build boundary even with the retry
-/// window open: only the execution plan is retained for replay. The stub
-/// refuses to answer the generate RPC until the probe frees.
 #[tokio::test]
 async fn buffered_dispatch_releases_parsed_request_even_with_retries_enabled() {
     let request = completion_request(false);
@@ -1485,8 +1396,6 @@ async fn buffered_dispatch_releases_parsed_request_even_with_retries_enabled() {
     );
 }
 
-/// grpc_pd twin of the dispatch-release probe: the gated decode side
-/// answers only after the parsed request is freed.
 #[tokio::test]
 async fn pd_buffered_dispatch_releases_parsed_request_before_upstream_responds() {
     let request = completion_request(false);
@@ -1529,8 +1438,6 @@ async fn pd_buffered_dispatch_releases_parsed_request_before_upstream_responds()
     );
 }
 
-/// The one `smg_worker_errors_total` sample of the gRPC workers of
-/// `worker_type`, if any.
 fn side_worker_error_line<'a>(rendered: &'a str, worker_type: &str) -> Option<&'a str> {
     let worker_label = format!("worker_type=\"{worker_type}\"");
     rendered.lines().find(|line| {
@@ -1540,12 +1447,6 @@ fn side_worker_error_line<'a>(rendered: &'a str, worker_type: &str) -> Option<&'
     })
 }
 
-/// A decode side's stream that fails after its first frame while a
-/// non-streamed disaggregated answer is collected is the decode worker's
-/// failure, as it is for a streamed answer: one sample of
-/// `smg_worker_errors_total` under the side's labels per attempt
-/// (`engine_error` for the engine's own report), none for the prefill side
-/// that completed.
 #[test]
 fn a_decode_side_that_fails_mid_way_counts_against_its_worker_for_a_non_streamed_answer() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -1593,9 +1494,6 @@ fn a_decode_side_that_fails_mid_way_counts_against_its_worker_for_a_non_streamed
     );
 }
 
-/// The prefill side's stream, drained before the answer, counts the same
-/// way under its own labels when it fails after its first frame; the
-/// decode side, dropped unread, is not charged.
 #[test]
 fn a_prefill_side_that_fails_mid_way_counts_against_its_worker_for_a_non_streamed_answer() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -1631,9 +1529,6 @@ fn a_prefill_side_that_fails_mid_way_counts_against_its_worker_for_a_non_streame
     );
 }
 
-/// The streamed answer's accounting is unchanged by the sides' attribution:
-/// a decode side that fails mid-way is one sample, counted where the stream
-/// is written, not a second time where it is read.
 #[test]
 fn a_decode_side_that_fails_mid_way_is_counted_once_for_a_streamed_answer() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -1676,10 +1571,6 @@ fn a_decode_side_that_fails_mid_way_is_counted_once_for_a_streamed_answer() {
     assert!(line.ends_with(" 1"), "counted once: {line}");
 }
 
-/// A failed first dispatch retries from the retained plan: the second
-/// attempt must send identical token ids without re-tokenizing, under a
-/// fresh per-attempt engine id, and the parsed request must already be
-/// gone when the first attempt is sent.
 #[tokio::test]
 async fn retry_replays_identical_token_ids_from_the_retained_plan() {
     let request = completion_request(false);
@@ -1752,10 +1643,6 @@ async fn retry_replays_identical_token_ids_from_the_retained_plan() {
     }
 }
 
-/// A request whose first attempt fails retryably and whose retry succeeds
-/// is one routed request with no error, whose duration runs from the
-/// request's start (the backoff included), as the HTTP routers count a
-/// request: the attempts are the retry families' count, not this one's.
 #[test]
 fn a_retried_request_counts_once_with_its_whole_duration_and_no_error() {
     let rt = current_thread_runtime();
@@ -1830,8 +1717,6 @@ fn a_retried_request_counts_once_with_its_whole_duration_and_no_error() {
     );
 }
 
-/// `x-smg-cache-trace: 1` on a request returns that request's decision
-/// record, with the chosen worker, whatever the process switches say.
 #[tokio::test]
 async fn a_request_header_opts_into_the_decision_record_with_its_worker() {
     let port = spawn_stub(GatedScheduler::default()).await;
@@ -1862,7 +1747,6 @@ async fn a_request_header_opts_into_the_decision_record_with_its_worker() {
     assert!(trace["selections"][0].get("candidates").is_none());
     assert_eq!(response.headers()["x-smg-routed-worker-id"], worker.url());
 
-    // Without the request header the process switches decide, as before.
     let response = pipeline
         .execute_completion(
             completion_request(false),
@@ -1907,7 +1791,6 @@ async fn run_completion_of(
         .await
 }
 
-/// The completion with a constraint on its output (a JSON schema).
 fn constrained_completion_request() -> Arc<CompletionRequest> {
     Arc::new(
         serde_json::from_value(serde_json::json!({
@@ -1924,9 +1807,6 @@ fn calls_seen(ids: &Mutex<Vec<String>>) -> usize {
     ids.lock().unwrap_or_else(PoisonError::into_inner).len()
 }
 
-/// Three attempts of one request on a worker that cannot serve it now are
-/// one failure for its breaker: the threshold counts failed requests, not
-/// attempts.
 #[tokio::test]
 async fn transient_start_failures_charge_the_breaker_once_per_request() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1957,9 +1837,6 @@ async fn transient_start_failures_charge_the_breaker_once_per_request() {
     );
 }
 
-/// INTERNAL is the engine's own answer for this payload: it is returned
-/// at once rather than replayed on the worker, and the worker is charged
-/// once.
 #[tokio::test]
 async fn an_internal_engine_error_is_not_replayed_on_its_worker() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1987,11 +1864,37 @@ async fn an_internal_engine_error_is_not_replayed_on_its_worker() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 }
 
-/// A worker's report that the engine could not continue the request under
-/// its constraint is the request's answer, a 422 `constraint_failed`: one
-/// call on the worker and none elsewhere (the same tokens fail the same
-/// way on a replay, each replay a prefill), terminal for the retry layer,
-/// and no breaker sample against a worker that is healthy.
+#[tokio::test]
+async fn a_request_above_the_workers_receive_limit_is_answered_once_and_never_replayed() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let port = spawn_stub(GatedScheduler {
+        fail_receive_limit: true,
+        seen_request_ids: Arc::clone(&seen),
+        ..Default::default()
+    })
+    .await;
+
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = register_worker_with_breaker(&worker_registry, port, 1);
+    let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
+    let components = components(worker_registry).await;
+
+    let response = run_completion(pipeline, components, &fast_retry_config(5)).await;
+
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "media_too_large"
+    );
+    assert_eq!(calls_seen(&seen), 1, "the answer is final for this request");
+    assert!(!is_retryable_response(&response));
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Closed,
+        "a healthy worker takes no sample"
+    );
+}
+
 #[tokio::test]
 async fn a_constraint_failure_is_answered_once_and_never_replayed() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -2023,13 +1926,6 @@ async fn a_constraint_failure_is_answered_once_and_never_replayed() {
     );
 }
 
-/// The engine's own report on a constrained request (an `error` finish
-/// that names no cause: a failed KV handoff or a pause as often as a
-/// grammar rejection) is answered exactly as on a request without a
-/// constraint: the same status and code (the engine's error, a 500, never
-/// the constraint's 422, which only a worker's own attribution produces),
-/// the same calls on the worker (the retry layer replaying it as before)
-/// and the same breaker state.
 #[tokio::test]
 async fn an_engines_unattributed_report_on_a_constrained_request_keeps_its_shape() {
     let mut outcomes = Vec::new();
@@ -2074,8 +1970,6 @@ async fn an_engines_unattributed_report_on_a_constrained_request_keeps_its_shape
     );
 }
 
-/// A smaller engine is not an alternative to the engine that returned a
-/// definitive error: keep its 500, without a futile retry or a false 400.
 #[tokio::test]
 async fn context_ineligible_worker_does_not_extend_the_retry_window() {
     let seen_small = Arc::new(Mutex::new(Vec::new()));
@@ -2117,8 +2011,6 @@ async fn context_ineligible_worker_does_not_extend_the_retry_window() {
     assert_eq!(calls_seen(&seen_large), 1);
 }
 
-/// With two workers the request moves to the other one once; a second
-/// INTERNAL answer stands.
 #[tokio::test]
 async fn an_internal_engine_error_moves_the_request_to_another_worker_once() {
     let seen_a = Arc::new(Mutex::new(Vec::new()));
@@ -2152,8 +2044,6 @@ async fn an_internal_engine_error_moves_the_request_to_another_worker_once() {
     assert_eq!(worker_b.circuit_breaker_state(), CircuitState::Closed);
 }
 
-/// Once the only worker's breaker opens, the verdict clears at the
-/// breaker timeout, not inside a backoff: the 503 ends the retry window.
 #[tokio::test]
 async fn a_pool_of_open_breakers_ends_the_retry_window_at_once() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -2181,12 +2071,6 @@ async fn a_pool_of_open_breakers_ends_the_retry_window_at_once() {
     assert!(!is_retryable_response(&response));
 }
 
-/// A prefill side that cannot start must answer the client immediately
-/// rather than waiting out the decode side's own deadline, and the decode
-/// room it stranded must be aborted rather than left for the engine to
-/// time out. The decode stub here answers only after `DECODE_DELAY`,
-/// standing in for an engine whose transfer deadline is what the client
-/// used to wait on.
 #[tokio::test]
 async fn a_failed_prefill_answers_now_and_aborts_the_decode_room() {
     const DECODE_DELAY: Duration = Duration::from_secs(2);
@@ -2236,8 +2120,6 @@ async fn a_failed_prefill_answers_now_and_aborts_the_decode_room() {
         "the prefill failure must not wait for the decode side, took {answered_in:?}"
     );
 
-    // The decode side is retired off the request path: once its dispatch
-    // lands, its stream drops and that is what sends the abort.
     let deadline = Instant::now() + DECODE_DELAY + Duration::from_secs(8);
     loop {
         if !aborted
@@ -2264,14 +2146,6 @@ async fn a_failed_prefill_answers_now_and_aborts_the_decode_room() {
     );
 }
 
-// ------------------------------------------------------------------
-// Request completion on a client cancel. Policies learn that a request
-// ended through the worker's completion sink, which the load guard
-// drives; these pin that a client leaving mid-request reaches it on the
-// gRPC paths, promptly, while the engine still owes its first token.
-// ------------------------------------------------------------------
-
-/// Records the worker URLs that reported a request completion.
 #[derive(Debug, Default)]
 struct CompletionSpy(Mutex<Vec<String>>);
 
@@ -2292,10 +2166,8 @@ impl CompletionSpy {
             .clone()
     }
 
-    /// Wait for `expected` completions, well inside the stub's five-second
-    /// gate: a completion that only arrives with the engine's tokens is a
-    /// failure, not a late pass.
     async fn wait_for(&self, expected: usize) -> Vec<String> {
+        // Under the stub's 5 s gate: a completion that comes with the engine's tokens fails.
         let deadline = Instant::now() + Duration::from_secs(2);
         while self.urls().len() < expected {
             assert!(
@@ -2309,7 +2181,6 @@ impl CompletionSpy {
     }
 }
 
-/// Install one spy as the completion sink of every registered worker.
 fn install_spy(registry: &WorkerRegistry) -> Arc<CompletionSpy> {
     let spy = Arc::new(CompletionSpy::default());
     for worker in registry.get_all() {
@@ -2318,9 +2189,6 @@ fn install_spy(registry: &WorkerRegistry) -> Arc<CompletionSpy> {
     spy
 }
 
-/// A stub that accepts the generate RPC at once and withholds every token
-/// while `hold` lives: the engine has the request and owes its first
-/// token, the window a client cancel is hardest to account for.
 fn stalled_while(hold: &Arc<CompletionRequest>) -> GatedScheduler {
     GatedScheduler {
         probe: Some(Arc::downgrade(hold)),
@@ -2349,9 +2217,6 @@ async fn start_stream(pipeline: &RequestPipeline, components: Arc<SharedComponen
     response
 }
 
-/// gRPC regular path: the client drops the stream while the engine is
-/// still prefilling. The load guard rides the response body, so the drop
-/// releases the worker's load and reports the completion at once.
 #[tokio::test]
 async fn cancelled_grpc_stream_reports_the_completion_during_prefill() {
     let hold = completion_request(true);
@@ -2376,11 +2241,6 @@ async fn cancelled_grpc_stream_reports_the_completion_during_prefill() {
     drop(hold);
 }
 
-/// `response`'s body read by a client of its own, as a connection reads it:
-/// a streamed body's reading runs when the body is polled (see
-/// `DrivenBody`), so a response held unread would hold the engine's stream
-/// unread too. Aborting the client's task drops the body, as the client's
-/// leaving does.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test client reading the body; aborting it is the client's leaving"
@@ -2392,11 +2252,6 @@ fn read_body(response: Response) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Wait until the processor has read the first response of `worker`'s
-/// one stream: the stream's output ticket is open from that response on
-/// (see `Worker::output_silence`), and the processor waits on the engine
-/// for the next one. The test tokenizer renders no text for the stub's
-/// token, so the client's body carries no frame to wait for.
 async fn first_response_read(worker: &Arc<dyn Worker>) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while worker.output_silence().is_none() {
@@ -2408,9 +2263,6 @@ async fn first_response_read(worker: &Arc<dyn Worker>) {
     }
 }
 
-/// Wait for the stub to receive the abort of its one request: within
-/// `deadline`, well inside the 30 s it holds a wedged stream open, so an
-/// abort that only arrives with the engine's next frame is a failure.
 async fn wait_for_abort(scheduler: &GatedScheduler, deadline: Instant) -> Duration {
     let started = Instant::now();
     let request_id = scheduler
@@ -2435,11 +2287,6 @@ async fn wait_for_abort(scheduler: &GatedScheduler, deadline: Instant) -> Durati
     started.elapsed()
 }
 
-/// gRPC regular path: the client leaves while the engine's generation
-/// wedged after its first token (read by the processor, which then waits
-/// on the engine). The abort reaches the engine the moment the body is
-/// dropped, not when the engine next speaks, and the worker's load goes
-/// with the body.
 #[tokio::test]
 async fn a_client_that_leaves_a_stalled_stream_aborts_it_on_the_engine_at_once() {
     let scheduler = GatedScheduler {
@@ -2465,7 +2312,6 @@ async fn a_client_that_leaves_a_stalled_stream_aborts_it_on_the_engine_at_once()
     );
     assert_eq!(worker.load(), 1);
 
-    // The client leaves: its task goes, and the body with it.
     client.abort();
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2480,9 +2326,6 @@ async fn a_client_that_leaves_a_stalled_stream_aborts_it_on_the_engine_at_once()
     }
 }
 
-/// gRPC PD path: the same client leaves while the decode side wedged after
-/// its first token. The decode engine receives the abort at once and
-/// both sides end with their load released.
 #[tokio::test]
 async fn a_client_that_leaves_a_stalled_pd_stream_aborts_the_decode_side_at_once() {
     let prefill_port = spawn_stub(GatedScheduler::default()).await;
@@ -2509,7 +2352,6 @@ async fn a_client_that_leaves_a_stalled_pd_stream_aborts_the_decode_side_at_once
         "nothing is aborted while the client reads"
     );
 
-    // The client leaves: its task goes, and the body with it.
     client.abort();
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2525,9 +2367,6 @@ async fn a_client_that_leaves_a_stalled_pd_stream_aborts_the_decode_side_at_once
     }
 }
 
-/// The Responses route over a chat pipeline of `worker_registry`: the
-/// in-memory stores, no MCP servers, `background_slots` background
-/// responses at once (0: the mode is off).
 async fn responses_context(
     worker_registry: &Arc<WorkerRegistry>,
     background_slots: usize,
@@ -2541,16 +2380,13 @@ async fn responses_context(
     .await
 }
 
-/// [`responses_context`] over the `endpoint` pipeline of `worker_registry`
-/// in `mode`: the chat pipeline, whose body the Responses relay reads, or
-/// the Harmony pipeline, whose engine stream the Harmony reader reads.
 async fn responses_context_over(
     endpoint: Endpoint,
     mode: Mode,
     worker_registry: &Arc<WorkerRegistry>,
     background_slots: usize,
 ) -> ResponsesContext {
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -2585,8 +2421,6 @@ async fn responses_context_with_deps(
     )
 }
 
-/// A streamed Responses request for the stub's model, in the background
-/// or not.
 fn responses_request(background: bool) -> Arc<ResponsesRequest> {
     Arc::new(
         serde_json::from_value(serde_json::json!({
@@ -2599,13 +2433,10 @@ fn responses_request(background: bool) -> Arc<ResponsesRequest> {
     )
 }
 
-/// The caller of these Responses requests: no tenant.
 fn anonymous() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("anonymous"))
 }
 
-/// The status of the response record stored under `id`; `Null` when
-/// none is.
 async fn stored_status(ctx: &ResponsesContext, id: &str) -> serde_json::Value {
     ctx.response_storage
         .get_response(&ResponseId::from(id))
@@ -2616,7 +2447,6 @@ async fn stored_status(ctx: &ResponsesContext, id: &str) -> serde_json::Value {
         })
 }
 
-/// Wait until `worker`'s load is back at 0, within `deadline`.
 async fn wait_for_load_released(worker: &Arc<dyn Worker>, deadline: Instant) {
     while worker.load() != 0 {
         assert!(
@@ -2628,9 +2458,6 @@ async fn wait_for_load_released(worker: &Arc<dyn Worker>, deadline: Instant) {
     }
 }
 
-/// Wait until the record under `id` reads "completed" (the background
-/// generation ran on after its client left), within ten seconds; then prove
-/// `scheduler` aborted nothing and `worker`'s load is back at 0.
 async fn background_generation_completes_unaborted(
     ctx: &ResponsesContext,
     id: &str,
@@ -2657,12 +2484,6 @@ async fn background_generation_completes_unaborted(
     wait_for_load_released(worker, deadline).await;
 }
 
-/// Responses API over the gRPC regular path: the client leaves a
-/// foreground stream while the engine's generation wedged after its
-/// first token (read by the chat layer, whose body the Responses relay
-/// waits on). The relay drops the chat body the moment the client is
-/// gone and the abort reaches the engine through the chat layer at once,
-/// not when the engine next speaks; the worker's load goes with it.
 #[tokio::test]
 async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine_at_once() {
     let scheduler = GatedScheduler {
@@ -2701,14 +2522,8 @@ async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine
     wait_for_load_released(&worker, deadline).await;
 }
 
-/// Responses API, `background: true`: the generation outlives its
-/// client on purpose. The client leaves the stream once the engine's
-/// first token was read; nothing is aborted, the work runs to the
-/// engine's end and the record under the response id completes.
 #[tokio::test]
 async fn a_client_that_leaves_a_background_responses_stream_leaves_its_generation_to_complete() {
-    // The engine's first token after a second; its end only once the
-    // test releases it, after the client is gone.
     let generation_end = Arc::new(AtomicBool::new(false));
     let scheduler = GatedScheduler {
         frame_gap: Some(Duration::from_secs(1)),
@@ -2755,407 +2570,6 @@ async fn a_client_that_leaves_a_background_responses_stream_leaves_its_generatio
     background_generation_completes_unaborted(&ctx, id, &scheduler, &worker).await;
 }
 
-/// The id a streamed Responses body announces in its first frame
-/// (`response.created`).
-fn announced_response_id(frame: &[u8]) -> String {
-    let frame = std::str::from_utf8(frame).expect("UTF-8 SSE");
-    let data = frame
-        .lines()
-        .find_map(|line| line.strip_prefix("data: "))
-        .expect("a data line in the first frame");
-    let event: serde_json::Value = serde_json::from_str(data).expect("SSE JSON");
-    assert_eq!(event["type"], "response.created", "{event}");
-    event["response"]["id"]
-        .as_str()
-        .expect("the response id")
-        .to_string()
-}
-
-/// Harmony Responses over the gRPC regular path, where the Harmony reader
-/// reads the engine stream itself: the client leaves a foreground stream
-/// while the engine's generation wedged after its first token. The abort
-/// reaches the engine the moment the body is dropped, not when the engine
-/// next speaks; the worker's load goes with the body; and nothing of the
-/// abandoned stream is stored, not a completed record of its partial
-/// output.
-#[tokio::test]
-async fn a_client_that_leaves_a_stalled_harmony_responses_stream_aborts_it_on_the_engine_at_once() {
-    let scheduler = GatedScheduler {
-        hold_after_first: true,
-        ..Default::default()
-    };
-    let port = spawn_stub(scheduler.clone()).await;
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let worker = register_worker(&worker_registry, port, WorkerType::Regular);
-    let ctx = responses_context_over(Endpoint::Harmony, Mode::Regular, &worker_registry, 0).await;
-
-    let response = serve_harmony_responses_stream(
-        &ctx,
-        Arc::unwrap_or_clone(responses_request(false)),
-        anonymous(),
-        None,
-    )
-    .await;
-    assert_eq!(response.status(), http::StatusCode::OK);
-    // The first frame announces the response; the rest of the body is
-    // left unread, as a client that stopped reading leaves it.
-    let mut body = response.into_body().into_data_stream();
-    let first = body
-        .next()
-        .await
-        .expect("the first frame")
-        .expect("a readable frame");
-    let id = announced_response_id(&first);
-    first_response_read(&worker).await;
-    assert!(
-        scheduler
-            .aborted_request_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty(),
-        "nothing is aborted while the client reads"
-    );
-    assert_eq!(worker.load(), 1);
-
-    drop(body);
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    wait_for_abort(&scheduler, deadline).await;
-    wait_for_load_released(&worker, deadline).await;
-    assert_eq!(
-        stored_status(&ctx, &id).await,
-        serde_json::Value::Null,
-        "nothing of an abandoned foreground stream is stored"
-    );
-}
-
-/// Harmony Responses over the gRPC regular path: the request's `stop`
-/// sequences reach the engine on the request the Harmony pipeline built, as
-/// a chat request's do; the stub reads them off its sampling parameters.
-#[tokio::test]
-async fn a_harmony_responses_request_s_stop_sequences_reach_the_engine() {
-    let scheduler = GatedScheduler::default();
-    let port = spawn_stub(scheduler.clone()).await;
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let _worker = register_worker(&worker_registry, port, WorkerType::Regular);
-    let ctx = responses_context_over(Endpoint::Harmony, Mode::Regular, &worker_registry, 0).await;
-    let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
-        "model": MODEL,
-        "input": "hi",
-        "stream": true,
-        "stop": ["STOP", "\n\n"],
-    }))
-    .expect("responses request");
-
-    let response = serve_harmony_responses_stream(&ctx, request, anonymous(), None).await;
-    assert_eq!(response.status(), http::StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .expect("the stream's body");
-    assert!(!body.is_empty(), "the stream answers");
-
-    let seen = scheduler
-        .seen_stops
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    assert_eq!(seen, vec![vec!["STOP".to_string(), "\n\n".to_string()]]);
-}
-
-/// The tool loop's saving rests on one fact: when an iteration's run
-/// returns, nothing else holds the loop's request, so the loop takes it
-/// back by a move (`owned_request`). This pins that fact for the
-/// non-streamed iteration: the iteration runs to its result over the stub,
-/// so the build stage's spec did hold a share of the request, and a later
-/// holder of the request past the run fails here instead of silently
-/// restoring the per-turn deep copy.
-#[tokio::test]
-async fn a_harmony_responses_iteration_releases_its_share_of_the_request_when_it_returns() {
-    let scheduler = GatedScheduler::default();
-    let port = spawn_stub(scheduler.clone()).await;
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let _worker = register_worker(&worker_registry, port, WorkerType::Regular);
-    let ctx = responses_context_over(Endpoint::Harmony, Mode::Regular, &worker_registry, 0).await;
-
-    let request: Arc<ResponsesRequest> = Arc::new(
-        serde_json::from_value(serde_json::json!({
-            "model": MODEL,
-            "input": "hi",
-            "stream": false,
-        }))
-        .expect("responses request"),
-    );
-    // The iteration must have been built and dispatched: only then did the
-    // build stage's spec hold a share of the request for this test to see
-    // released. The result stays alive through the count, as the loop's
-    // does when it takes the request back.
-    let _result = ctx
-        .pipeline
-        .execute_harmony_responses(&request, &ctx, None)
-        .await
-        .expect("the non-streamed iteration runs to its result");
-    assert_eq!(
-        scheduler
-            .seen_request_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len(),
-        1,
-        "the iteration reached the engine"
-    );
-    assert_eq!(
-        Arc::strong_count(&request),
-        1,
-        "the iteration's context released its share when the run returned"
-    );
-}
-
-/// The streamed twin: the iteration's context let go of the request when
-/// the run returned, and nothing the result carries past it (the engine
-/// stream, the load guards, the reservation, the stop obligations) holds a
-/// share either, so once the stream is read to its end the loop moves the
-/// request as the non-streamed loop does.
-#[tokio::test]
-async fn a_streaming_harmony_responses_iteration_releases_its_share_once_its_stream_is_drained() {
-    let port = spawn_stub(GatedScheduler::default()).await;
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let _worker = register_worker(&worker_registry, port, WorkerType::Regular);
-    let ctx = responses_context_over(Endpoint::Harmony, Mode::Regular, &worker_registry, 0).await;
-
-    let request = responses_request(false);
-    let (execution_result, _load_guards, _reservation, _router_stops) = ctx
-        .pipeline
-        .execute_harmony_responses_streaming(&request, &ctx, None, None)
-        .await
-        .expect("the iteration dispatches");
-    match execution_result {
-        ExecutionResult::Single { mut stream, .. } => while stream.next().await.is_some() {},
-        _ => panic!("a regular worker answers with one stream"),
-    }
-    assert_eq!(
-        Arc::strong_count(&request),
-        1,
-        "the iteration's context released its share once its stream was drained"
-    );
-}
-
-async fn placed_harmony_responses_context() -> (ResponsesContext, Arc<MemoryStore>, WorkerId) {
-    let port = spawn_stub(GatedScheduler::default()).await;
-    let registry = Arc::new(WorkerRegistry::new());
-    let worker = register_worker(&registry, port, WorkerType::Regular);
-    let (_, store, _) = host_testing::bed(&[worker.url()]);
-    let mut facts = store.by_key(worker.url()).expect("the worker's row").facts;
-    facts.models = vec![MODEL.to_string()];
-    let row = store.upsert(facts).id();
-    store.publish_now();
-
-    let deps = PipelineDeps::pair(
-        Arc::clone(&registry),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
-        None,
-        None,
-        Duration::from_secs(60),
-    )
-    .with_host(Some(Arc::new(Host::at_keys(Arc::clone(&store), registry))));
-    let ctx = responses_context_with_deps(Endpoint::Harmony, Mode::Regular, &deps, 0).await;
-    (ctx, store, row)
-}
-
-#[tokio::test]
-async fn a_placed_harmony_responses_iteration_completes_its_lease() {
-    let (ctx, store, row) = placed_harmony_responses_context().await;
-    let mut request = responses_request(false);
-    Arc::make_mut(&mut request).stream = Some(false);
-    let started = Instant::now();
-    ctx.pipeline
-        .execute_harmony_responses(&request, &ctx, None)
-        .await
-        .expect("the iteration answered");
-    assert!(store.completed_ok_since(GatewayId::LOCAL, row, started));
-    assert_eq!(LeasesStore::live(&*store, GatewayId::LOCAL), 0);
-}
-
-#[tokio::test]
-async fn a_placed_harmony_responses_stream_completes_its_lease() {
-    let (ctx, store, row) = placed_harmony_responses_context().await;
-    let started = Instant::now();
-    let response = serve_harmony_responses_stream(
-        &ctx,
-        Arc::unwrap_or_clone(responses_request(false)),
-        anonymous(),
-        None,
-    )
-    .await;
-    assert_eq!(response.status(), http::StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .expect("the stream's body");
-    let text = std::str::from_utf8(&body).expect("UTF-8 SSE");
-    assert!(text.contains("event: response.completed"), "{text}");
-    assert!(store.completed_ok_since(GatewayId::LOCAL, row, started));
-    assert_eq!(LeasesStore::live(&*store, GatewayId::LOCAL), 0);
-}
-
-/// Harmony Responses over the gRPC PD path: the same client leaves while
-/// the decode side wedged after its first token. The decode engine receives
-/// the abort at once and both sides end with their load released.
-#[tokio::test]
-async fn a_client_that_leaves_a_stalled_harmony_responses_pd_stream_aborts_the_decode_side_at_once()
-{
-    let prefill_port = spawn_stub(GatedScheduler::default()).await;
-    let decode_scheduler = GatedScheduler {
-        hold_after_first: true,
-        ..Default::default()
-    };
-    let decode_port = spawn_stub(decode_scheduler.clone()).await;
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let prefill = register_worker(&worker_registry, prefill_port, WorkerType::Prefill);
-    let decode = register_worker(&worker_registry, decode_port, WorkerType::Decode);
-    let ctx =
-        responses_context_over(Endpoint::Harmony, Mode::PrefillDecode, &worker_registry, 0).await;
-
-    let response = serve_harmony_responses_stream(
-        &ctx,
-        Arc::unwrap_or_clone(responses_request(false)),
-        anonymous(),
-        None,
-    )
-    .await;
-    assert_eq!(response.status(), http::StatusCode::OK);
-    first_response_read(&decode).await;
-    assert!(
-        decode_scheduler
-            .aborted_request_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty(),
-        "nothing is aborted while the client reads"
-    );
-
-    drop(response);
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    wait_for_abort(&decode_scheduler, deadline).await;
-    while prefill.load() != 0 || decode.load() != 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the sides' load stayed at {} and {} after the body was dropped",
-            prefill.load(),
-            decode.load()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-/// Harmony Responses over the gRPC PD path, the client leaving while the
-/// prefill side wedged after its first token: the prefill drain is cut by
-/// the client's leaving, both sides drop unmarked (the prefill engine
-/// receives the abort at once) and both sides' load returns with the body.
-#[tokio::test]
-async fn a_client_that_leaves_a_stalled_harmony_responses_pd_stream_during_the_prefill_aborts_both_sides_at_once(
-) {
-    let prefill_scheduler = GatedScheduler {
-        hold_after_first: true,
-        ..Default::default()
-    };
-    let prefill_port = spawn_stub(prefill_scheduler.clone()).await;
-    let decode_scheduler = GatedScheduler::default();
-    let decode_port = spawn_stub(decode_scheduler.clone()).await;
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let prefill = register_worker(&worker_registry, prefill_port, WorkerType::Prefill);
-    let decode = register_worker(&worker_registry, decode_port, WorkerType::Decode);
-    let ctx =
-        responses_context_over(Endpoint::Harmony, Mode::PrefillDecode, &worker_registry, 0).await;
-
-    let response = serve_harmony_responses_stream(
-        &ctx,
-        Arc::unwrap_or_clone(responses_request(false)),
-        anonymous(),
-        None,
-    )
-    .await;
-    assert_eq!(response.status(), http::StatusCode::OK);
-    first_response_read(&prefill).await;
-    assert!(
-        prefill_scheduler
-            .aborted_request_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty(),
-        "nothing is aborted while the client reads"
-    );
-
-    drop(response);
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    // Both sides drop unmarked: each engine receives the abort.
-    wait_for_abort(&prefill_scheduler, deadline).await;
-    wait_for_abort(&decode_scheduler, deadline).await;
-    while prefill.load() != 0 || decode.load() != 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the sides' load stayed at {} and {} after the body was dropped during the prefill",
-            prefill.load(),
-            decode.load()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-/// Harmony Responses, `background: true`: the generation outlives its
-/// client on purpose. The client leaves the stream once the engine's
-/// first token was read; nothing is aborted, the work runs to the
-/// engine's end and the record under the response id completes.
-#[tokio::test]
-async fn a_client_that_leaves_a_background_harmony_responses_stream_leaves_its_generation_to_complete(
-) {
-    // The engine's first token after a second, its end a second later:
-    // the client is gone in between.
-    let scheduler = GatedScheduler {
-        frame_gap: Some(Duration::from_secs(1)),
-        ..Default::default()
-    };
-    let port = spawn_stub(scheduler.clone()).await;
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let worker = register_worker(&worker_registry, port, WorkerType::Regular);
-    let ctx = responses_context_over(Endpoint::Harmony, Mode::Regular, &worker_registry, 1).await;
-    let request = responses_request(true);
-    let id = "resp_background_harmony_client_leaves";
-    let slot = ctx.background.admit(id).expect("a background slot");
-    store_record(
-        &ctx.response_storage,
-        &queued_response(id, &request),
-        &request,
-        None,
-        None,
-    )
-    .await
-    .expect("the queued record is stored");
-
-    let response = serve_harmony_responses_stream(
-        &ctx,
-        Arc::unwrap_or_clone(request),
-        anonymous(),
-        Some(BackgroundStream::new(slot)),
-    )
-    .await;
-    assert_eq!(response.status(), http::StatusCode::OK);
-    first_response_read(&worker).await;
-    assert_ne!(
-        stored_status(&ctx, id).await,
-        "completed",
-        "the client leaves before the generation ends"
-    );
-
-    drop(response);
-
-    background_generation_completes_unaborted(&ctx, id, &scheduler, &worker).await;
-}
-
-/// gRPC PD path: the prefill side answers on its own and reports when its
-/// phase ends; the decode side is still owed its first token when the
-/// client leaves, and reports with the dropped body. Both sides end with
-/// their load released, exactly once each.
 #[tokio::test]
 async fn cancelled_pd_stream_reports_the_prefill_and_decode_completions() {
     let hold = completion_request(true);
@@ -3187,10 +2601,6 @@ async fn cancelled_pd_stream_reports_the_prefill_and_decode_completions() {
     drop(hold);
 }
 
-/// gRPC PD path under prefill admission: the prefill side's load is a
-/// reservation in the admission gate rather than a bare guard, and it
-/// still reports the completion when the phase ends, so a cancelled
-/// request frees its slot for the next one.
 #[tokio::test]
 async fn cancelled_pd_stream_with_admitted_prefill_reports_and_frees_the_slot() {
     let hold = completion_request(true);
@@ -3222,7 +2632,6 @@ async fn cancelled_pd_stream_with_admitted_prefill_reports_and_frees_the_slot() 
         "the admitted prefill's reservation is released"
     );
     assert_eq!(decode.load(), 0);
-    // The one slot is free again: a new admission does not queue.
     let admitted = tokio::time::timeout(
         Duration::from_millis(500),
         admission.admit(None, select_worker(&prefill)),
@@ -3233,13 +2642,6 @@ async fn cancelled_pd_stream_with_admitted_prefill_reports_and_frees_the_slot() 
     drop(admitted);
     drop(hold);
 }
-
-// ------------------------------------------------------------------
-// DeepSeek-V4.1 parity through the pipeline with the real checkpoint
-// tokenizer: `DEEPSEEK_V41_MODEL_DIR`, else the tokenizer files fetched
-// once into the package's cache; skips only when the hub is unreachable,
-// like the tokenizer crate's parity test.
-// ------------------------------------------------------------------
 
 const V41_RENDER_FIXTURES: &str = include_str!(
     "../../../../../../crates/tokenizer/tests/fixtures/deepseek_v41/render_fixtures.json"
@@ -3256,8 +2658,6 @@ const V41_IMAGE_TOKEN_ID: u32 = 129264;
 /// the multimodal crate's goldens.
 const V41_CORN_TOKENS: usize = 189;
 
-/// The checkpoint's tokenizer directory, fetched on a blocking thread: the
-/// download blocks, and must not run on the runtime.
 async fn deepseek_v41_model_dir() -> Option<PathBuf> {
     tokio::task::spawn_blocking(tokenizer_cache::ensure_deepseek_v41_cached)
         .await
@@ -3275,8 +2675,6 @@ fn skip_no_tokenizer() {
     );
 }
 
-/// The recorded request (`messages`, kwargs) and reference ids of one
-/// tokenizer-crate fixture case.
 fn v41_fixture(name: &str) -> (serde_json::Value, Vec<u32>) {
     let render: serde_json::Value =
         serde_json::from_str(V41_RENDER_FIXTURES).expect("render fixtures");
@@ -3311,8 +2709,6 @@ async fn v41_components(
         HuggingFaceTokenizer::from_file(tokenizer_path.to_str().expect("utf-8 tokenizer path"))
             .expect("load the DeepSeek-V4.1 tokenizer"),
     ) as Arc<dyn Tokenizer>;
-    // The tokenizer's source is the checkpoint directory: the multimodal
-    // config registry reads `config.json` (image_token_id) from it.
     let source = dir.to_string_lossy().into_owned();
     tokenizer_registry
         .load(
@@ -3326,8 +2722,6 @@ async fn v41_components(
     shared_components(tokenizer_registry, worker_registry, with_multimodal)
 }
 
-/// Status, body, and the input ids and placeholders of every attempt a
-/// chat request produced.
 type ChatRun = (
     http::StatusCode,
     bytes::Bytes,
@@ -3335,12 +2729,10 @@ type ChatRun = (
     Vec<PlaceholderRanges>,
 );
 
-/// Runs one chat request against a recording TokenSpeed stub.
 async fn v41_run_chat(dir: &Path, request: serde_json::Value, with_multimodal: bool) -> ChatRun {
     v41_run_chat_on(dir, request, with_multimodal, &[]).await
 }
 
-/// [`v41_run_chat`] with `worker_labels` on the stub's worker.
 async fn v41_run_chat_on(
     dir: &Path,
     request: serde_json::Value,
@@ -3357,7 +2749,7 @@ async fn v41_run_chat_on(
     .await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker_with_labels(&worker_registry, port, WorkerType::Regular, worker_labels);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -3460,36 +2852,40 @@ async fn deepseek_v41_prompt_ids_match_the_reference_through_the_pipeline() {
     );
 }
 
-/// A renderer validation error (an effort level the reference rejects) is
-/// the client's mistake, so it surfaces as 400, not 500.
 #[tokio::test]
 async fn deepseek_v41_invalid_effort_is_a_bad_request() {
     let Some(dir) = deepseek_v41_model_dir().await else {
         skip_no_tokenizer();
         return;
     };
-    let (status, body, ids, _) = v41_run_chat(
-        &dir,
-        serde_json::json!({
-            "model": MODEL,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "turbo",
-            "max_tokens": 1,
-        }),
-        false,
-    )
-    .await;
-    let body = String::from_utf8_lossy(&body);
-    assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("Invalid reasoning effort"), "{body}");
-    assert!(ids.is_empty(), "nothing must reach the worker");
+    for effort in [
+        serde_json::json!("turbo"),
+        serde_json::json!(42),
+        serde_json::json!("42"),
+    ] {
+        let (status, body, ids, _) = v41_run_chat(
+            &dir,
+            serde_json::json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "reasoning_effort": effort,
+                "max_tokens": 1,
+            }),
+            false,
+        )
+        .await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, http::StatusCode::BAD_REQUEST, "{effort}: {body}");
+        assert!(
+            body.contains("DeepSeek V4.1 reasoning_effort invalid"),
+            "{effort}: {body}"
+        );
+        assert!(ids.is_empty(), "{effort}: nothing must reach the worker");
+    }
 }
 
-/// `medium` is a level of the checkpoint's own chat template (budget
-/// 62): the top-level field and the template kwarg both render it
-/// instead of refusing the request.
 #[tokio::test]
-async fn deepseek_v41_medium_effort_renders_the_checkpoints_budget() {
+async fn deepseek_v41_compatibility_efforts_render_the_level_the_api_maps_them_to() {
     let Some(dir) = deepseek_v41_model_dir().await else {
         skip_no_tokenizer();
         return;
@@ -3500,39 +2896,40 @@ async fn deepseek_v41_medium_effort_renders_the_checkpoints_budget() {
             .expect("utf-8 tokenizer path"),
     )
     .expect("load the DeepSeek-V4.1 tokenizer");
-    for request in [
-        serde_json::json!({
+    let request = |effort: &str, in_kwargs: bool| {
+        let mut body = serde_json::json!({
             "model": MODEL,
             "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "medium",
             "max_tokens": 1,
-        }),
-        serde_json::json!({
-            "model": MODEL,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"reasoning_effort": "medium"},
-            "max_tokens": 1,
-        }),
-    ] {
-        let (status, body, ids, _) = v41_run_chat(&dir, request.clone(), false).await;
-        assert_eq!(
-            status,
-            http::StatusCode::OK,
-            "{request}: {}",
-            String::from_utf8_lossy(&body)
-        );
-        let prompt = tokenizer.decode(&ids[0], false).expect("decode the prompt");
-        assert!(
-            prompt.contains("Reasoning Effort: 62 (range"),
-            "{request}: {prompt}"
-        );
+        });
+        if in_kwargs {
+            body["chat_template_kwargs"] = serde_json::json!({"reasoning_effort": effort});
+        } else {
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
+        body
+    };
+    for (effort, level) in [("medium", "high"), ("xhigh", "high"), ("minimal", "low")] {
+        for in_kwargs in [false, true] {
+            let (status, body, ids, _) =
+                v41_run_chat(&dir, request(effort, in_kwargs), false).await;
+            assert_eq!(
+                status,
+                http::StatusCode::OK,
+                "{effort}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let (_, _, level_ids, _) = v41_run_chat(&dir, request(level, in_kwargs), false).await;
+            assert_eq!(ids, level_ids, "{effort} renders {level}'s prompt");
+            let prompt = tokenizer.decode(&ids[0], false).expect("decode the prompt");
+            assert!(
+                prompt.contains("Reasoning Effort: ") && prompt.ends_with("<think>"),
+                "{effort}: {prompt}"
+            );
+        }
     }
 }
 
-/// One image expands to exactly the reference span: `<｜deepseek_image｜>`
-/// is inlined at the part's position by the renderer and replaced by
-/// `image_token_id` repeated once per span position (189 for the corn
-/// example), and the worker is told that span as the placeholder range.
 #[tokio::test]
 async fn deepseek_v41_image_expands_to_the_reference_span() {
     let Some(dir) = deepseek_v41_model_dir().await else {
@@ -3583,9 +2980,6 @@ async fn deepseek_v41_image_expands_to_the_reference_span() {
     assert_eq!(mm, vec![vec![(first as u32, V41_CORN_TOKENS as u32)]]);
 }
 
-/// A dispatch the engine answered with RESOURCE_EXHAUSTED is counted as
-/// the rate-limit error the client reads in the 429 body, not as an
-/// internal error of the router.
 #[test]
 fn a_dispatch_the_engine_throttled_is_counted_as_a_rate_limit_error() {
     let worker_registry = Arc::new(WorkerRegistry::new());
@@ -3619,10 +3013,6 @@ fn a_dispatch_the_engine_throttled_is_counted_as_a_rate_limit_error() {
     assert!(line.ends_with(" 1"), "{line}");
 }
 
-/// Two dispatch failures of one class with different causes are two
-/// series of the error family, one per `reason`, that sum to the count
-/// the family had before the label existed; the gateway's own refusal
-/// carries the reason its code names.
 #[test]
 fn a_router_error_carries_the_reason_behind_its_class() {
     use crate::{observability::metrics::test_support::render_with_recorder, routers::error};
@@ -3668,9 +3058,6 @@ fn a_router_error_carries_the_reason_behind_its_class() {
     assert_eq!(value("unavailable", "no_available_workers"), 1);
 }
 
-/// The same image to the same model served by a worker without a vision
-/// encoder: refused with a 400 in preparation, nothing preprocessed or
-/// dispatched (the engine would admit the request and never schedule it).
 #[tokio::test]
 async fn deepseek_v41_image_to_a_language_model_only_worker_is_refused() {
     let Some(dir) = deepseek_v41_model_dir().await else {
@@ -3704,11 +3091,6 @@ async fn deepseek_v41_image_to_a_language_model_only_worker_is_refused() {
     assert!(mm.is_empty(), "nothing must be preprocessed");
 }
 
-/// The same image with the worker labels discovery derives from each
-/// servicer's `GetModelInfo`: a servicer that left `supports_vision`
-/// unset (SGLang, TokenSpeed) gives no verdict, so the image is
-/// preprocessed and dispatched as to any vision worker; vLLM's deliberate
-/// `false` refuses it.
 #[tokio::test]
 async fn deepseek_v41_image_follows_the_servicer_vision_verdict() {
     let Some(dir) = deepseek_v41_model_dir().await else {
@@ -3763,7 +3145,6 @@ async fn deepseek_v41_image_follows_the_servicer_vision_verdict() {
     assert!(ids.is_empty(), "nothing must reach the worker");
 }
 
-/// The one `smg_worker_errors_total` sample of the regular gRPC workers.
 fn regular_worker_error_line(rendered: &str) -> &str {
     rendered
         .lines()
@@ -3775,10 +3156,6 @@ fn regular_worker_error_line(rendered: &str) -> &str {
         .unwrap_or_else(|| panic!("a worker error is counted:\n{rendered}"))
 }
 
-/// Every attempt a worker refuses before the first token is one sample of
-/// `smg_worker_errors_total` under the worker's labels, however the
-/// breaker is charged (once per request): three UNAVAILABLE starts of one
-/// request are three worker errors and one breaker failure.
 #[test]
 fn a_refusal_before_the_first_token_counts_against_the_worker_once_per_attempt() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -3815,10 +3192,6 @@ fn a_refusal_before_the_first_token_counts_against_the_worker_once_per_attempt()
     assert!(line.ends_with(" 3"), "one sample per attempt: {line}");
 }
 
-/// A worker stream that fails after its first frame, read into a
-/// non-streamed answer, is the worker's failure as it is for a streamed
-/// one: one sample of `smg_worker_errors_total`, `engine_error` for the
-/// engine's own report.
 #[test]
 fn a_worker_stream_that_fails_mid_way_counts_against_the_worker_for_a_non_streamed_answer() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -3851,11 +3224,6 @@ fn a_worker_stream_that_fails_mid_way_counts_against_the_worker_for_a_non_stream
     assert!(line.ends_with(" 1"), "{line}");
 }
 
-/// A completion for a model nobody serves and no tokenizer knows is
-/// refused by the preparation stage with the 404, before selection: the
-/// pipeline reports it once (the response marked, so the stage line and
-/// the access log keep quiet) and writes no ERROR event. The one refusal
-/// path a stage-level test cannot reach.
 #[tokio::test]
 async fn a_404_from_the_preparation_stage_is_reported_once_and_marked() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3873,22 +3241,17 @@ async fn a_404_from_the_preparation_stage_is_reported_once_and_marked() {
         }
     }
     let errors = Arc::new(AtomicUsize::new(0));
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::registry().with(ErrorCounter(Arc::clone(&errors))),
-    );
+    let _subscriber = test_subscriber(ErrorCounter(Arc::clone(&errors)));
     let worker_registry = Arc::new(WorkerRegistry::new());
     let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
     let components = Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
         tokenizer_registry: Arc::new(TokenizerRegistry::new()),
         worker_registry,
-        tool_parser_factory: ToolParserFactory::default(),
-        reasoning_parser_factory: ReasoningParserFactory::default(),
         parser_resolver: utils::ParserResolver::disabled(),
         multimodal: None,
         tokenizer_autoload: true,
         tokenizer_load_failures: Arc::default(),
-        parser: ParserChoice::Legacy,
     });
 
     let response = pipeline
@@ -3919,9 +3282,6 @@ async fn a_404_from_the_preparation_stage_is_reported_once_and_marked() {
     );
 }
 
-/// A refusal the gateway answers on its own (every worker of the model
-/// unavailable) is counted as `unavailable`, not as a backend's error: no
-/// worker was contacted.
 #[test]
 fn a_refusal_for_a_drained_pool_is_counted_as_unavailable_not_as_a_backend_error() {
     let worker_registry = Arc::new(WorkerRegistry::new());
@@ -3938,9 +3298,8 @@ fn a_refusal_for_a_drained_pool_is_counted_as_unavailable_not_as_a_backend_error
     let line = rendered
         .lines()
         .find(|line| {
-            // The model label is bounded to the served models (an
-            // unregistered one reads "other"), so the line is found by
-            // its router, as the HTTP and PD tests find theirs.
+            // The model label is bounded to the served models (an unregistered one reads "other"),
+            // so the line is found by its router.
             line.starts_with("smg_router_request_errors_total{")
                 && line.contains(&format!("router_type=\"{}\"", metrics_labels::ROUTER_GRPC))
         })
@@ -3949,13 +3308,6 @@ fn a_refusal_for_a_drained_pool_is_counted_as_unavailable_not_as_a_backend_error
     assert!(line.ends_with(" 1"), "{line}");
 }
 
-/// The gateway's request timeout on a gRPC worker, in the shapes the
-/// issue's reproduction had: a streamed completion whose engine takes
-/// the request and says nothing ends at the deadline with the HTTP
-/// path's `stream_error` event under the timeout's code and message and
-/// `[DONE]`,
-/// the engine receives the abort for that request before the client
-/// reads the event, and the worker's load goes with the body.
 #[tokio::test]
 async fn a_streamed_request_to_a_silent_worker_ends_at_the_request_timeout_and_is_aborted() {
     let (pipeline, worker, scheduler, components) =
@@ -3996,9 +3348,6 @@ async fn a_streamed_request_to_a_silent_worker_ends_at_the_request_timeout_and_i
     assert_aborted_and_released(&scheduler, &worker).await;
 }
 
-/// The same request non-streamed is the HTTP path's 504 for its client
-/// timeout, `call_upstream_timeout`, at the deadline; the engine request
-/// is aborted and the slot released as for the streamed one.
 #[tokio::test]
 async fn a_non_streamed_request_to_a_silent_worker_is_the_504_at_the_request_timeout() {
     let (pipeline, worker, scheduler, components) =
@@ -4023,10 +3372,65 @@ async fn a_non_streamed_request_to_a_silent_worker_is_the_504_at_the_request_tim
     assert_aborted_and_released(&scheduler, &worker).await;
 }
 
-/// A worker that never answers the call that opens the stream (the
-/// request never admitted, the servicer wedged before its first frame)
-/// is bounded by the same deadline: the call is dropped at the deadline,
-/// which cancels it on the worker, and the client reads the 504.
+#[tokio::test]
+async fn a_non_streamed_request_cut_at_the_request_timeout_counts_against_the_workers_breaker() {
+    let (single, worker, _scheduler, single_components) =
+        silent_worker_pipeline(SilentShape::Stream, REQUEST_TIMEOUT).await;
+
+    let prefill_port = spawn_stub(GatedScheduler::default()).await;
+    let decode_port = spawn_stub(GatedScheduler {
+        frame_gap: Some(Duration::from_secs(3600)),
+        ..Default::default()
+    })
+    .await;
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker(&registry, prefill_port, WorkerType::Prefill);
+    let decode = register_worker(&registry, decode_port, WorkerType::Decode);
+    let deps = PipelineDeps::new(
+        registry.clone(),
+        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        None,
+        None,
+        Duration::from_secs(60),
+    )
+    .with_request_timeout(REQUEST_TIMEOUT);
+    let pair = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+        .expect("completion pipeline");
+    let pair_components = components(Arc::clone(&registry)).await;
+
+    let mut failures = Vec::new();
+    for (pipeline, components, cut) in [
+        (single, single_components, worker),
+        (pair, pair_components, decode),
+    ] {
+        let response = tokio::time::timeout(
+            CASE_CAP,
+            pipeline.execute_completion(
+                completion(false),
+                None,
+                MODEL.to_string(),
+                components,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("the request timeout answers");
+        assert_eq!(response.status(), http::StatusCode::GATEWAY_TIMEOUT);
+        let cut = cut
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("a basic worker");
+        failures.push(cut.circuit_breaker.load().total_failures());
+    }
+    assert_eq!(
+        failures,
+        [1, 1],
+        "the single worker, then the pair's decode worker"
+    );
+}
+
 #[tokio::test]
 async fn a_call_the_worker_never_answers_is_the_504_at_the_request_timeout() {
     let (pipeline, worker, _scheduler, components) =
@@ -4051,8 +3455,33 @@ async fn a_call_the_worker_never_answers_is_the_504_at_the_request_timeout() {
     assert_eq!(worker.load(), 0, "the slot goes with the answer");
 }
 
-/// A worker that answers within the timeout is not touched by it: the
-/// completion arrives whole, the engine sees no abort.
+#[tokio::test]
+async fn streamed_requests_one_after_another_to_a_silent_worker_open_its_breaker() {
+    let (pipeline, worker, _scheduler, components) =
+        silent_worker_pipeline(SilentShape::Stream, REQUEST_TIMEOUT).await;
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+        let response = pipeline
+            .execute_completion(
+                completion(true),
+                None,
+                MODEL.to_string(),
+                Arc::clone(&components),
+                None,
+                None,
+                None,
+            )
+            .await;
+        tokio::time::timeout(
+            CASE_CAP,
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("the request timeout ends the body")
+        .expect("drain body");
+    }
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+}
+
 #[tokio::test]
 async fn a_request_that_completes_before_the_request_timeout_is_unchanged() {
     let scheduler = GatedScheduler::default();
@@ -4060,7 +3489,7 @@ async fn a_request_that_completes_before_the_request_timeout_is_unchanged() {
     let port = spawn_stub(scheduler).await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     let worker = register_worker(&worker_registry, port, WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -4102,10 +3531,47 @@ async fn a_request_that_completes_before_the_request_timeout_is_unchanged() {
     assert_eq!(worker.load(), 0);
 }
 
-/// A worker whose process is gone refuses the dial under the next call. The
-/// client's answer is that failure without the worker's address; the
-/// gateway's own line names the worker.
-#[cfg(unix)]
+#[tokio::test]
+async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
+    let port = spawn_stub(GatedScheduler {
+        frame_gap: Some(Duration::from_secs(3600)),
+        ..Default::default()
+    })
+    .await;
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    register_worker(&worker_registry, port, WorkerType::Regular);
+    let deps = PipelineDeps::new(
+        worker_registry.clone(),
+        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        None,
+        None,
+        Duration::from_secs(60),
+    )
+    .with_request_timeout(REQUEST_TIMEOUT);
+    let ctx = responses_context_with_deps(Endpoint::Chat, Mode::Regular, &deps, 0).await;
+    let response = route_responses(
+        &ctx,
+        responses_request(false),
+        None,
+        anonymous(),
+        MODEL.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let body = tokio::time::timeout(
+        CASE_CAP,
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the request timeout ends the body")
+    .expect("drain body");
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("\"code\":\"call_upstream_timeout\""),
+        "the event names the timeout as the 504 does: {body}"
+    );
+}
+
 #[tokio::test]
 async fn a_refused_dial_is_answered_without_the_workers_address() {
     use smg_worker::test_support::RefusedAddress;
@@ -4115,14 +3581,14 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
 
     // The worker comes up on a port that stays taken after it: the port
     // refuses again once the worker's listener is gone.
-    let address = RefusedAddress::reserve_shared();
+    let address = RefusedAddress::reserve();
     let router =
         Server::builder().add_service(TokenSpeedSchedulerServer::new(GatedScheduler::default()));
     let (stop, stopped) = oneshot::channel();
-    let server = serve_until(router, address.listen_shared(), stopped);
+    let server = serve_until(router, address.listen(), stopped);
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, address.port(), WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -4144,13 +3610,9 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
         )
     };
 
-    // The worker serves a request: the gateway holds its connection from
-    // here on.
     assert_eq!(request().await.status(), http::StatusCode::OK);
-    // The worker goes away: it stops listening and closes that connection
-    // with a GOAWAY. Its task ends after the gateway's side has answered the
-    // ping the worker sends behind that frame, so the gateway has read the
-    // GOAWAY when the next request starts, and that request dials.
+    // The worker's task ends only after the gateway has answered the ping behind the GOAWAY, so the
+    // gateway has read the GOAWAY when the next request starts and that request dials.
     stop.send(())
         .expect("the worker serves until it is stopped");
     tokio::time::timeout(CASE_CAP, server)
@@ -4180,20 +3642,60 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
     );
 }
 
-/// The request timeout under test and the cap a gateway without it fails at.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stopped_test_worker_ends_once_its_port_refuses() {
+    use std::os::fd::AsFd;
+
+    use smg_worker::test_support::RefusedAddress;
+    use tokio::sync::oneshot;
+
+    use crate::routers::grpc::test_engine::serve_until;
+
+    let address = RefusedAddress::reserve();
+    let listener = address.listen();
+    let copy = listener
+        .as_fd()
+        .try_clone_to_owned()
+        .expect("a copy of the listening socket");
+    let router =
+        Server::builder().add_service(TokenSpeedSchedulerServer::new(GatedScheduler::default()));
+    let (stop, stopped) = oneshot::channel();
+    let server = serve_until(router, listener, stopped);
+    stop.send(())
+        .expect("the worker serves until it is stopped");
+
+    // The copy closes a moment behind the stop; the dial is made the instant
+    // the worker's task has ended.
+    let closes = async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(copy);
+    };
+    let dials = async move {
+        tokio::time::timeout(CASE_CAP, server)
+            .await
+            .expect("the worker's task ends")
+            .expect("the worker's task");
+        tokio::net::TcpStream::connect(("127.0.0.1", address.port())).await
+    };
+    let (dial, ()) = tokio::join!(dials, closes);
+    let refused = dial.expect_err("the port took a dial behind the end of the worker's task");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "the port refuses the dial: {refused}"
+    );
+}
+
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(300);
 const CASE_CAP: Duration = Duration::from_secs(10);
 
-/// Where the worker falls silent: after it answered the call with an
-/// open stream (`Stream`), or before answering the call at all (`Call`).
 #[derive(Clone, Copy)]
 enum SilentShape {
     Stream,
     Call,
 }
 
-/// A completion pipeline with `request_timeout` over one stub worker that
-/// takes the request and is silent for longer than any case runs.
 async fn silent_worker_pipeline(
     shape: SilentShape,
     request_timeout: Duration,
@@ -4217,7 +3719,7 @@ async fn silent_worker_pipeline(
     let port = spawn_stub(scheduler.clone()).await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     let worker = register_worker(&worker_registry, port, WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -4243,7 +3745,6 @@ fn completion(stream: bool) -> Arc<CompletionRequest> {
     )
 }
 
-/// The HTTP path's 504 for its client timeout, at the deadline.
 async fn assert_timeout_response(response: Response, elapsed: Duration) {
     assert_eq!(response.status(), http::StatusCode::GATEWAY_TIMEOUT);
     assert!(
@@ -4264,8 +3765,6 @@ async fn assert_timeout_response(response: Response, elapsed: Duration) {
     );
 }
 
-/// The stub received the abort for the one request it saw, and the
-/// worker's load is back to zero.
 async fn assert_aborted_and_released(scheduler: &GatedScheduler, worker: &Arc<dyn Worker>) {
     let request_id = scheduler
         .seen_request_ids
@@ -4296,13 +3795,6 @@ async fn assert_aborted_and_released(scheduler: &GatedScheduler, worker: &Arc<dy
     }
 }
 
-/// Media the request got wrong as it sent it is refused under the media
-/// stage's own `invalid_multimodal_request`, a 400 with the connector's
-/// words, and nothing reaches the worker: a data URL that is not base64, one
-/// with no comma, one in the non-base64 form, a payload that is not an
-/// image, a URL that does not parse, a host the policy refuses, and a
-/// `max_long_side_pixel` out of range. Before, every one of these was a
-/// `media_fetch_failed` with nothing fetched.
 #[tokio::test]
 async fn deepseek_v41_media_refused_as_sent_answers_the_media_stages_code() {
     let Some(dir) = deepseek_v41_model_dir().await else {
@@ -4381,21 +3873,14 @@ async fn deepseek_v41_media_refused_as_sent_answers_the_media_stages_code() {
     }
 }
 
-/// A generate request in another runtime's message type than the client's
-/// is refused by the dispatch with both runtimes named, where it used to
-/// panic the request's task: the status of a call the wire does not have, a
-/// 501 for the client. Every message type against every other runtime's
-/// client.
 #[tokio::test]
 async fn a_request_of_another_runtime_is_refused_by_the_dispatch_by_name() {
     use smg_grpc_client::{mlx_proto, sglang_proto, trtllm_proto};
 
     use crate::routers::grpc::{client::GrpcClient, proto_wrapper::ProtoGenerateRequest};
 
-    /// A default request of one message type.
     type Make = fn() -> ProtoGenerateRequest;
 
-    // A transport listener is enough: the dispatch refuses before any RPC.
     let scheduler = GatedScheduler::default();
     let calls = Arc::clone(&scheduler.calls);
     let port = spawn_stub(scheduler).await;
@@ -4444,10 +3929,6 @@ async fn a_request_of_another_runtime_is_refused_by_the_dispatch_by_name() {
     );
 }
 
-/// No worker receives a refused request, so the dispatch unlinks the
-/// shared-memory segment its multimodal input rides in, as the arms that
-/// fail to send unlink theirs: in each message type whose payloads ride
-/// shared memory.
 #[tokio::test]
 #[cfg(target_os = "linux")]
 async fn a_refused_request_leaves_no_shared_memory_segment_behind() {
@@ -4467,13 +3948,11 @@ async fn a_refused_request_leaves_no_shared_memory_segment_behind() {
     };
     let (in_vllm, in_tokenspeed) = (segment(), segment());
     let names = [in_vllm.name.clone(), in_tokenspeed.name.clone()];
-    // Where the transport keeps its segments.
     let on_file = |name: &String| Path::new("/dev/shm").join(name).exists();
     assert!(
         names.iter().all(on_file),
         "the segments are on file before the dispatch"
     );
-    // Each request with a client of another runtime.
     let refused = [
         (
             "tokenspeed",
@@ -4516,17 +3995,12 @@ async fn a_refused_request_leaves_no_shared_memory_segment_behind() {
     );
 }
 
-/// The embedding dispatch answers a request in another runtime's message
-/// type as the generate dispatch does, where it used to panic the request's
-/// task: each message type against each client that has an embedding call
-/// of another type or none of its own.
 #[tokio::test]
 async fn an_embedding_request_of_another_runtime_is_refused_by_the_dispatch_by_name() {
     use smg_grpc_client::sglang_proto;
 
     use crate::routers::grpc::{client::GrpcClient, proto_wrapper::ProtoEmbedRequest};
 
-    /// A default request of one message type.
     type Make = fn() -> ProtoEmbedRequest;
 
     let scheduler = GatedScheduler::default();

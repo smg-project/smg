@@ -53,9 +53,15 @@ impl ModelProcessorSpec for Phi3VisionSpec {
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image => Ok(Box::new(Phi3VisionProcessor::from_preprocessor_config(
-                preprocessor_config,
-            ))),
+            Modality::Image => {
+                let processor = Phi3VisionProcessor::from_unchecked_config(preprocessor_config)
+                    .map_err(|error| ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: self.name(),
+                        modality,
+                        reason: error.to_string(),
+                    })?;
+                Ok(Box::new(processor))
+            }
             _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
@@ -82,7 +88,7 @@ mod tests {
     use serde_json::json;
 
     use crate::{
-        registry::{test_helpers::*, ModelMetadata, ModelRegistry},
+        registry::{test_helpers::*, ModelMetadata, ModelRegistry, ModelRegistryError},
         test_support::create_test_image,
         types::{ImageSize, Modality},
         vision::PreProcessorConfig,
@@ -129,10 +135,6 @@ mod tests {
         assert_eq!(spec.name(), "phi3_v");
     }
 
-    /// The spec builds its processor from the checkpoint's preprocessor
-    /// config: a `num_crops` of 4 yields five tiles (the global view and the
-    /// four crops) and the token count of the 672x672 HD image, where the
-    /// sixteen-crop default yields seventeen tiles and the 1344x1344 count.
     #[test]
     fn the_crop_count_is_the_preprocessor_configs_num_crops() {
         let tokenizer = TestTokenizer::new(&[("<|image|>", 555)]);
@@ -168,10 +170,25 @@ mod tests {
             "(2 * 2 + 1) * 144 + 1 + (2 + 1) * 12"
         );
         assert_eq!(processor.calculate_num_tokens(256, 256).unwrap(), 757);
+        for refused in [
+            r#"{"num_crops": 0}"#,
+            r#"{"num_crops": 12782641}"#,
+            r#"{"num_crops": 0, "image_mean": [0.5]}"#,
+            r#"{"num_crops": 0, "image_mean": []}"#,
+            r#"{"image_std": [0.5, 0.5]}"#,
+            r#"{"image_std": [0.5, 0.0, 0.5]}"#,
+        ] {
+            let config_of = PreProcessorConfig::from_json(refused).unwrap();
+            assert!(
+                matches!(
+                    spec.vision_processor(&config, &config_of, Modality::Image),
+                    Err(ModelRegistryError::InvalidPreprocessorConfig { .. })
+                ),
+                "{refused}"
+            );
+        }
     }
 
-    /// A checkpoint whose config names no crop count keeps the family's
-    /// sixteen-crop default.
     #[test]
     fn a_config_without_num_crops_keeps_the_sixteen_crop_default() {
         let tokenizer = TestTokenizer::new(&[("<|image|>", 555)]);

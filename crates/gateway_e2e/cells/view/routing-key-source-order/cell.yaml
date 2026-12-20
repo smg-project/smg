@@ -1,0 +1,22 @@
+shows: Of two sources of the routing key, the first one a request carries gives its key, and the second only where the first is absent.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One x-first value, and a new x-second value for each request: were
+  # x-second the key, four keys would be placed in turn.
+  - send:
+      as: both
+      count: 4
+      headers: { x-first: talk-1, x-second: "turn-${n}" }
+  # x-second alone: one value, one key.
+  - send: { as: second, count: 4, headers: { x-second: talk-2 } }
+  # A new x-second value each time: a new key each time, in turn.
+  - send: { as: fresh, count: 4, headers: { x-second: "fresh-${n}" } }
+
+expect:
+  - answers: { of: both, status: 200, one_worker: true }
+  - answers: { of: second, status: 200, one_worker: true }
+  - answers: { of: fresh, status: 200, worker: { a: 2, b: 2 } }

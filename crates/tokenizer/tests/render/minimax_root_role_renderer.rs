@@ -82,37 +82,29 @@ use tempfile::TempDir;
 
 use crate::common;
 
-/// The template with the root branch and its cases.
 const M3_TEMPLATE_PATH: &str = "tests/fixtures/minimax_m3/chat_template.jinja";
 const M3_TEMPLATE: &str = include_str!("../fixtures/minimax_m3/chat_template.jinja");
 const M3_RENDER_FIXTURES: &str = include_str!("../fixtures/minimax_m3/render_fixtures.json");
-/// The template without a root branch and its cases.
 const M2_TEMPLATE_PATH: &str = "tests/fixtures/minimax_m2/chat_template.jinja";
 const M2_TEMPLATE: &str = include_str!("../fixtures/minimax_m2/chat_template.jinja");
 const M2_RENDER_FIXTURES: &str = include_str!("../fixtures/minimax_m2/render_fixtures.json");
+const M31_TEMPLATE_PATH: &str = "tests/fixtures/minimax_m31/chat_template.jinja";
+const M31_TEMPLATE: &str = include_str!("../fixtures/minimax_m31/chat_template.jinja");
 
-/// The model id the requests are normalized under: it selects the MiniMax
-/// provider profile, the one that accepts the `root` role, for both
-/// templates (the profile goes by the vendor's name, not the checkpoint).
+/// The model id selects the MiniMax provider profile, the one that accepts the `root` role, for
+/// every template; the profile goes by the vendor's name, not the checkpoint.
 const MODEL: &str = "MiniMax-M3";
 
-/// One request as a client sends it, with the template's prompt for it.
-/// Unknown fields are rejected so a regenerated fixture carrying a new knob
-/// fails here instead of rendering with it ignored.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
     name: String,
     messages: Vec<Value>,
-    /// The list the template was given when the gateway reshapes the
-    /// request before the render; absent when it renders the request as is.
     #[serde(default)]
     rendered_from: Option<Vec<Value>>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
     text: String,
-    /// The text's ids under the checkpoint's tokenizer; the cases of the
-    /// template without a root branch record the text only.
     #[serde(default)]
     ids: Vec<u32>,
 }
@@ -138,8 +130,6 @@ fn fixture_path(relative: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative)
 }
 
-/// A tokenizer that renders with the given fixture template, whatever
-/// template the tokenizer's own directory carries.
 fn tokenizer_with_template(tokenizer_json: &Path, template: &str) -> HuggingFaceTokenizer {
     HuggingFaceTokenizer::from_file_with_chat_template(
         tokenizer_json.to_str().expect("UTF-8 path"),
@@ -148,17 +138,12 @@ fn tokenizer_with_template(tokenizer_json: &Path, template: &str) -> HuggingFace
     .expect("the tokenizer with the fixture template should load")
 }
 
-/// A minimal tokenizer rendering with the given fixture template.
 fn minimal_tokenizer_with_template(temp: &TempDir, template: &str) -> HuggingFaceTokenizer {
     let tokenizer_json = temp.path().join("tokenizer.json");
     fs::write(&tokenizer_json, common::MIN_TOKENIZER_JSON).expect("tokenizer.json");
     tokenizer_with_template(&tokenizer_json, template)
 }
 
-/// The case's messages as the gateway hands them to the template: the
-/// request deserialized and normalized under its provider profile (what
-/// `ValidatedJson` does before the chat path runs), then every message
-/// serialized the way the chat path does.
 fn messages_as_rendered(case: &Case) -> Vec<Value> {
     let mut request: ChatCompletionRequest = serde_json::from_value(json!({
         "model": MODEL,
@@ -193,9 +178,6 @@ fn render(tok: &HuggingFaceTokenizer, case: &Case) -> String {
         .unwrap_or_else(|e| panic!("case {}: render failed: {e}", case.name))
 }
 
-/// The texts of the request's leading instruction messages (root, system
-/// and developer messages before the first turn): whatever slot the template
-/// gives them, every one of them has to be in the prompt.
 fn leading_instruction_texts(case: &Case) -> Vec<&str> {
     case.messages
         .iter()
@@ -209,9 +191,6 @@ fn leading_instruction_texts(case: &Case) -> Vec<&str> {
         .collect()
 }
 
-/// The case's text and ids against the template rendered with the given
-/// tokenizer: the request through the profile and the renderer, and, for a
-/// reshaped request, the recorded list straight through the template too.
 fn check_case(tok: &HuggingFaceTokenizer, case: &Case, check_ids: bool) {
     let name = &case.name;
     let text = render(tok, case);
@@ -246,9 +225,6 @@ fn check_case(tok: &HuggingFaceTokenizer, case: &Case, check_ids: bool) {
     }
 }
 
-/// The templates under test keep the shapes the fixtures were recorded
-/// from: a regenerated fixture that lost them would make the parity below
-/// meaningless.
 #[test]
 fn the_fixture_templates_keep_their_role_mappings() {
     for line in [
@@ -276,8 +252,6 @@ fn the_fixture_templates_keep_their_role_mappings() {
     }
 }
 
-/// Through the template with the root branch, the rendered text equals the
-/// template's own prompt, case by case, with every leading instruction in it.
 #[test]
 fn root_messages_render_as_the_template_with_the_root_branch_does() {
     let temp = TempDir::new().expect("temp dir");
@@ -287,9 +261,6 @@ fn root_messages_render_as_the_template_with_the_root_branch_does() {
     }
 }
 
-/// Through a template without a root branch, a root message renders as the
-/// system message, a system message after it merged into that one, and the
-/// text equals the template's own prompt for that list.
 #[test]
 fn root_messages_render_in_the_system_slot_of_a_template_without_a_root_branch() {
     let temp = TempDir::new().expect("temp dir");
@@ -299,8 +270,6 @@ fn root_messages_render_in_the_system_slot_of_a_template_without_a_root_branch()
     }
 }
 
-/// With the checkpoint's tokenizer, the rendered text encodes to the ids of
-/// the template's own prompt (the template with the root branch).
 #[test]
 fn root_message_ids_match_the_template_with_the_root_branch() {
     let Some(model_dir) = common::ensure_minimax_m3_cached() else {
@@ -313,4 +282,92 @@ fn root_message_ids_match_the_template_with_the_root_branch() {
     for case in &fixtures(M3_RENDER_FIXTURES).cases {
         check_case(&tok, case, true);
     }
+}
+
+#[test]
+fn the_date_and_location_of_a_root_message_reach_the_template() {
+    let root = json!({
+        "role": "root",
+        "content": "Answer in French.",
+        "current_date": "2026-03-14",
+        "current_location": "Lyon, France",
+    });
+    let mut root_as_system = root.clone();
+    root_as_system["role"] = json!("system");
+    let user = json!({"role": "user", "content": "Bonjour"});
+    let slot = "Answer in French.\nCurrent date: 2026-03-14\nCurrent location: Lyon, France";
+
+    for (path, template, as_sent) in [
+        (
+            M31_TEMPLATE_PATH,
+            M31_TEMPLATE,
+            [root.clone(), user.clone()],
+        ),
+        (
+            M2_TEMPLATE_PATH,
+            M2_TEMPLATE,
+            [root_as_system, user.clone()],
+        ),
+    ] {
+        for field in [
+            "system_message.current_date",
+            "system_message.current_location",
+        ] {
+            assert!(template.contains(field), "{path} does not read {field}");
+        }
+        let temp = TempDir::new().expect("temp dir");
+        let tok = minimal_tokenizer_with_template(&temp, path);
+        let case = Case {
+            name: format!("a dated root through {path}"),
+            messages: vec![root.clone(), user.clone()],
+            rendered_from: None,
+            tools: None,
+            text: String::new(),
+            ids: Vec::new(),
+        };
+        let direct = tok
+            .apply_chat_template(&as_sent, params(&case))
+            .unwrap_or_else(|e| panic!("{path}: render of the list as sent failed: {e}"));
+        assert!(
+            direct.contains(slot),
+            "{path}: the template itself does not print the two lines:\n{direct}"
+        );
+        assert_eq!(
+            render(&tok, &case),
+            direct,
+            "{path}: the prompt differs from the template's rendering of the request as sent"
+        );
+    }
+}
+
+#[test]
+fn a_system_message_behind_a_dated_root_merges_it_without_its_date_and_location() {
+    let temp = TempDir::new().expect("temp dir");
+    let tok = minimal_tokenizer_with_template(&temp, M2_TEMPLATE_PATH);
+    let case = Case {
+        name: "a dated root, then a system message".to_string(),
+        messages: vec![
+            json!({
+                "role": "root",
+                "content": "Answer in French.",
+                "current_date": "2026-03-14",
+                "current_location": "Lyon, France",
+            }),
+            json!({"role": "system", "content": "Be terse."}),
+            json!({"role": "user", "content": "Bonjour"}),
+        ],
+        rendered_from: None,
+        tools: None,
+        text: String::new(),
+        ids: Vec::new(),
+    };
+    let prompt = render(&tok, &case);
+    assert!(
+        prompt.contains("Answer in French.\n\nBe terse."),
+        "the two texts are not merged into one system message:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("Current date:") && !prompt.contains("Current location:"),
+        "the merged system message printed a date or a location line:\n{prompt}"
+    );
 }

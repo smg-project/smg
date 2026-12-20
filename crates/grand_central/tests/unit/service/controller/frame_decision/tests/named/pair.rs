@@ -1,0 +1,1127 @@
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use parking_lot::Mutex;
+use smg_worker::load::state::LoadSnapshot;
+
+use super::{
+    super::{
+        at_prefill, file, holder, keyed, pairs_of, served_pair, shed_of, side_member, staged,
+        taken_at, Checked, Part, GATEWAY, OTHER,
+    },
+    list_order, naming, Refuses, MISSED,
+};
+use crate::{
+    document::spec::{AppliedSpec, OverloadSpec, PolicySpec},
+    engine::{
+        decision::{Decision, PairSide, ShedReason},
+        framework::Filter,
+        view::{Candidate, Constraints, RequestFacts, Role, WireModes, WorkerId},
+    },
+    service::{
+        controller::frame_decision::{decide_pair, sides_named, FrameBuffers, PairBooked},
+        proto,
+    },
+    stages::{lifecycle::Lifecycle, registry::StageRegistry},
+    store::{GatewayId, MemoryStore},
+    worker_host::{Members, Objects},
+};
+
+const RING: &str = "consistent_hashing";
+
+const TURNS: &str = "round_robin";
+
+fn pair_store_in(
+    catalog: &StageRegistry,
+    (prefill, decode): (&str, &str),
+    edit: impl FnOnce(&mut PolicySpec),
+) -> Arc<MemoryStore> {
+    let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
+    document.generation = 1;
+    edit(&mut document);
+    let store = Arc::new(MemoryStore::new());
+    store
+        .apply(staged(&document, catalog))
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    store
+}
+
+fn pair_store(prefill: &str, decode: &str) -> Arc<MemoryStore> {
+    pair_store_in(&StageRegistry::builtin(), (prefill, decode), |_| {})
+}
+
+fn rings() -> Arc<MemoryStore> {
+    pair_store(RING, RING)
+}
+
+fn without_target(document: &mut PolicySpec) {
+    let block = document.view.routing_key.as_mut();
+    let block = block.expect("the ring's block of sources");
+    block.sources.retain(|source| !source.target);
+}
+
+fn with_target(document: &mut PolicySpec) {
+    let rings = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
+    let block = rings.view.routing_key.clone();
+    let mut block = block.expect("the ring's block of sources");
+    block.sources.drain(1..block.sources.len() - 1);
+    assert!(block.sources.last().is_some_and(|source| source.target));
+    document.view.routing_key = Some(block);
+}
+
+fn side<const N: usize>(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    role: Role,
+    names: [(&'static str, Option<GatewayId>); N],
+) -> [(&'static str, WorkerId); N] {
+    names.map(|(name, only)| (name, side_member(store, objects, name, role, only)))
+}
+
+fn fleet<const P: usize, const D: usize>(
+    store: &Arc<MemoryStore>,
+    prefills: [&'static str; P],
+    decodes: [&'static str; D],
+) -> (Arc<Objects<Members>>, Vec<WorkerId>, Vec<WorkerId>) {
+    let objects = holder(store);
+    let prefills = side(
+        store,
+        &objects,
+        Role::Prefill,
+        prefills.map(|name| (name, None)),
+    );
+    let decodes = side(
+        store,
+        &objects,
+        Role::Decode,
+        decodes.map(|name| (name, None)),
+    );
+    let ahead = list_order(&objects, Role::Prefill, &prefills);
+    let behind = list_order(&objects, Role::Decode, &decodes);
+    (objects, ahead, behind)
+}
+
+fn numbered<'a>(
+    ahead: &'a [WorkerId],
+    behind: &'a [WorkerId],
+) -> impl Iterator<Item = (u32, (WorkerId, WorkerId))> + 'a {
+    (0..).zip(ahead.iter().copied().zip(behind.iter().copied()))
+}
+
+fn pair_frame(n: u8, number: Option<u32>) -> proto::DecideRequest {
+    let frame = at_prefill(n, WireModes::NONE, None);
+    match number {
+        Some(number) => naming(frame, number),
+        None => frame,
+    }
+}
+
+fn reached(answer: &Decision) -> Result<(WorkerId, WorkerId), Option<(ShedReason, &'static str)>> {
+    let first = pairs_of(answer).first().copied();
+    first.ok_or_else(|| shed_of(answer))
+}
+
+fn overload(objects: &Objects<Members>, name: &str, over: bool) {
+    let object = objects
+        .registry()
+        .get_by_url(&format!("http://{name}:8000"));
+    object.expect("its object").set_overloaded(over);
+}
+
+fn booked_pair(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    frame: proto::DecideRequest,
+    now: Instant,
+) -> (Decision, PairBooked) {
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let decided = store
+        .deciding(|world| decide_pair(store, world, objects, &taken, &mut frames, &loads, &own));
+    decided.expect("the engine decides")
+}
+
+#[test]
+fn a_pairs_frame_that_names_its_worker_is_answered_that_worker_on_each_side() {
+    let store = rings();
+    let (objects, ahead, behind) = fleet(&store, ["p0", "p1", "p2"], ["d0", "d1", "d2"]);
+    let now = Instant::now();
+    let asked = |frame: proto::DecideRequest| {
+        let answer = served_pair(&store, &objects, frame, GATEWAY, now);
+        let pairs = pairs_of(&answer);
+        (pairs.first().copied(), pairs.len())
+    };
+    let mut owners = BTreeSet::new();
+    for key in 1..=6_u64 {
+        let unnamed = keyed(pair_frame(1, None), key);
+        let (owner, _) = asked(unnamed.clone());
+        assert!(owner.is_some(), "key {key}: a pick");
+        owners.insert(owner);
+        for (place, pair) in numbered(&ahead, &behind) {
+            let answer = asked(naming(unnamed.clone(), place));
+            assert_eq!(answer, (Some(pair), 1), "key {key}, place {place}");
+        }
+    }
+    assert!(
+        owners.len() > 1,
+        "the keys have more than one pair of owners"
+    );
+    for (place, pair) in numbered(&ahead, &behind) {
+        let answer = asked(pair_frame(7, Some(place)));
+        assert_eq!(answer, (Some(pair), 1), "no key, place {place}");
+    }
+}
+
+#[test]
+fn a_number_that_reaches_no_worker_on_a_side_sheds_the_pair_under_target_worker() {
+    let store = rings();
+    let (objects, ahead, behind) = fleet(&store, ["p0", "p1", "p2"], ["d0", "d1"]);
+    let now = Instant::now();
+    let at = |number: u32, key: Option<u64>| {
+        let frame = pair_frame(9, Some(number));
+        let frame = match key {
+            Some(key) => keyed(frame, key),
+            None => frame,
+        };
+        reached(&served_pair(&store, &objects, frame, GATEWAY, now))
+    };
+    for key in [None, Some(9)] {
+        for number in [3, 4, 1 << 20, u32::MAX] {
+            assert_eq!(at(number, key), Err(MISSED), "{number}: past the prefills");
+        }
+        assert_eq!(at(2, key), Err(MISSED), "no third partner");
+        for (number, pair) in numbered(&ahead, &behind) {
+            assert_eq!(at(number, key), Ok(pair), "{number}");
+        }
+    }
+}
+
+#[test]
+fn each_sides_number_counts_the_workers_its_gateway_can_be_sent_to() {
+    let store = rings();
+    let objects = holder(&store);
+    let theirs = Some(OTHER);
+    let prefills = [("p0", None), ("p1", theirs), ("p2", None), ("p3", None)];
+    let prefills = side(&store, &objects, Role::Prefill, prefills);
+    let decodes = [("d0", None), ("d1", None), ("d2", None), ("d3", theirs)];
+    let decodes = side(&store, &objects, Role::Decode, decodes);
+    let ahead = list_order(&objects, Role::Prefill, &prefills);
+    let behind = list_order(&objects, Role::Decode, &decodes);
+    let dialed = |order: &[WorkerId], other: WorkerId| -> Vec<WorkerId> {
+        order.iter().copied().filter(|&id| id != other).collect()
+    };
+    let (ours_ahead, ours_behind) = (dialed(&ahead, prefills[1].1), dialed(&behind, decodes[3].1));
+    let now = Instant::now();
+    let at = |gateway: GatewayId, number: u32, at: Instant| {
+        let frame = pair_frame(3, Some(number));
+        reached(&served_pair(&store, &objects, frame, gateway, at))
+    };
+    for (number, pair) in numbered(&ours_ahead, &ours_behind) {
+        assert_eq!(at(GATEWAY, number, now), Ok(pair), "{number}");
+    }
+    assert_eq!(at(GATEWAY, 3, now), Err(MISSED), "it dials three a side");
+    for (number, pair) in numbered(&ahead, &behind) {
+        assert_eq!(at(OTHER, number, now), Ok(pair), "theirs, {number}");
+    }
+
+    store.gateway_veto(GATEWAY, ours_behind[0], Some(now + Duration::from_secs(60)));
+    assert_eq!(at(GATEWAY, 0, now), Ok((ours_ahead[0], ours_behind[1])));
+    assert_eq!(at(GATEWAY, 1, now), Ok((ours_ahead[1], ours_behind[2])));
+    assert_eq!(at(GATEWAY, 2, now), Err(MISSED), "two decodes are left");
+    assert_eq!(
+        at(OTHER, 0, now),
+        Ok((ahead[0], behind[0])),
+        "the veto is its own"
+    );
+    let ended = now + Duration::from_secs(61);
+    assert_eq!(at(GATEWAY, 0, ended), Ok((ours_ahead[0], ours_behind[0])));
+
+    let (name, _) = decodes
+        .iter()
+        .find(|(_, id)| *id == ours_behind[1])
+        .expect("a member");
+    overload(&objects, name, true);
+    assert_eq!(at(GATEWAY, 1, ended), Ok((ours_ahead[1], ours_behind[2])));
+    assert_eq!(at(GATEWAY, 2, ended), Err(MISSED), "two decodes are left");
+    overload(&objects, name, false);
+    assert_eq!(at(GATEWAY, 1, ended), Ok((ours_ahead[1], ours_behind[1])));
+
+    let until = ended + Duration::from_secs(60);
+    store.gateway_veto(GATEWAY, ours_ahead[0], Some(until));
+    assert_eq!(at(GATEWAY, 0, ended), Ok((ours_ahead[1], ours_behind[0])));
+    assert_eq!(at(GATEWAY, 1, ended), Ok((ours_ahead[2], ours_behind[1])));
+    let past = pair_frame(3, Some(2));
+    let past = served_pair(&store, &objects, past, GATEWAY, ended);
+    assert_eq!(shed_of(&past), MISSED, "two prefills are left");
+    assert_eq!(side_of(&past), Some(PairSide::Prefill), "a prefill's veto");
+}
+
+#[test]
+fn where_no_prefill_is_counted_the_pair_leaves_its_hold() {
+    let store = rings();
+    let (objects, ahead, _) = fleet(&store, ["p0", "p1"], ["d0", "d1"]);
+    let now = Instant::now();
+    file(&store, 1, ahead[1], now);
+    for name in ["p0", "p1"] {
+        overload(&objects, name, true);
+    }
+    let asked = |frame: proto::DecideRequest| {
+        let (answer, booked) = booked_pair(&store, &objects, frame, now);
+        let keyless = [booked.session.is_none(), booked.decode_session.is_none()];
+        (pairs_of(&answer), keyless)
+    };
+    for key in 1..=6_u64 {
+        let unnamed = keyed(pair_frame(1, None), key);
+        let (pairs, keyless) = asked(unnamed.clone());
+        assert!(!pairs.is_empty(), "key {key}: a pair");
+        assert_eq!(keyless, [false; 2], "key {key}: its leases count for it");
+        for number in [0, 1, 7, u32::MAX] {
+            let named = asked(naming(unnamed.clone(), number));
+            assert_eq!(named, (pairs.clone(), [false; 2]), "key {key}, {number}");
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SeesKey(Arc<Mutex<Vec<bool>>>);
+
+impl Lifecycle for SeesKey {}
+
+impl Filter for SeesKey {
+    fn name(&self) -> &'static str {
+        "sees-key"
+    }
+
+    fn keep(&self, facts: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        self.0.lock().push(!facts.session_key.is_none());
+        true
+    }
+}
+
+#[test]
+fn a_pair_that_leaves_its_hold_is_decided_with_its_keys() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut catalog = StageRegistry::builtin();
+    let told = Arc::clone(&seen);
+    let stage = move || -> Box<dyn Filter> { Box::new(SeesKey(Arc::clone(&told))) };
+    catalog.filter("sees-key", stage).expect("a free name");
+    let store = pair_store_in(&catalog, (RING, RING), |document| {
+        let prefills = document.profiles.get_mut("prefill");
+        let prefills = prefills.expect("the pair's prefill profile");
+        prefills.filter.insert(0, "sees-key".into());
+    });
+    let (objects, ..) = fleet(&store, ["p0", "p1"], ["d0", "d1"]);
+    let now = Instant::now();
+    for name in ["p0", "p1"] {
+        overload(&objects, name, true);
+    }
+    let asks = |frame: proto::DecideRequest| {
+        seen.lock().clear();
+        let answer = served_pair(&store, &objects, frame, GATEWAY, now);
+        assert!(reached(&answer).is_ok(), "{answer:?}");
+        std::mem::take(&mut *seen.lock())
+    };
+    let keyless = asks(pair_frame(1, None));
+    assert!(
+        !keyless.is_empty() && !keyless.contains(&true),
+        "{keyless:?}"
+    );
+    let unnamed = asks(keyed(pair_frame(1, None), 5));
+    assert!(
+        !unnamed.is_empty() && !unnamed.contains(&false),
+        "{unnamed:?}"
+    );
+    for number in [0, 1, 7, u32::MAX] {
+        let named = asks(naming(keyed(pair_frame(1, None), 5), number));
+        assert_eq!(named, unnamed, "number {number}");
+    }
+}
+
+#[test]
+fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
+    let store = rings();
+    let (objects, ahead, behind) = fleet(&store, ["p0", "p1"], ["d0", "d1"]);
+    let now = Instant::now();
+    file(&store, 1, behind[0], now);
+    for name in ["d0", "d1"] {
+        overload(&objects, name, true);
+    }
+    let at = |number: u32| {
+        let frame = keyed(pair_frame(4, Some(number)), 4);
+        reached(&served_pair(&store, &objects, frame, GATEWAY, now))
+    };
+    assert_eq!(at(0), Ok((ahead[0], behind[1])), "the fewest leases");
+    assert_eq!(at(1), Ok((ahead[1], behind[1])), "the fewest leases");
+    assert_eq!(at(2), Err(MISSED), "the prefills are counted");
+
+    let shedding = pair_store_in(&StageRegistry::builtin(), (RING, RING), |document| {
+        document.bindings[0].overload = Some(OverloadSpec {
+            shed_when_all_vetoed: true,
+            ..OverloadSpec::default()
+        });
+    });
+    let (objects, ..) = fleet(&shedding, ["p0", "p1"], ["d0", "d1"]);
+    for name in ["d0", "d1"] {
+        overload(&objects, name, true);
+    }
+    let shed = |number: Option<u32>| {
+        let frame = keyed(pair_frame(4, number), 4);
+        shed_of(&served_pair(&shedding, &objects, frame, GATEWAY, now))
+    };
+    let unnamed = shed(None);
+    let saturated = Some(ShedReason::Saturated);
+    assert_eq!(unnamed.map(|(reason, _)| reason), saturated);
+    for number in [0, 1, 2, u32::MAX] {
+        assert_eq!(shed(Some(number)), unnamed, "{number}: as with no number");
+    }
+}
+
+#[test]
+fn a_side_is_held_where_its_profile_is_the_plain_ring() {
+    let now = Instant::now();
+    let turns = |store: &Arc<MemoryStore>, number: Option<u32>| {
+        let (objects, ahead, behind) = fleet(store, ["p0", "p1", "p2"], ["d0", "d1", "d2"]);
+        let named = (1..=16).map(|n| {
+            let frame = keyed(pair_frame(n, number), u64::from(n));
+            let answer = served_pair(store, &objects, frame, GATEWAY, now);
+            reached(&answer).expect("a pick")
+        });
+        let (prefills, decodes): (BTreeSet<WorkerId>, BTreeSet<WorkerId>) = named.unzip();
+        (prefills, decodes, ahead, behind)
+    };
+    let (prefills, decodes, ahead, _) = turns(&pair_store(RING, TURNS), Some(1));
+    assert_eq!(prefills, BTreeSet::from([ahead[1]]), "the prefill is held");
+    assert_eq!(decodes.len(), 3, "the decodes take their turns");
+
+    let builtin = StageRegistry::builtin();
+    let turning = (TURNS, TURNS);
+    for number in [1, u32::MAX] {
+        let neither = pair_store_in(&builtin, turning, with_target);
+        let (prefills, decodes, ..) = turns(&neither, Some(number));
+        assert_eq!((prefills.len(), decodes.len()), (3, 3), "{number}: no ring");
+        let unsourced = pair_store(turning.0, turning.1);
+        let (prefills, decodes, ..) = turns(&unsourced, Some(number));
+        assert_eq!(
+            (prefills.len(), decodes.len()),
+            (3, 3),
+            "{number}: no source"
+        );
+    }
+
+    let rings = pair_store_in(&builtin, (RING, RING), without_target);
+    let (objects, ..) = fleet(&rings, ["p0", "p1", "p2"], ["d0", "d1", "d2"]);
+    for key in 1..=6_u64 {
+        let asked = |number: Option<u32>| {
+            let frame = keyed(pair_frame(1, number), key);
+            reached(&served_pair(&rings, &objects, frame, GATEWAY, now))
+        };
+        let owners = asked(None);
+        assert!(owners.is_ok(), "key {key}: a pick");
+        for number in [0, 1, 2, u32::MAX] {
+            assert_eq!(asked(Some(number)), owners, "key {key}, {number}");
+        }
+    }
+}
+
+#[test]
+fn a_named_pairs_frame_is_answered_workers_that_meet_its_demand_whichever_sides_read_the_number() {
+    use super::super::demanding;
+
+    let now = Instant::now();
+    // No case tells either of the count's two skips: a side its demand does not hold, and a pair
+    // that reads the number on neither side.
+    let answered = |presets: (&str, &str), number: u32, demands: proto::Demands| {
+        let store = pair_store(presets.0, presets.1);
+        let objects = holder(&store);
+        let prefills = [("p0", 1, 0, None), ("p1", 2, 0, None)];
+        let prefills = stating(&store, &objects, Role::Prefill, prefills);
+        let decodes = [("d0", 2, 3, None), ("d1", 2, 0, None)];
+        let decodes = stating(&store, &objects, Role::Decode, decodes);
+        let name = |side: &[(&'static str, WorkerId)], id: WorkerId| {
+            let member = side.iter().find(|&&(_, at)| at == id);
+            member.expect("a member of the case").0
+        };
+        let frame = demanding(pair_frame(1, Some(number)), demands);
+        let answer = reached(&served_pair(&store, &objects, frame, GATEWAY, now));
+        answer.map(|(prefill, decode)| (name(&prefills, prefill), name(&decodes, decode)))
+    };
+    let none = proto::Demands::default();
+    let wire = proto::Demands { runtime: 2, ..none };
+    let way = proto::Demands {
+        decoding: 3,
+        ..none
+    };
+    let both = proto::Demands { runtime: 2, ..way };
+    for presets in [(RING, RING), (RING, TURNS), (TURNS, RING), (TURNS, TURNS)] {
+        assert!(answered(presets, 0, none).is_ok(), "{presets:?}");
+        let prefill = answered(presets, 0, wire).map(|(prefill, _)| prefill);
+        assert_eq!(prefill, Ok("p1"), "{presets:?}");
+        let decode = answered(presets, 0, way).map(|(_, decode)| decode);
+        assert_eq!(decode, Ok("d0"), "{presets:?}");
+        assert_eq!(answered(presets, 0, both), Ok(("p1", "d0")), "{presets:?}");
+        let past = if presets == (TURNS, TURNS) {
+            Ok(("p1", "d0"))
+        } else {
+            Err(MISSED)
+        };
+        assert_eq!(answered(presets, 1, both), past, "{presets:?}: past them");
+    }
+}
+
+#[test]
+fn a_pair_that_reads_no_number_leaves_it_unread_under_a_demand() {
+    use super::super::{demanding, stating_member};
+    use crate::engine::DemandFacts;
+
+    let now = Instant::now();
+    let builtin = StageRegistry::builtin();
+    let none = proto::Demands::default();
+    let stated = DemandFacts {
+        runtime: 2,
+        references: true,
+        window: 64,
+        decoding: 3,
+        ..DemandFacts::default()
+    };
+    let by_reference = proto::Demands {
+        references: proto::demands::References::Any.into(),
+        ..none
+    };
+    let input = proto::Demands {
+        input_window: 32,
+        ..none
+    };
+    let output = proto::Demands {
+        output_window: 32,
+        ..none
+    };
+    let way = proto::Demands {
+        decoding: 3,
+        ..none
+    };
+    let asked = [
+        ("no demand", none),
+        ("a runtime", proto::Demands { runtime: 2, ..none }),
+        ("media by reference", by_reference),
+        ("an input of 32", input),
+        ("a completion of 32", output),
+        ("a way", way),
+    ];
+    let sourced = pair_store_in(&builtin, (TURNS, TURNS), with_target);
+    let unsourced = pair_store_in(&builtin, (RING, RING), without_target);
+    let pairs = [
+        ("two that take turns", pair_store(TURNS, TURNS)),
+        ("two that take turns, a target source", sourced),
+        ("two rings, no target source", unsourced),
+    ];
+    for (pair, store) in pairs {
+        let objects = holder(&store);
+        let prefill = stating_member(&store, &objects, "p0", Role::Prefill, None, stated);
+        let decode = stating_member(&store, &objects, "d0", Role::Decode, None, stated);
+        for (demand, demands) in asked {
+            let frame = demanding(pair_frame(1, Some(1)), demands);
+            let answer = reached(&served_pair(&store, &objects, frame, GATEWAY, now));
+            assert_eq!(answer, Ok((prefill, decode)), "{pair}, {demand}");
+        }
+    }
+}
+
+#[test]
+fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_target() {
+    use super::super::PAIRED;
+
+    let builtin = StageRegistry::builtin();
+    let sides_of = |spec: &AppliedSpec| {
+        let frame = Checked::new(pair_frame(1, Some(1))).expect("a frame the record holds");
+        assert_eq!(frame.model(), PAIRED);
+        let (sides, taken) = sides_named(spec, &frame, || panic!("the model's own lookup answers"));
+        assert_eq!(taken, None, "the model's own lookup answers");
+        sides
+    };
+    let read = |(prefill, decode): (&str, &str), stock: bool| {
+        let presets = PolicySpec::pair_presets(prefill, decode);
+        let mut document = presets.expect("presets of this build");
+        document.generation = 1;
+        if !stock {
+            without_target(&mut document);
+        }
+        sides_of(&staged(&document, &builtin))
+    };
+    assert_eq!(read((RING, RING), true), [true, true]);
+    assert_eq!(read((RING, TURNS), true), [true, false]);
+    assert_eq!(read((TURNS, RING), true), [false, true]);
+    assert_eq!(read((TURNS, TURNS), true), [false, false]);
+    let unsourced = read((RING, RING), false);
+    assert_eq!(unsourced, [false, false]);
+
+    let turning = |edit: fn(&mut PolicySpec)| {
+        let presets = PolicySpec::pair_presets(TURNS, TURNS);
+        let mut document = presets.expect("presets of this build");
+        edit(&mut document);
+        staged(&document, &builtin)
+    };
+    assert!(!turning(|_| {}).names_target(), "the presets name none");
+    let sourced = turning(with_target);
+    assert!(sourced.names_target(), "the edit's target source");
+    assert_eq!(sides_of(&sourced), [false, false]);
+}
+
+#[test]
+fn a_decode_named_alone_is_counted_behind_the_prefill_the_decision_picks() {
+    let store = pair_store(TURNS, RING);
+    let objects = holder(&store);
+    let prefills = [("p0", None), ("p1", None), ("p2", None)];
+    let prefills = side(&store, &objects, Role::Prefill, prefills);
+    let decodes = [
+        ("d0", None),
+        ("d1", Some(OTHER)),
+        ("d2", None),
+        ("d3", None),
+    ];
+    let decodes = side(&store, &objects, Role::Decode, decodes);
+    let behind = list_order(&objects, Role::Decode, &decodes);
+    let ours: Vec<WorkerId> = behind
+        .iter()
+        .copied()
+        .filter(|&id| id != decodes[1].1)
+        .collect();
+    let now = Instant::now();
+    let turns = |number: u32| {
+        let named = (1..=16).map(|n| {
+            let frame = keyed(pair_frame(n, Some(number)), u64::from(n));
+            reached(&served_pair(&store, &objects, frame, GATEWAY, now))
+        });
+        let named: Result<Vec<(WorkerId, WorkerId)>, _> = named.collect();
+        named.map(|pairs| pairs.into_iter().unzip::<_, _, BTreeSet<_>, BTreeSet<_>>())
+    };
+    for (number, &decode) in (0..).zip(&ours) {
+        let (ahead, named) = turns(number).expect("sixteen picks");
+        assert_eq!(named, BTreeSet::from([decode]), "{number}: the one decode");
+        assert_eq!(ahead.len(), prefills.len(), "{number}: the prefills' turns");
+    }
+    for number in [3, 1 << 20, u32::MAX] {
+        assert_eq!(turns(number), Err(MISSED), "{number}: past the decodes");
+    }
+
+    let (name, _) = decodes
+        .iter()
+        .find(|(_, id)| *id == ours[0])
+        .expect("a member");
+    overload(&objects, name, true);
+    let (_, named) = turns(0).expect("sixteen picks");
+    assert_eq!(named, BTreeSet::from([ours[1]]), "behind the one over them");
+    assert_eq!(turns(2), Err(MISSED), "two decodes are left");
+}
+
+#[test]
+fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
+    let store = pair_store(TURNS, RING);
+    let (objects, ahead, behind) = fleet(&store, ["p0", "p1"], ["d0", "d1"]);
+    let now = Instant::now();
+    file(&store, 1, behind[0], now);
+    file(&store, 2, ahead[1], now);
+    let asked = |number: Option<u32>| {
+        let frame = keyed(pair_frame(5, number), 5);
+        reached(&served_pair(&store, &objects, frame, GATEWAY, now)).expect("a pick")
+    };
+    let numbers = [0, 1, 9, u32::MAX].map(Some);
+
+    for name in ["d0", "d1"] {
+        overload(&objects, name, true);
+    }
+    let decode = asked(None).1;
+    for number in numbers {
+        assert_eq!(asked(number).1, decode, "{number:?}: as with none");
+    }
+    for name in ["d0", "d1"] {
+        overload(&objects, name, false);
+    }
+
+    for name in ["p0", "p1"] {
+        overload(&objects, name, true);
+    }
+    let decode = asked(None).1;
+    for number in numbers {
+        assert_eq!(asked(number).1, decode, "{number:?}");
+    }
+}
+
+#[test]
+fn a_prefill_over_its_thresholds_opens_the_pair_under_a_profile_that_weighs() {
+    let store = pair_store("cache_aware", RING);
+    let (objects, _, behind) = fleet(&store, ["p0", "p1"], ["d0", "d1", "d2"]);
+    for name in ["p0", "p1"] {
+        overload(&objects, name, true);
+    }
+    let now = Instant::now();
+    let named = |n: u8, number: u32| {
+        let frame = keyed(pair_frame(n, Some(number)), u64::from(n));
+        let answer = served_pair(&store, &objects, frame, GATEWAY, now);
+        reached(&answer).map(|(_, decode)| decode)
+    };
+    for n in 1..=8 {
+        assert_eq!(named(n, 0), Ok(behind[0]), "names 0, frame {n}");
+        assert_eq!(named(n, 2), Ok(behind[2]), "names 2, frame {n}");
+        assert_eq!(named(n, 3), Err(MISSED), "names 3, frame {n}");
+    }
+}
+
+#[test]
+fn a_named_pair_its_decision_refuses_is_shed_under_target_worker() {
+    let refused = Arc::new(Mutex::new(None));
+    let mut catalog = StageRegistry::builtin();
+    let held = Arc::clone(&refused);
+    let stage = move || -> Box<dyn Filter> { Box::new(Refuses(Arc::clone(&held))) };
+    catalog.filter("refuses", stage).expect("a free name");
+    let store = pair_store_in(&catalog, (RING, RING), |document| {
+        for profile in document.profiles.values_mut() {
+            profile.filter.push("refuses".into());
+        }
+    });
+    let (objects, ahead, behind) = fleet(&store, ["p0", "p1", "p2"], ["d0", "d1", "d2"]);
+    let now = Instant::now();
+    let asked = |number: u32| {
+        let frame = pair_frame(4, Some(number));
+        served_pair(&store, &objects, frame, GATEWAY, now)
+    };
+    let made_under = |answer: &Decision| match answer {
+        Decision::Shed(shed) => shed.trace.made_under(),
+        other => panic!("a shed, not {other:?}"),
+    };
+    assert_eq!(
+        reached(&asked(1)),
+        Ok((ahead[1], behind[1])),
+        "nobody refused"
+    );
+    let past = asked(3);
+    assert_eq!(shed_of(&past), MISSED, "past the workers");
+    assert_eq!(made_under(&past), None, "the engine was asked nothing");
+    assert_eq!(side_of(&past), Some(PairSide::Prefill), "past the prefills");
+    for (side, left) in [(ahead[1], PairSide::Prefill), (behind[1], PairSide::Decode)] {
+        *refused.lock() = Some(side);
+        let answer = asked(1);
+        assert_eq!(shed_of(&answer), MISSED, "its pair or none");
+        assert!(made_under(&answer).is_some(), "the decision's own trace");
+        assert_eq!(side_of(&answer), Some(left), "the side its filter emptied");
+        assert_eq!(reached(&asked(0)), Ok((ahead[0], behind[0])));
+        assert_eq!(reached(&asked(2)), Ok((ahead[2], behind[2])));
+    }
+}
+
+fn stating<const N: usize>(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    role: Role,
+    names: [(&'static str, u32, u8, Option<GatewayId>); N],
+) -> [(&'static str, WorkerId); N] {
+    use super::super::stating_member;
+    use crate::engine::DemandFacts;
+
+    names.map(|(name, runtime, decoding, only)| {
+        let stated = DemandFacts {
+            runtime,
+            decoding,
+            ..DemandFacts::default()
+        };
+        let id = stating_member(store, objects, name, role, only, stated);
+        (name, id)
+    })
+}
+
+fn but(order: &[WorkerId], out: WorkerId) -> Vec<WorkerId> {
+    order.iter().copied().filter(|&id| id != out).collect()
+}
+
+/// The side a shed names is kept in this process, because the answer's message has no field for it.
+fn side_of(answer: &Decision) -> Option<PairSide> {
+    match answer {
+        Decision::Shed(shed) => shed.side,
+        other => panic!("a shed, not {other:?}"),
+    }
+}
+
+#[test]
+fn the_numbers_count_among_the_workers_that_meet_the_frames_demands() {
+    use super::super::demanding;
+
+    let store = rings();
+    let objects = holder(&store);
+    let theirs = Some(OTHER);
+    let prefills = [
+        ("p0", 1, 0, None),
+        ("p1", 2, 0, None),
+        ("p2", 2, 0, None),
+        ("p3", 2, 0, theirs),
+    ];
+    let prefills = stating(&store, &objects, Role::Prefill, prefills);
+    let decodes = [
+        ("d0", 1, 0, None),
+        ("d1", 2, 0, None),
+        ("d2", 2, 3, None),
+        ("d3", 2, 0, theirs),
+    ];
+    let decodes = stating(&store, &objects, Role::Decode, decodes);
+    let ahead = list_order(&objects, Role::Prefill, &prefills);
+    let ahead = but(&ahead, prefills[3].1);
+    let behind = list_order(&objects, Role::Decode, &decodes);
+    let behind = but(&behind, decodes[3].1);
+    let now = Instant::now();
+    let asked = |number: u32, demands: proto::Demands| {
+        let frame = demanding(pair_frame(1, Some(number)), demands);
+        reached(&served_pair(&store, &objects, frame, GATEWAY, now))
+    };
+    let none = proto::Demands::default();
+    for (number, pair) in numbered(&ahead, &behind) {
+        assert_eq!(asked(number, none), Ok(pair), "no demand, {number}");
+    }
+
+    let wire = proto::Demands { runtime: 2, ..none };
+    let (on_ahead, on_behind) = (but(&ahead, prefills[0].1), but(&behind, decodes[0].1));
+    for (number, pair) in numbered(&on_ahead, &on_behind) {
+        assert_eq!(asked(number, wire), Ok(pair), "the runtime 2, {number}");
+    }
+    assert_eq!(asked(2, wire), Err(MISSED), "two a side");
+    let other = proto::Demands { runtime: 1, ..none };
+    let lone = (prefills[0].1, decodes[0].1);
+    assert_eq!(asked(0, other), Ok(lone), "the other runtime's one");
+    assert_eq!(asked(1, other), Err(MISSED));
+
+    let decided = proto::Demands {
+        decoding: 3,
+        ..none
+    };
+    let one = (ahead[0], decodes[2].1);
+    assert_eq!(asked(0, decided), Ok(one), "any prefill, the one decode");
+    assert_eq!(asked(1, decided), Err(MISSED), "one decode");
+
+    let unmet = proto::Demands {
+        decoding: 4,
+        ..none
+    };
+    let shed = Some((ShedReason::NoEndpoints, "decoding"));
+    assert_eq!(asked(0, unmet), Err(shed));
+}
+
+#[test]
+fn the_numbers_count_two_spellings_of_one_runtime_as_one_known_runtime() {
+    use smg_worker::worker::RuntimeType;
+
+    use super::super::pair::kind_member;
+
+    let name = RuntimeType::Generic.as_str();
+    let store = rings();
+    let objects = holder(&store);
+    let spelled = kind_member(&store, &objects, "p0", Role::Prefill, &name.to_uppercase());
+    let same = kind_member(&store, &objects, "d0", Role::Decode, name);
+    for (nameless, role) in [
+        ("p1", Role::Prefill),
+        ("d1", Role::Decode),
+        ("d2", Role::Decode),
+    ] {
+        kind_member(&store, &objects, nameless, role, "");
+    }
+    let now = Instant::now();
+    let asked = |number: u32| {
+        let frame = pair_frame(1, Some(number));
+        reached(&served_pair(&store, &objects, frame, GATEWAY, now))
+    };
+    assert_eq!(asked(0), Ok((spelled, same)));
+    assert_eq!(asked(1), Err(MISSED));
+}
+
+#[test]
+fn a_decode_under_a_completions_bound_takes_no_number() {
+    use super::super::{demanding, stating_member};
+    use crate::engine::DemandFacts;
+
+    let now = Instant::now();
+    let none = proto::Demands::default();
+    let long = proto::Demands {
+        output_window: 32,
+        ..none
+    };
+    for wide in [0_usize, 1] {
+        let store = rings();
+        let objects = holder(&store);
+        let member = |name: &'static str, role, window| {
+            let stated = DemandFacts {
+                window,
+                ..DemandFacts::default()
+            };
+            let id = stating_member(&store, &objects, name, role, None, stated);
+            (name, id)
+        };
+        let prefills = [
+            member("p0", Role::Prefill, 16),
+            member("p1", Role::Prefill, 16),
+        ];
+        let window = |at: usize| if at == wide { 64 } else { 16 };
+        let decodes = [
+            member("d0", Role::Decode, window(0)),
+            member("d1", Role::Decode, window(1)),
+        ];
+        let ahead = list_order(&objects, Role::Prefill, &prefills);
+        let behind = list_order(&objects, Role::Decode, &decodes);
+        let asked = |number: u32, demands: proto::Demands| {
+            let frame = demanding(pair_frame(1, Some(number)), demands);
+            reached(&served_pair(&store, &objects, frame, GATEWAY, now))
+        };
+        for (number, pair) in numbered(&ahead, &behind) {
+            assert_eq!(asked(number, none), Ok(pair), "no demand, {number}");
+        }
+        let one = Ok((ahead[0], decodes[wide].1));
+        assert_eq!(asked(0, long), one, "decode {wide} is wide");
+        let past = demanding(pair_frame(1, Some(1)), long);
+        let past = served_pair(&store, &objects, past, GATEWAY, now);
+        assert_eq!(shed_of(&past), MISSED, "one decode is counted");
+        assert_eq!(side_of(&past), Some(PairSide::Decode), "decode {wide}");
+    }
+}
+
+#[test]
+fn a_prefill_none_of_whose_partners_meets_a_demand_takes_no_number() {
+    use super::super::{demanding, pair::paired_member};
+    use crate::engine::DemandFacts;
+
+    let now = Instant::now();
+    let none = proto::Demands::default();
+    let decided = proto::Demands {
+        decoding: 3,
+        ..none
+    };
+    let long = proto::Demands {
+        output_window: 32,
+        ..none
+    };
+    for lone in 0..3_usize {
+        let store = pair_store(RING, TURNS);
+        let objects = holder(&store);
+        // The lone prefill and the first decode offer one KV transport, the other three workers
+        // another. No worker states a protocol, so a decode with a different transport is no
+        // partner under the stock pair's pairing.
+        let member = |name: &'static str, role, transport: &str, (window, decoding)| {
+            let stated = DemandFacts {
+                window,
+                decoding,
+                ..DemandFacts::default()
+            };
+            let id = paired_member(&store, &objects, name, role, transport, stated);
+            (name, id)
+        };
+        let on = |at: usize| if at == lone { "a" } else { "b" };
+        let prefills = [
+            member("p0", Role::Prefill, on(0), (0, 0)),
+            member("p1", Role::Prefill, on(1), (0, 0)),
+            member("p2", Role::Prefill, on(2), (0, 0)),
+        ];
+        let first = member("d0", Role::Decode, "a", (16, 0)).1;
+        let second = member("d1", Role::Decode, "b", (64, 3)).1;
+        let ahead = list_order(&objects, Role::Prefill, &prefills);
+        let asked = |number: u32, demands: proto::Demands| {
+            let frame = demanding(pair_frame(1, Some(number)), demands);
+            reached(&served_pair(&store, &objects, frame, GATEWAY, now))
+        };
+        let alone = prefills[lone].1;
+        for (number, &prefill) in (0..).zip(&ahead) {
+            let partner = if prefill == alone { first } else { second };
+            let pair = Ok((prefill, partner));
+            assert_eq!(asked(number, none), pair, "no demand, {number}");
+        }
+        for (demand, demands) in [("the way 3", decided), ("a completion of 32", long)] {
+            for (number, &prefill) in (0..).zip(&but(&ahead, alone)) {
+                let pair = Ok((prefill, second));
+                assert_eq!(asked(number, demands), pair, "{demand}, {number}");
+            }
+            let past = demanding(pair_frame(1, Some(2)), demands);
+            let past = served_pair(&store, &objects, past, GATEWAY, now);
+            assert_eq!(shed_of(&past), MISSED, "{demand}: prefill {lone} is alone");
+            assert_eq!(side_of(&past), Some(PairSide::Prefill), "{demand}");
+        }
+    }
+}
+
+#[test]
+fn a_decode_named_alone_takes_no_number_behind_a_demand() {
+    use super::super::{demanding, together};
+
+    let store = pair_store(TURNS, RING);
+    let objects = holder(&store);
+    let prefills = [("p0", 2, 0, None), ("p1", 2, 0, None)];
+    let prefills = stating(&store, &objects, Role::Prefill, prefills);
+    let decodes = [("d0", 1, 0, None), ("d1", 2, 0, None), ("d2", 2, 0, None)];
+    let decodes = stating(&store, &objects, Role::Decode, decodes);
+    let behind = list_order(&objects, Role::Decode, &decodes);
+    let now = Instant::now();
+    let turns = |number: u32, demands: proto::Demands| {
+        let named = together((1..=16).map(|n| {
+            let frame = keyed(pair_frame(n, Some(number)), u64::from(n));
+            let frame = demanding(frame, demands);
+            reached(&served_pair(&store, &objects, frame, GATEWAY, now))
+        }));
+        named.map(|pairs| pairs.into_iter().unzip::<_, _, BTreeSet<_>, BTreeSet<_>>())
+    };
+    let none = proto::Demands::default();
+    for (number, &decode) in (0..).zip(&behind) {
+        let (ahead, named) = turns(number, none).expect("sixteen picks");
+        assert_eq!(named, BTreeSet::from([decode]), "no demand, {number}");
+        assert_eq!(ahead.len(), prefills.len(), "the prefills' turns");
+    }
+    let wire = proto::Demands { runtime: 2, ..none };
+    for (number, &decode) in (0..).zip(&but(&behind, decodes[0].1)) {
+        let (ahead, named) = turns(number, wire).expect("sixteen picks");
+        assert_eq!(named, BTreeSet::from([decode]), "the runtime 2, {number}");
+        assert_eq!(ahead.len(), prefills.len(), "the prefills' turns");
+    }
+    assert_eq!(turns(2, wire), Err(MISSED), "two decodes meet the demand");
+
+    for (name, _) in &decodes[1..] {
+        overload(&objects, name, true);
+    }
+    file(&store, 1, decodes[1].1, now);
+    let decode_of = |number: Option<u32>| {
+        let frame = demanding(keyed(pair_frame(1, number), 1), wire);
+        let answer = served_pair(&store, &objects, frame, GATEWAY, now);
+        reached(&answer).map(|(_, decode)| decode)
+    };
+    let least = Ok(decodes[2].1);
+    assert_eq!(decode_of(None), least, "the fewest leases");
+    for number in [0, 1, u32::MAX] {
+        assert_eq!(decode_of(Some(number)), least, "{number}: not read");
+    }
+}
+
+#[test]
+fn a_prefill_that_fails_a_demand_opens_no_pair_for_the_decodes_number() {
+    use super::super::{demanding, pair::paired_member};
+    use crate::engine::DemandFacts;
+
+    let now = Instant::now();
+    let wire = proto::Demands {
+        runtime: 2,
+        ..proto::Demands::default()
+    };
+    let unmet = Some((ShedReason::NoEndpoints, "wires"));
+    let fleets = [(1, [false; 2]), (2, [true, false]), (2, [true; 2])];
+    for (second, over) in fleets {
+        let store = pair_store(TURNS, RING);
+        let objects = holder(&store);
+        // The first prefill and the first decode offer one KV transport, the other two workers
+        // another. No worker states a protocol, so a decode with a different transport is no
+        // partner under the stock pair's pairing.
+        let member = |name: &str, role, transport: &str, runtime| {
+            let stated = DemandFacts {
+                runtime,
+                ..DemandFacts::default()
+            };
+            paired_member(&store, &objects, name, role, transport, stated)
+        };
+        let prefills = [
+            member("p0", Role::Prefill, "a", 1),
+            member("p1", Role::Prefill, "b", second),
+        ];
+        let decodes = [
+            member("d0", Role::Decode, "a", 2),
+            member("d1", Role::Decode, "b", 2),
+        ];
+        overload(&objects, "p1", over[0]);
+        overload(&objects, "d1", over[1]);
+        let pick = Ok((prefills[1], decodes[1]));
+        for number in [None, Some(0), Some(1), Some(2), Some(u32::MAX)] {
+            let frame = demanding(pair_frame(1, number), wire);
+            let answer = served_pair(&store, &objects, frame, GATEWAY, now);
+            if second == 2 {
+                assert_eq!(reached(&answer), pick, "{over:?}: {number:?}");
+            } else {
+                assert_eq!(shed_of(&answer), unmet, "{number:?}");
+                let side = side_of(&answer);
+                assert_eq!(side, Some(PairSide::Prefill), "{number:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn each_sides_number_passes_over_a_worker_that_fails_a_demand_both_sides_are_held_to() {
+    use proto::demands::References;
+
+    use super::super::{demanding, seeing_member, stating_member};
+    use crate::engine::DemandFacts;
+
+    let now = Instant::now();
+    let none = proto::Demands::default();
+    let by = |references: References| proto::Demands {
+        references: references.into(),
+        ..none
+    };
+    let input = proto::Demands {
+        input_window: 32,
+        ..none
+    };
+    let images = proto::Demands {
+        vision: true,
+        ..none
+    };
+    let facts = |references, host_pipeline, window| DemandFacts {
+        references,
+        host_pipeline,
+        window,
+        ..DemandFacts::default()
+    };
+    let plain = facts(false, false, 0);
+    let (own, callers) = (facts(true, false, 0), facts(true, true, 0));
+    let (narrow, wide) = (facts(false, false, 16), facts(false, false, 64));
+    let any = by(References::Any);
+    let (caller, worker) = (by(References::Caller), by(References::Worker));
+    let parts = [
+        ("by reference", any, Some([own, plain])),
+        ("the caller's pipeline", caller, Some([callers, own])),
+        ("its own pipeline", worker, Some([own, callers])),
+        ("an input of 32", input, Some([wide, narrow])),
+        ("images", images, None),
+    ];
+    for (part, demands, stated) in parts {
+        for takes in [(0_usize, 0_usize), (0, 1), (1, 0), (1, 1)] {
+            let store = rings();
+            let objects = holder(&store);
+            let member = |name: &'static str, role, meets: bool| {
+                let id = match stated {
+                    Some(stated) => {
+                        let stated = stated[usize::from(!meets)];
+                        stating_member(&store, &objects, name, role, None, stated)
+                    }
+                    None => seeing_member(&store, &objects, name, role, meets),
+                };
+                (name, id)
+            };
+            let prefills = [
+                member("p0", Role::Prefill, takes.0 == 0),
+                member("p1", Role::Prefill, takes.0 == 1),
+            ];
+            let decodes = [
+                member("d0", Role::Decode, takes.1 == 0),
+                member("d1", Role::Decode, takes.1 == 1),
+            ];
+            let ahead = list_order(&objects, Role::Prefill, &prefills);
+            let behind = list_order(&objects, Role::Decode, &decodes);
+            let asked = |number: u32, demands: proto::Demands| {
+                let frame = demanding(pair_frame(1, Some(number)), demands);
+                reached(&served_pair(&store, &objects, frame, GATEWAY, now))
+            };
+            for (number, pair) in numbered(&ahead, &behind) {
+                assert_eq!(asked(number, none), Ok(pair), "{part}: none, {number}");
+            }
+            let one = Ok((prefills[takes.0].1, decodes[takes.1].1));
+            assert_eq!(asked(0, demands), one, "{part}: {takes:?} meet it");
+            let past = demanding(pair_frame(1, Some(1)), demands);
+            let past = served_pair(&store, &objects, past, GATEWAY, now);
+            assert_eq!(shed_of(&past), MISSED, "{part}: one is counted");
+            assert_eq!(side_of(&past), Some(PairSide::Prefill), "{part}");
+        }
+    }
+}

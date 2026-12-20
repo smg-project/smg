@@ -1,8 +1,5 @@
-//! The `Generate` RPC: the one request path. Validates, registers the request
-//! (so `Abort` can end it), submits the per-choice engine streams and merges
-//! them into one response stream. The headless scheduler keeps its tokenizer
-//! on this wire, so string stops ride the request and the scheduler matches
-//! them itself; the servicer has no stop matcher of its own.
+//! The headless scheduler keeps its tokenizer on this wire, so string stops ride the request and
+//! the scheduler matches them itself.
 
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
@@ -23,20 +20,18 @@ use crate::{
     BoxStream,
 };
 
-/// Handle one `Generate` request against the connected scheduler.
-/// `trace_headers` is the caller's W3C trace context (see
-/// [`crate::trace_context::trace_headers`]), carried to the scheduler beside
-/// each choice's request so the engine's spans join the Router's trace;
-/// `origin` says whose request it is, which decides what is counted
-/// ([`RequestOrigin`]).
 pub(super) async fn generate(
     state: &Arc<State>,
     mut req: sg::GenerateRequest,
     trace_headers: Option<BTreeMap<String, String>>,
     origin: RequestOrigin,
 ) -> Result<BoxStream<sg::GenerateResponse>, Status> {
-    // The request's arrival, the instant its latencies are measured from.
     let arrival = Instant::now();
+    // Quarantine applies to the entire prepared worker, including ordinary
+    // text requests arriving through a direct caller or stale router health.
+    if state.prepared.get().is_some_and(|runtime| !runtime.ready()) {
+        return Err(Status::unavailable("prepared runtime is unhealthy"));
+    }
     let client = state.shared.engine()?;
     if req.request_id.is_empty() {
         return Err(Status::invalid_argument("request_id is required"));
@@ -46,10 +41,8 @@ pub(super) async fn generate(
         refuse_hidden_states_above_cap(&state.model)?;
     }
     let request_id: Arc<str> = Arc::from(req.request_id.as_str());
-    // Register before the submit: an `Abort` landing in the gap must find the
-    // entry, and a duplicate id is refused up front.
-    // The servicer's own probe is registered for cancellation and settling
-    // like a client's request, outside the active count the scrape reports.
+    // Register before the submit: an `Abort` landing in the gap must find the entry, and a
+    // duplicate id is refused up front.
     let (registration, mut cancel) = match origin {
         RequestOrigin::Client => state.shared.registry.register(&request_id)?,
         RequestOrigin::HealthProbe => state.shared.registry.register_uncounted(&request_id)?,
@@ -115,6 +108,7 @@ pub(super) async fn generate(
         early_identity = Some(sg::GenerateResponse {
             request_id: req.request_id.clone(),
             media_identity: Some(identity),
+            prepared_input: Vec::new(),
             response: None,
         });
     }
@@ -126,9 +120,6 @@ pub(super) async fn generate(
         .sampling_params
         .as_ref()
         .map_or((None, 1), |params| (params.max_new_tokens, params.n));
-    // A language-side worker hands a request's media references to the
-    // encoders before the submit (the dispatcher the lifecycle owner
-    // supplied); every other worker refuses such a request there.
     let subs = client
         .generate_sglang_streams_dispatching_with_mm_hasher(
             req,
@@ -137,12 +128,6 @@ pub(super) async fn generate(
             state.mm_hasher.as_ref(),
         )
         .await?;
-    // A client's request is in the load tracker's view (in flight on the
-    // rank its first choice went to, the choice that reports the prompt,
-    // from here until the engine's first output or the stream's end, each
-    // choice's prefill sampled on the servicer's clock from here to its
-    // first output: this wire carries no engine timing) and in the request
-    // metrics; the servicer's own health probe is in neither.
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
@@ -177,8 +162,6 @@ pub(super) async fn generate(
     };
     let mut choices = Choices::new();
     for sub in subs {
-        // Each choice's engine request went to its own rank (an unpinned
-        // fan-out is placed per choice): its tokens are credited there.
         let load = match origin {
             RequestOrigin::Client => {
                 ChoiceLoad::new(rank_of(sub.engine_index()), sub.index(), probe)
@@ -201,10 +184,8 @@ pub(super) async fn generate(
     ))
 }
 
-/// `return_hidden_states` on a scheduler launched below `full`
-/// (`--return-hidden-states-mode`): refused ahead of the scheduler with the
-/// engine frontend's own words, as the Python servicer refuses it. A launcher
-/// whose server args name no cap leaves the decision to the scheduler.
+/// Refused ahead of the scheduler with the engine frontend's own words; a launcher whose server
+/// args name no cap leaves the decision to the scheduler.
 fn refuse_hidden_states_above_cap(model: &SglangModelInfo) -> Result<(), Status> {
     const LAUNCH: &str =
         "Please launch with `--return-hidden-states-mode full` to allow return_hidden_states=True.";
@@ -219,10 +200,6 @@ fn refuse_hidden_states_above_cap(model: &SglangModelInfo) -> Result<(), Status>
     }
 }
 
-/// What this wire makes of a choice's items: the SGLang-proto response under
-/// the request's id, with the choice's reasoning-token count and selected
-/// scores read off the open engine stream, which the vLLM intermediate
-/// cannot carry.
 struct SglangShape;
 
 impl Shape for SglangShape {

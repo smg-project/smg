@@ -1,0 +1,489 @@
+use std::{ops::ControlFlow, sync::Arc};
+
+use smg_worker::{identity::basic::Worker, runtime::published_word};
+
+use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
+use crate::engine::{
+    decision::{Decision, Target},
+    framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
+    view::{Candidate, Constraints, PoolFacts, RequestFacts},
+};
+
+/// Ask it only of a list of two rows or more with no engine's ranks, every worker of which
+/// stands: there no row is refused, so the draw's pick is [`decide`]'s.
+pub(crate) fn pick_drawn(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+) -> Option<Target> {
+    with_buffers(move |buffers: &mut Buffers| {
+        let Buffers {
+            rows,
+            scratch,
+            targets,
+            ..
+        } = buffers;
+        let unsaid = pool.facts(live, false);
+        if rows.len() < pool.len() {
+            rows.resize(pool.len(), Candidate::default());
+        }
+        let rows = &mut rows[..pool.len()];
+        let singly = Singly::new(pool, workers, live);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
+        let target = engine.pick_drawn(
+            profile,
+            facts,
+            &unsaid,
+            &pool.fixed,
+            rows,
+            &mut write,
+            scratch,
+            targets,
+        );
+        pool.paid(&singly);
+        target
+    })
+}
+
+pub(crate) fn pick_drawn_ruled(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    takes: &impl Fn(&dyn Worker) -> bool,
+) -> Option<Target> {
+    with_buffers(move |buffers: &mut Buffers| {
+        let Buffers { rows, scratch, .. } = buffers;
+        let unsaid = pool.facts(live, false);
+        if rows.len() < pool.len() {
+            rows.resize(pool.len(), Candidate::default());
+        }
+        let rows = &mut rows[..pool.len()];
+        let singly = Singly::new(pool, workers, live);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| {
+            let worker = workers.get(fixed.position as usize);
+            let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
+            if taken {
+                singly.write(fixed, row);
+            }
+            taken
+        };
+        let target = engine.pick_drawn_admitted(
+            profile,
+            facts,
+            &unsaid,
+            &pool.fixed,
+            rows,
+            &mut write,
+            scratch,
+        );
+        pool.paid(&singly);
+        target
+    })
+}
+
+impl PoolRecords {
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one decision's inputs and the calling thread's two buffers"
+    )]
+    fn draw<const AGAIN: bool>(
+        &self,
+        engine: &Engine,
+        drawn: Drawn,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        unsaid: &PoolFacts<'_>,
+        cx: &Constraints<'_>,
+        rows: &mut Vec<Candidate>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        if rows.len() < self.len() {
+            rows.resize(self.len(), Candidate::default());
+        }
+        let rows = &mut rows[..self.len()];
+        let singly = Singly::new(self, workers, live);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
+        let decision = engine.decide_drawn::<AGAIN>(
+            drawn,
+            facts,
+            unsaid,
+            &self.fixed,
+            rows,
+            &mut write,
+            cx,
+            scratch,
+        );
+        self.paid(&singly);
+        decision
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one decision's inputs and the calling thread's two buffers"
+    )]
+    fn claim(
+        &self,
+        engine: &Engine,
+        drawn: Drawn,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        unsaid: &PoolFacts<'_>,
+        cx: &Constraints<'_>,
+        rows: &mut Vec<Candidate>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        if self.places.is_empty() {
+            return None;
+        }
+        if rows.len() < self.len() {
+            rows.resize(self.len(), Candidate::default());
+        }
+        let rows = &mut rows[..self.len()];
+        let singly = Singly::new(self, workers, live);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
+        let claimed = engine.decide_claimed(
+            drawn,
+            facts,
+            unsaid,
+            &self.fixed,
+            rows,
+            &mut write,
+            cx,
+            scratch,
+        );
+        self.paid(&singly);
+        claimed
+    }
+
+    #[inline(never)]
+    fn held<const ASKED: bool>(
+        &self,
+        engine: &Engine,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        buffers: &mut Buffers,
+    ) -> Decision {
+        let (rows, pool_facts, scratch) = match cx.places {
+            Some(places) => buffers.write_held(self, workers, live, places),
+            None => buffers.write_whole(self, workers, live),
+        };
+        self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
+    }
+
+    #[inline(always)]
+    fn pass<const ASKED: bool>(
+        &self,
+        engine: &Engine,
+        facts: &RequestFacts<'_>,
+        pool_facts: &PoolFacts<'_>,
+        rows: &mut [Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        // The word is read only where the pass kept every row; held to places, it keeps them all
+        // only where the places are the whole list, every row written then.
+        if engine.turns_a_set() {
+            self.say_whole(rows, scratch);
+        }
+        let written;
+        let cx = if cx.stalled.is_empty() {
+            cx
+        } else {
+            written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
+            &written
+        };
+        if ASKED {
+            engine.decide_by_request(facts, pool_facts, rows, cx, scratch)
+        } else {
+            engine.decide(facts, pool_facts, rows, cx, scratch)
+        }
+    }
+
+    fn rests(&self, workers: &[Arc<dyn Worker>], cx: &Constraints<'_>) -> bool {
+        // The word is read ahead of the question the list asks its workers
+        // under it ([`Self::stands`]).
+        cx.places.is_none()
+            && cx.excluded.is_empty()
+            && cx.stalled.is_empty()
+            && !self.has_ranks()
+            && self.stands(workers, published_word())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn turns_a_retry(
+        &self,
+        engine: &Engine,
+        workers: &[Arc<dyn Worker>],
+        cx: &Constraints<'_>,
+    ) -> bool {
+        engine.every_retry_turns() && (engine.asks_a_retry(self.len()) || self.rests(workers, cx))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retried(
+        &self,
+        engine: &Engine,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        unsaid: &PoolFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> ControlFlow<Decision, Option<Drawn>> {
+        let asked = engine.asks_a_retry(self.len());
+        let fixed = || live.can_rest(|| self.rests(workers, cx));
+        let rested = !asked && engine.every_retry_turns() && fixed();
+        if !asked && !rested {
+            return ControlFlow::Continue(None);
+        }
+        match engine.drawn_retried(facts, unsaid, self.len()) {
+            RetryDraw::Turns(drawn) => {
+                if rested || fixed() {
+                    let turned =
+                        engine.decide_turned(drawn, facts, unsaid, &self.fixed, live.unread);
+                    if let Some(decision) = turned {
+                        return ControlFlow::Break(decision);
+                    }
+                }
+                ControlFlow::Continue(None)
+            }
+            RetryDraw::Draws(drawn) => ControlFlow::Continue(drawn.filter(|_| asked)),
+        }
+    }
+}
+
+/// Sets `facts.now_micros`; a target names its worker by its place in `workers` and by id
+/// ([`PoolRecords::ids`]). Records and scratch are thread-local.
+pub fn decide(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    decide_as::<false, false, false>(engine, pool, workers, live, facts, cx)
+}
+
+pub(crate) fn decide_or_again(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    debug_assert!(
+        facts.named.is_some_and(|named| named.says_cap()),
+        "a naming that says nothing of its cap is asked the plain decision"
+    );
+    // The ask behind an answer takes the draw up only where the thread's buffers were lent to
+    // nobody since: a decision made on them between the two asks wrote the rows.
+    if facts.named.is_some_and(|named| named.asked_again()) {
+        keep_left();
+    }
+    decide_as::<false, false, true>(engine, pool, workers, live, facts, cx)
+}
+
+pub(crate) fn decide_retried(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    debug_assert!(
+        !facts.tried.is_empty(),
+        "a retry that comes here names a worker it tried"
+    );
+    decide_as::<false, true, false>(engine, pool, workers, live, facts, cx)
+}
+
+/// A canary's decision is answered up to four targets, so [`Live::first_alone`] is taken back where
+/// the canary takes the request.
+pub(crate) fn decide_by_request(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    decide_as::<true, false, false>(engine, pool, workers, live, facts, cx)
+}
+
+#[inline(always)]
+fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    facts.now_micros = live.now_micros;
+    let facts = &*facts;
+    // The closure takes its captures by value; a borrow of `cx` would be the address of this body's
+    // own copy of it, one more write a decision.
+    let decide = move |buffers: &mut Buffers| {
+        let (rows, scratch) = buffers.ready::<true>(live);
+        let unsaid = pool.facts(live, false);
+        // Under the draw floor, a draw is asked only where no filter refuses a row (else its pick
+        // may differ from the pass's), of no session key and no list with ranks.
+        let drawn = if RETRY {
+            match pool.retried(engine, workers, live, facts, &unsaid, cx) {
+                ControlFlow::Break(decision) => return decision,
+                ControlFlow::Continue(drawn) => drawn,
+            }
+        } else if engine.asks_standing(pool.len())
+            && !(facts.tried.is_empty()
+                && facts.session_key.is_none()
+                && live.can_rest(|| pool.rests(workers, cx)))
+        {
+            None
+        } else if ASKED {
+            engine.drawn_by_request(facts, &unsaid, pool.len())
+        } else if AGAIN {
+            engine.drawn_or_again(facts, &unsaid, pool.len())
+        } else {
+            engine.drawn_for(facts, &unsaid, pool.len())
+        };
+        if AGAIN
+            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
+            && facts.named.is_some_and(|named| named.asks_again())
+        {
+            scratch.forget_draw();
+            return Decision::again();
+        }
+        if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
+            // A request held to places is asked no draw; `Engine::decide_drawn` asks no such test
+            // of its own.
+            if cx.places.is_none() {
+                return pool.draw::<AGAIN>(
+                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                );
+            }
+            if engine.folds(drawn) {
+                return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
+            }
+        } else if let Some(decision) = drawn.and_then(|drawn| {
+            pool.claim(
+                engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+            )
+        }) {
+            return decision;
+        }
+        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
+        pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
+    };
+    with_buffers(decide)
+}
+
+pub(crate) fn decide_by_canary(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    facts.now_micros = live.now_micros;
+    if cx.stalled.is_empty() {
+        by_canary_as::<false>(engine, pool, workers, live, facts, cx)
+    } else {
+        by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn by_canary_under_a_veto(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    by_canary_as::<true>(engine, pool, workers, live, facts, cx)
+}
+
+#[inline(always)]
+fn by_canary_as<const VETOED: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    with_buffers(move |buffers: &mut Buffers| {
+        let (rows, scratch) = buffers.ready::<false>(live);
+        if !VETOED && pool.len() >= DRAW_FROM {
+            let unsaid = pool.facts(live, false);
+            if let Some((drawn, unnamed)) = engine.drawn_for_canary(facts, &unsaid, pool.len()) {
+                let stripped;
+                let facts = if unnamed {
+                    stripped = RequestFacts {
+                        named: None,
+                        ..*facts
+                    };
+                    &stripped
+                } else {
+                    facts
+                };
+                if !drawn.claims() {
+                    if cx.places.is_none() {
+                        let (rows, written, mark, scratch) = buffers.stamped(pool.len());
+                        let singly = Singly::new(pool, workers, live);
+                        let mut write = |fixed: &Candidate, row: &mut Candidate| {
+                            singly.write_once(fixed, row, written, mark);
+                        };
+                        let decision = engine.decide_drawn::<false>(
+                            drawn,
+                            facts,
+                            &unsaid,
+                            &pool.fixed,
+                            rows,
+                            &mut write,
+                            cx,
+                            scratch,
+                        );
+                        pool.paid(&singly);
+                        return decision;
+                    }
+                } else if let Some(decision) = pool.claim(
+                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                ) {
+                    return decision;
+                }
+            }
+        }
+        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
+        if engine.turns_a_set() {
+            pool.say_whole(rows, scratch);
+        }
+        let written;
+        let cx = if VETOED {
+            written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
+            &written
+        } else {
+            cx
+        };
+        engine.decide_by_canary(facts, &pool_facts, rows, cx, scratch)
+    })
+}

@@ -1,0 +1,214 @@
+use rustc_hash::FxHashMap;
+
+use super::*;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
+fn at(n: u64) -> BlockRef {
+    BlockRef {
+        run: (n % 1000) as u32,
+        offset: (n % 97) as u32,
+    }
+}
+
+#[test]
+fn matches_a_hash_map_under_random_operations() {
+    let mut rng = Rng(20261005);
+    let mut table = ChainBlockMap::default();
+    let mut model: FxHashMap<SequenceHash, BlockRef> = FxHashMap::default();
+    let key = |r: &mut Rng| {
+        let n = r.next() % 6000;
+        SequenceHash(if n.is_multiple_of(7) {
+            n << 40
+        } else {
+            n.wrapping_mul(0x9E37_79B9)
+        })
+    };
+    for step in 0..200_000u64 {
+        match rng.next() % 10 {
+            0..=3 => {
+                let k = key(&mut rng);
+                let v = at(rng.next());
+                assert_eq!(
+                    table.insert(k, v),
+                    model.insert(k, v),
+                    "insert at step {step}"
+                );
+            }
+            4..=5 => {
+                let k = key(&mut rng);
+                assert_eq!(table.remove(k), model.remove(&k), "remove at step {step}");
+            }
+            6 => {
+                let keys: Vec<SequenceHash> =
+                    (0..(rng.next() % 40)).map(|_| key(&mut rng)).collect();
+                let mut removed = 0usize;
+                table.remove_all(&keys, |_| removed += 1);
+                let expected = keys.iter().filter(|k| model.remove(k).is_some()).count();
+                assert_eq!(removed, expected, "batch removal at step {step}");
+            }
+            7 => {
+                let keys: Vec<SequenceHash> =
+                    (0..(rng.next() % 60)).map(|_| key(&mut rng)).collect();
+                let first = at(rng.next());
+                table.insert_run(keys.iter().copied(), first, |_, _| {});
+                for (index, k) in keys.iter().enumerate() {
+                    model.insert(
+                        *k,
+                        BlockRef {
+                            run: first.run,
+                            offset: first.offset + index as u32,
+                        },
+                    );
+                }
+            }
+            _ => {
+                let k = key(&mut rng);
+                assert_eq!(table.get(k), model.get(&k).copied(), "get at step {step}");
+                assert_eq!(table.contains_key(k), model.contains_key(&k));
+            }
+        }
+        assert_eq!(table.len(), model.len(), "len at step {step}");
+        assert!(table.len() * 4 <= table.capacity() * 3 || table.capacity() == 0);
+    }
+    let mut seen: Vec<(SequenceHash, BlockRef)> = table.iter().collect();
+    seen.sort_by_key(|(k, _)| k.0);
+    let mut expected: Vec<(SequenceHash, BlockRef)> = model.iter().map(|(k, v)| (*k, *v)).collect();
+    expected.sort_by_key(|(k, _)| k.0);
+    assert_eq!(seen, expected);
+    let drained: FxHashMap<SequenceHash, BlockRef> = table.into_iter().collect();
+    assert_eq!(drained, model);
+}
+
+#[test]
+fn probe_lengths_at_three_quarters_load() {
+    let mut rng = Rng(7);
+    let mut table = ChainBlockMap::default();
+    let keys: Vec<SequenceHash> = (0..24_000).map(|_| SequenceHash(rng.next())).collect();
+    for (index, key) in keys.iter().enumerate() {
+        table.insert(*key, at(index as u64));
+    }
+    assert_eq!(table.capacity(), 32_768);
+    let mask = table.mask();
+    let mut hit = [0usize; 65];
+    let mut miss = [0usize; 65];
+    for key in &keys {
+        let home = table.home(table.mixed(key.0));
+        let found = table.probe(key.0).expect("present");
+        hit[(found.wrapping_sub(home) & mask).min(64)] += 1;
+    }
+    for _ in 0..24_000 {
+        let key = rng.next();
+        let home = table.home(table.mixed(key));
+        let empty = table.probe(key).expect_err("absent");
+        miss[(empty.wrapping_sub(home) & mask).min(64)] += 1;
+    }
+    let mean = |h: &[usize; 65]| {
+        h.iter().enumerate().map(|(d, n)| d * n).sum::<usize>() as f64
+            / h.iter().sum::<usize>() as f64
+    };
+    let tail = |h: &[usize; 65], d: usize| {
+        h[d..].iter().sum::<usize>() as f64 / h.iter().sum::<usize>() as f64
+    };
+    assert!(
+        mean(&hit) < 4.0,
+        "hit probe mean {:.2} (>4: {:.1}%, >16: {:.2}%)",
+        mean(&hit),
+        100.0 * tail(&hit, 5),
+        100.0 * tail(&hit, 17)
+    );
+    assert!(
+        mean(&miss) < 16.0,
+        "insert probe mean {:.2} (>4: {:.1}%, >16: {:.2}%)",
+        mean(&miss),
+        100.0 * tail(&miss, 5),
+        100.0 * tail(&miss, 17)
+    );
+}
+
+#[test]
+fn empty_map_answers_without_slots() {
+    let mut table = ChainBlockMap::default();
+    assert_eq!(table.capacity(), 0);
+    assert!(table.get(SequenceHash(1)).is_none());
+    assert!(table.remove(SequenceHash(1)).is_none());
+    table.remove_all(&[SequenceHash(1), SequenceHash(2)], |_| {
+        panic!("nothing to remove")
+    });
+    table.insert_run(std::iter::empty(), at(0), |_, _| {});
+    assert!(table.is_empty());
+    assert!(table.insert(SequenceHash(1), at(1)).is_none());
+    assert_eq!(table.capacity(), MIN_SLOTS);
+    assert_eq!(table.len(), 1);
+}
+
+#[test]
+fn a_home_slot_does_not_follow_from_the_key_alone() {
+    let inv = keyed::cases::inverse(0x9E37_79B9_7F4A_7C15);
+    let keys: Vec<u64> = (1..=512u64).map(|j| j.wrapping_mul(inv)).collect();
+    for word in keyed::cases::words(16) {
+        let mut map = ChainBlockMap {
+            key_xor: word,
+            ..ChainBlockMap::default()
+        };
+        for (index, &key) in keys.iter().enumerate() {
+            assert_eq!(map.insert(SequenceHash(key), at(index as u64)), None);
+        }
+        let homes: std::collections::HashSet<usize> =
+            keys.iter().map(|&key| map.home(map.mixed(key))).collect();
+        assert!(
+            homes.len() * 2 > keys.len(),
+            "{} homes for {} keys",
+            homes.len(),
+            keys.len()
+        );
+        for (index, &key) in keys.iter().enumerate() {
+            assert_eq!(map.get(SequenceHash(key)), Some(at(index as u64)));
+        }
+    }
+}
+
+/// Under each of a fixed set of map words, after inserts that grow the table and removals that
+/// shift it, `iter` gives back the keys that are left, each with its place, and `places` gives
+/// the same places in the same order.
+#[test]
+fn iter_gives_back_the_keys_and_places_their_places() {
+    for word in keyed::cases::words(16) {
+        let mut rng = Rng(word | 1);
+        let mut map = ChainBlockMap {
+            key_xor: word,
+            ..ChainBlockMap::default()
+        };
+        let mut model: FxHashMap<SequenceHash, BlockRef> = FxHashMap::default();
+        let keys: Vec<SequenceHash> = [0, 1, u64::MAX, word]
+            .into_iter()
+            .chain((0..600).map(|_| rng.next()))
+            .map(SequenceHash)
+            .collect();
+        for (index, &key) in keys.iter().enumerate() {
+            assert_eq!(
+                map.insert(key, at(index as u64)),
+                model.insert(key, at(index as u64))
+            );
+        }
+        for key in keys.iter().skip(1).step_by(3) {
+            assert_eq!(map.remove(*key), model.remove(key));
+        }
+        let seen: Vec<(SequenceHash, BlockRef)> = map.iter().collect();
+        assert_eq!(seen.len(), model.len());
+        let places: Vec<BlockRef> = seen.iter().map(|&(_, place)| place).collect();
+        assert_eq!(map.places().collect::<Vec<_>>(), places);
+        assert_eq!(seen.into_iter().collect::<FxHashMap<_, _>>(), model);
+    }
+}

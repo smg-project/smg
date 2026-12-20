@@ -1,0 +1,1004 @@
+//! The credit of the sends to one rank since its last report.
+
+use std::{
+    cell::Cell,
+    collections::VecDeque,
+    sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+};
+
+use parking_lot::{Mutex, MutexGuard};
+
+use crate::{
+    engine::view::{tokens_or_text, WorkerId},
+    tracking::lease::Lease,
+};
+
+mod credits;
+mod table;
+
+#[cfg(feature = "in-process")]
+pub(crate) use self::credits::RankSend;
+pub(crate) use self::{
+    credits::Credits,
+    table::{RankRows, RankTable},
+};
+
+/// Locks go a lane's, then the folds'; a record holds one lane alone, and no lock of the row is
+/// taken behind its folds' lock.
+#[derive(Debug)]
+pub(crate) struct RankCredit {
+    /// The held token-work in the high bits and the held requests in the low
+    /// [`REQUEST_BITS`]: one word, so a reader never sees a torn pair.
+    held: AtomicU64,
+    /// Raised behind the held word and lowered ahead of it ([`Self::held_word`]).
+    unsized_held: AtomicU16,
+    estimated_held: AtomicU64,
+    /// The lowest of the lanes' front instants and the folds', `u64::MAX` for none: never above
+    /// a lane's front, and at most [`READ_CALLED_FOR`] where a read is called for.
+    oldest_micros: AtomicU64,
+    /// The dispatches the folds hold, for a reader without the folds' lock. Stored under every
+    /// lane's lock, so a reader under one finds it as the last settle or release left it.
+    folded: AtomicU32,
+    folds: Mutex<Folds>,
+    lanes: [DispatchLane; DISPATCH_LANES],
+}
+
+/// The top bit marks an estimate, so either size is held under 2^31 (a larger one as the largest
+/// under it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SendSize(u32);
+
+impl SendSize {
+    const ESTIMATE: u32 = 1 << 31;
+    const MOST: u32 = Self::ESTIMATE - 1;
+
+    /// One of no tokens stated no size: it is held as an estimate of none.
+    pub(crate) const fn stated(tokens: u32) -> Self {
+        match tokens {
+            0 => Self(Self::ESTIMATE),
+            tokens if tokens > Self::MOST => Self(Self::MOST),
+            tokens => Self(tokens),
+        }
+    }
+
+    pub(crate) const fn estimated(estimate: u32) -> Self {
+        let held = if estimate > Self::MOST {
+            Self::MOST
+        } else {
+            estimate
+        };
+        Self(Self::ESTIMATE | held)
+    }
+
+    pub(crate) const fn of(lease: &Lease) -> Self {
+        Self::stating(lease.tokens, lease.bytes)
+    }
+
+    pub(crate) const fn stating(tokens: u32, bytes: u32) -> Self {
+        match tokens {
+            0 => Self::estimated(tokens_or_text(0, bytes)),
+            tokens => Self::stated(tokens),
+        }
+    }
+
+    const fn is_unsized(self) -> bool {
+        self.0 & Self::ESTIMATE != 0
+    }
+
+    pub(crate) const fn tokens(self) -> u32 {
+        if self.is_unsized() {
+            0
+        } else {
+            self.0
+        }
+    }
+
+    pub(crate) const fn estimate(self) -> u32 {
+        if self.is_unsized() {
+            self.0 & Self::MOST
+        } else {
+            0
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn read(self) -> u32 {
+        self.0 & Self::MOST
+    }
+}
+
+#[derive(Debug, Default)]
+struct Dispatches(VecDeque<(u64, SendSize)>);
+
+impl Dispatches {
+    /// A dispatch dated before the newest held is inserted at its instant's place, since a release
+    /// and a settle read a lane from its oldest.
+    #[inline(always)]
+    fn hold(&mut self, at_micros: u64, size: SendSize) {
+        let newest = self.0.back().map(|&(held_at, _)| held_at);
+        if newest.is_some_and(|newest| newest > at_micros) {
+            let at = self.0.partition_point(|&(held_at, _)| held_at <= at_micros);
+            self.0.insert(at, (at_micros, size));
+        } else {
+            self.0.push_back((at_micros, size));
+        }
+    }
+
+    fn oldest(&self) -> Option<u64> {
+        self.0.front().map(|&(at, _)| at)
+    }
+
+    fn newest(&self) -> Option<u64> {
+        self.0.back().map(|&(at, _)| at)
+    }
+
+    fn let_go(&mut self, through_micros: u64) -> Option<(u64, SendSize)> {
+        let &(at, size) = self.0.front()?;
+        if at > through_micros {
+            return None;
+        }
+        self.0.pop_front();
+        Some((at, size))
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
+/// another lane. The row's head has no word to spare, so the lane's spare 24 bytes (`ended`)
+/// hold, in the first three lanes only: the row's ended sends ([`Ended`]), what its far bound let
+/// go ([`RankCredit::gone`]) and its mark (`RankCredit::copied`). A send and an end read the
+/// mark only where a copy took the row's tally (`Credits::copy_told`).
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct DispatchLane {
+    dispatches: Mutex<Dispatches>,
+    ended: Ended,
+}
+
+#[derive(Debug, Default)]
+struct Ended {
+    since: AtomicU64,
+    sends: [AtomicI64; 2],
+}
+
+/// Lanes per rank row. A deciding thread keeps the lane it drew first; a
+/// host with more deciding threads than lanes shares them.
+const DISPATCH_LANES: usize = 8;
+
+/// Entries a row keeps between reports: a dispatch in a lane, or a fold ([`Folds`]). Counted at
+/// a settle: between settles the dispatches past it wait in their lanes ([`SETTLE_BATCH`]).
+pub(crate) const RANK_CREDIT_KEPT: u64 = 8_192;
+
+const REQUEST_BITS: u32 = 16;
+const REQUEST_MASK: u64 = (1 << REQUEST_BITS) - 1;
+
+const LANES_MOST: u64 = 1 << 14;
+
+const FOLDED_MOST: u64 = (1 << REQUEST_BITS) - LANES_MOST;
+
+const SETTLE_BATCH: u64 = 256;
+
+const WAITING_MOST: u64 = 4 * SETTLE_BATCH;
+
+/// A row's oldest instant where a read is called for: the lowest above instant zero, since a read
+/// of no sample releases through zero.
+const READ_CALLED_FOR: u64 = 1;
+
+const _: () = assert!(REQUEST_BITS + 31 <= u64::BITS - REQUEST_BITS);
+const _: () = assert!(RANK_CREDIT_KEPT + WAITING_MOST < LANES_MOST);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Fold {
+    newest_micros: u64,
+    tokens: u64,
+    estimates: u64,
+    sends: u32,
+    unsized_sends: u16,
+}
+
+impl Fold {
+    const fn stands(&self) -> bool {
+        self.sends != 0
+    }
+
+    fn take(&mut self, at_micros: u64, size: SendSize) {
+        self.newest_micros = self.newest_micros.max(at_micros);
+        self.tokens += u64::from(size.tokens());
+        self.estimates += u64::from(size.estimate());
+        self.sends += 1;
+        self.unsized_sends = self
+            .unsized_sends
+            .wrapping_add(u16::from(size.is_unsized()));
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Folds {
+    first: Fold,
+    second: Fold,
+    sealed: bool,
+}
+
+impl Folds {
+    fn past(&self, singles: u64) -> u64 {
+        let standing = u64::from(self.first.stands()) + u64::from(self.second.stands());
+        (singles + standing).saturating_sub(RANK_CREDIT_KEPT)
+    }
+
+    const fn sends(&self) -> u32 {
+        self.first.sends + self.second.sends
+    }
+
+    fn room(&self) -> u64 {
+        FOLDED_MOST.saturating_sub(u64::from(self.sends()))
+    }
+
+    fn open(&mut self) -> &mut Fold {
+        if self.sealed {
+            &mut self.second
+        } else {
+            &mut self.first
+        }
+    }
+
+    fn oldest(&self) -> u64 {
+        if !self.first.stands() {
+            u64::MAX
+        } else if self.sealed {
+            self.first.newest_micros
+        } else {
+            self.first.newest_micros.min(READ_CALLED_FOR)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HeldCredit {
+    pub(crate) tokens: u64,
+    pub(crate) requests: u64,
+}
+
+impl HeldCredit {
+    pub(crate) const NONE: Self = Self {
+        tokens: 0,
+        requests: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SentCredit {
+    pub(crate) requests: u32,
+    pub(crate) tokens: u64,
+    pub(crate) unsized_requests: u32,
+}
+
+/// The pair is closed: a further number goes to
+/// [`CreditedDispatches`](crate::tracking::CreditedDispatches).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::exhaustive_structs, reason = "the pair is closed: see its doc")]
+pub struct DispatchCounts {
+    pub requests: u32,
+    /// The sends' prompt tokens, summed: each one's stated count or, where it stated none, its
+    /// text's bytes over four, each held under 2^31.
+    pub tokens: u64,
+}
+
+thread_local! {
+    static LANE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+static NEXT_LANE: AtomicUsize = AtomicUsize::new(0);
+
+fn lane_of_this_thread() -> usize {
+    LANE.with(|lane| {
+        lane.get().unwrap_or_else(|| {
+            let drawn = NEXT_LANE.fetch_add(1, Ordering::Relaxed) % DISPATCH_LANES;
+            lane.set(Some(drawn));
+            drawn
+        })
+    })
+}
+
+impl Default for RankCredit {
+    fn default() -> Self {
+        Self {
+            held: AtomicU64::new(0),
+            unsized_held: AtomicU16::new(0),
+            estimated_held: AtomicU64::new(0),
+            oldest_micros: AtomicU64::new(u64::MAX),
+            folded: AtomicU32::new(0),
+            folds: Mutex::default(),
+            lanes: Default::default(),
+        }
+    }
+}
+
+/// The held word's step takes the value, so the dispatch leaves that word behind its price.
+#[must_use = "the held word still counts the dispatch"]
+struct Unpriced(SendSize);
+
+struct HeldWord(u64);
+
+impl RankCredit {
+    fn weight(tokens: u32) -> u64 {
+        u64::from(tokens) << REQUEST_BITS | 1
+    }
+
+    pub(crate) fn record(&self, at_micros: u64, size: SendSize) {
+        self.record_with(at_micros, size, |_| {});
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    pub(crate) fn record_ahead(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        ended: impl FnOnce() -> bool,
+    ) {
+        self.record_with(at_micros, size, |row| {
+            if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
+                row.end(1, i64::from(size.read()));
+            }
+        });
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn record_told(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        ended: impl FnOnce() -> bool,
+        marked: &AtomicU64,
+    ) -> u64 {
+        let mut copied = 0;
+        self.record_with(at_micros, size, |row| {
+            if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
+                row.end(1, i64::from(size.read()));
+            }
+            if marked.load(Ordering::Relaxed) != 0 {
+                copied = row.copied().load(Ordering::Relaxed);
+            }
+        });
+        copied
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn record_marked(&self, at_micros: u64, size: SendSize, marked: &AtomicU64) -> u64 {
+        self.record_told(at_micros, size, || false, marked)
+    }
+
+    #[inline(always)]
+    fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) {
+        let at = lane_of_this_thread();
+        let mut dispatches = self.lanes[at].dispatches.lock();
+        dispatches.hold(at_micros, size);
+        // `SeqCst`: a load limit reads this word behind its store of its table of senders, and a
+        // send reads that table behind this add, so one side finds the other's write.
+        let held = self
+            .held
+            .fetch_add(Self::weight(size.tokens()), Ordering::SeqCst);
+        if size.is_unsized() {
+            self.unsized_held.fetch_add(1, Ordering::Relaxed);
+            self.estimated_held
+                .fetch_add(u64::from(size.estimate()), Ordering::Relaxed);
+        }
+        // Under the lane's lock: a release, which holds every lane, never
+        // recomputes the row's oldest past this dispatch. Dispatch instants
+        // mostly rise, so this is a read.
+        if at_micros < self.oldest_micros.load(Ordering::Acquire) {
+            self.oldest_micros.fetch_min(at_micros, Ordering::AcqRel);
+        }
+        held_too(self);
+        if held & REQUEST_MASK >= RANK_CREDIT_KEPT {
+            self.past_bound(held, dispatches);
+        } else {
+            drop(dispatches);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn past_bound(&self, held: u64, lane: MutexGuard<'_, Dispatches>) {
+        let sends = held & REQUEST_MASK;
+        let folded = u64::from(self.folded.load(Ordering::Relaxed));
+        if sends == RANK_CREDIT_KEPT && folded == 0 {
+            self.oldest_micros
+                .fetch_min(READ_CALLED_FOR, Ordering::AcqRel);
+        }
+        drop(lane);
+        let waiting = (sends + 1).saturating_sub(folded + RANK_CREDIT_KEPT);
+        if waiting != 0 && (waiting.is_multiple_of(SETTLE_BATCH) || waiting >= WAITING_MOST) {
+            self.settle();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle(&self) {
+        let mut held_lanes = self.lock_lanes();
+        let mut folds = self.folds.lock();
+        self.settle_held(&mut held_lanes, &mut folds);
+    }
+
+    fn settle_held(
+        &self,
+        held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
+        folds: &mut Folds,
+    ) {
+        let singles: usize = held_lanes.iter().map(|lane| lane.len()).sum();
+        let mut singles = singles as u64;
+        let (mut past, mut room) = (folds.past(singles), folds.room());
+        if folds.sealed && past != 0 && room != 0 {
+            let newest = folds.first.newest_micros;
+            let fronts = held_lanes.iter().filter_map(|lane| lane.oldest());
+            if fronts.min().is_some_and(|oldest| oldest < newest) {
+                let count = past.min(room);
+                let joined = Self::take_oldest(held_lanes, count, newest - 1, &mut folds.first);
+                (singles, past, room) = (singles - joined, past - joined, room - joined);
+            }
+        }
+        if past != 0 && room != 0 {
+            let born = u64::from(!folds.open().stands());
+            let count = (past + born).min(room);
+            singles -= Self::take_oldest(held_lanes, count, u64::MAX, folds.open());
+        }
+        let over = singles.saturating_sub(RANK_CREDIT_KEPT);
+        if over != 0 && folds.room() == 0 {
+            let since = self.ended().since.load(Ordering::Relaxed);
+            let mut stated = Fold::default();
+            let over = over - Self::take_oldest(held_lanes, over, since, &mut stated);
+            if stated.stands() {
+                self.take_fold_out(stated);
+            }
+            let mut gone = Fold::default();
+            if Self::take_oldest(held_lanes, over, u64::MAX, &mut gone) != 0 {
+                let tokens = gone.tokens.saturating_add(gone.estimates);
+                let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
+                self.end(-i64::from(gone.sends), -tokens);
+                self.let_go(i64::from(gone.sends), tokens, gone.newest_micros);
+                self.take_fold_out(gone);
+            }
+        }
+        self.publish_folds(folds);
+    }
+
+    fn take_oldest(
+        held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
+        count: u64,
+        through_micros: u64,
+        fold: &mut Fold,
+    ) -> u64 {
+        let mut fronts: [Option<u64>; DISPATCH_LANES] =
+            std::array::from_fn(|at| held_lanes[at].oldest());
+        let mut sum = *fold;
+        let mut left = count;
+        while left != 0 {
+            let Some((at, run_through)) = Self::oldest_run(&fronts) else {
+                break;
+            };
+            let lane = &mut held_lanes[at];
+            let run_through = run_through.min(through_micros);
+            let before = left;
+            while left != 0 {
+                let Some((at_micros, size)) = lane.let_go(run_through) else {
+                    break;
+                };
+                sum.take(at_micros, size);
+                left -= 1;
+            }
+            if left == before {
+                break;
+            }
+            fronts[at] = lane.oldest();
+        }
+        *fold = sum;
+        count - left
+    }
+
+    fn oldest_run(fronts: &[Option<u64>; DISPATCH_LANES]) -> Option<(usize, u64)> {
+        let fronts = fronts.iter().enumerate();
+        let mut fronts = fronts.filter_map(|(at, &front)| Some((front?, at)));
+        let mut oldest = fronts.next()?;
+        let mut next = None;
+        for front in fronts {
+            if front < oldest {
+                next = Some(oldest);
+                oldest = front;
+            } else if next.is_none_or(|next| front < next) {
+                next = Some(front);
+            }
+        }
+        let through_micros = match next {
+            None => u64::MAX,
+            Some((next_micros, lane)) if oldest.1 < lane => next_micros,
+            Some((next_micros, _)) => next_micros - 1,
+        };
+        Some((oldest.1, through_micros))
+    }
+
+    fn publish_folds(&self, folds: &Folds) {
+        let sends = folds.sends();
+        if self.folded.load(Ordering::Relaxed) != sends {
+            self.folded.store(sends, Ordering::Relaxed);
+        }
+    }
+
+    /// Read under every lane's lock, where both words stand still.
+    #[inline(always)]
+    fn folds_idle(&self) -> bool {
+        self.folded.load(Ordering::Relaxed) == 0
+            && self.held.load(Ordering::Relaxed) & REQUEST_MASK <= RANK_CREDIT_KEPT
+    }
+
+    fn settle_under(&self, held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES]) -> Folds {
+        if self.folds_idle() {
+            return Folds::default();
+        }
+        let mut folds = self.folds.lock();
+        self.settle_held(held_lanes, &mut folds);
+        *folds
+    }
+
+    #[inline(always)]
+    fn unprice(&self, size: SendSize) -> Unpriced {
+        if size.is_unsized() {
+            self.estimated_held
+                .fetch_sub(u64::from(size.estimate()), Ordering::Relaxed);
+            self.unsized_held.fetch_sub(1, Ordering::Relaxed);
+        }
+        Unpriced(size)
+    }
+
+    #[inline(always)]
+    fn unpriced_stated(size: SendSize) -> Unpriced {
+        debug_assert!(!size.is_unsized(), "the dispatch stated its size");
+        Unpriced(size)
+    }
+
+    #[inline(always)]
+    fn take_out(&self, gone: Unpriced) {
+        let Unpriced(size) = gone;
+        self.held
+            .fetch_sub(Self::weight(size.tokens()), Ordering::Release);
+    }
+
+    /// Taken in lane order: the one order of every hold of them.
+    fn lock_lanes(&self) -> [MutexGuard<'_, Dispatches>; DISPATCH_LANES] {
+        std::array::from_fn(|i| self.lanes[i].dispatches.lock())
+    }
+
+    #[inline(always)]
+    pub(crate) fn counts_through(&self, through_micros: u64) -> DispatchCounts {
+        if self.reaches(through_micros) {
+            self.release_through(through_micros);
+        }
+        let held = self.held_word();
+        self.counts_behind(&held)
+    }
+
+    #[inline(always)]
+    pub(crate) fn sent_through(&self, through_micros: u64) -> SentCredit {
+        if self.reaches(through_micros) {
+            self.release_through(through_micros);
+        }
+        let held = self.held_word();
+        self.sent_behind(&held)
+    }
+
+    #[inline(always)]
+    pub(crate) fn credited_through(&self, through_micros: u64) -> (SentCredit, u64) {
+        if self.reaches(through_micros) {
+            self.release_through(through_micros);
+        }
+        let held = self.held_word();
+        (self.sent_behind(&held), self.estimated_behind(&held))
+    }
+
+    /// Loaded with `SeqCst`; a record raises the other two words behind it and a release lowers
+    /// them ahead of its `Release` subtraction, so they never count a dispatch it does not.
+    #[inline(always)]
+    fn held_word(&self) -> HeldWord {
+        HeldWord(self.held.load(Ordering::SeqCst))
+    }
+
+    #[inline(always)]
+    fn counts_behind(&self, held: &HeldWord) -> DispatchCounts {
+        DispatchCounts {
+            requests: (held.0 & REQUEST_MASK) as u32,
+            tokens: (held.0 >> REQUEST_BITS) + self.estimated_behind(held),
+        }
+    }
+
+    #[inline(always)]
+    fn sent_behind(&self, held: &HeldWord) -> SentCredit {
+        SentCredit {
+            requests: (held.0 & REQUEST_MASK) as u32,
+            tokens: held.0 >> REQUEST_BITS,
+            unsized_requests: u32::from(self.unsized_held.load(Ordering::Relaxed)),
+        }
+    }
+
+    #[inline(always)]
+    fn estimated_behind(&self, _held: &HeldWord) -> u64 {
+        self.estimated_held.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn each_through(&self, through_micros: u64, mut each: impl FnMut(u64, u32)) {
+        let mut held_lanes = self.lock_lanes();
+        if self.reaches(through_micros) {
+            self.release_held(&mut held_lanes, through_micros);
+        } else {
+            self.settle_under(&mut held_lanes);
+        }
+        for &(at_micros, size) in held_lanes.iter().flat_map(|dispatches| &dispatches.0) {
+            each(at_micros, size.tokens());
+        }
+    }
+
+    /// The settle runs whatever the held word counts: that word's [`REQUEST_BITS`]-wide count can
+    /// wrap and read as a row with no work for its folds.
+    fn held_sends(&self) -> HeldSends {
+        self.read_held(|held| held)
+    }
+
+    fn read_held<R>(&self, then: impl FnOnce(HeldSends) -> R) -> R {
+        let mut held_lanes = self.lock_lanes();
+        let mut folds = self.folds.lock();
+        self.settle_held(&mut held_lanes, &mut folds);
+        let lanes = std::array::from_fn(|at| held_lanes[at].0.iter().copied().collect());
+        let words = |of: &Ended| {
+            let sends = [0, 1].map(|at| of.sends[at].load(Ordering::SeqCst));
+            (sends, of.since.load(Ordering::SeqCst))
+        };
+        then((*folds, lanes, [words(self.ended()), words(self.gone())]))
+    }
+
+    /// The row's mark, in the third lane's spare room: the generation of the newest engine whose
+    /// count took a told copy of the row, zero for none. Stored under every lane's lock, and read
+    /// by a send or an end under a lane's lock, so each is in the copy or finds the mark.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn copied(&self) -> &AtomicU64 {
+        &self.lanes[2].ended.since
+    }
+
+    #[cfg(feature = "in-process")]
+    fn copy_marked(&self, generation: u64, copy: &Self) {
+        self.read_held(|held| {
+            copy.hold(&held);
+            self.copied().store(generation, Ordering::Relaxed);
+        });
+    }
+
+    fn hold(&self, (folds, lanes, ended): &HeldSends) {
+        self.hold_folds(*folds);
+        for (at, sends) in lanes.iter().enumerate() {
+            self.hold_lane(at, sends);
+        }
+        self.hold_ended(*ended);
+    }
+
+    #[inline(always)]
+    fn ended(&self) -> &Ended {
+        &self.lanes[0].ended
+    }
+
+    #[inline(always)]
+    fn gone(&self) -> &Ended {
+        &self.lanes[1].ended
+    }
+
+    /// Keeps `requests` and `tokens`, what the far bound just took out
+    /// of the row and of its ended sends ([`Self::settle_held`]), for
+    /// the row's next starts ([`Self::gone_behind`]): sends the newest
+    /// of which was made at `newest_micros`.
+    fn let_go(&self, requests: i64, tokens: i64, newest_micros: u64) {
+        let gone = self.gone();
+        gone.sends[0].fetch_add(requests, Ordering::Relaxed);
+        gone.sends[1].fetch_add(tokens, Ordering::Relaxed);
+        gone.since.fetch_max(newest_micros, Ordering::Relaxed);
+    }
+
+    fn gone_behind(&self, through_micros: u64) -> (i64, i64) {
+        let gone = self.gone();
+        let newest = gone.since.load(Ordering::Relaxed);
+        if newest > through_micros {
+            let sends = |at: usize| gone.sends[at].load(Ordering::Relaxed);
+            return (sends(0), sends(1));
+        }
+        if newest != 0 {
+            gone.since.store(0, Ordering::Relaxed);
+            gone.sends[0].store(0, Ordering::Relaxed);
+            gone.sends[1].store(0, Ordering::Relaxed);
+        }
+        (0, 0)
+    }
+
+    fn hold_ended(&self, held: [EndedSends; 2]) {
+        for (room, (sends, since)) in [self.ended(), self.gone()].into_iter().zip(held) {
+            for (word, sends) in room.sends.iter().zip(sends) {
+                word.store(sends, Ordering::SeqCst);
+            }
+            room.since.store(since, Ordering::SeqCst);
+        }
+    }
+
+    /// Reads every send the row holds as ended, for a row whose sends took no end until now
+    /// ([`Credits::end_held`]): a load limit then reads the row's sends from here on. Under
+    /// every lane's lock, so the sums are the sends held and no more. The sends a release through
+    /// the row's instant lets go leave first, having no part ([`Ended`]); where that instant is a
+    /// membership note, they were made ahead of the change, and no reader counts them more.
+    #[cfg(feature = "in-process")]
+    fn end_held(&self) {
+        let mut held_lanes = self.lock_lanes();
+        let since = self.ended().since.load(Ordering::Relaxed);
+        if self.reaches(since) {
+            self.release_held(&mut held_lanes, since);
+        }
+        self.gone_behind(u64::MAX);
+        let counts = self.counts_behind(&self.held_word());
+        let ended = self.ended();
+        ended.sends[0].store(i64::from(counts.requests), Ordering::SeqCst);
+        let tokens = i64::try_from(counts.tokens).unwrap_or(i64::MAX);
+        ended.sends[1].store(tokens, Ordering::SeqCst);
+    }
+
+    fn newest_held(&self) -> u64 {
+        let held_lanes = self.lock_lanes();
+        let folds = self.folds.lock();
+        let newest = held_lanes.iter().filter_map(|lane| lane.newest());
+        let folded = folds.first.newest_micros.max(folds.second.newest_micros);
+        newest.max().unwrap_or(0).max(folded)
+    }
+
+    fn dropped_at(&self) -> u64 {
+        let since = self.ended().since.load(Ordering::SeqCst);
+        self.newest_held().max(since)
+    }
+
+    fn behind(since: u64) -> Self {
+        let row = Self::default();
+        row.ended().since.store(since, Ordering::SeqCst);
+        row
+    }
+
+    /// The end reads the instant, `takes` and the mark and adds its part under the first lane's
+    /// lock, which a release and a load limit's read hold too.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn send_ended(
+        &self,
+        tokens: u32,
+        sent_micros: u64,
+        takes: impl FnOnce() -> bool,
+        marked: &AtomicU64,
+    ) -> u64 {
+        let _first = self.lanes[0].dispatches.lock();
+        if takes() && sent_micros > self.ended().since.load(Ordering::SeqCst) {
+            self.end(1, i64::from(tokens));
+        }
+        if marked.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        self.copied().load(Ordering::Relaxed)
+    }
+
+    fn end(&self, requests: i64, tokens: i64) {
+        let ended = self.ended();
+        ended.sends[0].fetch_add(requests, Ordering::SeqCst);
+        ended.sends[1].fetch_add(tokens, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn ended_so_far(&self) -> (i64, i64) {
+        let ended = self.ended();
+        let sends = |at: usize| ended.sends[at].load(Ordering::SeqCst);
+        (sends(0), sends(1))
+    }
+
+    /// The ended sends are read ahead of the sends and behind them and the lower is handed back,
+    /// since a send born ended lands under its own lane's lock and may cross the read.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn flying_through(&self, through_micros: u64) -> (DispatchCounts, (i64, i64)) {
+        if self.reaches(through_micros) {
+            self.release_through(through_micros);
+        }
+        let _first = self.lanes[0].dispatches.lock();
+        let ahead = self.ended_so_far();
+        let counts = self.counts_behind(&self.held_word());
+        let behind = self.ended_so_far();
+        (counts, (ahead.0.min(behind.0), ahead.1.min(behind.1)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn start_ended(&self, through_micros: u64) {
+        let ended = self.ended();
+        ended.since.store(through_micros, Ordering::SeqCst);
+        let (requests, tokens) = self.gone_behind(through_micros);
+        ended.sends[0].store(-requests, Ordering::SeqCst);
+        ended.sends[1].store(-tokens, Ordering::SeqCst);
+    }
+
+    fn hold_lane(&self, at: usize, sends: &[(u64, SendSize)]) {
+        let Some(&(oldest_micros, _)) = sends.first() else {
+            return;
+        };
+        let mut dispatches = self.lanes[at].dispatches.lock();
+        let (mut held, mut unsized_sends, mut estimates) = (0, 0, 0);
+        for &(at_micros, size) in sends {
+            dispatches.hold(at_micros, size);
+            held += Self::weight(size.tokens());
+            unsized_sends += u16::from(size.is_unsized());
+            estimates += u64::from(size.estimate());
+        }
+        self.held.fetch_add(held, Ordering::Relaxed);
+        self.unsized_held
+            .fetch_add(unsized_sends, Ordering::Relaxed);
+        self.estimated_held.fetch_add(estimates, Ordering::Relaxed);
+        self.oldest_micros
+            .fetch_min(oldest_micros, Ordering::AcqRel);
+    }
+
+    fn hold_folds(&self, held: Folds) {
+        if !held.first.stands() {
+            return;
+        }
+        let _held_lanes = self.lock_lanes();
+        let mut folds = self.folds.lock();
+        let tokens = held.first.tokens + held.second.tokens;
+        self.held.fetch_add(
+            tokens << REQUEST_BITS | u64::from(held.sends()),
+            Ordering::Relaxed,
+        );
+        self.unsized_held.fetch_add(
+            held.first.unsized_sends + held.second.unsized_sends,
+            Ordering::Relaxed,
+        );
+        self.estimated_held.fetch_add(
+            held.first.estimates + held.second.estimates,
+            Ordering::Relaxed,
+        );
+        *folds = held;
+        self.publish_folds(&folds);
+        self.oldest_micros
+            .fetch_min(held.oldest(), Ordering::AcqRel);
+    }
+
+    #[inline(always)]
+    pub(crate) fn reaches(&self, sampled_at_micros: u64) -> bool {
+        self.oldest_micros.load(Ordering::Acquire) <= sampled_at_micros
+    }
+
+    /// The held token-work and requests, as the word stands.
+    #[inline(always)]
+    pub(crate) fn held_credit(&self) -> HeldCredit {
+        Self::credit_of(self.held.load(Ordering::Relaxed))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn credit_of(held: u64) -> HeldCredit {
+        HeldCredit {
+            tokens: held >> REQUEST_BITS,
+            requests: held & REQUEST_MASK,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn release_through(&self, sampled_at_micros: u64) -> u64 {
+        let mut held_lanes = self.lock_lanes();
+        self.release_held(&mut held_lanes, sampled_at_micros);
+        // Loaded behind the locks, as a reader's own load is: under them
+        // the value would be carried across the unlocking.
+        drop(held_lanes);
+        self.held.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn release_held(
+        &self,
+        held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
+        sampled_at_micros: u64,
+    ) {
+        // A release through a newer instant starts the row's ended sends anew, ahead of its own
+        // steps ([`Self::start_ended`]).
+        if sampled_at_micros > self.ended().since.load(Ordering::Relaxed) {
+            self.start_ended(sampled_at_micros);
+        }
+        let folds_oldest = if self.folds_idle() {
+            u64::MAX
+        } else {
+            self.release_folds(held_lanes, sampled_at_micros)
+        };
+        // At zero each held dispatch stated its size, unless the count wrapped, which needs the
+        // held word's count to overflow first.
+        if self.unsized_held.load(Ordering::Relaxed) != 0 {
+            self.release_marked(held_lanes, sampled_at_micros);
+        } else {
+            for dispatches in held_lanes.iter_mut() {
+                while let Some((_, size)) = dispatches.let_go(sampled_at_micros) {
+                    self.take_out(Self::unpriced_stated(size));
+                }
+            }
+        }
+        let fronts = held_lanes.iter().filter_map(|lane| lane.oldest());
+        let oldest = fronts.min().unwrap_or(u64::MAX);
+        self.oldest_micros
+            .store(oldest.min(folds_oldest), Ordering::Release);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_folds(
+        &self,
+        held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
+        sampled_at_micros: u64,
+    ) -> u64 {
+        let mut folds = self.folds.lock();
+        self.settle_held(held_lanes, &mut folds);
+        while folds.first.stands() && folds.first.newest_micros <= sampled_at_micros {
+            self.take_fold_out(folds.first);
+            folds.first = std::mem::take(&mut folds.second);
+            folds.sealed = false;
+        }
+        if folds.first.stands() && sampled_at_micros != 0 {
+            folds.sealed = true;
+        }
+        self.publish_folds(&folds);
+        folds.oldest()
+    }
+
+    /// The held word is one sum modulo 2^64, a count past [`REQUEST_BITS`] carrying into the
+    /// token-work, so the fold's count is added wrapping as the word does.
+    fn take_fold_out(&self, fold: Fold) {
+        if fold.unsized_sends != 0 || fold.estimates != 0 {
+            self.estimated_held
+                .fetch_sub(fold.estimates, Ordering::Relaxed);
+            self.unsized_held
+                .fetch_sub(fold.unsized_sends, Ordering::Relaxed);
+        }
+        self.held.fetch_sub(
+            (fold.tokens << REQUEST_BITS).wrapping_add(u64::from(fold.sends)),
+            Ordering::Release,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_marked(
+        &self,
+        held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
+        sampled_at_micros: u64,
+    ) {
+        for dispatches in held_lanes.iter_mut() {
+            while let Some((_, size)) = dispatches.let_go(sampled_at_micros) {
+                let gone = self.unprice(size);
+                self.take_out(gone);
+            }
+        }
+    }
+
+    fn sends(&self) -> usize {
+        (self.held.load(Ordering::Relaxed) & REQUEST_MASK) as usize
+    }
+}
+
+type HeldSends = (
+    Folds,
+    [Vec<(u64, SendSize)>; DISPATCH_LANES],
+    [EndedSends; 2],
+);
+
+type EndedSends = ([i64; 2], u64);
+
+type RankKey = (WorkerId, u16);
+
+#[cfg(test)]
+#[path = "../../tests/unit/tracking/rank_credit/tests.rs"]
+pub(crate) mod tests;

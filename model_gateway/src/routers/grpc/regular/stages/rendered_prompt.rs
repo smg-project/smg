@@ -1,51 +1,38 @@
-//! What the chat and Messages preparation stages do alike once the template
-//! has rendered: tokenize the prompt the way its renderer said to, check the
-//! rendered media anchors against the plan, and either process the media
-//! (fetch, preprocess, expand the tokens, hash) or keep the references for a
-//! worker that processes them itself. The two stages render differently and
-//! continue from the rendered text through one function.
-
 use std::sync::Arc;
 
 use axum::response::Response;
 use llm_multimodal::Modality;
 use llm_tokenizer::traits::{PromptEncoding, Tokenizer};
+use openai_protocol::worker::MmProcessingMode;
 use tracing::{debug, error, warn};
 
 use crate::routers::{
     common::snapshot::RoutingPool,
     error,
     grpc::{
-        context::RequestContext,
-        multimodal::{self, MediaPlan, MultimodalIntermediate},
-        utils::{self, MediaContext},
+        context::{EncodeOutputs, RequestContext},
+        multimodal::{self, MediaContext, MediaPlan, MultimodalIntermediate},
+        utils,
     },
 };
 
-/// A rendered prompt as the stages hand it on: the token ids, expanded for
-/// media processed here, and the media as processed or as references.
 pub(crate) struct RenderedPrompt {
     pub(crate) token_ids: Vec<u32>,
     pub(crate) multimodal_intermediate: Option<MultimodalIntermediate>,
     pub(crate) multimodal_refs: Option<MediaPlan>,
 }
 
-/// Tokenize the rendered `text` as `prompt_encoding` says and process the
-/// request's `media`, when it carries any. `wire_pools` are the pools the
-/// pipeline's mode selects from, for the multimodal wire dtype; `stage`
-/// names the caller in the log lines. A plan a worker processes itself pins
-/// `ctx.state.media_refs_pipeline` and comes back as the references.
+/// The encode may borrow `text`; it is the caller's again once this returns, empty only where the
+/// encode's pool failed.
 pub(crate) async fn prepare_rendered_prompt(
     ctx: &mut RequestContext,
     tokenizer: &Arc<dyn Tokenizer>,
-    text: &str,
+    text: &mut String,
     prompt_encoding: PromptEncoding,
     media: Option<MediaContext>,
     wire_pools: &'static [RoutingPool],
     stage: &'static str,
 ) -> Result<RenderedPrompt, Response> {
-    // Step 3: Tokenize the prompt the way its renderer said to (a flat
-    // encode of the text, or the encode the renderer prepared)
     let encoding =
         match utils::encode_prompt_blocking(tokenizer.clone(), text, prompt_encoding).await {
             Ok(encoding) => encoding,
@@ -77,25 +64,36 @@ pub(crate) async fn prepare_rendered_prompt(
         })?;
     }
 
-    // Step 4: Full multimodal processing (fetch + preprocess + expand tokens + hash),
-    // or keep the media references for a worker that processes them itself.
+    if matches!(
+        ctx.state.encode_outputs,
+        Some(EncodeOutputs::PreparedInput(_))
+    ) {
+        return Ok(RenderedPrompt {
+            token_ids,
+            multimodal_intermediate: None,
+            multimodal_refs: media.map(|media| media.plan),
+        });
+    }
+
     let mut multimodal_intermediate = None;
     let mut multimodal_refs = None;
     if let Some(MediaContext {
-        plan: media_plan,
+        plan: mut media_plan,
         placeholders,
         components: mm_components,
         tokenizer_id,
         tokenizer_source,
+        model_config,
     }) = media
     {
         let model_id = ctx.input.model_id.as_str();
-        let processing = multimodal::resolve_mm_processing(
+        let processing = multimodal::resolve_mm_processing_for(
             &mm_components,
             &ctx.components.worker_registry,
             model_id,
-            &media_plan,
+            &mut media_plan,
             &placeholders,
+            ctx.input.request_type.pins_sglang(),
         )
         .map_err(multimodal::MmRefsError::into_response)?;
         if processing == multimodal::MmProcessing::Worker {
@@ -104,48 +102,37 @@ pub(crate) async fn prepare_rendered_prompt(
                 media_items = media_plan.parts().len(),
                 "Forwarding media references for worker-side processing"
             );
-            // Which of the workers that process references may take the
-            // plan (see `resolve_mm_processing` and `PipelinePin`).
             ctx.state.media_refs_pipeline =
                 multimodal::media_refs_pipeline_pin(&media_plan, &placeholders);
+            ctx.state.media_refs_hints = multimodal::plan_has_hints(&media_plan);
+            ctx.state.media_refs_detail = multimodal::plan_has_detail(&media_plan);
             if media_plan.modalities() == [Modality::Image] {
                 ctx.state.image_anchor = placeholders
                     .get(Modality::Image)
                     .and_then(|anchor| tokenizer.token_to_id(anchor));
             }
+            media_plan.set_language_model_reads_grids(placeholders.language_model_reads_grids());
             multimodal_refs = Some(media_plan);
         } else {
-            // The dtype every worker the selection can pick reads image
-            // pixels in, when they agree (and the one-pass write is not
-            // switched off, `SMG_MM_ONE_PASS_WIRE=0`): the preprocessor
-            // then writes it directly; otherwise `None`, and the write
-            // happens at assembly. Resolved over the pools of this
-            // pipeline's mode, the pools the pixels can reach, as the
-            // selection draws them.
-            let image_wire_dtype = multimodal::mm_shared_image_wire_dtype_over(
+            // Preparation counted a worker that processes references as taking every modality; here
+            // none travels, so the matrix alone answers before any byte is fetched. Under `router`
+            // preparation already asked it.
+            if mm_components.processing != MmProcessingMode::Router {
+                multimodal::ensure_model_accepts_media(
+                    &ctx.components.worker_registry,
+                    model_id,
+                    &media_plan,
+                    true,
+                    mm_components.pixels_go_to,
+                )?;
+            }
+            let wire = multimodal::mm_image_wire_facts_over(
                 &ctx.components.worker_registry,
                 model_id,
                 wire_pools,
             );
-            // The byte bound the pixels must fit before any image is decoded,
-            // where every worker the selection can pick takes them inline in
-            // the gateway's own Generate message; none where any may take
-            // them beside it (an SHM handle, the RDMA lane, a TRT-LLM
-            // worker's file bytes, a ZMQ wire), and the framing itself answers.
-            let image_wire_cap = multimodal::mm_image_wire_cap_over(
-                &ctx.components.worker_registry,
-                model_id,
-                wire_pools,
-            );
-            // The frames decode under the destination engine's own
-            // transparency rule, resolved over the same pools as the dtype.
-            let transparency = multimodal::engine_transparency_policy(
-                &ctx.components.worker_registry,
-                model_id,
-                wire_pools,
-            );
-            // The engine's per-item bound, the smallest its workers
-            // advertise: an item above it would never be scheduled.
+            // The engine's per-item bound, the smallest its workers advertise: an item above
+            // it would never be scheduled.
             let encoder_budget =
                 multimodal::engine_encoder_budget(&ctx.components.worker_registry, model_id);
             match multimodal::process_multimodal_plan(
@@ -156,9 +143,11 @@ pub(crate) async fn prepare_rendered_prompt(
                 &mm_components,
                 &tokenizer_id,
                 &tokenizer_source,
-                image_wire_dtype,
-                image_wire_cap,
-                transparency,
+                model_config,
+                wire.dtype,
+                wire.cap,
+                wire.transparency,
+                wire.runtime,
                 encoder_budget,
             )
             .await
@@ -174,12 +163,8 @@ pub(crate) async fn prepare_rendered_prompt(
                 }
                 Err(e) => {
                     let response = multimodal::processing_failed_response(&e);
-                    // The request's own media, by an explicit verdict, is the
-                    // client's to fix: one WARN with the cause, the answer
-                    // marked reported. Every other failure keeps ERROR and
-                    // stays unmarked: the media host's, this process's, and
-                    // one with no verdict, whose 400 also covers a model
-                    // configuration this host could not load.
+                    // The request's own media fault is the client's to fix: one WARN, the answer
+                    // marked reported; every other failure keeps ERROR and stays unmarked.
                     if multimodal::is_request_media_fault(&e) {
                         warn!(
                             function = stage,
@@ -207,247 +192,5 @@ pub(crate) async fn prepare_rendered_prompt(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use axum::http::StatusCode;
-    use llm_multimodal::{MediaContentPart, Modality};
-    use llm_tokenizer::{
-        mock::MockTokenizer,
-        traits::{PromptEncoding, Tokenizer},
-        TokenizerRegistry,
-    };
-    use openai_protocol::{chat::ChatCompletionRequest, worker::MmProcessingMode};
-    use tracing::Level;
-
-    use super::prepare_rendered_prompt;
-    use crate::{
-        middleware::ReportedRefusal,
-        observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
-        routers::{
-            common::{placement::PipelinePin, snapshot::WorkerRegistry},
-            grpc::{
-                context::RequestContext,
-                multimodal::{
-                    media_refs_pipeline_pin, MediaPlan, MultimodalComponents,
-                    MultimodalConfigRegistry, MultimodalSettings, PlaceholderTokens,
-                },
-                regular::stages::testing::components_over,
-                testing::unreadable_model_dir,
-                utils::MediaContext,
-            },
-        },
-    };
-
-    /// A request context for model "m" over the mock tokenizer, and the
-    /// tokenizer.
-    async fn context() -> (RequestContext, Arc<dyn Tokenizer>) {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
-        let tokenizer_registry = Arc::new(TokenizerRegistry::new());
-        let loaded = tokenizer.clone();
-        tokenizer_registry
-            .load("tokenizer-id", "m", "test", || async move { Ok(loaded) })
-            .await
-            .unwrap();
-        let components = components_over(
-            tokenizer_registry,
-            Arc::new(WorkerRegistry::new()),
-            crate::config::ParserChoice::Legacy,
-        );
-        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "m", "messages": [{"role": "user", "content": "Hello world"}]
-        }))
-        .unwrap();
-        (
-            RequestContext::for_chat(Arc::new(request), None, "m".into(), components),
-            tokenizer,
-        )
-    }
-
-    /// A media context for one image, under multimodal components in `mode`.
-    fn media(mode: MmProcessingMode, placeholders: PlaceholderTokens) -> MediaContext {
-        media_for(
-            MediaPlan::new([MediaContentPart::ImageUrl {
-                url: "https://a/1.png".to_string().into(),
-                detail: None,
-                uuid: None,
-                max_long_side_pixel: None,
-            }]),
-            mode,
-            placeholders,
-        )
-    }
-
-    /// A media context for `plan`, under multimodal components in `mode`.
-    fn media_for(
-        plan: MediaPlan,
-        mode: MmProcessingMode,
-        placeholders: PlaceholderTokens,
-    ) -> MediaContext {
-        let mut components = MultimodalComponents::new(
-            Arc::new(MultimodalConfigRegistry::new()),
-            None,
-            None,
-            &MultimodalSettings::default(),
-        )
-        .unwrap();
-        components.processing = mode;
-        MediaContext {
-            plan,
-            placeholders,
-            components: Arc::new(components),
-            tokenizer_id: "tokenizer-id".to_string(),
-            tokenizer_source: "test".to_string(),
-        }
-    }
-
-    /// A rendered prompt whose anchors do not match the plan is refused by
-    /// name before any media is fetched: one image planned, no anchor
-    /// token in the prompt.
-    #[tokio::test]
-    async fn a_prompt_whose_anchors_miss_the_plan_is_refused_by_name() {
-        let (mut ctx, tokenizer) = context().await;
-        let mut placeholders = PlaceholderTokens::default();
-        placeholders.insert(Modality::Image, "token".to_string());
-        let media = media(MmProcessingMode::Router, placeholders);
-
-        let Err(response) = prepare_rendered_prompt(
-            &mut ctx,
-            &tokenizer,
-            "Hello world",
-            PromptEncoding::FromText,
-            Some(media),
-            &[],
-            "test",
-        )
-        .await
-        else {
-            panic!("a prompt without its anchor is refused");
-        };
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response
-                .headers()
-                .get("x-smg-error-code")
-                .and_then(|v| v.to_str().ok()),
-            Some("multimodal_prompt_contract_mismatch")
-        );
-    }
-
-    /// A processing failure with no verdict that the request's media is at
-    /// fault (here, a model whose `config.json` does not parse) keeps the
-    /// stage's ERROR line and stays unmarked, though its answer is a 400.
-    #[tokio::test]
-    async fn a_processing_failure_with_no_client_verdict_keeps_the_error_line() {
-        // The media context names where the model's configuration is looked
-        // for: a local directory, alive to the end of the test, so the load
-        // fails on this host, with no fetch.
-        let model_dir = unreadable_model_dir();
-        let (mut ctx, tokenizer) = context().await;
-        let mut placeholders = PlaceholderTokens::default();
-        placeholders.insert(Modality::Image, "token".to_string());
-        let mut media = media(MmProcessingMode::Router, placeholders);
-        media.tokenizer_source = model_dir.path().to_str().unwrap().to_string();
-        let lines = LinesAtWarnOrAbove::default();
-        let _subscriber = test_subscriber(lines.clone());
-
-        let Err(response) = prepare_rendered_prompt(
-            &mut ctx,
-            &tokenizer,
-            "Hello token",
-            PromptEncoding::FromText,
-            Some(media),
-            &[],
-            "test",
-        )
-        .await
-        else {
-            panic!("media of a model without a media config is refused");
-        };
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(response.extensions().get::<ReportedRefusal>().is_none());
-        assert_eq!(
-            lines.lines(),
-            [(Level::ERROR, "Multimodal processing failed".to_string())]
-        );
-    }
-
-    /// Media a worker processes itself leaves as references: the tokens are
-    /// the renderer's, no intermediate is built, and the pipeline pin the
-    /// worker selection reads is set from the plan. The plan is an audio
-    /// reference, whose pin is not the state's default, so a pin left
-    /// unwritten fails the test.
-    #[tokio::test]
-    async fn media_a_worker_processes_itself_leaves_as_references_with_the_pin_set() {
-        let (mut ctx, tokenizer) = context().await;
-        let placeholders = PlaceholderTokens::worker_only();
-        let media = media_for(
-            MediaPlan::new([MediaContentPart::AudioUrl {
-                url: "https://a/1.wav".to_string().into(),
-                uuid: None,
-            }]),
-            MmProcessingMode::Worker,
-            placeholders.clone(),
-        );
-        let expected_pin = media_refs_pipeline_pin(&media.plan, &placeholders);
-        assert_ne!(
-            expected_pin,
-            PipelinePin::default(),
-            "the plan must pin a pipeline the default does not"
-        );
-
-        let Ok(rendered) = prepare_rendered_prompt(
-            &mut ctx,
-            &tokenizer,
-            "Hello world",
-            PromptEncoding::FromText,
-            Some(media),
-            &[],
-            "test",
-        )
-        .await
-        else {
-            panic!("worker-side media is prepared as references");
-        };
-        let expected = tokenizer.encode("Hello world", false).unwrap();
-        assert_eq!(rendered.token_ids, expected.token_ids());
-        assert!(rendered.multimodal_intermediate.is_none());
-        assert_eq!(
-            rendered
-                .multimodal_refs
-                .as_ref()
-                .map(|plan| plan.parts().len()),
-            Some(1)
-        );
-        assert_eq!(ctx.state.media_refs_pipeline, expected_pin);
-    }
-
-    /// A prompt without media is the renderer's tokens and nothing else: no
-    /// intermediate, no references, no pipeline pin.
-    #[tokio::test]
-    async fn a_prompt_without_media_is_the_renderers_tokens_and_nothing_else() {
-        let (mut ctx, tokenizer) = context().await;
-
-        let Ok(rendered) = prepare_rendered_prompt(
-            &mut ctx,
-            &tokenizer,
-            "Hello world",
-            PromptEncoding::FromText,
-            None,
-            &[],
-            "test",
-        )
-        .await
-        else {
-            panic!("a prompt without media is prepared");
-        };
-
-        let expected = tokenizer.encode("Hello world", false).unwrap();
-        assert_eq!(rendered.token_ids, expected.token_ids());
-        assert_eq!(rendered.token_ids.len(), 2);
-        assert!(rendered.multimodal_intermediate.is_none());
-        assert!(rendered.multimodal_refs.is_none());
-        assert_eq!(ctx.state.media_refs_pipeline, PipelinePin::Any);
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/regular/stages/rendered_prompt/tests.rs"]
+mod tests;

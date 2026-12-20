@@ -242,9 +242,12 @@ def test_grammar_hooks_follow_the_registry_calling_convention(monkeypatch):
 
 def test_this_releases_grammar_paths_are_named():
     """The hooks against the release's own result processor: its
-    ``_accept_grammar_tokens`` and ``_apply_prefill_grammar`` set the bare
-    ``FINISH_ABORT()`` when the grammar raises, and the hook names it. (The
-    PD decode path needs a device batch; its hook is covered above.)"""
+    ``_accept_grammar_tokens`` and ``_apply_prefill_grammar`` set a
+    ``FINISH_ABORT`` when the grammar raises, and the hook names it. Up to
+    0.5.22 the speculative path's abort is bare and the hook writes the
+    message too; 0.5.23 writes its own message, status and ``err_type``: the
+    hook keeps the message and status and replaces the ``err_type``. (The PD
+    decode path needs a device batch; its hook is covered above.)"""
     pytest.importorskip("sglang")
     import pkgutil
 
@@ -259,6 +262,14 @@ def test_this_releases_grammar_paths_are_named():
 
     processor_cls = pkgutil.resolve_name(zmq_plugin._BATCH_RESULTS)
     processor = processor_cls.__new__(processor_cls)  # the paths read nothing of self
+    # The release's own abort, unhooked: bare, or with the release's message.
+    unhooked = _Req("unhooked", _Grammar(rejects=True))
+    assert processor_cls._accept_grammar_tokens(processor, unhooked, [11, 12]) == []
+    release_message = unhooked.to_finish.message
+    left_bare = release_message in (None, zmq_plugin._BARE_ABORT_MESSAGE)
+    if not left_bare:  # the Rust decoder reads the message as `Option<String>`
+        assert isinstance(release_message, str) and release_message
+
     spec = _Req("spec", _Grammar(rejects=True))
     retained = zmq_plugin.attribute_grammar_abort(
         processor_cls._accept_grammar_tokens, processor, spec, [11, 12]
@@ -266,12 +277,12 @@ def test_this_releases_grammar_paths_are_named():
     assert retained == []
     assert type(spec.to_finish).__name__ == "FINISH_ABORT"
     assert spec.to_finish.err_type == zmq_plugin.GRAMMAR_REJECTED_ERR_TYPE
-    assert spec.to_finish.message == zmq_plugin.GRAMMAR_REJECTED_MESSAGE
-    assert spec.to_finish.status_code is None
+    # The hook keeps the release's status, keeps its message unless bare, and
+    # replaces its err_type (0.5.23 writes `InternalServerError`).
     assert spec.to_finish.to_json() == {
         "type": "abort",
-        "message": zmq_plugin.GRAMMAR_REJECTED_MESSAGE,
-        "status_code": None,
+        "message": zmq_plugin.GRAMMAR_REJECTED_MESSAGE if left_bare else release_message,
+        "status_code": unhooked.to_finish.status_code,
         "err_type": zmq_plugin.GRAMMAR_REJECTED_ERR_TYPE,
     }
     prefill = _Req("prefill", _Grammar(rejects=True))
@@ -501,3 +512,100 @@ def test_signal_handler_raises_only_on_the_first_signal():
         handler(signal.SIGINT, None)
     handler(signal.SIGQUIT, None)
     assert stop.is_set() and faulted.is_set()
+
+
+def test_split_work_and_control_reqs_preserves_dp_scoped_aborts_on_normal_pd(monkeypatch):
+    """Normal SGLang PD (DP>1) keeps DP-rank-targeted aborts in work_reqs while leaving
+    global control requests and non-msgpack receivers untouched."""
+    import sys
+    import types
+
+    class AbortReq:
+        def __init__(self, rid):
+            self.rid = rid
+
+    class EncoderDispatchErrorReq:
+        def __init__(self, rid):
+            self.rid = rid
+
+    class FlushCacheReq:
+        pass
+
+    io_struct = types.ModuleType("sglang.srt.managers.io_struct")
+    io_struct.AbortReq = AbortReq
+    io_struct.EncoderDispatchErrorReq = EncoderDispatchErrorReq
+    monkeypatch.setitem(sys.modules, "sglang", types.ModuleType("sglang"))
+    monkeypatch.setitem(sys.modules, "sglang.srt", types.ModuleType("sglang.srt"))
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers", types.ModuleType("sglang.srt.managers"))
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.io_struct", io_struct)
+    sys.modules["sglang.srt.managers"].io_struct = io_struct
+
+    work_item = SimpleNamespace(rid="normal-pd-req")
+    abort_dp1 = AbortReq("dp1-abort")
+    dispatch_err = EncoderDispatchErrorReq("dp1-enc-err")
+    flush_ctrl = FlushCacheReq()
+
+    def original(_receiver, _recv_reqs):
+        return [work_item], [abort_dp1, flush_ctrl, dispatch_err]
+
+    class FakeMsgpackRecv(MsgpackRecvSocket):
+        def __init__(self):
+            pass
+
+    # MsgpackRecvSocket (normal SMG ZMQ PD worker): move AbortReq & EncoderDispatchErrorReq to
+    # work_reqs while preserving original receive order (e.g. stale abort before a retry ADD).
+    msgpack_receiver = SimpleNamespace(recv_from_tokenizer=FakeMsgpackRecv())
+    work_reqs, control_reqs = zmq_plugin.split_work_and_control_reqs(
+        original, msgpack_receiver, [abort_dp1, work_item, flush_ctrl, dispatch_err]
+    )
+    assert work_reqs == [abort_dp1, work_item, dispatch_err]
+    assert control_reqs == [flush_ctrl]
+
+    # Non-Msgpack receiver (native SGLang without SMG ZMQ): untouched.
+    native_receiver = SimpleNamespace(recv_from_tokenizer=object())
+    work_reqs, control_reqs = zmq_plugin.split_work_and_control_reqs(
+        original, native_receiver, [work_item, abort_dp1, flush_ctrl, dispatch_err]
+    )
+    assert work_reqs == [work_item]
+    assert control_reqs == [abort_dp1, flush_ctrl, dispatch_err]
+
+
+@pytest.mark.parametrize(
+    ("socket", "active", "local"),
+    [("msgpack", True, True), ("native", True, False), (None, False, False), (None, True, True)],
+)
+def test_only_smg_receivers_keep_per_rank_control_call_ids(monkeypatch, socket, active, local):
+    """PP ranks without an input socket inherit the launcher's handshake setting."""
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.managers", SimpleNamespace(io_struct=SimpleNamespace())
+    )
+    if active:
+        monkeypatch.setenv(zmq_plugin.HANDSHAKE_ENV, "tcp://127.0.0.1:24321")
+    if socket == "msgpack":
+        socket = object.__new__(MsgpackRecvSocket)
+    receiver = SimpleNamespace(recv_from_tokenizer=socket)
+    work = SimpleNamespace(rid="dp1-req")
+    flush = SimpleNamespace(rid="smg-control-0")
+    profile = SimpleNamespace(rid="smg-control-3")
+    native = SimpleNamespace(rid=None)
+    malformed = SimpleNamespace(rid="smg-control-not-an-int")
+    received = [flush, work, native, profile, malformed]
+    controls = [flush, native, profile, malformed]
+
+    def original(_receiver, _received):
+        return [work], controls
+
+    work_reqs, control_reqs = zmq_plugin.split_work_and_control_reqs(original, receiver, received)
+    if local:
+        assert [req.rid for req in work_reqs] == ["smg-control-0", "dp1-req", "smg-control-3"]
+        assert [req.rid for req in control_reqs] == [None, "smg-control-not-an-int"]
+    else:
+        assert [req.rid for req in work_reqs] == ["dp1-req"]
+        assert [req.rid for req in control_reqs] == [
+            "smg-control-0",
+            None,
+            "smg-control-3",
+            "smg-control-not-an-int",
+        ]

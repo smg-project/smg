@@ -1,9 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
     },
+    time::Duration,
 };
 
 use dashmap::DashMap;
@@ -12,6 +13,11 @@ use http::{header::HeaderName, HeaderMap};
 use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
+use smg_grand_central::{
+    document::{AppliedSpec, Needs, PolicySpec},
+    engine::{Engine, InProcess, Phase},
+    service::worker_follower::{self, UnderControllerCell},
+};
 use smg_worker::{
     identity::{
         basic::{RequestCompletionSink, Worker, WorkerType},
@@ -19,24 +25,22 @@ use smg_worker::{
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::{debug, info, warn};
 
-/// Policy Registry for managing model-to-policy mappings
-///
-/// This registry manages the dynamic assignment of load balancing policies to models.
-/// When the first worker of a new model is added, it determines the policy for that model.
-/// All subsequent workers of the same model use the established policy.
-/// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
     as_bucket, as_cache_aware, get_healthy_worker_indices,
     hash_ring::HashRing,
     kept_rings::KeptRings,
     manual::{ExecutionBranch, PinState},
-    normalize_model_key, DPRankLoadPolicy, LoadBalancingPolicy, ManualConfig, ManualPolicy,
-    PolicyFactory, SelectWorkerInfo, WorkerRole,
+    normalize_model_key, DPRankLoadPolicy, LentTrees, LoadBalancingPolicy, ManualConfig,
+    ManualPolicy, PolicyFactory, SelectWorkerInfo, WorkerRole,
 };
 use crate::{
-    config::types::{ManualAssignmentMode, PdPairingMode, PolicyConfig, RoutingKeyOverrideConfig},
+    config::types::{
+        ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
+        DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
+    },
     mesh::adapters::TreeSyncAdapter,
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::event_monitor::KvEventMonitor,
@@ -44,21 +48,39 @@ use crate::{
         header_utils::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
         },
+        place_request::Callers,
         snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
     },
 };
 
-/// Routes a request completion to the policy that placed the request: the
-/// prefill, decode or encode policy by worker type, else the model's policy.
-/// Holds the registry weakly so a worker outliving its registry reports to
-/// nobody instead of keeping the registry alive.
+/// What a gateway under a controller asks its controller through: the one
+/// link the gateway holds, and the holder of the worker objects the
+/// controller's list lays, which names each followed worker's record. It
+/// is the crate's record, which the link's keeper hands in a cell.
+pub(crate) type UnderController = worker_follower::UnderController<ModelWorkerSnapshot>;
+
+/// The prefill, decode or encode side of a disaggregated deployment, whose policy
+/// [`PolicyRegistry::set_side_policy`] sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Prefill,
+    Decode,
+    Encode,
+}
+
+/// Holds the registry weakly so a worker outliving its registry reports to nobody instead of
+/// keeping the registry alive.
 #[derive(Debug)]
 struct PolicyCompletionSink {
     registry: Weak<PolicyRegistry>,
+    completion_heard: Arc<AtomicBool>,
 }
 
 impl RequestCompletionSink for PolicyCompletionSink {
     fn request_completed(&self, worker: &dyn Worker) {
+        if !self.completion_heard.load(Ordering::Acquire) {
+            return;
+        }
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
@@ -68,14 +90,47 @@ impl RequestCompletionSink for PolicyCompletionSink {
     }
 }
 
-/// What the policies a registry answers the text questions for (its default
-/// and its per-model policies) say, as four bits: each of the two questions
-/// ([`LoadBalancingPolicy::needs_request_text`] and the with-tokens form)
-/// over every policy, and over the policies the routing-key override does
-/// not supersede, which is what a request with a valid routing key asks. A
-/// policy's answers are constants, so the bits change only where a policy is
-/// added or removed, and a request reads one byte instead of walking the
-/// per-model map.
+/// Places nothing: a request reaching it is answered that no worker is available, never sent, and
+/// counted on the registry's count.
+#[derive(Debug)]
+struct NoClassicPolicy {
+    text_needs: Arc<AtomicU8>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl NoClassicPolicy {
+    fn text_needs(&self) -> TextNeeds {
+        TextNeeds(self.text_needs.load(Ordering::Acquire))
+    }
+}
+
+impl LoadBalancingPolicy for NoClassicPolicy {
+    fn select_worker(&self, _: &[Arc<dyn Worker>], _: &SelectWorkerInfo) -> Option<usize> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn hears_request_complete(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &'static str {
+        "grand_central"
+    }
+
+    fn needs_request_text(&self) -> bool {
+        self.text_needs().answer(false, false)
+    }
+
+    fn needs_request_text_with_tokens(&self) -> bool {
+        self.text_needs().answer(true, false)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TextNeeds(u8);
 
@@ -84,13 +139,15 @@ impl TextNeeds {
     const TEXT_UNDER_KEY: u8 = 1 << 1;
     const TEXT_WITH_TOKENS: u8 = 1 << 2;
     const TEXT_WITH_TOKENS_UNDER_KEY: u8 = 1 << 3;
+    /// No text question reads this bit: a route holding the body reads the id off the request and
+    /// renders no text for it.
+    const REQUEST_ID: u8 = 1 << 4;
 
-    /// What `policy` answers.
     fn of(policy: &dyn LoadBalancingPolicy) -> Self {
         Self::from_answers(
             policy.needs_request_text(),
             policy.needs_request_text_with_tokens(),
-            !PolicyRegistry::routing_key_override_applies(policy.name()),
+            policy.honors_routing_key(),
         )
     }
 
@@ -118,9 +175,26 @@ impl TextNeeds {
         Self(self.0 | other.0)
     }
 
-    /// Whether some policy wants the text of a request that carries token
-    /// ids (`with_tokens`) or not, under a valid routing key
-    /// (`keyed_override`) or without one.
+    fn of_document(needs: Needs) -> Self {
+        let with_tokens = needs.text;
+        let without_tokens = with_tokens || needs.text_hashes || needs.prompt_size;
+        Self::from_answers(without_tokens, with_tokens, true)
+    }
+
+    fn of_spec(spec: &AppliedSpec) -> Self {
+        let text = Self::of_document(spec.needs());
+        if spec.reads_request_id() {
+            Self(text.0 | Self::REQUEST_ID)
+        } else {
+            text
+        }
+    }
+
+    fn of_pairs(engine: &Engine) -> Self {
+        let read = |phase| Self::of_document(engine.needs_for_phase(phase));
+        read(Phase::Prefill).join(read(Phase::Decode))
+    }
+
     fn answer(self, with_tokens: bool, keyed_override: bool) -> bool {
         let bit = match (with_tokens, keyed_override) {
             (false, false) => Self::TEXT,
@@ -130,73 +204,83 @@ impl TextNeeds {
         };
         self.0 & bit != 0
     }
+
+    fn reads_body(self, keyed_override: bool) -> bool {
+        let text = if keyed_override {
+            Self::TEXT_UNDER_KEY
+        } else {
+            Self::TEXT
+        };
+        self.0 & (text | Self::REQUEST_ID) != 0
+    }
 }
 
-/// Registry for managing model-to-policy mappings
+/// Registry for managing model-to-policy mappings.
 #[derive(Clone)]
 pub struct PolicyRegistry {
-    /// Model ID -> Policy instance mapping (lock-free reads via DashMap; the
-    /// Fx hasher over the operator's model ids, read on every request)
     model_policies: Arc<DashMap<String, Arc<dyn LoadBalancingPolicy>, FxBuildHasher>>,
 
-    /// The text questions' answers over the default and the per-model
-    /// policies ([`TextNeeds`]), recomputed where one is added or removed
-    /// ([`Self::refresh_text_needs`]).
     text_needs: Arc<AtomicU8>,
 
-    /// Serializes the recomputations of `text_needs`: a removal's walk that
-    /// started before a concurrent addition's insert must not publish over
-    /// the bits that addition published.
+    /// Serializes recomputations of `text_needs`: a removal's walk that started before a concurrent
+    /// addition's insert must not publish over the bits that addition published.
     text_needs_refresh: Arc<Mutex<()>>,
 
-    /// Default policy instance (cached, immutable after creation)
+    /// Only ever set, and set before the policy is published; the completion sink reports to no
+    /// policy while it reads no.
+    completion_heard: Arc<AtomicBool>,
+
+    pair_text_needs: Arc<AtomicU8>,
+
     default_policy: Arc<dyn LoadBalancingPolicy>,
 
-    /// Operator config the default policy was built from; hinted per-model
-    /// policies of the same type are built from it so they inherit the
-    /// operator's tunables.
     default_policy_config: PolicyConfig,
 
-    /// Prefill policy for PD mode (set once at startup, lock-free reads via OnceLock)
     prefill_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
 
-    /// Decode policy for PD mode (set once at startup, lock-free reads via OnceLock)
     decode_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
 
-    /// Encode policy for EPD mode (set once at startup, lock-free reads via OnceLock)
     encode_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
 
-    /// Optional KV event monitor for event-driven cache-aware routing.
-    /// When set, new CacheAwarePolicy instances are injected with this monitor.
     kv_event_monitor: Arc<RwLock<Option<Arc<KvEventMonitor>>>>,
 
-    /// Optional backend load-snapshot receiver from the `WorkerMonitor`. When
-    /// set, new CacheAwarePolicy instances are injected with it for the KV-usage
-    /// imbalance trigger.
     load_rx: Arc<RwLock<Option<LoadReceiver>>>,
 
-    /// Optional mesh outbound bridge. When set, every cache-aware policy
-    /// created here is attached to this adapter so its local tree inserts
-    /// join the next gossip round. Absence means mesh is disabled and
-    /// cache-aware policies stay local.
     mesh_tree_sync: Arc<RwLock<Option<Arc<TreeSyncAdapter>>>>,
 
-    // DP-rank policy: Supports the selection of dp-rank outside the engine.
     dp_rank_policy: Arc<OnceLock<Arc<dyn DPRankLoadPolicy>>>,
 
-    /// Shared sticky selector for the routing-key override. `Some` when the
-    /// override is enabled; consulted (instead of the configured policy) for keyed
-    /// requests via [`PolicyRegistry::select_worker_for_model`].
+    engine: Arc<OnceLock<&'static InProcess>>,
+
+    controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
+    controller_answer_wait: Duration,
+
+    lent_trees: Arc<OnceLock<Arc<LentTrees>>>,
+
+    /// `None` in a registry made for Grand Central, whatever the settings say.
     routing_key_sticky: Option<Arc<ManualPolicy>>,
 
-    /// Ordered routing-key header names, parsed once from
-    /// `routing_key_override.headers`; the first header present with a valid
-    /// value wins.
+    routing_key_override: bool,
+
+    classic: bool,
+
+    made_or_asked: Arc<AtomicUsize>,
+
+    side_names: Arc<[OnceLock<&'static str>; 3]>,
+
     routing_key_headers: Arc<Vec<HeaderName>>,
-    /// How strictly PD placement pairs prefill and decode descriptors.
     pd_pairing_mode: PdPairingMode,
-    /// The hash rings kept between membership generations ([`KeptRings`]).
+    under_controller: bool,
+    supplied_document: bool,
     rings: Arc<KeptRings>,
+    labels: Arc<super::labels::Labels>,
+    callers: Arc<Callers>,
+    /// The room of the requests this gateway holds on a ticket under a
+    /// controller's address ([`Self::wait_place`]): fewer than its bound
+    /// on requests in flight (`RouterConfig::hold_room`). `None` where
+    /// nothing bounds them here: with that bound off, and with no
+    /// controller, where the spec's own check holds its caps under it.
+    hold_room: Option<Arc<Semaphore>>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -205,9 +289,6 @@ pub struct PolicyRegistry {
 /// worker load is not a respill trigger.
 const STICKY_INFLIGHT_CAP: u16 = 2;
 
-/// `conv_t2_r1` -> `conv`: strip one trailing `_r<n>` retry suffix, then one
-/// trailing `_t<n>` turn suffix. A bare retry suffix is stripped too: a retry
-/// shares identity with its original regardless of turn structure.
 fn strip_lineage_suffixes(rid: &str) -> &str {
     strip_suffix_tag(strip_suffix_tag(rid, 'r'), 't')
 }
@@ -228,13 +309,14 @@ fn strip_suffix_tag(s: &str, tag: char) -> &str {
 }
 
 impl PolicyRegistry {
-    /// Create a new PolicyRegistry with a default policy (no routing-key override).
+    /// A registry whose default policy is built from `default_policy_config`, with no routing-key
+    /// override.
     pub fn new(default_policy_config: PolicyConfig) -> Self {
         Self::with_override(default_policy_config, RoutingKeyOverrideConfig::default())
     }
 
-    /// Create a PolicyRegistry. When `routing_key_override.enabled`, builds a shared
-    /// sticky selector consulted for keyed requests in [`Self::select_worker_for_model`].
+    /// A registry whose default policy is built from `default_policy_config`, with the sticky
+    /// routing-key override when `routing_key_override` enables it.
     pub fn with_override(
         default_policy_config: PolicyConfig,
         routing_key_override: RoutingKeyOverrideConfig,
@@ -247,8 +329,85 @@ impl PolicyRegistry {
                 assignment_mode: routing_key_override.assignment_mode,
             }))
         });
-        // ConfigValidator rejects invalid names at startup; skipping here
-        // covers direct construction.
+        let made = 1 + usize::from(routing_key_sticky.is_some());
+        Self::assembled(
+            default_policy,
+            default_policy_config,
+            routing_key_sticky,
+            &routing_key_override,
+            true,
+            made,
+        )
+    }
+
+    /// The registry of a gateway whose requests Grand Central places (`grand_central: on`).
+    pub fn for_engine(
+        default_policy_config: PolicyConfig,
+        routing_key_override: RoutingKeyOverrideConfig,
+    ) -> Self {
+        let text_needs = Arc::new(AtomicU8::new(TextNeeds::default().0));
+        let pair_text_needs = Arc::new(AtomicU8::new(TextNeeds::default().0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let stand_in_over = |text_needs: &Arc<AtomicU8>| -> Arc<dyn LoadBalancingPolicy> {
+            Arc::new(NoClassicPolicy {
+                text_needs: Arc::clone(text_needs),
+                asked: Arc::clone(&asked),
+            })
+        };
+        let stand_in = stand_in_over(&text_needs);
+        let pair_side = stand_in_over(&pair_text_needs);
+        Self {
+            text_needs,
+            pair_text_needs,
+            made_or_asked: asked,
+            prefill_policy: Arc::new(OnceLock::from(Arc::clone(&pair_side))),
+            decode_policy: Arc::new(OnceLock::from(pair_side)),
+            // The encode slot is filled: empty, its getter would build a policy at each call.
+            encode_policy: Arc::new(OnceLock::from(Arc::clone(&stand_in))),
+            ..Self::assembled(
+                stand_in,
+                default_policy_config,
+                None,
+                &routing_key_override,
+                false,
+                0,
+            )
+        }
+    }
+
+    /// The registry `config` asks for; when Grand Central places the requests it builds no classic
+    /// policies.
+    pub fn of_config(config: &RouterConfig) -> Self {
+        let (policy, routing_key_override) =
+            (config.policy.clone(), config.routing_key_override.clone());
+        let decides = config.engine_decides();
+        let mut registry = if decides {
+            Self::for_engine(policy, routing_key_override)
+        } else {
+            Self::with_override(policy, routing_key_override)
+        };
+        registry.controller_answer_wait =
+            Duration::from_millis(config.grand_central_answer_wait_ms as u64);
+        let under_controller = config.grand_central_address.is_some();
+        let supplied = config.policy_spec.is_some() || under_controller;
+        registry.supplied_document = decides && supplied;
+        if decides {
+            registry.callers = Arc::new(Callers::from_config(config));
+        }
+        registry.under_controller = under_controller;
+        let room = |room| Arc::new(Semaphore::new(room));
+        registry.hold_room = config.hold_room().map(room);
+        registry.with_pd_pairing_mode(config.pd_pairing_in_force())
+    }
+
+    fn assembled(
+        default_policy: Arc<dyn LoadBalancingPolicy>,
+        default_policy_config: PolicyConfig,
+        routing_key_sticky: Option<Arc<ManualPolicy>>,
+        routing_key_override: &RoutingKeyOverrideConfig,
+        classic: bool,
+        made: usize,
+    ) -> Self {
         let routing_key_headers = routing_key_override
             .headers
             .iter()
@@ -261,10 +420,13 @@ impl PolicyRegistry {
             })
             .collect();
         let text_needs = TextNeeds::of(default_policy.as_ref());
+        let completion_heard = default_policy.hears_request_complete();
         Self {
             model_policies: Arc::new(DashMap::with_hasher(FxBuildHasher)),
             text_needs: Arc::new(AtomicU8::new(text_needs.0)),
             text_needs_refresh: Arc::new(Mutex::new(())),
+            completion_heard: Arc::new(AtomicBool::new(completion_heard)),
+            pair_text_needs: Arc::default(),
             default_policy,
             default_policy_config,
             prefill_policy: Arc::new(OnceLock::new()),
@@ -274,22 +436,30 @@ impl PolicyRegistry {
             load_rx: Arc::new(RwLock::new(None)),
             mesh_tree_sync: Arc::new(RwLock::new(None)),
             dp_rank_policy: Arc::new(OnceLock::new()),
+            engine: Arc::new(OnceLock::new()),
+            controller: Arc::new(OnceLock::new()),
+            controller_answer_wait: Duration::from_millis(
+                DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS as u64,
+            ),
+            lent_trees: Arc::new(OnceLock::new()),
             routing_key_sticky,
+            routing_key_override: routing_key_override.enabled,
+            classic,
+            made_or_asked: Arc::new(AtomicUsize::new(made)),
+            side_names: Arc::default(),
             routing_key_headers: Arc::new(routing_key_headers),
             pd_pairing_mode: PdPairingMode::default(),
+            under_controller: false,
+            supplied_document: false,
             rings: Arc::new(KeptRings::default()),
+            labels: Arc::default(),
+            callers: Arc::default(),
+            hold_room: None,
         }
     }
 
-    /// The consistent-hash ring `model_id`'s requests are placed on: the
-    /// ring of the generation the registry holds for the model, `None` for a
-    /// model nobody serves. The model-less id reads the ring over every
-    /// worker, the candidates of a request that names no model. While that
-    /// generation's ring is filled it is the ring kept from another
-    /// generation, and `None` before the model's first ring
-    /// ([`KeptRings::of`]). A caller holding a client's name for the model
-    /// resolves it at request entry, as for the registry's other reads by
-    /// model.
+    /// A caller holding a client's name for the model resolves it at request entry, as for the
+    /// registry's other reads by model.
     pub(crate) fn hash_ring(
         &self,
         registry: &WorkerRegistry,
@@ -299,8 +469,6 @@ impl PolicyRegistry {
             .of(model_id, &registry.get_routing_snapshot(model_id))
     }
 
-    /// [`Self::hash_ring`] for a generation the caller holds: no second read
-    /// of the registry, and that generation's own ring once it is filled.
     pub(crate) fn hash_ring_of(
         &self,
         model_id: &str,
@@ -309,18 +477,12 @@ impl PolicyRegistry {
         self.rings.of(model_id, generation)
     }
 
-    /// Whether the hash rings have followed the membership: a request
-    /// placed now walks the ring of its own generation. After a membership
-    /// change, that holds again within one fill of the task that keeps the
-    /// rings warm. For a caller that changed the membership and waits for
-    /// the placements to follow, as a test bed does.
+    /// Whether the hash rings match the current worker membership of `registry`.
     #[cfg(any(test, feature = "test-util"))]
     pub fn hash_rings_are_current(&self, registry: &WorkerRegistry) -> bool {
         self.rings.are_current(registry)
     }
 
-    /// Starts the task that fills the hash rings off the request path
-    /// ([`KeptRings::keep_warm`]).
     pub(crate) fn keep_rings_warm(
         &self,
         registry: &Arc<WorkerRegistry>,
@@ -329,7 +491,7 @@ impl PolicyRegistry {
         self.rings.keep_warm(registry, runtime);
     }
 
-    /// Set how strictly PD placement pairs prefill and decode descriptors.
+    /// Sets how strictly PD placement pairs prefill and decode descriptors.
     #[must_use]
     pub fn with_pd_pairing_mode(mut self, mode: PdPairingMode) -> Self {
         self.pd_pairing_mode = mode;
@@ -338,38 +500,39 @@ impl PolicyRegistry {
 
     /// How strictly PD placement pairs prefill and decode descriptors.
     pub fn pd_pairing_mode(&self) -> PdPairingMode {
-        self.pd_pairing_mode
+        if !self.under_controller {
+            return self.pd_pairing_mode;
+        }
+        match self.engine() {
+            Some(engine) => RouterConfig::pd_pairing_of(engine.pairing()),
+            None => self.pd_pairing_mode,
+        }
     }
 
-    /// Derive the session key from a request id: trailing `_r<n>` retry and
-    /// `_t<n>` turn suffixes are stripped so every turn of a conversation
-    /// shares one key. `None` when the override is disabled, there is no rid,
-    /// or the key exceeds the routing-key byte cap; a rid that is nothing but
-    /// suffix keys as itself.
+    /// `None` when the override is disabled, there is no rid, or the key exceeds the routing-key
+    /// byte cap; a rid that is nothing but suffix keys as itself.
     pub fn derive_rid_key<'a>(&self, rid: Option<&'a str>) -> Option<&'a str> {
-        self.routing_key_sticky.as_ref()?;
+        if !self.routing_key_override {
+            return None;
+        }
         let rid = rid?;
         let stripped = strip_lineage_suffixes(rid);
         let key = if stripped.is_empty() { rid } else { stripped };
         (!key.is_empty() && key.len() <= ROUTING_KEY_HINT_MAX_BYTES).then_some(key)
     }
 
-    /// Resolve the routing key from the configured header names: the first
-    /// header present with a valid value (non-empty UTF-8 within the byte
-    /// cap) wins.
+    /// Resolve the routing key from the configured header names: the first header present with a
+    /// valid value (non-empty UTF-8 within the byte cap) wins.
     pub fn resolve_routing_key<'a>(&self, headers: Option<&'a HeaderMap>) -> Option<&'a str> {
         self.routing_key_headers
             .iter()
             .find_map(|name| extract_routing_key_hint_named(headers, name))
     }
 
-    /// The header the gateway sets a key under itself: the first configured
-    /// routing-key name, the one [`Self::resolve_routing_key`] reads first.
     pub(crate) fn routing_key_header(&self) -> Option<&HeaderName> {
         self.routing_key_headers.first()
     }
 
-    /// A key that is nothing but suffix keys as itself, like the rid path.
     fn strip_header_key(raw: &str) -> &str {
         let stripped = strip_lineage_suffixes(raw);
         if stripped.is_empty() {
@@ -379,20 +542,17 @@ impl PolicyRegistry {
         }
     }
 
-    /// The one header-derived key: the resolved routing key, lineage-stripped
-    /// when the override is enabled, raw otherwise. Placement hands it to
-    /// every policy as `SelectWorkerInfo::routing_key` and the load guard
-    /// counts under it, so selection and accounting agree by construction.
+    /// Placement hands this key to every policy and the load guard counts under it, so selection
+    /// and accounting agree.
     pub fn sticky_header_key<'a>(&self, headers: Option<&'a HeaderMap>) -> Option<&'a str> {
         let raw = self.resolve_routing_key(headers)?;
-        Some(if self.routing_key_sticky.is_some() {
+        Some(if self.routing_key_override {
             Self::strip_header_key(raw)
         } else {
             raw
         })
     }
 
-    /// Use the same header-first key for load accounting and worker selection.
     pub(crate) fn sticky_key<'a>(
         &self,
         headers: Option<&'a HeaderMap>,
@@ -401,19 +561,12 @@ impl PolicyRegistry {
         self.sticky_header_key(headers).or(rid_key)
     }
 
-    /// Whether sticky routing may derive its fallback key from the request
-    /// body's `rid`, requiring automatic body-path selection to keep the body
-    /// readable.
     pub(crate) fn routing_key_override_enabled(&self) -> bool {
-        self.routing_key_sticky.is_some()
+        self.routing_key_override
     }
 
-    /// Resolve the effective sticky key: a valid configured routing-key header
-    /// wins, with the rid-derived key as fallback. `info.routing_key` is the
-    /// header key as placement derived it ([`Self::sticky_header_key`]:
-    /// lineage-stripped under the override, so a proxy forwarding `conv_t2`
-    /// pins the entry `conv`); a caller that left it empty gets the same
-    /// derivation from the headers here. Nothing strips twice.
+    /// `info.routing_key` is the header key as placement derived it (lineage-stripped under the
+    /// override); nothing strips twice.
     fn effective_sticky_key<'a>(
         &self,
         info: &SelectWorkerInfo<'a>,
@@ -424,29 +577,21 @@ impl PolicyRegistry {
             .or_else(|| info.rid_key.map(|key| (key, "rid")))
     }
 
-    /// The sticky routing-key override's selector, with the request's key and
-    /// its source, when the override places this request: it is enabled,
-    /// `policy` does not honor the key itself (`manual` and
-    /// `consistent_hashing` read `rid_key` and the header themselves with the
-    /// same header-first precedence), and the request carries a key from a
-    /// configured source. The one predicate the keyed path is entered by; the
-    /// policy's name is read only when the override is enabled.
     fn sticky_for<'a>(
         &self,
         policy: &dyn LoadBalancingPolicy,
         info: &SelectWorkerInfo<'a>,
     ) -> Option<(&Arc<ManualPolicy>, &'a str, &'static str)> {
         let sticky = self.routing_key_sticky.as_ref()?;
-        if !Self::routing_key_override_applies(policy.name()) {
+        if policy.honors_routing_key() {
             return None;
         }
         let (key, source) = self.effective_sticky_key(info)?;
         Some((sticky, key, source))
     }
 
-    /// Select a worker, applying the sticky routing-key override when it
-    /// places the request (`sticky_for`); otherwise delegates to
-    /// `policy`. `policy.name()` stays the real policy (for metrics).
+    /// The index in `workers` for `model_id`'s request, chosen by the sticky routing-key override
+    /// when it places the request and by `policy` otherwise.
     pub fn select_worker_for_model(
         &self,
         policy: &Arc<dyn LoadBalancingPolicy>,
@@ -477,9 +622,6 @@ impl PolicyRegistry {
         self.select_worker_for_model(policy, model_id, workers, info)
     }
 
-    /// Keyed selection: honor an existing pin under the in-flight cap;
-    /// otherwise assign — via the underlying policy in `delegate` mode, via
-    /// the sticky map's own assignment mode otherwise — and pin the result.
     fn select_sticky(
         sticky: &Arc<ManualPolicy>,
         policy: &Arc<dyn LoadBalancingPolicy>,
@@ -491,11 +633,9 @@ impl PolicyRegistry {
     ) -> Option<usize> {
         Metrics::record_routing_key_source(source);
 
-        // WorkerLoadGuard records the raw session key, so the cap must query
-        // that same key. Model/role-scoped cap accounting is a separate contract.
+        // WorkerLoadGuard records the raw session key, so the cap must query that same key.
         let load_key = key;
 
-        // Models and PD roles stick independently while sharing one bounded map.
         // Length-prefix the model so delimiters in model IDs cannot cross fields.
         let model = normalize_model_key(model_id);
         let role = match info.role {
@@ -525,19 +665,16 @@ impl PolicyRegistry {
 
         let delegate = sticky.assignment_mode() == ManualAssignmentMode::Delegate;
 
-        // A hit reads the pin's candidates alone; the eligible list is built
-        // only where a worker has to be chosen from it.
+        // A hit reads only its pin; the eligible list is built only where a worker must be chosen.
         let pin = sticky.peek_pin(workers, key, |idx| {
-            info.admits(workers[idx].routing_state())
+            super::is_pre_admitted() || info.admits(workers[idx].routing_state())
         });
         if let PinState::Pinned(idx) = pin {
             if !over_cap(idx) {
                 return finish(Some(idx), ExecutionBranch::OccupiedHit);
             }
-            // Over the cap: reassign, but re-pin only on a strict improvement.
-            // Re-picking the pinned worker (a prefix-affine policy often will)
-            // or another saturated worker keeps the pin, so fleet-wide
-            // pressure cannot random-walk it off the prefix owner.
+            // Re-pin only on a strict improvement, so fleet-wide pressure cannot random-walk the
+            // pin off the prefix owner.
             let new_idx = if delegate {
                 match policy.select_worker(workers, info) {
                     Some(idx) => idx,
@@ -580,16 +717,12 @@ impl PolicyRegistry {
         finish(Some(idx), branch)
     }
 
-    /// Policies that already honor the routing key keep their own handling
-    /// (they consult the header before `rid_key`, like the override does); all
-    /// others (cache_aware, least_load, prefix_hash, ...) get the sticky override.
-    fn routing_key_override_applies(name: &str) -> bool {
-        !matches!(name, "manual" | "consistent_hashing")
-    }
-
     /// Set KV event monitor (thread-safe, can be called after initialization).
     /// Propagates to all existing cache-aware policies (including default, prefill, decode).
     pub fn set_kv_event_monitor(&self, monitor: Option<Arc<KvEventMonitor>>) {
+        if !self.classic {
+            return;
+        }
         {
             let mut guard = self.kv_event_monitor.write();
             guard.clone_from(&monitor);
@@ -613,7 +746,6 @@ impl PolicyRegistry {
         }
     }
 
-    /// Inject KV event monitor into a policy if it's cache-aware.
     fn maybe_inject_monitor(
         policy: &Arc<dyn LoadBalancingPolicy>,
         monitor: Option<&Arc<KvEventMonitor>>,
@@ -623,10 +755,156 @@ impl PolicyRegistry {
         }
     }
 
-    /// Hand every policy the worker monitor's load feed (thread-safe, can be
-    /// called after initialization); a policy created later takes it from
-    /// the registry (see [`Self::publish_with_shared_state`]).
+    #[inline]
+    pub(crate) fn engine(&self) -> Option<&'static InProcess> {
+        self.engine.get().copied()
+    }
+
+    pub(crate) fn set_engine(&self, engine: &'static InProcess) {
+        if self.engine.set(engine).is_err() {
+            warn!("Grand Central is already set: the second one is not taken");
+            self.refresh_text_needs();
+        } else {
+            self.read_spec_again(engine);
+        }
+    }
+
+    fn read_spec_again(&self, engine: &InProcess) {
+        let spec = engine.spec();
+        let pairs = TextNeeds::of_pairs(spec.engine());
+        self.pair_text_needs.store(pairs.0, Ordering::Release);
+        self.callers.read_spec(&spec);
+        self.refresh_text_needs();
+        Metrics::policy_spec_applied();
+    }
+
+    #[inline]
+    pub(crate) fn callers(&self) -> &Callers {
+        &self.callers
+    }
+
+    /// `Ok(None)` where nothing bounds the held requests; `Err` where one more would reach the
+    /// gateway's bound on requests in flight, and that request does not wait.
+    pub(crate) fn wait_place(&self) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        let room = self.hold_room.clone();
+        room.map(Semaphore::try_acquire_owned).transpose()
+    }
+
+    /// The caller keeps the answer for as long as it asks through it: the keeper's cell lets go of
+    /// its own at the gateway's leave.
+    #[inline]
+    pub(crate) fn controller(&self) -> Option<Arc<UnderController>> {
+        self.controller.get()?.get()
+    }
+
+    pub(crate) fn controller_answer_wait(&self) -> Duration {
+        self.controller_answer_wait
+    }
+
+    pub(crate) fn set_controller(&self, cell: UnderControllerCell<ModelWorkerSnapshot>) {
+        if self.controller.set(cell).is_err() {
+            warn!("A controller's link is already set: the second one is not taken");
+        }
+    }
+
+    /// Applies a pushed spec in the order [`trees_under`](super::labels::trees_under) states.
+    pub(crate) fn put_pushed(
+        &self,
+        engine: &InProcess,
+        workers: &WorkerRegistry,
+        document: PolicySpec,
+        spec: AppliedSpec,
+    ) -> Result<(), smg_grand_central::store::StaleGeneration> {
+        let shed = RouterConfig::shed_word_of(&document);
+        let trees = &self.lent_trees;
+        let followed = super::labels::trees_under(trees, workers, document, &spec);
+        // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
+        // is not met by the new spec without its tenant, which would take the cap of `"*"`.
+        self.callers.read_spec_too(&spec);
+        if let Err(stale) = engine.apply(spec) {
+            super::labels::trees_back(trees, followed);
+            self.callers.set_flags(&engine.spec());
+            return Err(stale);
+        }
+        workers.publish_again();
+        self.read_spec_again(engine);
+        let shed = shed.unwrap_or_else(|differs| {
+            warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
+            false
+        });
+        workers.set_overload_shed(shed);
+        // The retirement comes last: it can wait for a store's timer and walks each tree it
+        // empties, while requests read the answers stored above.
+        if let Some(owner) = trees.get() {
+            owner.retire();
+        }
+        Ok(())
+    }
+
+    /// Hands the registry the maker of every later spec of this process,
+    /// once, with the engine at the start
+    /// ([`Respec`](super::labels::Respec)). A worker's `policy` label is
+    /// built into a spec by it. A registry that was handed none applies no
+    /// label. `workers` is the registry of the worker lists the engine is
+    /// lent: they are published again behind each spec a label puts in
+    /// force. The maker is handed with the cell of the lent trees, which
+    /// follow each of those specs.
+    pub(crate) fn set_respec(&self, respec: super::labels::Respec, workers: Arc<WorkerRegistry>) {
+        self.labels
+            .host()
+            .set_respec(respec, workers, Arc::clone(&self.lent_trees));
+    }
+
+    pub(crate) fn label_places(&self, model_id: &str, hint: &str) -> Option<bool> {
+        let engine = self.engine()?;
+        let own = self.default_policy_config.name();
+        let supplied = self.supplied_document;
+        Some(self.labels.places(engine, model_id, hint, own, supplied))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn placing_profile(&self, model_id: &str) -> Option<String> {
+        self.engine()?.placing_profile(model_id)
+    }
+
+    pub(crate) fn runs_supplied_document(&self) -> bool {
+        self.supplied_document
+    }
+
+    pub(crate) fn lend_trees(
+        &self,
+        document: &PolicySpec,
+        page: u32,
+        workers: &WorkerRegistry,
+    ) -> Arc<LentTrees> {
+        LentTrees::lend(&self.lent_trees, document, page, workers)
+    }
+
+    pub(crate) fn lent_cell(&self) -> Arc<OnceLock<Arc<LentTrees>>> {
+        Arc::clone(&self.lent_trees)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lent_trees(&self) -> Option<Arc<LentTrees>> {
+        self.lent_trees.get().cloned()
+    }
+
+    pub(crate) fn policy_name(&self) -> &'static str {
+        self.default_policy_config.name()
+    }
+
+    pub(crate) fn side_policy_name(&self, side: Side) -> &'static str {
+        let kept = self.side_names[side as usize].get().copied();
+        kept.unwrap_or_else(|| match side {
+            Side::Prefill | Side::Decode => self.policy_name(),
+            Side::Encode => PolicyConfig::ConsistentHashing.name(),
+        })
+    }
+
     pub(crate) fn set_load_receiver(&self, rx: Option<LoadReceiver>) {
+        if !self.classic {
+            return;
+        }
         {
             let mut guard = self.load_rx.write();
             guard.clone_from(&rx);
@@ -634,11 +912,8 @@ impl PolicyRegistry {
         self.each_policy(|policy| policy.set_load_receiver(rx.clone()));
     }
 
-    /// Visit every policy the registry holds once: the default, the PD and
-    /// EPD roles, then the per-model policies. A policy shared between slots
-    /// (a model with no hint takes the default) is visited for the first
-    /// slot it stands in only, so a visit that does work, a worker's
-    /// removal, is not repeated per model.
+    /// A policy shared between slots is visited only once, so a visit that does work is not
+    /// repeated per model.
     fn each_policy(&self, mut visit: impl FnMut(&Arc<dyn LoadBalancingPolicy>)) {
         let mut seen: Vec<*const ()> = Vec::new();
         let mut once = |policy: &Arc<dyn LoadBalancingPolicy>| {
@@ -663,13 +938,12 @@ impl PolicyRegistry {
         }
     }
 
-    /// Attach the mesh outbound bridge (thread-safe, can be called after
-    /// initialization). Every existing cache-aware policy gets the adapter
-    /// wired in and its mesh flag raised (both flip
-    /// atomically inside [`super::CacheAwarePolicy::set_mesh_tree_sync`]); every
-    /// future cache-aware policy created here inherits both. Pass `None`
-    /// to detach.
+    /// Hands the mesh tree-sync adapter to every cache-aware policy, present and later; does
+    /// nothing where Grand Central places requests.
     pub fn set_mesh_tree_sync(&self, adapter: Option<Arc<TreeSyncAdapter>>) {
+        if !self.classic {
+            return;
+        }
         {
             let mut guard = self.mesh_tree_sync.write();
             guard.clone_from(&adapter);
@@ -689,9 +963,6 @@ impl PolicyRegistry {
         }
     }
 
-    /// Inject the mesh adapter into a policy if it's cache-aware.
-    /// The setter also flips the policy's mesh flag to match adapter
-    /// presence, so callers do not need to touch that flag directly.
     fn maybe_inject_mesh_tree_sync(
         policy: &Arc<dyn LoadBalancingPolicy>,
         adapter: Option<&Arc<TreeSyncAdapter>>,
@@ -701,13 +972,37 @@ impl PolicyRegistry {
         }
     }
 
-    /// The request-completion observer to install on every worker (see
-    /// [`RequestCompletionSink`]): policies that book state at dispatch
-    /// release it when the request's load guard drops.
+    /// The request-completion observer to install on every worker (see [`RequestCompletionSink`]):
+    /// policies that book state at dispatch release it when the request's load guard drops.
     pub fn completion_sink(self: &Arc<Self>) -> Arc<dyn RequestCompletionSink> {
         Arc::new(PolicyCompletionSink {
             registry: Arc::downgrade(self),
+            completion_heard: Arc::clone(&self.completion_heard),
         })
+    }
+
+    /// The completion observer to give a worker at registration: [`Self::completion_sink`], or
+    /// `None` where Grand Central places the requests.
+    pub fn worker_completion_sink(self: &Arc<Self>) -> Option<Arc<dyn RequestCompletionSink>> {
+        self.classic.then(|| self.completion_sink())
+    }
+
+    /// The number of classic policies this registry made or was handed, plus the requests its
+    /// stand-in policy was asked to place.
+    pub fn classic_made_or_asked(&self) -> usize {
+        self.made_or_asked.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn keeps_classic_policies(&self) -> bool {
+        self.classic
+    }
+
+    fn count_classic_policy(&self) {
+        self.made_or_asked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn document_needs(&self) -> Option<Needs> {
+        self.engine().map(|engine| engine.spec().needs())
     }
 
     /// The policy that places requests on `worker`: the prefill, decode or
@@ -723,26 +1018,27 @@ impl PolicyRegistry {
         }
     }
 
-    /// Reconcile the policy that places requests on `worker` against the
-    /// router's live in-flight count there (see
-    /// [`LoadBalancingPolicy::reconcile_in_flight`]). The worker monitor
-    /// calls this once per load poll for every polled worker.
+    /// Reconcile the policy that places requests on `worker` against the router's live in-flight
+    /// count there (see [`LoadBalancingPolicy::reconcile_in_flight`]).
     pub fn reconcile_in_flight(&self, worker: &dyn Worker) {
+        if !self.classic {
+            return;
+        }
         self.policy_for_worker(worker)
             .reconcile_in_flight(worker.url(), worker.load());
     }
 
-    /// The policy for `model_id`'s requests: built for the model's first
-    /// worker (from `policy_hint`, its `policy` label) and returned as it is
-    /// for every later one, until no worker of this node serves the model
-    /// ([`Self::on_model_unserved`]). Registering or replacing a worker of
-    /// the model calls this as often as it likes.
+    /// The policy for `model_id`'s requests, built from `policy_hint` for the model's first worker
+    /// and kept until [`Self::on_model_unserved`]; the default policy under Grand Central.
     pub fn on_worker_added(
         &self,
         model_id: &str,
         policy_hint: Option<&str>,
     ) -> Arc<dyn LoadBalancingPolicy> {
-        // Check if model already has a policy (lock-free read via DashMap)
+        if !self.classic {
+            self.label_decides(model_id, policy_hint);
+            return Arc::clone(&self.default_policy);
+        }
         if let Some(existing_policy) = self.model_policies.get(model_id) {
             debug!(
                 "Model {} already has policy: {}",
@@ -752,7 +1048,6 @@ impl PolicyRegistry {
             return Arc::clone(&existing_policy);
         }
 
-        // New model - determine policy
         let policy = self.determine_policy_for_model(model_id, policy_hint);
 
         info!(
@@ -770,12 +1065,24 @@ impl PolicyRegistry {
         policy
     }
 
-    /// Hand `policy` the shared state a cache-aware policy consumes (the KV
-    /// event monitor, the backend load feed, the mesh tree bridge), then run
-    /// `publish` while the three guards are still held. Holding them across
-    /// the publish is what makes this race-free against the setters: a
-    /// setter either wrote before these reads, or its propagation scan runs
-    /// after `publish` and finds the policy in place.
+    fn label_engine(&self) -> Option<&'static InProcess> {
+        if self.classic || self.supplied_document {
+            return None;
+        }
+        self.engine()
+    }
+
+    fn label_decides(&self, model_id: &str, hint: Option<&str>) {
+        let Some(engine) = self.label_engine() else {
+            return;
+        };
+        if self.labels.registered(engine, model_id, hint) {
+            self.read_spec_again(engine);
+        }
+    }
+
+    /// Holding the three guards across `publish` makes this race-free against the setters: a setter
+    /// either wrote before these reads, or its propagation scan finds the policy in place.
     fn publish_with_shared_state(
         &self,
         policy: &Arc<dyn LoadBalancingPolicy>,
@@ -787,14 +1094,21 @@ impl PolicyRegistry {
         Self::maybe_inject_monitor(policy, monitor.as_ref());
         policy.set_load_receiver(load_rx.as_ref().cloned());
         Self::maybe_inject_mesh_tree_sync(policy, mesh.as_ref());
+        if policy.hears_request_complete() {
+            self.completion_heard.store(true, Ordering::Release);
+        }
         publish();
     }
 
-    /// Called once no worker of this node serves `model_id` any more (see
-    /// `WorkerRegistry::serves_model_locally`): the model's policy goes with
-    /// its last worker, so a later registration builds the policy its own
-    /// labels name.
+    /// Drops `model_id`'s policy once no worker of this node serves the model, so a later
+    /// registration builds the policy its own labels name.
     pub fn on_model_unserved(&self, model_id: &str) {
+        if let Some(engine) = self.label_engine() {
+            if self.labels.unserved(engine, model_id) {
+                self.read_spec_again(engine);
+            }
+            return;
+        }
         if let Some((_, policy)) = self.model_policies.remove(model_id) {
             info!(
                 "Removed policy {} for model {} (no worker of this node serves it)",
@@ -805,33 +1119,21 @@ impl PolicyRegistry {
         }
     }
 
-    /// Get the policy for a model (lock-free via DashMap)
+    /// The policy kept for `model_id`, or `None` when the model has none.
     pub fn get_policy(&self, model_id: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
         self.model_policies.get(model_id).map(|r| Arc::clone(&r))
     }
 
-    /// Get the default policy
     pub fn get_default_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         Arc::clone(&self.default_policy)
     }
 
-    /// Get policy for a model, or default if not found
+    /// Get policy for a model, or default if not found.
     pub fn get_policy_or_default(&self, model_id: &str) -> Arc<dyn LoadBalancingPolicy> {
         self.get_policy(model_id)
             .unwrap_or_else(|| self.get_default_policy())
     }
 
-    /// Every distinct policy this registry might dispatch requests
-    /// through for `model_id`, ordered from most-specific to least
-    /// (per-model → default → PD/EPD roles). Deduplicated by `Arc`
-    /// pointer identity so a policy that appears in multiple slots
-    /// (e.g. the same `CacheAwarePolicy` as both default and prefill
-    /// role) is returned once.
-    ///
-    /// The tree-sync bridge uses this to reach every `CacheAwarePolicy`
-    /// that could have produced a delta for `model_id` — reaching
-    /// only `model_policies` misses PD-role and default-fallback
-    /// deployments, and inbound deltas never resolve.
     pub(crate) fn policies_for_model(&self, model_id: &str) -> Vec<Arc<dyn LoadBalancingPolicy>> {
         let mut out: Vec<Arc<dyn LoadBalancingPolicy>> = Vec::new();
         let mut push = |candidate: Arc<dyn LoadBalancingPolicy>| {
@@ -859,32 +1161,26 @@ impl PolicyRegistry {
         out
     }
 
-    /// Determine policy for a new model
     fn determine_policy_for_model(
         &self,
         model_id: &str,
         policy_hint: Option<&str>,
     ) -> Arc<dyn LoadBalancingPolicy> {
-        // 1. Check policy hint from worker
         if let Some(policy_type) = policy_hint {
             debug!("Using policy hint '{}' for model {}", policy_type, model_id);
             return self.create_policy_from_type(policy_type);
         }
 
-        // 2. Use default policy
         debug!("Using default policy for model {}", model_id);
         Arc::clone(&self.default_policy)
     }
 
-    /// Create a policy from a type string. A hint naming the operator's
-    /// default policy type is built from that config so it inherits the
-    /// operator's tunables; other types are built with their defaults.
-    /// Integration injection happens at publication in
-    /// [`Self::on_worker_added`].
     fn create_policy_from_type(&self, policy_type: &str) -> Arc<dyn LoadBalancingPolicy> {
         if Self::hint_matches_config(policy_type, self.default_policy_config.name()) {
+            self.count_classic_policy();
             Self::create_policy_from_config(&self.default_policy_config)
         } else if let Some(policy) = PolicyFactory::create_by_name(policy_type) {
+            self.count_classic_policy();
             policy
         } else {
             warn!("Unknown policy type '{}', using default", policy_type);
@@ -892,16 +1188,34 @@ impl PolicyRegistry {
         }
     }
 
-    /// Whether a policy hint names `config_name`, accepting the same
-    /// underscore-stripped aliases as [`PolicyFactory::create_by_name`].
     fn hint_matches_config(policy_type: &str, config_name: &str) -> bool {
         let hint = policy_type.to_lowercase();
         hint == config_name || hint == config_name.replace('_', "")
     }
 
-    /// Create a policy from a PolicyConfig (delegates to PolicyFactory)
     fn create_policy_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
         PolicyFactory::create_from_config(config)
+    }
+
+    /// Builds `side`'s policy from `config` and sets it, unless the side has one already or Grand
+    /// Central places the requests.
+    pub fn set_side_policy(&self, side: Side, config: &PolicyConfig) {
+        // The side's name stands whether or not a policy is built for it.
+        let _ = self.side_names[side as usize].set(config.name());
+        let kept = match side {
+            Side::Prefill => &self.prefill_policy,
+            Side::Decode => &self.decode_policy,
+            Side::Encode => &self.encode_policy,
+        };
+        if !self.classic || kept.get().is_some() {
+            return;
+        }
+        let policy = Self::create_policy_from_config(config);
+        match side {
+            Side::Prefill => self.set_prefill_policy(policy),
+            Side::Decode => self.set_decode_policy(policy),
+            Side::Encode => self.set_encode_policy(policy),
+        }
     }
 
     /// Get current model->policy mappings (for debugging/monitoring)
@@ -912,7 +1226,7 @@ impl PolicyRegistry {
             .collect()
     }
 
-    /// Clear all policies (useful for testing)
+    /// Drops every model's policy; the default and side policies stay.
     pub fn clear(&self) {
         self.model_policies.clear();
         self.refresh_text_needs();
@@ -925,16 +1239,20 @@ impl PolicyRegistry {
     /// registry, and those setters only reach policies that already exist,
     /// so the policy takes that state here, under the shared-state read guards.
     pub fn set_prefill_policy(&self, policy: Arc<dyn LoadBalancingPolicy>) {
+        if !self.classic {
+            return;
+        }
+        self.count_classic_policy();
         self.publish_with_shared_state(&policy, || {
-            // OnceLock::set returns Err if already set, which we ignore since
-            // the policy should only be set once at startup
             let _ = self.prefill_policy.set(Arc::clone(&policy));
         });
     }
 
     pub fn set_dp_rank_policy(&self, policy: Arc<dyn DPRankLoadPolicy>) {
-        // OnceLock::set returns Err if already set, which we ignore since
-        // the policy should only be set once at startup
+        if !self.classic {
+            return;
+        }
+        self.count_classic_policy();
         debug!("set dp rank policy");
         let _ = self.dp_rank_policy.set(policy);
     }
@@ -943,35 +1261,31 @@ impl PolicyRegistry {
         self.dp_rank_policy.get().map(Arc::clone)
     }
 
-    /// Set the decode policy for PD mode (set once at startup).
-    ///
-    /// The router factory sets the decode policy after the app context wired the
-    /// KV event monitor, the load feed and the mesh tree bridge into the
-    /// registry, and those setters only reach policies that already exist,
-    /// so the policy takes that state here, under the shared-state read guards.
+    /// Sets the decode policy for PD mode; a later call, or one where Grand Central places
+    /// requests, changes nothing.
     pub fn set_decode_policy(&self, policy: Arc<dyn LoadBalancingPolicy>) {
+        if !self.classic {
+            return;
+        }
+        self.count_classic_policy();
         self.publish_with_shared_state(&policy, || {
-            // OnceLock::set returns Err if already set, which we ignore since
-            // the policy should only be set once at startup
             let _ = self.decode_policy.set(Arc::clone(&policy));
         });
     }
 
-    /// Set the encode policy for EPD mode (set once at startup).
-    ///
-    /// The router factory sets the encode policy after the app context wired the
-    /// KV event monitor, the load feed and the mesh tree bridge into the
-    /// registry, and those setters only reach policies that already exist,
-    /// so the policy takes that state here, under the shared-state read guards.
+    /// Sets the encode policy for EPD mode; a later call, or one where Grand Central places
+    /// requests, changes nothing.
     pub fn set_encode_policy(&self, policy: Arc<dyn LoadBalancingPolicy>) {
+        if !self.classic {
+            return;
+        }
+        self.count_classic_policy();
         self.publish_with_shared_state(&policy, || {
-            // OnceLock::set returns Err if already set, which we ignore since
-            // the policy should only be set once at startup
             let _ = self.encode_policy.set(Arc::clone(&policy));
         });
     }
 
-    /// Get the prefill policy for PD mode, or default if not set (lock-free)
+    /// The prefill policy for PD mode, or the default policy when none is set.
     pub fn get_prefill_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         self.prefill_policy
             .get()
@@ -979,7 +1293,7 @@ impl PolicyRegistry {
             .unwrap_or_else(|| self.get_default_policy())
     }
 
-    /// Get the decode policy for PD mode, or default if not set (lock-free)
+    /// The decode policy for PD mode, or the default policy when none is set.
     pub fn get_decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         self.decode_policy
             .get()
@@ -987,9 +1301,8 @@ impl PolicyRegistry {
             .unwrap_or_else(|| self.get_default_policy())
     }
 
-    /// Get the encode policy for EPD mode. Falls back to consistent_hashing so
-    /// repeated multimodal items keep stable affinity even when the main policy is
-    /// load-oriented or random.
+    /// Falls back to consistent_hashing so repeated multimodal items keep stable affinity even when
+    /// the main policy is load-oriented or random.
     pub fn get_encode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         self.encode_policy
             .get()
@@ -997,66 +1310,75 @@ impl PolicyRegistry {
             .unwrap_or_else(|| PolicyFactory::create_from_config(&PolicyConfig::ConsistentHashing))
     }
 
-    /// Whether any registered policy (default or per-model) routes on
-    /// request text this request cannot supply. Content-blind dispatch must
-    /// stay buffered when one does: the model inside the unread body could
-    /// select that policy. A routing hint lifts the requirement — with a
-    /// valid `x-smg-routing-tokens` the buffered path never extracts text
-    /// either (the hint wins over body-derived routing), and a valid
-    /// routing-key header under the sticky override supersedes the policy
-    /// before it reads text. Hints are validated by the same extractors
-    /// selection uses, so malformed or over-cap values lift nothing.
+    /// Content-blind dispatch must stay buffered when this holds: the model inside the unread body
+    /// could select that policy.
     pub fn any_policy_needs_request_text(&self, headers: Option<&HeaderMap>) -> bool {
         self.any_policy_wants_text(headers, false)
     }
 
-    /// [`Self::any_policy_needs_request_text`] for a request whose token ids
-    /// are available: a policy that routes on the ids and reads text only
-    /// without them ([`LoadBalancingPolicy::needs_request_text_with_tokens`])
-    /// does not count, so the ids go into the selection snapshot alone.
+    /// Whether a route reads this request's body before it sends the request on.
+    pub fn any_policy_needs_request_body(&self, headers: Option<&HeaderMap>) -> bool {
+        self.read_text_needs(headers, TextNeeds::reads_body)
+    }
+
+    /// [`Self::any_policy_needs_request_text`] for a request whose token ids are available, where a
+    /// policy that reads text only without the ids does not count.
     pub fn any_policy_needs_request_text_with_tokens(&self, headers: Option<&HeaderMap>) -> bool {
         self.any_policy_wants_text(headers, true)
     }
 
-    /// The two text questions' shared rules: a valid routing-tokens hint
-    /// lifts the requirement, and a valid routing key under the sticky
-    /// override lifts it for the policies the override supersedes; what the
-    /// policies answer is read from [`Self::text_needs`], kept current where
-    /// a policy is added or removed, so a request walks nothing.
     fn any_policy_wants_text(&self, headers: Option<&HeaderMap>, with_tokens: bool) -> bool {
+        self.read_text_needs(headers, |needs, keyed_override| {
+            needs.answer(with_tokens, keyed_override)
+        })
+    }
+
+    fn read_text_needs(
+        &self,
+        headers: Option<&HeaderMap>,
+        read: impl FnOnce(TextNeeds, bool) -> bool,
+    ) -> bool {
         if parse_routing_tokens_hint(headers).is_some() {
             return false;
         }
         let keyed_override =
-            self.routing_key_sticky.is_some() && self.resolve_routing_key(headers).is_some();
-        TextNeeds(self.text_needs.load(Ordering::Acquire)).answer(with_tokens, keyed_override)
+            self.routing_key_override && self.resolve_routing_key(headers).is_some();
+        read(
+            TextNeeds(self.text_needs.load(Ordering::Acquire)),
+            keyed_override,
+        )
     }
 
-    /// Recompute [`Self::text_needs`] over the policies the text questions
-    /// range over: the default policy and the per-model policies. Called
-    /// where the per-model map changes; one recomputation at a time, so the
-    /// bits published last are those of a walk that saw every earlier change.
     fn refresh_text_needs(&self) {
         let _one_at_a_time = self.text_needs_refresh.lock();
+        let needs = match self.engine() {
+            Some(engine) => TextNeeds::of_spec(&engine.spec()),
+            None => self.policies_text_needs(),
+        };
+        self.text_needs.store(needs.0, Ordering::Release);
+    }
+
+    fn policies_text_needs(&self) -> TextNeeds {
         let mut needs = TextNeeds::of(self.default_policy.as_ref());
         for entry in self.model_policies.iter() {
             let policy = entry.value().as_ref();
             needs = needs.join(TextNeeds::of(policy));
         }
-        self.text_needs.store(needs.0, Ordering::Release);
+        needs
     }
 
-    /// Whether any policy routes on backend load (see
-    /// [`LoadBalancingPolicy::needs_backend_loads`]): with load monitoring
-    /// off, the worker monitor still polls a group while this holds.
+    /// With load monitoring off, the worker monitor still polls a group while this holds.
     pub fn needs_backend_loads(&self) -> bool {
+        if !self.classic {
+            return self
+                .document_needs()
+                .is_some_and(|needs| needs.loads || needs.signal_cells);
+        }
         let mut needs = false;
         self.each_policy(|policy| needs |= policy.needs_backend_loads());
         needs
     }
 
-    /// Whether the prefill or the decode policy reads the request text: the
-    /// pair routers' body question.
     pub(crate) fn pair_needs_request_text(&self) -> bool {
         self.get_prefill_policy().needs_request_text()
             || self.get_decode_policy().needs_request_text()
@@ -1064,15 +1386,30 @@ impl PolicyRegistry {
 
     /// Whether `worker`'s stream carries its KV events into its model's
     /// index: what the policy that places requests on it reads
-    /// ([`Self::policy_for_worker`]).
+    /// ([`Self::policy_for_worker`]). Under Grand Central it is what a
+    /// decision of the worker's kind for its model reads
+    /// ([`Engine::needs_for`]), and not the document's whole list: a binding
+    /// that another kind of worker runs under opens no stream to this one.
+    /// The answer is no before an engine stands.
     pub(crate) fn worker_needs_kv_events(&self, worker: &dyn Worker) -> bool {
+        if !self.classic {
+            let phase = match worker.worker_type() {
+                WorkerType::Regular => Phase::Single,
+                WorkerType::Prefill => Phase::Prefill,
+                WorkerType::Decode => Phase::Decode,
+                WorkerType::Encode => Phase::Encode,
+            };
+            return self.engine().is_some_and(|engine| {
+                let reads = engine.spec().engine().needs_for(worker.model_id(), phase);
+                reads.events
+            });
+        }
         self.policy_for_worker(worker).needs_kv_events()
     }
 
     /// Initialize cache-aware policy with workers if applicable
     /// This should be called after workers are registered for a model
     pub fn init_cache_aware_policy(&self, model_id: &str, workers: &[Arc<dyn Worker>]) {
-        // Get the policy for this model
         if let Some(policy) = self.get_policy(model_id) {
             if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
                 debug!(
@@ -1085,10 +1422,8 @@ impl PolicyRegistry {
         }
     }
 
-    /// Remove a worker from cache-aware policy if applicable
-    /// This should be called when a worker is being removed
+    /// Removes `worker_url` from `model_id`'s policy when that policy is cache-aware.
     pub fn remove_worker_from_cache_aware(&self, model_id: &str, worker_url: &str) {
-        // Get the policy for this model
         if let Some(policy) = self.get_policy(model_id) {
             if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
                 cache_aware.remove_worker_by_url(worker_url);
@@ -1101,8 +1436,7 @@ impl PolicyRegistry {
         }
     }
 
-    /// Remove a worker from PD cache-aware policies if applicable
-    /// This should be called when a prefill or decode worker is being removed
+    /// Removes `worker_url` from each prefill, decode and encode policy that is cache-aware.
     pub fn remove_worker_from_pd_cache_aware(&self, worker_url: &str) {
         for (worker_type, policy) in [
             ("prefill", self.prefill_policy.get()),
@@ -1122,16 +1456,11 @@ impl PolicyRegistry {
         }
     }
 
-    /// Remove a batch of workers from every cache-aware policy that may route
-    /// the model. Shared policies are deduplicated by Arc identity.
     pub(crate) fn remove_workers_from_cache_aware(
         &self,
         model_id: &str,
         worker_urls: &HashSet<String>,
     ) {
-        // A model can route through its explicit, default, or PD/EPD policy.
-        // `policies_for_model` deduplicates shared policy instances so each
-        // tree is cleaned at most once.
         for policy in self.policies_for_model(model_id) {
             if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
                 cache_aware.remove_workers_from_model(model_id, worker_urls);
@@ -1144,21 +1473,50 @@ impl PolicyRegistry {
         }
     }
 
-    /// Drop the state every policy keeps on a removed worker (a load-aware
-    /// policy's dispatch tally; see [`LoadBalancingPolicy::remove_worker`]),
-    /// which would otherwise grow without bound under worker churn. Called
-    /// on worker removal alongside the cache-aware cleanup above.
+    /// Drops the state every policy keeps on the removed worker `worker_url`, such as a load-aware
+    /// policy's dispatch tally.
     pub fn remove_worker_from_policies(&self, worker_url: &str) {
         self.each_policy(|policy| policy.remove_worker(worker_url));
     }
 
-    /// Initialize cache-aware policies for PD mode (prefill and decode) - lock-free
+    pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
+        if !self.classic || worker_urls.is_empty() {
+            return;
+        }
+        let mut policies = Vec::new();
+        self.each_policy(|policy| {
+            if as_cache_aware(policy.as_ref()).is_some() {
+                policies.push(Arc::clone(policy));
+            }
+        });
+        for cache_aware in policies.iter().filter_map(|p| as_cache_aware(p.as_ref())) {
+            for url in worker_urls {
+                cache_aware.clear_worker_cache(url);
+            }
+        }
+    }
+
+    /// While a side has no policy, both read as `true`: one can still be set, and the init calls
+    /// test it after their caller has listed the workers.
+    pub(crate) fn pd_lists_read(&self) -> (bool, bool) {
+        let (Some(prefill), Some(decode)) = (self.prefill_policy.get(), self.decode_policy.get())
+        else {
+            return (true, true);
+        };
+        let prefill = prefill.as_ref();
+        (
+            as_cache_aware(prefill).is_some() || as_bucket(prefill).is_some(),
+            as_cache_aware(decode.as_ref()).is_some(),
+        )
+    }
+
+    /// Hands each non-empty worker list to its side's policy, prefill or decode, where that policy
+    /// is cache-aware.
     pub fn init_pd_cache_aware_policies(
         &self,
         prefill_workers: &[Arc<dyn Worker>],
         decode_workers: &[Arc<dyn Worker>],
     ) {
-        // Initialize prefill policy if it's cache-aware (lock-free via OnceLock::get)
         if let Some(prefill_policy) = self.prefill_policy.get() {
             if let Some(cache_aware) = as_cache_aware(prefill_policy.as_ref()) {
                 if !prefill_workers.is_empty() {
@@ -1171,7 +1529,6 @@ impl PolicyRegistry {
             }
         }
 
-        // Initialize decode policy if it's cache-aware (lock-free via OnceLock::get)
         if let Some(decode_policy) = self.decode_policy.get() {
             if let Some(cache_aware) = as_cache_aware(decode_policy.as_ref()) {
                 if !decode_workers.is_empty() {
@@ -1185,9 +1542,9 @@ impl PolicyRegistry {
         }
     }
 
-    /// Initialize bucket policies for PD mode - lock-free
+    /// Hands a non-empty `prefill_workers` to the prefill policy where that policy is a bucket
+    /// policy.
     pub fn init_pd_bucket_policies(&self, prefill_workers: &[Arc<dyn Worker>]) {
-        // Initialize prefill policy if it's bucket (lock-free via OnceLock::get)
         if let Some(prefill_policy) = self.prefill_policy.get() {
             if let Some(bucket) = as_bucket(prefill_policy.as_ref()) {
                 if !prefill_workers.is_empty() {
@@ -1227,17 +1584,21 @@ impl LoadConsumer for PolicyRegistry {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+    use smg_grand_central::document::{AppliedSpec, Pairing, PolicySpec};
     use smg_worker::{
         identity::basic::{Worker, WorkerLoadGuard, WorkerType},
         load::state::LoadSnapshot,
-        test_support::ready_worker,
+        test_support::{ready_worker, worker_with_model_aliases},
     };
     use tokio::sync::watch;
     use tracing_test::traced_test;
 
     use super::*;
     use crate::{
+        config::RoutingMode,
         policies::{
             hash_ring::HashRing, test_support::headers_with_routing_key, BucketConfig,
             BucketPolicy, CacheAwareConfig, CacheAwarePolicy, LeastLoadPolicy, SelectWorkerInfo,
@@ -1245,10 +1606,205 @@ mod tests {
         routers::common::snapshot::test_support::worker_of,
     };
 
-    /// The static needs the host answers before any request exists: a
-    /// cache-aware default policy reads the request text, the load poll and
-    /// a regular worker's KV events, and the pair's text question is the two
-    /// pair policies'.
+    fn every_making_step(registry: &PolicyRegistry) {
+        registry.on_worker_added("labelled", Some("power_of_two"));
+        registry.on_worker_added("plain", None);
+        for side in [Side::Prefill, Side::Decode, Side::Encode] {
+            registry.set_side_policy(side, &PolicyConfig::RoundRobin);
+        }
+        registry.set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::Random));
+        registry.set_dp_rank_policy(Arc::new(crate::policies::MinimumTokensPolicy::new(None)));
+    }
+
+    #[test]
+    fn a_registry_made_for_the_engine_makes_no_classic_policy_object() {
+        let classic = PolicyRegistry::with_override(PolicyConfig::RoundRobin, enabled_override());
+        assert_eq!(classic.classic_made_or_asked(), 2);
+        every_making_step(&classic);
+        assert_eq!(classic.classic_made_or_asked(), 8);
+
+        let engine = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        every_making_step(&engine);
+        assert_eq!(engine.classic_made_or_asked(), 0);
+        assert!(engine.get_policy("labelled").is_none());
+        assert!(engine.get_dp_rank_policy().is_none());
+        assert!(engine.routing_key_override_enabled());
+        assert_eq!(engine.derive_rid_key(Some("session-A")), Some("session-A"));
+        assert_eq!(classic.derive_rid_key(Some("session-A")), Some("session-A"));
+        assert!(Arc::new(classic).worker_completion_sink().is_some());
+        assert!(Arc::new(engine).worker_completion_sink().is_none());
+    }
+
+    #[test]
+    fn the_stand_in_of_a_registry_made_for_the_engine_places_no_request() {
+        let workers = vec![
+            worker_of("http://w1", WorkerType::Regular),
+            worker_of("http://w2", WorkerType::Regular),
+        ];
+        let info = SelectWorkerInfo::default();
+        let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let placed = classic.get_default_policy().select_worker(&workers, &info);
+        assert!(placed.is_some());
+
+        let engine = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        for policy in [
+            engine.get_default_policy(),
+            engine.get_policy_or_default("any-model"),
+            engine.get_prefill_policy(),
+            engine.get_decode_policy(),
+            engine.get_encode_policy(),
+            engine.on_worker_added("any-model", Some("round_robin")),
+        ] {
+            let before = engine.classic_made_or_asked();
+            assert_eq!(policy.select_worker(&workers, &info), None);
+            assert_eq!(engine.select_worker(&policy, &workers, &info), None);
+            assert_eq!(engine.classic_made_or_asked(), before + 2);
+        }
+    }
+
+    #[test]
+    fn the_stand_in_answers_the_text_questions_from_the_registrys_stored_bits() {
+        let engine = PolicyRegistry::for_engine(
+            PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096),
+            RoutingKeyOverrideConfig::default(),
+        );
+        let stand_in = engine.get_default_policy();
+        let sides = [engine.get_prefill_policy(), engine.get_decode_policy()];
+        let answers = |policy: &Arc<dyn LoadBalancingPolicy>| {
+            (
+                policy.needs_request_text(),
+                policy.needs_request_text_with_tokens(),
+            )
+        };
+        assert_eq!(answers(&stand_in), (false, false));
+        assert!(!engine.pair_needs_request_text());
+
+        engine.text_needs.store(TextNeeds::TEXT, Ordering::Release);
+        assert_eq!(answers(&stand_in), (true, false));
+        assert!(engine.any_policy_needs_request_text(None));
+        assert_eq!(sides.each_ref().map(answers), [(false, false); 2]);
+        assert!(!engine.pair_needs_request_text());
+
+        let text = TextNeeds::TEXT;
+        engine.pair_text_needs.store(text, Ordering::Release);
+        assert_eq!(sides.each_ref().map(answers), [(true, false); 2]);
+        assert!(engine.pair_needs_request_text());
+
+        let both = TextNeeds::TEXT | TextNeeds::TEXT_WITH_TOKENS;
+        engine.text_needs.store(both, Ordering::Release);
+        assert_eq!(answers(&engine.get_encode_policy()), (true, true));
+        assert_eq!(engine.classic_made_or_asked(), 0);
+    }
+
+    #[test]
+    fn under_the_engine_loads_and_cache_events_follow_the_document() {
+        let asked = |settings: PolicyConfig, preset: &str| {
+            let registry =
+                PolicyRegistry::for_engine(settings, RoutingKeyOverrideConfig::default());
+            let worker = worker_of("http://w1:8000", WorkerType::Regular);
+            let ask = |registry: &PolicyRegistry| {
+                (
+                    LoadConsumer::needs_loads(registry),
+                    registry.worker_needs_kv_events(worker.as_ref()),
+                )
+            };
+            assert_eq!(ask(&registry), (false, false));
+            let document = PolicySpec::preset(preset).expect("a stock preset");
+            let spec = AppliedSpec::validate(&document).expect("a valid document");
+            registry.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+            assert_eq!(registry.classic_made_or_asked(), 0);
+            ask(&registry)
+        };
+        let cache_aware = PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096);
+        assert_eq!(asked(cache_aware, "round_robin"), (false, false));
+        assert_eq!(asked(PolicyConfig::RoundRobin, "cache_aware"), (true, true));
+    }
+
+    #[test]
+    fn under_the_engine_a_supplied_documents_pairing_is_the_registrys() {
+        let pair_mode = || RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        assert_eq!(
+            RouterConfig::default().pd_pairing_mode,
+            PdPairingMode::Lenient
+        );
+        for (pairing, mode) in [
+            (Pairing::Off, PdPairingMode::Off),
+            (Pairing::Lenient, PdPairingMode::Lenient),
+            (Pairing::Strict, PdPairingMode::Strict),
+        ] {
+            let mut document =
+                PolicySpec::pair_presets("round_robin", "round_robin").expect("paired presets");
+            document.plans.pd_pair.pairing = pairing;
+            let supplied = RouterConfig {
+                mode: pair_mode(),
+                grand_central: true,
+                policy_spec: Some(document.clone()),
+                ..RouterConfig::default()
+            };
+            assert_eq!(supplied.policy_document_in_force(), Ok(document));
+            assert_eq!(PolicyRegistry::of_config(&supplied).pd_pairing_mode(), mode);
+            let off = RouterConfig {
+                grand_central: false,
+                ..supplied
+            };
+            assert_eq!(
+                PolicyRegistry::of_config(&off).pd_pairing_mode(),
+                PdPairingMode::Lenient
+            );
+        }
+        let settings = RouterConfig {
+            mode: pair_mode(),
+            grand_central: true,
+            pd_pairing_mode: PdPairingMode::Strict,
+            ..RouterConfig::default()
+        };
+        assert_eq!(
+            PolicyRegistry::of_config(&settings).pd_pairing_mode(),
+            PdPairingMode::Strict
+        );
+    }
+
+    #[test]
+    fn a_registry_knows_whether_its_gateway_runs_a_supplied_document() {
+        let on = RouterConfig {
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let supplied = RouterConfig {
+            policy_spec: Some(PolicySpec::preset("round_robin").expect("a stock preset")),
+            ..on.clone()
+        };
+        let path = || Some("policy.yaml".to_owned());
+        let read_from_its_path = RouterConfig {
+            policy_spec_path: path(),
+            ..supplied.clone()
+        };
+        let not_loaded = RouterConfig {
+            policy_spec_path: path(),
+            ..on.clone()
+        };
+        assert_eq!(
+            not_loaded.policy_document_in_force(),
+            not_loaded.policy_document(),
+            "the settings' document"
+        );
+        let unread = RouterConfig {
+            grand_central: false,
+            ..supplied.clone()
+        };
+        let knows =
+            |config: &RouterConfig| PolicyRegistry::of_config(config).runs_supplied_document();
+        assert_eq!([&supplied, &read_from_its_path].map(knows), [true, true]);
+        let settings_alone = [&on, &RouterConfig::default(), &unread, &not_loaded].map(knows);
+        assert_eq!(settings_alone, [false; 4]);
+        assert!(!PolicyRegistry::new(PolicyConfig::RoundRobin).runs_supplied_document());
+    }
+
     #[test]
     fn a_cache_aware_default_needs_the_text_the_load_poll_and_the_kv_events() {
         let registry = PolicyRegistry::new(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
@@ -1259,15 +1815,98 @@ mod tests {
         assert!(registry.pair_needs_request_text());
     }
 
-    /// An encode worker's KV-event question is the encode policy's own
-    /// answer, not the default policy's: the encode policy places the
-    /// requests on it.
+    #[test]
+    fn under_the_engine_a_stream_and_a_pairs_text_follow_their_own_decisions() {
+        let cache_aware = || PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
+        let round_robin = || PolicyConfig::RoundRobin;
+        let under = |mode: RoutingMode, main: PolicyConfig, pairs_of: Option<&str>| {
+            let settings = RouterConfig {
+                mode,
+                policy: main,
+                ..RouterConfig::default()
+            };
+            let registry = PolicyRegistry::for_engine(
+                settings.policy.clone(),
+                settings.routing_key_override.clone(),
+            );
+            let mut document = settings.policy_document().expect("the settings' document");
+            if let Some(model) = pairs_of {
+                document.bindings[0].matcher.model = model.to_owned();
+            }
+            let spec = AppliedSpec::validate(&document).expect("a valid document");
+            registry.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+            registry
+        };
+        let pairs = |prefill: PolicyConfig, decode: PolicyConfig| RoutingMode::PrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: Some(prefill),
+            decode_policy: Some(decode),
+        };
+        let asked = |registry: &PolicyRegistry| {
+            let stream =
+                |kind| registry.worker_needs_kv_events(worker_of("grpc://w:9000", kind).as_ref());
+            (
+                [
+                    stream(WorkerType::Prefill),
+                    stream(WorkerType::Decode),
+                    stream(WorkerType::Regular),
+                    stream(WorkerType::Encode),
+                ],
+                registry.pair_needs_request_text(),
+                registry.any_policy_needs_request_text(None),
+            )
+        };
+        let quiet_pairs = under(pairs(round_robin(), round_robin()), cache_aware(), None);
+        let streams = [false, false, true, true];
+        assert_eq!(asked(&quiet_pairs), (streams, false, true));
+        let reading_pairs = under(pairs(cache_aware(), cache_aware()), round_robin(), None);
+        let streams = [true, true, false, false];
+        assert_eq!(asked(&reading_pairs), (streams, true, true));
+        assert_eq!(quiet_pairs.classic_made_or_asked(), 0);
+        let reading_prefill = under(pairs(cache_aware(), round_robin()), round_robin(), None);
+        let streams = [true, false, false, false];
+        assert_eq!(asked(&reading_prefill), (streams, true, true));
+        let reading_decode = under(pairs(round_robin(), cache_aware()), round_robin(), None);
+        let streams = [false, true, false, false];
+        assert_eq!(asked(&reading_decode), (streams, true, true));
+        let quiet = RouterConfig {
+            mode: pairs(round_robin(), round_robin()),
+            policy: cache_aware(),
+            ..RouterConfig::default()
+        };
+        let document = quiet.policy_document().expect("the settings' document");
+        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        reading_decode.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+        assert_eq!(asked(&reading_decode), (streams, true, true));
+
+        let one_models = under(
+            pairs(cache_aware(), cache_aware()),
+            round_robin(),
+            Some("m"),
+        );
+        assert_eq!(asked(&one_models), ([false; 4], true, true));
+        let its_own = worker_with_model_aliases("grpc://m:9000", "m", &[], WorkerType::Prefill);
+        assert!(one_models.worker_needs_kv_events(its_own.as_ref()));
+
+        let three_sides = RoutingMode::EncodePrefillDecode {
+            encode_urls: Vec::new(),
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            encode_policy: Some(cache_aware()),
+            prefill_policy: Some(round_robin()),
+            decode_policy: Some(round_robin()),
+        };
+        let reading_encode = under(three_sides, round_robin(), None);
+        let streams = [false, false, false, true];
+        assert_eq!(asked(&reading_encode), (streams, false, true));
+    }
+
     #[test]
     fn an_encode_workers_kv_event_need_is_the_encode_policys_own() {
         let encode = worker_of("grpc://encode:9000", WorkerType::Encode);
         let regular = worker_of("http://w1:8000", WorkerType::Regular);
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        // The encode router publishes the mode's encode policy at start-up.
         policies.set_encode_policy(cache_aware_policy());
         assert!(
             policies.worker_needs_kv_events(encode.as_ref()),
@@ -1288,15 +1927,16 @@ mod tests {
 
     #[test]
     fn override_eligibility_skips_key_native_policies() {
-        // Policies that already honor X-SMG-Routing-Key are skipped; others (incl.
-        // prefix_hash, which routes by tokens) get the sticky override.
-        assert!(PolicyRegistry::routing_key_override_applies("cache_aware"));
-        assert!(PolicyRegistry::routing_key_override_applies("prefix_hash"));
-        assert!(PolicyRegistry::routing_key_override_applies("least_load"));
-        assert!(!PolicyRegistry::routing_key_override_applies("manual"));
-        assert!(!PolicyRegistry::routing_key_override_applies(
-            "consistent_hashing"
-        ));
+        let honors = |name: &str| {
+            PolicyFactory::create_by_name(name)
+                .expect("a policy's name")
+                .honors_routing_key()
+        };
+        assert!(!honors("cache_aware"));
+        assert!(!honors("prefix_hash"));
+        assert!(!honors("least_load"));
+        assert!(honors("manual"));
+        assert!(honors("consistent_hashing"));
     }
 
     #[test]
@@ -1364,9 +2004,6 @@ mod tests {
         );
     }
 
-    /// `--routing-key-override` means the same thing under every policy:
-    /// the routing-key header outranks the body rid. Key-native policies
-    /// skip the sticky override, so they must apply that precedence themselves.
     #[test]
     fn header_key_outranks_rid_under_key_native_policies() {
         for config in [
@@ -1386,7 +2023,7 @@ mod tests {
             );
             let policy = reg.get_default_policy();
             let name = policy.name();
-            assert!(!PolicyRegistry::routing_key_override_applies(name));
+            assert!(policy.honors_routing_key(), "{name}");
             let workers = vec![
                 worker_of("http://w1", WorkerType::Regular),
                 worker_of("http://w2", WorkerType::Regular),
@@ -1444,7 +2081,6 @@ mod tests {
             worker_of("http://w2", WorkerType::Regular),
         ];
         let info = SelectWorkerInfo::default(); // no key header
-                                                // RoundRobin alternates -> proves the configured policy is used, not sticky.
         let a = reg.select_worker(&policy, &workers, &info).unwrap();
         let b = reg.select_worker(&policy, &workers, &info).unwrap();
         assert_ne!(a, b);
@@ -1479,7 +2115,6 @@ mod tests {
         let reg = PolicyRegistry::new(cache_aware_config());
         assert!(reg.any_policy_needs_request_text(None));
         assert!(!reg.any_policy_needs_request_text(Some(&headers_with_tokens("1,2,3"))));
-        // Malformed and over-cap hints are ignored, exactly like selection.
         assert!(reg.any_policy_needs_request_text(Some(&headers_with_tokens("1,,3"))));
         let over_cap = vec!["7"; 513].join(",");
         assert!(reg.any_policy_needs_request_text(Some(&headers_with_tokens(&over_cap))));
@@ -1507,10 +2142,6 @@ mod tests {
         assert!(!reg.any_policy_needs_request_text(Some(&headers_with_routing_key("session-A"))));
     }
 
-    /// The answer follows the per-model map: a text policy's model lifts the
-    /// requirement while one of its workers stands, its last worker's removal
-    /// drops it, and so does clearing the registry. A model on the text-free
-    /// default policy changes nothing either way.
     #[test]
     fn text_requirement_follows_the_per_model_policies() {
         let reg = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -1531,13 +2162,6 @@ mod tests {
         assert!(!reg.any_policy_needs_request_text(None));
     }
 
-    /// The override's exemption is per policy: a sticky-exempt text policy
-    /// (`consistent_hashing` honours the key itself and reads no text, so the
-    /// stand-in here is a test policy by that name) keeps the requirement
-    /// under a valid key where `cache_aware` loses it, as a per-model policy
-    /// beside the default; the requirement leaves with it. (No hint names
-    /// the stand-in, so it goes into the map directly and the test refreshes
-    /// what registration and removal refresh.)
     #[test]
     fn text_requirement_under_a_key_counts_the_exempt_policies_only() {
         let reg = PolicyRegistry::with_override(cache_aware_config(), enabled_override());
@@ -1577,7 +2201,6 @@ mod tests {
         );
     }
 
-    /// A text policy the routing-key override leaves alone (by name).
     #[derive(Debug)]
     struct TextBesideIdsExempt;
 
@@ -1591,7 +2214,11 @@ mod tests {
         }
 
         fn name(&self) -> &'static str {
-            "consistent_hashing"
+            "text_by_its_own_key"
+        }
+
+        fn honors_routing_key(&self) -> bool {
+            true
         }
 
         fn needs_request_text(&self) -> bool {
@@ -1603,8 +2230,6 @@ mod tests {
         }
     }
 
-    /// A policy that reads the text beside the ids; none of the built-in
-    /// ones does, so the trait's default is what such a policy gets.
     #[derive(Debug)]
     struct TextBesideIds;
 
@@ -1630,10 +2255,6 @@ mod tests {
         }
     }
 
-    /// Beside token ids the text is wanted only by a policy that reads it
-    /// there: `cache_aware` and `bucket` route on the ids and answer no, as
-    /// the default and as a per-model policy, with the same hint rules; a
-    /// policy that says nothing about the ids keeps its text answer.
     #[test]
     fn text_beside_token_ids_is_wanted_only_by_a_policy_that_reads_it_there() {
         let reg = PolicyRegistry::new(cache_aware_config());
@@ -1649,10 +2270,6 @@ mod tests {
                 "{policy}"
             );
         }
-        // A per-model policy that reads text beside the ids makes the
-        // registry ask for it, under the same hint rule. (The policy goes
-        // into the map directly, as no hint names it, so the test refreshes
-        // what `on_worker_added` refreshes after its insert.)
         let reg = PolicyRegistry::new(PolicyConfig::RoundRobin);
         reg.model_policies
             .insert("llama-text".to_string(), Arc::new(TextBesideIds));
@@ -1674,7 +2291,6 @@ mod tests {
             headers: Some(&headers),
             ..Default::default()
         };
-        // Override off -> the key is ignored, RoundRobin alternates.
         let a = reg.select_worker(&policy, &workers, &info).unwrap();
         let b = reg.select_worker(&policy, &workers, &info).unwrap();
         assert_ne!(a, b);
@@ -1708,7 +2324,6 @@ mod tests {
         let legacy_only = headers_with_routing_key("legacy");
         assert_eq!(reg.resolve_routing_key(Some(&legacy_only)), Some("legacy"));
 
-        // An invalid value under the first name falls through to the next.
         let mut over_cap_first = headers_with("x-routing-key", &"k".repeat(129));
         over_cap_first.insert("x-smg-routing-key", "legacy".parse().unwrap());
         assert_eq!(
@@ -1755,13 +2370,11 @@ mod tests {
             reg.sticky_header_key(Some(&headers_with_routing_key("conv_t2_r1"))),
             Some("conv")
         );
-        // A key that is nothing but suffix keys as itself.
         assert_eq!(
             reg.sticky_header_key(Some(&headers_with_routing_key("_t1"))),
             Some("_t1")
         );
 
-        // Override disabled: raw key, no stripping.
         let disabled = PolicyRegistry::new(PolicyConfig::RoundRobin);
         assert_eq!(
             disabled.sticky_header_key(Some(&headers_with_routing_key("conv_t2"))),
@@ -1826,7 +2439,6 @@ mod tests {
         assert!(
             !reg.any_policy_needs_request_text(Some(&headers_with("x-routing-key", "session-A")))
         );
-        // A name outside the configured list lifts nothing.
         assert!(reg.any_policy_needs_request_text(Some(&headers_with("x-other-key", "session-A"))));
     }
 
@@ -1838,8 +2450,6 @@ mod tests {
         }
     }
 
-    /// A round-robin registry whose routing-key override delegates the assignment, its
-    /// default policy and the two regular workers the sticky-selection tests route over.
     fn delegating_registry_with_two_workers() -> (
         PolicyRegistry,
         Arc<dyn LoadBalancingPolicy>,
@@ -1875,13 +2485,11 @@ mod tests {
         assert_eq!(reg.derive_rid_key(Some("no-suffix")), Some("no-suffix"));
         assert_eq!(reg.derive_rid_key(Some("conv_tx1")), Some("conv_tx1"));
         assert_eq!(reg.derive_rid_key(Some("conv_t")), Some("conv_t"));
-        // A rid that is nothing but suffix keys as itself.
         assert_eq!(reg.derive_rid_key(Some("_t1")), Some("_t1"));
         assert_eq!(reg.derive_rid_key(None), None);
         let over_cap = format!("{}_t1", "k".repeat(200));
         assert_eq!(reg.derive_rid_key(Some(&over_cap)), None);
 
-        // Override disabled: rid never yields a key.
         let disabled = PolicyRegistry::new(PolicyConfig::RoundRobin);
         assert_eq!(disabled.derive_rid_key(Some("conv123_t1")), None);
     }
@@ -1919,7 +2527,6 @@ mod tests {
 
         assert_eq!(reg.routing_key_sticky.as_ref().unwrap().entry_count(), 1);
 
-        // No header: request-ID lineage still gets its own stable pin.
         let rid_info = SelectWorkerInfo {
             rid_key: reg.derive_rid_key(Some("conv42_t1")),
             ..Default::default()
@@ -2030,8 +2637,6 @@ mod tests {
             )
             .unwrap();
 
-        // First keyed request delegates to the policy: the tree match must
-        // send it to the seeded worker, not a random pick.
         let key = reg.derive_rid_key(Some("conv42_t1")).unwrap();
         let keyed_turn1 = SelectWorkerInfo {
             request_text: Some(turn1_text),
@@ -2043,9 +2648,8 @@ mod tests {
             Some(seeded)
         );
 
-        // The follow-up shares no routable text; only the pin can send it
-        // back. The policy alone would pick the other worker (its tie-break
-        // counts prior selections), so equality proves the pin decided.
+        // The policy alone would pick the other worker (its tie-break counts prior selections), so
+        // equality proves the pin decided.
         let keyed_turn2 = SelectWorkerInfo {
             request_text: Some("unrelated follow-up tail"),
             rid_key: reg.derive_rid_key(Some("conv42_t2")),
@@ -2072,12 +2676,10 @@ mod tests {
         assert!(logs_contain("occupied_hit"));
     }
 
-    /// The sticky decision line and the two removal lines name a worker
-    /// registered with a password and a query token by its masked address.
     #[test]
-    #[traced_test]
     fn the_debug_lines_name_a_worker_masked() {
-        // What tells each line among the test's lines.
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         const LINES: [(&str, &str); 3] = [
             ("the sticky decision", "Sticky routing decision"),
             (
@@ -2113,7 +2715,7 @@ mod tests {
         registry.set_prefill_policy(cache_aware_policy());
         registry.remove_worker_from_pd_cache_aware(&address("w4"));
 
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let written = |told_by: &str| -> Vec<&str> {
                 lines
                     .iter()
@@ -2148,13 +2750,6 @@ mod tests {
         });
     }
 
-    /// An overloaded pin must respill through the existing reassignment path.
-    ///
-    /// Every router hands `select_worker` a slice already filtered by
-    /// `is_available()`, so a vetoed worker is simply absent from the
-    /// candidates — the pin resolves to nothing and takes the same
-    /// `occupied_miss` respill a stale pin takes. The test mirrors that call
-    /// shape rather than passing a raw pool no router builds.
     #[test]
     #[traced_test]
     fn overloaded_sticky_pin_respills_through_the_stale_path() {
@@ -2193,8 +2788,6 @@ mod tests {
         );
         assert!(logs_contain("occupied_miss"));
 
-        // Recovery re-admits the worker as a candidate; the pin now follows the
-        // respill target, so only eligibility is asserted here.
         fleet
             .iter()
             .find(|w| w.url() == pinned_url)
@@ -2204,7 +2797,6 @@ mod tests {
         assert!(reg.select_worker(&policy, &workers, &info).is_some());
     }
 
-    /// Every worker vetoed leaves the sticky selector with nothing to pin.
     #[test]
     #[traced_test]
     fn all_overloaded_leaves_sticky_selection_empty() {
@@ -2232,9 +2824,8 @@ mod tests {
         let pinned = reg.select_worker(&policy, &workers, &info).unwrap();
         assert_eq!(reg.select_worker(&policy, &workers, &info), Some(pinned));
 
-        // At the cap (2 of this key in flight on its pin) the key reassigns
-        // to the idle worker and the pin follows it, even after the original
-        // drains.
+        // At the cap (2 of this key in flight on its pin) the key reassigns to the idle worker and
+        // the pin follows it.
         let guards = [
             WorkerLoadGuard::with_key(workers[pinned].clone(), Some("convA")),
             WorkerLoadGuard::with_key(workers[pinned].clone(), Some("convA")),
@@ -2254,9 +2845,6 @@ mod tests {
         };
 
         let pinned = reg.select_worker(&policy, &workers, &info).unwrap();
-        // Saturate BOTH workers with this key: the reassignment cannot
-        // strictly improve (every pick is at the key cap), so the request
-        // dispatches wherever the policy says but the pin must survive.
         let mut guards = Vec::new();
         for w in &workers {
             guards.push(WorkerLoadGuard::with_key(w.clone(), Some("convB")));
@@ -2301,8 +2889,9 @@ mod tests {
     }
 
     #[test]
-    #[traced_test]
     fn busy_worker_does_not_respill_idle_key() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let (reg, policy, workers) = delegating_registry_with_two_workers();
         let info = SelectWorkerInfo {
             rid_key: Some("convD"),
@@ -2310,8 +2899,6 @@ mod tests {
         };
 
         let pinned = reg.select_worker(&policy, &workers, &info).unwrap();
-        // Unrelated traffic on the pin, total load far past the cap: the
-        // returning key has nothing in flight and must keep its pin.
         let _unrelated = [
             WorkerLoadGuard::with_key(workers[pinned].clone(), Some("convZ")),
             WorkerLoadGuard::with_key(workers[pinned].clone(), Some("convZ")),
@@ -2319,8 +2906,8 @@ mod tests {
             WorkerLoadGuard::with_key(workers[pinned].clone(), None),
         ];
         assert_eq!(reg.select_worker(&policy, &workers, &info), Some(pinned));
-        assert!(logs_contain("occupied_hit"));
-        assert!(!logs_contain("cap_respill"));
+        assert!(logs.contain("occupied_hit"));
+        assert!(!logs.contain("cap_respill"));
     }
 
     #[test]
@@ -2371,19 +2958,15 @@ mod tests {
     fn test_policy_registry_basic() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
 
-        // First worker of a model sets the policy
         let policy1 = registry.on_worker_added("llama-3", Some("cache_aware"));
         assert_eq!(policy1.name(), "cache_aware");
 
-        // Second worker of same model uses existing policy
         let policy2 = registry.on_worker_added("llama-3", Some("round_robin"));
         assert_eq!(policy2.name(), "cache_aware"); // Ignores hint, uses existing
 
-        // Different model can have different policy
         let policy3 = registry.on_worker_added("gpt-4", Some("random"));
         assert_eq!(policy3.name(), "random");
 
-        // Check mappings
         let mappings = registry.get_all_mappings();
         assert_eq!(mappings.get("llama-3").unwrap(), "cache_aware");
         assert_eq!(mappings.get("gpt-4").unwrap(), "random");
@@ -2393,24 +2976,17 @@ mod tests {
     fn test_policy_registry_cleanup() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
 
-        // A model's policy outlives any number of adds: a registration or a
-        // replacement of a worker adds again.
         registry.on_worker_added("llama-3", Some("cache_aware"));
         registry.on_worker_added("llama-3", None);
         registry.on_worker_added("llama-3", None);
         assert!(registry.get_policy("llama-3").is_some());
 
-        // It goes once no worker serves the model, and the next first
-        // worker's hint builds the next one.
         registry.on_model_unserved("llama-3");
         assert!(registry.get_policy("llama-3").is_none());
         let policy = registry.on_worker_added("llama-3", Some("round_robin"));
         assert_eq!(policy.name(), "round_robin");
     }
 
-    /// A policy shared between slots is visited once: a model with no hint
-    /// takes the registry's default, so one worker's removal reaches that
-    /// policy once, however many models stand on it, not once per model.
     #[test]
     fn a_policy_shared_between_slots_is_visited_once() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -2429,9 +3005,6 @@ mod tests {
         assert_eq!(visits.iter().filter(|p| **p == default).count(), 1);
     }
 
-    /// What the load monitor is told through `LoadConsumer`: loads are wanted
-    /// when a policy reads them, and when a DP-rank policy is set though no
-    /// policy reads them.
     #[test]
     fn loads_are_wanted_for_a_policy_that_reads_them_or_a_dp_rank_policy() {
         let plain = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -2448,18 +3021,11 @@ mod tests {
 
     #[test]
     fn test_passthrough_is_not_load_aware() {
-        // Passthrough must not be polled by the WorkerMonitor: with it as the
-        // default policy (and a passthrough model policy too), the load-aware
-        // set stays empty.
         let registry = PolicyRegistry::new(PolicyConfig::Passthrough);
         registry.on_worker_added("m", Some("passthrough"));
         assert!(!registry.needs_backend_loads());
     }
 
-    /// The load feed reaches every policy that scores on it, not only the
-    /// cache-aware ones: a power-of-two default routes on the snapshot the
-    /// registry handed it, and a model policy created afterwards takes the
-    /// feed from the registry.
     #[test]
     fn the_load_feed_reaches_every_policy_that_scores_on_it() {
         fn report(queued_tokens: i32) -> WorkerLoadResponse {
@@ -2527,12 +3093,9 @@ mod tests {
             }
         }
 
-        // Even without pressure tuning, misses, spills, and equal-affinity
-        // ties use LeastLoad's expected-wait snapshots.
         let plain = PolicyRegistry::new(cache_aware(0.0, 1.0, 1.0));
         assert!(plain.needs_backend_loads());
 
-        // Pressure knobs do not change that load-aware membership.
         for pressured in [
             cache_aware(1.0, 1.0, 1.0),
             cache_aware(0.0, 0.5, 1.0),
@@ -2547,11 +3110,9 @@ mod tests {
     fn test_default_policy() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
 
-        // No hint, no template - uses default
         let policy = registry.on_worker_added("unknown-model", None);
         assert_eq!(policy.name(), "round_robin");
 
-        // Get default directly
         let default = registry.get_default_policy();
         assert_eq!(default.name(), "round_robin");
     }
@@ -2578,7 +3139,6 @@ mod tests {
             balance_uncached_credit: false,
         });
 
-        // Hinted policy is a fresh per-model instance, not the shared default.
         let policy = registry.on_worker_added("llama-3", Some("cache_aware"));
         assert!(!Arc::ptr_eq(&policy, &registry.get_default_policy()));
 
@@ -2592,7 +3152,6 @@ mod tests {
         assert_eq!(config.balance_token_usage_threshold, 0.5);
         assert_eq!(config.overload_token_usage_threshold, 0.8);
 
-        // Aliases accepted by create_by_name inherit too.
         let alias = registry.on_worker_added("llama-4", Some("CacheAware"));
         let alias_config = as_cache_aware(alias.as_ref()).unwrap().config_for_test();
         assert_eq!(alias_config.max_tree_size, 4096);
@@ -2612,10 +3171,6 @@ mod tests {
         assert_eq!(least_load.params_for_test(), (0.4, 2048, 555.0));
     }
 
-    /// An integration setter racing policy publication must never be
-    /// missed: publication injects and inserts under the integration
-    /// guards, so the setter either wrote first (its value is injected)
-    /// or its propagation scan runs after the insert.
     #[test]
     fn hinted_policy_publication_races_integration_setter() {
         use std::sync::Barrier;
@@ -2660,10 +3215,20 @@ mod tests {
         }
     }
 
-    /// The PD/EPD policies are set after the app context wired the shared state
-    /// into the registry (the KV event monitor, the load feed, and the mesh
-    /// tree bridge that `MeshAdapters::start` attaches), so the policy setters
-    /// hand all of it over themselves.
+    #[test]
+    fn the_registry_builds_a_pairs_sides_from_their_settings() {
+        use crate::policies::RoundRobinPolicy;
+
+        let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        classic.set_side_policy(Side::Prefill, &PolicyConfig::RoundRobin);
+        classic.set_side_policy(Side::Decode, &PolicyConfig::Random);
+        assert!(classic
+            .get_prefill_policy()
+            .as_any()
+            .is::<RoundRobinPolicy>());
+        assert_eq!(classic.get_decode_policy().name(), "random");
+    }
+
     #[tokio::test]
     async fn pd_role_policies_receive_the_shared_state_set_before_them() {
         use std::collections::BTreeMap;
@@ -2761,15 +3326,12 @@ mod tests {
         registry.remove_worker_from_pd_cache_aware("http://decode-1:8000");
     }
 
-    /// The worker URLs a cache-aware policy's string tree routes to for `model`.
     fn tree_of(policy: &Arc<dyn LoadBalancingPolicy>, model: &str) -> Vec<String> {
         as_cache_aware(policy.as_ref())
             .expect("a cache-aware policy")
             .tree_tenants_for_test(model)
     }
 
-    /// A registry whose policy for `llama-3` is cache-aware, and two of that
-    /// model's workers, routed by `init_cache_aware_policy`.
     fn cache_aware_model() -> (
         PolicyRegistry,
         Arc<dyn LoadBalancingPolicy>,
@@ -2814,6 +3376,95 @@ mod tests {
     }
 
     #[test]
+    fn clear_cache_for_workers_prunes_flushed_workers_across_models_and_pd() {
+        let registry = PolicyRegistry::new(cache_aware_config());
+        let default_policy = registry.get_default_policy();
+        let model_policy = registry.on_worker_added("model-b", Some("cache_aware"));
+        let prefill_policy = cache_aware_policy();
+        let decode_policy = cache_aware_policy();
+        let encode_policy = cache_aware_policy();
+        registry.set_prefill_policy(Arc::clone(&prefill_policy));
+        registry.set_decode_policy(Arc::clone(&decode_policy));
+        registry.set_encode_policy(Arc::clone(&encode_policy));
+
+        let workers = vec![
+            worker_of("http://w1:8000", WorkerType::Regular),
+            worker_of("http://w2:8000", WorkerType::Regular),
+        ];
+        for policy in [
+            &default_policy,
+            &model_policy,
+            &prefill_policy,
+            &decode_policy,
+            &encode_policy,
+        ] {
+            as_cache_aware(policy.as_ref())
+                .unwrap()
+                .init_workers(&workers);
+        }
+
+        registry.clear_cache_for_workers(&["http://w1:8000".to_string()]);
+
+        let model_id = workers[0].model_id();
+        for policy in [
+            &default_policy,
+            &model_policy,
+            &prefill_policy,
+            &decode_policy,
+            &encode_policy,
+        ] {
+            assert_eq!(tree_of(policy, model_id), ["http://w2:8000"]);
+        }
+
+        let engine = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        engine.clear_cache_for_workers(&["http://w1:8000".to_string()]);
+        assert_eq!(engine.classic_made_or_asked(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_left_is_taken_out_of_the_lent_trees() {
+        let config = RouterConfig {
+            policy: cache_aware_config(),
+            ..RouterConfig::default()
+        };
+        let document = config.policy_document().expect("the settings' document");
+        let registry =
+            PolicyRegistry::for_engine(config.policy.clone(), RoutingKeyOverrideConfig::default());
+        let workers = WorkerRegistry::new();
+        for url in ["http://w1:8000", "http://w2:8000"] {
+            workers.register(ready_worker(url, "llama-3"));
+        }
+        assert!(registry.lent_trees().is_none());
+        let trees = registry.lend_trees(&document, 8, &workers);
+        assert!(Arc::ptr_eq(
+            &trees,
+            &registry.lend_trees(&document, 8, &workers)
+        ));
+        let tokens: Vec<u32> = (0..64).collect();
+        let tree = trees.token_tree("llama-3");
+        assert_eq!(tree.page_size(), 8, "the block size the start handed");
+        tree.insert_tokens(&tokens, "http://w1:8000");
+        tree.insert_tokens(&tokens, "http://w2:8000");
+
+        workers
+            .remove_by_url("http://w1:8000")
+            .expect("the removal");
+        let bound = Instant::now() + Duration::from_secs(60);
+        while tree.get_tenant_token_counts().len() > 1 {
+            assert!(Instant::now() < bound, "the trees' task never purged");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let kept: Vec<String> = tree.get_tenant_token_counts().into_keys().collect();
+        assert_eq!(kept, ["http://w2:8000"]);
+        let left = HashSet::from(["http://w1:8000".to_owned()]);
+        registry.remove_workers_from_cache_aware("llama-3", &left);
+        assert_eq!(registry.classic_made_or_asked(), 0);
+    }
+
+    #[test]
     fn init_pd_cache_aware_policies_fills_both_role_trees() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         registry.set_prefill_policy(cache_aware_policy());
@@ -2831,7 +3482,6 @@ mod tests {
         );
     }
 
-    /// A policy that remembers completions and reconciliation ticks.
     #[derive(Debug, Default)]
     struct CompletionRecorder {
         completed: std::sync::Mutex<Vec<String>>,
@@ -2901,7 +3551,6 @@ mod tests {
 
         drop(WorkerLoadGuard::with_key(Arc::clone(&prefill), None));
         drop(WorkerLoadGuard::with_key(Arc::clone(&decode), None));
-        // The regular worker's model policy (random) accepts the completion silently.
         drop(WorkerLoadGuard::with_key(Arc::clone(&regular), None));
 
         assert_eq!(
@@ -2913,10 +3562,145 @@ mod tests {
             ["grpc://decode:9000"]
         );
 
-        // A worker that outlives its registry reports to nobody.
         drop(registry);
         drop(WorkerLoadGuard::with_key(Arc::clone(&prefill), None));
         assert_eq!(prefill_policy.completed.lock().unwrap().len(), 1);
+    }
+
+    /// A [`CompletionRecorder`] that says it hears no request's end.
+    #[derive(Debug, Default)]
+    struct SaysNo(CompletionRecorder);
+
+    impl LoadBalancingPolicy for SaysNo {
+        fn select_worker(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            info: &SelectWorkerInfo,
+        ) -> Option<usize> {
+            self.0.select_worker(workers, info)
+        }
+
+        fn on_request_complete(&self, worker_url: &str) {
+            self.0.on_request_complete(worker_url);
+        }
+
+        fn hears_request_complete(&self) -> bool {
+            false
+        }
+
+        fn name(&self) -> &'static str {
+            "says_no"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn completion_sink_reports_to_no_policy_until_one_that_hears_enters() {
+        use smg_worker::identity::basic::WorkerLoadGuard;
+
+        use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+        let registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+        let prefill_policy = Arc::new(SaysNo::default());
+        registry.set_prefill_policy(Arc::clone(&prefill_policy) as Arc<dyn LoadBalancingPolicy>);
+        let sink = registry.completion_sink();
+        let worker_of = |url: &str, worker_type| -> Arc<dyn Worker> {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(worker_type)
+                    .build(),
+            );
+            worker.set_completion_sink(Some(Arc::clone(&sink)));
+            worker
+        };
+        let prefill = worker_of("grpc://prefill:9000", WorkerType::Prefill);
+        let decode = worker_of("grpc://decode:9000", WorkerType::Decode);
+
+        drop(WorkerLoadGuard::with_key(Arc::clone(&prefill), None));
+        assert!(
+            prefill_policy.0.completed.lock().unwrap().is_empty(),
+            "no policy of the registry hears"
+        );
+
+        let decode_policy = Arc::new(CompletionRecorder::default());
+        registry.set_decode_policy(Arc::clone(&decode_policy) as Arc<dyn LoadBalancingPolicy>);
+        drop(WorkerLoadGuard::with_key(Arc::clone(&decode), None));
+        drop(WorkerLoadGuard::with_key(Arc::clone(&prefill), None));
+        assert_eq!(
+            decode_policy.completed.lock().unwrap().as_slice(),
+            ["grpc://decode:9000"]
+        );
+        assert_eq!(
+            prefill_policy.0.completed.lock().unwrap().as_slice(),
+            ["grpc://prefill:9000"]
+        );
+    }
+
+    /// Of the stock policies cache_aware alone hears a request's end, and
+    /// only while it books dispatches (`selection_accounting_ttl_ms` above
+    /// 0). A policy that hears is noted on every road it enters the registry
+    /// by: as the default, for a model's hint and on each side.
+    #[test]
+    fn a_policy_that_hears_is_noted_on_every_road_it_enters_by() {
+        let heard = |registry: &PolicyRegistry| registry.completion_heard.load(Ordering::Acquire);
+        let quiet = || PolicyRegistry::new(PolicyConfig::Random);
+
+        for name in [
+            "random",
+            "round_robin",
+            "passthrough",
+            "power_of_two",
+            "least_load",
+            "bucket",
+            "manual",
+            "consistent_hashing",
+            "prefix_hash",
+            "cache_aware",
+        ] {
+            let registry = quiet();
+            let policy = registry.on_worker_added("model", Some(name));
+            assert_eq!(policy.name(), name);
+            assert!(!heard(&registry), "{name}");
+        }
+
+        // A cache_aware that books nothing, the default, is the tenth that
+        // does not hear.
+        assert!(!heard(&PolicyRegistry::new(cache_aware_config())));
+
+        let booking = || {
+            let mut config = cache_aware_config();
+            if let PolicyConfig::CacheAware {
+                selection_accounting_ttl_ms,
+                ..
+            } = &mut config
+            {
+                *selection_accounting_ttl_ms = 500;
+            }
+            PolicyRegistry::new(config)
+        };
+        assert!(heard(&booking()));
+
+        // The default policy set the word already: it is cleared to show the hint's road alone.
+        let by_hint = booking();
+        by_hint.completion_heard.store(false, Ordering::Release);
+        assert_eq!(
+            by_hint.on_worker_added("model", Some("cache_aware")).name(),
+            "cache_aware"
+        );
+        assert!(heard(&by_hint));
+
+        for set in [
+            PolicyRegistry::set_prefill_policy,
+            PolicyRegistry::set_decode_policy,
+            PolicyRegistry::set_encode_policy,
+        ] {
+            let registry = quiet();
+            set(&registry, Arc::new(CompletionRecorder::default()));
+            assert!(heard(&registry));
+        }
     }
 
     #[test]
@@ -2934,15 +3718,12 @@ mod tests {
                 .build(),
         );
 
-        // The count handed over is the router's live one: two guards held,
-        // then none.
         let held = [
             WorkerLoadGuard::with_key(Arc::clone(&decode), None),
             WorkerLoadGuard::with_key(Arc::clone(&decode), None),
         ];
         registry.reconcile_in_flight(decode.as_ref());
         drop(held);
-        // The second time as the worker's monitor asks it: through the trait.
         let consumer: &dyn LoadConsumer = registry.as_ref();
         consumer.reconcile_in_flight(decode.as_ref());
         assert_eq!(
@@ -2954,8 +3735,6 @@ mod tests {
         );
     }
 
-    /// A policy that remembers which workers it was told to forget and
-    /// consumes no load reports.
     #[derive(Debug, Default)]
     struct RemovalRecorder {
         removed: std::sync::Mutex<Vec<String>>,
@@ -2983,9 +3762,6 @@ mod tests {
         }
     }
 
-    /// A worker's removal reaches every policy instance once: the ones that
-    /// consume load reports and the ones that do not, a shared instance once
-    /// however many roles it serves.
     #[test]
     fn worker_removal_reaches_every_policy_once() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -3010,12 +3786,10 @@ mod tests {
         );
     }
 
-    /// The PD bucket init reaches a bucket prefill policy by its type: the
-    /// partition exists after it, so the largest size is placed in the last
-    /// range and not by the no-partition fallback.
-    #[traced_test]
     #[test]
     fn init_pd_bucket_policies_reaches_the_bucket_policy() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         registry.set_prefill_policy(Arc::new(BucketPolicy::with_config(BucketConfig {
             balance_abs_threshold: usize::MAX,
@@ -3030,9 +3804,7 @@ mod tests {
 
         registry.init_pd_bucket_policies(&prefill);
 
-        assert!(logs_contain(
-            "Initializing prefill bucket policy with 3 workers"
-        ));
+        assert!(logs.contain("Initializing prefill bucket policy with 3 workers"));
         let text = "a".repeat(10_000);
         let info = SelectWorkerInfo {
             request_text: Some(&text),
@@ -3047,12 +3819,70 @@ mod tests {
             "http://prefill-3:8000",
             "the largest size falls in the last range of the even split"
         );
-        assert!(!logs_contain("No bucket found for model"));
+        assert!(!logs.contain("No bucket found for model"));
     }
 
-    /// A prefill worker's removal reaches the bucket policy, which keeps the
-    /// prefill workers' size partition without consuming load reports: every
-    /// request size still selects one of the workers left.
+    #[test]
+    fn pd_lists_read_names_the_sides_the_init_calls_hand_their_workers() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        const KINDS: [&str; 10] = [
+            "random",
+            "round_robin",
+            "passthrough",
+            "power_of_two",
+            "least_load",
+            "cache_aware",
+            "bucket",
+            "manual",
+            "consistent_hashing",
+            "prefix_hash",
+        ];
+        for (at, kind) in KINDS.into_iter().enumerate() {
+            let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            for set in [
+                PolicyRegistry::set_prefill_policy,
+                PolicyRegistry::set_decode_policy,
+            ] {
+                let policy = PolicyFactory::create_by_name(kind)
+                    .unwrap_or_else(|| panic!("the factory builds no {kind} policy"));
+                set(&registry, policy);
+            }
+            // A list length of the kind's own tells its debug lines from the
+            // lines of the kinds before it.
+            let count = at + 2;
+            let side = |role: &str, worker_type: WorkerType| -> Vec<Arc<dyn Worker>> {
+                (0..count)
+                    .map(|i| worker_of(&format!("http://{role}-{i}:8000"), worker_type))
+                    .collect()
+            };
+            let prefill = side("prefill", WorkerType::Prefill);
+            let decode = side("decode", WorkerType::Decode);
+
+            registry.init_pd_cache_aware_policies(&prefill, &decode);
+            registry.init_pd_bucket_policies(&prefill);
+
+            let read = registry.pd_lists_read();
+            logs.assert(|lines: &[&str]| {
+                let handed = |role: &str| {
+                    let start = format!("Initializing {role} ");
+                    let end = format!("policy with {count} workers");
+                    lines
+                        .iter()
+                        .any(|line| line.contains(&start) && line.contains(&end))
+                };
+                let handed = (handed("prefill"), handed("decode"));
+                if handed == read {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{kind}: the init calls hand the sides {handed:?} and pd_lists_read says {read:?}"
+                    ))
+                }
+            });
+        }
+    }
+
     #[test]
     fn removing_a_prefill_worker_reaches_the_bucket_policy() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -3089,14 +3919,6 @@ mod tests {
         }
     }
 
-    /// The keyed decisions of a replay under the delegating override: eight
-    /// regular workers behind a round-robin registry, sixteen session keys
-    /// picked over three rounds, two workers vetoed for the second round and
-    /// back for the third (a pin whose worker is vetoed respills and
-    /// follows the respill). The sequence was recorded from the override
-    /// that built its eligible list before reading the pin and copied the
-    /// key per lookup; the override that reads the pin borrowed and lists
-    /// only to assign must pick the same.
     #[test]
     fn the_replayed_keyed_requests_pick_the_recorded_sequence() {
         const RECORDED: [usize; 48] = [
@@ -3134,27 +3956,172 @@ mod tests {
         );
     }
 
-    /// The policy controller's strip hands the key this registry's own
-    /// strip hands: a suffix's counter has any number of digits on both.
+    fn preset_engine_on(reg: &PolicyRegistry, preset: &str) {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let document = PolicySpec::preset(preset).expect("a stock preset");
+        engine_on(
+            reg,
+            AppliedSpec::validate(&document).expect("a valid document"),
+        );
+    }
+
     #[test]
-    fn the_controllers_strip_hands_the_registrys_key() {
-        let padded = "9".repeat(21);
-        for key in [
-            "conv_t2",
-            "conv_t2_r1",
-            "conv_r3",
-            "conv_t2_t3",
-            "_t1",
-            "conv_t",
-            "conv",
-            &format!("conv_t{padded}"),
-            &format!("conv_t2_r{padded}"),
+    fn an_engines_document_answers_the_text_questions() {
+        type Made = fn(PolicyConfig, RoutingKeyOverrideConfig) -> PolicyRegistry;
+        let kinds: [(Made, bool); 2] = [
+            (PolicyRegistry::for_engine, false),
+            (PolicyRegistry::with_override, true),
+        ];
+        let keyed = headers_with_routing_key("session-A");
+        let hinted = headers_with_tokens("1,2,3");
+        for (preset, reads) in [
+            ("round_robin", false),
+            ("consistent_hashing", false),
+            ("cache_aware", true),
+            ("prefix_hash", true),
+            ("bucket", true),
         ] {
-            assert_eq!(
-                smg_policy_controller::routing_key::strip_lineage(key),
-                PolicyRegistry::strip_header_key(key),
-                "{key}"
+            for (made, classic) in kinds {
+                let settings = if reads {
+                    PolicyConfig::RoundRobin
+                } else {
+                    cache_aware_config()
+                };
+                let reg = made(settings, enabled_override());
+                let before = classic && !reads;
+                assert_eq!(reg.any_policy_needs_request_text(None), before, "{preset}");
+                preset_engine_on(&reg, preset);
+                let answers = |reg: &PolicyRegistry| {
+                    [
+                        reg.any_policy_needs_request_text(None),
+                        reg.any_policy_needs_request_text(Some(&keyed)),
+                        reg.any_policy_needs_request_text(Some(&hinted)),
+                        reg.any_policy_needs_request_text_with_tokens(None),
+                        reg.any_policy_needs_request_text_with_tokens(Some(&keyed)),
+                    ]
+                };
+                let documents = [reads, reads, false, false, false];
+                assert_eq!(answers(&reg), documents, "{preset}");
+                let _ = reg.on_worker_added("m", Some("cache_aware"));
+                assert_eq!(answers(&reg), documents, "{preset}: a worker added");
+                reg.on_model_unserved("m");
+                assert_eq!(answers(&reg), documents, "{preset}: its model unserved");
+                let pairs = if classic { !reads } else { reads };
+                assert_eq!(reg.pair_needs_request_text(), pairs, "{preset}");
+                if !classic {
+                    assert_eq!(reg.classic_made_or_asked(), 0, "{preset}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_document_keyed_by_the_request_id_asks_for_the_body() {
+        use smg_grand_central::document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let stock = PolicySpec::preset("consistent_hashing").expect("a stock preset");
+        let mut by_id = stock.clone();
+        let mut source = KeySourceSpec::default();
+        source.rid = true;
+        by_id.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
+        let reads_text = PolicySpec::preset("cache_aware").expect("a stock preset");
+        let keyed = headers_with_routing_key("session-A");
+        let hinted = headers_with_tokens("1,2,3");
+        let asked = [None, Some(&keyed), Some(&hinted)];
+        for (name, document, id, text) in [
+            ("headers", stock, false, false),
+            ("the id", by_id, true, false),
+            ("the text", reads_text, false, true),
+        ] {
+            let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+            let spec = AppliedSpec::validate(&document).expect("a valid document");
+            engine_on(&reg, spec);
+            let body = asked.map(|headers| reg.any_policy_needs_request_body(headers));
+            assert_eq!(body, [id || text, id || text, false], "{name}");
+            let texts = asked.map(|headers| reg.any_policy_needs_request_text(headers));
+            assert_eq!(texts, [text, text, false], "{name}");
+            assert!(
+                !reg.any_policy_needs_request_text_with_tokens(None),
+                "{name}"
             );
+            let main = reg.get_policy_or_default("m");
+            assert_eq!(main.needs_request_text(), text, "{name}");
+            assert_eq!(reg.pair_needs_request_text(), text, "{name}");
+            assert_eq!(reg.classic_made_or_asked(), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_settings_name_each_side_of_a_pair() {
+        let sides = [Side::Prefill, Side::Decode, Side::Encode];
+        let names = |reg: &PolicyRegistry| sides.map(|side| reg.side_policy_name(side));
+        let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let engine = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        for reg in [&classic, &engine] {
+            assert_eq!(
+                names(reg),
+                ["round_robin", "round_robin", "consistent_hashing"]
+            );
+            reg.set_side_policy(Side::Prefill, &PolicyConfig::Random);
+            reg.set_side_policy(Side::Decode, &PolicyConfig::ConsistentHashing);
+            reg.set_side_policy(Side::Encode, &PolicyConfig::Passthrough);
+            let set = ["random", "consistent_hashing", "passthrough"];
+            assert_eq!(names(reg), set);
+            for side in sides {
+                reg.set_side_policy(side, &PolicyConfig::RoundRobin);
+            }
+            assert_eq!(names(reg), set, "the first name set stands");
+        }
+        let objects = [
+            classic.get_prefill_policy().name(),
+            classic.get_decode_policy().name(),
+            classic.get_encode_policy().name(),
+        ];
+        assert_eq!(names(&classic), objects);
+        assert_eq!(engine.classic_made_or_asked(), 0);
+    }
+
+    #[test]
+    fn the_settings_name_each_policy_as_it_names_itself() {
+        for name in [
+            "random",
+            "round_robin",
+            "passthrough",
+            "cache_aware",
+            "power_of_two",
+            "least_load",
+            "bucket",
+            "manual",
+            "consistent_hashing",
+            "prefix_hash",
+        ] {
+            let mut settings = serde_json::json!({
+                "type": name,
+                "balance_abs_threshold": 32,
+                "balance_rel_threshold": 1.1,
+            });
+            match name {
+                "cache_aware" => {
+                    settings["cache_threshold"] = 0.5.into();
+                    settings["eviction_interval_secs"] = 0.into();
+                    settings["max_tree_size"] = 4096.into();
+                }
+                "bucket" => settings["bucket_adjust_interval_secs"] = 5.into(),
+                _ => settings = serde_json::json!({ "type": name }),
+            }
+            let settings: PolicyConfig =
+                serde_json::from_value(settings).expect("the policy's settings");
+            let reg = PolicyRegistry::new(settings);
+            assert_eq!(reg.policy_name(), name);
+            assert_eq!(reg.policy_name(), reg.get_default_policy().name());
         }
     }
 }

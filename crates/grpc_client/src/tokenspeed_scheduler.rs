@@ -1,16 +1,6 @@
-//! gRPC client for the TokenSpeed scheduler service.
-//!
-//! Wire types are TokenSpeed-native end-to-end (`tokenspeed_proto::*`).
-//! Sampling-params builders are private `Self::build_*` methods that emit
-//! `tokenspeed_proto::SamplingParams` directly. Unary RPC responses
-//! (`get_model_info`, `get_server_info`, `get_loads`) also surface as
-//! native types — the router consumes them through dedicated
-//! `ModelInfo::TokenSpeed` / `ServerInfo::TokenSpeed` enum arms.
-
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
-    sampling_params::SamplingParams as GenerateSamplingParams,
+    messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
 use tonic::Request;
 use tracing::{debug, warn};
@@ -39,8 +29,7 @@ pub mod tokenspeed_proto {
     tonic::include_proto!("tokenspeed.grpc.scheduler");
 }
 
-/// Streaming `generate()` response that auto-aborts on drop. Concrete
-/// alias for the generic `crate::AbortOnDropStream`.
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<tokenspeed_proto::GenerateResponse>, TokenSpeedSchedulerClient>;
 
@@ -104,8 +93,6 @@ impl TokenSpeedSchedulerClient {
     crate::impl_admin_ops!();
     crate::impl_subscribe_kv_events!();
 
-    // ── Request builders ──────────────────────────────────────────────
-
     pub fn build_generate_request_from_chat(
         request_id: String,
         body: &ChatCompletionRequest,
@@ -163,26 +150,6 @@ impl TokenSpeedSchedulerClient {
         })
     }
 
-    pub fn build_generate_request_from_responses(
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<tokenspeed_proto::GenerateRequest, String> {
-        let sampling_params = Self::build_sampling_params_from_responses(body, constraint)?;
-        Ok(tokenspeed_proto::GenerateRequest {
-            request_id,
-            tokenized: Some(tokenspeed_proto::TokenizedInput {
-                original_text: processed_text,
-                input_ids: token_ids,
-            }),
-            sampling_params: Some(sampling_params),
-            stream: body.stream.unwrap_or(false),
-            ..Default::default()
-        })
-    }
-
     pub fn build_generate_request_from_messages(
         request_id: String,
         body: &CreateMessageRequest,
@@ -227,12 +194,8 @@ impl TokenSpeedSchedulerClient {
         })
     }
 
-    // ── Private sampling-params builders ─────────────────────────────
-    //
-    // TokenSpeed declares every sampling scalar as `optional`. Scalars are
-    // wrapped in `Some(_)` so the wire presence bit is set;
-    // `helpers::apply_tokenspeed_sampling_defaults` later overwrites them
-    // with model-published defaults when a worker advertises them.
+    // TokenSpeed declares every sampling scalar as `optional`, so scalars are wrapped in `Some(_)`
+    // to set the wire presence bit.
 
     fn build_sampling_params_from_chat(
         request: &ChatCompletionRequest,
@@ -261,34 +224,6 @@ impl TokenSpeedSchedulerClient {
             n: request.n.unwrap_or(1),
             logit_bias: logit_bias_by_token_text(request.logit_bias.as_ref()),
             constraint: Self::build_constraint_for_chat(request, constraint)?,
-            ..Default::default()
-        })
-    }
-
-    /// Used by Harmony models only. Regular models use the Chat API path.
-    /// Constraints come from the Harmony preparation stage (`structural_tag`)
-    /// or tool handling.
-    fn build_sampling_params_from_responses(
-        request: &ResponsesRequest,
-        constraint: Option<(String, String)>,
-    ) -> Result<tokenspeed_proto::SamplingParams, String> {
-        Ok(tokenspeed_proto::SamplingParams {
-            temperature: Some(request.temperature.unwrap_or(1.0)),
-            top_p: Some(request.top_p.unwrap_or(1.0)),
-            top_k: Some(request.top_k),
-            min_p: Some(request.min_p),
-            frequency_penalty: Some(request.frequency_penalty.unwrap_or(0.0)),
-            presence_penalty: Some(request.presence_penalty.unwrap_or(0.0)),
-            repetition_penalty: Some(request.repetition_penalty),
-            max_new_tokens: request.max_output_tokens,
-            stop: stop_strings(request.stop.as_ref()),
-            stop_token_ids: vec![],     // Handled by Harmony stop tokens
-            skip_special_tokens: false, // Keep special tokens for Harmony
-            spaces_between_special_tokens: true,
-            ignore_eos: false,
-            no_stop_trim: false,
-            n: 1, // Responses API doesn't support n>1
-            constraint: Self::build_constraint_from_pair(constraint)?,
             ..Default::default()
         })
     }
@@ -379,8 +314,6 @@ impl TokenSpeedSchedulerClient {
         })
     }
 
-    // ── Constraint helpers ───────────────────────────────────────────
-
     fn build_constraint_for_chat(
         request: &ChatCompletionRequest,
         OutputConstraint { tool, set_aside }: OutputConstraint,
@@ -403,7 +336,6 @@ impl TokenSpeedSchedulerClient {
             ));
         }
 
-        // response_format wins over the tool constraint when both are set.
         if let Some((constraint_type, constraint_value)) = tool {
             if constraints.is_empty() {
                 let tool_constraint =
@@ -457,7 +389,6 @@ impl TokenSpeedSchedulerClient {
         }
     }
 
-    /// The engine's variant for the structured constraint a request names.
     fn constraint_of(
         constraint: Option<(ConstraintKind, String)>,
     ) -> Option<tokenspeed_proto::sampling_params::Constraint> {
@@ -475,13 +406,10 @@ impl TokenSpeedSchedulerClient {
         })
     }
 
-    /// The OpenAI-compatible `seed` on this wire's unsigned word: its bits ([`seed_bits`]).
     fn unsigned_sampling_seed(seed: Option<i64>) -> Option<u64> {
         seed.map(seed_bits)
     }
 
-    /// Resolve the TokenSpeed sampling seed: the native `sampling_seed` field
-    /// wins when set; the OpenAI-compatible `seed` is only the fallback.
     fn resolve_sampling_seed(sampling_seed: Option<u64>, legacy_seed: Option<i64>) -> Option<u64> {
         sampling_seed.or_else(|| Self::unsigned_sampling_seed(legacy_seed))
     }
@@ -498,10 +426,6 @@ impl TokenSpeedSchedulerClient {
         Self::resolve_sampling_seed(request.sampling_seed, request.seed)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Proto → protocol type conversions
-// ---------------------------------------------------------------------------
 
 impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapshot {
     fn from(load: tokenspeed_proto::SchedulerLoad) -> Self {
@@ -524,6 +448,7 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
                 },
             );
         Self {
+            is_placeholder: load.is_placeholder,
             dp_rank: load.dp_rank,
             num_running_reqs: load.num_running_reqs,
             num_waiting_reqs: load.num_waiting_reqs,
@@ -534,6 +459,8 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
             token_usage: load.token_usage,
             active_token_usage: load.active_token_usage,
             num_resident_tokens: load.num_resident_tokens,
+            estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: load.estimated_prefill_token_rate,
             gen_throughput: load.gen_throughput,
             prefill_throughput: load.prefill_throughput,
             cache_hit_rate: load.cache_hit_rate,
@@ -541,8 +468,7 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
             max_running_requests: load.max_running_requests,
             memory,
             queues,
-            values: Vec::new(),
-            // TokenSpeed has no disagg section; canonical PD fields stay None.
+            values: crate::stated_values(&load.values),
             ..Default::default()
         }
     }
@@ -560,25 +486,46 @@ impl From<tokenspeed_proto::GetLoadsResponse> for openai_protocol::worker::Worke
                 avg_utilization: aggregate.avg_utilization,
             }
         });
+        // Before is_placeholder, Rust TokenSpeed reported active usage even at zero except on cold
+        // rows; older Python replies can omit it on every row, including idle ranks.
+        let legacy_mixed = !resp.dp_rank_count_verified
+            && !resp.loads.iter().any(|row| row.is_placeholder)
+            && resp
+                .loads
+                .iter()
+                .any(|row| row.active_token_usage.is_some());
         Self {
             timestamp: resp.timestamp,
             version: resp.version,
             dp_rank_count: resp.dp_rank_count,
-            loads: resp.loads.into_iter().map(Into::into).collect(),
+            loads: resp
+                .loads
+                .into_iter()
+                .map(|mut row| {
+                    if legacy_mixed
+                        && row.active_token_usage.is_none()
+                        && row.num_resident_tokens.is_none()
+                        && row.num_running_reqs == 0
+                        && row.num_waiting_reqs == 0
+                        && row.num_used_tokens == 0
+                        && row.token_usage == 0.0
+                    {
+                        row.is_placeholder = true;
+                    }
+                    row.into()
+                })
+                .collect(),
             aggregate,
             sampled_at: None,
+            dp_rank_count_unverified: !resp.dp_rank_count_verified,
+            source: openai_protocol::worker::LoadReportSource::Poll,
         }
     }
 }
 
 impl TokenSpeedSchedulerClient {
-    /// `generate` with the request's large inline tensors as body frames of
-    /// their own (the crate's private `framed` module): no encode buffer of
-    /// the message's size, the same message on the wire. A plain fn like
-    /// `generate`, for the same reason: the request becomes its frames before
-    /// the future exists, so the boxed future holds the frame list and the
-    /// request id, not the request; the trace context is injected at the
-    /// first poll, as there.
+    /// The request becomes its frames before the future exists, so the future holds the frame list
+    /// and request id, not the request; trace context is injected at first poll.
     pub fn generate_framed(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -597,6 +544,7 @@ impl TokenSpeedSchedulerClient {
                 "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
                 metadata.into_headers(),
                 frames,
+                None,
             )
             .await?;
             Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
@@ -620,28 +568,6 @@ mod connect_tests {
         let result = TokenSpeedSchedulerClient::connect(&refused.url).await;
         assert!(result.is_err(), "a refused dial fails the connect");
     }
-
-    #[test]
-    fn a_responses_request_s_stop_sequences_reach_the_sampling_params() {
-        // The list form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(openai_protocol::common::StringOrArray::Array(vec![
-                "STOP".to_string(),
-                "\n\n".to_string(),
-            ])),
-            ..Default::default()
-        };
-        let params =
-            TokenSpeedSchedulerClient::build_sampling_params_from_responses(&request, None)
-                .expect("build sampling params");
-        assert_eq!(params.stop, vec!["STOP", "\n\n"]);
-
-        // A request without `stop` leaves the list empty.
-        let unset = ResponsesRequest::default();
-        let params = TokenSpeedSchedulerClient::build_sampling_params_from_responses(&unset, None)
-            .expect("build sampling params");
-        assert!(params.stop.is_empty());
-    }
 }
 
 #[cfg(test)]
@@ -650,8 +576,6 @@ mod logit_bias_tests {
 
     use super::*;
 
-    /// A chat or completion request's `logit_bias` reaches the proto keyed by
-    /// the token id's text; a request without one sends an empty map.
     #[test]
     fn chat_and_completion_sampling_params_carry_logit_bias() {
         let bias = json!({"1": -100, "2": 100});
@@ -689,9 +613,6 @@ mod min_tokens_tests {
 
     use super::*;
 
-    /// A chat request's `min_tokens` reaches the proto as `min_new_tokens`, as
-    /// a completion request's does; a request without one sends the proto's
-    /// zero, which the engine reads as no minimum.
     #[test]
     fn chat_and_completion_sampling_params_carry_min_tokens() {
         let chat: ChatCompletionRequest = serde_json::from_value(json!({
@@ -735,6 +656,7 @@ mod load_conversion_tests {
             version: "dsv4-engine/0.1.0".to_owned(),
             dp_rank_count: 1,
             loads: vec![tokenspeed_proto::SchedulerLoad {
+                is_placeholder: false,
                 dp_rank: 0,
                 num_running_reqs: 3,
                 num_waiting_reqs: 2,
@@ -762,6 +684,9 @@ mod load_conversion_tests {
                     retracted: 0,
                 }),
                 num_resident_tokens: None,
+                estimated_running_prefill_tokens: Some(3_000_000_000.),
+                estimated_prefill_token_rate: Some(8000.),
+                values: Vec::new(),
             }],
             aggregate: Some(tokenspeed_proto::AggregateMetrics {
                 total_running_reqs: 3,
@@ -771,12 +696,16 @@ mod load_conversion_tests {
                 avg_throughput: 105.25,
                 avg_utilization: 0.5,
             }),
+            dp_rank_count_verified: true,
         };
 
         let converted = openai_protocol::worker::WorkerLoadResponse::from(response);
+        assert!(!converted.dp_rank_count_unverified);
         assert_eq!(converted.timestamp, "2026-08-09T12:34:56Z");
         assert_eq!(converted.version, "dsv4-engine/0.1.0");
         let load = &converted.loads[0];
+        assert_eq!(load.estimated_running_prefill_tokens, Some(3_000_000_000.));
+        assert_eq!(load.estimated_prefill_token_rate, Some(8000.));
         assert_eq!(load.active_token_usage, Some(0.25));
         assert_eq!(converted.effective_kv_pressure(), 0.25);
         assert_eq!(converted.effective_token_usage(), 0.5);
@@ -860,9 +789,6 @@ mod constraint_mapping_tests {
     use super::*;
     use crate::request_fields::ConstraintKind;
 
-    /// A `response_format` set aside for the builder reads as absent: the tag
-    /// stays the one constraint, where the body's schema wins when nothing is
-    /// set aside.
     #[test]
     fn a_response_format_set_aside_leaves_the_tag_as_the_one_constraint() {
         use crate::request_fields::FormatSetAside;
@@ -888,14 +814,12 @@ mod constraint_mapping_tests {
             .constraint
         };
 
-        // The body's own format wins over a tool constraint on this engine.
         assert_eq!(
             constraint_of(OutputConstraint::tool(tag.clone())),
             Some(tokenspeed_proto::sampling_params::Constraint::JsonSchema(
                 r#"{"type":"object"}"#.to_string()
             ))
         );
-        // Set aside, it is not read, and the tag that answers it is the constraint.
         assert_eq!(
             constraint_of(OutputConstraint {
                 tool: tag,
@@ -908,7 +832,6 @@ mod constraint_mapping_tests {
         );
     }
 
-    /// Each constraint kind reaches the engine as its own variant; none stays none.
     #[test]
     fn constraint_of_maps_each_kind_to_the_engines_variant() {
         for (kind, expected) in [

@@ -1,34 +1,29 @@
-//! Aggregate backend capacity tracking.
-
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{
     atomic::{AtomicU16, AtomicU8, Ordering},
     Arc, Weak,
 };
 
 use futures::FutureExt as _;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 use crate::{
     identity::basic::Worker,
-    registry::{Generation, WorkerRegistry},
+    registry::{event::WorkerEvent, Generation, WorkerRegistry},
 };
 
+/// One awaited event plus `MAX_COALESCED_EVENTS - 1` immediately ready events.
+const MAX_COALESCED_EVENTS: usize = 1024;
+
 /// Which precedence tier produced the most recently computed capacity value.
-/// Exposed as a Prometheus gauge so operators can debug capacity decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CapacitySource {
-    /// Tier 4 — no workers known yet (or unhealthy fleet). Using legacy
-    /// `--max-concurrent-requests` value as a fallback.
     LegacyFallback = 0,
-    /// Tier 1 — operator pinned via `--worker-capacity-override`.
     Override = 1,
-    /// Tier 2 — every healthy worker reported `max_running_requests`. Sum
-    /// across the fleet.
     WorkerReported = 2,
-    /// Tier 3 — at least one worker did not report; reporters contribute
-    /// their reported value, non-reporters contribute `slots_per_worker`.
-    /// Also used when no worker reports but workers exist (pure tier 3).
+    /// Also used when workers exist and none reports.
     Mixed = 3,
 }
 
@@ -43,33 +38,18 @@ impl CapacitySource {
     }
 }
 
-/// Configuration for the WorkerCapacity tracker.
-///
-/// Built once at gateway startup from CLI flags. None of the fields
-/// change at runtime (use a future `ArcSwap<Settings>` if hot-reload
-/// is ever needed).
+/// Configuration of the `WorkerCapacity` tracker.
 #[derive(Debug, Clone)]
 pub struct CapacityTrackerSettings {
-    /// Tier 1 override. `Some(n)` with `n > 0` pins capacity to `n`
-    /// regardless of the fleet. `None` (or originally-zero) means
-    /// "derive from workers."
+    /// `None` or `Some(0)` derives capacity from workers.
     pub override_capacity: Option<u16>,
-    /// Per-worker slot count used for tier 3 (mixed) and pure tier-3
-    /// (workers known, none report).
     pub slots_per_worker: u16,
-    /// Tier 4 fallback when no healthy workers are known.
-    /// Typically sourced from the existing `--max-concurrent-requests` flag.
     pub legacy_max_concurrent_requests: u16,
 }
 
 impl CapacityTrackerSettings {
-    /// Constructor that maps an `i32` override (0 = derive) to the
-    /// internal `Option<u16>` representation. Matches the shape of
-    /// the `--worker-capacity-override` CLI flag.
-    ///
-    /// Values that don't fit in `u16` (negative or > 65 535) fall back
-    /// to "derive from workers" *and* log a warning so operators notice
-    /// that their override was ignored.
+    /// Maps an `i32` override (0 = derive), the shape of the `--worker-capacity-override` flag, to
+    /// the `Option<u16>` field.
     pub fn with_override(raw: i32) -> Self {
         let override_capacity = u16::try_from(raw).ok().filter(|n| *n > 0);
         if override_capacity.is_none() && raw != 0 {
@@ -100,23 +80,25 @@ impl Default for CapacityTrackerSettings {
 ///
 /// One supervised tokio task subscribes to worker lifecycle events and
 /// recomputes capacity by the 4-tier precedence (see `recompute`).
-/// Consumers read the current value via `current()` or react to changes
-/// via `watch()`.
+/// Consumers read `current()` or react to changes via `watch()`.
 ///
-/// **Lifecycle.** The struct itself holds no `Arc` to the registry or
-/// to its own settings; the event task holds `Weak` references and
-/// upgrades them per iteration. When the caller drops their last
-/// `Arc<WorkerCapacity>`, the next event in the task triggers an exit
-/// (or the task exits on `RecvError::Closed` when the registry itself
-/// drops). This avoids the obvious Arc cycle.
+/// **Lifecycle.** The struct holds no `Arc` to the registry or to its own
+/// settings; the event task holds `Weak` references, upgraded per iteration. When
+/// the last `Arc<WorkerCapacity>` drops, the next event makes the task exit; so
+/// does `RecvError::Closed` when the registry drops. No Arc cycle.
 pub struct WorkerCapacity {
     capacity: AtomicU16,
     source: AtomicU8,
     watch_tx: watch::Sender<u16>,
+    #[cfg(test)]
+    recompute_count: AtomicUsize,
+    #[cfg(test)]
+    event_loop_ready: tokio::sync::Notify,
+    #[cfg(test)]
+    panic_before_recompute: AtomicBool,
 }
 
 impl WorkerCapacity {
-    /// Synchronous current capacity. Hot-path safe — single atomic load.
     #[inline]
     pub fn current(&self) -> u16 {
         self.capacity.load(Ordering::Acquire)
@@ -127,13 +109,11 @@ impl WorkerCapacity {
         CapacitySource::from_u8(self.source.load(Ordering::Acquire))
     }
 
-    /// Receiver for reacting to capacity changes. Cheap to clone.
+    /// Receiver for reacting to capacity changes.
     pub fn watch(&self) -> watch::Receiver<u16> {
         self.watch_tx.subscribe()
     }
 
-    /// Test-only constructor that bypasses the event task. Used in unit tests
-    /// that only need to exercise the read API.
     #[cfg(test)]
     pub(crate) fn for_test_with_value(capacity: u16, source: CapacitySource) -> Arc<Self> {
         let (tx, _rx) = watch::channel(capacity);
@@ -141,23 +121,24 @@ impl WorkerCapacity {
             capacity: AtomicU16::new(capacity),
             source: AtomicU8::new(source as u8),
             watch_tx: tx,
+            recompute_count: AtomicUsize::new(0),
+            event_loop_ready: tokio::sync::Notify::new(),
+            panic_before_recompute: AtomicBool::new(false),
         })
     }
 
-    /// Construct a `WorkerCapacity`, compute the initial value
-    /// synchronously, and spawn the supervised event-loop task.
-    ///
-    /// The task holds only `Weak` references to the registry and tracker
-    /// (and an owned copy of the settings). When the caller drops their
-    /// last `Arc<WorkerCapacity>` or the registry is dropped, the task
-    /// exits on the next iteration — no Arc cycle.
+    /// Construct a `WorkerCapacity`, compute the initial value synchronously (so `current()` is
+    /// valid at once), and spawn the supervised event-loop task.
     pub fn spawn<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         settings: CapacityTrackerSettings,
     ) -> Arc<Self> {
-        // Initial compute: synchronous over the current registry state,
-        // so callers see a valid `current()` immediately after spawn.
+        // Subscribe before taking the initial snapshot so mutations during
+        // construction remain buffered for the event loop.
+        let mut events = registry.subscribe_events();
+
         let workers = healthy_workers(&registry);
+        let mut moves = window_moves(&workers);
         let (initial_capacity, initial_source) = recompute(&settings, &workers);
 
         let (watch_tx, _initial_rx) = watch::channel(initial_capacity);
@@ -166,10 +147,14 @@ impl WorkerCapacity {
             capacity: AtomicU16::new(initial_capacity),
             source: AtomicU8::new(initial_source as u8),
             watch_tx,
+            #[cfg(test)]
+            recompute_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            event_loop_ready: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            panic_before_recompute: AtomicBool::new(false),
         });
 
-        // Supervised loop: any panic in the inner future restarts the task
-        // after a 1s backoff. Graceful exit (Ok) breaks out.
         let weak_tracker = Arc::downgrade(&this);
         let weak_registry = Arc::downgrade(&registry);
         let task_settings = settings;
@@ -178,11 +163,15 @@ impl WorkerCapacity {
             reason = "supervised long-lived task: panics are caught and restarted; holds Weak refs so it cannot keep the tracker or registry alive"
         )]
         tokio::spawn(async move {
+            let mut resync = false;
             loop {
                 let result = std::panic::AssertUnwindSafe(run_event_loop(
                     weak_tracker.clone(),
                     weak_registry.clone(),
                     task_settings.clone(),
+                    &mut events,
+                    &mut moves,
+                    resync,
                 ))
                 .catch_unwind()
                 .await;
@@ -199,6 +188,7 @@ impl WorkerCapacity {
                             panic.message = %msg,
                             "WorkerCapacity event task panicked; restarting in 1s"
                         );
+                        resync = true;
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
                 }
@@ -209,8 +199,23 @@ impl WorkerCapacity {
     }
 }
 
-/// Filter the registry to healthy workers only. Allocates a Vec so we
-/// don't hold the registry's internal locks while iterating.
+/// Subscribed before the windows are read, so a move made after that read is still told.
+fn window_moves(workers: &[Arc<dyn Worker>]) -> Vec<watch::Receiver<u16>> {
+    workers
+        .iter()
+        .filter_map(|worker| worker.running_window_moves())
+        .collect()
+}
+
+async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
+    if moves.is_empty() {
+        return std::future::pending().await;
+    }
+    let told = moves.iter_mut().map(|moves| Box::pin(moves.changed()));
+    let _ = futures::future::select_all(told).await;
+}
+
+/// Collected into a Vec so the registry's internal locks are not held while iterating.
 fn healthy_workers<G: Generation>(registry: &WorkerRegistry<G>) -> Vec<Arc<dyn Worker>> {
     registry
         .get_all()
@@ -223,20 +228,62 @@ async fn run_event_loop<G: Generation>(
     tracker: Weak<WorkerCapacity>,
     registry: Weak<WorkerRegistry<G>>,
     settings: CapacityTrackerSettings,
+    events: &mut broadcast::Receiver<WorkerEvent>,
+    moves: &mut Vec<watch::Receiver<u16>>,
+    resync: bool,
 ) {
-    use tokio::sync::broadcast::error::RecvError;
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
-    // Acquire the receiver up front. If the registry is already gone we
-    // have nothing to do; the receiver does not keep the registry alive.
-    let mut events = match registry.upgrade() {
-        Some(r) => r.subscribe_events(),
-        None => return,
-    };
+    #[cfg(test)]
+    if let Some(t) = tracker.upgrade() {
+        t.event_loop_ready.notify_one();
+    }
 
+    let mut wait_for_event = !resync;
     loop {
-        // Upgrade weak refs briefly to do the recompute. If either is gone,
-        // exit cleanly. Holding only Weak means the task itself cannot keep
-        // the tracker or registry alive.
+        if wait_for_event {
+            let received = tokio::select! {
+                received = events.recv() => received.map(|_event| ()),
+                () = window_moved(moves) => Ok(()),
+            };
+            match received {
+                Ok(()) => {}
+                Err(RecvError::Lagged(n)) => {
+                    tracing::warn!(
+                        skipped = n,
+                        "WorkerCapacity event task lagged; recomputing from snapshot"
+                    );
+                }
+                Err(RecvError::Closed) => {
+                    tracing::info!("WorkerCapacity event task exiting: registry dropped");
+                    break;
+                }
+            }
+
+            let mut events_closed = false;
+            for _ in 1..MAX_COALESCED_EVENTS {
+                match events.try_recv() {
+                    Ok(_event) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Lagged(n)) => {
+                        tracing::warn!(
+                            skipped = n,
+                            "WorkerCapacity event task lagged; recomputing from snapshot"
+                        );
+                    }
+                    Err(TryRecvError::Closed) => {
+                        events_closed = true;
+                        break;
+                    }
+                }
+            }
+            if events_closed {
+                tracing::info!("WorkerCapacity event task exiting: registry dropped");
+                break;
+            }
+        }
+        wait_for_event = true;
+
         let Some(t) = tracker.upgrade() else {
             tracing::info!("WorkerCapacity event task exiting: tracker dropped");
             break;
@@ -246,7 +293,16 @@ async fn run_event_loop<G: Generation>(
             break;
         };
 
+        #[cfg(test)]
+        assert!(
+            !t.panic_before_recompute.swap(false, Ordering::Relaxed),
+            "test panic before capacity recompute"
+        );
+
         let workers = healthy_workers(&r);
+        *moves = window_moves(&workers);
+        #[cfg(test)]
+        t.recompute_count.fetch_add(1, Ordering::Relaxed);
         let (new_capacity, new_source) = recompute(&settings, &workers);
 
         let old_capacity = t.capacity.swap(new_capacity, Ordering::AcqRel);
@@ -257,9 +313,6 @@ async fn run_event_loop<G: Generation>(
         let source_changed = new_source_raw != old_source_raw;
 
         if capacity_changed {
-            // send() returns Err if there are no subscribers; we don't care.
-            // The stored watch value is still updated, so late subscribers
-            // see the latest.
             let _ = t.watch_tx.send(new_capacity);
         }
 
@@ -277,35 +330,14 @@ async fn run_event_loop<G: Generation>(
         // the tracker or registry alive while it sleeps.
         drop(t);
         drop(r);
-
-        // Wait for the next worker lifecycle event. `RecvError::Closed`
-        // fires when the registry is fully dropped (sender gone).
-        match events.recv().await {
-            Ok(_event) => continue,
-            Err(RecvError::Lagged(n)) => {
-                tracing::warn!(
-                    skipped = n,
-                    "WorkerCapacity event task lagged; recomputing from snapshot"
-                );
-                continue;
-            }
-            Err(RecvError::Closed) => {
-                tracing::info!("WorkerCapacity event task exiting: registry dropped");
-                break;
-            }
-        }
     }
 }
 
-/// Compute capacity and source tier from settings + a snapshot of healthy workers.
-///
-/// Pure function: no I/O, no atomics. Easily unit-testable.
-/// Callers are responsible for filtering `workers` to only healthy ones.
+/// The caller must filter `workers` to healthy ones.
 pub(super) fn recompute(
     settings: &CapacityTrackerSettings,
     workers: &[Arc<dyn Worker>],
 ) -> (u16, CapacitySource) {
-    // Tier 1: operator override always wins.
     if let Some(n) = settings.override_capacity {
         if n > 0 {
             return (n, CapacitySource::Override);
@@ -330,13 +362,10 @@ pub(super) fn recompute(
     }
 
     if non_reporters == 0 {
-        // Tier 2: every worker reported.
         let capped = sum_reported.min(u32::from(u16::MAX)) as u16;
         return (capped, CapacitySource::WorkerReported);
     }
 
-    // Tier 3 (Mixed): reporters contribute reported, non-reporters contribute
-    // slots_per_worker. Also covers "zero reporters" since non_reporters > 0 here.
     let from_non_reporters =
         (non_reporters as u32).saturating_mul(u32::from(settings.slots_per_worker));
     let total = sum_reported.saturating_add(from_non_reporters);
@@ -391,7 +420,10 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use crate::test_support::BasicWorkerBuilder;
+    use crate::{
+        test_support::BasicWorkerBuilder,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
 
     fn worker_with_capacity(url: &str, reported: Option<u16>) -> Arc<dyn Worker> {
         let mut labels = HashMap::new();
@@ -468,6 +500,30 @@ mod tests {
     }
 
     #[test]
+    fn test_recompute_counts_a_worker_whose_record_states_a_window() {
+        let settings = CapacityTrackerSettings {
+            slots_per_worker: 64,
+            ..Default::default()
+        };
+        let worker = worker_with_capacity("http://w1", None);
+        let workers = [Arc::clone(&worker)];
+        assert_eq!(recompute(&settings, &workers), (64, CapacitySource::Mixed));
+
+        worker.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                max_running_requests: 32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            recompute(&settings, &workers),
+            (32, CapacitySource::WorkerReported)
+        );
+    }
+
+    #[test]
     fn test_recompute_saturates_at_u16_max() {
         let settings = CapacityTrackerSettings::default();
         // 1000 workers × 100 slots = 100_000, exceeds u16::MAX (65_535).
@@ -497,7 +553,43 @@ mod tests {
 
     use tokio::time::timeout;
 
-    use crate::{test_support::WorkerRegistry, worker::WorkerStatus};
+    use crate::{
+        load::state::{LoadOutcome, LoadState},
+        test_support::{ready_worker, WorkerRegistry},
+        worker::WorkerStatus,
+    };
+
+    #[tokio::test]
+    async fn test_event_task_recomputes_when_a_record_moves_a_window() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = ready_worker("http://w1:8000", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let settings = CapacityTrackerSettings {
+            slots_per_worker: 64,
+            ..Default::default()
+        };
+        let tracker = WorkerCapacity::spawn(Arc::clone(&registry), settings);
+        assert_eq!(tracker.source(), CapacitySource::Mixed);
+        let mut rx = tracker.watch();
+        let state = LoadState::new(Arc::clone(&registry));
+
+        for window in [32, 16] {
+            let record = WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: window,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let report = LoadOutcome::report(Arc::new(record));
+            state.publish(vec![(Arc::clone(&worker), report)]);
+            let told = timeout(Duration::from_secs(2), rx.changed()).await;
+            assert!(told.is_ok(), "no recompute after a record stated {window}");
+            assert_eq!(i32::from(*rx.borrow_and_update()), window);
+        }
+        assert_eq!(tracker.source(), CapacitySource::WorkerReported);
+    }
 
     #[tokio::test]
     async fn test_event_task_recomputes_on_registered() {
@@ -509,13 +601,11 @@ mod tests {
         };
         let tracker = WorkerCapacity::spawn(registry.clone(), settings);
 
-        // Initial: 0 workers → tier 4 fallback (0).
         assert_eq!(tracker.current(), 0);
 
         let mut rx = tracker.watch();
         rx.borrow_and_update();
 
-        // Register a worker reporting 256 capacity.
         let mut labels = HashMap::new();
         labels.insert("max_running_requests".to_string(), "256".to_string());
         let worker: Arc<dyn Worker> = Arc::new(
@@ -526,7 +616,6 @@ mod tests {
         let worker_id = registry.register(worker).expect("registered");
         registry.transition_status(&worker_id, WorkerStatus::Ready);
 
-        // Wait for the watch channel to update.
         let changed = timeout(Duration::from_secs(2), rx.changed()).await;
         assert!(changed.is_ok(), "watch channel did not signal a change");
         assert_eq!(*rx.borrow(), 256);
@@ -534,9 +623,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_event_task_coalesces_ready_event_burst() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let settings = CapacityTrackerSettings {
+            legacy_max_concurrent_requests: 0,
+            ..Default::default()
+        };
+        let worker = worker_with_capacity("http://w1", Some(7));
+        let worker_id = registry.register(worker).expect("registered");
+        let tracker = WorkerCapacity::spawn(registry.clone(), settings);
+        let mut rx = tracker.watch();
+        rx.borrow_and_update();
+
+        tracker.event_loop_ready.notified().await;
+        let startup_recomputes = tracker.recompute_count.load(Ordering::Relaxed);
+
+        for i in 0..1000 {
+            let status = if i % 2 == 0 {
+                WorkerStatus::NotReady
+            } else {
+                WorkerStatus::Ready
+            };
+            registry.transition_status(&worker_id, status);
+        }
+
+        timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("capacity did not update after event burst")
+            .expect("capacity watch closed");
+        tokio::task::yield_now().await;
+
+        assert_eq!(tracker.current(), 7);
+        assert_eq!(
+            (
+                startup_recomputes,
+                tracker.recompute_count.load(Ordering::Relaxed)
+            ),
+            (0, 1),
+            "the initial snapshot must not be repeated, and a ready burst must be coalesced"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_event_task_resyncs_after_panic_consumes_event() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let settings = CapacityTrackerSettings {
+            legacy_max_concurrent_requests: 0,
+            ..Default::default()
+        };
+        let worker = worker_with_capacity("http://w1", Some(7));
+        worker.set_status(WorkerStatus::Ready);
+        let worker_id = registry.register(worker).expect("registered");
+        let tracker = WorkerCapacity::spawn(registry.clone(), settings);
+        let mut rx = tracker.watch();
+        rx.borrow_and_update();
+        assert_eq!(tracker.current(), 7);
+
+        tracker.event_loop_ready.notified().await;
+        tracker
+            .panic_before_recompute
+            .store(true, Ordering::Relaxed);
+        registry.transition_status(&worker_id, WorkerStatus::NotReady);
+
+        timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("capacity stayed stale after the event task restarted")
+            .expect("capacity watch closed");
+        assert_eq!(tracker.current(), 0);
+    }
+
+    #[tokio::test]
     async fn test_event_task_shrinks_capacity_when_worker_goes_unhealthy() {
-        // Primary safety property: capacity must shed when a worker stops being
-        // healthy, otherwise the gateway over-admits while the backend is hurt.
         let registry = Arc::new(WorkerRegistry::new());
         let settings = CapacityTrackerSettings {
             slots_per_worker: 64,
@@ -545,7 +702,6 @@ mod tests {
         };
         let tracker = WorkerCapacity::spawn(registry.clone(), settings);
 
-        // Register two reporting workers, mark both Ready, wait for both updates.
         let mut rx = tracker.watch();
         rx.borrow_and_update();
         let mk = |url: &str, cap: u16| -> Arc<dyn Worker> {
@@ -558,7 +714,7 @@ mod tests {
         let id2 = registry.register(mk("http://w2", 256)).expect("registered");
         registry.transition_status(&id2, WorkerStatus::Ready);
 
-        // Drain updates until we see 512 (the registrations may coalesce).
+        // Drain updates until 512 (the registrations may coalesce).
         let deadline = Duration::from_secs(2);
         let combined_seen = timeout(deadline, async {
             loop {
@@ -575,7 +731,6 @@ mod tests {
         );
         assert_eq!(tracker.source(), CapacitySource::WorkerReported);
 
-        // Take one worker unhealthy → capacity must drop.
         registry.transition_status(&id1, WorkerStatus::NotReady);
 
         let shrunk = timeout(Duration::from_secs(2), async {
@@ -604,7 +759,6 @@ mod tests {
         };
         let tracker = WorkerCapacity::spawn(registry, settings);
 
-        // Empty registry → tier 4 fallback.
         assert_eq!(tracker.current(), 999);
         assert_eq!(tracker.source(), CapacitySource::LegacyFallback);
     }

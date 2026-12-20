@@ -1,10 +1,12 @@
-//! Streaming tool call handling for MCP interception.
-
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use openai_protocol::event_types::{
-    is_function_call_type, FunctionCallEvent, OutputItemEvent, ResponseEvent,
+    is_function_call_type, FunctionCallEvent, OutputItemEvent, OutputTextEvent, ResponseEvent,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use tracing::warn;
 
@@ -13,63 +15,36 @@ use crate::{
     openai_bridge,
 };
 
-/// True for item types whose upstream `output_item.done` must be suppressed
-/// — the tool loop emits its own umbrella AFTER `<type>.completed` to
-/// satisfy the spec invariant that the umbrella is the LAST event for a
-/// given item (see `.claude/_audit/openai-responses-api-spec.md`
-/// §streaming). `mcp_call` is excluded; that umbrella is synthesized
-/// here, not forwarded.
+/// Item types whose upstream `output_item.done` is suppressed: the loop emits its own after
+/// `<type>.completed`; `mcp_call` is excluded, the loop synthesizes that one.
 fn is_tool_call_item_type(item_type: &str) -> bool {
     is_function_call_type(item_type) || openai_bridge::is_hosted_tool_call_item_type(item_type)
 }
 
-/// Action to take based on streaming event processing
+fn closing_item_arguments(parsed: &Value) -> Option<&str> {
+    let item = parsed.get("item")?;
+    if !is_function_call_type(item.get("type")?.as_str()?) {
+        return None;
+    }
+    item.get("arguments")?.as_str()
+}
+
 #[derive(Debug)]
 pub(crate) enum StreamAction {
     /// Pass this event to the client.
     Forward,
     /// Accumulate the event for tool execution, do not send downstream.
     Buffer,
-    /// Drop the upstream event from the wire without triggering tool
-    /// execution.
-    ///
-    /// Used for the R6.7c native-passthrough suppression: when the upstream
-    /// OpenAI cloud API emits a hosted tool-call item (e.g.
-    /// `image_generation_call`) directly and the accompanying umbrella
-    /// `output_item.done` arrives BEFORE `response.<type>.completed`,
-    /// forwarding the umbrella would violate the spec ordering invariant
-    /// (see `.claude/_audit/openai-responses-api-spec.md` §streaming). The
-    /// handler drops the duplicated/mis-ordered envelope; the subsequent
-    /// `<type>.completed` still reaches the client and upstream re-emits the
-    /// correctly-ordered umbrella later on the wire. Unlike
-    /// [`StreamAction::ExecuteTools`], this variant does NOT kick the tool
-    /// loop — native passthrough items are not tracked in the handler's
-    /// pending-call registry, so there is nothing to dispatch.
+    /// Drop the event; no tool runs.
     Drop,
-    /// The upstream signalled tool-call completion — run the MCP tool now.
-    ///
-    /// `forward_triggering_event` distinguishes two upstream shapes:
-    ///
-    /// * When the upstream emits `function_call_arguments.done` we want to
-    ///   forward the event (it becomes `mcp_call_arguments.done`, a sub-event
-    ///   that belongs BEFORE `response.<type>.completed`).
-    /// * When the upstream skips the delta/done arguments events and signals
-    ///   tool completion with `output_item.done` for the `function_call`
-    ///   item, forwarding it would emit a duplicate umbrella
-    ///   `response.output_item.done` event that fires BEFORE the sub-event
-    ///   `response.<type>.completed` — violating the spec sub-event ordering
-    ///   (spec §streaming: the umbrella `output_item.done` is always the
-    ///   LAST event for a given item). The tool_loop's
-    ///   `send_tool_call_completion_events` emits the correct umbrella
-    ///   `output_item.done` in its proper position.
+    /// Run the MCP tool. A triggering `function_call_arguments.done` is forwarded (as
+    /// `mcp_call_arguments.done`) if the flag is set; a triggering `output_item.done` is not.
     ExecuteTools { forward_triggering_event: bool },
 }
 
-/// Maps upstream output indices to sequential downstream indices
 #[derive(Debug, Default)]
 pub(crate) struct OutputIndexMapper {
     next_index: usize,
-    // Map upstream output_index -> remapped output_index
     assigned: HashMap<usize, usize>,
 }
 
@@ -104,7 +79,6 @@ impl OutputIndexMapper {
     }
 }
 
-/// Represents a function call being accumulated across delta events
 #[derive(Debug, Clone)]
 pub(crate) struct FunctionCallInProgress {
     pub call_id: String,
@@ -114,6 +88,7 @@ pub(crate) struct FunctionCallInProgress {
     pub output_index: usize,
     pub last_obfuscation: Option<String>,
     pub assigned_output_index: Option<usize>,
+    pub arguments_ended: bool,
 }
 
 impl FunctionCallInProgress {
@@ -126,6 +101,7 @@ impl FunctionCallInProgress {
             output_index,
             last_obfuscation: None,
             assigned_output_index: None,
+            arguments_ended: false,
         }
     }
 
@@ -133,31 +109,144 @@ impl FunctionCallInProgress {
         !self.name.is_empty()
     }
 
+    /// Whether the call has its name and its arguments have ended, so it can be dispatched.
+    pub fn is_closed(&self) -> bool {
+        self.is_complete() && self.arguments_ended
+    }
+
+    /// Upstreams may send arguments only at close: fill the buffer only if no delta did.
+    fn lay_closing_arguments(&mut self, arguments: Option<&str>) {
+        if self.arguments_buffer.is_empty() {
+            if let Some(arguments) = arguments {
+                self.arguments_buffer.push_str(arguments);
+            }
+        }
+    }
+
     pub fn effective_output_index(&self) -> usize {
         self.assigned_output_index.unwrap_or(self.output_index)
     }
 }
 
-/// Handles streaming responses with MCP tool call interception
 pub(crate) struct StreamingToolHandler {
-    /// Accumulator for response persistence
-    pub accumulator: StreamingResponseAccumulator,
-    /// Function calls being built from deltas
-    pub pending_calls: Vec<FunctionCallInProgress>,
-    /// Manage output_index remapping so they increment per item
+    accumulator: StreamingResponseAccumulator,
+    pending_calls: Vec<FunctionCallInProgress>,
     output_index_mapper: OutputIndexMapper,
-    /// Original response id captured from the first response.created event
-    pub original_response_id: Option<String>,
-    /// Output indices whose `output_item.added` carried a known tool-call
-    /// item type that the MCP-dispatch registry does NOT track (i.e. upstream
-    /// emitted a native hosted-tool item directly — `image_generation_call`,
-    /// `web_search_call`, `code_interpreter_call`, `file_search_call` — rather
-    /// than wrapping it as a `function_call` that [`Self::handle_output_item_added`]
-    /// would register in `pending_calls`). Recorded so the
-    /// `output_item.done` gate can recognise the R6.7c "native passthrough"
-    /// path and drop the duplicate/mis-ordered umbrella without kicking the
-    /// tool loop.
+    original_response_id: Option<String>,
     native_passthrough_tool_call_indices: HashSet<usize>,
+    /// Upstream indices taken by `take_pending_calls` or `take_half_open_calls`. The loop writes
+    /// their `output_item.done` (also for calls closed unexecuted), so the upstream's is dropped.
+    dispatched_tool_call_indices: HashSet<usize>,
+    open_items: OpenItems,
+    closed_items: Vec<usize>,
+    client_functions: Option<Arc<HashSet<String>>>,
+    client_call_indices: FxHashSet<usize>,
+    waiting_call_indices: Vec<usize>,
+}
+
+/// Each row gives the event, parts list, part index key, part type and text key.
+const OPEN_ITEM_TEXT_DELTAS: [(&str, &str, &str, &str, &str); 4] = [
+    (
+        OutputTextEvent::DELTA,
+        "content",
+        "content_index",
+        "output_text",
+        "text",
+    ),
+    (
+        "response.refusal.delta",
+        "content",
+        "content_index",
+        "refusal",
+        "refusal",
+    ),
+    (
+        "response.reasoning_summary_text.delta",
+        "summary",
+        "summary_index",
+        "summary_text",
+        "text",
+    ),
+    (
+        "response.reasoning_text.delta",
+        "content",
+        "content_index",
+        "reasoning_text",
+        "text",
+    ),
+];
+
+#[derive(Debug, Default)]
+struct OpenItems {
+    slots: Vec<Option<(usize, Value)>>,
+    slots_of: FxHashMap<usize, Vec<usize>>,
+    live: usize,
+    #[cfg(test)]
+    steps: usize,
+}
+
+impl OpenItems {
+    fn is_empty(&self) -> bool {
+        self.slots_of.is_empty()
+    }
+
+    fn open(&mut self, output_index: usize, item: Value) {
+        self.slots_of
+            .entry(output_index)
+            .or_default()
+            .push(self.slots.len());
+        self.slots.push(Some((output_index, item)));
+        self.live += 1;
+    }
+
+    fn get_mut(&mut self, output_index: usize) -> Option<&mut Value> {
+        let slot = *self.slots_of.get(&output_index)?.first()?;
+        self.count_steps(1);
+        self.slots.get_mut(slot)?.as_mut().map(|(_, item)| item)
+    }
+
+    fn close(&mut self, output_index: usize) {
+        let Some(slots) = self.slots_of.remove(&output_index) else {
+            return;
+        };
+        self.count_steps(slots.len());
+        for slot in slots {
+            if self.slots.get_mut(slot).and_then(Option::take).is_some() {
+                self.live -= 1;
+            }
+        }
+        if self.live == 0 {
+            self.slots.clear();
+        } else if self.slots.len() > 2 * self.live + 16 {
+            // Clearing in place would scan the map's peak capacity on each compaction.
+            self.count_steps(self.slots.len() + self.slots_of.capacity());
+            self.slots.retain(Option::is_some);
+            self.slots_of =
+                FxHashMap::with_capacity_and_hasher(self.slots_of.len(), Default::default());
+            for (slot, (index, _)) in self.slots.iter().flatten().enumerate() {
+                self.slots_of.entry(*index).or_default().push(slot);
+            }
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            unused_variables,
+            clippy::unused_self,
+            reason = "only a test build keeps the sum"
+        )
+    )]
+    fn count_steps(&mut self, slots: usize) {
+        #[cfg(test)]
+        {
+            self.steps += slots;
+        }
+    }
+
+    fn into_items(self) -> impl Iterator<Item = (usize, Value)> {
+        self.slots.into_iter().flatten()
+    }
 }
 
 impl StreamingToolHandler {
@@ -168,7 +257,44 @@ impl StreamingToolHandler {
             output_index_mapper: OutputIndexMapper::with_start(start),
             original_response_id: None,
             native_passthrough_tool_call_indices: HashSet::new(),
+            dispatched_tool_call_indices: HashSet::new(),
+            open_items: OpenItems::default(),
+            closed_items: Vec::new(),
+            client_functions: None,
+            client_call_indices: FxHashSet::default(),
+            waiting_call_indices: Vec::new(),
         }
+    }
+
+    /// Names of the functions the request declares itself that the session does not expose.
+    /// Their calls pass through to the client: not in `pending_calls`, none go to the tool loop.
+    pub fn with_client_functions(mut self, names: Option<Arc<HashSet<String>>>) -> Self {
+        self.client_functions = names;
+        self
+    }
+
+    pub fn with_original_response_id(mut self, id: Option<String>) -> Self {
+        self.original_response_id = id;
+        self
+    }
+
+    /// Whether this turn announced a call for a function the client runs: the turn is then the
+    /// loop's last.
+    pub fn holds_client_call(&self) -> bool {
+        !self.client_call_indices.is_empty()
+    }
+
+    /// Whether one of the turn's closed items is a call the client must answer.
+    pub fn holds_closed_client_call(&self) -> bool {
+        self.closed_items
+            .iter()
+            .any(|index| self.client_call_indices.contains(index))
+    }
+
+    pub fn is_client_call_event(&self, event: &Value) -> bool {
+        self.holds_client_call()
+            && extract_output_index(event)
+                .is_some_and(|index| self.client_call_indices.contains(&index))
     }
 
     pub fn ensure_output_index(&mut self, upstream_index: usize) -> usize {
@@ -193,10 +319,26 @@ impl StreamingToolHandler {
             .or_else(|| self.accumulator.original_response_id())
     }
 
-    /// Process an SSE event given as its name and data payload: the payload
-    /// is parsed here, once, and handed to [`Self::process_parsed`]. An
-    /// unparsable payload reaches the accumulator (which logs it, as it
-    /// always did) and is forwarded.
+    pub fn keep_unfinished_outcome(&mut self, event: &Value) {
+        self.accumulator.keep_unfinished_outcome(event);
+    }
+
+    /// Whether the upstream's `response.completed` arrived.
+    pub fn turn_completed(&self) -> bool {
+        self.accumulator.is_completed()
+    }
+
+    pub fn into_final_response(self, keep_unfinished_outcome: bool) -> Option<Value> {
+        let accumulator = if keep_unfinished_outcome {
+            self.accumulator
+        } else {
+            self.accumulator.without_unfinished_outcome()
+        };
+        accumulator.into_final_response()
+    }
+
+    /// Parse the event's data and decide its action as [`Self::process_parsed`] does; data that is
+    /// not JSON is forwarded.
     pub fn process_event(&mut self, event_name: Option<&str>, data: &str) -> StreamAction {
         match serde_json::from_str::<Value>(data) {
             Ok(parsed) => self.process_parsed(event_name, &parsed),
@@ -207,13 +349,8 @@ impl StreamingToolHandler {
         }
     }
 
-    /// Process an SSE event the reader has parsed already and determine
-    /// what action to take. The accumulator records the same value, so the
-    /// stored record holds exactly what the reader relayed, a data payload
-    /// spanning lines included, and the reader's one parse serves its own
-    /// checks, this gate and the record.
+    /// Ingest an event whose data is already parsed and decide what to do with it.
     pub fn process_parsed(&mut self, event_name: Option<&str>, parsed: &Value) -> StreamAction {
-        // Always feed to accumulator for storage
         self.accumulator.ingest_parsed(event_name, parsed);
 
         match get_event_type(event_name, parsed) {
@@ -236,89 +373,163 @@ impl StreamingToolHandler {
                 let done_output_index = extract_output_index(parsed);
                 if let Some(output_index) = done_output_index {
                     self.ensure_output_index(output_index);
+                    if let Some(call) = self.find_call_mut(output_index) {
+                        call.lay_closing_arguments(closing_item_arguments(parsed));
+                    }
                 }
-                // Only suppress the umbrella `output_item.done` when it is
-                // closing a tool-call item that we are intercepting — an
-                // unrelated `output_item.done` for a message, reasoning
-                // item, or mcp_list_tools block must reach the client
-                // untouched even when a pending tool call is queued.
-                //
-                // The gate covers every tool-call item type that emits its
-                // own structured `<type>.completed` sub-event (function_call
-                // and the hosted builtins: image_generation_call,
-                // web_search_call, code_interpreter_call, file_search_call).
-                // When OpenAI cloud passthrough streams a native hosted tool
-                // directly (not wrapped as function_call), the upstream
-                // umbrella `output_item.done` fires BEFORE
-                // `<type>.completed`, and forwarding it breaks the spec
-                // ordering invariant.
+                // Even with pending calls, unrelated items such as messages, reasoning and
+                // `mcp_list_tools` must keep their closing events.
                 let is_tool_call_done = parsed
                     .get("item")
                     .and_then(|item| item.get("type"))
                     .and_then(|value| value.as_str())
                     .is_some_and(is_tool_call_item_type);
-                // R6.7b MCP-dispatch guard: require the done event's
-                // `output_index` to match one of our pending calls. Without
-                // this, a mixed stream that carries a function_call the
-                // handler intercepts plus a native hosted-tool item at a
-                // different output_index could have its hosted-tool
-                // `output_item.done` suppressed via the wrong branch — the
-                // tool loop only re-emits umbrellas for items it
-                // dispatched, so routing a passthrough item through the
-                // MCP-dispatch branch would drop it permanently. The
-                // output_index match ensures the MCP-dispatch branch only
-                // kicks in for items tracked by `pending_calls`.
+                // Match by index in mixed streams. The loop re-emits closing events
+                // for calls it takes, so a native call must not trigger dispatch.
                 let belongs_to_pending_call = done_output_index
                     .is_some_and(|idx| self.pending_calls.iter().any(|c| c.output_index == idx));
-                // R6.7c native-passthrough guard: an upstream
-                // `output_item.added` for a known hosted tool-call item
-                // type that the MCP-dispatch path does NOT track
-                // registered this output_index in
-                // `native_passthrough_tool_call_indices`. When the
-                // matching `output_item.done` arrives — mis-ordered BEFORE
-                // `response.<type>.completed` on the cloud path — we drop
-                // the upstream envelope rather than forwarding it, so the
-                // wire order the client sees satisfies the spec invariant
-                // that `output_item.done` is the LAST event for a given
-                // item. Unlike the MCP-dispatch branch, this path does NOT
-                // kick the tool loop (there is nothing to dispatch — the
-                // item was not intercepted).
-                //
-                // We `take()` the index out of the set (via `remove`) so
-                // that only the FIRST `output_item.done` for a
-                // passthrough item is dropped. Upstream re-emits a
-                // correctly-ordered umbrella after `<type>.completed`,
-                // and that second envelope must be forwarded so the
-                // client sees the terminal `output_item.done`. Without
-                // this one-shot behaviour both envelopes would be
-                // dropped and the client would never receive a final
-                // umbrella for the passthrough item.
-                if is_tool_call_done && belongs_to_pending_call && self.has_complete_calls() {
-                    // MCP-dispatch path (R6.7b): suppress the upstream
-                    // umbrella event and kick the tool loop — it will emit
-                    // its own `output_item.done` at the correct position,
-                    // AFTER `response.<type>.completed`.
+                if is_tool_call_done && belongs_to_pending_call {
+                    self.end_arguments(done_output_index);
+                }
+                if is_tool_call_done && belongs_to_pending_call && self.has_closed_calls() {
                     StreamAction::ExecuteTools {
                         forward_triggering_event: false,
                     }
                 } else if is_tool_call_done
                     && done_output_index
+                        .is_some_and(|idx| self.dispatched_tool_call_indices.contains(&idx))
+                {
+                    StreamAction::Drop
+                } else if is_tool_call_done
+                    && done_output_index
                         .is_some_and(|idx| self.native_passthrough_tool_call_indices.remove(&idx))
                 {
-                    // Native passthrough path (R6.7c): drop the upstream
-                    // umbrella without running the tool loop. The
-                    // downstream `<type>.completed` event still reaches
-                    // the client, and upstream's subsequent
-                    // correctly-ordered `output_item.done` is forwarded
-                    // (the index was removed above so this branch will
-                    // not match a second time for the same item).
+                    // OpenAI may send `output_item.done` before `<type>.completed`, then repeat it
+                    // after; remove the index so only the first is dropped.
                     StreamAction::Drop
                 } else {
+                    // Dropping the first native closing event leaves a tracked item open.
+                    if let Some(output_index) = done_output_index {
+                        self.open_items.close(output_index);
+                    }
+                    if let (Some(upstream_index), Some(item)) =
+                        (done_output_index, parsed.get("item"))
+                    {
+                        let is_function_call = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_function_call_type);
+                        if !is_function_call {
+                            self.closed_items.push(upstream_index);
+                        }
+                    }
+                    if let Some(upstream_index) = done_output_index {
+                        if self.client_call_indices.contains(&upstream_index) {
+                            self.closed_items.push(upstream_index);
+                        }
+                    }
                     StreamAction::Forward
                 }
             }
-            _ => StreamAction::Forward,
+            event_type => {
+                if !self.open_items.is_empty() {
+                    self.record_open_item_text(event_type, parsed);
+                }
+                StreamAction::Forward
+            }
         }
+    }
+
+    fn record_open_item_text(&mut self, event_type: &str, parsed: &Value) {
+        let Some(&(_, list, index_key, part_type, text_key)) =
+            OPEN_ITEM_TEXT_DELTAS.iter().find(|row| row.0 == event_type)
+        else {
+            return;
+        };
+        let (Some(output_index), Some(delta)) = (
+            extract_output_index(parsed),
+            parsed.get("delta").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        let Some(item) = self
+            .open_items
+            .get_mut(output_index)
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        // `Map::entry` would copy the list key on every delta.
+        let parts = match item.get_mut(list) {
+            Some(parts) => parts,
+            None => item.entry(list).or_insert_with(|| Value::Array(Vec::new())),
+        };
+        let Some(parts) = parts.as_array_mut() else {
+            return;
+        };
+        let part_index = parsed
+            .get(index_key)
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .unwrap_or(0);
+        if part_index == parts.len() {
+            let mut part = serde_json::Map::new();
+            part.insert("type".to_string(), Value::String(part_type.to_string()));
+            part.insert(text_key.to_string(), Value::String(String::new()));
+            if part_type == "output_text" {
+                part.insert("annotations".to_string(), Value::Array(Vec::new()));
+            }
+            parts.push(Value::Object(part));
+        }
+        if let Some(Value::String(text)) = parts
+            .get_mut(part_index)
+            .and_then(|part| part.get_mut(text_key))
+        {
+            text.push_str(delta);
+        }
+    }
+
+    /// Moving the items out of the accumulator avoids duplicates when the loop runs or stops a call
+    /// and assembles the final response.
+    pub fn take_closed_items(&mut self) -> Vec<(usize, Value)> {
+        let closed_items = std::mem::take(&mut self.closed_items);
+        closed_items
+            .into_iter()
+            .filter_map(|upstream_index| {
+                let item = self.accumulator.take_output_item(upstream_index)?;
+                let output_index = self
+                    .mapped_output_index(upstream_index)
+                    .unwrap_or(upstream_index);
+                Some((output_index, item))
+            })
+            .collect()
+    }
+
+    /// Take the items still open, each closed (the upstream's final copy, else marked `incomplete`
+    /// or `failed`), with its client output index.
+    pub fn take_open_items(&mut self) -> Vec<(usize, Value)> {
+        let open_items = std::mem::take(&mut self.open_items);
+        open_items
+            .into_items()
+            .map(|(upstream_index, mut item)| {
+                if let Some(closed) = self.accumulator.take_output_item(upstream_index) {
+                    item = closed;
+                } else {
+                    let status = match item.get("type").and_then(Value::as_str) {
+                        Some(item_type) if is_function_call_type(item_type) => "incomplete",
+                        Some(item_type) if is_tool_call_item_type(item_type) => "failed",
+                        _ => "incomplete",
+                    };
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("status".to_string(), Value::String(status.to_string()));
+                    }
+                }
+                let output_index = self
+                    .mapped_output_index(upstream_index)
+                    .unwrap_or(upstream_index);
+                (output_index, item)
+            })
+            .collect()
     }
 
     fn handle_output_item_added(&mut self, parsed: &Value) -> StreamAction {
@@ -335,19 +546,15 @@ impl StreamingToolHandler {
         };
 
         if !is_function_call_type(item_type) {
-            // R6.7c: when upstream emits a hosted tool-call item directly
-            // (e.g. `image_generation_call` from OpenAI cloud native
-            // passthrough), record the output_index so the matching
-            // `output_item.done` gate can recognise the item as native
-            // passthrough rather than an MCP-dispatched call. This is the
-            // counterpart to the `belongs_to_pending_call` guard added in
-            // R6.7b — together they let the gate distinguish
-            // MCP-dispatch (tracked in `pending_calls`) from native
-            // passthrough (tracked here) without confusing the two.
             if is_tool_call_item_type(item_type) {
                 if let Some(output_index) = cached_output_index {
                     self.native_passthrough_tool_call_indices
                         .insert(output_index);
+                }
+            }
+            if !self.dispatched_tool_call_indices.is_empty() {
+                if let Some(output_index) = cached_output_index {
+                    self.open_items.open(output_index, item.clone());
                 }
             }
             return StreamAction::Forward;
@@ -364,6 +571,16 @@ impl StreamingToolHandler {
         let assigned_index = self.ensure_output_index(output_index);
         let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+
+        if self
+            .client_functions
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+        {
+            self.client_call_indices.insert(output_index);
+            self.open_items.open(output_index, item.clone());
+            return StreamAction::Forward;
+        }
 
         let call = self.get_or_create_call(output_index, item);
         call.call_id = call_id.to_string();
@@ -388,31 +605,63 @@ impl StreamingToolHandler {
             if let Some(call) = self.find_call_mut(output_index) {
                 call.arguments_buffer.push_str(delta);
                 if let Some(obfuscation) = parsed.get("obfuscation").and_then(|v| v.as_str()) {
-                    call.last_obfuscation = Some(obfuscation.to_string());
+                    keep_obfuscation(&mut call.last_obfuscation, obfuscation);
                 }
                 if call.assigned_output_index.is_none() {
                     call.assigned_output_index = Some(assigned_index);
+                }
+            } else if self.client_call_indices.contains(&output_index) {
+                if let Some(written) = self.client_call_arguments_mut(output_index) {
+                    written.push_str(delta);
                 }
             }
         }
         StreamAction::Forward
     }
 
+    fn client_call_arguments_mut(&mut self, output_index: usize) -> Option<&mut String> {
+        let item = self
+            .open_items
+            .get_mut(output_index)
+            .and_then(Value::as_object_mut)?;
+        match item
+            .entry("arguments")
+            .or_insert_with(|| Value::String(String::new()))
+        {
+            Value::String(arguments) => Some(arguments),
+            _ => None,
+        }
+    }
+
     fn handle_arguments_done(&mut self, parsed: &Value) -> StreamAction {
-        if let Some(output_index) = extract_output_index(parsed) {
+        let output_index = extract_output_index(parsed);
+        if let Some(output_index) = output_index {
             let assigned_index = self.ensure_output_index(output_index);
+            let arguments = parsed.get("arguments").and_then(|v| v.as_str());
             if let Some(call) = self.find_call_mut(output_index) {
+                call.lay_closing_arguments(arguments);
                 if call.assigned_output_index.is_none() {
                     call.assigned_output_index = Some(assigned_index);
+                }
+                if call.arguments_buffer.is_empty() {
+                    // The closing item may still supply arguments. Suppress this empty
+                    // event and defer dispatch until then or the end of the turn.
+                    self.waiting_call_indices.push(output_index);
+                    return StreamAction::Drop;
+                }
+            } else if self.client_call_indices.contains(&output_index) {
+                if let (Some(arguments), Some(written)) =
+                    (arguments, self.client_call_arguments_mut(output_index))
+                {
+                    if written.is_empty() {
+                        written.push_str(arguments);
+                    }
                 }
             }
         }
 
-        if self.has_complete_calls() {
-            // Forward the triggering event — `function_call_arguments.done`
-            // becomes `mcp_call_arguments.done` which is a sub-event
-            // belonging BEFORE `response.<type>.completed` and therefore
-            // safe to forward inline here.
+        self.end_arguments(output_index);
+        if self.has_closed_calls() {
             StreamAction::ExecuteTools {
                 forward_triggering_event: true,
             }
@@ -421,13 +670,18 @@ impl StreamingToolHandler {
         }
     }
 
+    pub fn pending_call_at(&self, output_index: usize) -> Option<&FunctionCallInProgress> {
+        self.pending_calls
+            .iter()
+            .find(|c| c.output_index == output_index)
+    }
+
     fn find_call_mut(&mut self, output_index: usize) -> Option<&mut FunctionCallInProgress> {
         self.pending_calls
             .iter_mut()
             .find(|c| c.output_index == output_index)
     }
 
-    /// Process output delta events to detect and accumulate function calls
     fn process_output_delta(&mut self, event: &Value) -> StreamAction {
         let output_index = extract_output_index(event).unwrap_or(0);
         let assigned_index = self.ensure_output_index(output_index);
@@ -440,7 +694,15 @@ impl StreamingToolHandler {
         let item_type = delta.get("type").and_then(|v| v.as_str());
 
         if item_type.is_some_and(is_function_call_type) {
-            // Get or create function call for this output index
+            if self.client_call_indices.contains(&output_index) {
+                if let (Some(arguments), Some(written)) = (
+                    delta.get("arguments").and_then(Value::as_str),
+                    self.client_call_arguments_mut(output_index),
+                ) {
+                    written.push_str(arguments);
+                }
+                return StreamAction::Forward;
+            }
             let call = self.get_or_create_call(output_index, delta);
             call.assigned_output_index = Some(assigned_index);
 
@@ -458,7 +720,7 @@ impl StreamingToolHandler {
             }
 
             if let Some(obfuscation) = delta.get("obfuscation").and_then(|v| v.as_str()) {
-                call.last_obfuscation = Some(obfuscation.to_string());
+                keep_obfuscation(&mut call.last_obfuscation, obfuscation);
             }
 
             return StreamAction::Buffer;
@@ -488,7 +750,7 @@ impl StreamingToolHandler {
 
         let mut call = FunctionCallInProgress::new(call_id, output_index);
         if let Some(obfuscation) = delta.get("obfuscation").and_then(|v| v.as_str()) {
-            call.last_obfuscation = Some(obfuscation.to_string());
+            keep_obfuscation(&mut call.last_obfuscation, obfuscation);
         }
 
         self.pending_calls.push(call);
@@ -501,695 +763,90 @@ impl StreamingToolHandler {
             .expect("Just pushed to pending_calls, must have at least one element")
     }
 
-    fn has_complete_calls(&self) -> bool {
-        !self.pending_calls.is_empty() && self.pending_calls.iter().all(|c| c.is_complete())
+    /// A missing or unknown index cannot identify one call, so it ends the arguments of every
+    /// pending call; a dispatched or client index closes nothing.
+    fn end_arguments(&mut self, output_index: Option<usize>) {
+        let named = output_index.and_then(|index| {
+            self.pending_calls
+                .iter()
+                .position(|call| call.output_index == index)
+        });
+        if named.is_none()
+            && output_index.is_some_and(|index| {
+                self.dispatched_tool_call_indices.contains(&index)
+                    || self.client_call_indices.contains(&index)
+            })
+        {
+            return;
+        }
+        for (position, call) in self.pending_calls.iter_mut().enumerate() {
+            if named.is_none_or(|at| at == position) {
+                call.arguments_ended = true;
+            }
+        }
     }
 
+    pub fn has_waiting_calls(&self) -> bool {
+        !self.waiting_call_indices.is_empty()
+    }
+
+    /// Call where a turn ends (end of stream, a terminal other than `response.completed`, a stream
+    /// error); returns whether there were waiting calls and a pending call can now be dispatched.
+    pub fn end_waiting_calls(&mut self) -> bool {
+        if self.waiting_call_indices.is_empty() {
+            return false;
+        }
+        for index in std::mem::take(&mut self.waiting_call_indices) {
+            if let Some(call) = self.find_call_mut(index) {
+                call.arguments_ended = true;
+            }
+        }
+        self.has_closed_calls()
+    }
+
+    fn has_closed_calls(&self) -> bool {
+        self.pending_calls
+            .iter()
+            .any(FunctionCallInProgress::is_closed)
+    }
+
+    /// Take calls ready for dispatch (see [`FunctionCallInProgress::is_closed`]).
     pub fn take_pending_calls(&mut self) -> Vec<FunctionCallInProgress> {
+        let closed: Vec<_> = if self
+            .pending_calls
+            .iter()
+            .all(FunctionCallInProgress::is_closed)
+        {
+            std::mem::take(&mut self.pending_calls)
+        } else {
+            self.pending_calls
+                .extract_if(.., |call| call.is_closed())
+                .collect()
+        };
+        self.dispatched_tool_call_indices
+            .extend(closed.iter().map(|call| call.output_index));
+        if !self.waiting_call_indices.is_empty() {
+            self.waiting_call_indices
+                .retain(|index| !closed.iter().any(|call| call.output_index == *index));
+        }
+        closed
+    }
+
+    /// Take all pending calls, even those still streaming arguments.
+    pub fn take_half_open_calls(&mut self) -> Vec<FunctionCallInProgress> {
+        self.dispatched_tool_call_indices
+            .extend(self.pending_calls.iter().map(|call| call.output_index));
         std::mem::take(&mut self.pending_calls)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    //! Regression tests for streaming event ordering on image-generation-
-    //! style built-in tool calls.
-    //!
-    //! The bug: when the upstream signalled tool completion with a direct
-    //! `response.output_item.done` event (no preceding
-    //! `response.function_call_arguments.done`), the streaming layer used
-    //! to forward that upstream event to the client. The tool loop then
-    //! emitted its own umbrella `output_item.done` AFTER emitting the
-    //! `<tool>.completed` sub-event — producing the wire sequence
-    //!
-    //!     response.output_item.added
-    //!     response.<tool>.in_progress
-    //!     response.output_item.done       ← duplicate (upstream-forwarded)
-    //!     response.<tool>.generating
-    //!     response.<tool>.completed
-    //!     response.output_item.done       ← tool-loop synthesized
-    //!
-    //! which violates the spec invariant that `response.output_item.done`
-    //! is the LAST event emitted for a given item (see
-    //! `.claude/_audit/openai-responses-api-spec.md` §streaming, events
-    //! L1054-L1072).
-
-    use openai_protocol::event_types::ItemType;
-    use serde_json::json;
-
-    use super::*;
-    use crate::test_support::counting_alloc;
-
-    /// Feed an `output_item.added` for a function_call item so the handler
-    /// has a complete pending call registered.
-    fn bootstrap_function_call_added(handler: &mut StreamingToolHandler) {
-        let data = r#"{
-          "type": "response.output_item.added",
-          "output_index": 0,
-          "item": {
-            "type": "function_call",
-            "id": "fc_test",
-            "call_id": "call_test",
-            "name": "image_generation"
-          }
-        }"#;
-        let _ = handler.process_event(Some("response.output_item.added"), data);
+fn keep_obfuscation(kept: &mut Option<String>, text: &str) {
+    match kept.as_mut() {
+        Some(buffer) => text.clone_into(buffer),
+        None => *kept = Some(text.to_owned()),
     }
-
-    #[test]
-    fn output_item_done_triggers_execute_tools_without_forwarding() {
-        // When the upstream signals tool-call completion via
-        // `output_item.done` for a function_call item (no preceding
-        // `function_call_arguments.done`), the handler must ask the
-        // caller NOT to forward the triggering event — the tool loop
-        // will emit its own umbrella `output_item.done` at the correct
-        // position after `response.<tool>.completed`.
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        bootstrap_function_call_added(&mut handler);
-
-        let done_event = r#"{
-          "type": "response.output_item.done",
-          "output_index": 0,
-          "item": {
-            "type": "function_call",
-            "id": "fc_test",
-            "call_id": "call_test",
-            "name": "image_generation",
-            "arguments": "{}",
-            "status": "completed"
-          }
-        }"#;
-
-        let action = handler.process_event(Some("response.output_item.done"), done_event);
-
-        match action {
-            StreamAction::ExecuteTools {
-                forward_triggering_event,
-            } => assert!(
-                !forward_triggering_event,
-                "output_item.done must be suppressed to avoid a duplicate umbrella event"
-            ),
-            other => panic!("expected ExecuteTools, got {other:?}"),
-        }
-    }
-
-    /// Assert that an `output_item.done` for `item_type` is suppressed (the
-    /// gate returns `ExecuteTools { forward_triggering_event: false }`) when
-    /// a tool call is already pending. The gate must match every hosted
-    /// tool-call item type — OpenAI cloud passthrough of native hosted
-    /// tools (which emits the item directly with its hosted-tool type) would
-    /// otherwise slip through and send a duplicate umbrella event to the
-    /// wire.
-    fn assert_output_item_done_suppressed_for_hosted_tool(item_type: &str) {
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        bootstrap_function_call_added(&mut handler);
-
-        let done_event = format!(
-            r#"{{
-              "type": "response.output_item.done",
-              "output_index": 0,
-              "item": {{
-                "type": "{item_type}",
-                "id": "hosted_test",
-                "status": "completed"
-              }}
-            }}"#
-        );
-
-        let action = handler.process_event(Some("response.output_item.done"), &done_event);
-
-        match action {
-            StreamAction::ExecuteTools {
-                forward_triggering_event,
-            } => assert!(
-                !forward_triggering_event,
-                "output_item.done for {item_type} must be suppressed to avoid a duplicate umbrella event"
-            ),
-            other => panic!("expected ExecuteTools for {item_type}, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn output_item_done_suppressed_for_image_generation_call() {
-        // OpenAI cloud passthrough emits the `image_generation_call` item
-        // directly — the umbrella `output_item.done` that upstream sends
-        // before `response.image_generation_call.completed` must be
-        // suppressed so the tool loop's umbrella lands at the right spot.
-        assert_output_item_done_suppressed_for_hosted_tool(ItemType::IMAGE_GENERATION_CALL);
-    }
-
-    #[test]
-    fn output_item_done_suppressed_for_web_search_call() {
-        // Hosted `web_search_call` items emitted directly by upstream
-        // must also trigger suppression — the tool loop emits
-        // `response.web_search_call.completed` followed by its own
-        // `output_item.done` at the correct position.
-        assert_output_item_done_suppressed_for_hosted_tool(ItemType::WEB_SEARCH_CALL);
-    }
-
-    #[test]
-    fn output_item_done_suppressed_for_code_interpreter_call() {
-        // Hosted `code_interpreter_call` items share the ordering
-        // contract with the other tool-call item types.
-        assert_output_item_done_suppressed_for_hosted_tool(ItemType::CODE_INTERPRETER_CALL);
-    }
-
-    #[test]
-    fn output_item_done_suppressed_for_file_search_call() {
-        // Hosted `file_search_call` items share the ordering contract
-        // with the other tool-call item types.
-        assert_output_item_done_suppressed_for_hosted_tool(ItemType::FILE_SEARCH_CALL);
-    }
-
-    #[test]
-    fn output_item_done_for_unobserved_hosted_tool_output_index_forwards() {
-        // When the handler has seen NEITHER a function_call_added (MCP
-        // dispatch path) NOR an output_item.added for a hosted tool-call
-        // type (native passthrough path) at the done event's
-        // output_index, the gate must forward. Dropping the umbrella
-        // without having observed the item's start would silently
-        // swallow an `output_item.done` that no one else is going to
-        // re-emit.
-        //
-        // This scenario models a truly spurious/unexpected
-        // `output_item.done` whose matching `output_item.added` never
-        // arrived — the safe action is to forward it rather than drop.
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        // Pending function_call at output_index 0 (MCP dispatch).
-        bootstrap_function_call_added(&mut handler);
-
-        // `output_item.done` at output_index 1 with NO preceding
-        // `output_item.added` — neither MCP-dispatch nor native
-        // passthrough tracking recorded this index.
-        let done_event = r#"{
-          "type": "response.output_item.done",
-          "output_index": 1,
-          "item": {
-            "type": "web_search_call",
-            "id": "ws_passthrough",
-            "status": "completed",
-            "action": {"type": "search"}
-          }
-        }"#;
-
-        let action = handler.process_event(Some("response.output_item.done"), done_event);
-
-        assert!(
-            matches!(action, StreamAction::Forward),
-            "output_item.done for an index the handler never observed via output_item.added \
-             must forward — suppressing here would drop the umbrella permanently; got {action:?}"
-        );
-    }
-
-    #[test]
-    fn arguments_done_triggers_execute_tools_with_forwarding() {
-        // Forwarding is safe for `function_call_arguments.done` because it
-        // becomes `mcp_call_arguments.done` — a sub-event that belongs
-        // BEFORE `response.<tool>.completed` per spec sub-event ordering.
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        bootstrap_function_call_added(&mut handler);
-
-        let args_done = r#"{
-          "type": "response.function_call_arguments.done",
-          "output_index": 0,
-          "item_id": "fc_test",
-          "arguments": "{}"
-        }"#;
-
-        let action =
-            handler.process_event(Some("response.function_call_arguments.done"), args_done);
-
-        match action {
-            StreamAction::ExecuteTools {
-                forward_triggering_event,
-            } => assert!(
-                forward_triggering_event,
-                "function_call_arguments.done forwards as mcp_call_arguments.done"
-            ),
-            other => panic!("expected ExecuteTools, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn output_item_done_for_unrelated_item_forwards_even_with_pending_call() {
-        // Regression for PR #1369 review (chatgpt-codex-connector P1):
-        // suppression must be gated on the done event's item type. When a
-        // function_call is queued AND an unrelated `output_item.done` for a
-        // message / reasoning / mcp_list_tools block arrives, the umbrella
-        // event for that sibling item must pass through untouched so the
-        // client sees its completion. Only the function_call's own
-        // `output_item.done` should be suppressed (the tool loop will emit
-        // the correct umbrella at its proper position).
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        bootstrap_function_call_added(&mut handler);
-
-        let done_event = r#"{
-          "type": "response.output_item.done",
-          "output_index": 1,
-          "item": {
-            "type": "message",
-            "id": "msg_sibling",
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "hello"}]
-          }
-        }"#;
-
-        let action = handler.process_event(Some("response.output_item.done"), done_event);
-
-        assert!(
-            matches!(action, StreamAction::Forward),
-            "sibling output_item.done must forward even while a function_call is pending; got {action:?}"
-        );
-    }
-
-    #[test]
-    fn output_item_done_without_pending_calls_forwards() {
-        // Non-function-call umbrella `output_item.done` events (messages,
-        // mcp_list_tools items, etc.) must pass through unchanged. This
-        // prevents regressing the path where the assistant emits a plain
-        // text message after tool execution completes.
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-
-        let done_event = r#"{
-          "type": "response.output_item.done",
-          "output_index": 0,
-          "item": {
-            "type": "message",
-            "id": "msg_test",
-            "status": "completed",
-            "role": "assistant",
-            "content": []
-          }
-        }"#;
-
-        let action = handler.process_event(Some("response.output_item.done"), done_event);
-
-        assert!(
-            matches!(action, StreamAction::Forward),
-            "expected Forward for an umbrella output_item.done on a non-tool item, got {action:?}"
-        );
-    }
-
-    // ========================================================================
-    // R6.7c — native passthrough suppression.
-    //
-    // When OpenAI cloud passthrough streams a hosted tool-call item
-    // directly (e.g. `image_generation_call` emitted end-to-end rather
-    // than wrapped as a `function_call` we intercept), R6.7b's
-    // `belongs_to_pending_call` guard short-circuits the gate because
-    // `handle_output_item_added` only registers `function_call` /
-    // `function_tool_call` types in `pending_calls`. The duplicate
-    // umbrella then reached the wire mis-ordered before
-    // `response.<type>.completed` and broke the spec invariant.
-    //
-    // R6.7c extends the gate with an OR-branch: an `output_item.added`
-    // for a hosted tool-call type records the output_index in
-    // `native_passthrough_tool_call_indices`, and the matching
-    // `output_item.done` returns `StreamAction::Drop` so the caller
-    // drops the upstream envelope without kicking the tool loop. The
-    // R6.7b MCP-dispatch branch is untouched — both paths coexist.
-    // ========================================================================
-
-    /// Feed an `output_item.added` for a hosted tool-call type so the
-    /// handler records the index in `native_passthrough_tool_call_indices`.
-    fn bootstrap_native_hosted_tool_added(
-        handler: &mut StreamingToolHandler,
-        item_type: &str,
-        output_index: usize,
-        item_id: &str,
-    ) {
-        let added_event = format!(
-            r#"{{
-              "type": "response.output_item.added",
-              "output_index": {output_index},
-              "item": {{
-                "type": "{item_type}",
-                "id": "{item_id}",
-                "status": "in_progress"
-              }}
-            }}"#
-        );
-        let _ = handler.process_event(Some("response.output_item.added"), &added_event);
-    }
-
-    /// Assert that an `output_item.done` for a hosted tool-call item at
-    /// `output_index` is dropped (the gate returns `StreamAction::Drop`)
-    /// after the corresponding upstream `output_item.added` was observed.
-    /// This is the R6.7c native-passthrough case: no MCP dispatch, no
-    /// pending call — just upstream emitting the item directly and the
-    /// gate needing to drop the mis-ordered umbrella.
-    fn assert_native_passthrough_done_drops(item_type: &str) {
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        // Only upstream's `output_item.added` — no MCP-dispatched function
-        // call is pending.
-        bootstrap_native_hosted_tool_added(&mut handler, item_type, 0, "native_test");
-
-        let done_event = format!(
-            r#"{{
-              "type": "response.output_item.done",
-              "output_index": 0,
-              "item": {{
-                "type": "{item_type}",
-                "id": "native_test",
-                "status": "completed"
-              }}
-            }}"#
-        );
-
-        let action = handler.process_event(Some("response.output_item.done"), &done_event);
-
-        assert!(
-            matches!(action, StreamAction::Drop),
-            "output_item.done for native-passthrough {item_type} must be dropped — \
-             upstream emits a duplicate/mis-ordered umbrella, dropping preserves wire \
-             ordering; got {action:?}"
-        );
-    }
-
-    #[test]
-    fn output_item_done_dropped_for_native_passthrough_image_generation_call() {
-        // R6.7c: OpenAI cloud passthrough emits `image_generation_call`
-        // directly. With R6.7b alone the mis-ordered umbrella leaked to
-        // the wire because the item was not tracked in `pending_calls`.
-        // The R6.7c branch drops it based on the observed `output_item.added`.
-        assert_native_passthrough_done_drops(ItemType::IMAGE_GENERATION_CALL);
-    }
-
-    #[test]
-    fn output_item_done_dropped_for_native_passthrough_web_search_call() {
-        assert_native_passthrough_done_drops(ItemType::WEB_SEARCH_CALL);
-    }
-
-    #[test]
-    fn output_item_done_dropped_for_native_passthrough_code_interpreter_call() {
-        assert_native_passthrough_done_drops(ItemType::CODE_INTERPRETER_CALL);
-    }
-
-    #[test]
-    fn output_item_done_dropped_for_native_passthrough_file_search_call() {
-        assert_native_passthrough_done_drops(ItemType::FILE_SEARCH_CALL);
-    }
-
-    #[test]
-    fn native_passthrough_gate_coexists_with_mcp_dispatch_gate() {
-        // R6.7c invariant: both branches of the gate must fire correctly when
-        // a single stream carries an MCP-dispatched function_call at one
-        // output_index AND a native-passthrough hosted tool-call at
-        // another. The function_call's done goes through the
-        // `ExecuteTools` branch (R6.7b); the hosted tool-call's done goes
-        // through the `Drop` branch (R6.7c). Neither re-narrows the other.
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-
-        // MCP-dispatch path: function_call at output_index 0.
-        bootstrap_function_call_added(&mut handler);
-
-        // Native passthrough path: image_generation_call at output_index 1.
-        bootstrap_native_hosted_tool_added(
-            &mut handler,
-            ItemType::IMAGE_GENERATION_CALL,
-            1,
-            "ig_native",
-        );
-
-        // First done — hosted-tool at output_index 1 should Drop.
-        let passthrough_done = r#"{
-          "type": "response.output_item.done",
-          "output_index": 1,
-          "item": {
-            "type": "image_generation_call",
-            "id": "ig_native",
-            "status": "completed"
-          }
-        }"#;
-        let action = handler.process_event(Some("response.output_item.done"), passthrough_done);
-        assert!(
-            matches!(action, StreamAction::Drop),
-            "native passthrough hosted-tool done must Drop; got {action:?}"
-        );
-
-        // Second done — function_call at output_index 0 should
-        // ExecuteTools (the MCP-dispatch branch). This confirms R6.7c did
-        // not accidentally funnel the function_call into the new branch.
-        let function_call_done = r#"{
-          "type": "response.output_item.done",
-          "output_index": 0,
-          "item": {
-            "type": "function_call",
-            "id": "fc_test",
-            "call_id": "call_test",
-            "name": "image_generation",
-            "arguments": "{}",
-            "status": "completed"
-          }
-        }"#;
-        let action = handler.process_event(Some("response.output_item.done"), function_call_done);
-        match action {
-            StreamAction::ExecuteTools {
-                forward_triggering_event,
-            } => assert!(
-                !forward_triggering_event,
-                "MCP-dispatch branch must still suppress the upstream umbrella"
-            ),
-            other => panic!(
-                "function_call done must go through the MCP-dispatch branch (ExecuteTools), got {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn native_passthrough_done_drops_even_when_pending_function_call_complete() {
-        // R6.7c must not depend on `pending_calls` being empty. When an
-        // MCP-dispatched function_call is in-flight (has_complete_calls()
-        // is true) AND a native passthrough hosted-tool done arrives at
-        // a different output_index, the passthrough path must still
-        // Drop — `belongs_to_pending_call` for the done's own index is
-        // false, so the R6.7b branch cleanly declines and the R6.7c branch
-        // fires.
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        bootstrap_function_call_added(&mut handler); // complete pending call @ idx 0
-        bootstrap_native_hosted_tool_added(&mut handler, ItemType::WEB_SEARCH_CALL, 2, "ws_native");
-
-        let done_event = r#"{
-          "type": "response.output_item.done",
-          "output_index": 2,
-          "item": {
-            "type": "web_search_call",
-            "id": "ws_native",
-            "status": "completed",
-            "action": {"type": "search"}
-          }
-        }"#;
-
-        let action = handler.process_event(Some("response.output_item.done"), done_event);
-        assert!(
-            matches!(action, StreamAction::Drop),
-            "native passthrough done at a non-pending-call index must Drop even when a \
-             function_call is pending elsewhere; got {action:?}"
-        );
-    }
-
-    #[test]
-    fn output_item_added_for_native_passthrough_still_forwards() {
-        // R6.7c records the output_index for later drop-gating but must
-        // still forward the `output_item.added` itself so the client
-        // sees the item come into existence. Only the mis-ordered
-        // `output_item.done` is dropped.
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-
-        let added_event = r#"{
-          "type": "response.output_item.added",
-          "output_index": 0,
-          "item": {
-            "type": "image_generation_call",
-            "id": "ig_native",
-            "status": "in_progress"
-          }
-        }"#;
-
-        let action = handler.process_event(Some("response.output_item.added"), added_event);
-        assert!(
-            matches!(action, StreamAction::Forward),
-            "native passthrough output_item.added must still forward; got {action:?}"
-        );
-    }
-
-    #[test]
-    fn native_passthrough_second_output_item_done_forwards_after_first_dropped() {
-        // R6.7c one-shot invariant (CodeRabbit P1 fix): the first
-        // (mis-ordered) upstream `output_item.done` for a native
-        // passthrough item is dropped, but upstream then re-emits a
-        // correctly-ordered `output_item.done` after
-        // `response.<type>.completed`. That second envelope MUST be
-        // forwarded so the client sees the terminal umbrella for the
-        // item — otherwise the spec's "output_item.done is the LAST
-        // event" invariant fails on the client side.
-        //
-        // The implementation removes the passthrough index from
-        // `native_passthrough_tool_call_indices` on the first drop, so
-        // the second done falls through to the `Forward` branch.
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        bootstrap_native_hosted_tool_added(
-            &mut handler,
-            ItemType::IMAGE_GENERATION_CALL,
-            0,
-            "ig_native",
-        );
-
-        let done_event = r#"{
-          "type": "response.output_item.done",
-          "output_index": 0,
-          "item": {
-            "type": "image_generation_call",
-            "id": "ig_native",
-            "status": "completed"
-          }
-        }"#;
-
-        // First done (mis-ordered, arrives BEFORE `<type>.completed`) —
-        // must be dropped.
-        let first_action = handler.process_event(Some("response.output_item.done"), done_event);
-        assert!(
-            matches!(first_action, StreamAction::Drop),
-            "first output_item.done for native passthrough must Drop; got {first_action:?}"
-        );
-
-        // Second done (correctly-ordered, arrives AFTER
-        // `<type>.completed`) — must be forwarded so the client sees
-        // the terminal umbrella.
-        let second_action = handler.process_event(Some("response.output_item.done"), done_event);
-        assert!(
-            matches!(second_action, StreamAction::Forward),
-            "second output_item.done for native passthrough must Forward after the first \
-             dropped envelope consumed the passthrough-index entry; got {second_action:?}"
-        );
-    }
-
-    #[test]
-    fn is_tool_call_item_type_covers_function_call_and_hosted_builtins() {
-        // Pin the suppression-gate set: function_call variants + hosted
-        // builtins. `mcp_call` is NOT included — those umbrellas are
-        // emitted by the tool loop, not forwarded from upstream.
-        // Adding a new hosted format must flip this set automatically via
-        // openai_bridge::is_hosted_tool_call_item_type — no edit here.
-        for ty in [
-            ItemType::FUNCTION_CALL,
-            ItemType::FUNCTION_TOOL_CALL,
-            ItemType::WEB_SEARCH_CALL,
-            ItemType::CODE_INTERPRETER_CALL,
-            ItemType::FILE_SEARCH_CALL,
-            ItemType::IMAGE_GENERATION_CALL,
-        ] {
-            assert!(
-                is_tool_call_item_type(ty),
-                "{ty} must be classified as a tool-call item type"
-            );
-        }
-        for ty in [
-            ItemType::MCP_CALL,
-            ItemType::MCP_LIST_TOOLS,
-            ItemType::FUNCTION_CALL_OUTPUT,
-            "message",
-            "reasoning",
-        ] {
-            assert!(
-                !is_tool_call_item_type(ty),
-                "{ty} must NOT be classified as a tool-call item type"
-            );
-        }
-    }
-
-    /// A relayed event whose data payload spans lines (an upstream that
-    /// indents or splits its JSON over `data:` lines, which the SSE reader
-    /// joins) reaches the stored record whole: the record is built from the
-    /// value the relay parsed, not from a block rebuilt around the payload.
-    #[test]
-    fn an_event_whose_data_spans_lines_reaches_the_record_whole() {
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        let created = "{\n  \"type\": \"response.created\",\n  \"response\": {\"id\": \"resp_lines\", \"output\": []}\n}";
-
-        let action = handler.process_event(Some("response.created"), created);
-
-        assert!(matches!(action, StreamAction::Forward), "{action:?}");
-        assert_eq!(handler.original_response_id(), Some("resp_lines"));
-        let record = handler
-            .accumulator
-            .into_final_response()
-            .expect("the created event is on record");
-        assert_eq!(record["id"], json!("resp_lines"));
-    }
-
-    /// The relay hands the accumulator the event it parsed: a relayed text
-    /// delta and a relayed `response.completed` of four output items each
-    /// cost the one parse, with no block rebuilt and no second parse behind
-    /// it. The counts are printed for the Numbers table.
-    #[test]
-    #[expect(
-        clippy::print_stderr,
-        reason = "the count a pin reads is printed for the Numbers table"
-    )]
-    fn a_relayed_event_is_parsed_once() {
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        let delta = serde_json::to_string(&json!({
-            "type": "response.output_text.delta",
-            "sequence_number": 7,
-            "item_id": "msg_0123456789abcdef0123456789abcdef",
-            "output_index": 0,
-            "content_index": 0,
-            "delta": "a dozen words of answer text that a model streams per step ",
-        }))
-        .expect("a delta event");
-        let items: Vec<Value> = (0..4)
-            .map(|i| {
-                json!({"type": "message", "id": format!("msg_{i}"), "role": "assistant", "status": "completed",
-                    "content": [{"type": "output_text", "text": format!("paragraph {i}: a few sentences of answer text, long enough to live on the heap"), "annotations": []}]})
-            })
-            .collect();
-        let completed = serde_json::to_string(&json!({
-            "type": "response.completed",
-            "sequence_number": 8,
-            "response": {"id": "resp_pinned", "object": "response", "status": "completed", "model": "m",
-                "output": items, "usage": {"input_tokens": 120, "output_tokens": 480, "total_tokens": 600}},
-        }))
-        .expect("a completed event");
-
-        let before = counting_alloc::calls();
-        let delta_action = handler.process_event(Some("response.output_text.delta"), &delta);
-        let delta_calls = counting_alloc::calls() - before;
-        let before = counting_alloc::calls();
-        let completed_action = handler.process_event(Some("response.completed"), &completed);
-        let completed_calls = counting_alloc::calls() - before;
-
-        eprintln!(
-            "a relayed text delta: {delta_calls} allocation calls; a relayed response.completed of four output items: {completed_calls} allocation calls"
-        );
-        assert!(
-            matches!(delta_action, StreamAction::Forward),
-            "{delta_action:?}"
-        );
-        assert!(
-            matches!(completed_action, StreamAction::Forward),
-            "{completed_action:?}"
-        );
-        assert_eq!(
-            handler
-                .accumulator
-                .into_final_response()
-                .map(|r| r["id"].clone()),
-            Some(json!("resp_pinned"))
-        );
-        assert_eq!(
-            delta_calls, PINNED_DELTA_CALLS,
-            "the relayed delta's allocation calls changed"
-        );
-        assert_eq!(
-            completed_calls, PINNED_COMPLETED_CALLS,
-            "the relayed response.completed's allocation calls changed"
-        );
-    }
-
-    /// Allocation calls of the relayed text delta above, today.
-    const PINNED_DELTA_CALLS: usize = 13;
-    /// Allocation calls of the relayed `response.completed` above, today.
-    const PINNED_COMPLETED_CALLS: usize = 204;
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/openai/mcp/tool_handler/tests.rs"]
+mod tests;

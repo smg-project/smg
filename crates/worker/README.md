@@ -7,8 +7,8 @@ what a worker is on the wire, and the runtime a process needs to host
 workers. The wire types are the default layer: a crate that only reads or
 writes them links six crates and nothing else. The runtime sits behind the
 `runtime` feature: the worker itself, the registry, the connection to its
-engine, health, load monitoring, the KV event collector and metrics. The
-gateway hosts the runtime; the other crates of the workspace take only the
+engine, health, load monitoring, the KV event collector, the job queue and
+metrics. The gateway hosts the runtime. Other crates of the workspace take the
 layer they need.
 
 What it holds:
@@ -25,6 +25,9 @@ What it holds:
   that collects each worker's load report.
 - **KV cache events.** The collector of the KV cache events an engine pushes,
   and the port to the host's sink that applies them.
+- **Jobs.** The worker jobs port that the health manager, discovery and
+  registration ask through, and the queue that dispatches and tracks a host's
+  jobs.
 - **Metrics.** The worker's metric writers, and the store that drops a
   worker's series when the worker leaves.
 - **The wire types and the proto.** A worker's spec, info, status and load
@@ -32,8 +35,8 @@ What it holds:
   `proto/common.proto`: the messages every engine's gRPC service shares.
 
 What it does not hold: **routing**. No routing policy lives here. Choosing a
-worker for a request is the job of the gateway and of the policy controller
-(`crates/policy_controller`).
+worker for a request is the job of the gateway and of Grand Central
+(`crates/grand_central`).
 
 On this page:
 
@@ -64,8 +67,8 @@ The default feature set is empty, so every other layer is asked for by name.
 | `axum` | The HTTP responses of the admin types. | | `axum` | A crate that answers the admin API. |
 | `metrics` | What the worker's metric writers share with a host's: the bounded label set, the one set of model labels and the handles a record keeps. | | `dashmap`, `rustc-hash` | A crate with metric writers of its own. `smg-external-router` is one. |
 | `proto` | `common_proto`: the Rust types of `proto/common.proto`. The build then runs `protoc`. | | `prost`, `prost-build` | A crate that speaks gRPC to an engine. `smg-grpc-client` is one. |
-| `runtime` | The worker runtime: the worker and its builder, the registry, health, the load monitor, the metric writers, the engine handle and the collector of the KV cache events. | `metrics`, `proto` | `anyhow`, `arc-swap`, `async-trait`, `chrono`, `futures`, `kv-index`, `metrics`, `metrics-exporter-prometheus`, `metrics-util`, `once_cell`, `openmetrics-parser`, `parking_lot`, `quanta`, `reqwest`, `rustls`, `thiserror`, `tokio`, `tonic`, `tracing`, `uuid` | The process that hosts the workers. The gateway is one. |
-| `test-util` | `test_support`: what a test builds its workers with, a scripted engine among it. It also opens the test readers and hooks of the registry, the series store, the label interner and the KV event collector. | `runtime` | `tonic-prost` | The tests of a crate that hosts the runtime. |
+| `runtime` | The worker runtime: the worker and its builder, the registry, health, the load monitor, the metric writers, the engine handle, the collector and apply rules for KV cache events, and the job queue. | `metrics`, `proto` | `anyhow`, `arc-swap`, `async-trait`, `blake3`, `chrono`, `futures`, `kv-index`, `metrics`, `metrics-exporter-prometheus`, `metrics-util`, `once_cell`, `openmetrics-parser`, `parking_lot`, `quanta`, `reqwest`, `rustls`, `thiserror`, `tokio`, `tonic`, `tracing`, `uuid`, `webpki-roots` | The process that hosts the workers. The gateway is one. |
+| `test-util` | `test_support`: what a test builds its workers with, a scripted engine among it. It also opens the test readers and hooks of the registry, the series store, the label interner, the KV event collector and the job queue. | `runtime` | `tonic-prost` | The tests of a crate that hosts the runtime. |
 | `workflow` | `workflow`: the worker side of the workflows a host runs over its workers. A removal in registry order selects and drains workers, then removes them from the registry. In door order it selects workers and waits for them to settle between the host's drain and removal. It also holds a local worker's detection and creation at registration (connection and runtime detection, metadata and data-parallel reads, then the worker objects), the data the steps pass along, and the host trait they read. | `runtime` | `wfaas` | A host that registers or removes workers by a workflow. The gateway is one. |
 
 "Turns on" names other features of this crate. "Pulls in" names the crates a
@@ -211,7 +214,10 @@ What the block shows:
   its check is due. A `Pending` worker becomes `Ready` after enough probes
   pass in a row, two by default. A `Ready` worker becomes `NotReady` after
   enough fail in a row, three by default. Keep the returned `WorkerManager`:
-  dropping it stops the checks.
+  dropping it stops the checks. A host that keeps a worker's status elsewhere
+  hands its sink to `WorkerManager::start_with_sink`, or to
+  `WorkerManager::maybe_start_with_sink`, which starts the loop only where
+  `WorkerManager::maybe_start` would.
 - **`None` leaves the `WorkerJobs` port empty.** The manager then asks nobody
   to remove a failed worker or to read a worker's labels again.
   `UnhealthyRemovalScope::Disabled` says the same of removal: a failed worker
@@ -247,9 +253,10 @@ worker: the admin API takes it as input and returns it as output, so only
 report in it (`SchedulerLoadSnapshot`) holds fixed figures and the values an
 engine reports by name (`NamedValue`). The named values are those of the
 rank's newest record: a pushed record's list takes the place of the last.
-What a pushed record names past the list's bounds is dropped and counted by
-worker in `smg_engine_load_values_dropped_total`. They live in the `worker`
-module, and the model card in `model_card`.
+What a pushed record or a polled answer names past the list's bounds is
+dropped and counted by worker in `smg_engine_load_values_dropped_total`. A
+`values` key of another shape fails no answer: it reads as no list. These
+types live in the `worker` module, and the model card in `model_card`.
 
 The proto is one file, `proto/common.proto`, package `smg.grpc.common`. It
 declares the messages every engine's gRPC service shares: the tokenizer's
@@ -296,10 +303,11 @@ A port is a trait this crate calls and a host implements.
 | `EngineConnector` | `connection::engine` | How to connect a gRPC or ZMQ worker to its engine, and how to dial a gRPC address once. | Its gRPC and ZMQ connector. |
 | `EngineConnection` | `connection::engine` | The calls the runtime makes on a connected engine: liveness, the health and load reads, the labels the engine reports of its model and of itself, the admin calls and the two pushed streams. | Its client of an engine. |
 | `ConnectorDefault` | `connection::engine` | The connector a builder uses when it is handed none. | The same connector. |
-| `WorkerJobs` | `jobs` | How to remove workers at an address, how to read a worker's labels again, how to register a worker, and whether a job of an address is in flight. | Its job queue. |
-| `LoadSink` | `load::port` | What a pushed record or a poll's answer means for routing: the receipts and the poll decision, the overload verdict, what its readers cache. | Nothing to write for the crate's own sink: `WorkerMonitor::new` builds it over the registry and the routing side. A host with a load store of its own writes this trait and hands it to `WorkerMonitor::with_sink`. |
+| `WorkerJobs` | `jobs` | How to remove workers at an address, how to read a worker's labels again, how to register a worker, and whether a job of an address is in flight. | Nothing to write: the crate's `JobQueue` implements it over the host's `JobHost`, for a job type that accepts a `WorkerJob`. |
+| `JobHost` | `jobs::queue` | What jobs the queue takes and how they run. | Its application context. |
+| `LoadSink` | `load::port` | What a pushed record or a poll's answer means for routing: the receipts and the poll decision, the overload verdict, what its readers cache. | Nothing to write: `WorkerMonitor::new` builds the crate's own sink over the registry and the routing side. A host with a load store of its own writes this trait and hands it to `WorkerMonitor::with_sink`. |
 | `LoadConsumer` | `load::monitor` | Whether a reader wants loads, and how to trim what readers booked on a worker. | Its policy registry. |
-| `HealthSink` | `health::port` | What a probe's outcome or a connect signal does to a worker's status. | Nothing to write: the crate's registry is the sink, and `WorkerManager::start` hands it. |
+| `HealthSink` | `health::port` | What a probe's outcome or a connect signal does to a worker's status, and that a worker's liveness veto moved. | Nothing to write: the crate's registry is the sink, and `WorkerManager::start` hands it. The collector calls `liveness_moved` when a worker's liveness veto may have moved. A host that keeps the veto outside the worker object implements it, and the default does nothing. |
 | `RequestCompletionSink` | `identity::basic` | What to do when a request on a worker ends. | The sink its policy registry installs. |
 | `KvEventSink` | `kv_events::port` | What to do with the KV cache events a worker's stream brings: keep each rank's cursor, apply what it admits, and drop a worker's blocks when it leaves. | The sink over its KV indexes. |
 | `KvEventHost` | `kv_events` | What a worker's events subscription feeds: the sink its task opens, and what goes when a model's last events subscription is gone. | Its index side: the models' KV indexes. |
@@ -312,16 +320,73 @@ for a host that needs them: one with gRPC or ZMQ workers, one that removes
 failed workers, one whose routing books requests, one that keeps an index of
 the engines' KV caches, one that runs the worker workflows.
 
-The KV event collector keeps one task a worker (`KvEventCollector`). A host
+The KV event collector keeps one task a stream (`KvEventCollector`). A host
 adds a worker with the `SubscriptionKind` it wants and removes it. The
-collector starts the task, restarts it when the worker is registered again
-under its address, and ends it.
+collector starts the worker's stream, restarts it when the worker is
+registered again under its address, and ends it. The rank workers of a
+data-parallel gRPC engine that ask for its load records alone
+(`SubscriptionKind::Loads`) share one stream, which carries every rank's
+record. A rank joins that stream while it runs. A rank that leaves, or is
+registered again, ends it, and a stream starts for the ranks that are left.
 
 The collector is built over a `KvEventHost`, which says what an events
 subscription feeds: `enroll` when the subscription is added, `open` when its
 task opens the worker's place in the sink, and `model_left` when a model's
 last events subscription is gone. A subscription for the pushed load records
 alone (`SubscriptionKind::Loads`) calls none of the three.
+
+## The constrained decoding labels
+
+A gateway that shapes a request's grammar itself reads three labels of a
+worker, parsed once when the worker is built (`WorkerMetadata::decoding`). An
+engine's servicer reports them in its server info, and a label set on the
+worker's spec wins over the report.
+
+| Label | Values | A worker without it |
+|---|---|---|
+| `constrained_decoding` | `requested`, `always` | Reads as `requested`: a grammar only when the request asks for one. Another value fails the registration. |
+| `constrained_decoding_start` | `first_token`, `after_reasoning` | Names no start. Another value reads the same. |
+| `structural_tag_vocabulary` | `older` | Takes the current vocabulary. |
+
+`constrained_decoding_start` says where the engine starts a grammar on a
+prompt that leaves the model inside its thought. A forced tool call or a JSON
+answer on such a prompt is shaped by it:
+
+| The label | A forced tool call | A JSON answer |
+|---|---|---|
+| `first_token` | The thought, its close, then the calls. | The closed thought, then the schema. |
+| `after_reasoning` | The bare calls. | The schema alone. |
+| none | The call's JSON schema alone. | The schema alone. |
+
+The shapes of a worker that names no start fit an engine of either kind. They
+cost an engine that starts at the first token the thought: it is held to the
+JSON at once. A forced call is shaped before a worker is selected, by the
+start the model's workers name together, so one worker without the label
+holds every forced call of its model to the schema on such a prompt. On a
+prompt that ends outside a thought, a worker without the label is sent the
+grammar a worker labelled `first_token` is sent, except for a JSON answer on a
+table whose thought is a message of its own: there it is sent the grammar of a
+worker labelled `after_reasoning`, whose way into the answer is optional.
+
+A registration warns once of a worker that names no start, where a
+gateway-shaped grammar reaches it: a worker on the gRPC pipeline, of a role
+that generates tokens, on a runtime whose request carries a constraint. It
+says nothing where the read of a gRPC engine found nothing (its connection or
+its model info failed): the engine has named nothing yet, and the label
+refresh of the worker's first transition into service reads it again. A read
+whose server info alone failed keeps the model info and still warns. A label
+refresh says the same, once, of a worker it leaves without a start: the
+engine named one before and names none now, or the worker was registered on
+a read that found nothing and its first refresh names none either. A ZMQ
+engine names no start at its handshake: its host writes what it knows ahead
+of the handshake, and a gateway writes `first_token`. In the worker list a
+worker that names no start is an entry whose `labels` hold neither value of
+`constrained_decoding_start`. To set the label by hand, put it among the
+labels of the worker's spec:
+
+```json
+{"url": "grpc://worker:9000", "labels": {"constrained_decoding_start": "first_token"}}
+```
 
 ## Versioning
 
@@ -332,10 +397,11 @@ commits say: at `0.y.z` the minor number moves. The reason is the dependent
 that builds its messages from the file: its published copy would otherwise
 resolve to the new version and build messages that gained a field.
 
-For any other change under `crates/worker` the step follows the commits: major
-for a breaking one, minor for a `feat`, patch otherwise. The Python package
-`smg-grpc-proto` ships the proto file through a link, so its version moves
-with the file too.
+For any other change under `crates/worker` the step follows the commits: a
+breaking one leaves the caret (major from 1.0 on, the minor at `0.y.z`, the
+patch at `0.0.z`), a `feat` moves the minor, anything else the patch. The
+Python package `smg-grpc-proto` ships the proto file through a link, so its
+version moves with the file too.
 
 ## Where things are
 
@@ -346,8 +412,8 @@ is always there.
 |---|---|---|
 | `health` | | The overload thresholds. With `runtime`: the health manager, liveness, the circuit breaker, the resilience settings and the probe of a bootstrap port. |
 | `identity` | | A worker's address, parsed once and keyed, and the sampling defaults a worker reports. With `runtime`: the `Worker` trait, `BasicWorker`, its builder, its metadata, the worker errors and the door a worker's address passes. |
-| `kv_events` | | The port between the collector of the KV cache events an engine pushes and a host's sink. With `runtime`: the collector, which keeps one task a worker, and the port of its host. |
-| `labels` | | The labels of a worker's spec that the worker's own code and its hosts read, and `flat_labels`, which turns an engine's answer into a flat map of labels. |
+| `kv_events` | | The port between the collector of the KV cache events an engine pushes and a host's sink. With `runtime`, the collector keeps one task a stream, the host supplies the sink, and `apply` puts events into an index. |
+| `labels` | | The labels of a worker's spec that the worker's own code and its hosts read, and `flat_labels`, which turns an engine's answer into a flat map of labels. With `runtime`: the rule for the media a worker processes by reference, `accepts_media_refs` and `runs_gateway_pipeline`. |
 | `metrics_labels` | | The metric label values the worker's writers share with a host's. |
 | `model_card` | | The model card a worker serves. |
 | `model_type` | | The endpoints a model supports. |
@@ -357,9 +423,10 @@ is always there.
 | `metrics` | `metrics` | The label mechanism shared with a host's writers. With `runtime`: the worker's metric writers and their series store. |
 | `common_proto` | `proto` | The Rust types of `proto/common.proto`. |
 | `connection` | `runtime` | The engine handle a host implements, the HTTP client factory and the cache of worker-directed clients. |
-| `jobs` | `runtime` | The port to a host's job queue, and how a registration writes its address. |
+| `inference_pool` | | The key of the Gateway API `InferencePool` a worker belongs to (`{namespace}/{name}`) and the `smg.ai/inference-pool` label that carries it. With `runtime`: the reads of a worker's pool and the narrowing of a registry read to one pool. |
+| `jobs` | `runtime` | The worker jobs port, the jobs it submits, and the queue that dispatches and tracks a host's jobs. |
 | `load` | `runtime` | A worker's requests in flight, the load monitor, the snapshots it publishes, the fleet's capacity and the merge of scraped metrics. |
-| `pd` | `runtime` | What a prefill or decode worker says of its side of a pair. |
+| `pd` | | The prepared-input capability a worker reports and its pair rule, and what a worker's runtime and labels state of its end of the encode handoff. With `runtime`: what a prefill or decode worker says of its side of a pair, and the rules over workers that carry the capability. |
 | `periodic_task` | `runtime` | A task on a thread of its own. |
 | `registry` | `runtime` | The registry and its events. |
 | `runtime` | `runtime` | A worker's shared runtime state: what a replacement at the same address inherits. |

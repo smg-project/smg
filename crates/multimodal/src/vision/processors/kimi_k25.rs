@@ -1,16 +1,9 @@
-//! Kimi-K2.5 (MoonViT) image processor.
-//!
-//! Matches the HuggingFace `KimiK25VisionProcessor` preprocessing pipeline; the
-//! pipeline itself lives in [`super::moonvit`], which Kimi-K3 shares. K2.5
-//! ships no `transparent_bg_config`: a frame that still carries an alpha
-//! channel (one decoded under `TransparencyPolicy::KeepAlpha`, the rule of an
-//! engine whose loader keeps it) has it dropped rather than composited, the
-//! reference's `image.convert("RGB")` behavior; an engine whose loader
-//! composites hands the processor RGB already.
+//! K2.5 ships no `transparent_bg_config`: a frame that still carries an alpha channel has it
+//! dropped rather than composited, the reference's `image.convert("RGB")` behavior.
 
 use image::DynamicImage;
 
-use super::moonvit::{self, MoonVitParams};
+use super::moonvit::{self, MoonVitF32Road, MoonVitParams};
 use crate::{
     encoder_inputs::EncoderDtype,
     vision::{
@@ -20,19 +13,19 @@ use crate::{
     },
 };
 
-pub const KIMI_K25_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
-pub const KIMI_K25_STD: [f64; 3] = [0.5, 0.5, 0.5];
+pub(crate) const KIMI_K25_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
+pub(crate) const KIMI_K25_STD: [f64; 3] = [0.5, 0.5, 0.5];
 
-pub const DEFAULT_PATCH_SIZE: usize = 14;
-pub const DEFAULT_MERGE_SIZE: usize = 2;
+pub(crate) const DEFAULT_PATCH_SIZE: usize = 14;
+pub(crate) const DEFAULT_MERGE_SIZE: usize = 2;
 /// Maximum total patches before merge (from preprocessor_config.json in_patch_limit)
-pub const DEFAULT_IN_PATCH_LIMIT: usize = 16384;
-/// Maximum patches along one spatial dimension
-pub const DEFAULT_PATCH_LIMIT_ON_ONE_SIDE: usize = 512;
+pub(crate) const DEFAULT_IN_PATCH_LIMIT: usize = 16384;
+pub(crate) const DEFAULT_PATCH_LIMIT_ON_ONE_SIDE: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct KimiK25Processor {
     params: MoonVitParams,
+    f32_road: MoonVitF32Road,
 }
 
 impl Default for KimiK25Processor {
@@ -42,31 +35,25 @@ impl Default for KimiK25Processor {
 }
 
 impl KimiK25Processor {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             params: MoonVitParams {
                 patch_size: DEFAULT_PATCH_SIZE,
                 merge_size: DEFAULT_MERGE_SIZE,
                 in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
                 patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
-                mean: PreProcessorConfig::CLIP_MEAN,
-                std: PreProcessorConfig::CLIP_STD,
+                mean: KIMI_K25_MEAN,
+                std: KIMI_K25_STD,
             },
+            f32_road: MoonVitF32Road::default(),
         }
     }
 
-    pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
+    pub(crate) fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
         Self {
             params: Self::new().params.resolved(config),
+            f32_road: MoonVitF32Road::default(),
         }
-    }
-
-    pub fn patch_size(&self) -> usize {
-        self.params.patch_size
-    }
-
-    pub fn merge_size(&self) -> usize {
-        self.params.merge_size
     }
 }
 
@@ -92,7 +79,7 @@ impl VisionPreProcessor for KimiK25Processor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        moonvit::preprocess_wire(self.params, images, None, dtype)
+        moonvit::preprocess_wire(self.params, images, None, dtype, &self.f32_road)
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -124,8 +111,8 @@ mod tests {
     #[test]
     fn test_defaults() {
         let p = KimiK25Processor::new();
-        assert_eq!(p.patch_size(), 14);
-        assert_eq!(p.merge_size(), 2);
+        assert_eq!(p.params.patch_size, 14);
+        assert_eq!(p.params.merge_size, 2);
         assert_eq!(p.params.factor(), 28);
         assert_eq!(p.params.in_patch_limit, DEFAULT_IN_PATCH_LIMIT);
     }
@@ -145,11 +132,9 @@ mod tests {
     #[test]
     fn test_resize_config_no_upscale() {
         let p = KimiK25Processor::new();
-        // Small image should NOT be upscaled (scale capped at 1.0)
         let cfg = p.params.compute_resize_config(100, 100);
         assert!(cfg.new_width <= 100);
         assert!(cfg.new_height <= 100);
-        // Padded dimensions must be factor-aligned
         assert_eq!((cfg.new_height + cfg.pad_height) % 28, 0);
         assert_eq!((cfg.new_width + cfg.pad_width) % 28, 0);
     }
@@ -157,12 +142,9 @@ mod tests {
     #[test]
     fn test_resize_config_large_image_downscaled() {
         let p = KimiK25Processor::new();
-        // Large image should be downscaled
         let cfg = p.params.compute_resize_config(4000, 3000);
-        // Resized dimensions should be smaller than original
         assert!(cfg.new_width < 4000);
         assert!(cfg.new_height < 3000);
-        // Per-side patch limit must be respected (HF assertion)
         let padded_h = cfg.new_height + cfg.pad_height;
         let padded_w = cfg.new_width + cfg.pad_width;
         assert!(padded_h / 14 <= DEFAULT_PATCH_LIMIT_ON_ONE_SIDE * 2);
@@ -172,10 +154,6 @@ mod tests {
     #[test]
     fn test_resize_config_matches_hf_reference() {
         let p = KimiK25Processor::new();
-        // 600x400 image: scale=1.0 (small enough), resize to 600x400,
-        // pad to (600+4=) → let's compute:
-        // factor=28, 400 % 28 = 400 - 14*28 = 400-392 = 8, pad_h = 28-8 = 20
-        // 600 % 28 = 600 - 21*28 = 600-588 = 12, pad_w = 28-12 = 16
         let cfg = p.params.compute_resize_config(600, 400);
         assert_eq!(cfg.new_width, 600);
         assert_eq!(cfg.new_height, 400);
@@ -198,7 +176,6 @@ mod tests {
         let image = create_test_image(600, 400, Rgb([128, 128, 128]));
         let result = p.preprocess(&[&image]).unwrap();
 
-        // 4D output: [total_patches, 3, 14, 14]
         assert_eq!(result.encoder_input.ndim(), 4);
         assert_eq!(result.encoder_input.shape()[1], 3);
         assert_eq!(result.encoder_input.shape()[2], 14);
@@ -259,8 +236,8 @@ mod tests {
             ..Default::default()
         };
         let p = KimiK25Processor::from_preprocessor_config(&config);
-        assert_eq!(p.patch_size(), 14);
-        assert_eq!(p.merge_size(), 2);
+        assert_eq!(p.params.patch_size, 14);
+        assert_eq!(p.params.merge_size, 2);
     }
 
     #[test]
@@ -278,14 +255,12 @@ mod tests {
         let result = p.preprocess(&[&image]).unwrap();
 
         let flat = result.encoder_input_flat();
-        // Padded region should be normalized black (-1.0)
         let has_neg_ones = flat.iter().any(|&v| (v - (-1.0)).abs() < 1e-6);
         assert!(
             has_neg_ones,
             "Expected normalized-black padding (-1.0) in output"
         );
 
-        // Image region should be normalized white (1.0)
         let has_ones = flat.iter().any(|&v| (v - 1.0).abs() < 1e-6);
         assert!(
             has_ones,
@@ -295,7 +270,6 @@ mod tests {
 
     #[test]
     fn test_preprocess_tiny_image() {
-        // 1x1 image should not panic — padded to 28x28
         let config = PreProcessorConfig {
             image_mean: Some(KIMI_K25_MEAN.to_vec()),
             image_std: Some(KIMI_K25_STD.to_vec()),
@@ -311,10 +285,8 @@ mod tests {
 
     #[test]
     fn test_k25_drops_alpha_before_resizing() {
-        // K2.5 ships no transparent_bg_config, so alpha is dropped and the
-        // stored RGB kept. The reference does that at load time, before any
-        // resize; resizing RGBA first would premultiply and discard the colour
-        // under transparent pixels, so transparent red must survive as red.
+        // The reference drops alpha at load time, before any resize; resizing RGBA first would
+        // premultiply and discard the colour under transparent pixels.
         let config = PreProcessorConfig {
             image_mean: Some(KIMI_K25_MEAN.to_vec()),
             image_std: Some(KIMI_K25_STD.to_vec()),
@@ -334,8 +306,6 @@ mod tests {
         ));
 
         let result = p.preprocess(&[&hidden_red]).unwrap();
-        // [patches, 3, patch_size, patch_size]. 112px caps to 2 * 14 per side,
-        // so every patch is content and none of it is padding.
         let &[patches, 3, ph, pw] = result.encoder_input.shape() else {
             panic!("unexpected shape {:?}", result.encoder_input.shape());
         };
@@ -344,7 +314,6 @@ mod tests {
             for y in 0..ph {
                 for x in 0..pw {
                     let px = [0, 1, 2].map(|c| result.encoder_input.as_f32()[[p, c, y, x]]);
-                    // mean = std = 0.5, so 255 -> +1.0 and 0 -> -1.0.
                     assert!(
                         (px[0] - 1.0).abs() < 1e-3 && px[1] < -0.99 && px[2] < -0.99,
                         "red under alpha=0 must survive as red at patch {p} ({x},{y}), got {px:?}"
@@ -356,7 +325,6 @@ mod tests {
 
     #[test]
     fn test_in_patch_limit_resolved_from_config() {
-        // A model shipping a larger budget must not be capped by the K2.5 default.
         let mut config = PreProcessorConfig::default();
         config
             .extra
@@ -373,5 +341,30 @@ mod tests {
             "raising in_patch_limit should raise the token count \
              ({raised_tokens} vs {default_tokens})"
         );
+    }
+
+    /// The two sides round the last bit differently, so each value is held to one part in a
+    /// million.
+    #[test]
+    fn a_config_with_no_mean_and_std_normalizes_by_the_family_constants_as_the_reference() {
+        let image = crate::test_support::lcg_rgb_image(70, 100, 31);
+        let p = KimiK25Processor::from_preprocessor_config(&PreProcessorConfig::default());
+        let result = p.preprocess(&[&image]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[48, 3, 14, 14]);
+
+        let flat = result.encoder_input_flat();
+        assert_eq!(flat.len(), 28224);
+        for (index, reference) in [
+            (0, -0.976_470_6_f32),
+            (9408, 0.976_470_6),
+            (18817, 0.764_705_9),
+            (28223, -1.0),
+        ] {
+            assert!(
+                (flat[index] - reference).abs() < 1e-6,
+                "value {index}: {} against the reference's {reference}",
+                flat[index]
+            );
+        }
     }
 }

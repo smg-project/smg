@@ -253,6 +253,49 @@ Each scale set should have a listener pod in `Running` state. Runner pods are cr
 on demand when a workflow uses the corresponding `runnerScaleSetName` as its
 `runs-on` label.
 
+## Move to organization-level runner sets
+
+Five organization-level sets run beside the repository sets. They register at
+`https://github.com/smg-project` in the runner group `smg-cpu`. Each
+`runner-values-smg-org-<set>.yaml` sets only the registration and the bounds. Install it
+over the live values of the matching repository release, so the pod template stays the same.
+The organization set copies those values only when this command runs. Run it again after
+every step 4 upgrade of the matching repository release, such as a runner image bump or a
+proxy change, or the set that serves the jobs keeps the old pod template:
+
+```bash
+helm get values 2-gpu-h100 --namespace actions-runner-system -o yaml \
+  | helm upgrade --install smg-org-2-gpu-h100 \
+      oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set \
+      --namespace actions-runner-system --version 0.14.2 \
+      -f - -f scripts/k8s-runner-resources/runner-values-smg-org-2-gpu-h100.yaml
+```
+
+| Repository variable | Moves the jobs from | To | Moved |
+|---|---|---|---|
+| `SMG_RUNNER_REVIEW` | `k8s-runner-review` | `smg-org-review` | 2026-12-13 |
+| `SMG_RUNNER_CPU` | `k8s-runner-cpu` | `smg-org-ci-cpu` | 2026-12-17 |
+| `SMG_RUNNER_GPU_1` | `1-gpu-h100` | `smg-org-1-gpu-h100` | not yet |
+| `SMG_RUNNER_GPU_2` | `2-gpu-h100` | `smg-org-2-gpu-h100` | not yet |
+| `SMG_RUNNER_GPU_4` | `4-gpu-h100` | `smg-org-4-gpu-h100` | not yet |
+
+Access to `smg-cpu` covers every set in it, with all that their pods can reach, so admit a
+repository to the group only if it may use all five. The monitor sees jobs in `smg` only.
+
+1. The GPU sets wait at `minRunners: 0`. Before moving one, or before another repository
+   uses it, raise its floor to at least 1 (see the floor rule under the health monitor),
+   then confirm its listener runs.
+2. Set the variable: `gh variable set SMG_RUNNER_GPU_2 --repo smg-project/smg --body smg-org-2-gpu-h100`.
+3. Check that the next job leaves the queue on the new set and passes, for example
+   `e2e-2gpu-pd` in `pr-test-rust.yml`, and that the health workflow stays green.
+4. To go back, set the variable to its previous value, or delete it if it had none:
+   `gh variable delete SMG_RUNNER_GPU_2 --repo smg-project/smg`. Workflows then use the
+   fallback they name.
+5. Keep a repository set installed until no workflow falls back to its name.
+
+The H100 legs of the `nightly-bfcl.yml` and `nightly-tau2.yml` matrices follow
+`SMG_RUNNER_GPU_4` too, so moving it also moves them (their job names show the new label).
+
 ## Maintaining the runner image
 
 Mirror the [official GitHub Actions runner image](https://github.com/actions/runner/pkgs/container/actions-runner)
@@ -280,7 +323,8 @@ For a future runner release, substitute its version in the commands above and
 update the image references in the six files: the runner image in the three accelerator
 overlays, the runner and dind images in `runner-values-gpu-base.yaml`, both in
 `runner-values-cpu.yaml`, and the runner image in `runner-values-bellwether-record.yaml`
-after publishing the image. Redeploy the scale sets using step 4.
+after publishing the image. Redeploy the scale sets using step 4, then reinstall the
+organization sets as "Move to organization-level runner sets" shows.
 
 If runners report `Runner version ... is deprecated and cannot receive messages`,
 refresh the image and redeploy the scale sets. If GPU pods remain pending despite
@@ -320,14 +364,16 @@ and must not be applied alongside the active runner scale sets.
 `.github/workflows/ci-node-health.yml` at minute 17 of every hour (UTC) from a Kubernetes
 CronJob in `actions-runner-system`. GitHub's native schedule is disabled to avoid duplicate
 checks; the workflow can still be dispatched manually, including with `dry_run: true`.
-The workflow runs `scripts/ci_node_health.py` on the `k8s-runner-cpu` scale set.
+The workflow runs `scripts/ci_node_health.py` on the set `SMG_RUNNER_CPU` names.
 It reads Prometheus (node-problem-detector, DCGM, node-exporter,
 kube-state-metrics) over the ClusterIP and the GitHub Actions API, and keeps **one GitHub
 issue per active problem** under the `ci-node-health` label. The workflow itself needs no
 kubeconfig and no secret beyond `GITHUB_TOKEN`. The cluster trigger also supplies a bounded
-snapshot of Failed runner counts and up to three error examples per repository pool.
-The monitor reports these as `Failed runners occupy pool capacity`, covering all three H100
-pools and `k8s-runner-cpu`, even when GPU capacity remains available. It only alerts;
+snapshot of Failed runner counts for the five repository sets and the five organization
+sets, with up to three error examples per repository set. Organization sets can serve other
+repositories, so they report counts only. The monitor reports these as `Failed runners occupy
+pool capacity`, even when GPU capacity remains available. Queue waits and starvation count the
+H100 labels of both families. It only alerts;
 it never deletes or patches runner records. The existing issue is updated while failures
 persist and closes after the normal two clean hourly runs.
 
@@ -363,9 +409,14 @@ the workflow, and revokes the token. No personal access token is needed. The App
 is mounted read-only; neither it nor the generated token is printed in logs.
 
 The workflow extension must be present at `WORKFLOW_REF` before applying this trigger.
-It defaults to `main`. For validation before merge, set it to the feature branch:
-`kubectl set env cronjob/ci-node-health-trigger -n actions-runner-system WORKFLOW_REF=codex/runner-failure-alerts`.
-After merging, set `WORKFLOW_REF=main` again; keep the branch until then.
+It defaults to `main`. Merge the monitor first, then apply this trigger at once. The monitor
+accepts only this trigger's ten-set snapshot: until the trigger is applied, it refuses the
+four-set snapshot of the trigger before it and reports the runner check blind. For validation
+before merge, set it to the pull request's branch right after `kubectl apply`, which sets it
+back to `main`:
+`kubectl set env cronjob/ci-node-health-trigger -n actions-runner-system WORKFLOW_REF=<pull-request-branch>`.
+Merging deletes the pull request's branch, and a dispatch to a missing branch fails. Right
+after the merge, set `WORKFLOW_REF=main` again or apply the manifest again, which does the same.
 
 With `kubectl` pointed at the CI runner cluster:
 
@@ -410,6 +461,7 @@ One issue per check, never per node; the issue body lists the affected nodes.
 | CRIT | Node disk over 85% | root (runner emptyDirs, dind) or `/raid` (model cache) |
 | CRIT | GPU runner label starved | an H100 job queued over 60 min in any unfinished run |
 | CRIT | Monitor cannot reach Prometheus | the node checks were skipped this run |
+| WARN | H100 node left 8-GPU discovery | an H100 node with an open state alert disappeared from 8-GPU discovery and its alert cannot be confirmed clear |
 | WARN | H100 node cordoned | unschedulable for over 2 h |
 | WARN | GPU jobs waiting for runners | median H100 queue wait over 30 min in the last 2 h |
 | WARN | GPU memory held by no pod | over 2 GiB allocated with no pod attached for 30 min |
@@ -473,7 +525,9 @@ with the set's floor at zero.
 - An issue opens on the first sighting and is edited in place while the problem persists,
   which the Slack app does not relay.
 - A state finding closes only after it has been absent for two consecutive runs. Checks that
-  were not evaluated (Prometheus down) are never closed.
+  were not evaluated (Prometheus down) are never closed. An issue whose tracked node left
+  8-GPU discovery (`H100 node left 8-GPU discovery`) stays open until the node returns clean
+  or a human closes the issue once every node listed in it is resolved or retired.
 - Event findings (XID) never auto-close and get at most one comment per 24 h. After a human
   closes an XID issue, the same nodes are not re-reported for the hour the lookback still sees
   the event; an XID on another node opens a new issue immediately.

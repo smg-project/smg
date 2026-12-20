@@ -1,0 +1,245 @@
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering;
+use std::{ops::Deref, sync::Arc};
+
+use smg_worker::identity::basic::Worker;
+
+use super::{
+    document::InForce,
+    lists::{LentList, ListCell},
+    request::PlaceRequest,
+    InProcess, PoolMembers,
+};
+#[cfg(feature = "controller")]
+use crate::engine::{decision_engine::RequestMaker, view::Phase};
+use crate::{
+    document::spec::AppliedSpec,
+    engine::{
+        framework::admission::Admitted,
+        view::{FixedFacts, WorkerId},
+    },
+    store::GatewayId,
+};
+
+/// Read [`InProcess::in_force`] once on entry and read document state only through
+/// [`Self::document`], since the engine may already hold another document.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Loaded<'e, 'd> {
+    pub(crate) object: &'e InProcess,
+    pub(in crate::engine) document: &'d InForce,
+    pub(super) reserved: Option<u64>,
+}
+
+impl Deref for Loaded<'_, '_> {
+    type Target = InProcess;
+
+    #[inline(always)]
+    fn deref(&self) -> &InProcess {
+        self.object
+    }
+}
+
+impl<'d> Loaded<'_, 'd> {
+    #[inline(always)]
+    pub(super) fn for_request(self, request: &PlaceRequest<'_>) -> Self {
+        self.for_ticket(request.ticket.map(|ticket| ticket.id), GatewayId::LOCAL)
+    }
+
+    #[inline(always)]
+    pub(crate) fn for_ticket(self, id: Option<u64>, gateway: GatewayId) -> Self {
+        Self {
+            reserved: id.and_then(|id| self.tickets.reserved_room(id, gateway)),
+            ..self
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn with_reserved(self, room: u64) -> Self {
+        Self {
+            reserved: Some(room),
+            ..self
+        }
+    }
+
+    pub(super) fn reserved(self, room: u64) -> bool {
+        self.reserved == Some(room)
+    }
+
+    /// Tells `word` the admissions that keep the bookings of the leases of `generation`: this
+    /// document's own, read of it alone, or another's while it lives ([`InProcess::admitted_of`]).
+    pub(crate) fn booked_under(self, generation: u64, word: impl FnOnce(&Admitted)) {
+        let document = self.document;
+        if generation == document.spec.generation() {
+            if let Some(admitted) = document.spec.engine().admitted() {
+                word(admitted);
+            }
+        } else if let Some(admitted) = self.object.admitted_of(generation) {
+            word(&admitted);
+        }
+    }
+
+    /// Only if a send count credits the remainder should the controller keep the pick's
+    /// first-target overlap in the lease record for dispatch.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn credits_a_remainder(self) -> bool {
+        self.document.spec.engine().credits_a_remainder()
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn wake_owed_orders(self) {
+        self.object.wake_owed(self.document);
+    }
+
+    /// Check a document kept with published state before reporting an event that must
+    /// use the current document. This tests the applied number without reading the cell.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn still_in_force(self) -> bool {
+        self.object.applied.load(Ordering::Acquire) == self.document.applied
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn deciding_spec(self) -> &'d AppliedSpec {
+        &self.document.spec
+    }
+
+    #[cfg(feature = "controller")]
+    #[cold]
+    pub(crate) fn naming(
+        self,
+        maker: &impl RequestMaker,
+        phase: Phase,
+        name: &[u8],
+    ) -> Option<Self> {
+        let document = self.document;
+        let engine = document.spec.engine();
+        let binding = match engine.binding_position(maker.model(), phase) {
+            None if engine.names_any() && engine.matches_requests() => {
+                engine.binding_position_of(&maker.make(&document.spec).facts, phase)
+            }
+            found => found,
+        };
+        let Some(binding) = binding else {
+            return Some(self);
+        };
+        let named = document.named(binding, name).ok()?;
+        let named = named.and_then(|(named, _)| named);
+        Some(named.map_or(self, |named| Self {
+            document: named,
+            ..self
+        }))
+    }
+}
+
+impl Loaded<'_, '_> {
+    /// A fill panics in every build if the fact count differs from the worker count; it installs no
+    /// value, so a corrected fill can succeed.
+    #[inline]
+    pub(crate) fn members_of<'a>(self, lent: LentList<'a>) -> &'a PoolMembers {
+        let number = self.document.applied;
+        let members = match lent.cell.first_under(number) {
+            Some(members) => members,
+            None => self.found_or_made(lent.workers, lent.cell, lent.facts, number),
+        };
+        debug_assert!(
+            Arc::ptr_eq(members.workers(), lent.workers),
+            "a cell is lent with the list it stands beside"
+        );
+        members
+    }
+
+    /// Probes only the first entry: a different document at the head yields `None`, even if this
+    /// document appears later.
+    #[inline]
+    pub(crate) fn members_kept<'a>(self, lent: LentList<'a>) -> Option<&'a PoolMembers> {
+        lent.cell.first_under(self.document.applied)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn found_or_made<'a>(
+        self,
+        workers: &'a Arc<[Arc<dyn Worker>]>,
+        cell: &'a ListCell,
+        facts: Option<&'a [FixedFacts]>,
+        number: u64,
+    ) -> &'a PoolMembers {
+        let lent = LentList {
+            workers,
+            cell,
+            facts,
+        };
+        let spec = &self.document.spec;
+        cell.found_or_made(number, self.document.thread_keeps_under, workers, || {
+            self.object.made_of(spec, lent)
+        })
+    }
+}
+
+impl InProcess {
+    fn made_of(&self, spec: &AppliedSpec, lent: LentList<'_>) -> PoolMembers {
+        assert!(
+            lent.facts
+                .is_none_or(|facts| facts.len() == lent.workers.len()),
+            "a list is lent with one fact a worker, or with none"
+        );
+        debug_assert!(
+            lent.facts.is_none_or(ids_stand),
+            "a list's facts state an id for every worker or for none, and no id twice"
+        );
+        debug_assert!(
+            lent.cell
+                .summary()
+                .is_none_or(|summary| summary.len() == lent.workers.len()),
+            "a list's summary must match its worker count"
+        );
+        // `pool_members_with_fixed_facts` must ask once per worker in list order.
+        let mut stated = lent.facts.unwrap_or_default().iter();
+        let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
+        let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
+        if let (Some(records), Some(summary)) = (members.records.get_mut(), lent.cell.summary()) {
+            records.set_summary(summary);
+        }
+        members
+    }
+
+    /// [`AppliedSpec::held_under`] is zero if no engine holds it in force, so no list value exists
+    /// for that generation.
+    pub(super) fn members_under<'a>(
+        &self,
+        spec: &AppliedSpec,
+        lent: LentList<'a>,
+    ) -> Option<&'a PoolMembers> {
+        let number = spec.held_under();
+        if number == 0 {
+            return None;
+        }
+        let make = || self.made_of(spec, lent);
+        Some(
+            lent.cell
+                .found_or_made(number, spec.held_base(), lent.workers, make),
+        )
+    }
+}
+
+fn ids_stand(facts: &[FixedFacts]) -> bool {
+    let stated = |fact: &FixedFacts| fact.id.filter(|id| *id != WorkerId(0));
+    let mut ids: Vec<WorkerId> = facts.iter().filter_map(stated).collect();
+    let count = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len() == count && (count == 0 || count == facts.len())
+}
+
+impl InProcess {
+    /// An apply between this call and a decision can change the document; inside a decision use
+    /// [`Loaded::members_of`] under the decision's document.
+    #[inline]
+    pub(crate) fn members_of<'a>(&self, lent: LentList<'a>) -> &'a PoolMembers {
+        let document = self.in_force();
+        self.under(&document).members_of(lent)
+    }
+}

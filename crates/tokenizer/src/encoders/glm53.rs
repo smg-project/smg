@@ -6,6 +6,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::{
+    cell::{Cell, OnceCell},
     collections::{HashMap, HashSet},
     fmt::Write as _,
     sync::LazyLock,
@@ -166,25 +167,93 @@ fn tool_references(value: &Value) -> bool {
         .is_some_and(|part| part["type"] == "tool_reference")
 }
 
-fn reference_response(refs: &Value, tools: &[Value]) -> Result<String> {
-    if tools.is_empty() {
+/// How many tool references of one render scan the declared tools. Later
+/// references ask a record of the tools by name, so a render with few
+/// references gathers nothing.
+const SCANNED_REFERENCES: usize = 8;
+
+/// The declared tools of one render, shared by every tool reference in it.
+struct DeclaredTools<'a> {
+    declared: &'a [Value],
+    /// The references of this render that scanned `declared`.
+    scanned: Cell<usize>,
+    /// The tools of each name in declaration order, read from `declared` once.
+    by_name: OnceCell<HashMap<Option<&'a Value>, Vec<&'a Value>>>,
+}
+
+impl<'a> DeclaredTools<'a> {
+    fn new(declared: &'a [Value]) -> Self {
+        Self {
+            declared,
+            scanned: Cell::new(0),
+            by_name: OnceCell::new(),
+        }
+    }
+
+    /// Writes the definition of every tool declared under `name`, in
+    /// declaration order. An absent name finds the tools that declare none.
+    fn write_named(&self, name: Option<&Value>, out: &mut String) -> Result<()> {
+        let mut write = |tool: &Value| -> Result<()> {
+            out.push_str(&tool_definition(tool)?);
+            out.push('\n');
+            Ok(())
+        };
+        if self.scanned.get() < SCANNED_REFERENCES {
+            self.scanned.set(self.scanned.get() + 1);
+            for tool in self.declared.iter().map(unwrap_tool) {
+                #[cfg(test)]
+                count_tool_read();
+                if tool.get("name") == name {
+                    write(tool)?;
+                }
+            }
+            return Ok(());
+        }
+        let by_name = self.by_name.get_or_init(|| {
+            let mut by_name: HashMap<_, Vec<_>> = HashMap::with_capacity(self.declared.len());
+            for tool in self.declared.iter().map(unwrap_tool) {
+                #[cfg(test)]
+                count_tool_read();
+                by_name.entry(tool.get("name")).or_default().push(tool);
+            }
+            by_name
+        });
+        by_name
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .try_for_each(|tool| write(tool))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The declared tools this thread read in search of a referenced name:
+    /// the work a unit test counts, with the harness running each test on a
+    /// thread of its own.
+    static TOOLS_READ: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts one declared tool read in search of a referenced name.
+#[cfg(test)]
+fn count_tool_read() {
+    TOOLS_READ.with(|count| count.set(count.get() + 1));
+}
+
+fn reference_response(refs: &Value, tools: &DeclaredTools<'_>) -> Result<String> {
+    if tools.declared.is_empty() {
         bail!("Rendering a tool_reference requires tools");
     }
     let mut out = format!("{TOOL_RESPONSE_OPEN}{TOOLS_OPEN}\n");
     for reference in refs.as_array().into_iter().flatten() {
-        for tool in tools.iter().map(unwrap_tool) {
-            if tool.get("name") == reference.get("name") {
-                out.push_str(&tool_definition(tool)?);
-                out.push('\n');
-            }
-        }
+        tools.write_named(reference.get("name"), &mut out)?;
     }
     out.push_str(TOOLS_CLOSE);
     out.push_str(TOOL_RESPONSE_CLOSE);
     Ok(out)
 }
 
-fn response(value: &Value, tools: &[Value], media: &mut MediaContext) -> Result<String> {
+fn response(value: &Value, tools: &DeclaredTools<'_>, media: &mut MediaContext) -> Result<String> {
     if tool_references(value) {
         reference_response(value, tools)
     } else {
@@ -207,7 +276,11 @@ fn bundled_outputs(value: &Value) -> Result<bool> {
         .is_some_and(|part| part.get("output").is_some()))
 }
 
-fn tool_response(message: &Value, tools: &[Value], media: &mut MediaContext) -> Result<String> {
+fn tool_response(
+    message: &Value,
+    tools: &DeclaredTools<'_>,
+    media: &mut MediaContext,
+) -> Result<String> {
     let value = &message["content"];
     if tool_references(value) {
         return reference_response(value, tools);
@@ -235,7 +308,7 @@ fn id(value: &Value) -> String {
 fn ordered_tool_block(
     block: &[Value],
     assistant: Option<&Value>,
-    tools: &[Value],
+    tools: &DeclaredTools<'_>,
     media: &mut MediaContext,
 ) -> Result<String> {
     let calls = assistant
@@ -308,6 +381,14 @@ fn tool_call(out: &mut String, call: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The role rewrites [`render`] runs before it writes the prompt, for the
+/// order the prompt holds the request messages in (see
+/// [`chat_template::rendered_message_order`]).
+pub(crate) const SYSTEM_REWRITES: chat_template::SystemRewrites = chat_template::SystemRewrites {
+    root: true,
+    developer: true,
+};
+
 /// Render through the same role normalization and continuation contract as
 /// the HF path, while interpreting no Jinja on the request path.
 pub(crate) fn render(
@@ -367,6 +448,7 @@ fn render_inner(
         }
         out.push_str(&TOOLS_SUFFIX);
     }
+    let declared = DeclaredTools::new(tools);
     let last_user = messages
         .iter()
         .rposition(|message| message["role"] == "user");
@@ -426,7 +508,7 @@ fn render_inner(
                 out.push_str(&ordered_tool_block(
                     &messages[start..=index],
                     start.checked_sub(1).map(|i| &messages[i]),
-                    tools,
+                    &declared,
                     media,
                 )?);
             }
@@ -465,6 +547,31 @@ mod tests {
     #[derive(Deserialize)]
     struct Cases {
         cases: Vec<Case>,
+    }
+
+    /// The rewrites this renderer names are those the template road runs for
+    /// its two templates, so both roads answer one order of the messages.
+    #[test]
+    fn the_rewrites_named_are_those_of_the_templates() {
+        use crate::chat_template::{ChatTemplateContentFormat, ChatTemplateState};
+        for template in [TEXT_TEMPLATE, FLASH_TEMPLATE] {
+            let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+            let media_in_text = state.content_format() == ChatTemplateContentFormat::String;
+            for roles in [
+                ["developer", "user", "system"],
+                ["root", "user", "system"],
+                ["user", "developer", "root"],
+            ] {
+                let named =
+                    chat_template::rendered_message_order(&roles, SYSTEM_REWRITES, media_in_text);
+                assert!(named.is_some(), "{roles:?}");
+                assert_eq!(
+                    state.rendered_message_order(&roles, false),
+                    named,
+                    "{roles:?}"
+                );
+            }
+        }
     }
 
     /// The PR's corpus covers sorting failures, missing outputs, deferred tool
@@ -675,6 +782,142 @@ mod tests {
                 "{template:?}: {}",
                 out.0
             );
+        }
+    }
+
+    /// The declared tools a render of `messages` reads in search of the
+    /// names its tool references hold, and the rendered text.
+    fn tools_read_by(messages: &[Value], tools: &[Value], template: Template) -> (usize, String) {
+        let params = ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: Some(tools),
+            ..Default::default()
+        };
+        let before = TOOLS_READ.with(Cell::get);
+        let (text, _) = render(messages, params, template).unwrap();
+        (TOOLS_READ.with(Cell::get) - before, text)
+    }
+
+    /// `count` tools that load on reference, named `tool_0` onward.
+    fn deferred_tools(count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|at| {
+                json!({"type": "function", "function": {
+                    "name": format!("tool_{at}"),
+                    "parameters": {"type": "object"},
+                    "defer_loading": true
+                }})
+            })
+            .collect()
+    }
+
+    /// One tool message that holds `count` references to `name`.
+    fn references_to(name: &str, count: usize) -> Value {
+        let references: Vec<Value> = (0..count)
+            .map(|_| json!({"type": "tool_reference", "name": name}))
+            .collect();
+        json!({"role": "tool", "content": references})
+    }
+
+    /// The tool references of one render read the declared tools a fixed
+    /// number of times over, however many references its tool messages hold.
+    #[test]
+    fn tool_references_read_the_declared_tools_a_fixed_number_of_times_over() {
+        let mut rows = Vec::new();
+        for size in [1024, 4096, 16384] {
+            let tools = deferred_tools(size);
+            let last = format!("tool_{}", size - 1);
+            let messages = [
+                json!({"role": "user", "content": "Load the tool."}),
+                references_to(&last, size / 2),
+                references_to(&last, size / 2),
+            ];
+            let (read, text) = tools_read_by(&messages, &tools, Template::Text);
+            assert_eq!(text.matches(&format!("\"{last}\"")).count(), size);
+            rows.push((size, read));
+        }
+        assert!(
+            rows.iter()
+                .all(|&(size, read)| read == (SCANNED_REFERENCES + 1) * size),
+            "(references over as many tools, declared tools read): {rows:?}"
+        );
+    }
+
+    /// The first references of a render scan the declared tools, the later
+    /// ones ask the record: exact counts on both sides, and none for a render
+    /// without a reference.
+    #[test]
+    fn the_scanned_tool_references_end_at_their_count() {
+        let tools = deferred_tools(100);
+        for (references, read) in [(0, 0), (1, 100), (8, 800), (9, 900), (10, 900), (64, 900)] {
+            // Half of the references in one tool message, the rest one a message.
+            let mut messages = vec![json!({"role": "user", "content": "Load the tool."})];
+            if references > 1 {
+                messages.push(references_to("tool_99", references / 2));
+            }
+            messages.extend((references / 2..references).map(|_| references_to("tool_99", 1)));
+            for template in [Template::Text, Template::Flash] {
+                let (counted, text) = tools_read_by(&messages, &tools, template);
+                assert_eq!(counted, read, "{references} references ({template:?})");
+                assert_eq!(text.matches("\"tool_99\"").count(), references);
+            }
+        }
+    }
+
+    /// References to a name declared twice, to a name no tool declares, to no
+    /// name and to a name that is no string render as the templates render
+    /// them, scanned and asked of the record alike, also in bundled outputs.
+    #[test]
+    fn tool_references_of_every_name_match_minijinja() {
+        let tools = vec![
+            json!({"type": "function", "function": {
+                "name": "search", "description": "first", "defer_loading": true
+            }}),
+            json!({"type": "function", "function": {
+                "name": "fetch", "parameters": {"type": "object"}
+            }}),
+            json!({"type": "function", "function": {
+                "name": "search", "description": "second"
+            }}),
+            json!({"type": "function", "function": {"description": "nameless"}}),
+            json!({"name": 7, "description": "bare and numbered", "defer_loading": true}),
+        ];
+        let every_name = json!([
+            {"type": "tool_reference", "name": "search"},
+            {"type": "tool_reference", "name": "absent"},
+            {"type": "tool_reference", "name": "fetch"},
+            {"type": "tool_reference"},
+            {"type": "tool_reference", "name": 7},
+            {"type": "tool_reference", "name": "search"},
+        ]);
+        // The first message and two references of the second are scanned;
+        // the third message and the bundled output ask the record.
+        let messages = vec![
+            json!({"role": "user", "content": "Load them."}),
+            json!({"role": "tool", "content": every_name}),
+            json!({"role": "tool", "content": every_name}),
+            json!({"role": "tool", "content": every_name}),
+            json!({"role": "tool", "content": [{"output": every_name}, {"output": "plain"}]}),
+        ];
+        for (source, template) in [
+            (TEXT_TEMPLATE, Template::Text),
+            (FLASH_TEMPLATE, Template::Flash),
+        ] {
+            let jinja = ChatTemplateState::new(Some(source.into())).unwrap();
+            let params = || ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&tools),
+                ..Default::default()
+            };
+            let expected = jinja.apply_with_continuation(&messages, params()).unwrap();
+            let actual = render(&messages, params(), template).unwrap();
+            assert_eq!(actual, expected, "{template:?}");
+            let blocks: Vec<&str> = actual.0.split(TOOL_RESPONSE_OPEN).collect();
+            assert_eq!(blocks.len(), 6, "{template:?}: {}", actual.0);
+            assert_eq!(blocks[1], blocks[3], "{template:?}: scanned and asked");
+            assert_eq!(blocks[1].matches(r#""description": "first""#).count(), 2);
+            assert_eq!(blocks[1].matches("nameless").count(), 1);
+            assert_eq!(blocks[1].matches("bare and numbered").count(), 1);
         }
     }
 }

@@ -1,0 +1,17 @@
+# A round-robin profile with a sessions rule, whose key is the x-conv
+# header: the first request of a key is placed in turn, and the key is
+# pinned to that worker.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  # The key comes from view.routing_key, so the rule names no header.
+  pin: {}
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: pin

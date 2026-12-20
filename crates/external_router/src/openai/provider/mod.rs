@@ -1,5 +1,3 @@
-//! Provider abstractions for vendor-specific API transformations.
-
 mod anthropic;
 mod gemini;
 mod openai;
@@ -7,6 +5,7 @@ mod provider_trait;
 mod registry;
 mod sglang;
 #[cfg(test)]
+#[path = "../../../tests/unit/openai/provider/tests.rs"]
 mod tests;
 mod types;
 mod xai;

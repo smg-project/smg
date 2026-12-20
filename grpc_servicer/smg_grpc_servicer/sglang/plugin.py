@@ -83,9 +83,11 @@ def add_servicer_impl_argument(parser: argparse.ArgumentParser) -> bool:
         action=_ServicerImplAction,
         on_add=_state.forget_parse,
         help=(
-            "Which implementation serves the gRPC contract under --grpc-mode: the Rust "
-            "servicer (default; smg.servicer.SglangGrpcServer, with the scheduler headless) "
-            f"or the deprecated Python one. Unset falls back to ${SERVICER_IMPL_ENV}, then rust."
+            "Which implementation serves the gRPC contract (via "
+            "`python -m smg_grpc_servicer.sglang` or --grpc-mode on SGLang < 1.0): "
+            "the Rust servicer (default; smg.servicer.SglangGrpcServer, with the "
+            "scheduler headless) or the deprecated Python one. Unset falls back "
+            f"to ${SERVICER_IMPL_ENV}, then rust."
         ),
     )
 

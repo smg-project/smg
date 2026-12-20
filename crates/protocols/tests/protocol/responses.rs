@@ -1,11 +1,10 @@
-//! Protocol-surface roundtrip tests for the OpenAI Responses API types.
-
 use openai_protocol::{
     common::{
-        to_value_exact, ContextManagementType, Detail, PromptCacheRetention,
+        to_value_exact, ContextManagementType, Detail, GenerationRequest, PromptCacheRetention,
         ToolChoice as ChatToolChoice, ToolChoiceValue as ChatToolChoiceValue, ToolReference,
     },
     responses::*,
+    validated::Normalizable,
 };
 use serde_json::json;
 use validator::Validate;
@@ -73,7 +72,7 @@ fn tool_continuation_keeps_other_input_and_cross_field_validation() {
     assert!(request.validate().is_err());
     assert!(serde_json::from_value::<ResponsesRequest>(json!({
         "model": "test-model", "previous_response_id": "resp_previous",
-        "input": [{"type": "function_call_output", "output": "sunny"}]
+        "input": [{"type": "function_call_output", "call_id": "call_weather"}]
     }))
     .is_err());
 }
@@ -192,7 +191,6 @@ fn web_search_external_access_round_trips_explicit_false() {
 
 #[test]
 fn summary_text_content_round_trips_spec_shape() {
-    // Spec: `summary: array of SummaryTextContent { text, type: "summary_text" }`.
     let item: ResponseOutputItem = serde_json::from_value(json!({
         "type": "reasoning",
         "id": "r_1",
@@ -246,9 +244,6 @@ fn reasoning_items_preserve_empty_summary_arrays() {
     assert_eq!(serialized, input_payload);
 }
 
-/// A Response's `conversation` is the public API's object, `{"id": ...}`: a
-/// Response carrying it parses and writes it back, and one carrying the bare
-/// id the crate wrote before still parses and writes the object.
 #[test]
 fn a_response_reads_its_conversation_as_an_object_or_a_bare_id() {
     for conversation in [json!({"id": "conv_1"}), json!("conv_1")] {
@@ -285,10 +280,6 @@ fn a_response_reads_its_conversation_as_an_object_or_a_bare_id() {
     }
 }
 
-/// The public API writes a reasoning item as `{id, type, summary,
-/// encrypted_content}`, often with no `content`, which it does not require:
-/// such an item parses with no content, alone and in a Response's output, and
-/// is written back with an empty `content`, as the gateway writes its own.
 #[test]
 fn a_reasoning_output_item_without_content_parses() {
     let hosted = json!({
@@ -343,10 +334,6 @@ fn legacy_vec_string_summary_fails_to_deserialize() {
     );
 }
 
-/// The public API's reasoning config takes `mode`, `context` and the
-/// deprecated `generate_summary` beside `effort` and `summary`: a request
-/// carrying them writes them back for the upstream as sent, a mode the spec
-/// does not list included, since its `mode` is an open string.
 #[test]
 fn a_responses_reasoning_config_keeps_its_mode_context_and_generate_summary() {
     for mode in ["pro", "a-mode-the-spec-does-not-list"] {
@@ -407,12 +394,6 @@ fn test_responses_request_explicit_top_p_preserved() {
     assert_eq!(request.top_p, Some(0.9));
 }
 
-/// The public API's function tool takes `async`, `defer_loading`,
-/// `output_schema` and `allowed_callers` beside the function object's own
-/// keys: a request declaring them parses and writes them back for the upstream
-/// as sent, the chat template's copy leaves them out, and a key outside the
-/// spec is still refused. A custom tool takes `async` and `allowed_callers`
-/// too.
 #[test]
 fn a_function_tool_keeps_the_public_apis_tool_keys() {
     let tool = json!({
@@ -533,9 +514,6 @@ fn test_include_field_web_search_call_variants_round_trip() {
 
 #[test]
 fn test_file_search_tool_round_trip() {
-    // Spec fixture (openai-responses-api-spec.md §tools): `file_search` with
-    // vector_store_ids, compound filter, and ranking_options incl. hybrid_search,
-    // ranker enum, and score_threshold.
     let payload = json!({
         "type": "file_search",
         "vector_store_ids": ["vs_1234567890"],
@@ -564,9 +542,6 @@ fn test_file_search_tool_round_trip() {
 
 #[test]
 fn test_file_search_tool_round_trip_hybrid_weights_omitted() {
-    // Spec (openai-responses-api-spec.md §tools): `embedding_weight` and
-    // `text_weight` are optional. When omitted they must deserialize to
-    // `None` and be absent again on re-serialization (absent→None→absent).
     let payload = json!({
         "type": "file_search",
         "vector_store_ids": ["vs_1234567890"],
@@ -597,10 +572,6 @@ fn test_file_search_tool_round_trip_hybrid_weights_omitted() {
     assert_eq!(serialized, payload);
 }
 
-/// The preview web search tool as the public API declares it: the dated
-/// `web_search_preview_2025_03_11` type reads as the preview tool and is
-/// written under the canonical `web_search_preview`, and the tool's
-/// `search_content_types` is kept.
 #[test]
 fn the_web_search_preview_tool_takes_its_dated_type_and_content_types() {
     for tool_type in ["web_search_preview", "web_search_preview_2025_03_11"] {
@@ -627,14 +598,6 @@ fn the_web_search_preview_tool_takes_its_dated_type_and_content_types() {
     }
 }
 
-// ------------------------------------------------------------------
-// T3: non-preview web_search tool + WebSearchCall.results
-// ------------------------------------------------------------------
-
-/// Spec fixture (openai-responses-api-spec.md §tools line 439):
-/// `{ type: "web_search" | "web_search_2025_08_26", filters? { allowed_domains? },
-/// return_token_budget?: "default"|"unlimited", search_context_size?: "low"|"medium"|"high",
-/// user_location? }`. Covers the canonical tag, the versioned alias, and full-field nested shape.
 #[test]
 fn test_web_search_tool_round_trip() {
     let payload = json!({
@@ -658,7 +621,6 @@ fn test_web_search_tool_round_trip() {
         payload
     );
 
-    // Versioned alias deserializes into the same variant (canonical serialization re-tested above).
     let alias: ResponseTool = serde_json::from_value(json!({"type": "web_search_2025_08_26"}))
         .expect("web_search_2025_08_26 alias should deserialize");
     assert!(matches!(alias, ResponseTool::WebSearch(_)));
@@ -712,11 +674,6 @@ fn test_web_search_response_tool_echo_accepts_return_token_budget() {
     );
 }
 
-/// A web search call as the public API writes it: a `find_in_page` action,
-/// an `open_page` action without a URL or with a null one, and the
-/// `incomplete` status parse and are written back as the public API writes
-/// them. The `find` action this crate wrote before still reads, and is
-/// written as `find_in_page`.
 #[test]
 fn a_web_search_call_reads_the_public_apis_actions_and_statuses() {
     let find = json!({"type": "find_in_page", "url": "https://example.com", "pattern": "price"});
@@ -750,10 +707,6 @@ fn a_web_search_call_reads_the_public_apis_actions_and_statuses() {
     }
 }
 
-/// Acceptance: `web_search_call` output item carries an optional typed
-/// `results` field populated when callers request `web_search_call.results`
-/// via the top-level `include[]` array. When absent, the default wire shape
-/// `{id, action, status, type}` must stay spec-byte-identical.
 #[test]
 fn test_web_search_call_results_round_trip() {
     let with_results = json!({
@@ -780,7 +733,6 @@ fn test_web_search_call_results_round_trip() {
         with_results
     );
 
-    // Absent results: deserializes to None and re-serializes without the key.
     let no_results = json!({
         "type": "web_search_call",
         "id": "ws_no",
@@ -798,13 +750,6 @@ fn test_web_search_call_results_round_trip() {
     assert!(serialized.get("results").is_none());
 }
 
-// ------------------------------------------------------------------
-// P2: new top-level ResponsesRequest fields
-// ------------------------------------------------------------------
-
-/// Acceptance: the six new top-level fields deserialize and re-serialize
-/// without loss (`prompt`, `prompt_cache_key`, `prompt_cache_retention`,
-/// `safety_identifier`, `stream_options`, `context_management`).
 #[test]
 fn test_responses_request_new_top_level_fields_round_trip() {
     let payload = json!({
@@ -865,7 +810,6 @@ fn test_responses_request_new_top_level_fields_round_trip() {
     assert_eq!(ctx[0].r#type, ContextManagementType::Compaction);
     assert_eq!(ctx[0].compact_threshold, Some(4096));
 
-    // Re-serialize and confirm the wire form matches the inputs.
     let reserialized = serde_json::to_value(&request).expect("should serialize");
     assert_eq!(reserialized["prompt"]["id"], "pmpt_abc");
     assert_eq!(reserialized["prompt_cache_key"], "pck-123");
@@ -879,8 +823,6 @@ fn test_responses_request_new_top_level_fields_round_trip() {
     );
 }
 
-/// `prompt_cache_retention` reads the public API's `in_memory`, and the
-/// hyphenated `in-memory` this crate wrote before, and writes `in_memory`.
 #[test]
 fn test_prompt_cache_retention_in_memory_round_trip() {
     for spelling in ["in_memory", "in-memory"] {
@@ -905,8 +847,6 @@ fn test_prompt_cache_retention_in_memory_round_trip() {
     }
 }
 
-/// Absent fields must stay absent on the wire (no `"prompt": null` etc.),
-/// matching every other `Option<_>` field on `ResponsesRequest`.
 #[test]
 fn test_responses_request_new_fields_omitted_when_absent() {
     let request: ResponsesRequest = serde_json::from_value(json!({
@@ -938,12 +878,8 @@ fn test_responses_request_new_fields_omitted_when_absent() {
     }
 }
 
-// ---- P1: rich content parts + typed annotations ----
-
 #[test]
 fn content_part_input_image_roundtrip() {
-    // `original` is the spec-new detail level; exercising it here
-    // also covers the rest of the variant shape.
     let raw = json!({
         "type": "input_image",
         "detail": "original",
@@ -997,9 +933,6 @@ fn content_part_input_file_roundtrip() {
     assert_eq!(roundtripped, raw);
 }
 
-/// `auto` is the public API's default file detail (`FileInputDetail`): an
-/// input file part carrying it parses and writes it back, and so does a
-/// request whose message holds such a part.
 #[test]
 fn an_input_file_with_detail_auto_round_trips() {
     let raw = json!({"type": "input_file", "detail": "auto", "file_id": "file_1"});
@@ -1026,8 +959,6 @@ fn an_input_file_with_detail_auto_round_trips() {
     assert_eq!(written["input"][0]["content"][0], raw);
 }
 
-/// A prompt's file variable keeps its detail level when the request is
-/// written back for an upstream, as an input file part does.
 #[test]
 fn a_prompt_file_variable_keeps_its_detail() {
     let variable = json!({"type": "input_file", "file_id": "file_1", "detail": "high"});
@@ -1209,23 +1140,8 @@ fn content_part_unknown_type_fails_fast() {
     );
 }
 
-// ------------------------------------------------------------------
-// P5: ResponseInputOutputItem fail-fast on unknown `type` discriminator
-//
-// `ResponseInputOutputItem` is `#[serde(tag = "type")]` with a single
-// `#[serde(untagged)] SimpleInputMessage` fallback. Before P5, that
-// fallback accepted any `{role, content, type: "<anything>"}` payload
-// because `type` was `Option<String>`. The spec (EasyInputMessage.type)
-// constrains `type` to absent or `"message"`, so P5 replaces the loose
-// `Option<String>` with `Option<SimpleInputMessageTypeTag>` — unknown
-// discriminators must now return a deserialize error (→ 400).
-// ------------------------------------------------------------------
-
 #[test]
 fn input_item_unknown_type_fails_fast() {
-    // Spec-invalid discriminator must NOT silently fall into
-    // SimpleInputMessage. Previously `type: "totally_made_up"` deserialized
-    // cleanly because `r#type` was `Option<String>`.
     let raw = json!({
         "type": "totally_made_up",
         "role": "user",
@@ -1242,8 +1158,6 @@ fn input_item_unknown_type_fails_fast() {
 
 #[test]
 fn simple_input_message_without_type_still_deserializes() {
-    // Per spec, `EasyInputMessage.type` is optional. Omitting it must
-    // continue to route to the untagged SimpleInputMessage variant.
     let raw = json!({
         "role": "user",
         "content": "hello"
@@ -1267,8 +1181,6 @@ fn simple_input_message_without_type_still_deserializes() {
 
 #[test]
 fn simple_input_message_with_type_message_deserializes() {
-    // Per spec, `type: "message"` is the only non-null value permitted on
-    // EasyInputMessage. Round-trip it intact.
     let raw = json!({
         "type": "message",
         "role": "user",
@@ -1282,17 +1194,10 @@ fn simple_input_message_with_type_message_deserializes() {
         }
         other => panic!("expected SimpleInputMessage, got {other:?}"),
     }
-    // Serializes back to the same wire bytes (canonical shape).
     let roundtripped = serde_json::to_value(&item).expect("serialize");
     assert_eq!(roundtripped, raw);
 }
 
-// ------------------------------------------------------------------
-// P7: ResponsesToolChoice round-trip tests (all 8 spec variants)
-// ------------------------------------------------------------------
-
-/// Options: `"none"` | `"auto"` | `"required"` deserialize as bare strings
-/// and re-serialize identically.
 #[test]
 fn responses_tool_choice_options_round_trip() {
     for (payload, expected) in [
@@ -1311,7 +1216,6 @@ fn responses_tool_choice_options_round_trip() {
     }
 }
 
-/// Types: `{"type": "<built-in>"}` for every hosted tool the spec enumerates.
 #[test]
 fn responses_tool_choice_types_round_trip() {
     for (payload, expected) in [
@@ -1360,8 +1264,6 @@ fn responses_tool_choice_types_round_trip() {
     }
 }
 
-/// Function: `{"type": "function", "name": "..."}` — spec-canonical flat
-/// shape round-trips unchanged.
 #[test]
 fn responses_tool_choice_function_round_trip() {
     let payload = json!({"type": "function", "name": "get_weather"});
@@ -1376,11 +1278,6 @@ fn responses_tool_choice_function_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// Backward compat: the Chat-style nested `{"function": {"name": ...}}`
-/// wire shape was accepted on the Responses endpoint before the P7
-/// split and existing smg clients + e2e tests rely on it. We accept it
-/// on deserialize (Postel: liberal on input) but always emit the
-/// canonical flat shape on serialize (conservative on output).
 #[test]
 fn responses_tool_choice_function_accepts_legacy_nested() {
     let legacy_nested = json!({
@@ -1390,8 +1287,6 @@ fn responses_tool_choice_function_accepts_legacy_nested() {
     let choice: ResponsesToolChoice = serde_json::from_value(legacy_nested)
         .expect("legacy nested function shape must deserialize for backward compat");
 
-    // Internal state is normalized to the flat `name` field regardless of
-    // which wire shape we read.
     match &choice {
         ResponsesToolChoice::Function(payload) => {
             assert_eq!(payload.name, "search_web");
@@ -1401,8 +1296,6 @@ fn responses_tool_choice_function_accepts_legacy_nested() {
     }
     assert_eq!(choice.function_name(), Some("search_web"));
 
-    // Serialize MUST emit the canonical flat shape, not the nested legacy
-    // shape that came in on the wire.
     let reserialized = serde_json::to_value(&choice).expect("serialize");
     assert_eq!(
         reserialized,
@@ -1416,11 +1309,6 @@ fn responses_tool_choice_function_accepts_legacy_nested() {
     );
 }
 
-/// Payloads without either `name` or `function.name` must fail —
-/// we accept both wire shapes, but at least one of them must carry the
-/// function name. (The exact error string comes from serde's untagged
-/// enum routing which swallows inner errors, so we assert only that
-/// deserialization fails.)
 #[test]
 fn responses_tool_choice_function_rejects_missing_name() {
     let payload = json!({"type": "function"});
@@ -1430,8 +1318,6 @@ fn responses_tool_choice_function_rejects_missing_name() {
     );
 }
 
-/// AllowedTools: `{"type": "allowed_tools", "mode", "tools"}` with Function
-/// references; validates ToolReference interop.
 #[test]
 fn responses_tool_choice_allowed_tools_round_trip() {
     let payload = json!({
@@ -1456,11 +1342,8 @@ fn responses_tool_choice_allowed_tools_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// Mcp: `{"type": "mcp", "server_label", "name"?}` with and without the
-/// optional `name`.
 #[test]
 fn responses_tool_choice_mcp_round_trip() {
-    // With `name`
     let payload_with_name = json!({
         "type": "mcp",
         "server_label": "my_server",
@@ -1480,7 +1363,6 @@ fn responses_tool_choice_mcp_round_trip() {
     let reserialized = serde_json::to_value(&choice).expect("serialize");
     assert_eq!(reserialized, payload_with_name);
 
-    // Without `name`
     let payload_no_name = json!({
         "type": "mcp",
         "server_label": "my_server"
@@ -1500,7 +1382,6 @@ fn responses_tool_choice_mcp_round_trip() {
     assert_eq!(reserialized, payload_no_name);
 }
 
-/// Custom: `{"type": "custom", "name": "..."}` — user-registered tool by name.
 #[test]
 fn responses_tool_choice_custom_round_trip() {
     let payload = json!({"type": "custom", "name": "my_custom_tool"});
@@ -1514,7 +1395,6 @@ fn responses_tool_choice_custom_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// ApplyPatch: `{"type": "apply_patch"}`.
 #[test]
 fn responses_tool_choice_apply_patch_round_trip() {
     let payload = json!({"type": "apply_patch"});
@@ -1525,7 +1405,6 @@ fn responses_tool_choice_apply_patch_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// Shell: `{"type": "shell"}`.
 #[test]
 fn responses_tool_choice_shell_round_trip() {
     let payload = json!({"type": "shell"});
@@ -1536,12 +1415,6 @@ fn responses_tool_choice_shell_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// Projection onto Chat Completions' ToolChoice enum.
-/// - Options map to the same Value variants.
-/// - Function flattens to Chat's nested `{function: {name}}` wire form.
-/// - AllowedTools preserves mode and tool list.
-/// - Hosted / custom / apply_patch / shell / mcp have no Chat equivalent
-///   and fall back to `auto`.
 #[test]
 fn responses_tool_choice_to_chat_projection() {
     assert!(matches!(
@@ -1593,8 +1466,6 @@ fn responses_tool_choice_to_chat_projection() {
         other => panic!("expected AllowedTools, got {other:?}"),
     }
 
-    // Responses-only variants collapse onto Chat's `auto` — there is no
-    // spec-valid Chat projection for hosted / mcp / apply_patch / shell.
     for variant in [
         ResponsesToolChoice::Types {
             tool_type: BuiltInToolChoiceType::FileSearch,
@@ -1617,8 +1488,6 @@ fn responses_tool_choice_to_chat_projection() {
         ));
     }
 
-    // The regular router downgrades custom tools to function tools, so the
-    // chat projection pins the choice by name to keep the forcing semantics.
     assert!(matches!(
         ResponsesToolChoice::Custom {
             tool_type: CustomToolChoiceTag::Custom,
@@ -1629,7 +1498,6 @@ fn responses_tool_choice_to_chat_projection() {
     ));
 }
 
-/// The Default impl is `Options(Auto)`.
 #[test]
 fn responses_tool_choice_default_is_auto() {
     assert!(matches!(
@@ -1638,15 +1506,8 @@ fn responses_tool_choice_default_is_auto() {
     ));
 }
 
-// ------------------------------------------------------------------
-// T4: image_generation tool + image_generation_call item round-trips
-// ------------------------------------------------------------------
-
-/// `ResponseTool::ImageGeneration` — bare `{type}` and full spec payload
-/// round-trip with every optional field preserved byte-for-byte.
 #[test]
 fn image_generation_tool_round_trips_spec_shape() {
-    // Minimal spec shape: just the discriminator, no config.
     let minimal = json!({"type": "image_generation"});
     let tool: ResponseTool =
         serde_json::from_value(minimal.clone()).expect("minimal image_generation deserialize");
@@ -1668,7 +1529,6 @@ fn image_generation_tool_round_trips_spec_shape() {
     }
     assert_eq!(serde_json::to_value(&tool).expect("serialize"), minimal);
 
-    // Full spec shape: every optional field populated.
     let full = json!({
         "type": "image_generation",
         "action": "edit",
@@ -1712,10 +1572,6 @@ fn image_generation_tool_round_trips_spec_shape() {
     assert_eq!(serde_json::to_value(&tool).expect("serialize"), full);
 }
 
-/// `ResponseOutputItem::ImageGenerationCall` — `{id, result, status, type}`
-/// round-trips with every spec-listed status variant. Absent
-/// `revised_prompt` deserializes to `None` and is omitted on serialize, so
-/// the default wire shape stays byte-identical to the spec example.
 #[test]
 fn image_generation_call_output_item_round_trips_spec_shape() {
     for (status_json, expected) in [
@@ -1751,11 +1607,6 @@ fn image_generation_call_output_item_round_trips_spec_shape() {
     }
 }
 
-/// `ResponseOutputItem::ImageGenerationCall` preserves `revised_prompt`
-/// through a full (de)serialization cycle. OpenAI populates this when
-/// the mainline model rewrites the user prompt before dispatching the
-/// image-generation call; dropping it here would silently lose prompt
-/// provenance during storage/replay.
 #[test]
 fn image_generation_call_output_item_round_trips_with_revised_prompt() {
     let payload = json!({
@@ -1809,7 +1660,7 @@ fn image_generation_call_input_item_round_trips_spec_shape() {
             status,
             ..
         } => {
-            assert_eq!(id, "ig_2");
+            assert_eq!(id.as_deref(), Some("ig_2"));
             assert_eq!(result.as_deref(), Some("d29ybGQ="));
             assert!(revised_prompt.is_none());
             assert_eq!(*status, Some(ImageGenerationCallStatus::Completed));
@@ -1819,12 +1670,6 @@ fn image_generation_call_input_item_round_trips_spec_shape() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// `ResponseInputOutputItem::ImageGenerationCall` accepts the documented
-/// multi-turn id-only reference form: clients resubmitting
-/// `{ "type": "image_generation_call", "id": ... }` to continue an
-/// image-edit conversation must deserialize and round-trip without
-/// forcing the full `result` / `status` payload. (See OpenAI
-/// Responses API image-generation tool guide.)
 #[test]
 fn image_generation_call_input_item_accepts_id_only_reference() {
     let payload = json!({
@@ -1841,22 +1686,16 @@ fn image_generation_call_input_item_accepts_id_only_reference() {
             status,
             ..
         } => {
-            assert_eq!(id, "ig_3");
+            assert_eq!(id.as_deref(), Some("ig_3"));
             assert!(result.is_none());
             assert!(revised_prompt.is_none());
             assert!(status.is_none());
         }
         other => panic!("expected ImageGenerationCall, got {other:?}"),
     }
-    // Serialized form must stay minimal — no `"result": null` or
-    // `"status": null` leaks through `skip_serializing_if`.
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// `ResponseInputOutputItem::ImageGenerationCall` preserves
-/// `revised_prompt` on replay — the stateless client path must carry the
-/// rewritten prompt forward to match what the output variant emitted on
-/// the originating turn.
 #[test]
 fn image_generation_call_input_item_round_trips_with_revised_prompt() {
     let payload = json!({
@@ -1876,7 +1715,7 @@ fn image_generation_call_input_item_round_trips_with_revised_prompt() {
             status,
             ..
         } => {
-            assert_eq!(id, "ig_2");
+            assert_eq!(id.as_deref(), Some("ig_2"));
             assert_eq!(result.as_deref(), Some("d29ybGQ="));
             assert_eq!(
                 revised_prompt.as_deref(),
@@ -1889,13 +1728,6 @@ fn image_generation_call_input_item_round_trips_with_revised_prompt() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Real OpenAI production responses carry additional metadata on
-/// `image_generation_call` output items (`action`, `background`,
-/// `output_format`, `quality`, `size`) that the OpenAI Rust SDK v2.8.1 omits.
-/// This roundtrip pins the full OpenAI-shaped output item and verifies every
-/// metadata field is preserved through (de)serialization — silently dropping
-/// any of these would break cloud-passthrough fidelity and integration
-/// test assertions.
 #[test]
 fn image_generation_call_output_item_round_trips_with_full_metadata() {
     let payload = json!({
@@ -1942,11 +1774,6 @@ fn image_generation_call_output_item_round_trips_with_full_metadata() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// A minimal `image_generation_call` output item (only `id`, `result`,
-/// `status`) must round-trip without introducing `null` entries for the
-/// absent metadata fields — `skip_serializing_if = "Option::is_none"` keeps
-/// the wire shape spec-minimal. Guards against an accidental
-/// `Option::default()` that would materialize `"action": null` etc. on emit.
 #[test]
 fn image_generation_call_output_item_round_trips_minimal_without_metadata() {
     let payload = json!({
@@ -1981,15 +1808,9 @@ fn image_generation_call_output_item_round_trips_minimal_without_metadata() {
         }
         other => panic!("expected ImageGenerationCall, got {other:?}"),
     }
-    // Must be byte-for-byte equal — no `"action": null`, `"size": null` etc.
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Symmetry with the output-side variant — the input-side
-/// `ImageGenerationCall` also carries the five metadata fields so a client
-/// resubmitting a prior-turn image generation item gets byte-identical
-/// round-tripping. Without this, stateless multi-turn replay strips metadata
-/// that the output item emitted.
 #[test]
 fn image_generation_call_input_item_round_trips_with_full_metadata() {
     let payload = json!({
@@ -2017,8 +1838,9 @@ fn image_generation_call_input_item_round_trips_with_full_metadata() {
             revised_prompt,
             size,
             status,
+            ..
         } => {
-            assert_eq!(id, "ig_prod_2");
+            assert_eq!(id.as_deref(), Some("ig_prod_2"));
             assert_eq!(action.as_deref(), Some("edit"));
             assert_eq!(background.as_deref(), Some("transparent"));
             assert_eq!(output_format.as_deref(), Some("webp"));
@@ -2036,9 +1858,6 @@ fn image_generation_call_input_item_round_trips_with_full_metadata() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Minimal id-only input-side image_generation_call must keep serializing
-/// without any `null` metadata fields — the documented multi-turn reference
-/// form stays byte-identical after the metadata-field additions.
 #[test]
 fn image_generation_call_input_item_round_trips_minimal_without_metadata() {
     let payload = json!({
@@ -2058,8 +1877,9 @@ fn image_generation_call_input_item_round_trips_minimal_without_metadata() {
             revised_prompt,
             size,
             status,
+            ..
         } => {
-            assert_eq!(id, "ig_min_2");
+            assert_eq!(id.as_deref(), Some("ig_min_2"));
             assert!(action.is_none());
             assert!(background.is_none());
             assert!(output_format.is_none());
@@ -2201,9 +2021,6 @@ fn computer_action_variants_round_trip() {
 
 #[test]
 fn test_custom_tool_text_format_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L471-474):
-    // `Custom { name, type: "custom", defer_loading?, description?, format? }`
-    // with `format: CustomToolInputFormat = Text { type: "text" }`.
     let payload = json!({
         "type": "custom",
         "name": "run_sql",
@@ -2229,8 +2046,6 @@ fn test_custom_tool_text_format_round_trip() {
 
 #[test]
 fn test_custom_tool_grammar_format_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L472-474):
-    // `Grammar { definition, syntax: "lark" | "regex", type: "grammar" }`.
     for syntax in ["lark", "regex"] {
         let payload = json!({
             "type": "custom",
@@ -2265,9 +2080,6 @@ fn test_custom_tool_grammar_format_round_trip() {
     }
 }
 
-/// A function tool keeps rejecting keys outside its schema (alone and inside
-/// a namespace), as before the function object learned to carry them for the
-/// chat API.
 #[test]
 fn test_function_tool_rejects_unknown_fields() {
     let function =
@@ -2284,10 +2096,6 @@ fn test_function_tool_rejects_unknown_fields() {
 
 #[test]
 fn test_namespace_tool_with_function_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L475):
-    // `Namespace { description, name, tools: array of Function | Custom,
-    // type: "namespace" }`. Inner elements reuse the top-level Function
-    // shape but are restricted by the spec to Function or Custom.
     let payload = json!({
         "type": "namespace",
         "name": "sql",
@@ -2335,9 +2143,6 @@ fn test_namespace_tool_with_function_round_trip() {
 
 #[test]
 fn test_namespace_tool_with_custom_text_format_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L471-475): namespace elements
-    // may be Custom tools. `Custom { name, type: "custom", defer_loading?,
-    // description?, format? }` with `format: Text { type: "text" }`.
     let payload = json!({
         "type": "namespace",
         "name": "shell",
@@ -2376,9 +2181,6 @@ fn test_namespace_tool_with_custom_text_format_round_trip() {
 
 #[test]
 fn test_namespace_tool_with_custom_grammar_format_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L472-475): namespace elements
-    // may be Custom tools whose `format: Grammar { definition, syntax: "lark"
-    // | "regex", type: "grammar" }` constrains free-form input at decode time.
     for syntax in ["lark", "regex"] {
         let payload = json!({
             "type": "namespace",
@@ -2427,8 +2229,6 @@ fn test_namespace_tool_with_custom_grammar_format_round_trip() {
 
 #[test]
 fn test_namespace_tool_mixed_elements_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L475): a single namespace may
-    // mix Function and Custom elements in any order.
     let payload = json!({
         "type": "namespace",
         "name": "fs",
@@ -2472,10 +2272,6 @@ fn test_namespace_tool_mixed_elements_round_trip() {
 
 #[test]
 fn test_namespace_tool_rejects_nested_namespace_element() {
-    // Spec (openai-responses-api-spec.md §tools L475): a Namespace's `tools`
-    // may contain only Function or Custom — nested Namespace elements are
-    // forbidden. The dedicated NamespaceTool enum (without a Namespace arm)
-    // is what enforces this at the protocol layer.
     let payload = json!({
         "type": "namespace",
         "name": "outer",
@@ -2498,10 +2294,6 @@ fn test_namespace_tool_rejects_nested_namespace_element() {
 
 #[test]
 fn test_namespace_tool_rejects_hosted_tool_element() {
-    // Spec (openai-responses-api-spec.md §tools L475): hosted / built-in tool
-    // types (e.g. `file_search`, `web_search_preview`, `code_interpreter`)
-    // may appear as top-level ResponseTool entries but MUST NOT appear as
-    // namespace elements.
     let payload = json!({
         "type": "namespace",
         "name": "ns",
@@ -2549,10 +2341,6 @@ fn computer_call_output_input_item_round_trips_spec_shape() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// A replayed `computer_call_output` may carry `acknowledged_safety_checks:
-/// null`, which the public API's input item allows: it parses as none
-/// acknowledged and is written back without the key, as an item without it
-/// is.
 #[test]
 fn a_computer_call_output_with_null_safety_checks_parses() {
     let request: ResponsesRequest = serde_json::from_value(json!({
@@ -2576,8 +2364,6 @@ fn a_computer_call_output_with_null_safety_checks_parses() {
     );
 }
 
-/// A populated `acknowledged_safety_checks` reaches its value through the
-/// null-tolerant reader: the item round-trips unchanged.
 #[test]
 fn a_computer_call_output_keeps_its_acknowledged_safety_checks() {
     let payload = json!({
@@ -2625,10 +2411,6 @@ fn computer_call_output_output_item_round_trips_spec_shape() {
 
 #[test]
 fn computer_safety_check_accepts_optional_code_and_message() {
-    // Per SDK v2.8.1 (types/responses/response_computer_tool_call.py::PendingSafetyCheck),
-    // both `code` and `message` are `Optional[str] = None`. Payloads that omit
-    // either field must deserialize, and the serialization round-trip must
-    // preserve the missing fields (not invent empty strings).
     let payload = json!({
         "type": "computer_call",
         "id": "cc_1",
@@ -2668,9 +2450,6 @@ fn computer_safety_check_accepts_optional_code_and_message() {
 
 #[test]
 fn test_custom_tool_call_input_item_round_trip() {
-    // Spec (openai-responses-api-spec.md L272-273):
-    // `CustomToolCall object { call_id, input, name, type, id, namespace }`
-    // `type: "custom_tool_call"`.
     let payload = json!({
         "type": "custom_tool_call",
         "call_id": "call_abc123",
@@ -2689,6 +2468,7 @@ fn test_custom_tool_call_input_item_round_trip() {
             name,
             id,
             namespace,
+            ..
         } => {
             assert_eq!(call_id, "call_abc123");
             assert_eq!(input, "SELECT count(*) FROM events");
@@ -2705,10 +2485,6 @@ fn test_custom_tool_call_input_item_round_trip() {
 
 #[test]
 fn test_custom_tool_call_output_string_round_trip() {
-    // Spec (openai-responses-api-spec.md L268-270):
-    // `CustomToolCallOutput object { call_id, output, type, id }` where
-    // `output: string or array of ResponseInputText | ResponseInputImage |
-    // ResponseInputFile`. No `status` field per spec.
     let payload = json!({
         "type": "custom_tool_call_output",
         "call_id": "call_abc123",
@@ -2723,6 +2499,7 @@ fn test_custom_tool_call_output_string_round_trip() {
             call_id,
             output,
             id,
+            ..
         } => {
             assert_eq!(call_id, "call_abc123");
             assert_eq!(id.as_deref(), Some("ctco_01"));
@@ -2740,8 +2517,6 @@ fn test_custom_tool_call_output_string_round_trip() {
 
 #[test]
 fn test_custom_tool_call_output_array_round_trip() {
-    // Spec (openai-responses-api-spec.md L269): array of
-    // ResponseInputText | ResponseInputImage | ResponseInputFile.
     let payload = json!({
         "type": "custom_tool_call_output",
         "call_id": "call_abc123",
@@ -2777,10 +2552,6 @@ fn test_custom_tool_call_output_array_round_trip() {
 
 #[test]
 fn test_custom_tool_call_output_parts_reject_output_text() {
-    // Spec (openai-responses-api-spec.md L269): the `output` array only
-    // accepts input-typed parts. Assistant-facing shapes such as
-    // `output_text` and `refusal` must be rejected at the type boundary
-    // rather than silently coerced.
     let payload_output_text = json!({
         "type": "custom_tool_call_output",
         "call_id": "call_abc123",
@@ -2808,7 +2579,6 @@ fn test_custom_tool_call_output_parts_reject_output_text() {
         "refusal must not be accepted inside custom_tool_call_output parts"
     );
 
-    // Sanity: an input-typed part still deserializes cleanly.
     let payload_ok = json!({
         "type": "custom_tool_call_output",
         "call_id": "call_abc123",
@@ -2837,12 +2607,8 @@ fn test_custom_tool_call_output_parts_reject_output_text() {
 fn test_custom_tool_call_output_validation_rejects_empty_text_and_parts() {
     use validator::Validate;
 
-    // Pair the tool output with a message to exercise content validation
-    // within a mixed-item request.
     let user_msg = json!({"role": "user", "content": "hi"});
 
-    // Empty string output — validate_input_item's
-    // `CustomToolCallOutputContent::Text(s) if s.is_empty()` branch.
     let empty_text: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -2860,8 +2626,6 @@ fn test_custom_tool_call_output_validation_rejects_empty_text_and_parts() {
         "empty CustomToolCallOutput text must be rejected"
     );
 
-    // Empty parts array output — validate_input_item's
-    // `CustomToolCallOutputContent::Parts(parts) if parts.is_empty()` branch.
     let empty_parts: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -2879,7 +2643,6 @@ fn test_custom_tool_call_output_validation_rejects_empty_text_and_parts() {
         "empty CustomToolCallOutput parts array must be rejected"
     );
 
-    // Sanity: a non-empty string output passes the same validator.
     let ok_text: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -2898,14 +2661,8 @@ fn test_custom_tool_call_output_validation_rejects_empty_text_and_parts() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// T6 — containerized `shell` tool + call/output items
-// ---------------------------------------------------------------------------
-
 #[test]
 fn shell_tool_no_environment_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L463-464):
-    // `Shell { type: "shell", environment? }`. Environment is optional.
     let payload = json!({
         "type": "shell",
     });
@@ -2920,9 +2677,6 @@ fn shell_tool_no_environment_round_trip() {
 
 #[test]
 fn shell_tool_container_auto_environment_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L465-468):
-    // `ContainerAuto { type: "container_auto", file_ids?, memory_limit?,
-    //  network_policy? }`.
     let payload = json!({
         "type": "shell",
         "environment": {
@@ -2977,8 +2731,6 @@ fn shell_tool_container_auto_environment_round_trip() {
 
 #[test]
 fn shell_tool_container_auto_disabled_network_policy_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L448):
-    // `ContainerNetworkPolicyDisabled { type: "disabled" }` carries no fields.
     let payload = json!({
         "type": "shell",
         "environment": {
@@ -3005,8 +2757,6 @@ fn shell_tool_container_auto_disabled_network_policy_round_trip() {
 
 #[test]
 fn shell_tool_local_environment_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L469):
-    // `LocalEnvironment { type: "local" }`.
     let payload = json!({
         "type": "shell",
         "environment": {
@@ -3029,8 +2779,6 @@ fn shell_tool_local_environment_round_trip() {
 
 #[test]
 fn shell_tool_container_reference_environment_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L470):
-    // `ContainerReference { container_id, type: "container_reference" }`.
     let payload = json!({
         "type": "shell",
         "environment": {
@@ -3056,11 +2804,6 @@ fn shell_tool_container_reference_environment_round_trip() {
 
 #[test]
 fn shell_call_input_item_round_trips_spec_shape() {
-    // Spec (openai-responses-api-spec.md §ShellCall, L228-231):
-    // `{ action, call_id, type, id, environment, status }` with
-    // `action: { commands: array of string, max_output_length?, timeout_ms? }`
-    // and `environment: optional LocalEnvironment | ContainerReference`
-    // (no `container_auto` on the call form per L512-513).
     let payload = json!({
         "type": "shell_call",
         "id": "sc_01",
@@ -3087,6 +2830,7 @@ fn shell_call_input_item_round_trips_spec_shape() {
             environment,
             status,
             created_by,
+            ..
         } => {
             assert_eq!(call_id, "call_shell_1");
             assert_eq!(id.as_deref(), Some("sc_01"));
@@ -3107,9 +2851,6 @@ fn shell_call_input_item_round_trips_spec_shape() {
 
 #[test]
 fn item_reference_input_item_round_trips_with_type() {
-    // Spec (openai-responses-api-spec.md L275-276):
-    // `ItemReference { id, type }` where `type` is `optional "item_reference"`.
-    // The tagged form carries the discriminator explicitly.
     let payload = json!({
         "type": "item_reference",
         "id": "msg_abc123",
@@ -3128,9 +2869,6 @@ fn item_reference_input_item_round_trips_with_type() {
 
 #[test]
 fn shell_call_minimal_shape_round_trips() {
-    // Spec: `id`, `environment`, `status` are all acceptable as absent on
-    // the input side; `action` and `call_id` are the only required fields
-    // per the audit's Desired shape (§T6 L528).
     let payload = json!({
         "type": "shell_call",
         "call_id": "call_shell_2",
@@ -3147,6 +2885,7 @@ fn shell_call_minimal_shape_round_trips() {
             environment,
             status,
             created_by,
+            ..
         } => {
             assert_eq!(call_id, "call_shell_2");
             assert!(id.is_none());
@@ -3164,9 +2903,6 @@ fn shell_call_minimal_shape_round_trips() {
 
 #[test]
 fn item_reference_input_item_accepts_missing_type() {
-    // Spec L276: `type: optional "item_reference"` — the discriminator can
-    // be omitted on the wire. Bare `{id}` must still land in the
-    // `ItemReference` variant and not in any other catch-all shape.
     let payload = json!({
         "id": "msg_abc123",
     });
@@ -3179,17 +2915,11 @@ fn item_reference_input_item_accepts_missing_type() {
         }
         other => panic!("expected ItemReference, got {other:?}"),
     }
-    // `r#type: None` is `skip_serializing_if = Option::is_none`, so the
-    // serialized shape round-trips exactly to the id-only payload.
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
 #[test]
 fn shell_call_output_input_item_round_trips_spec_shape() {
-    // Spec (openai-responses-api-spec.md §ShellCallOutput, L233-238):
-    // `{ call_id, output, type, id, max_output_length, status }` with
-    // `output: array of { outcome, stderr, stdout }` where
-    // `outcome: Timeout { type: "timeout" } | Exit { exit_code, type: "exit" }`.
     let payload = json!({
         "type": "shell_call_output",
         "id": "sco_01",
@@ -3221,6 +2951,7 @@ fn shell_call_output_input_item_round_trips_spec_shape() {
             max_output_length,
             status,
             created_by,
+            ..
         } => {
             assert_eq!(call_id, "call_shell_1");
             assert_eq!(id.as_deref(), Some("sco_01"));
@@ -3246,10 +2977,6 @@ fn shell_call_output_input_item_round_trips_spec_shape() {
 
 #[test]
 fn shell_call_output_item_round_trips_on_response_side() {
-    // Spec (openai-responses-api-spec.md §returns `output: array of
-    // ResponseOutputItem`, L512-514): ShellCall / ShellCallOutput are
-    // listed as legal output items. Mirrors the input-side variant
-    // byte-for-byte.
     let payload = json!({
         "type": "shell_call",
         "id": "sc_10",
@@ -3284,13 +3011,6 @@ fn shell_call_output_item_round_trips_on_response_side() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-// ============================================================================
-// T5: local_shell tool + local_shell_call / local_shell_call_output round-trips
-// ============================================================================
-
-/// `ResponseTool::LocalShell` is a unit tool whose on-wire shape is just
-/// `{ "type": "local_shell" }`. Spec (openai-responses-api-spec.md §tools
-/// L462): `LocalShell { type: "local_shell" }`.
 #[test]
 fn local_shell_tool_round_trips_spec_shape() {
     let payload = json!({ "type": "local_shell" });
@@ -3300,9 +3020,6 @@ fn local_shell_tool_round_trips_spec_shape() {
     assert_eq!(serde_json::to_value(&tool).expect("serialize"), payload);
 }
 
-/// `ResponseInputOutputItem::LocalShellCall` carries the minimum spec shape:
-/// `{ id, action: { command, env, type: "exec" }, call_id, status, type }`.
-/// Spec (openai-responses-api-spec.md §LocalShellCall L219-222).
 #[test]
 fn local_shell_call_input_item_round_trips_spec_shape() {
     let payload = json!({
@@ -3325,8 +3042,8 @@ fn local_shell_call_input_item_round_trips_spec_shape() {
             action,
             status,
         } => {
-            assert_eq!(id, "ls_1");
-            assert_eq!(call_id, "call_ls_1");
+            assert_eq!(id.as_deref(), Some("ls_1"));
+            assert_eq!(call_id.as_deref(), Some("call_ls_1"));
             assert_eq!(*status, LocalShellCallStatus::InProgress);
             match action {
                 LocalShellExec::Exec {
@@ -3351,14 +3068,6 @@ fn local_shell_call_input_item_round_trips_spec_shape() {
 
 #[test]
 fn shell_call_container_reference_on_response_side_round_trip() {
-    // Spec (openai-responses-api-spec.md §returns L512-513): the
-    // response-side shell_call environment covers both `local` and
-    // `container_reference`. The sibling
-    // `shell_call_output_item_round_trips_on_response_side` test only
-    // exercises the `Local` arm; this fixture closes coverage for
-    // [`ResponseShellCallEnvironment::ContainerReference`] so a broken
-    // container_reference arm can't slip through the suite even though
-    // the input- and response-side enums are intentionally distinct.
     let payload = json!({
         "type": "shell_call",
         "id": "sc_20",
@@ -3398,9 +3107,6 @@ fn shell_call_container_reference_on_response_side_round_trip() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// All optional `LocalShellExec::Exec` fields (`timeout_ms`, `user`,
-/// `working_directory`) plus populated `env` round-trip through a full
-/// (de)serialize cycle.
 #[test]
 fn local_shell_call_input_item_round_trips_with_all_optionals() {
     let payload = json!({
@@ -3446,10 +3152,6 @@ fn local_shell_call_input_item_round_trips_with_all_optionals() {
 
 #[test]
 fn shell_call_output_response_side_round_trip() {
-    // Mirror of shell_call_output_input_item_round_trips_spec_shape but
-    // deserialized into [`ResponseOutputItem`] to prove the output union
-    // accepts the same wire shape. The response-side variant requires `id`,
-    // `max_output_length`, and `status` per spec L233.
     let payload = json!({
         "type": "shell_call_output",
         "id": "sco_10",
@@ -3494,12 +3196,6 @@ fn shell_call_output_response_side_round_trip() {
 
 #[test]
 fn shell_call_with_created_by_round_trip() {
-    // OpenAI SDK v2.8.1 `ResponseFunctionShellToolCall` carries an optional
-    // `created_by: Optional[str]` provenance tag (see
-    // `response_function_shell_tool_call.py`). Items returned by the
-    // platform populate it; client-authored calls omit it. This fixture
-    // locks both the deserialize-with-value and serialize-preserves-value
-    // paths on the input side.
     let payload = json!({
         "type": "shell_call",
         "id": "sc_cb",
@@ -3521,12 +3217,6 @@ fn shell_call_with_created_by_round_trip() {
 
 #[test]
 fn shell_call_output_with_created_by_round_trip() {
-    // OpenAI SDK v2.8.1 `ResponseFunctionShellToolCallOutput` carries an
-    // optional `created_by: Optional[str]` (see
-    // `response_function_shell_tool_call_output.py`). Mirror of the
-    // `shell_call_with_created_by_round_trip` fixture for the
-    // `shell_call_output` variant — different SDK type, same
-    // `Optional[str]` contract.
     let payload = json!({
         "type": "shell_call_output",
         "id": "sco_cb",
@@ -3548,12 +3238,6 @@ fn shell_call_output_with_created_by_round_trip() {
 
 #[test]
 fn shell_call_output_without_max_output_length_round_trips_on_response_side() {
-    // OpenAI SDK v2.8.1 `ResponseFunctionShellToolCallOutput.max_output_length`
-    // is typed `Optional[int]`, so the platform may emit `shell_call_output`
-    // items where the originating `shell_call.action.max_output_length` was
-    // not set. This fixture proves the response-side union deserializes the
-    // SDK-optional shape without requiring `max_output_length` to be
-    // present on the wire.
     let payload = json!({
         "type": "shell_call_output",
         "id": "sco_no_max",
@@ -3579,11 +3263,6 @@ fn shell_call_output_without_max_output_length_round_trips_on_response_side() {
 
 #[test]
 fn shell_call_environment_rejects_container_auto() {
-    // Spec (openai-responses-api-spec.md §returns, L512-513): the call-side
-    // environment union only carries `local` / `container_reference` —
-    // `container_auto` is request-only. A payload that tries to sneak it
-    // onto a call form must fail to deserialize rather than silently
-    // succeed, preserving the response-form restriction.
     let payload = json!({
         "type": "shell_call",
         "call_id": "call_shell_3",
@@ -3593,11 +3272,6 @@ fn shell_call_environment_rejects_container_auto() {
             "file_ids": []
         }
     });
-    // Rejection must happen — the exact message varies depending on which
-    // internal serde branch fires first (outer `type`-tagged arm vs. the
-    // untagged SimpleInputMessage fallback), but no variant of
-    // [`ResponseInputOutputItem`] accepts `container_auto` on a
-    // `shell_call.environment` payload, so deserialization must fail.
     assert!(
         serde_json::from_value::<ResponseInputOutputItem>(payload).is_err(),
         "container_auto must be rejected on shell_call.environment"
@@ -3606,13 +3280,6 @@ fn shell_call_environment_rejects_container_auto() {
 
 #[test]
 fn shell_call_environment_rejects_container_auto_on_response_side() {
-    // Mirror of `shell_call_environment_rejects_container_auto` targeting
-    // the response-side union. [`ResponseShellCallEnvironment`] is a
-    // separate enum from the input-side [`ShellCallEnvironment`], so the
-    // input-side rejection test doesn't prove the response-side variant
-    // also refuses `container_auto`. Spec §returns L512-513 constrains
-    // the response-side shell_call environment to `local` /
-    // `container_reference` only.
     let payload = json!({
         "type": "shell_call",
         "id": "sc_bad",
@@ -3632,10 +3299,6 @@ fn shell_call_environment_rejects_container_auto_on_response_side() {
 
 #[test]
 fn shell_call_environment_local_round_trips_on_input_side() {
-    // Spec (openai-responses-api-spec.md §ShellCall L228-230): the
-    // input-side `shell_call.environment.local` arm accepts the tool-side
-    // `LocalEnvironment { type: "local" }` shape verbatim, round-tripping
-    // losslessly through [`ResponseInputOutputItem`].
     let payload = json!({
         "type": "shell_call",
         "call_id": "call_shell_local",
@@ -3662,14 +3325,6 @@ fn shell_call_environment_local_round_trips_on_input_side() {
 
 #[test]
 fn shell_call_output_validation_accepts_empty_output_for_replay() {
-    // Spec (openai-responses-api-spec.md §ShellCallOutput L233-238):
-    // `output: array of ResponseFunctionShellCallOutputContent`. The array
-    // is legitimately empty on replay-only fixtures where the platform
-    // surfaced an outcome without per-chunk stdout/stderr — request-level
-    // validation (`validate_input_item`) keeps empty arrays valid. This
-    // regression fixture locks that relaxed shape in so it cannot be
-    // accidentally tightened, matching the pattern used for apply_patch
-    // replay acceptance elsewhere in this file.
     let request: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -3690,10 +3345,6 @@ fn shell_call_output_validation_accepts_empty_output_for_replay() {
 
 #[test]
 fn item_reference_input_item_rejects_unknown_type_tag() {
-    // Spec L276 constrains `type` to exactly `"item_reference"` when
-    // present. A payload carrying a different `type` must not silently land
-    // in the `ItemReference` variant — the untagged catch-all is pinned to
-    // [`ItemReferenceTypeTag::ItemReference`] for this reason (P5 fail-fast).
     let payload = json!({
         "type": "totally_made_up",
         "id": "msg_abc123",
@@ -3705,19 +3356,13 @@ fn item_reference_input_item_rejects_unknown_type_tag() {
     );
 }
 
-// ============================================================================
-// T7 — apply_patch tool + call/output items
-// ============================================================================
-
 #[test]
 fn test_apply_patch_tool_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L478):
-    // `ApplyPatch { type: "apply_patch" }`. Unit variant with no payload.
     let payload = json!({"type": "apply_patch"});
 
     let tool: ResponseTool =
         serde_json::from_value(payload.clone()).expect("apply_patch tool should deserialize");
-    assert!(matches!(tool, ResponseTool::ApplyPatch));
+    assert!(matches!(tool, ResponseTool::ApplyPatch(_)));
 
     let serialized = serde_json::to_value(&tool).expect("apply_patch tool should serialize");
     assert_eq!(serialized, payload);
@@ -3725,8 +3370,6 @@ fn test_apply_patch_tool_round_trip() {
 
 #[test]
 fn test_apply_patch_operation_create_file_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCall L242):
-    // `CreateFile { diff, path, type: "create_file" }`.
     let payload = json!({
         "type": "create_file",
         "diff": "+ hello world\n",
@@ -3749,10 +3392,6 @@ fn test_apply_patch_operation_create_file_round_trip() {
 
 #[test]
 fn test_apply_patch_operation_delete_file_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCall L243):
-    // `DeleteFile { path, type: "delete_file" }`. No `diff` — whole file is
-    // removed, so the payload must deserialize cleanly without one and
-    // serialize back without a spurious diff field.
     let payload = json!({
         "type": "delete_file",
         "path": "src/obsolete.rs",
@@ -3769,7 +3408,6 @@ fn test_apply_patch_operation_delete_file_round_trip() {
 
     let serialized = serde_json::to_value(&op).expect("serialize");
     assert_eq!(serialized, payload);
-    // Ensure no stray `diff` key is emitted for delete_file operations.
     assert!(
         serialized.get("diff").is_none(),
         "delete_file must not emit a diff field"
@@ -3778,12 +3416,6 @@ fn test_apply_patch_operation_delete_file_round_trip() {
 
 #[test]
 fn simple_input_message_with_id_does_not_match_item_reference() {
-    // Regression: `ItemReference` is declared after `SimpleInputMessage` in
-    // the untagged fallback chain, so a `{id, role, content}` payload — the
-    // id-carrying shape of [`ResponseInputOutputItem::SimpleInputMessage`] —
-    // lands in `SimpleInputMessage` first and does NOT silently drop
-    // `role` / `content` by matching the bare-`id` `ItemReference` arm
-    // behind it.
     let payload = json!({
         "id": "msg_abc123",
         "role": "user",
@@ -3802,8 +3434,6 @@ fn simple_input_message_with_id_does_not_match_item_reference() {
 
 #[test]
 fn test_apply_patch_operation_update_file_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCall L244):
-    // `UpdateFile { diff, path, type: "update_file" }`.
     let payload = json!({
         "type": "update_file",
         "diff": "@@ -1,1 +1,1 @@\n-old\n+new\n",
@@ -3826,9 +3456,6 @@ fn test_apply_patch_operation_update_file_round_trip() {
 
 #[test]
 fn test_apply_patch_call_input_item_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCall L240-L246):
-    // `{ call_id, operation, status, type, id }` with
-    // `status: "in_progress" | "completed"` and `type: "apply_patch_call"`.
     let payload = json!({
         "type": "apply_patch_call",
         "call_id": "call_patch_001",
@@ -3849,6 +3476,7 @@ fn test_apply_patch_call_input_item_round_trip() {
             operation,
             status,
             id,
+            ..
         } => {
             assert_eq!(call_id, "call_patch_001");
             assert_eq!(*status, ApplyPatchCallStatus::Completed);
@@ -3870,9 +3498,6 @@ fn test_apply_patch_call_input_item_round_trip() {
 
 #[test]
 fn test_apply_patch_call_input_item_in_progress_status_and_omitted_id() {
-    // Spec (L245): status `"in_progress"` is also legal. `id` is
-    // `Option<String>` on the input side, so a newly-minted client-side call
-    // may omit it; `skip_serializing_if` keeps it off the wire.
     let payload = json!({
         "type": "apply_patch_call",
         "call_id": "call_patch_002",
@@ -3888,6 +3513,7 @@ fn test_apply_patch_call_input_item_in_progress_status_and_omitted_id() {
             operation,
             status,
             id,
+            ..
         } => {
             assert_eq!(call_id, "call_patch_002");
             assert_eq!(*status, ApplyPatchCallStatus::InProgress);
@@ -3907,9 +3533,6 @@ fn test_apply_patch_call_input_item_in_progress_status_and_omitted_id() {
 
 #[test]
 fn test_apply_patch_call_output_input_item_completed_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCallOutput L248-L251):
-    // `{ call_id, status, type, id, output }` with
-    // `status: "completed" | "failed"` and `output: optional string`.
     let payload = json!({
         "type": "apply_patch_call_output",
         "call_id": "call_patch_001",
@@ -3926,6 +3549,7 @@ fn test_apply_patch_call_output_input_item_completed_round_trip() {
             status,
             id,
             output,
+            ..
         } => {
             assert_eq!(call_id, "call_patch_001");
             assert_eq!(*status, ApplyPatchCallOutputStatus::Completed);
@@ -3941,8 +3565,6 @@ fn test_apply_patch_call_output_input_item_completed_round_trip() {
 
 #[test]
 fn test_apply_patch_call_output_input_item_failed_without_output() {
-    // Spec (L251): `output` is optional — a `failed` output with no log text
-    // must round-trip without emitting an explicit `null`.
     let payload = json!({
         "type": "apply_patch_call_output",
         "call_id": "call_patch_003",
@@ -3957,6 +3579,7 @@ fn test_apply_patch_call_output_input_item_failed_without_output() {
             status,
             id,
             output,
+            ..
         } => {
             assert_eq!(call_id, "call_patch_003");
             assert_eq!(*status, ApplyPatchCallOutputStatus::Failed);
@@ -3974,8 +3597,6 @@ fn test_apply_patch_call_output_input_item_failed_without_output() {
 
 #[test]
 fn test_apply_patch_call_output_item_round_trip() {
-    // Spec: output-side mirror of the input variant. `id` is always populated
-    // by the server on emit, so it appears unconditionally on the wire.
     let payload = json!({
         "type": "apply_patch_call",
         "id": "apc_out_01",
@@ -4011,8 +3632,6 @@ fn test_apply_patch_call_output_item_round_trip() {
 
 #[test]
 fn test_apply_patch_call_output_response_item_round_trip() {
-    // Spec: output-side mirror of `ApplyPatchCallOutput`. `id` is required on
-    // the output wire.
     let payload = json!({
         "type": "apply_patch_call_output",
         "id": "apco_out_01",
@@ -4044,14 +3663,6 @@ fn test_apply_patch_call_output_response_item_round_trip() {
 
 #[test]
 fn test_apply_patch_operation_rejects_unknown_fields() {
-    // P5 fail-fast contract: extra fields on an operation variant must be
-    // rejected rather than silently dropped. `deny_unknown_fields` on the
-    // `ApplyPatchOperation` enum enforces this per-variant.
-    //
-    // Regression for CodeRabbit feedback on PR #1339: a `delete_file`
-    // operation carrying a stray `diff` key would otherwise deserialize
-    // successfully and lose the foreign field, masking client bugs that
-    // send the wrong operation shape.
     let stray_diff_on_delete = json!({
         "type": "delete_file",
         "path": "src/obsolete.rs",
@@ -4062,9 +3673,6 @@ fn test_apply_patch_operation_rejects_unknown_fields() {
         "delete_file must reject a stray `diff` field per deny_unknown_fields"
     );
 
-    // A stray foreign key on a variant that does carry `diff` / `path` must
-    // also be rejected — deny_unknown_fields is not relaxed for the
-    // create_file / update_file shapes.
     let foreign_key_on_create = json!({
         "type": "create_file",
         "diff": "+ hi\n",
@@ -4087,8 +3695,6 @@ fn test_apply_patch_operation_rejects_unknown_fields() {
         "update_file must reject foreign keys per deny_unknown_fields"
     );
 
-    // Sanity: the spec-canonical shapes still deserialize cleanly after
-    // the tightening.
     for payload in [
         json!({"type": "create_file", "diff": "+ hi\n", "path": "src/new.rs"}),
         json!({"type": "delete_file", "path": "src/old.rs"}),
@@ -4103,9 +3709,6 @@ fn test_apply_patch_operation_rejects_unknown_fields() {
 
 #[test]
 fn test_apply_patch_tool_choice_round_trip() {
-    // Spec (openai-responses-api-spec.md §tool_choice L424):
-    // `ToolChoiceApplyPatch { type: "apply_patch" }`. Pairs with the
-    // `ResponseTool::ApplyPatch` declaration so callers can force usage.
     let payload = json!({"type": "apply_patch"});
     let choice: ResponsesToolChoice = serde_json::from_value(payload.clone())
         .expect("apply_patch tool_choice should deserialize");
@@ -4122,25 +3725,10 @@ fn test_apply_patch_tool_choice_round_trip() {
 
 #[test]
 fn test_apply_patch_request_validate_accepts_relaxed_shapes() {
-    // Regression for CodeRabbit feedback on PR #1339: the `validate_input_item`
-    // arms for `ApplyPatchCall` and `ApplyPatchCallOutput` intentionally do
-    // no content checking — the spec permits empty/absent `output` on the
-    // call-output side (L251), and the `ApplyPatchOperation` enum
-    // structurally enforces the `diff` / `path` shape so an empty `diff`
-    // string on `create_file` / `update_file` is spec-legal. This test
-    // locks those relaxed branches in so they cannot regress back to a
-    // stricter non-empty check.
-    //
-    // Pair each apply_patch item with a message to exercise these relaxed
-    // shapes within a mixed-item request.
     use validator::Validate;
 
     let user_msg = json!({"role": "user", "content": "hi"});
 
-    // (a) apply_patch_call_output with `output: ""` — empty-string log
-    // must validate cleanly because the output-empty path was intentionally
-    // omitted (cf. the `custom_tool_call_output_empty` check we did NOT
-    // mirror here).
     let empty_output: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -4159,9 +3747,6 @@ fn test_apply_patch_request_validate_accepts_relaxed_shapes() {
         "empty ApplyPatchCallOutput.output string must pass validation"
     );
 
-    // (b) apply_patch_call_output with `output` omitted entirely — spec
-    // L251 marks `output` as optional, so a no-log `failed` output must
-    // validate without raising.
     let omitted_output: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -4179,10 +3764,6 @@ fn test_apply_patch_request_validate_accepts_relaxed_shapes() {
         "omitted ApplyPatchCallOutput.output must pass validation"
     );
 
-    // (c) apply_patch_call UpdateFile with `diff: ""` — an empty-diff
-    // update is structurally legal (the `ApplyPatchOperation` enum only
-    // enforces presence of the fields, not their contents) and the
-    // validator intentionally does not content-check the operation.
     let empty_update_diff: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -4206,13 +3787,8 @@ fn test_apply_patch_request_validate_accepts_relaxed_shapes() {
     );
 }
 
-/// `ResponseInputOutputItem::LocalShellCallOutput` carries a string
-/// `output` + optional `status`. Spec
-/// (openai-responses-api-spec.md §LocalShellCallOutput L224-226):
-/// `{ id, output, type, status }`.
 #[test]
 fn local_shell_call_output_input_item_round_trips_spec_shape() {
-    // With status present.
     let payload_with_status = json!({
         "type": "local_shell_call_output",
         "id": "lso_1",
@@ -4234,7 +3810,6 @@ fn local_shell_call_output_input_item_round_trips_spec_shape() {
         payload_with_status,
     );
 
-    // Without status — SDK v2.8.1 types the field as Optional.
     let payload_no_status = json!({
         "type": "local_shell_call_output",
         "id": "lso_2",
@@ -4250,17 +3825,12 @@ fn local_shell_call_output_input_item_round_trips_spec_shape() {
         }
         other => panic!("expected LocalShellCallOutput, got {other:?}"),
     }
-    // No `"status": null` should leak via skip_serializing_if.
     assert_eq!(
         serde_json::to_value(&item).expect("serialize"),
         payload_no_status,
     );
 }
 
-/// Output-side mirror: `ResponseOutputItem::LocalShellCall` +
-/// `LocalShellCallOutput` round-trip the same on-wire shape the input-side
-/// variants carry. Spec (openai-responses-api-spec.md L507-516) lists both
-/// under `output: array of ResponseOutputItem`.
 #[test]
 fn local_shell_output_item_variants_round_trip_spec_shape() {
     let call_payload = json!({
@@ -4321,20 +3891,6 @@ fn local_shell_output_item_variants_round_trip_spec_shape() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// T11: hosted-MCP protocol-surface coverage
-//
-// Spec refs:
-//   .claude/_audit/openai-responses-api-spec.md L441-445 (McpTool: allowed_tools
-//   union, connector_id, defer_loading), L253-255 (McpListTools), L264-266
-//   (McpCall). SDK reference: openai==2.8.1 `types/responses/tool.py::Mcp`
-//   (connector_id literal set, allowed_tools union) and
-//   `types/responses/response_input_item.py::{McpCall, McpListTools}`.
-// ---------------------------------------------------------------------------
-
-/// Backward compat: pre-T11 `allowed_tools: ["foo","bar"]` wire shape still
-/// deserializes via the untagged `McpAllowedTools::List` variant. Verifies the
-/// Postel-style union migration is wire-compatible with existing callers.
 #[test]
 fn test_mcp_tool_allowed_tools_list_backward_compat() {
     let tool: McpTool = serde_json::from_value(json!({
@@ -4363,8 +3919,6 @@ fn test_mcp_tool_allowed_tools_list_backward_compat() {
     );
 }
 
-/// `allowed_tools` object filter with only `read_only` set round-trips into
-/// `McpAllowedTools::Filter`.
 #[test]
 fn test_mcp_tool_allowed_tools_filter_read_only_round_trip() {
     let payload = json!({
@@ -4386,14 +3940,6 @@ fn test_mcp_tool_allowed_tools_filter_read_only_round_trip() {
     assert_eq!(serialized["allowed_tools"], json!({ "read_only": true }));
 }
 
-/// Typoed keys on the `McpToolFilter` branch fail fast rather than silently
-/// collapsing to an empty filter (which would broaden tool exposure downstream).
-///
-/// `McpAllowedTools` is `#[serde(untagged)]`, so a typoed object fails the
-/// `Filter` arm (via `deny_unknown_fields`) and the `List` arm (wrong type),
-/// surfacing serde's generic "did not match any variant" rejection. The
-/// important guarantee is that the payload is rejected rather than silently
-/// deserialized into an empty filter.
 #[test]
 fn test_mcp_tool_allowed_tools_filter_rejects_unknown_fields() {
     let err = serde_json::from_value::<McpTool>(json!({
@@ -4401,9 +3947,6 @@ fn test_mcp_tool_allowed_tools_filter_rejects_unknown_fields() {
         "allowed_tools": { "tool_namse": ["x"] }, // typo
     }))
     .expect_err("typoed filter key must not deserialize");
-    // Regression guard: under the pre-T11 `Option<Vec<String>>` wire shape the
-    // same payload was also rejected (wrong type). The union migration MUST
-    // preserve that rejection — empty filters would broaden MCP tool exposure.
     let msg = err.to_string();
     assert!(
         !msg.is_empty(),
@@ -4411,8 +3954,6 @@ fn test_mcp_tool_allowed_tools_filter_rejects_unknown_fields() {
     );
 }
 
-/// `allowed_tools` object filter with only `tool_names` set round-trips into
-/// `McpAllowedTools::Filter`.
 #[test]
 fn test_mcp_tool_allowed_tools_filter_tool_names_round_trip() {
     let payload = json!({
@@ -4440,12 +3981,8 @@ fn test_mcp_tool_allowed_tools_filter_tool_names_round_trip() {
     );
 }
 
-/// `connector_id` deserializes into the [`McpConnectorId`] enum; all eight spec
-/// literal variants map correctly and round-trip back to the same wire string.
 #[test]
 fn test_mcp_tool_connector_id_round_trip() {
-    // Map wire value -> enum variant for every connector in SDK 2.8.1
-    // `types/responses/tool.py::Mcp.connector_id`.
     let cases: &[(&str, McpConnectorId)] = &[
         ("connector_dropbox", McpConnectorId::Dropbox),
         ("connector_gmail", McpConnectorId::Gmail),
@@ -4470,8 +4007,6 @@ fn test_mcp_tool_connector_id_round_trip() {
     }
 }
 
-/// `defer_loading` optional bool round-trips; unknown `connector_id` values are
-/// rejected by the enum parser (no silent `Unknown` catch-all).
 #[test]
 fn test_mcp_tool_defer_loading_round_trip_and_unknown_connector_rejected() {
     let tool: McpTool = serde_json::from_value(json!({
@@ -4483,7 +4018,6 @@ fn test_mcp_tool_defer_loading_round_trip_and_unknown_connector_rejected() {
     let serialized = serde_json::to_value(&tool).expect("serialize");
     assert_eq!(serialized["defer_loading"], json!(true));
 
-    // Unknown connector_id must fail-fast (no Unknown silent fallback).
     let err = serde_json::from_value::<McpTool>(json!({
         "server_label": "deepwiki",
         "connector_id": "connector_totally_made_up",
@@ -4496,8 +4030,6 @@ fn test_mcp_tool_defer_loading_round_trip_and_unknown_connector_rejected() {
     );
 }
 
-/// Legacy McpTool payloads (no `connector_id`, `defer_loading`, or
-/// `allowed_tools`) still deserialize cleanly with all new fields as `None`.
 #[test]
 fn test_mcp_tool_legacy_payload_still_deserializes() {
     let tool: McpTool = serde_json::from_value(json!({
@@ -4509,16 +4041,12 @@ fn test_mcp_tool_legacy_payload_still_deserializes() {
     assert_eq!(tool.connector_id, None);
     assert_eq!(tool.defer_loading, None);
 
-    // Serialization should not emit the absent optional fields.
     let serialized = serde_json::to_value(&tool).expect("serialize");
     assert!(serialized.get("allowed_tools").is_none());
     assert!(serialized.get("connector_id").is_none());
     assert!(serialized.get("defer_loading").is_none());
 }
 
-/// Spec contract (openai-responses-api-spec.md L445): `server_url` XOR
-/// `connector_id` is required. A payload that sets both MUST be rejected by
-/// validation so downstream target resolution is unambiguous.
 #[test]
 fn test_validate_tools_mcp_server_url_and_connector_id_conflict() {
     let request: ResponsesRequest = serde_json::from_value(json!({
@@ -4541,9 +4069,6 @@ fn test_validate_tools_mcp_server_url_and_connector_id_conflict() {
     );
 }
 
-/// Input-item `mcp_call` minimal payload (required-only) round-trips cleanly.
-/// Required fields per SDK 2.8.1 `response_input_item.py::McpCall`: `id`,
-/// `arguments`, `name`, `server_label`, `type`.
 #[test]
 fn test_mcp_call_input_item_minimal_round_trip() {
     let payload = json!({
@@ -4582,8 +4107,6 @@ fn test_mcp_call_input_item_minimal_round_trip() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Input-item `mcp_call` full payload including all optional fields round-trips
-/// byte-for-byte.
 #[test]
 fn test_mcp_call_input_item_full_round_trip() {
     let payload = json!({
@@ -4614,8 +4137,6 @@ fn test_mcp_call_input_item_full_round_trip() {
         other => panic!("expected McpCall, got {other:?}"),
     }
 
-    // The `error: null` field skips serializing, so compare against the
-    // absent-error shape on re-serialization.
     let expected_serialized = json!({
         "type": "mcp_call",
         "id": "mcp_call_2",
@@ -4632,8 +4153,6 @@ fn test_mcp_call_input_item_full_round_trip() {
     );
 }
 
-/// Structured `mcp_call.error` variants round-trip byte-for-byte on both the
-/// input and output item shapes.
 #[test]
 fn test_mcp_call_structured_error_round_trips() {
     let errors = [
@@ -4677,9 +4196,6 @@ fn test_mcp_call_structured_error_round_trips() {
     }
 }
 
-/// Legacy plain-string `mcp_call.error` (pre-union wire shape, still present in
-/// stored history) coerces to the tool-execution variant so replay serializes
-/// the object form OpenAI now requires.
 #[test]
 fn test_mcp_call_legacy_string_error_coerces_to_structured() {
     let item: ResponseInputOutputItem = serde_json::from_value(json!({
@@ -4726,8 +4242,6 @@ fn test_mcp_call_legacy_string_error_coerces_to_structured() {
     );
 }
 
-/// Input-item `mcp_list_tools` round-trips with a non-empty `tools` array; the
-/// optional `error` field is omitted on serialize when absent.
 #[test]
 fn test_mcp_list_tools_input_item_round_trip() {
     let payload = json!({
@@ -4774,9 +4288,6 @@ fn test_mcp_list_tools_input_item_round_trip() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Symmetry check: `ResponseOutputItem::McpListTools` carries the same
-/// optional `error` field as its input-side counterpart so a failing list-tools
-/// item can round-trip emit → replay losslessly.
 #[test]
 fn test_mcp_list_tools_output_item_error_round_trip() {
     let payload = json!({
@@ -4797,7 +4308,6 @@ fn test_mcp_list_tools_output_item_error_round_trip() {
     }
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 
-    // error absent: field is omitted rather than emitted as null.
     let payload_no_error = json!({
         "type": "mcp_list_tools",
         "id": "mcplist_out_2",
@@ -4816,7 +4326,6 @@ fn test_mcp_list_tools_output_item_error_round_trip() {
     );
 }
 
-/// Input-item `mcp_list_tools` with a populated `error` field round-trips.
 #[test]
 fn test_mcp_list_tools_input_item_with_error_round_trip() {
     let payload = json!({
@@ -4840,17 +4349,10 @@ fn test_mcp_list_tools_input_item_with_error_round_trip() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-// ============================================================================
-// Request shapes the public API rejects with 400 (smg-lab #134)
-// ============================================================================
-
 fn plain_request(body: serde_json::Value) -> Result<ResponsesRequest, serde_json::Error> {
     serde_json::from_value(body)
 }
 
-/// The validator's verdict in its debug form (codes and messages): the tests
-/// assert the expected code is in it, which an accepted request (`Ok(())`)
-/// never satisfies.
 fn validation_code(request: &ResponsesRequest) -> String {
     format!("{:?}", request.validate())
 }
@@ -4874,9 +4376,6 @@ fn background_and_the_sampling_extensions_stay_accepted() {
     assert!(request.validate().is_ok());
 }
 
-/// `background: true` with `store: false` is accepted as the public API
-/// accepts it (the response is kept for its polling window), like every other
-/// pairing of the two parameters.
 #[test]
 fn background_without_storage_is_accepted() {
     for body in [
@@ -4891,8 +4390,6 @@ fn background_without_storage_is_accepted() {
     }
 }
 
-/// `top_p` above 1 and more than four `stop` sequences (an extension of the
-/// Responses request) name the bound crossed, as on Chat Completions.
 #[test]
 fn bounds_crossed_are_named_as_the_public_api_names_them() {
     for (field, value, code) in [
@@ -4903,6 +4400,7 @@ fn bounds_crossed_are_named_as_the_public_api_names_them() {
             json!(["a", "b", "c", "d", "e"]),
             "array_above_max_length",
         ),
+        ("stop", json!(["s".repeat(1025)]), "stop_sequence_too_long"),
     ] {
         let mut body = json!({"model": "m", "input": "hi"});
         body[field] = value;
@@ -4910,7 +4408,11 @@ fn bounds_crossed_are_named_as_the_public_api_names_them() {
         let errors = request.validate().unwrap_err();
         assert_eq!(errors.field_errors()[field][0].code, code, "{field}");
     }
-    for (field, value) in [("top_p", json!(1.0)), ("stop", json!(["a", "b", "c", "d"]))] {
+    for (field, value) in [
+        ("top_p", json!(1.0)),
+        ("stop", json!(["a", "b", "c", "d"])),
+        ("stop", json!(["s".repeat(1024)])),
+    ] {
         let mut body = json!({"model": "m", "input": "hi"});
         body[field] = value;
         assert!(
@@ -4943,13 +4445,8 @@ fn unknown_input_message_role_is_rejected() {
     }
 }
 
-/// `max_output_tokens` takes any count from 1, as `max_tokens` does on the
-/// chat endpoint; the vendors' Responses contracts accept the small values
-/// their conformance cases send (8 for a one-word answer).
 #[test]
 fn max_output_tokens_below_one_is_rejected_and_small_values_pass() {
-    // The range rule's own code; the public API's `integer_below_min_value`
-    // is what the body extractor makes of a `range` error with a `min`.
     let request =
         plain_request(json!({"model": "m", "input": "hi", "max_output_tokens": 0})).unwrap();
     assert!(validation_code(&request).contains("range"));
@@ -4983,9 +4480,6 @@ fn metadata_limits_are_enforced() {
     );
 }
 
-/// A Response reads as the public API writes one: its `metadata` may be
-/// `null`, which reads as the empty map, and `incomplete_details.reason` may be
-/// any of the four reasons the public API lists.
 #[test]
 fn a_response_with_null_metadata_or_any_listed_incomplete_reason_parses() {
     let mut response = json!({
@@ -5028,7 +4522,6 @@ fn a_response_with_null_metadata_or_any_listed_incomplete_reason_parses() {
         assert_eq!(written["metadata"], json!({}));
     }
 
-    // A populated map still reads as sent.
     response["metadata"] = json!({"k": "v"});
     let parsed: ResponsesResponse = serde_json::from_value(response).unwrap();
     assert_eq!(parsed.metadata.get("k"), Some(&json!("v")));
@@ -5048,10 +4541,6 @@ fn function_tool_parameters_must_be_an_object() {
     );
 }
 
-/// The public API's function-tool keys are checked for shape as the custom
-/// tool's typed fields are: `async` and `defer_loading` a boolean,
-/// `allowed_callers` an array of strings, `output_schema` an object, each also
-/// `null`, on a function tool alone or in a namespace.
 #[test]
 fn function_tool_keys_must_have_the_spec_shapes() {
     use serde_json::Value;
@@ -5131,8 +4620,6 @@ fn function_tool(name: &str) -> serde_json::Value {
     json!({"type": "function", "name": name, "parameters": {"type": "object"}})
 }
 
-/// The refusal of the tool named nothing at `field`, read in the validator's
-/// verdict.
 fn names_the_unnamed_tool(code: &str, field: &str) -> bool {
     code.contains("empty_string")
         && code.contains(&format!(
@@ -5140,10 +4627,6 @@ fn names_the_unnamed_tool(code: &str, field: &str) -> bool {
         ))
 }
 
-/// A function declared with an empty name is refused with its place in
-/// `tools`: no client can dispatch a call that names nothing. The place counts
-/// every tool, a built-in one ahead of the function too. A named function
-/// passes.
 #[test]
 fn a_function_tool_has_a_name() {
     for ahead in [function_tool("f"), json!({"type": "web_search_preview"})] {
@@ -5162,9 +4645,6 @@ fn a_function_tool_has_a_name() {
     assert!(request.validate().is_ok(), "a named function passes");
 }
 
-/// A custom tool, a namespace and a namespace's members are called by name as
-/// a function is: an empty name is refused at its place, a member's inside its
-/// namespace, the two places told apart. Named ones pass.
 #[test]
 fn a_custom_tool_a_namespace_and_its_members_have_names() {
     let custom = |name: &str| json!({"type": "custom", "name": name});
@@ -5200,12 +4680,6 @@ fn a_custom_tool_a_namespace_and_its_members_have_names() {
     assert!(named.validate().is_ok(), "named tools pass");
 }
 
-/// A namespace's function member is handed to the model as a function of its
-/// own, so its `parameters` are held to the rule a top-level function's are: a
-/// JSON Schema object, refused at the member's place inside its namespace. The
-/// name's rule stands ahead, as it does for a top-level function. A member
-/// with an object, with `null` or with no `parameters` passes, and so does a
-/// custom member, which has none.
 #[test]
 fn a_namespace_members_parameters_must_be_an_object() {
     let namespace = |name: &str, tools: serde_json::Value| json!({"type": "namespace", "name": name, "description": "d", "tools": tools});
@@ -5234,7 +4708,6 @@ fn a_namespace_members_parameters_must_be_an_object() {
         );
     }
 
-    // The first member of a second namespace: the namespace's place, then the member's.
     let request = plain_request(json!({
         "model": "m", "input": "hi",
         "tools": [
@@ -5246,7 +4719,6 @@ fn a_namespace_members_parameters_must_be_an_object() {
     let code = validation_code(&request);
     assert!(code.contains("'tools[1].tools[0].parameters'"), "{code}");
 
-    // An unnamed member with such parameters is refused for its name.
     let request = plain_request(json!({
         "model": "m", "input": "hi",
         "tools": [namespace("ns", json!([member("", json!("x"))]))]
@@ -5302,7 +4774,6 @@ fn strict_function_schema_needs_additional_properties_false_for_openai_models() 
     .unwrap();
     assert!(request.validate().is_ok());
 
-    // Not strict: the pin is not required.
     let request = plain_request(json!({
         "model": OPENAI_MODEL, "input": "hi",
         "tools": [{"type": "function", "name": "f", "parameters": {"type": "object", "properties": {}}}]
@@ -5364,7 +4835,6 @@ fn strict_namespace_member_schema_needs_additional_properties_false_for_openai_m
     .unwrap();
     assert!(request.validate().is_ok(), "a pinned member passes");
 
-    // Not strict: the pin is not required.
     let request = plain_request(json!({
         "model": OPENAI_MODEL, "input": "hi",
         "tools": [namespace(json!([{"type": "function", "name": "f", "parameters": loose}]))]
@@ -5451,11 +4921,6 @@ fn top_logprobs_without_include_is_accepted() {
     assert!(request.validate().is_ok());
 }
 
-/// The Response object echoes `tool_choice` as the request sent it, as the
-/// public API does: the object forms stay objects (`{"type": "function",
-/// "name": ...}`, not a string containing that JSON), the bare strings stay
-/// bare strings (`"required"`, not `"\"required\""`), and a request without a
-/// `tool_choice` echoes `"auto"`.
 #[test]
 fn responses_response_echoes_tool_choice_as_sent() {
     let echo = |request: serde_json::Value| {
@@ -5498,8 +4963,6 @@ fn responses_response_echoes_tool_choice_as_sent() {
         );
     }
 
-    // No tool_choice on the request: the public API's default, with and
-    // without tools (normalisation fills `"auto"` when tools are present).
     assert_eq!(
         echo(json!({"model": "m", "input": "hi", "tools": tools})),
         json!("auto")
@@ -5509,10 +4972,6 @@ fn responses_response_echoes_tool_choice_as_sent() {
 
 #[test]
 fn function_tool_round_trips_a_missing_schema_as_null() {
-    // The Responses API reference lists a function tool's `parameters` as
-    // required and nullable: a re-serialized body keeps the key and writes
-    // `null` for a schema the client did not give (absent or `null`), and the
-    // client's own `{}` as given.
     let request: ResponsesRequest = serde_json::from_value(json!({
         "model":"test-model", "input":"hi", "store":false,
         "tools":[
@@ -5537,4 +4996,373 @@ fn function_tool_round_trips_a_missing_schema_as_null() {
         serde_json::to_value(tool).unwrap(),
         json!({"type":"function", "name":"absent", "parameters":null})
     );
+}
+
+#[test]
+fn codex_additional_tools_and_agent_message_round_trip_and_validate() {
+    let body = json!({
+        "model": "test-model",
+        "stream": true,
+        "tool_choice": "auto",
+        "parallel_tool_calls": false,
+        "store": false,
+        "input": [
+            {
+                "type": "additional_tools",
+                "id": "at_123",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "functions",
+                        "description": "",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "exec_command",
+                                "description": "Run a shell command",
+                                "parameters": {"type": "object", "properties": {}},
+                                "strict": false
+                            },
+                            {
+                                "type": "custom",
+                                "name": "apply_patch",
+                                "description": "Apply a patch",
+                                "format": {"type": "text"}
+                            }
+                        ]
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "clock",
+                        "description": "Tools in the clock namespace.",
+                        "defer_loading": true,
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "now",
+                                "description": "Current time",
+                                "parameters": {"type": "object", "properties": {}}
+                            }
+                        ]
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "collaboration",
+                        "description": "Tools in the collaboration namespace.",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "send_message",
+                                "description": "Message another agent",
+                                "parameters": {"type": "object", "properties": {}}
+                            }
+                        ]
+                    },
+                    {
+                        "type": "tool_search",
+                        "execution": "client",
+                        "description": "Load deferred tools",
+                        "parameters": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "type": "web_search",
+                        "external_web_access": true,
+                        "indexed_web_access": false,
+                        "search_content_types": ["text", "image"]
+                    }
+                ]
+            },
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "Base instructions"}]
+            },
+            {
+                "type": "agent_message",
+                "id": "am_1",
+                "author": "/root",
+                "recipient": "/root/worker_1",
+                "content": [{"type": "input_text", "text": "Reply with OK-SUBAGENT."}]
+            }
+        ]
+    });
+
+    let request: ResponsesRequest =
+        serde_json::from_value(body.clone()).expect("Codex subagent request should parse");
+    request
+        .validate()
+        .expect("Codex subagent request should validate");
+    assert_eq!(
+        request.extract_text_for_routing(),
+        "Base instructions Reply with OK-SUBAGENT."
+    );
+
+    let wire = to_value_exact(&request).expect("serialize request");
+    assert_eq!(wire["input"], body["input"]);
+}
+
+#[test]
+fn additional_tools_normalizes_tool_choice_and_reports_input_item_error_path() {
+    let input = json!([
+        {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "description": "",
+                    "tools": [{
+                        "type": "function",
+                        "name": "exec_command",
+                        "parameters": {"type": "object"}
+                    }]
+                },
+                {
+                    "type": "namespace",
+                    "name": "collaboration",
+                    "description": "Collab",
+                    "tools": [{
+                        "type": "function",
+                        "name": "spawn_agent",
+                        "parameters": {"type": "object"}
+                    }]
+                }
+            ]
+        },
+        {"role": "user", "content": "hi"}
+    ]);
+
+    let mut implicit_choice: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "tools": [],
+        "input": input
+    }))
+    .unwrap();
+    implicit_choice.normalize();
+    assert!(matches!(
+        implicit_choice.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto))
+    ));
+    implicit_choice.validate().unwrap();
+
+    let mut explicit_none: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "tools": [],
+        "tool_choice": "none",
+        "input": input
+    }))
+    .unwrap();
+    explicit_none.normalize();
+    assert!(matches!(
+        explicit_none.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::None))
+    ));
+
+    for choice in [
+        json!("required"),
+        json!({"type": "function", "name": "exec_command"}),
+        json!({"type": "function", "name": "spawn_agent", "namespace": "collaboration"}),
+        json!({"type": "function", "name": "exec_command", "namespace": "functions"}),
+        json!({"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "exec_command"}]}),
+    ] {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "input": input,
+            "tool_choice": choice
+        }))
+        .unwrap();
+        req.validate()
+            .unwrap_or_else(|e| panic!("choice {choice} should validate: {e}"));
+    }
+
+    let bad_inline_tool: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "input": [
+            {"role": "developer", "content": "instructions"},
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [{
+                    "type": "function",
+                    "name": "bad_schema",
+                    "parameters": "not-an-object"
+                }]
+            }
+        ]
+    }))
+    .unwrap();
+    let err = bad_inline_tool.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("input[1].tools[0].parameters"),
+        "expected input-scoped error path, got: {err}"
+    );
+}
+
+#[test]
+fn empty_agent_message_is_rejected_at_validation() {
+    let req: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "input": [{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[]}]
+    }))
+    .unwrap();
+    assert!(req
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("Agent message content cannot be empty"));
+}
+
+#[test]
+fn agent_message_rejects_unknown_content_part() {
+    let err = serde_json::from_value::<ResponsesRequest>(json!({
+        "model": "test-model",
+        "input": [{
+            "type": "agent_message",
+            "author": "/root",
+            "recipient": "/root/worker",
+            "content": [{"type": "mystery_part", "payload": "x"}]
+        }]
+    }))
+    .expect_err("unknown agent_message content part must fail deserialization");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("content[0].type") && msg.contains("mystery_part"),
+        "expected part-scoped refusal, got: {msg}"
+    );
+}
+
+#[test]
+fn reasoning_input_accepts_null_content_and_optional_id() {
+    let req: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "input": [
+            {
+                "type": "reasoning",
+                "id": "rs_omitted_content",
+                "summary": [{"type": "summary_text", "text": "s0"}]
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_empty_content",
+                "summary": [],
+                "content": []
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_null_content",
+                "summary": [{"type": "summary_text", "text": "s1"}],
+                "content": null,
+                "encrypted_content": "gAAAAB-opaque"
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_with_content",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "step 1"}]
+            },
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "no id"}]
+            },
+            {
+                "type": "reasoning",
+                "id": null,
+                "summary": [],
+                "content": null
+            }
+        ]
+    }))
+    .expect("reasoning items with null content and optional id should deserialize");
+
+    req.validate().expect("reasoning items should validate");
+
+    let wire = serde_json::to_value(&req).unwrap();
+    let items = wire["input"].as_array().unwrap();
+    assert_eq!(items[0]["id"], "rs_omitted_content");
+    assert!(items[0].get("content").is_none());
+    assert_eq!(items[1]["id"], "rs_empty_content");
+    assert!(items[1].get("content").is_none());
+    assert_eq!(items[2]["id"], "rs_null_content");
+    assert!(items[2].get("content").is_none());
+    assert_eq!(items[2]["summary"][0]["text"], "s1");
+    assert_eq!(items[2]["encrypted_content"], "gAAAAB-opaque");
+    assert_eq!(items[3]["content"][0]["text"], "step 1");
+    assert!(items[4].get("id").is_none());
+    assert!(items[5].get("id").is_none());
+    assert!(items[5].get("content").is_none());
+}
+
+#[test]
+fn function_call_output_accepts_optional_call_id_name_namespace_and_caller() {
+    let payload = json!({
+        "model": "test-model",
+        "input": [
+            {
+                "type": "function_call_output",
+                "name": "codex_apps_open_page",
+                "namespace": "agent",
+                "output": "{\"page_id\":null}"
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_ptc",
+                "caller": {"type": "program", "caller_id": "prog_1"},
+                "name": "query_db",
+                "arguments": "{}"
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_ptc",
+                "caller": {"type": "direct"},
+                "output": "[]"
+            }
+        ]
+    });
+
+    let req: ResponsesRequest = serde_json::from_value(payload.clone())
+        .expect("call_id-less and caller-tagged items should deserialize");
+    req.validate().expect("items should validate");
+
+    let wire = serde_json::to_value(&req).unwrap();
+    assert_eq!(wire["input"], payload["input"]);
+}
+
+#[test]
+fn responses_schema_passthrough_for_ptc_tool_search_web_search_and_optional_ids() {
+    let payload = json!({
+        "model": "test-model",
+        "prompt_cache_options": {"retention": "24h"},
+        "tools": [
+            {"type": "programmatic_tool_calling"},
+            {"type": "apply_patch", "allowed_callers": ["direct", "programmatic"]},
+            {"type": "shell", "allowed_callers": ["programmatic"]},
+            {"type": "mcp", "server_label": "docs", "server_url": "https://example.com/mcp", "allowed_callers": ["direct"], "tunnel_id": "tun_1"}
+        ],
+        "tool_choice": {"type": "programmatic_tool_calling"},
+        "input": [
+            {"type": "tool_search_call", "call_id": "ts_1", "arguments": {"query": "weather"}, "execution": "client"},
+            {"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": "rust"}, "results": [{"url": "https://rust-lang.org/", "title": "Rust"}]},
+            {"type": "program", "id": "prg_1", "call_id": "call_p1", "code": "return 1;", "fingerprint": "fp_1"},
+            {"type": "program_output", "id": "prgo_1", "call_id": "call_p1", "result": "1", "status": "completed"},
+            {"type": "local_shell_call", "action": {"type": "exec", "command": ["ls"], "env": {}}, "status": "completed"},
+            {"type": "image_generation_call", "status": "failed", "error": {"code": "moderation_blocked"}}
+        ]
+    });
+
+    let req: ResponsesRequest = serde_json::from_value(payload.clone())
+        .expect("PTC, tool_search, web_search_call, and optional-id items should deserialize");
+    req.validate().expect("request should validate");
+
+    let wire = serde_json::to_value(&req).unwrap();
+    assert_eq!(
+        wire["prompt_cache_options"],
+        payload["prompt_cache_options"]
+    );
+    assert_eq!(wire["tools"], payload["tools"]);
+    assert_eq!(wire["tool_choice"], payload["tool_choice"]);
+    assert_eq!(wire["input"], payload["input"]);
 }

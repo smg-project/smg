@@ -1,0 +1,17 @@
+# Only slow carries the label, so a request with `x-pin: slow` can be
+# placed on slow alone; every other request is placed by least-load.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  ll:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [slow] } }
+    labels: [max_model_len=65536]
+    profile: ll
+  - match: { model: "*" }
+    profile: ll
