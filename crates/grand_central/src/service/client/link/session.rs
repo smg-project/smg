@@ -391,16 +391,28 @@ impl Shared {
         })
     }
 
-    /// The count is kept ahead of the decide stream's open: a controller that welcomes and then
-    /// refuses that stream stated its count all the same.
-    pub(super) fn welcomed(&self, session: u64, term: u64, gateways: Option<u32>) {
+    /// The count and told block sizes are kept ahead of the decide stream's open: a controller
+    /// that welcomes and then refuses that stream stated both all the same.
+    pub(super) fn welcomed(
+        &self,
+        session: u64,
+        term: u64,
+        gateways: Option<u32>,
+        hashing: &[ModelHashing],
+    ) {
+        let told = hashing_of(hashing);
         let mut state = self.state.lock();
         if state.session != session || term < state.floor {
+            drop(state);
+            drop(told);
             return;
         }
         state.floor = term;
         let alone = self.count(gateways.or(Some(1))) && gateways.is_none();
+        let old_hashing = self.hashing.set(told);
         drop(state);
+        // The replaced block sizes are freed outside the lock.
+        drop(old_hashing);
         if alone {
             warn!(
                 "the controller states no count of gateways: this gateway takes the whole of \
@@ -417,8 +429,7 @@ impl Shared {
         controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
         decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
     ) -> Option<[JoinHandle<()>; 2]> {
-        let told = hashing_of(&welcome.hashing);
-        let (stopped, line, welcome, old_hashing) = {
+        let (stopped, line, welcome) = {
             let mut state = self.state.lock();
             if state.session != session {
                 return None;
@@ -443,16 +454,15 @@ impl Shared {
                 state.floor = term;
                 open.credit = welcome.decide_window;
             }
-            let old_hashing = self.hashing.set(told);
             let welcome = Arc::new(welcome);
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);
             state.open = Some(open);
             state.ended = None;
             state.asks_again();
-            (state.stopped.clone(), line, welcome, old_hashing)
+            (state.stopped.clone(), line, welcome)
         };
-        drop(old_hashing);
+        // The line's buffer is freed outside the lock.
         drop(line);
         Some([
             self.reader(
@@ -987,6 +997,7 @@ impl Shared {
             Some(controller_frame::Frame::Hashing(_)) => {
                 let before = self.hashing.set(told);
                 drop(state);
+                // The replaced block sizes are freed outside the lock.
                 drop(before);
             }
             // A turn of a ticket the link has no room to keep ends the session, as a full report

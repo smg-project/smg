@@ -164,6 +164,11 @@ Some fields have rules of their own:
   Omitted, a gateway there hashes by the model's size as its controller told it last, or by 16 tokens.
   Set, it wins: with another size than the workers' no block of a prompt matches the controller's index of cache events, for any stage.
 
+- **Prefix rings with `block_size` omitted.**
+  Validation checks `prefix_tokens` and `boundaries` against 16.
+  Under a larger told size, a block-keyed ring with smaller `prefix_tokens` and reached boundaries yields zero blocks and scores every worker 0.
+  Setting `block_size` explicitly keeps those keys.
+
 - **A set `block_size` that is not a model's size of record.**
   The controller's leader writes one warning for each such model, with both sizes.
   That size is its workers' widest stored block, or their widest registration before one is stored.

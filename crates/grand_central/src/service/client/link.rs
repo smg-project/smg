@@ -167,7 +167,7 @@ impl Link {
                 .await
                 .inspect_err(|why| shared.refused(why))?;
         // Kept now: a decide stream that fails to open starts no session.
-        shared.welcomed(session, term, gateways);
+        shared.welcomed(session, term, gateways, &welcome.hashing);
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {

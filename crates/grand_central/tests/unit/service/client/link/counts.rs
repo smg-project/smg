@@ -78,7 +78,7 @@ fn welcomed_under(link: &Link, term: u64, gateways: Option<u32>) -> Ends {
     let seat = seated(link);
     let (controller, session) = mpsc::unbounded_channel();
     let (decide, decisions) = mpsc::unbounded_channel();
-    link.shared.welcomed(seat.session(), term, gateways);
+    link.shared.welcomed(seat.session(), term, gateways, &[]);
     link.shared
         .start(
             seat.session(),
@@ -146,7 +146,7 @@ async fn a_welcome_that_starts_no_session_holds_the_floor_of_its_count() {
     let link = Link::idle();
     let seat = seated(&link);
     let shared = &link.shared;
-    shared.welcomed(seat.session(), WELCOME_TERM + 1, Some(4));
+    shared.welcomed(seat.session(), WELCOME_TERM + 1, Some(4), &[]);
     drop(seat);
     assert_eq!((kept(&link), link.term_floor()), (4, WELCOME_TERM + 1));
 
@@ -155,9 +155,43 @@ async fn a_welcome_that_starts_no_session_holds_the_floor_of_its_count() {
 
     let first = seated(&link);
     let (lost, second) = (first.session(), seated(&link));
-    shared.welcomed(lost, WELCOME_TERM + 2, Some(7));
+    shared.welcomed(lost, WELCOME_TERM + 2, Some(7), &[]);
     assert_eq!((kept(&link), link.term_floor()), (4, WELCOME_TERM + 1));
     drop((stale, first, second));
+}
+
+#[tokio::test]
+async fn a_welcome_below_the_floor_or_from_a_stale_session_leaves_told_block_sizes_alone() {
+    let sized = |block_size| {
+        vec![ModelHashing {
+            model: "model-a".to_owned(),
+            block_size,
+            ..ModelHashing::default()
+        }]
+    };
+    let link = Link::idle();
+    let shared = &link.shared;
+    let seat = seated(&link);
+    shared.welcomed(seat.session(), WELCOME_TERM + 1, Some(2), &sized(256));
+    drop(seat);
+    assert_eq!(link.hashing_block_size("model-a"), Some(256));
+
+    // Below-floor welcome must leave told sizes intact.
+    let stale_term = seated(&link);
+    shared.welcomed(stale_term.session(), WELCOME_TERM, Some(2), &sized(64));
+    drop(stale_term);
+    assert_eq!(link.hashing_block_size("model-a"), Some(256));
+
+    // Stale-session welcome must leave told sizes intact.
+    let first = seated(&link);
+    let (lost, second) = (first.session(), seated(&link));
+    shared.welcomed(lost, WELCOME_TERM + 2, Some(2), &sized(32));
+    assert_eq!(link.hashing_block_size("model-a"), Some(256));
+
+    // Accepted empty welcome clears told sizes even when the session never starts.
+    shared.welcomed(second.session(), WELCOME_TERM + 2, Some(2), &[]);
+    assert_eq!(link.hashing_block_size("model-a"), None);
+    drop((first, second));
 }
 
 #[tokio::test(start_paused = true)]
@@ -233,7 +267,7 @@ async fn the_count_of_a_welcome_stands_though_its_session_never_starts() {
     tokio::time::sleep(GRACE / 2).await;
     let seat = seated(&peer.link);
     let shared = &peer.link.shared;
-    shared.welcomed(seat.session(), WELCOME_TERM, Some(4));
+    shared.welcomed(seat.session(), WELCOME_TERM, Some(4), &[]);
     drop(seat);
     assert_eq!(next(&mut counts).await, 4, "kept at the welcome");
 

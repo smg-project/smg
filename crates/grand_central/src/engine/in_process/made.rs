@@ -425,10 +425,10 @@ impl<'r, 'a> Made<'r, 'a> {
     fn block_size_for(&self, spec: &AppliedSpec, model: &str) -> Option<u32> {
         #[cfg(feature = "follower")]
         if let Some(link) = self.asking {
-            return spec
-                .view_block_size()
-                .or_else(|| link.hashing_block_size(model))
-                .or_else(|| self.engine.affinity.local_block_size(model));
+            return self
+                .engine
+                .affinity
+                .block_size_from(spec, model, || link.hashing_block_size(model));
         }
         self.engine.affinity.block_size_under(spec, model)
     }

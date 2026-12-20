@@ -1021,7 +1021,8 @@ async fn a_standalone_host_ignores_worker_kv_block_size() {
     };
 
     use crate::engine::{
-        in_process::membership::tests::Registry, DecisionEngine, HashSeeds, WorkerData,
+        in_process::{membership::tests::Registry, task::tests::spawned},
+        DecisionEngine, HashSeeds, WorkerData,
     };
 
     const SPEC_BLOCK: u32 = 16;
@@ -1044,7 +1045,7 @@ async fn a_standalone_host_ignores_worker_kv_block_size() {
         AppliedSpec::validate(&doc).expect("valid spec"),
         WorkerData::of(registry as _, None, None),
     );
-    drop(task);
+    let task = spawned(task).await;
 
     let prompt: Vec<u32> = (1..=64).collect();
     let hashes =
@@ -1053,4 +1054,5 @@ async fn a_standalone_host_ignores_worker_kv_block_size() {
     hashes.write_to(&mut facts);
     assert_eq!(engine.affinity().block_size(MODEL), None);
     assert_eq!(facts.block_size, SPEC_BLOCK);
+    task.abort();
 }

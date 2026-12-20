@@ -293,6 +293,8 @@ pub(crate) struct ToldBlockSizes {
 
 #[cfg(feature = "follower")]
 impl ToldBlockSizes {
+    /// Writers are serialized by the link's state lock: `sizes` and `present` are written one
+    /// after the other. The caller drops the returned map after releasing that lock.
     pub(crate) fn set(&self, sizes: Option<Arc<ModelBlockSizes>>) -> Option<Arc<ModelBlockSizes>> {
         let present = sizes.is_some();
         let previous = self.sizes.swap(sizes);
@@ -368,12 +370,13 @@ impl Affinity {
     }
 
     #[inline]
-    pub(super) fn local_block_size(&self, model: &str) -> Option<u32> {
+    fn local_block_size(&self, model: &str) -> Option<u32> {
         self.indexes.get()?.block_size(model)
     }
 
     /// The size of one cache block of `model` in tokens, as a controller told it or the host's
-    /// indexes know it. `None` where neither knows one, and the spec's size is used.
+    /// indexes know it. It reads no `view.block_size`: a linked host hashes by an explicit one
+    /// first. `None` where neither knows one.
     pub fn block_size(&self, model: &str) -> Option<u32> {
         #[cfg(feature = "follower")]
         if self.mode.load(Ordering::Acquire) & Self::HAS_TOLD != 0 {
@@ -384,6 +387,19 @@ impl Affinity {
         self.local_block_size(model)
     }
 
+    #[cfg(feature = "follower")]
+    #[inline(always)]
+    pub(super) fn block_size_from(
+        &self,
+        spec: &AppliedSpec,
+        model: &str,
+        told: impl FnOnce() -> Option<u32>,
+    ) -> Option<u32> {
+        spec.view_block_size()
+            .or_else(told)
+            .or_else(|| self.local_block_size(model))
+    }
+
     #[inline]
     pub(super) fn block_size_under(&self, spec: &AppliedSpec, model: &str) -> Option<u32> {
         #[cfg(not(feature = "follower"))]
@@ -392,14 +408,11 @@ impl Affinity {
         {
             let mode = self.mode.load(Ordering::Acquire);
             if mode != 0 {
-                if let Some(explicit) = spec.view_block_size() {
-                    return Some(explicit);
-                }
-                if mode & Self::HAS_TOLD != 0 {
-                    if let Some(size) = self.told.load().as_deref().and_then(|t| t.get(model)) {
-                        return Some(size);
-                    }
-                }
+                return self.block_size_from(spec, model, || {
+                    (mode & Self::HAS_TOLD != 0)
+                        .then(|| self.told.load().as_deref().and_then(|t| t.get(model)))
+                        .flatten()
+                });
             }
         }
         self.local_block_size(model)

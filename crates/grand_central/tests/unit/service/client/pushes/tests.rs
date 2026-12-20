@@ -3,7 +3,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicUsize, Ordering::Relaxed},
-        Arc,
+        mpsc, Arc,
     },
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::time::timeout;
 use tokio_stream::StreamExt as _;
 
-use super::apply_pushes;
+use super::{apply_pushes, PushReader};
 use crate::{
     document::{
         operator::{
@@ -24,7 +24,7 @@ use crate::{
     engine::InProcess,
     service::{
         client::tests::Peer,
-        proto::{controller_frame, gateway_frame, Hello, SpecAck, SpecPush},
+        proto::{controller_frame, gateway_frame, Hello, ModelHashing, SpecAck, SpecPush},
         protocol::{settings_digest, SpecState},
     },
     stages::StageRegistry,
@@ -676,4 +676,80 @@ async fn a_gateway_whose_controller_left_ahead_of_a_count_is_one_host_a_grace_pe
     assert_eq!(hosts(&engine), 1, "the reader states it at its next poll");
     engine.upkeep(Instant::now());
     assert!(!engine.awaits_hosts(), "one host alone awaits nothing");
+}
+
+#[test]
+fn a_delayed_push_reader_does_not_overwrite_a_replacement_links_hashing() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("a single-blocking-thread runtime");
+    runtime.block_on(async {
+        let hashing = |block_size| {
+            vec![ModelHashing {
+                model: "model-a".to_owned(),
+                block_size,
+                ..ModelHashing::default()
+            }]
+        };
+        let old_peer = Peer::hashing(1, hashing(256));
+        let new_peer = Peer::hashing(1, hashing(64));
+        push(&old_peer, 7, &with_line(RANDOM, 3), "yaml");
+        let mut seen = old_peer.link.spec_pushes();
+        timeout(WAIT, seen.next())
+            .await
+            .expect("the push arrives in time")
+            .expect("the link holds the push");
+
+        let engine: &'static InProcess =
+            Box::leak(Box::new(InProcess::new(validated(LEAST_LOAD, 1))));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx
+            .recv_timeout(WAIT)
+            .expect("blocker occupies the blocking thread");
+
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let old_reader = PushReader::start(
+            old_peer.link.clone(),
+            engine,
+            StageRegistry::builtin(),
+            Vec::new(),
+            move |_, _| {
+                let _ = ran_tx.send(());
+                Ok(())
+            },
+        );
+        assert_eq!(engine.affinity().block_size("model-a"), Some(256));
+        drop(old_reader);
+
+        let new_reader = PushReader::start(
+            new_peer.link.clone(),
+            engine,
+            StageRegistry::builtin(),
+            Vec::new(),
+            |_, spec| engine.apply(spec),
+        );
+        assert_eq!(engine.affinity().block_size("model-a"), Some(64));
+
+        // Release the blocking thread without yielding so the retired reader runs its first poll
+        // before the supervisor signals shutdown.
+        let _ = release_tx.send(());
+        ran_rx
+            .recv_timeout(WAIT)
+            .expect("the retired reader polled its loop");
+        assert_eq!(
+            engine.affinity().block_size("model-a"),
+            Some(64),
+            "a delayed retired push reader must not rebind affinity to the old link"
+        );
+
+        blocker.await.expect("blocker exits");
+        new_reader.stop().await;
+    });
 }
