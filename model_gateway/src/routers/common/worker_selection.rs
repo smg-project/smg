@@ -7,7 +7,7 @@ use axum::{http::HeaderValue, response::Response};
 use futures_util::future::join_all;
 use openai_protocol::{model_card::ModelCard, models::ListModelsResponse, worker::ProviderType};
 use parking_lot::Mutex;
-use smg_external_router::{ids, ExternalRouterSpec};
+use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
     health::overload::STAGE_SELECTION,
     identity::{
@@ -196,7 +196,7 @@ impl<'a> WorkerSelector<'a> {
             req.connection_mode,
             req.require_realtime_capable,
             |p| router.is_none_or(|r| r.takes(p)),
-            router.is_none_or(|r| !matches!(r.router_id, ids::ANTHROPIC | ids::GEMINI)),
+            router.is_none_or(ExternalRouterSpec::may_take_custom_provider),
         );
         let readiness_before = self.registry.external_readiness_generation(scope);
         let fleet = self.registry.global_generation();

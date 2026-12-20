@@ -787,12 +787,12 @@ impl<G: Generation> WorkerRegistry<G> {
     pub fn external_readiness_generation(&self, scope: ExternalReadinessScope) -> Option<u64> {
         let load = |p: usize| {
             let seq = self.external_readiness_generation[scope.0 + p].load(Ordering::Acquire);
-            (seq & (READINESS_EPOCH_STEP - 1) == 0).then_some(seq >> 20)
+            (seq & (READINESS_EPOCH_STEP - 1) == 0).then_some(seq >> READINESS_IN_FLIGHT_BITS)
         };
-        if scope.1 == 0x3f {
-            return load(6);
+        if scope.1 == ALL_PROVIDERS_MASK {
+            return load(ANY_PROV);
         }
-        (0..6)
+        (0..ANY_PROV)
             .filter(|&p| scope.1 & (1 << p) != 0)
             .try_fold(0u64, |sum, p| Some(sum.wrapping_add(load(p)?)))
     }
@@ -818,11 +818,11 @@ impl<G: Generation> WorkerRegistry<G> {
                         cm_slot(*w.connection_mode()),
                         prov_slot(w.default_provider()),
                     );
-                    for wi in [wt, 4] {
-                        for ci in [cm, 3] {
+                    for wi in [wt, ANY_WT] {
+                        for ci in [cm, ANY_CM] {
                             for ri in 0..=usize::from(w.is_realtime_capable()) {
-                                for pi in [prov, 6] {
-                                    let idx = (((wi * 4 + ci) * 2 + ri) * 7) + pi;
+                                for pi in [prov, ANY_PROV] {
+                                    let idx = readiness_slot(wi, ci, ri, pi);
                                     if !touched[..len].contains(&(idx as u16)) {
                                         touched[len] = idx as u16;
                                         len += 1;
@@ -1786,11 +1786,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         if promote_to_ready {
-            self.set_worker_status(
-                new_worker.as_ref(),
-                Some(old_worker.as_ref()),
-                WorkerStatus::Ready,
-            );
+            self.set_worker_status(new_worker.as_ref(), None, WorkerStatus::Ready);
             Self::on_status_changed(&new_worker, WorkerStatus::Ready);
         }
 
@@ -3041,8 +3037,25 @@ impl<G: Generation> Default for WorkerRegistry<G> {
     }
 }
 
-const READINESS_EPOCH_STEP: u64 = 1u64 << 20;
-const READINESS_SLOTS: usize = 5 * 4 * 2 * 7;
+const READINESS_IN_FLIGHT_BITS: u32 = 20;
+const READINESS_EPOCH_STEP: u64 = 1u64 << READINESS_IN_FLIGHT_BITS;
+const ANY_WT: usize = 4;
+const ANY_CM: usize = 3;
+const RT_SLOTS: usize = 2;
+const NAMED_PROVIDERS: [ProviderType; 4] = [
+    ProviderType::OpenAI,
+    ProviderType::XAI,
+    ProviderType::Anthropic,
+    ProviderType::Gemini,
+];
+const CUSTOM_PROV: usize = NAMED_PROVIDERS.len() + 1;
+const ANY_PROV: usize = CUSTOM_PROV + 1;
+const ALL_PROVIDERS_MASK: u8 = (1 << ANY_PROV) - 1;
+const READINESS_SLOTS: usize = (ANY_WT + 1) * (ANY_CM + 1) * RT_SLOTS * (ANY_PROV + 1);
+
+const fn readiness_slot(wt: usize, cm: usize, rt: usize, prov: usize) -> usize {
+    (((wt * (ANY_CM + 1) + cm) * RT_SLOTS + rt) * (ANY_PROV + 1)) + prov
+}
 
 /// Eligibility scope for [`WorkerRegistry::external_readiness_generation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3057,23 +3070,21 @@ impl ExternalReadinessScope {
         takes_provider: impl Fn(Option<&ProviderType>) -> bool,
         include_custom_providers: bool,
     ) -> Self {
-        let bit = |p, i| u8::from(takes_provider(p)) << i;
-        let providers = bit(None, 0)
-            | bit(Some(&ProviderType::OpenAI), 1)
-            | bit(Some(&ProviderType::XAI), 2)
-            | bit(Some(&ProviderType::Anthropic), 3)
-            | bit(Some(&ProviderType::Gemini), 4)
-            | (u8::from(include_custom_providers) << 5);
-        let wt = worker_type.map_or(4, wt_slot);
-        let cm = connection_mode.map_or(3, cm_slot);
+        let mut providers = (u8::from(takes_provider(None)) << prov_slot(None))
+            | (u8::from(include_custom_providers) << CUSTOM_PROV);
+        for prov in &NAMED_PROVIDERS {
+            providers |= u8::from(takes_provider(Some(prov))) << prov_slot(Some(prov));
+        }
+        let wt = worker_type.map_or(ANY_WT, wt_slot);
+        let cm = connection_mode.map_or(ANY_CM, cm_slot);
         Self(
-            ((wt * 4 + cm) * 2 + usize::from(require_realtime_capable)) * 7,
+            readiness_slot(wt, cm, usize::from(require_realtime_capable), 0),
             providers,
         )
     }
 }
 
-fn wt_slot(wt: WorkerType) -> usize {
+const fn wt_slot(wt: WorkerType) -> usize {
     match wt {
         WorkerType::Regular => 0,
         WorkerType::Prefill => 1,
@@ -3082,7 +3093,7 @@ fn wt_slot(wt: WorkerType) -> usize {
     }
 }
 
-fn cm_slot(cm: ConnectionMode) -> usize {
+const fn cm_slot(cm: ConnectionMode) -> usize {
     match cm {
         ConnectionMode::Http => 0,
         ConnectionMode::Grpc => 1,
@@ -3090,14 +3101,14 @@ fn cm_slot(cm: ConnectionMode) -> usize {
     }
 }
 
-fn prov_slot(provider: Option<&ProviderType>) -> usize {
+const fn prov_slot(provider: Option<&ProviderType>) -> usize {
     match provider {
         None => 0,
         Some(ProviderType::OpenAI) => 1,
         Some(ProviderType::XAI) => 2,
         Some(ProviderType::Anthropic) => 3,
         Some(ProviderType::Gemini) => 4,
-        Some(ProviderType::Custom(_)) => 5,
+        Some(ProviderType::Custom(_)) => CUSTOM_PROV,
     }
 }
 

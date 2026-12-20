@@ -1912,6 +1912,51 @@ fn cross_runtime_replacement_demoting_external_worker_bumps_token_before_publish
 }
 
 #[test]
+fn cross_runtime_replacement_promoting_local_worker_keeps_external_token() {
+    use crate::{test_support::BasicWorkerBuilder, worker::HealthCheckConfig};
+
+    let ext_scope = ExternalReadinessScope::new(
+        Some(WorkerType::Regular),
+        Some(ConnectionMode::Http),
+        true,
+        |_| true,
+        true,
+    );
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .label("realtime", "true")
+            .model(ModelCard::new("declared-model"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let id = registry.register(old).expect("register old");
+    registry.transition_status(&id, WorkerStatus::Failed);
+    let g_before = registry.external_readiness_generation(ext_scope);
+
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("local-model"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    registry.register_or_replace_clearing_drain(local);
+
+    let current = registry.get(&id).expect("replaced worker");
+    assert_eq!(current.metadata().spec.runtime_type, RuntimeType::Sglang);
+    assert!(current.is_healthy());
+    assert_eq!(registry.external_readiness_generation(ext_scope), g_before);
+}
+
+#[test]
 fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flight() {
     use std::time::Duration;
 
