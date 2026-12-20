@@ -43,7 +43,6 @@ mod takeovers;
 mod unproven_list;
 mod word_to_leave;
 
-/// No listener thread runs here. Each query drains all pending words in order, even those it skips.
 pub(in crate::service::controller) struct Said {
     /// Keep the sender alive because the notifier holds only a weak reference.
     _words: Arc<mpsc::Sender<Word>>,
@@ -81,7 +80,6 @@ impl Said {
             .collect()
     }
 
-    /// Whether each named successor was this replica.
     pub(in crate::service::controller) fn names(&self) -> Vec<bool> {
         self.heard
             .try_iter()
@@ -92,7 +90,6 @@ impl Said {
             .collect()
     }
 
-    /// For each named successor, return the same flag as `names` with its term and take.
     pub(in crate::service::controller) fn named(&self) -> Vec<(bool, u64, Take)> {
         self.heard
             .try_iter()
@@ -103,7 +100,6 @@ impl Said {
             .collect()
     }
 
-    /// Each hand-over's term and whether the sender requested an answer.
     pub(in crate::service::controller) fn hand_overs(&self) -> Vec<(u64, bool)> {
         self.heard
             .try_iter()
@@ -115,7 +111,6 @@ impl Said {
     }
 }
 
-/// Runs the loop through its normal cleanup for cases that call it directly.
 fn run(
     mut elector: Elector,
     store: &Arc<MemoryStore>,
@@ -128,9 +123,8 @@ fn run(
     publish_end(&elector, standing, seen);
 }
 
-/// Read each fence at its own instant. A single timestamp can make a hand-over look
-/// like two leaders because the taker's stamp falls after that timestamp. An open second
-/// fence bracketed by the same open term on the first would establish overlap.
+/// Read each fence at its own instant. A single timestamp can make a hand-over look like two
+/// leaders because the taker's stamp falls after that timestamp.
 fn wait_for(what: &str, fences: [&Fence; 2], met: impl Fn() -> bool) {
     let started = Instant::now();
     loop {
@@ -152,7 +146,6 @@ fn wait_for(what: &str, fences: [&Fence; 2], met: impl Fn() -> bool) {
     }
 }
 
-/// Polls until `met`, bounded.
 pub(in crate::service::controller) fn until(what: &str, mut met: impl FnMut() -> bool) {
     let started = Instant::now();
     while !met() {
@@ -164,7 +157,6 @@ pub(in crate::service::controller) fn until(what: &str, mut met: impl FnMut() ->
     }
 }
 
-/// Waits, bounded, for an election thread to signal that it is gone.
 pub(in crate::service::controller) fn ended(running: Running) {
     let mut end = running.end.expect("the end was not seen yet");
     let started = Instant::now();
@@ -190,10 +182,8 @@ macro_rules! bound {
         }
     };
 }
-// Expose the macro to earlier child modules through `use super::*`.
 use bound;
 
-/// Estimate host delays by the longest excess over a 5 ms sleep beside the test.
 struct Witness {
     end: mpsc::Sender<()>,
     naps: thread::JoinHandle<Duration>,
@@ -202,7 +192,6 @@ struct Witness {
 impl Witness {
     fn start() -> Self {
         let (end, ended) = mpsc::channel();
-        // Start timing before spawning so consecutive intervals cover thread startup too.
         let mut began = Instant::now();
         let naps = thread::spawn(move || {
             let nap = Duration::from_millis(5);
@@ -210,7 +199,6 @@ impl Witness {
             loop {
                 let over = ended.recv_timeout(nap) != Err(mpsc::RecvTimeoutError::Timeout);
                 let woke = Instant::now();
-                // Count the last interval even if the test ends before the witness wakes.
                 longest = longest.max(woke.duration_since(began).saturating_sub(nap));
                 if over {
                     return longest;
@@ -251,8 +239,6 @@ fn unheld(name: &str, room: Duration, case: fn()) {
     }
 }
 
-/// A lease whose first `failing` releases fail, the first of them after
-/// `stalled`; every release is stamped as its write begins.
 struct FailsReleases {
     lease: MemoryLease,
     failing: u32,
@@ -304,7 +290,6 @@ impl Write for Logged {
     }
 }
 
-/// Each look publishes once, so observing `count` changes covers at least that many looks.
 fn looks(stood: &mut watch::Receiver<ElectionObservation>, count: u32) {
     stood.borrow_and_update();
     let mut seen = 0;
@@ -317,7 +302,6 @@ fn looks(stood: &mut watch::Receiver<ElectionObservation>, count: u32) {
     });
 }
 
-/// A store whose log followed `term` before any take.
 fn followed(term: u64) -> Arc<MemoryStore> {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     log.restart(Position { seq: 9, term })
@@ -331,8 +315,7 @@ fn lines_with(text: &str, what: &str) -> usize {
     text.lines().filter(|line| line.contains(what)).count()
 }
 
-/// Test identities must omit ` above=`. A step-down line without that field yields
-/// `None`. If present, the last ` above=` must be followed immediately by digits.
+/// Test identities must omit ` above=`. A step-down line without that field yields `None`.
 fn left_under(text: &str) -> Vec<Option<u64>> {
     text.lines()
         .filter(|line| line.contains("stepped down"))
@@ -373,9 +356,8 @@ impl LeaseBackend for WritesSlowly {
     }
 }
 
-/// The loop reports each take's term to its store.
-/// Keep a second dispatch registered so a thread without a subscriber cannot disable
-/// logging for the loop by reaching a callsite first.
+/// Keep a second dispatch registered so a thread without a subscriber cannot disable logging for
+/// the loop by reaching a callsite first.
 struct Looping {
     lines: Logged,
     stop: mpsc::Sender<Word>,
@@ -405,8 +387,6 @@ fn looping_behind(
 }
 
 /// Queue `ahead` before starting the thread so the clock cannot decide which step sees each word.
-/// Closing the channel models dropping the handle with no notifier holding the sender.
-/// Use `Looping::ended` for a closed channel, since the retained sender reaches nobody.
 fn looping_on(
     elector: Elector,
     store: Arc<MemoryStore>,
@@ -454,7 +434,6 @@ impl Looping {
         lines_with(&String::from_utf8_lossy(&self.lines.0.lock()), words)
     }
 
-    /// Wait for a queued stop or channel closure without sending another word.
     fn ended(self) -> String {
         until("the loop's end at its stop or its channel's end", || {
             self.thread.is_finished()
@@ -463,7 +442,6 @@ impl Looping {
         String::from_utf8(self.lines.0.lock().clone()).expect("the lines are text")
     }
 
-    /// Return the full log alongside the count for failure messages.
     fn stopped_with(self, words: &str) -> (usize, String) {
         self.stop.send(Word::Stop).expect("the loop runs");
         until("the loop's end after its stop", || {
@@ -475,7 +453,6 @@ impl Looping {
     }
 }
 
-/// Simulate deletion of a lease file or object. Count successful candidate writes.
 #[derive(Clone, Default)]
 struct Losable {
     lease: MemoryLease,
@@ -484,11 +461,8 @@ struct Losable {
     fails: Arc<AtomicBool>,
 }
 
-/// Simulate a rival's actions in order. The front action waits for a matching call.
 enum Ahead {
-    /// Before a read, `Some` replaces the record and `None` leaves it alone.
     Read(Option<LeaseRecord>),
-    /// Before a write: a record stored, so the write comes back moved.
     Write(LeaseRecord),
 }
 
@@ -514,8 +488,6 @@ impl Losable {
         self.ahead.lock().extend(steps);
     }
 
-    /// While enabled, unscripted writes fail without storing. An `Ahead::Write` still
-    /// gets the lease's answer after the rival writes.
     fn fail_writes(&self, fail: bool) {
         self.fails.store(fail, Ordering::SeqCst);
     }
@@ -572,7 +544,6 @@ impl LeaseBackend for Losable {
     }
 }
 
-/// One fifth of the default duration and deadline, with a short renewal period.
 fn brisk() -> ElectionSettings {
     ElectionSettings {
         duration: Duration::from_millis(600),
@@ -581,7 +552,6 @@ fn brisk() -> ElectionSettings {
     }
 }
 
-/// The minute between renewals exceeds the test waits, isolating steps triggered by words.
 fn unhurried() -> ElectionSettings {
     ElectionSettings {
         duration: Duration::from_secs(180),
