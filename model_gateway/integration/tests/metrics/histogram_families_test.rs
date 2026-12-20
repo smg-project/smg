@@ -1,17 +1,7 @@
-//! A host that takes the handle `start_prometheus` returns and renders it by
-//! itself reads every histogram family with no `worker` label in that text.
-//!
-//! The gateway's own start asks the per-worker store to keep these families,
-//! because its scrape appends the store's text; a host that never asks keeps
-//! them with the exporter. No test of this binary asks, and the recorder is
-//! this binary's, installed once for all its tests (see `recorder()` in the
-//! group's `mod.rs`).
-
 use metrics::histogram;
 
 use crate::metrics::recorder;
 
-/// The histogram families the gateway records with no `worker` label.
 const FAMILIES: [&str; 32] = [
     "router_mesh_sync_round_duration_seconds",
     "smg_cache_aware_match_ratio",

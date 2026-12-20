@@ -1,7 +1,5 @@
 use super::*;
 
-/// One refusal per routing check, each on an otherwise valid configuration,
-/// beside a word its reason holds.
 fn routing_refusals() -> Vec<(&'static str, RouterConfig)> {
     vec![
         (
@@ -51,8 +49,7 @@ fn routing_refusals() -> Vec<(&'static str, RouterConfig)> {
 #[test]
 fn validate_gives_each_routing_refusal_that_validate_routing_gives() {
     for (reason_word, routing_defect) in routing_refusals() {
-        // A host that is no address is refused by `validate`'s server checks
-        // alone.
+        // A host that is no address is refused by `validate`'s server checks alone.
         let with_a_bad_host = RouterConfig {
             host: "not-an-address".into(),
             ..routing_defect.clone()
