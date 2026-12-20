@@ -6038,7 +6038,7 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
         .unwrap();
     registry
         .register(Arc::new(
-            BasicWorkerBuilder::new("tcp://unsupported:badpass@10.0.0.5:5555?token=qunsup")
+            BasicWorkerBuilder::new("tcp://badpass@2130706432")
                 .connection_mode(ConnectionMode::Zmq)
                 .engine_connection(NoEngine)
                 .build(),
@@ -6059,7 +6059,6 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
         "qok",
         "pebble",
         "badpass",
-        "qunsup",
         "secret2",
         "v2",
     ];
@@ -6093,7 +6092,7 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
     assert_eq!(failed[0].0, "tcp://***@10.0.0.2:5555@0");
     assert_eq!(failed[1].0, "tcp://***@10.0.0.2:5555@1");
     assert_eq!(failed[2].0, "tcp://***@10.0.0.4:5555");
-    assert_eq!(failed[3].0, "tcp://***@10.0.0.5:5555");
+    assert_eq!(failed[3].0, "tcp://***@2130706432");
     assert_eq!(failed[4].0, "tcp://***@2130706433");
     for (worker, err) in [&failed[0], &failed[1], &failed[4]] {
         assert!(
@@ -6106,7 +6105,10 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
     assert!(
         failed[3]
             .1
-            .contains("start_profile is not supported over this engine's ZMQ wire"),
+            .starts_with("start_profile failed for worker tcp://***@2130706432: ")
+            && failed[3]
+                .1
+                .contains("start_profile is not supported over this engine's ZMQ wire"),
         "{}",
         failed[3].1
     );
@@ -6139,6 +6141,7 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
     assert_eq!(ok, expected_ok);
     let mut failed = stopped.failed;
     failed.sort();
+    assert_eq!(failed[3].0, "tcp://***@2130706432");
     assert_eq!(failed[4].0, "tcp://***@2130706433");
     for (worker, err) in [&failed[0], &failed[1], &failed[4]] {
         assert!(
@@ -6147,6 +6150,16 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
         );
         assert!(err.contains("profiler is not running"), "{err}");
     }
+    assert!(
+        failed[3]
+            .1
+            .starts_with("stop_profile failed for worker tcp://***@2130706432: ")
+            && failed[3]
+                .1
+                .contains("stop_profile is not supported over this engine's ZMQ wire"),
+        "{}",
+        failed[3].1
+    );
     for (worker, err) in &failed {
         for secret in secrets {
             assert!(
