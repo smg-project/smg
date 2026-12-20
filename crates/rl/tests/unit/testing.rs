@@ -209,3 +209,41 @@ pub fn zmq_worker(id: &str, calls: Arc<FakeCalls>) -> RlWorkerInfo {
     w.control_calls = Some(calls);
     w
 }
+
+#[derive(Default)]
+pub struct FakeCacheClear {
+    cleared: Mutex<Vec<Vec<String>>>,
+}
+
+impl FakeCacheClear {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn flattened(&self) -> Vec<String> {
+        let mut urls: Vec<String> = self
+            .cleared
+            .lock()
+            .expect("cleared")
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        urls.sort();
+        urls
+    }
+
+    pub fn take_flattened(&self) -> Vec<String> {
+        let mut guard = self.cleared.lock().expect("cleared");
+        let mut urls: Vec<String> = guard.drain(..).flatten().collect();
+        urls.sort();
+        urls
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::state::RlCacheClear for FakeCacheClear {
+    async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) {
+        self.cleared.lock().expect("cleared").push(worker_urls);
+    }
+}

@@ -536,3 +536,318 @@ async fn control_dial_url_overrides_proxy_target_without_changing_discovery_cont
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].path, "/pause_generation");
 }
+
+fn state_with_cache_clear(
+    workers: Vec<RlWorkerInfo>,
+    timeout_secs: u64,
+    hook: Arc<crate::testing::FakeCacheClear>,
+) -> Arc<RlState> {
+    let cfg = RlConfig {
+        enabled: true,
+        control_timeout_secs: timeout_secs,
+        fanout_concurrency: 4,
+    };
+    Arc::new(RlState::new(Arc::new(FakeView(workers)), cfg).with_cache_clear(hook))
+}
+
+#[tokio::test]
+async fn single_worker_flush_cache_clears_cache_only_on_successful_flush() {
+    use crate::testing::FakeCacheClear;
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let fail = FakeEngine::start(StatusCode::INTERNAL_SERVER_ERROR, json!({"e": 1}), 0).await;
+    let soft_fail = FakeEngine::start(
+        StatusCode::OK,
+        json!({"success": false, "message": "busy"}),
+        0,
+    )
+    .await;
+    let slow = FakeEngine::start(StatusCode::OK, json!({}), 1500).await;
+
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(
+        vec![
+            worker("w_ok", &ok.url, RuntimeType::Sglang),
+            worker("w_fail", &fail.url, RuntimeType::Sglang),
+            worker("w_soft", &soft_fail.url, RuntimeType::Sglang),
+            worker("w_dead", "http://127.0.0.1:9", RuntimeType::Sglang),
+            worker("w_slow", &slow.url, RuntimeType::Sglang),
+        ],
+        1,
+        Arc::clone(&hook),
+    ));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/workers/w_ok/engine/flush_cache")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hook.take_flattened(), vec![ok.url.clone()]);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/workers/w_ok/engine/flush_cache")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hook.take_flattened(), vec![ok.url.clone()]);
+
+    for (wid, expected) in [
+        ("w_fail", StatusCode::INTERNAL_SERVER_ERROR),
+        ("w_soft", StatusCode::OK),
+        ("w_dead", StatusCode::BAD_GATEWAY),
+        ("w_slow", StatusCode::GATEWAY_TIMEOUT),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/workers/{wid}/engine/flush_cache"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected, "{wid}");
+        assert!(
+            hook.take_flattened().is_empty(),
+            "{wid} must not trigger cache clear"
+        );
+    }
+}
+
+#[tokio::test]
+async fn update_weights_clears_cache_according_to_flush_cache_payload() {
+    use crate::testing::FakeCacheClear;
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(
+        vec![worker("w1", &ok.url, RuntimeType::Sglang)],
+        5,
+        Arc::clone(&hook),
+    ));
+
+    for (method, path, body, should_clear, label) in [
+        (
+            Method::POST,
+            "update_weights_from_disk",
+            r#"{"model_path":"/ckpt","flush_cache":true}"#,
+            true,
+            "disk flush_cache=true",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_distributed",
+            r#"{"names":["w"],"flush_cache":true}"#,
+            true,
+            "distributed flush_cache=true",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_tensor",
+            r#"{"serialized_named_tensors":"x","flush_cache":true}"#,
+            true,
+            "tensor flush_cache=true",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_disk",
+            r#"{"model_path":"/ckpt","weight_version":"42"}"#,
+            true,
+            "disk flush_cache omitted defaults true",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_disk",
+            r#"{"model_path":"/ckpt","flush_cache":false}"#,
+            false,
+            "disk flush_cache=false",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_distributed",
+            r#"{"names":["w"],"flush_cache":false}"#,
+            false,
+            "distributed flush_cache=false",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_mooncake",
+            r#"{"version":7,"flush_cache":false}"#,
+            false,
+            "mooncake flush_cache=false",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_disk",
+            r#"{"model_path":"/ckpt","flush_cache":null}"#,
+            false,
+            "disk flush_cache=null",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_disk",
+            r#"{"model_path":"/ckpt","flush_cache":"true"}"#,
+            false,
+            "disk non-bool flush_cache",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_disk",
+            "",
+            false,
+            "disk empty body",
+        ),
+        (
+            Method::GET,
+            "update_weights_from_disk",
+            "",
+            false,
+            "GET update_weights_from_disk",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_disk/status",
+            r#"{"flush_cache":true}"#,
+            false,
+            "multi-segment update_weights path",
+        ),
+        (
+            Method::POST,
+            "update_weight_version",
+            r#"{"new_version":"3","flush_cache":true}"#,
+            false,
+            "update_weight_version does not flush",
+        ),
+        (
+            Method::POST,
+            "pause_generation",
+            r#"{"flush_cache":true}"#,
+            false,
+            "unrelated route with flush_cache=true",
+        ),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/workers/w1/engine/{path}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{label}");
+        let got = hook.take_flattened();
+        if should_clear {
+            assert_eq!(got, vec![ok.url.clone()], "{label}");
+        } else {
+            assert!(got.is_empty(), "{label} cleared unexpectedly: {got:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn engine_connection_flush_and_refit_clear_cache_on_success_only() {
+    use crate::testing::FakeCacheClear;
+
+    let ok_calls = FakeCalls::succeeding(2);
+    let fail_calls = FakeCalls::answering(Ok(vec![RankReply {
+        success: false,
+        message: "busy".to_string(),
+    }]));
+    let hook = FakeCacheClear::new();
+    let z1 = zmq_worker("z1", ok_calls);
+    let z1_url = z1.url.clone();
+    let z2 = zmq_worker("z2", fail_calls);
+    let app = router::<()>(state_with_cache_clear(vec![z1, z2], 5, Arc::clone(&hook)));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/workers/z1/engine/flush_cache")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hook.take_flattened(), vec![z1_url.clone()]);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/workers/z1/engine/update_weights_from_disk")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model_path":"/ckpt","flush_cache":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hook.take_flattened(), vec![z1_url]);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/workers/z1/engine/update_weights_from_distributed")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"names":["w"],"flush_cache":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(hook.take_flattened().is_empty());
+
+    let resp = app
+        .oneshot(
+            Request::post("/workers/z2/engine/flush_cache")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(hook.take_flattened().is_empty());
+}
+
+#[tokio::test]
+async fn dp_aware_single_worker_flush_clears_sibling_ranks_without_touching_non_dp_same_url() {
+    use crate::testing::FakeCacheClear;
+
+    let engine = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let other = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(
+        vec![
+            worker("r0", &format!("{}@0", engine.url), RuntimeType::Sglang),
+            worker("r1", &format!("{}@1", engine.url), RuntimeType::Sglang),
+            worker("plain", &engine.url, RuntimeType::Sglang),
+            worker("o0", &format!("{}@0", other.url), RuntimeType::Sglang),
+        ],
+        5,
+        Arc::clone(&hook),
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::post("/workers/r1/engine/flush_cache")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        hook.take_flattened(),
+        vec![format!("{}@0", engine.url), format!("{}@1", engine.url)]
+    );
+}

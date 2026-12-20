@@ -715,7 +715,12 @@ impl AppContextBuilder {
             .as_ref()
             .and_then(|follower| follower.http_client_cache())
             .unwrap_or_else(|| Arc::clone(&worker_client_cache));
-        let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
+        let rl = rl_adapter::build_rl_state_with_policies(
+            &worker_registry,
+            &rl_client_cache,
+            &policy_registry,
+            &router_config,
+        );
         Ok(AppContext {
             gateway_auth,
             client,

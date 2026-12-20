@@ -8,18 +8,19 @@ use std::{
 use async_trait::async_trait;
 use openai_protocol::worker::{ConnectionMode, HttpPoolConfig, RuntimeType};
 use smg_rl::{
-    resolve_control_url, CallFailure, RankReply, RlControlCalls, RlState, RlWorkerInfo,
-    RlWorkerView,
+    resolve_control_url, CallFailure, RankReply, RlCacheClear, RlControlCalls, RlState,
+    RlWorkerInfo, RlWorkerView,
 };
 use smg_worker::{
     connection::http_client::{LazyHttpClient, WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
     identity::basic::{is_tls_policy_current, try_http_client, Worker},
     registry::WorkerId,
 };
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{
     config::RouterConfig,
+    policies::PolicyRegistry,
     routers::{
         common::snapshot::WorkerRegistry,
         grpc::backend_client::{connected_backend_client, get_backend_client, BackendClient},
@@ -235,6 +236,53 @@ pub fn build_rl_state(
     client_cache: &Arc<WorkerHttpClientCache>,
     config: &RouterConfig,
 ) -> Option<Arc<RlState>> {
+    build_rl_state_inner(registry, client_cache, None, config)
+}
+
+pub fn build_rl_state_with_policies(
+    registry: &Arc<WorkerRegistry>,
+    client_cache: &Arc<WorkerHttpClientCache>,
+    policy_registry: &Arc<PolicyRegistry>,
+    config: &RouterConfig,
+) -> Option<Arc<RlState>> {
+    build_rl_state_inner(registry, client_cache, Some(policy_registry), config)
+}
+
+pub fn policy_cache_clear(policy_registry: Arc<PolicyRegistry>) -> Arc<dyn RlCacheClear> {
+    Arc::new(PolicyCacheClear { policy_registry })
+}
+
+struct PolicyCacheClear {
+    policy_registry: Arc<PolicyRegistry>,
+}
+
+#[async_trait]
+impl RlCacheClear for PolicyCacheClear {
+    async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) {
+        if worker_urls.is_empty() {
+            return;
+        }
+        let policies = Arc::clone(&self.policy_registry);
+        let worker_count = worker_urls.len();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&worker_urls))
+                .await
+        {
+            error!(
+                %error,
+                worker_count,
+                "Failed to clear policy caches after RL cache flush"
+            );
+        }
+    }
+}
+
+fn build_rl_state_inner(
+    registry: &Arc<WorkerRegistry>,
+    client_cache: &Arc<WorkerHttpClientCache>,
+    policy_registry: Option<&Arc<PolicyRegistry>>,
+    config: &RouterConfig,
+) -> Option<Arc<RlState>> {
     if !config.rl.enabled {
         return None;
     }
@@ -242,7 +290,11 @@ pub fn build_rl_state(
         Arc::clone(registry),
         Arc::clone(client_cache),
     ));
-    Some(Arc::new(RlState::new(view, config.rl.clone())))
+    let mut state = RlState::new(view, config.rl.clone());
+    if let Some(policies) = policy_registry {
+        state = state.with_cache_clear(policy_cache_clear(Arc::clone(policies)));
+    }
+    Some(Arc::new(state))
 }
 
 #[cfg(test)]

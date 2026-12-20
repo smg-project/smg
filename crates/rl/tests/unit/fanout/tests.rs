@@ -256,3 +256,131 @@ async fn a_fanout_reaches_workers_over_their_engine_connection() {
         assert_eq!(seen[0].1, Some(json!({"tags": ["kv_cache"]})));
     }
 }
+
+fn state_with_cache_clear(
+    workers: Vec<RlWorkerInfo>,
+    hook: Arc<crate::testing::FakeCacheClear>,
+) -> Arc<RlState> {
+    let cfg = RlConfig {
+        enabled: true,
+        control_timeout_secs: 5,
+        fanout_concurrency: 8,
+    };
+    Arc::new(RlState::new(Arc::new(FakeView(workers)), cfg).with_cache_clear(hook))
+}
+
+#[tokio::test]
+async fn fanout_flush_cache_clears_only_succeeded_workers() {
+    use crate::testing::FakeCacheClear;
+
+    let good = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let bad = FakeEngine::start(StatusCode::INTERNAL_SERVER_ERROR, json!({"e": 1}), 0).await;
+    let soft_fail = FakeEngine::start(
+        StatusCode::OK,
+        json!({"success": false, "message": "busy"}),
+        0,
+    )
+    .await;
+    let mut grpc = worker("g1", &format!("{}/grpc", good.url), RuntimeType::Sglang);
+    grpc.connection_mode = ConnectionMode::Grpc;
+    grpc.control_url = None;
+
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(
+        vec![
+            worker("w1", &good.url, RuntimeType::Sglang),
+            worker("w2", &bad.url, RuntimeType::Sglang),
+            worker("w3", "http://127.0.0.1:9", RuntimeType::Sglang),
+            worker("w4", &soft_fail.url, RuntimeType::Sglang),
+            grpc,
+        ],
+        Arc::clone(&hook),
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dsglang")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+    assert_eq!(hook.flattened(), vec![good.url]);
+}
+
+#[tokio::test]
+async fn fanout_update_weights_clears_only_when_flushing_and_succeeded() {
+    use crate::testing::FakeCacheClear;
+
+    let good = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let bad = FakeEngine::start(StatusCode::INTERNAL_SERVER_ERROR, json!({}), 0).await;
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(
+        vec![
+            worker("w1", &good.url, RuntimeType::Sglang),
+            worker("w2", &bad.url, RuntimeType::Sglang),
+        ],
+        Arc::clone(&hook),
+    ));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/engine/update_weights_from_distributed?selector=engine%3Dsglang")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"names":["w"],"flush_cache":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+    assert!(hook.take_flattened().is_empty());
+
+    let resp = app
+        .oneshot(
+            Request::post("/engine/update_weights_from_distributed?selector=engine%3Dsglang")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"names":["w"],"flush_cache":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+    assert_eq!(hook.take_flattened(), vec![good.url]);
+}
+
+#[tokio::test]
+async fn fanout_flush_cache_clears_all_collapsed_dp_ranks() {
+    use crate::testing::FakeCacheClear;
+
+    let engine = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(
+        vec![
+            worker("r0", &format!("{}@0", engine.url), RuntimeType::Sglang),
+            worker("r1", &format!("{}@1", engine.url), RuntimeType::Sglang),
+            worker("r2", &format!("{}@2", engine.url), RuntimeType::Sglang),
+        ],
+        Arc::clone(&hook),
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dsglang")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(engine.seen().len(), 1);
+    assert_eq!(
+        hook.flattened(),
+        vec![
+            format!("{}@0", engine.url),
+            format!("{}@1", engine.url),
+            format!("{}@2", engine.url),
+        ]
+    );
+}

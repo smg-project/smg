@@ -943,3 +943,641 @@ fn grpc_control_client_recovers_from_startup_error_after_tls_reload() {
         "gRPC control client should recover after reload_tls"
     );
 }
+
+async fn spawn_rl_control_stub(
+    status: http::StatusCode,
+    body: serde_json::Value,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{routing::any, Json, Router};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/{*path}",
+        any(move || {
+            let body = body.clone();
+            async move { (status, Json(body)) }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn rl_cache_aware_policy_config() -> crate::config::PolicyConfig {
+    use crate::config::{CacheIndexKind, PolicyConfig};
+
+    PolicyConfig::CacheAware {
+        cache_threshold: 0.3,
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.1,
+        eviction_interval_secs: 0,
+        max_tree_size: 10_000,
+        block_size: 16,
+        balance_token_usage_threshold: 1.0,
+        overload_token_usage_threshold: 1.0,
+        overlap_decay: 0.0,
+        selection_temperature: 0.0,
+        cache_index: CacheIndexKind::Tree,
+        cache_ttl_secs: 300,
+        cache_boundaries: Vec::new(),
+        selection_policy: None,
+        selection_accounting_ttl_ms: 0,
+        balance_prefix_margin_tokens: 0,
+        balance_uncached_credit: false,
+    }
+}
+
+fn rl_enabled_context(policy_registry: Arc<PolicyRegistry>) -> Arc<crate::app_context::AppContext> {
+    use std::sync::OnceLock;
+
+    use llm_tokenizer::registry::TokenizerRegistry;
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    };
+    use smg_rl::RlConfig;
+
+    let router_config = RouterConfig {
+        rl: RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 4,
+        },
+        ..RouterConfig::default()
+    };
+    Arc::new(
+        crate::app_context::AppContext::builder()
+            .client(http_client())
+            .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
+            .worker_registry(Arc::new(WorkerRegistry::new()))
+            .policy_registry(policy_registry)
+            .router_config(router_config)
+            .response_storage(Arc::new(MemoryResponseStorage::new()))
+            .conversation_storage(Arc::new(MemoryConversationStorage::new()))
+            .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
+            .worker_monitor(None)
+            .worker_job_queue(Arc::new(OnceLock::new()))
+            .workflow_engines(Arc::default())
+            .mcp_orchestrator(Arc::new(OnceLock::new()))
+            .build()
+            .expect("app context"),
+    )
+}
+
+fn rl_sglang_worker(url: &str, dp: Option<(usize, usize)>) -> Arc<dyn Worker> {
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerType},
+    };
+
+    let mut builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new("llama"))
+        .worker_type(WorkerType::Regular)
+        .runtime_type(RuntimeType::Sglang)
+        .connection_mode(ConnectionMode::Http)
+        .http_client(Arc::new(http_client()))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        });
+    if let Some((rank, size)) = dp {
+        builder = builder.dp_config(rank, size);
+    }
+    Arc::new(builder.build())
+}
+
+fn warm_worker_cache(
+    policy: &Arc<dyn crate::policies::LoadBalancingPolicy>,
+    worker: &Arc<dyn Worker>,
+    tokens: &[u32],
+    text: &str,
+) {
+    use crate::policies::SelectWorkerInfo;
+
+    let only = [Arc::clone(worker)];
+    policy.select_worker(
+        &only,
+        &SelectWorkerInfo {
+            tokens: Some(tokens),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &only,
+        &SelectWorkerInfo {
+            request_text: Some(text),
+            ..Default::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn rl_fanout_flush_cache_clears_succeeded_workers_and_keeps_failed_workers() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::{
+        config::CacheIndexKind,
+        policies::{
+            CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry,
+            SelectWorkerInfo,
+        },
+    };
+
+    let (ok_url, ok_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let (fail_url, fail_srv) =
+        spawn_rl_control_stub(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "boom"})).await;
+    let (soft_fail_url, soft_fail_srv) = spawn_rl_control_stub(
+        StatusCode::OK,
+        json!({"success": false, "message": "running requests"}),
+    )
+    .await;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let decode_hash_policy: Arc<dyn LoadBalancingPolicy> =
+        Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            cache_index: CacheIndexKind::Hash,
+            cache_boundaries: vec![16],
+            balance_abs_threshold: 32,
+            ..Default::default()
+        }));
+    policy_registry.set_decode_policy(Arc::clone(&decode_hash_policy));
+
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+    let ok_worker = rl_sglang_worker(&ok_url, None);
+    let fail_worker = rl_sglang_worker(&fail_url, None);
+    let soft_fail_worker = rl_sglang_worker(&soft_fail_url, None);
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    for w in [&ok_worker, &fail_worker, &soft_fail_worker] {
+        context.worker_registry.register(Arc::clone(w)).unwrap();
+    }
+
+    let tree_policy = policy_registry.get_default_policy();
+    let tokens_ok: Vec<u32> = (0..32).collect();
+    let tokens_fail: Vec<u32> = (1000..1032).collect();
+    let tokens_soft: Vec<u32> = (2000..2032).collect();
+    let text_ok = "alpha system prompt for flushed rl worker";
+    let text_fail = "omega system prompt for failed rl worker";
+    let text_soft = "sigma system prompt for soft-failed rl worker";
+
+    for policy in [&tree_policy, &decode_hash_policy] {
+        warm_worker_cache(policy, &ok_worker, &tokens_ok, text_ok);
+        warm_worker_cache(policy, &fail_worker, &tokens_fail, text_fail);
+        warm_worker_cache(policy, &soft_fail_worker, &tokens_soft, text_soft);
+    }
+    for w in [&ok_worker, &fail_worker, &soft_fail_worker] {
+        w.increment_load();
+        w.increment_load();
+    }
+
+    let ok_and_idle = [Arc::clone(&ok_worker), Arc::clone(&idle_peer)];
+    let fail_and_idle = [Arc::clone(&fail_worker), Arc::clone(&idle_peer)];
+    let soft_and_idle = [Arc::clone(&soft_fail_worker), Arc::clone(&idle_peer)];
+
+    assert_eq!(
+        tree_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "pre-flush tree affinity must pick loaded ok_worker"
+    );
+    assert_eq!(
+        decode_hash_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "pre-flush hash placement must pick loaded ok_worker"
+    );
+
+    let rl_state = Arc::clone(context.rl.as_ref().expect("rl state"));
+    let resp = router::<()>(rl_state)
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dsglang")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    ok_srv.abort();
+    fail_srv.abort();
+    soft_fail_srv.abort();
+    assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+
+    assert_eq!(
+        tree_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "flushed ok_worker must lose token tree affinity"
+    );
+    assert_eq!(
+        tree_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                request_text: Some(text_ok),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "flushed ok_worker must lose text tree affinity"
+    );
+    assert_eq!(
+        decode_hash_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "flushed ok_worker must lose hash placement"
+    );
+
+    assert_eq!(
+        tree_policy.select_worker(
+            &fail_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "500 fail_worker must retain token tree affinity"
+    );
+    assert_eq!(
+        decode_hash_policy.select_worker(
+            &fail_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "500 fail_worker must retain hash placement"
+    );
+    assert_eq!(
+        tree_policy.select_worker(
+            &soft_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_soft),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "200 success:false worker must retain token tree affinity"
+    );
+}
+
+#[tokio::test]
+async fn rl_single_worker_flush_cache_clears_only_target_worker() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::policies::{PolicyRegistry, SelectWorkerInfo};
+
+    let (w1_url, w1_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let (w2_url, w2_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+    let w1 = rl_sglang_worker(&w1_url, None);
+    let w2 = rl_sglang_worker(&w2_url, None);
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    let w1_id = context
+        .worker_registry
+        .register(Arc::clone(&w1))
+        .unwrap()
+        .as_str()
+        .to_string();
+    let w2_id = context
+        .worker_registry
+        .register(Arc::clone(&w2))
+        .unwrap()
+        .as_str()
+        .to_string();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_1: Vec<u32> = (0..32).collect();
+    let tokens_2: Vec<u32> = (1000..1032).collect();
+    warm_worker_cache(&policy, &w1, &tokens_1, "prompt one");
+    warm_worker_cache(&policy, &w2, &tokens_2, "prompt two");
+    w1.increment_load();
+    w1.increment_load();
+    w2.increment_load();
+    w2.increment_load();
+
+    let app = router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/workers/{w1_id}/engine/flush_cache"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let w1_and_idle = [Arc::clone(&w1), Arc::clone(&idle_peer)];
+    let w2_and_idle = [Arc::clone(&w2), Arc::clone(&idle_peer)];
+    assert_eq!(
+        policy.select_worker(
+            &w1_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_1),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "single-worker POST flush_cache must clear w1"
+    );
+    assert_eq!(
+        policy.select_worker(
+            &w2_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_2),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "unrelated worker w2 must retain cache after w1 flush"
+    );
+
+    let resp = app
+        .oneshot(
+            Request::get(format!("/workers/{w2_id}/engine/flush_cache"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    w1_srv.abort();
+    w2_srv.abort();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    assert_eq!(
+        policy.select_worker(
+            &w2_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_2),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "single-worker GET flush_cache must clear w2"
+    );
+}
+
+#[tokio::test]
+async fn rl_update_weights_clears_cache_only_when_flush_cache_is_enabled() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::policies::{PolicyRegistry, SelectWorkerInfo};
+
+    let (url, srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+    let worker = rl_sglang_worker(&url, None);
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    let id = context
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .unwrap()
+        .as_str()
+        .to_string();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens: Vec<u32> = (0..32).collect();
+    warm_worker_cache(&policy, &worker, &tokens, "refit prompt");
+    worker.increment_load();
+    worker.increment_load();
+
+    let app = router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+    let pair = [Arc::clone(&worker), Arc::clone(&idle_peer)];
+
+    for (uri, body, label) in [
+        (
+            "/engine/update_weights_from_disk?selector=engine%3Dsglang".to_string(),
+            r#"{"model_path":"/ckpt","flush_cache":false}"#,
+            "disk flush_cache=false",
+        ),
+        (
+            "/engine/update_weights_from_distributed?selector=engine%3Dsglang".to_string(),
+            r#"{"names":["w"],"flush_cache":false}"#,
+            "distributed flush_cache=false",
+        ),
+        (
+            "/engine/pause_generation?selector=engine%3Dsglang".to_string(),
+            r#"{"flush_cache":true}"#,
+            "unrelated route with flush_cache=true",
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{label}");
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(&tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(0),
+            "{label} must not clear cache"
+        );
+    }
+
+    for (idx, (uri, body, label)) in [
+        (
+            "/engine/update_weights_from_disk?selector=engine%3Dsglang".to_string(),
+            r#"{"model_path":"/ckpt","flush_cache":true}"#,
+            "disk flush_cache=true",
+        ),
+        (
+            "/engine/update_weights_from_distributed?selector=engine%3Dsglang".to_string(),
+            r#"{"names":["w"],"flush_cache":true}"#,
+            "distributed flush_cache=true",
+        ),
+        (
+            format!("/workers/{id}/engine/update_weights_from_disk"),
+            r#"{"model_path":"/ckpt","weight_version":"42"}"#,
+            "disk default flush_cache omitted",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = 100 + (idx as u32) * 100;
+        let fresh_tokens: Vec<u32> = (start..start + 32).collect();
+        warm_worker_cache(&policy, &worker, &fresh_tokens, &format!("refit {idx}"));
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(&fresh_tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(0),
+            "{label} pre-flush must stick to loaded worker"
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{label}");
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(&fresh_tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(1),
+            "{label} must clear cache"
+        );
+    }
+    srv.abort();
+}
+
+#[tokio::test]
+async fn rl_flush_cache_clears_all_dp_ranks_sharing_base_url() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::policies::{PolicyRegistry, SelectWorkerInfo};
+
+    let (dp_url, dp_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let (other_url, other_srv) =
+        spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+    let rank0 = rl_sglang_worker(&dp_url, Some((0, 2)));
+    let rank1 = rl_sglang_worker(&dp_url, Some((1, 2)));
+    let other = rl_sglang_worker(&other_url, Some((0, 2)));
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    let rank0_id = context
+        .worker_registry
+        .register(Arc::clone(&rank0))
+        .unwrap()
+        .as_str()
+        .to_string();
+    context
+        .worker_registry
+        .register(Arc::clone(&rank1))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::clone(&other))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_r0: Vec<u32> = (0..32).collect();
+    let tokens_r1: Vec<u32> = (1000..1032).collect();
+    let tokens_other: Vec<u32> = (2000..2032).collect();
+    warm_worker_cache(&policy, &rank0, &tokens_r0, "dp rank 0 prompt");
+    warm_worker_cache(&policy, &rank1, &tokens_r1, "dp rank 1 prompt");
+    warm_worker_cache(&policy, &other, &tokens_other, "other dp engine prompt");
+    for w in [&rank0, &rank1, &other] {
+        w.increment_load();
+        w.increment_load();
+    }
+
+    let app = router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+    let resp = app
+        .oneshot(
+            Request::post(format!("/workers/{rank0_id}/engine/flush_cache"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    dp_srv.abort();
+    other_srv.abort();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for (label, target, tokens) in [("rank0", &rank0, &tokens_r0), ("rank1", &rank1, &tokens_r1)] {
+        let pair = [Arc::clone(target), Arc::clone(&idle_peer)];
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(1),
+            "{label} must be cleared when its DP engine flushes"
+        );
+    }
+    let other_pair = [Arc::clone(&other), Arc::clone(&idle_peer)];
+    assert_eq!(
+        policy.select_worker(
+            &other_pair,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_other),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "other DP engine must retain cache"
+    );
+}

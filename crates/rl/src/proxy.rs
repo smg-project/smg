@@ -13,6 +13,7 @@ use axum::{
     Json,
 };
 use openai_protocol::{rl::RlCallOutcome, worker::ConnectionMode};
+use serde::Deserialize;
 use serde_json::Value;
 use tracing::info;
 
@@ -24,7 +25,7 @@ use crate::{
     path::{passthrough_query, validate_engine_path},
     selector::Selector,
     state::RlState,
-    view::RlWorkerInfo,
+    view::{RlWorkerInfo, RlWorkerView},
 };
 
 /// Largest response body kept in the envelope (bytes).
@@ -112,6 +113,74 @@ pub(crate) fn parse_body(
     )
 }
 
+#[derive(Deserialize)]
+struct FlushCacheField {
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    flush_cache: Option<Value>,
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// Engine `update_weights_*` refit routes flush KV caches by default unless `"flush_cache": false`.
+fn request_flushes_cache(req: &ProxyRequest) -> bool {
+    let path = req.path.trim_start_matches('/');
+    if path == "flush_cache" {
+        return matches!(req.method, Method::GET | Method::POST);
+    }
+    if req.method != Method::POST || !path.starts_with("update_weights_") || path.contains('/') {
+        return false;
+    }
+    let Ok(FlushCacheField { flush_cache }) = serde_json::from_slice::<FlushCacheField>(&req.body)
+    else {
+        return false;
+    };
+    match flush_cache {
+        Some(Value::Bool(v)) => v,
+        None => true,
+        Some(_) => false,
+    }
+}
+
+fn flush_succeeded(outcome: &RlCallOutcome) -> bool {
+    outcome.is_success() && outcome.body.get("success") != Some(&Value::Bool(false))
+}
+
+fn flushed_worker_urls(view: &dyn RlWorkerView, worker: &RlWorkerInfo) -> Vec<String> {
+    if !worker.is_dp_aware {
+        return vec![worker.url.clone()];
+    }
+    let mut urls: Vec<String> = view
+        .list()
+        .into_iter()
+        .filter(|other| other.is_dp_aware && other.base_url == worker.base_url)
+        .map(|other| other.url)
+        .collect();
+    if !urls.iter().any(|u| u == &worker.url) {
+        urls.push(worker.url.clone());
+    }
+    urls.sort();
+    urls.dedup();
+    urls
+}
+
+async fn maybe_clear_cache(
+    state: &RlState,
+    worker: &RlWorkerInfo,
+    req: &ProxyRequest,
+    outcome: &RlCallOutcome,
+) {
+    if state.cache_clear.is_none() || !flush_succeeded(outcome) || !request_flushes_cache(req) {
+        return;
+    }
+    let urls = flushed_worker_urls(state.view.as_ref(), worker);
+    state.clear_cache_for_workers(urls).await;
+}
+
 fn no_control_endpoint(worker: &RlWorkerInfo, message: &str) -> RlError {
     RlError::NoControlEndpoint {
         worker_id: worker.id.clone(),
@@ -179,7 +248,9 @@ pub(crate) async fn call_worker_matching(
     let worker = &live;
     let Some(control_url) = worker.control_url.as_deref() else {
         if let Some(calls) = &worker.control_calls {
-            return call_over_engine_connection(state, worker, calls.as_ref(), req).await;
+            let outcome = call_over_engine_connection(state, worker, calls.as_ref(), req).await?;
+            maybe_clear_cache(state, worker, req, &outcome).await;
+            return Ok(outcome);
         }
         return Err(no_control_endpoint(
             worker,
@@ -298,6 +369,7 @@ pub(crate) async fn call_worker_matching(
         method = %req.method, path = %req.path, status,
         latency_ms = outcome.latency_ms, "rl.proxy"
     );
+    maybe_clear_cache(state, worker, req, &outcome).await;
     Ok(outcome)
 }
 
