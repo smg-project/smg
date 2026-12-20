@@ -114,33 +114,71 @@ async fn rank_for_engine_distinguishes_multiple_opaque_peers_and_indexed_ranks()
     let dir = tempfile::tempdir().unwrap();
     let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
     let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-    let ready = |rank: u32| EngineCoreReadyResponse {
-        data_parallel_size: 2,
+    let ready = |rank: u32, kv: u64| EngineCoreReadyResponse {
+        data_parallel_size: 3,
         data_parallel_rank: rank,
+        kv_cache_size_tokens: Some(kv),
         ..default_ready_response()
     };
+    let indexed_3 = EngineId::from_engine_index(3);
     let opaque_a = EngineId::from(b"opaque-a");
     let opaque_b = EngineId::from(b"opaque-b");
-    let (client, a, b) = tokio::join!(
+    let (client, idx3, a, b) = tokio::join!(
         ZmqEngineClient::connect(
             &hs,
             &inp,
             &out,
-            2,
+            3,
             "test-model".into(),
             EosTokenIds::default(),
             RuntimeType::Vllm,
             Duration::from_secs(10),
         ),
-        connect_to_frontend(&hs, opaque_a.clone(), ready(1)),
-        connect_to_frontend(&hs, opaque_b.clone(), ready(0)),
+        connect_to_frontend(&hs, indexed_3.clone(), ready(0, 16_000)),
+        connect_to_frontend(&hs, opaque_a.clone(), ready(1, 32_000)),
+        connect_to_frontend(&hs, opaque_b.clone(), ready(0, 64_000)),
     );
+    let _idx3 = idx3.expect("indexed 3");
     let _a = a.expect("opaque a");
     let _b = b.expect("opaque b");
     let link = EngineLink::default();
     let _ = link.client.set(client.expect("connect"));
     assert_eq!(link.rank_for_engine(&opaque_a), 1);
     assert_eq!(link.rank_for_engine(&opaque_b), 0);
-    assert_eq!(link.rank_for_engine(&EngineId::from_engine_index(3)), 3);
+    assert_eq!(link.rank_for_engine(&indexed_3), 3);
     assert_eq!(link.rank_for_engine(&EngineId::from(b"unknown")), 0);
+
+    let connected = link.client.get().expect("connected");
+    let capacity = |rank| {
+        connected
+            .ready_response_for_rank(rank)
+            .and_then(|r| r.kv_cache_size_tokens)
+    };
+    assert_eq!(
+        (capacity(0), capacity(1), capacity(2), capacity(3)),
+        (Some(64_000), Some(32_000), None, Some(16_000))
+    );
+
+    // Duplicate opaque ranks with conflicting capacities must resolve to None, not the first peer.
+    let dup_dir = tempfile::tempdir().unwrap();
+    let dup_ep = |name: &str| format!("ipc://{}", dup_dir.path().join(name).display());
+    let (dup_hs, dup_in, dup_out) = (dup_ep("hs.sock"), dup_ep("in.sock"), dup_ep("out.sock"));
+    let (dup_client, da, db) = tokio::join!(
+        ZmqEngineClient::connect(
+            &dup_hs,
+            &dup_in,
+            &dup_out,
+            2,
+            "test-model".into(),
+            EosTokenIds::default(),
+            RuntimeType::Vllm,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(&dup_hs, EngineId::from(b"dup-a"), ready(0, 32_000)),
+        connect_to_frontend(&dup_hs, EngineId::from(b"dup-b"), ready(0, 64_000)),
+    );
+    let _da = da.expect("dup a");
+    let _db = db.expect("dup b");
+    let dup_client = dup_client.expect("dup connect");
+    assert!(dup_client.ready_response_for_rank(0).is_none());
 }

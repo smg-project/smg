@@ -51,7 +51,11 @@ pub(crate) fn rank_windows(
             .ok()
             .filter(|&n| n > 0)
             .unwrap_or(ready.max_num_seqs);
-        windows.insert(i32::try_from(rank).unwrap_or(i32::MAX), share(total));
+        let key = i32::try_from(rank).unwrap_or(i32::MAX);
+        windows
+            .entry(key)
+            .and_modify(|window| *window = 0)
+            .or_insert_with(|| share(total));
     }
     windows
 }

@@ -314,4 +314,24 @@ fn rank_windows_keys_configured_and_handshake_limits_by_managed_rank_id() {
     assert_eq!(rank_windows(&lone, 64, 1).get(&1), Some(&64));
     assert_eq!(rank_windows(&lone, 0, 1).get(&1), Some(&48));
     assert_eq!(rank_windows(&lone, 64, 1).get(&0), None);
+
+    let duplicate = [
+        ConnectedEngine {
+            engine_id: EngineId::from(b"dup-a"),
+            ready_response: EngineCoreReadyResponse {
+                data_parallel_rank: 0,
+                max_num_seqs: 32,
+                ..default_ready_response()
+            },
+        },
+        ConnectedEngine {
+            engine_id: EngineId::from(b"dup-b"),
+            ready_response: EngineCoreReadyResponse {
+                data_parallel_rank: 0,
+                max_num_seqs: 64,
+                ..default_ready_response()
+            },
+        },
+    ];
+    assert_eq!(rank_windows(&duplicate, 0, 1).get(&0), Some(&0));
 }
