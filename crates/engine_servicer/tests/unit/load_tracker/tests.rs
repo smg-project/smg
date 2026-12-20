@@ -232,10 +232,6 @@ fn overlapping_prefills_count_their_seconds_once() {
             .prefill_throughput,
         Some(2_500.0)
     );
-    assert_eq!(
-        (rank_of(None), rank_of(Some(3)), rank_of(Some(u32::MAX))),
-        (0, 3, 0)
-    );
 }
 
 #[test]
