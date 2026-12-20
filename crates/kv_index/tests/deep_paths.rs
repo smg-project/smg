@@ -257,7 +257,7 @@ fn merge_tree_and_merge_snapshot_hold_on_a_deep_text_path() {
         "merge_tree_and_merge_snapshot_hold_on_a_deep_text_path",
         || {
             // Case 1 (exact match), Case 2 (local prefix of remote), Case 3 (remote prefix of local),
-            // disjoint graft (clone_subtree_as + accumulate_tenant_counts), and merge_snapshot.
+            // disjoint graft (clone_subtree_as), and merge_snapshot.
             let local_exact = text_path();
             let remote_exact = text_path();
 

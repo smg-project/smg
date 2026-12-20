@@ -10,7 +10,7 @@ use std::{
 
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::RwLock;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::{
     common::{ensure_tenant_row, intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
@@ -1856,15 +1856,12 @@ impl Tree {
     /// there, the node's chars and its weight, zero where it held none.
     ///
     /// The ownership leaves and the length is read under one `text` read
-    /// guard, as a replay credits it: an insert's split truncates the node
-    /// and clones its tenant map in one `text` write section, so it hands the
-    /// tenant's prefix to the new node with its count, or it runs behind both
-    /// steps. Read apart, a split between the two left the count off by the
-    /// prefix: high where the length was read behind the removal, short
-    /// where it was read ahead. A merge's split ([`Self::merge_tree`]) clones
-    /// the map ahead of its write section: a removal between the two is
-    /// debited whole, and the new node keeps the tenant with its chars
-    /// uncounted.
+    /// guard, as a replay credits it: a split truncates the node and clones
+    /// its tenant map in one `text` write section, so it hands the tenant's
+    /// prefix to the new node with its count, or it runs behind both steps.
+    /// Read apart, a split between the two left the count off by the prefix:
+    /// high where the length was read behind the removal, short where it was
+    /// read ahead.
     fn remove_tenant_from_node(&self, node: &NodeRef, tenant_id: &TenantId) -> usize {
         let text = node.text.read();
         if node.tenant_last_access_time.remove(tenant_id).is_none() {
@@ -2168,9 +2165,7 @@ fn path_from_root_status(
             (first_char, parent)
         };
         // Lock order matches `insert_from`: `parent.children` read guard then
-        // `current.text.read()` -> `current.parent.read()`. Re-checking
-        // `node_parent_is` also guards against an in-flight `merge_nodes`
-        // Case 3 split that reparented `current` before updating `parent.children`.
+        // `current.text.read()` -> `current.parent.read()`.
         let edge = parent
             .children
             .get(&first_char)
@@ -2540,6 +2535,7 @@ struct RemoteChild {
     node: NodeRef,
     text: NodeText,
     tenants: Vec<(TenantId, u64)>,
+    last_tenant: Option<TenantId>,
 }
 
 fn snapshot_tenants(node: &NodeRef) -> Vec<(TenantId, u64)> {
@@ -2686,16 +2682,45 @@ impl Tree {
     }
 
     fn collect_tenant_epochs(map: &TenantMap<u64>) -> Vec<(TenantId, u64)> {
-        map.iter()
+        let mut tenants: Vec<(TenantId, u64)> = map
+            .iter()
             .map(|entry| (Arc::clone(entry.key()), *entry.value()))
-            .collect()
+            .collect();
+        tenants.sort_by(|a, b| a.0.cmp(&b.0));
+        tenants
     }
 
-    fn collect_remote_children(remote: &NodeRef) -> Vec<RemoteChild> {
-        // Snapshot text and tenants under `remote.children`'s shard guard so
-        // concurrent splits cannot truncate the edge mid-read and no remote lock
-        // is held while locking `local`. Lock order: children -> text -> tenants.
-        remote
+    fn filter_descendant_tenants(
+        parent: &NodeRef,
+        parent_tenants: &[(TenantId, u64)],
+        child_tenants: &mut Vec<(TenantId, u64)>,
+    ) -> bool {
+        if child_tenants.is_empty() {
+            return true;
+        }
+        // Drop tenants attached to `parent` after `parent_tenants` was snapshotted,
+        // while keeping static non-prefix-closed snapshots where `parent` lacks them.
+        child_tenants.retain(|(tid, _)| {
+            parent_tenants.binary_search_by(|(p, _)| p.cmp(tid)).is_ok()
+                || !parent.tenant_last_access_time.contains_key(tid.as_ref())
+        });
+        !child_tenants.is_empty()
+    }
+
+    fn keep_cached_tenant(
+        last_tenant: Option<TenantId>,
+        tenants: &[(TenantId, u64)],
+    ) -> Option<TenantId> {
+        last_tenant.filter(|t| tenants.binary_search_by(|(p, _)| p.cmp(t)).is_ok())
+    }
+
+    fn collect_remote_children(
+        remote: &NodeRef,
+        parent_tenants: &[(TenantId, u64)],
+    ) -> Vec<RemoteChild> {
+        // Snapshot text, tenants, and `last_tenant` under `remote.children`'s shard guard so
+        // concurrent splits cannot truncate the edge mid-read and no remote lock spans `local`.
+        let mut children: Vec<RemoteChild> = remote
             .children
             .iter()
             .map(|entry| {
@@ -2704,15 +2729,25 @@ impl Tree {
                 let text_guard = node.text.read();
                 let text = text_guard.clone_text();
                 let tenants = Self::collect_tenant_epochs(&node.tenant_last_access_time);
+                let last_tenant = node.last_tenant.read().clone();
                 drop(text_guard);
                 RemoteChild {
                     key,
                     node,
                     text,
                     tenants,
+                    last_tenant,
                 }
             })
-            .collect()
+            .collect();
+        children.retain_mut(|child| {
+            if !Self::filter_descendant_tenants(remote, parent_tenants, &mut child.tenants) {
+                return false;
+            }
+            child.last_tenant = Self::keep_cached_tenant(child.last_tenant.take(), &child.tenants);
+            true
+        });
+        children
     }
 
     fn merge_nodes(&self, local_root: &NodeRef, remote_root: &NodeRef) {
@@ -2726,7 +2761,7 @@ impl Tree {
             local_root.text.read().char_count()
         });
 
-        let root_children = Self::collect_remote_children(remote_root);
+        let root_children = Self::collect_remote_children(remote_root, &root_tenants);
         if root_children.is_empty() {
             return;
         }
@@ -2742,6 +2777,7 @@ impl Tree {
                 node: remote_child,
                 text: remote_text,
                 tenants: remote_tenants,
+                last_tenant: remote_last_tenant,
             }) = frame.remote_children.next()
             else {
                 stack.pop();
@@ -2749,12 +2785,14 @@ impl Tree {
             };
             let local = Arc::clone(&frame.local);
 
-            let mut cloned_graft: Option<NodeRef> = None;
+            let mut cloned_graft: Option<(NodeRef, FxHashMap<TenantId, usize>)> = None;
             loop {
                 match local.children.entry(rc) {
                     Entry::Vacant(entry) => {
-                        if let Some(cloned) = cloned_graft.take() {
-                            self.accumulate_tenant_counts(&cloned);
+                        if let Some((cloned, deltas)) = cloned_graft.take() {
+                            for (tenant_id, chars) in deltas {
+                                self.add_tenant_chars(&tenant_id, chars);
+                            }
                             entry.insert(cloned);
                             break;
                         }
@@ -2764,6 +2802,7 @@ impl Tree {
                             &remote_child,
                             remote_text.clone_text(),
                             &remote_tenants,
+                            remote_last_tenant.as_ref(),
                             Some(&local),
                         ));
                     }
@@ -2782,7 +2821,8 @@ impl Tree {
                             drop(local_text);
                             drop(entry);
 
-                            let children = Self::collect_remote_children(&remote_child);
+                            let children =
+                                Self::collect_remote_children(&remote_child, &remote_tenants);
                             if !children.is_empty() {
                                 stack.push(MergeFrame {
                                     local: local_child,
@@ -2807,6 +2847,7 @@ impl Tree {
                                         node: remote_child,
                                         text: NodeText::new(remote_remainder.to_string()),
                                         tenants: remote_tenants,
+                                        last_tenant: remote_last_tenant,
                                     }]
                                     .into_iter(),
                                 });
@@ -2866,11 +2907,13 @@ impl Tree {
                                         node: remote_child,
                                         text: NodeText::new(remote_remainder.to_string()),
                                         tenants: remote_tenants,
+                                        last_tenant: remote_last_tenant,
                                     }]
                                     .into_iter(),
                                 });
                             } else {
-                                let children = Self::collect_remote_children(&remote_child);
+                                let children =
+                                    Self::collect_remote_children(&remote_child, &remote_tenants);
                                 if !children.is_empty() {
                                     stack.push(MergeFrame {
                                         local: split_node,
@@ -2919,27 +2962,10 @@ impl Tree {
         }
     }
 
-    /// Walk a subtree and accumulate tenant char counts into the
-    /// tree-level `tenant_char_count` map.  Called after grafting a
-    /// remote subtree into the local tree so that size tracking and
-    /// eviction remain correct.
-    fn accumulate_tenant_counts(&self, node: &NodeRef) {
-        let mut stack = vec![Arc::clone(node)];
-        while let Some(curr) = stack.pop() {
-            let edge_chars = curr.text.read().char_count();
-            for entry in &curr.tenant_last_access_time {
-                self.add_tenant_chars(entry.key(), edge_chars + NODE_WEIGHT);
-            }
-            for child_entry in &curr.children {
-                stack.push(Arc::clone(child_entry.value()));
-            }
-        }
-    }
-
     /// Walk a subtree that a restore replaced and take its tenant char
-    /// counts back out of the tree-level `tenant_char_count` map: the
-    /// reverse of `accumulate_tenant_counts`. A count left at zero leaves
-    /// where the root does not list the tenant, as it does behind a removal.
+    /// counts back out of the tree-level `tenant_char_count` map. A count
+    /// left at zero leaves where the root does not list the tenant, as it
+    /// does behind a removal.
     fn release_tenant_counts(&self, node: &NodeRef) {
         let mut stack = vec![Arc::clone(node)];
         while let Some(curr) = stack.pop() {
@@ -2961,21 +2987,22 @@ impl Tree {
         }
     }
 
-    /// Deep-clone a subtree whose root uses `text` and `root_tenants`.
+    /// Deep-clone a subtree off-lock and aggregate per-tenant size deltas.
     fn clone_subtree_as(
         node: &NodeRef,
         text: NodeText,
         root_tenants: &[(TenantId, u64)],
+        root_last_tenant: Option<&TenantId>,
         parent: Option<&NodeRef>,
-    ) -> NodeRef {
+    ) -> (NodeRef, FxHashMap<TenantId, usize>) {
+        let root_chars = text.char_count();
         let root_map = new_tenant_map();
+        let mut deltas: FxHashMap<TenantId, usize> = FxHashMap::default();
         for (tenant_id, epoch) in root_tenants {
             root_map.insert(Arc::clone(tenant_id), *epoch);
+            *deltas.entry(Arc::clone(tenant_id)).or_insert(0) += root_chars + NODE_WEIGHT;
         }
-        let root_last_tenant = root_tenants
-            .iter()
-            .max_by_key(|(_, epoch)| *epoch)
-            .map(|(tenant_id, _)| Arc::clone(tenant_id));
+        let root_last_tenant = Self::keep_cached_tenant(root_last_tenant.cloned(), root_tenants);
 
         let root_clone = Arc::new(Node {
             children: new_children_map(),
@@ -2986,27 +3013,33 @@ impl Tree {
             path_hash: AtomicU64::new(0),
         });
 
-        let mut stack: Vec<(NodeRef, NodeRef)> = vec![(Arc::clone(node), Arc::clone(&root_clone))];
-        while let Some((src, dst)) = stack.pop() {
-            for entry in &src.children {
-                let key = *entry.key();
-                let src_child = Arc::clone(entry.value());
-                let text_guard = src_child.text.read();
+        let mut stack = vec![(
+            Arc::clone(node),
+            Arc::clone(&root_clone),
+            root_tenants.to_vec(),
+        )];
+        while let Some((src, dst, parent_tenants)) = stack.pop() {
+            for child in Self::collect_remote_children(&src, &parent_tenants) {
+                let child_chars = child.text.char_count();
+                let tenant_map = new_tenant_map();
+                for (tenant_id, epoch) in &child.tenants {
+                    tenant_map.insert(Arc::clone(tenant_id), *epoch);
+                    *deltas.entry(Arc::clone(tenant_id)).or_insert(0) += child_chars + NODE_WEIGHT;
+                }
                 let dst_child = Arc::new(Node {
                     children: new_children_map(),
-                    text: RwLock::new(text_guard.clone_text()),
-                    tenant_last_access_time: src_child.tenant_last_access_time.clone(),
+                    text: RwLock::new(child.text),
+                    tenant_last_access_time: tenant_map,
                     parent: RwLock::new(Some(Arc::downgrade(&dst))),
-                    last_tenant: RwLock::new(src_child.last_tenant.read().clone()),
+                    last_tenant: RwLock::new(child.last_tenant),
                     path_hash: AtomicU64::new(0),
                 });
-                drop(text_guard);
-                dst.children.insert(key, Arc::clone(&dst_child));
-                stack.push((src_child, dst_child));
+                dst.children.insert(child.key, Arc::clone(&dst_child));
+                stack.push((child.node, dst_child, child.tenants));
             }
         }
 
-        root_clone
+        (root_clone, deltas)
     }
 }
 

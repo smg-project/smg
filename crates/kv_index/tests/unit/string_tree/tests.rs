@@ -1,5 +1,5 @@
 use std::{
-    sync::{atomic::AtomicBool, Barrier},
+    sync::{atomic::AtomicBool, mpsc, Barrier},
     thread,
     time::{Duration, Instant},
 };
@@ -3505,11 +3505,57 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
     );
 }
 
+fn assert_reciprocal_merge_result(a: &Tree, b: &Tree) {
+    assert_eq!(a.match_prefix_with_counts("ab").matched_char_count, 2);
+    assert_eq!(b.match_prefix_with_counts("ab").matched_char_count, 2);
+    let a_counts = a.get_tenant_char_count();
+    let b_counts = b.get_tenant_char_count();
+    assert_eq!(a_counts, a.get_used_size_per_tenant());
+    assert_eq!(b_counts, b.get_used_size_per_tenant());
+    for i in 0..8 {
+        assert_eq!(
+            a_counts.get(&format!("ta-{i}")),
+            Some(&(3 + 3 * NODE_WEIGHT))
+        );
+        assert_eq!(
+            a_counts.get(&format!("tb-{i}")),
+            Some(&(2 + 2 * NODE_WEIGHT))
+        );
+        assert_eq!(
+            b_counts.get(&format!("ta-{i}")),
+            Some(&(3 + 3 * NODE_WEIGHT))
+        );
+        assert_eq!(
+            b_counts.get(&format!("tb-{i}")),
+            Some(&(2 + 2 * NODE_WEIGHT))
+        );
+    }
+    for (name, tree, counts) in [("a", a, &a_counts), ("b", b, &b_counts)] {
+        let mut snap = tree.snapshot();
+        assert!(
+            snap.nodes.iter().skip(1).all(|n| !n.edge.is_empty()),
+            "tree `{name}` has an empty non-root edge: {:?}",
+            snap.nodes
+        );
+        let restored = Tree::from_snapshot(&snap);
+        let mut round_tripped = restored.snapshot();
+        for node in &mut snap.nodes {
+            node.tenants.sort();
+        }
+        for node in &mut round_tripped.nodes {
+            node.tenants.sort();
+        }
+        assert_eq!(round_tripped, snap);
+        assert_eq!(restored.get_tenant_char_count(), *counts);
+        assert_eq!(restored.total_char_size(), tree.total_char_size());
+    }
+}
+
 #[test]
 fn merge_tree_reciprocal_concurrent_merges_do_not_deadlock() {
-    for _ in 0..64 {
-        let a = Tree::new();
-        let b = Tree::new();
+    let build_pair = || {
+        let a = Arc::new(Tree::new());
+        let b = Arc::new(Tree::new());
         for i in 0..8 {
             let ta = format!("ta-{i}");
             let tb = format!("tb-{i}");
@@ -3517,62 +3563,105 @@ fn merge_tree_reciprocal_concurrent_merges_do_not_deadlock() {
             a.insert_text("ax", &ta);
             b.insert_text("ab", &tb);
         }
+        (a, b)
+    };
 
-        let start = Barrier::new(2);
-        thread::scope(|scope| {
-            scope.spawn(|| {
+    // Deterministic checkpoint: park `a.merge_tree(&b)` on its pending Case 2
+    // remainder while `b.merge_tree(&a)` completes the Case 3 reverse split.
+    {
+        let (a, b) = build_pair();
+        let a_a = Arc::clone(a.root.children.get(&'a').unwrap().value());
+        let a_b = Arc::clone(a_a.children.get(&'b').unwrap().value());
+        let b_ab = Arc::clone(b.root.children.get(&'a').unwrap().value());
+
+        let (tx, rx) = mpsc::channel();
+        let hold_a_b = a_b.text.write();
+
+        let h1 = {
+            let (a, b, tx) = (Arc::clone(&a), Arc::clone(&b), tx.clone());
+            thread::spawn(move || {
+                a.merge_tree(&b);
+                let _ = tx.send("a->b");
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(a_a.tenant_last_access_time.contains_key("tb-0")
+            && a_a.children.try_get(&'b').is_locked())
+        {
+            if Instant::now() >= deadline {
+                drop(hold_a_b);
+                panic!("a.merge_tree(&b) never parked on Case 2 remainder");
+            }
+            thread::yield_now();
+        }
+
+        let h2 = {
+            let (a, b) = (Arc::clone(&a), Arc::clone(&b));
+            thread::spawn(move || {
+                b.merge_tree(&a);
+                let _ = tx.send("b->a");
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while b_ab.text.read().as_str() != "b"
+            || b.root
+                .children
+                .get(&'a')
+                .is_none_or(|e| e.value().text.read().as_str() != "a")
+        {
+            if Instant::now() >= deadline {
+                drop(hold_a_b);
+                panic!("b.merge_tree(&a) never completed Case 3 reverse split");
+            }
+            thread::yield_now();
+        }
+
+        drop(hold_a_b);
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("reciprocal merge timed out (possible deadlock)");
+        }
+        h1.join().expect("a.merge_tree(&b) panicked");
+        h2.join().expect("b.merge_tree(&a) panicked");
+        assert_reciprocal_merge_result(&a, &b);
+    }
+
+    // Free-running reciprocal stress with bounded deadline outside `thread::scope`.
+    for _ in 0..64 {
+        let (a, b) = build_pair();
+        let start = Arc::new(Barrier::new(2));
+        let (tx, rx) = mpsc::channel();
+        let h1 = {
+            let (a, b, start, tx) = (
+                Arc::clone(&a),
+                Arc::clone(&b),
+                Arc::clone(&start),
+                tx.clone(),
+            );
+            thread::spawn(move || {
                 start.wait();
                 a.merge_tree(&b);
-            });
-            scope.spawn(|| {
+                let _ = tx.send("a->b");
+            })
+        };
+        let h2 = {
+            let (a, b, start) = (Arc::clone(&a), Arc::clone(&b), Arc::clone(&start));
+            thread::spawn(move || {
                 start.wait();
                 b.merge_tree(&a);
-            });
-        });
+                let _ = tx.send("b->a");
+            })
+        };
 
-        assert_eq!(a.match_prefix_with_counts("ab").matched_char_count, 2);
-        assert_eq!(b.match_prefix_with_counts("ab").matched_char_count, 2);
-        let a_counts = a.get_tenant_char_count();
-        let b_counts = b.get_tenant_char_count();
-        assert_eq!(a_counts, a.get_used_size_per_tenant());
-        assert_eq!(b_counts, b.get_used_size_per_tenant());
-        for i in 0..8 {
-            assert_eq!(
-                a_counts.get(&format!("ta-{i}")),
-                Some(&(3 + 3 * NODE_WEIGHT))
-            );
-            assert_eq!(
-                a_counts.get(&format!("tb-{i}")),
-                Some(&(2 + 2 * NODE_WEIGHT))
-            );
-            assert_eq!(
-                b_counts.get(&format!("ta-{i}")),
-                Some(&(3 + 3 * NODE_WEIGHT))
-            );
-            assert_eq!(
-                b_counts.get(&format!("tb-{i}")),
-                Some(&(2 + 2 * NODE_WEIGHT))
-            );
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("reciprocal merge timed out (possible deadlock)");
         }
-        for (name, tree, counts) in [("a", &a, &a_counts), ("b", &b, &b_counts)] {
-            let mut snap = tree.snapshot();
-            assert!(
-                snap.nodes.iter().skip(1).all(|n| !n.edge.is_empty()),
-                "tree `{name}` has an empty non-root edge: {:?}",
-                snap.nodes
-            );
-            let restored = Tree::from_snapshot(&snap);
-            let mut round_tripped = restored.snapshot();
-            for node in &mut snap.nodes {
-                node.tenants.sort();
-            }
-            for node in &mut round_tripped.nodes {
-                node.tenants.sort();
-            }
-            assert_eq!(round_tripped, snap);
-            assert_eq!(restored.get_tenant_char_count(), *counts);
-            assert_eq!(restored.total_char_size(), tree.total_char_size());
-        }
+        h1.join().expect("a.merge_tree(&b) panicked");
+        h2.join().expect("b.merge_tree(&a) panicked");
+        assert_reciprocal_merge_result(&a, &b);
     }
 }
 
@@ -3680,5 +3769,263 @@ fn merge_tree_case2_remainder_uses_consistent_tenant_snapshot() {
             local.get_tenant_char_count(),
             local.get_used_size_per_tenant()
         );
+    }
+}
+
+#[test]
+fn merge_tree_does_not_orphan_concurrently_inserted_descendant_tenants() {
+    // Case 1: local has `a:L, x:T`, remote has `a:R`, concurrent `remote.insert_text("ab", "T")`
+    // after `a` was snapshotted must not leave `T` orphaned on child `b` without `a`.
+    {
+        let local = Arc::new(Tree::new());
+        local.insert_text("a", "L");
+        local.insert_text("x", "T");
+
+        let remote = Arc::new(Tree::new());
+        remote.insert_text("a", "R");
+
+        let local_a = Arc::clone(local.root.children.get(&'a').unwrap().value());
+        let (tx, rx) = mpsc::channel();
+        let held = local_a.text.write();
+        let handle = {
+            let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
+            thread::spawn(move || {
+                local.merge_tree(&remote);
+                let _ = tx.send(());
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !local.root.children.try_get(&'a').is_locked() {
+            if Instant::now() >= deadline {
+                drop(held);
+                panic!("merge never reached Case 1 lock on `a`");
+            }
+            thread::yield_now();
+        }
+
+        remote.insert_text("ab", "T");
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("Case 1 merge timed out");
+        handle.join().expect("Case 1 merge panicked");
+
+        assert!(local_a.tenant_last_access_time.contains_key("R"));
+        assert!(!local_a.tenant_last_access_time.contains_key("T"));
+        assert!(
+            local_a.children.get(&'b').is_none(),
+            "child `b` for unsnapped tenant T must not be orphaned under `a`"
+        );
+        assert_eq!(local.prefix_match_tenant("ab", "T"), "");
+        assert_eq!(local.prefix_match_tenant("x", "T"), "x");
+        assert_eq!(local.tenant_char_size(&Arc::from("T")), 1 + NODE_WEIGHT);
+        assert_eq!(
+            local.get_tenant_char_count(),
+            local.get_used_size_per_tenant()
+        );
+    }
+
+    // Case 1 with existing child `b:R` + concurrent `remote.insert_text("abc", "T")`:
+    // `b` keeps `R` without `T`, and `c` (only `T`) is skipped inside `clone_subtree_as`.
+    {
+        let local = Arc::new(Tree::new());
+        local.insert_text("a", "L");
+        local.insert_text("x", "T");
+
+        let remote = Arc::new(Tree::new());
+        remote.insert_text("a", "R");
+        remote.insert_text("ab", "R");
+
+        let local_a = Arc::clone(local.root.children.get(&'a').unwrap().value());
+        let (tx, rx) = mpsc::channel();
+        let held = local_a.text.write();
+        let handle = {
+            let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
+            thread::spawn(move || {
+                local.merge_tree(&remote);
+                let _ = tx.send(());
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !local.root.children.try_get(&'a').is_locked() {
+            if Instant::now() >= deadline {
+                drop(held);
+                panic!("merge never reached Case 1 lock on `a`");
+            }
+            thread::yield_now();
+        }
+
+        remote.insert_text("abc", "T");
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("Case 1 existing-child merge timed out");
+        handle.join().expect("Case 1 existing-child merge panicked");
+
+        assert!(!local_a.tenant_last_access_time.contains_key("T"));
+        let local_b = Arc::clone(local_a.children.get(&'b').unwrap().value());
+        assert!(local_b.tenant_last_access_time.contains_key("R"));
+        assert!(!local_b.tenant_last_access_time.contains_key("T"));
+        assert!(local_b.children.get(&'c').is_none());
+        assert_eq!(local.prefix_match_tenant("ab", "R"), "ab");
+        assert_eq!(local.prefix_match_tenant("abc", "T"), "");
+        assert_eq!(local.tenant_char_size(&Arc::from("T")), 1 + NODE_WEIGHT);
+        assert_eq!(
+            local.get_tenant_char_count(),
+            local.get_used_size_per_tenant()
+        );
+    }
+
+    // Case 2 child: concurrent `remote.insert_text("abcd", "t2")` after prefix `a` merges
+    // must not graft child `d` with unsnapped `t2` under cloned remainder `c`.
+    {
+        let local = Arc::new(Tree::new());
+        local.insert_text("ab", "t0");
+        local.insert_text("ax", "t0");
+        local.insert_text("aby", "t0");
+
+        let remote = Arc::new(Tree::new());
+        remote.insert_text("abc", "t1");
+
+        let local_a = Arc::clone(local.root.children.get(&'a').unwrap().value());
+        let local_b = Arc::clone(local_a.children.get(&'b').unwrap().value());
+        let (tx, rx) = mpsc::channel();
+        let held = local_b.text.write();
+        let handle = {
+            let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
+            thread::spawn(move || {
+                local.merge_tree(&remote);
+                let _ = tx.send(());
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !local_a.tenant_last_access_time.contains_key("t1") {
+            if Instant::now() >= deadline {
+                drop(held);
+                panic!("merge never reached Case 2 prefix node `a`");
+            }
+            thread::yield_now();
+        }
+
+        remote.insert_text("abcd", "t2");
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("Case 2 child merge timed out");
+        handle.join().expect("Case 2 child merge panicked");
+
+        let local_c = Arc::clone(local_b.children.get(&'c').unwrap().value());
+        assert!(local_c.tenant_last_access_time.contains_key("t1"));
+        assert!(!local_c.tenant_last_access_time.contains_key("t2"));
+        assert!(
+            local_c.children.get(&'d').is_none(),
+            "child `d` for unsnapped tenant t2 must not be orphaned under `c`"
+        );
+        assert_eq!(local.prefix_match_tenant("abcd", "t2"), "");
+        assert_eq!(local.tenant_char_size(&Arc::from("t2")), 0);
+        assert_eq!(
+            local.get_tenant_char_count(),
+            local.get_used_size_per_tenant()
+        );
+    }
+
+    // Static non-prefix-closed snapshot (parent lacks `t1`) must still preserve `b:t1`.
+    {
+        let snap = TreeSnapshot {
+            nodes: vec![
+                SnapshotNode {
+                    edge: String::new(),
+                    tenants: Vec::new(),
+                    child_count: 1,
+                },
+                SnapshotNode {
+                    edge: "a".to_string(),
+                    tenants: Vec::new(),
+                    child_count: 1,
+                },
+                SnapshotNode {
+                    edge: "b".to_string(),
+                    tenants: vec![("t1".to_string(), 5)],
+                    child_count: 0,
+                },
+            ],
+        };
+        let remote = Tree::from_snapshot(&snap);
+
+        let local_graft = Tree::new();
+        local_graft.merge_tree(&remote);
+        let ga = Arc::clone(local_graft.root.children.get(&'a').unwrap().value());
+        let gb = Arc::clone(ga.children.get(&'b').unwrap().value());
+        assert!(gb.tenant_last_access_time.contains_key("t1"));
+        assert_eq!(
+            local_graft.get_tenant_char_count(),
+            local_graft.get_used_size_per_tenant()
+        );
+
+        let local_case1 = Tree::new();
+        local_case1.insert_text("a", "t0");
+        local_case1.merge_tree(&remote);
+        let ca = Arc::clone(local_case1.root.children.get(&'a').unwrap().value());
+        let cb = Arc::clone(ca.children.get(&'b').unwrap().value());
+        assert!(cb.tenant_last_access_time.contains_key("t1"));
+        assert_eq!(
+            local_case1.get_tenant_char_count(),
+            local_case1.get_used_size_per_tenant()
+        );
+    }
+}
+
+#[test]
+fn merge_tree_graft_preserves_valid_last_tenant_cache() {
+    // Remote restored from snapshot has `last_tenant == None`: graft root must stay `None`.
+    {
+        let snap = TreeSnapshot {
+            nodes: vec![
+                SnapshotNode {
+                    edge: String::new(),
+                    tenants: vec![("t1".to_string(), 1), ("t2".to_string(), 2)],
+                    child_count: 1,
+                },
+                SnapshotNode {
+                    edge: "ab".to_string(),
+                    tenants: vec![("t1".to_string(), 10), ("t2".to_string(), 20)],
+                    child_count: 0,
+                },
+            ],
+        };
+        let remote = Tree::from_snapshot(&snap);
+        let local = Tree::new();
+        local.merge_tree(&remote);
+        let grafted = Arc::clone(local.root.children.get(&'a').unwrap().value());
+        assert_eq!(grafted.last_tenant.read().as_deref(), None);
+    }
+
+    // Valid non-max-epoch `last_tenant` is preserved on both graft root and descendant.
+    {
+        let remote = Tree::new();
+        remote.insert_text("ab", "t1");
+        remote.insert_text("ab", "t2");
+        remote.insert_text("abc", "t1");
+        remote.insert_text("abc", "t2");
+
+        let local = Tree::new();
+        local.merge_tree(&remote);
+        let grafted_ab = Arc::clone(local.root.children.get(&'a').unwrap().value());
+        let grafted_c = Arc::clone(grafted_ab.children.get(&'c').unwrap().value());
+        assert_eq!(grafted_ab.last_tenant.read().as_deref(), Some("t1"));
+        assert_eq!(grafted_c.last_tenant.read().as_deref(), Some("t1"));
+    }
+
+    // Stale `last_tenant` absent from the node's tenant map is cleared on graft.
+    {
+        let remote = Tree::new();
+        remote.insert_text("ab", "t1");
+        let remote_ab = Arc::clone(remote.root.children.get(&'a').unwrap().value());
+        *remote_ab.last_tenant.write() = Some(Arc::from("evicted"));
+
+        let local = Tree::new();
+        local.merge_tree(&remote);
+        let grafted_ab = Arc::clone(local.root.children.get(&'a').unwrap().value());
+        assert_eq!(grafted_ab.last_tenant.read().as_deref(), None);
     }
 }
