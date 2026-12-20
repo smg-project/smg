@@ -864,6 +864,9 @@ fn every_cell_of_the_crate_reads_and_checks() {
 }
 
 fn realistic_worker_output_tokens(worker: &Worker) -> Option<u64> {
+    if !matches!(worker.role(), Role::Single | Role::Decode) {
+        return None;
+    }
     let mut realistic = false;
     let mut output_tokens = 8_u64;
     let mut args = worker.args.iter();
@@ -886,6 +889,7 @@ fn realistic_worker_output_tokens(worker: &Worker) -> Option<u64> {
 }
 
 fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
+    let speaks_grpc = cell.workers.iter().any(Worker::speaks_grpc);
     let sends: BTreeMap<&str, &SendStep> = cell
         .script
         .iter()
@@ -934,10 +938,17 @@ fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
         let Some(body) = send.body.as_ref() else {
             continue;
         };
-        let effective_tokens = ["max_completion_tokens", "max_tokens", "max_new_tokens"]
-            .iter()
-            .find_map(|key| body.get(*key).and_then(Value::as_u64))
-            .unwrap_or(fallback_tokens);
+        let body_tokens =
+            if speaks_grpc && send.to.is_none() && send.path.as_deref() == Some("/generate") {
+                body.get("sampling_params")
+                    .and_then(|params| params.get("max_new_tokens"))
+                    .and_then(Value::as_u64)
+            } else {
+                ["max_completion_tokens", "max_tokens", "max_new_tokens"]
+                    .iter()
+                    .find_map(|key| body.get(*key).and_then(Value::as_u64))
+            };
+        let effective_tokens = body_tokens.unwrap_or(fallback_tokens);
         if effective_tokens <= 1 {
             violations.push(format!(
                 "{name}: `{}` checks `ended_after` with only {effective_tokens} output token(s)",
@@ -1005,6 +1016,66 @@ expect:
     )
     .unwrap();
     assert!(ended_after_token_violations("joined-flag", &joined_flag).is_empty());
+
+    let prefill_one_decode_default = parse(
+        "shows: Prefill worker output-tokens is ignored when decode generates eight tokens.
+workers:
+  - name: p1
+    role: prefill
+    args: [--engine, realistic, --output-tokens, \"1\"]
+  - name: d1
+    role: decode
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("pair-fallback", &prefill_one_decode_default).is_empty());
+
+    let grpc_generate_override = parse(
+        "shows: gRPC generate honors sampling_params.max_new_tokens over worker fallback.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("grpc-generate-ok", &grpc_generate_override).is_empty());
+
+    let grpc_generate_one = parse(
+        "shows: gRPC generate with sampling_params.max_new_tokens of 1 is caught.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 1 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("grpc-generate-one", &grpc_generate_one),
+        vec!["grpc-generate-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
 }
 
 #[test]
