@@ -319,32 +319,36 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 continue;
             }
             let key = filed.unwrap_or_else(|| Self::slot_key(worker, kind));
-            let (roster, ending) = match handles.get(&key) {
+            let (roster, join_result) = match handles.get_mut(&key) {
                 Some(Slot::Active(_)) if again => {
                     debug!(worker_url = %Endpoint::redacted_str(&url), "KV event subscription already active, skipping");
                     return;
                 }
                 Some(Slot::Active(sub)) => match sub.roster.upgrade() {
                     Some(roster) => (Some(roster), None),
-                    None if sub.done.has_changed().is_ok() => (None, Some(sub.done.clone())),
-                    None if !sub.handle.is_finished() => {
+                    None if sub.done.has_changed().is_ok() => {
+                        let mut done = sub.done.clone();
                         drop(handles);
-                        tokio::task::yield_now().await;
+                        let _ = done.changed().await;
                         continue;
                     }
-                    None => (None, None),
+                    None => match (&mut sub.handle).now_or_never() {
+                        Some(result) => (None, Some(result)),
+                        None => {
+                            drop(handles);
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                    },
                 },
-                Some(Slot::Removing(held)) => (None, Some(held.done.clone())),
-                None => (None, None),
+                Some(Slot::Removing(held)) if held.done.has_changed().is_ok() => {
+                    let mut done = held.done.clone();
+                    drop(handles);
+                    let _ = done.changed().await;
+                    continue;
+                }
+                Some(Slot::Removing(_)) | None => (None, None),
             };
-            // A task of the slot is still ending: the object is filed only
-            // on a turn that waits for nothing.
-            if let Some(mut done) = ending.filter(|done| done.has_changed().is_ok()) {
-                drop(handles);
-                // Nothing is ever sent on the channel; this returns at its close.
-                let _ = done.changed().await;
-                continue;
-            }
             if !again {
                 handles.join(&key, worker, model_id, kind);
                 // Ahead of the first record a running stream brings the worker.
@@ -354,16 +358,22 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             if let Some(roster) = roster {
                 roster.store(Arc::new(Self::roster(&handles, &self.start(), &key)));
+                if Arc::strong_count(&roster) > 1 {
+                    return;
+                }
+                // Reader dropped its roster mid-turn; retire so lift_turn restarts.
+                drop(roster);
+                if let Some(sub) = Self::begin_removal(&mut handles, &self.start(), &key) {
+                    let _ = sub.shutdown_tx.send(());
+                }
                 return;
             }
             let settled = Self::settle(&mut handles, &self.start(), &key, false);
             drop(handles);
-            if let Settled::Stop(sub) = settled {
-                if let Some(Err(e)) = sub.handle.now_or_never() {
-                    let url = Endpoint::redacted_str(&sub.worker_url);
-                    error!(worker_url = %url, error = %e, "KV event subscription task failed");
-                    Metrics::record_kv_event_subscription_failure(&sub.worker_url, "join_error");
-                }
+            if let (Settled::Stop(sub), Some(Err(e))) = (settled, join_result) {
+                let url = Endpoint::redacted_str(&sub.worker_url);
+                error!(worker_url = %url, error = %e, "KV event subscription task failed");
+                Metrics::record_kv_event_subscription_failure(&sub.worker_url, "join_error");
             }
             return;
         }

@@ -996,7 +996,8 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
         ArcSwap::from_pointee(EngineRoster::from_workers(&[Arc::clone(&rank0)])),
     ))));
     let weak_roster = Arc::downgrade(held_roster.lock().as_ref().unwrap());
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+    let (exit_tx, exit_rx) = oneshot::channel::<()>();
     let (done_tx, done) = watch::channel(());
     let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
     let (slots, host, sinks, registry) = (
@@ -1008,10 +1009,10 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
     let task_key = key.clone();
     #[expect(
         clippy::disallowed_methods,
-        reason = "the case drives the stand-in task's lift_turn on shutdown"
+        reason = "the case drives the stand-in task's lift_turn after roster drop"
     )]
     let handle = tokio::spawn(async move {
-        let _ = shutdown_rx.await;
+        let _ = exit_rx.await;
         let start = Start {
             slots: &slots,
             host: &host,
@@ -1054,19 +1055,51 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
             "a live-roster join finishes inline without waiting after join"
         );
     }
-    assert!(
-        matches!(
-            collector.worker_handles.lock().await.get(&key),
-            Some(Slot::Active(_))
-        ),
-        "the slot was not moved to Removing behind a live join"
-    );
+    let _ = exit_tx.send(());
+    wait_until(
+        "the exiting task restarts the stream for the joined rank",
+        || engine.open() == 1,
+    )
+    .await;
+    engine.send(1, 77);
+    assert_eq!(records(&reached, 1).await, [Bed::at(&rank1, 1, 77)]);
 
+    let base2 = "grpc://shared-exiting-open:9000";
+    let rank0_b = engine.rank(base2, 0);
+    let key2 = KvEventCollector::<RecordingHost>::slot_key(&rank0_b, SubscriptionKind::Loads);
+    let (shutdown_tx2, shutdown_rx2) = oneshot::channel();
+    let (_done_tx2, done2) = watch::channel(());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stand-in task held open while cancelled adds wait on done"
+    )]
+    let handle2 = tokio::spawn(async move {
+        let _ = shutdown_rx2.await;
+    });
+    {
+        let mut handles = collector.worker_handles.lock().await;
+        handles.join(&key2, &rank0_b, "m".to_string(), SubscriptionKind::Loads);
+        handles.insert(
+            key2.clone(),
+            Slot::Active(WorkerSubscription {
+                id: NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed),
+                handle: handle2,
+                model_id: "m".to_string(),
+                kind: SubscriptionKind::Loads,
+                worker_url: rank0_b.url().to_string(),
+                roster: Weak::new(),
+                runtime: None,
+                shutdown_tx: shutdown_tx2,
+                done: done2,
+                ended: false,
+            }),
+        );
+    }
     for ended in [false, true] {
-        if let Some(Slot::Active(sub)) = collector.worker_handles.lock().await.get_mut(&key) {
+        if let Some(Slot::Active(sub)) = collector.worker_handles.lock().await.get_mut(&key2) {
             sub.ended = ended;
         }
-        let rank2 = engine.rank(base, 2);
+        let rank2 = engine.rank(base2, 2);
         {
             let add = collector.on_worker_added(&rank2, SubscriptionKind::Loads);
             let mut add = std::pin::pin!(add);
@@ -1081,5 +1114,72 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
             "ended={ended}: cancelled add filed nothing"
         );
     }
+    collector.stop().await;
+}
+
+#[traced_test]
+#[tokio::test]
+async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
+    let base = "grpc://shared-joinerr:9000";
+    let engine = FedEngine::default();
+    let collector = new_collector();
+    let rank0 = engine.rank(base, 0);
+    let key = KvEventCollector::<RecordingHost>::slot_key(&rank0, SubscriptionKind::Loads);
+    let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+    let (done_tx, done) = watch::channel(());
+    drop(done_tx);
+    let (panic_tx, panic_rx) = oneshot::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stand-in task exits with a JoinError after done has already closed"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = panic_rx.await;
+        panic!("simulated escaped task panic");
+    });
+    {
+        let mut handles = collector.worker_handles.lock().await;
+        handles.join(&key, &rank0, "m".to_string(), SubscriptionKind::Loads);
+        handles.insert(
+            key.clone(),
+            Slot::Active(WorkerSubscription {
+                id: NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed),
+                handle,
+                model_id: "m".to_string(),
+                kind: SubscriptionKind::Loads,
+                worker_url: rank0.url().to_string(),
+                roster: Weak::new(),
+                runtime: None,
+                shutdown_tx,
+                done,
+                ended: false,
+            }),
+        );
+    }
+
+    let rank1 = engine.rank(base, 1);
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    {
+        let add = collector.on_worker_added(&rank1, SubscriptionKind::Loads);
+        let mut add = std::pin::pin!(add);
+        assert!(
+            std::future::Future::poll(add.as_mut(), &mut cx).is_pending(),
+            "add retries before filing while the old handle is still pending"
+        );
+    }
+    assert_eq!(collector.slot_ids(rank1.url()).await, (None, None));
+
+    let _ = panic_tx.send(());
+    collector
+        .on_worker_added(&rank1, SubscriptionKind::Loads)
+        .await;
+    assert!(
+        logs_contain("KV event subscription task failed"),
+        "the pending handle's eventual JoinError is preserved and logged"
+    );
+    wait_until("a new stream opens after the failed task is reaped", || {
+        engine.open() == 1
+    })
+    .await;
     collector.stop().await;
 }
