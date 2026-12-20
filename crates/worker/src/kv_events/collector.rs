@@ -128,6 +128,8 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// whose open the host answered `LoadsOnly` listens, and the one that
     /// sets the mark of a place of its model asks the host again.
     freed_places: broadcast::Sender<(Arc<str>, Arc<AtomicBool>)>,
+    #[cfg(test)]
+    after_done_open: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// The freed places a listener may fall behind before it is told only that
@@ -193,10 +195,6 @@ struct WorkerSubscription {
 /// Ids for [`WorkerSubscription`]s, unique within the process.
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(test)]
-static AFTER_DONE_OPEN: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    parking_lot::Mutex::new(None);
-
 /// What [`KvEventCollector::spawn_slot_task`] reads of the collector.
 struct Start<'a, H: KvEventHost> {
     slots: &'a Arc<Mutex<Slots<Slot>>>,
@@ -225,6 +223,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             worker_registry: Arc::new(OnceLock::new()),
             stopped: Arc::default(),
             freed_places: broadcast::channel(FREED_PLACES_KEPT).0,
+            #[cfg(test)]
+            after_done_open: parking_lot::Mutex::new(None),
         }
     }
 
@@ -357,7 +357,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     Some(roster) => (Some(roster), None),
                     None if sub.done.has_changed().is_ok() => {
                         #[cfg(test)]
-                        if let Some(hook) = AFTER_DONE_OPEN.lock().take() {
+                        if let Some(hook) = self.after_done_open.lock().take() {
                             hook();
                         }
                         let mut done = sub.done.clone();

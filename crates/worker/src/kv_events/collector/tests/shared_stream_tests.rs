@@ -1246,7 +1246,7 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
     }
 
     let rank1 = engine.rank(base, 1);
-    *AFTER_DONE_OPEN.lock() = Some(Box::new(move || drop(done_tx)));
+    *collector.after_done_open.lock() = Some(Box::new(move || drop(done_tx)));
     let mut add = std::pin::pin!(collector.on_worker_added(&rank1, SubscriptionKind::Loads));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut add)
@@ -1255,7 +1255,7 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
         "add retries before filing when done closes while the old handle is pending"
     );
     assert!(
-        AFTER_DONE_OPEN.lock().is_none(),
+        collector.after_done_open.lock().is_none(),
         "the hook fired right after the open done check"
     );
     {
