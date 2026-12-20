@@ -7,8 +7,9 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        Arc, Weak,
+        mpsc, Arc, Mutex, Weak,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -22,7 +23,7 @@ use super::{
     LoadLimitRule, LoadLimits, Role, WorkerId, WorkerVerdict, COUNT_ONLY, MODEL, QUEUED,
 };
 use crate::{
-    engine::framework::admission::{object, Held, WorkerLoad},
+    engine::framework::admission::{object, DeferredDrops, Held, WorkerLoad},
     stages::cost_terms::CostTerm,
 };
 
@@ -35,7 +36,7 @@ thread_local! {
 }
 
 pub(crate) struct WorkerReadHookGuard {
-    slot: &'static std::thread::LocalKey<RefCell<Option<WorkerStep>>>,
+    slot: &'static thread::LocalKey<RefCell<Option<WorkerStep>>>,
 }
 
 impl Drop for WorkerReadHookGuard {
@@ -732,6 +733,8 @@ fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
 struct ReentrantWorkerDrop {
     admitted: &'static Admitted,
     at: Instant,
+    keeper: thread::ThreadId,
+    allow_reenter: Option<Mutex<mpsc::Receiver<()>>>,
     dropped_unlocked: Arc<AtomicBool>,
 }
 
@@ -741,10 +744,18 @@ impl RequestCompletionSink for ReentrantWorkerDrop {
 
 impl Drop for ReentrantWorkerDrop {
     fn drop(&mut self) {
+        let on_keeper = thread::current().id() == self.keeper;
         assert!(
-            !self.admitted.kept.is_locked(),
-            "worker must drop after kept unlocks"
+            !on_keeper || !self.admitted.kept.is_locked(),
+            "worker must not drop on the thread holding kept"
         );
+        if !on_keeper {
+            if let Some(gate) = &self.allow_reenter {
+                if let Ok(gate) = gate.lock() {
+                    let _ = gate.recv();
+                }
+            }
+        }
         let _ = self.admitted.swept(&DecisionClock::new(), self.at);
         self.dropped_unlocked.store(true, SeqCst);
     }
@@ -760,6 +771,8 @@ fn restore_panic_defers_replacement_worker_drop_after_kept_unlocks() {
     stand.set_completion_sink(Some(Arc::new(ReentrantWorkerDrop {
         admitted: &f.admitted,
         at: f.now + Duration::from_secs(2),
+        keeper: thread::current().id(),
+        allow_reenter: None,
         dropped_unlocked: Arc::clone(&dropped_unlocked),
     })));
 
@@ -790,17 +803,81 @@ fn restore_panic_defers_replacement_worker_drop_after_kept_unlocks() {
     assert!(index_matches_bindings(&f.admitted));
 }
 
+fn assert_restore_does_not_hold_list_while_host_drops_unbound_worker(
+    f: &'static PanicFixture,
+    list: Arc<[Arc<dyn Worker>]>,
+    id: WorkerId,
+    target: usize,
+    allow_tx: mpsc::Sender<()>,
+    dropped_unlocked: &Arc<AtomicBool>,
+) {
+    let weak_list = Arc::downgrade(&list);
+    let (start_tx, start_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let host = thread::spawn(move || {
+        if start_rx.recv().is_ok() {
+            drop(list);
+        }
+        let _ = done_tx.send(());
+    });
+
+    let saw_list_count = Arc::new(AtomicUsize::new(0));
+    let saw_count = Arc::clone(&saw_list_count);
+    let start = RefCell::new(Some(start_tx));
+    let weak = Weak::clone(&weak_list);
+    let _hook = on_worker_runtime_state(move |w| {
+        if matches_target(w, target) {
+            saw_count.store(weak.strong_count(), SeqCst);
+            if let Some(tx) = start.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+            while weak.strong_count() != 0 && done_rx.try_recv().is_err() {
+                thread::yield_now();
+            }
+        }
+    });
+
+    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(
+        saw_list_count.load(SeqCst),
+        1,
+        "restoration pass must not upgrade the host list"
+    );
+    assert_eq!(deferred.faults(), 0);
+    assert_eq!(
+        deferred.workers.len(),
+        1,
+        "only the replaced worker should be deferred"
+    );
+    assert_eq!(
+        f.admitted.kept.lock().workers[&(id, 0)].object() as usize,
+        target,
+        "sweep must restore the winning worker"
+    );
+    let _ = allow_tx.send(());
+    host.join().expect("host drop thread must not panic");
+    assert!(
+        dropped_unlocked.load(SeqCst),
+        "unbound worker must drop outside kept and allow reentrant sweep"
+    );
+    drop(deferred);
+    assert!(index_matches_bindings(&f.admitted));
+}
+
 #[test]
-fn restore_success_defers_skipped_duplicate_worker_drop_after_kept_unlocks() {
+fn restore_success_does_not_upgrade_list_or_drop_skipped_duplicate_under_kept() {
     let f: &'static PanicFixture = Box::leak(Box::new(PanicFixture::new()));
     let a_first = ready_worker("http://drop-dup-a:8000", MODEL);
     let a_second = ready_worker("http://drop-dup-a:8000", MODEL);
     let a_temp = ready_worker("http://drop-dup-a:8000", MODEL);
     let id = worker_id(&*a_first);
+    let (allow_tx, allow_rx) = mpsc::channel();
     let dropped_unlocked = Arc::new(AtomicBool::new(false));
     a_first.set_completion_sink(Some(Arc::new(ReentrantWorkerDrop {
         admitted: &f.admitted,
         at: f.now + Duration::from_secs(2),
+        keeper: thread::current().id(),
+        allow_reenter: Some(Mutex::new(allow_rx)),
         dropped_unlocked: Arc::clone(&dropped_unlocked),
     })));
 
@@ -813,44 +890,31 @@ fn restore_success_defers_skipped_duplicate_worker_drop_after_kept_unlocks() {
     drop((a_first, a_second));
     drop(f.staff(&f.sized_a, &[id], &[Arc::clone(&a_temp)]));
 
-    let hold_list = RefCell::new(Some(dup_list));
-    let _hook = on_worker_runtime_state(move |w| {
-        if matches_target(w, target) {
-            drop(hold_list.borrow_mut().take());
-        }
-    });
-
-    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
-    assert_eq!(deferred.faults(), 0);
-    assert_eq!(
-        f.admitted.kept.lock().workers[&(id, 0)].object() as usize,
+    assert_restore_does_not_hold_list_while_host_drops_unbound_worker(
+        f,
+        dup_list,
+        id,
         target,
-        "sweep must restore the winning last duplicate"
+        allow_tx,
+        &dropped_unlocked,
     );
-    assert!(
-        !dropped_unlocked.load(SeqCst),
-        "skipped duplicate must wait for DeferredDrops to drop"
-    );
-    drop(deferred);
-    assert!(
-        dropped_unlocked.load(SeqCst),
-        "skipped duplicate must drop unlocked and allow reentrant sweep"
-    );
-    assert!(index_matches_bindings(&f.admitted));
 }
 
 #[test]
-fn restore_success_defers_outside_cut_worker_drop_after_kept_unlocks() {
+fn restore_success_does_not_upgrade_list_or_drop_outside_cut_worker_under_kept() {
     let f: &'static PanicFixture = Box::leak(Box::new(PanicFixture::new()));
     let outside_cut = ready_worker("http://drop-cut-out:8000", MODEL);
     let in_cut = ready_worker("http://drop-cut-in:8000", MODEL);
     let temp = ready_worker("http://drop-cut-in:8000", MODEL);
     let id_out = worker_id(&*outside_cut);
     let id_in = worker_id(&*in_cut);
+    let (allow_tx, allow_rx) = mpsc::channel();
     let dropped_unlocked = Arc::new(AtomicBool::new(false));
     outside_cut.set_completion_sink(Some(Arc::new(ReentrantWorkerDrop {
         admitted: &f.admitted,
         at: f.now + Duration::from_secs(2),
+        keeper: thread::current().id(),
+        allow_reenter: Some(Mutex::new(allow_rx)),
         dropped_unlocked: Arc::clone(&dropped_unlocked),
     })));
 
@@ -868,28 +932,68 @@ fn restore_success_defers_outside_cut_worker_drop_after_kept_unlocks() {
     drop((outside_cut, in_cut));
     drop(f.staff(&f.sized_a, &[id_in], &[Arc::clone(&temp)]));
 
-    let hold_list = RefCell::new(Some(cut_list));
-    let _hook = on_worker_runtime_state(move |w| {
-        if matches_target(w, target) {
-            drop(hold_list.borrow_mut().take());
-        }
-    });
-
-    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
-    assert_eq!(deferred.faults(), 0);
-    assert_eq!(
-        f.admitted.kept.lock().workers[&(id_in, 0)].object() as usize,
+    assert_restore_does_not_hold_list_while_host_drops_unbound_worker(
+        f,
+        cut_list,
+        id_in,
         target,
-        "sweep must restore the in-cut worker"
+        allow_tx,
+        &dropped_unlocked,
     );
-    assert!(
-        !dropped_unlocked.load(SeqCst),
-        "outside-cut worker must wait for DeferredDrops to drop"
+}
+
+#[test]
+fn join_and_sweep_do_not_pin_unbound_workers_from_live_lists() {
+    let f = PanicFixture::new();
+    let superseded = ready_worker("http://no-pin-a:8000", MODEL);
+    let outside_cut = ready_worker("http://no-pin-out:8000", MODEL);
+    let dup_first = ready_worker("http://no-pin-a:8000", MODEL);
+    let dup_second = ready_worker("http://no-pin-a:8000", MODEL);
+    let other = ready_worker("http://no-pin-b:8000", MODEL);
+    let id_a = worker_id(&*superseded);
+    let id_out = worker_id(&*outside_cut);
+    let id_b = worker_id(&*other);
+
+    let _superseded_list = f.staff(&f.sized_a, &[id_a], &[Arc::clone(&superseded)]);
+    let existing: Arc<[Arc<dyn Worker>]> = Arc::from([
+        Arc::clone(&outside_cut),
+        Arc::clone(&dup_first),
+        Arc::clone(&dup_second),
+    ]);
+    f.admitted.staffed(
+        &f.sized_a,
+        0,
+        (&existing, &[id_out, id_a, id_a], Some(&[1, 2])),
+        None,
+        &f.clock,
+        f.now,
     );
-    drop(deferred);
-    assert!(
-        dropped_unlocked.load(SeqCst),
-        "outside-cut worker must drop unlocked and allow reentrant sweep"
+
+    let unrelated: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+    let mut join_deferred = DeferredDrops::default();
+    f.admitted.staffed_into(
+        &f.sized_b,
+        0,
+        (&unrelated, &[id_b], None, true),
+        None,
+        (&f.clock, f.now + Duration::from_millis(10)),
+        &mut join_deferred,
     );
-    assert!(index_matches_bindings(&f.admitted));
+    assert_eq!(
+        join_deferred.workers.len(),
+        0,
+        "unrelated join must not pin unbound workers from other live lists"
+    );
+
+    let mut sweep_deferred = DeferredDrops::default();
+    f.admitted.swept_into(
+        &f.clock,
+        f.now + Duration::from_secs(1),
+        &mut sweep_deferred,
+    );
+    assert_eq!(
+        sweep_deferred.workers.len(),
+        0,
+        "steady sweep must not pin unbound workers from live lists"
+    );
 }

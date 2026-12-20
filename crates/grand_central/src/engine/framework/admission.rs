@@ -2012,8 +2012,8 @@ impl Held {
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// Weak pool list with original positions and keys for the included workers.
-type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
+/// Weak pool list with weak handles and keys for the included workers.
+type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(Weak<dyn Worker>, Key)]>);
 
 #[derive(Debug)]
 struct Known {
@@ -2624,17 +2624,23 @@ impl Admitted {
         let ranks = workers
             .iter()
             .map(|worker| stated_rank(&metadata_of(&**worker).spec));
-        let of_the_cut = |place: &u32| cut.is_none_or(|cut| cut.binary_search(place).is_ok());
-        let keys = (0..).zip(ids.iter().copied().zip(ranks));
-        let listed = keys.zip(workers.iter());
-        let mut members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
+        let of_the_cut = |place: u32| cut.is_none_or(|cut| cut.binary_search(&place).is_ok());
+        let listed = (0..)
+            .zip(ids.iter().copied().zip(ranks))
+            .zip(workers.iter());
+        let mut members: Vec<_> = listed
+            .filter_map(|((place, key), worker)| of_the_cut(place).then_some((key, worker)))
+            .collect();
         if !unique_ids && members.len() > 1 {
             let mut seen = FxHashSet::with_capacity_and_hasher(members.len(), Default::default());
             members.reverse();
-            members.retain(|((_, key), _)| seen.insert(*key));
+            members.retain(|(key, _)| seen.insert(*key));
             members.reverse();
         }
-        let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
+        let keys: Box<[(Weak<dyn Worker>, Key)]> = members
+            .iter()
+            .map(|(key, worker)| (Arc::downgrade(worker), *key))
+            .collect();
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2653,7 +2659,7 @@ impl Admitted {
         let joining_reads_if = pool == 0 && load_limits.reads_in_flight();
         // Complete all fallible worker reads before mutating or retiring any membership.
         let mut actions = Vec::with_capacity(members.len());
-        for ((_, key), worker) in members {
+        for (key, worker) in members {
             if let Some(existing) = held.get(&key) {
                 if !existing.holds(worker) {
                     let p = prepare_rebind(worker, joining_reads_if || existing.reads_in_flight());
@@ -2878,6 +2884,7 @@ impl Admitted {
         debug_assert_eq!(whole, matches!(update, Update::Join(_) | Update::Sweep));
         if let Some(deferred) = deferred {
             let mut standing = FxHashSet::default();
+            let mut named = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
@@ -2887,7 +2894,10 @@ impl Admitted {
                     lists.retain(|(list, _)| list.strong_count() != 0);
                     let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
                     let before = standing.len();
-                    standing.extend(keys.map(|(_, key)| (at, pool, *key)));
+                    for (worker, key) in keys {
+                        standing.insert((at, pool, *key));
+                        named.insert(Weak::as_ptr(worker).cast());
+                    }
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
                     known.load_limits.staff(pool, stand, unasked);
                 }
@@ -2896,15 +2906,6 @@ impl Admitted {
                 let mut known = known.iter();
                 known.position(|known| Arc::ptr_eq(&known.load_limits, load_limits))
             };
-            let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
-            let alive: Vec<_> = lists
-                .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
-                .collect();
-            let objects = alive.iter().flat_map(|(list, keys)| {
-                let places = keys.iter().map(|(place, _)| *place as usize);
-                places.filter_map(move |place| list.get(place)).map(object)
-            });
-            let named: FxHashSet<_> = objects.collect();
             let mut restorations = Vec::new();
             for (&key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
@@ -2916,10 +2917,11 @@ impl Admitted {
                 }
                 if held.in_a_pool() && !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
-                    let replacement = alive.iter().find_map(|(list, keys)| {
-                        let (at, _) = keys.iter().find(|(_, named)| *named == key)?;
-                        list.get(*at as usize)
-                    });
+                    let replacement = known
+                        .iter()
+                        .flat_map(|k| k.lists.iter().flatten())
+                        .filter(|(list, _)| list.strong_count() != 0)
+                        .find_map(|(_, keys)| keys.iter().find(|(_, k)| *k == key)?.0.upgrade());
                     if let Some(replacement) = replacement {
                         restorations.push((key, replacement, held.reads_in_flight()));
                     }
@@ -2928,10 +2930,13 @@ impl Admitted {
             let mut prepared = Vec::with_capacity(restorations.len());
             for (key, replacement, needs_runtime) in restorations {
                 match catch_unwind(AssertUnwindSafe(|| {
-                    prepare_rebind(replacement, needs_runtime)
+                    prepare_rebind(&replacement, needs_runtime)
                 })) {
                     Ok(rebind) => prepared.push((key, rebind)),
-                    Err(payload) => deferred.payloads.push(payload),
+                    Err(payload) => {
+                        deferred.payloads.push(payload);
+                        deferred.workers.push(replacement);
+                    }
                 }
             }
             for (key, rebind) in prepared {
@@ -2967,19 +2972,6 @@ impl Admitted {
             // sequential consistency lets a send missed by the first restate see the joining
             // member.
             self.senders.store(Arc::new(senders));
-            // Pin workers in `alive` not held by `workers` so dropping `alive` under `kept`
-            // cannot run a destructor if the host releases the list mid-pass.
-            for (list, keys) in &alive {
-                let mut next = keys.iter().peekable();
-                for (place, w) in list.iter().enumerate() {
-                    let key = next
-                        .next_if(|&&(at, _)| at as usize == place)
-                        .map(|&(_, k)| k);
-                    if !key.is_some_and(|key| workers.get(&key).is_some_and(|h| h.holds(w))) {
-                        deferred.workers.push(Arc::clone(w));
-                    }
-                }
-            }
         }
         let (given, published) = if self.hears_no_report.load(Relaxed) {
             (None, None)
