@@ -55,9 +55,8 @@ pub trait EventSubscriber: Send + Sync {
     async fn on_event(&self, event: &WorkflowEvent);
 }
 
-/// Each notification runs in its own task with a timeout (30 seconds by default).
-/// A slow handler does not hold up the others. A panic ends only that task.
-/// On timeout the bus drops the handler future and logs the subscriber index.
+/// Each notification runs in its own task with a timeout (30 seconds by default); on timeout the
+/// bus drops the handler future.
 pub struct EventBus {
     subscribers: Arc<RwLock<Vec<Arc<dyn EventSubscriber>>>>,
     subscriber_timeout: Duration,
@@ -92,7 +91,8 @@ impl EventBus {
         self.notify_all(&event).await;
     }
 
-    /// Waits for all subscriber tasks to finish or time out, ignoring panics.
+    /// Publishes `event` and waits until every subscriber has handled it or timed out, ignoring a
+    /// subscriber's panic.
     pub async fn publish_and_wait(&self, event: WorkflowEvent) {
         for handle in self.notify_all(&event).await {
             let _ = handle.await;

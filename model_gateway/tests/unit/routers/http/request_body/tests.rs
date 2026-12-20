@@ -31,8 +31,6 @@ fn dp_worker() -> BasicWorker {
         .build()
 }
 
-/// The `Value` pipeline, verbatim: the produced bytes are the wire
-/// contract the fast path must reproduce.
 fn value_path_bytes<T: Serialize>(
     typed_req: &T,
     canonical_model: Option<&str>,
@@ -130,8 +128,6 @@ fn explicit_sglang_defaults_are_stripped() {
 #[test]
 fn default_generate_body_reuses_the_direct_serialization() {
     let worker = worker();
-    // No default-noise field survives serialization, so the strip is a
-    // no-op and the first serialization goes out as-is.
     let req = generate_request(json!({}));
 
     let body = serialize_request_body(&req, None, &worker, None).unwrap();
@@ -143,8 +139,6 @@ fn default_generate_body_reuses_the_direct_serialization() {
 #[test]
 fn untouched_body_reuses_the_direct_serialization() {
     let worker = worker();
-    // `return_hidden_states: true` survives the strip, so nothing in this
-    // body needs editing.
     let req = generate_request(json!({"return_hidden_states": true}));
 
     let body = serialize_request_body(&req, None, &worker, None).unwrap();
@@ -215,8 +209,6 @@ fn chat_completion_body_is_byte_identical_with_value_path() {
 
     let plain = serialize_request_body(&req, None, &worker, None).unwrap();
     assert_eq!(plain, value_path_bytes(&req, None, &worker));
-    // Default-noise flags are omitted at serialization, so the strip is a
-    // no-op and the first serialization goes out as-is.
     assert_eq!(plain, serialize_json_sized(&req, None).unwrap());
     let parsed: Value = serde_json::from_slice(&plain).unwrap();
     assert!(parsed.get("separate_reasoning").is_none());
@@ -229,9 +221,8 @@ fn chat_completion_body_is_byte_identical_with_value_path() {
     );
 }
 
-/// `separate_reasoning`, `stream_reasoning` and `skip_special_tokens`
-/// default to `true` on the engine, so an explicit `false` is the value
-/// the client means; it must reach the worker on both body paths.
+/// `separate_reasoning`, `stream_reasoning` and `skip_special_tokens` default to `true` on the
+/// engine, so an explicit `false` is the value the client means.
 #[test]
 fn explicit_false_on_true_default_fields_reaches_the_worker() {
     let req: ChatCompletionRequest = serde_json::from_value(json!({
@@ -266,8 +257,6 @@ fn chat_completion_body_preserves_unknown_content_parts() {
     }))
     .unwrap();
 
-    // Exercise both direct serialization and the worker's Value-based
-    // prepare_request path, with and without a model rewrite.
     for worker in [worker(), dp_worker()] {
         for canonical_model in [None, Some("canonical-model")] {
             let body = serialize_request_body(&req, canonical_model, &worker, None).unwrap();
@@ -294,8 +283,6 @@ fn default_completion_body_reuses_the_direct_serialization() {
     assert_eq!(body, serialize_json_sized(&req, None).unwrap());
 }
 
-/// A prompt of token ids rides the completion body to the engine as
-/// sent, in both of its shapes.
 #[test]
 fn a_token_prompt_rides_the_completion_body_as_sent() {
     let worker = worker();
@@ -320,7 +307,6 @@ fn non_object_body_falls_back_to_the_value_pipeline() {
     let worker = worker();
     let req = vec![1, 2, 3];
 
-    // The raw editor rejects the shape, so this exercises the fallback.
     let direct = serialize_json_sized(&req, None).unwrap();
     assert!(serde_json::from_slice::<RawBody>(&direct).is_err());
 
@@ -352,9 +338,8 @@ fn presized_body_capacity_stays_within_slack_of_len() {
 
 #[test]
 fn dp_aware_worker_edits_keep_the_value_pipeline_field_order() {
-    // The rank is appended and the strip swap-removes after it, the
-    // sequence the Value pipeline runs; the model swap, in place, commutes
-    // with both.
+    // The rank is appended and the strip swap-removes after it, the sequence the Value pipeline
+    // runs; the model swap, in place, commutes with both.
     let worker = dp_worker();
     let req = generate_request(json!({
         "ignore_eos": false,
@@ -460,7 +445,6 @@ fn an_aliased_model_is_swapped_inside_the_direct_bytes() {
         serialize_request_body(&req, Some("canonical-model"), &worker, raw_len).unwrap();
     });
 
-    // The swap takes the field list and the new id, never a second body.
     assert!(
         routed < direct + body.len() as u64,
         "{routed} bytes allocated against {direct} for the body alone"
@@ -502,8 +486,6 @@ fn an_aliased_model_beside_a_dp_rank_is_laid_as_the_value_path_lays_it() {
             body.unwrap(),
             value_path_bytes(&names_rank, Some("canonical-model"), &worker)
         );
-        // A body that already names the id has no value to lay over: the
-        // rank comes off again and the raw editor writes the body.
         let body = serialize_request_body(&generate, Some("alias-model"), &worker, raw_len);
         let body = body.unwrap();
         assert_eq!(
@@ -540,7 +522,6 @@ fn an_aliased_model_beside_a_dp_rank_stays_inside_the_direct_bytes() {
         serialize_request_body(&req, Some("canonical-model"), &worker, raw_len).unwrap();
     });
 
-    // The id goes in place and the rank into the spare room, never a second body.
     assert!(
         routed < direct + body.len() as u64,
         "{routed} bytes allocated against {direct} for the body alone"
@@ -590,8 +571,6 @@ fn raw_edits_mirror_a_preserve_order_map() {
     assert!(RawBody::parse(b"[1,2]").is_err());
 }
 
-/// A name the parser had to unescape is owned and a plain one stays
-/// borrowed from the bytes; the edits read both alike.
 #[test]
 fn an_unescaped_name_is_owned_and_a_plain_one_stays_borrowed() {
     let bytes = br#"{"a\"b":1,"c":2}"#;
@@ -614,9 +593,6 @@ fn an_unescaped_name_is_owned_and_a_plain_one_stays_borrowed() {
     );
 }
 
-/// The prefill side always sets `stream: false`; a non-streaming request
-/// already carries it, and marking the body mutated for that re-serialized
-/// a body the parsed bytes could have served as they were.
 #[test]
 fn insert_of_an_unchanged_value_does_not_mark_the_body() {
     let mut raw = RawBody::parse(br#"{"stream":false}"#).unwrap();
@@ -644,9 +620,8 @@ fn set_model_only_marks_a_body_whose_model_changes() {
     );
 }
 
-/// A worker with its own `prepare_request` on top of a DP rank. It keeps
-/// the trait's default `uses_builtin_prepare_request` (`false`), so the
-/// raw DP-rank shortcut must not apply or its edit would be lost.
+/// Keeps the trait's default `uses_builtin_prepare_request` (`false`), so the raw DP-rank shortcut
+/// must not apply or its edit would be lost.
 #[derive(Debug)]
 struct CustomPrepare(BasicWorker);
 
@@ -814,8 +789,6 @@ fn preserving_fields_retains_extensions_through_custom_prepare() {
     );
 }
 
-/// A streamed chat body as its route serializes it, with `options` as its
-/// `stream_options` member where it states one.
 fn streamed(options: Option<Value>) -> Vec<u8> {
     let mut body = json!({
         "model": "m",
@@ -828,15 +801,8 @@ fn streamed(options: Option<Value>) -> Vec<u8> {
     serde_json::to_vec(&body).unwrap()
 }
 
-/// The member that asks a stream's worker for its usage frame, as the
-/// last field of a body that stated no stream option.
 const ASKED_LAST: &[u8] = br#","stream_options":{"include_usage":true}}"#;
 
-/// A stream's body that states no stream option takes the ask as its last
-/// field, in the bytes it holds: nothing of it is parsed. So does a body
-/// that only names the member's word inside a text, which the raw editor
-/// reads. A request that asks for the frame itself is left as it was, and
-/// the answer says that the gateway wrote nothing.
 #[test]
 fn a_streams_body_asks_its_worker_for_the_usage_frame() {
     let mut body = streamed(None);
@@ -873,11 +839,6 @@ fn a_streams_body_asks_its_worker_for_the_usage_frame() {
     }
 }
 
-/// A body that states stream options without the frame keeps them where
-/// they stand, and the frame is asked beside them. The continuous counts a
-/// client set without the frame are not sent on: beside the frame they
-/// would put usage on every chunk. The bytes are those of the same edit of
-/// a `Value`, by the free function and by the raw editor alike.
 #[test]
 fn the_ask_keeps_a_clients_other_stream_options() {
     for stated in [

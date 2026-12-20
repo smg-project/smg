@@ -1,24 +1,4 @@
 //! Kubernetes worker discovery: the Pods a label selector names, as workers.
-//!
-//! A reflector keeps a store of the Pods in view consistent with the API server (initial list,
-//! watch, re-list on desync, reconnect with backoff). Store changes rebuild the published
-//! workers, and a periodic tick reconciles the last build again. What a Pod publishes:
-//!
-//! - It is in view when its labels match the worker selector, or in disaggregated routing any
-//!   of the role selectors; its role is the first role selector it matches, in encode,
-//!   prefill, decode order.
-//! - It is published only while Ready and Running and not being deleted: a terminating Pod
-//!   leaves the desired set at the start of its grace period.
-//! - It publishes one worker per data port (the worker-ports annotation, else the configured
-//!   port), identified as `{pod uid}:{port}`, so a Pod recreated at the same address is a new
-//!   instance and a container restart inside it is not.
-//! - Its pairing-protocol label, where it carries one, is the explicit prefill/decode pairing
-//!   protocol of each of its workers: an operator that rolls both roles stamps one value on
-//!   the Pods of one rollout, so a prefill of one rollout does not pair with a decode of
-//!   another.
-//!
-//! Ownership, the registry diff and the job submissions belong to the shared reconciler;
-//! nothing here reads the registry.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -58,23 +38,19 @@ use super::{
 
 #[cfg(test)]
 std::thread_local! {
-    /// The `compute_desired_state` calls on this thread (each unit test runs on its own).
     static PROJECTION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Labels stamped on the workers this discovery registers, kept for existing selectors and
-/// dashboards. Ownership does not depend on them: the generic provider label decides it.
+/// Ownership does not depend on the pod-name and pod-uid labels: the generic provider label
+/// decides it.
 pub const POD_NAME_LABEL: &str = "smg.ai/pod-name";
 pub const POD_UID_LABEL: &str = "smg.ai/pod-uid";
 
 /// Where a worker's `model_id` override comes from.
 #[derive(Debug, Clone)]
 pub enum ModelIdSource {
-    /// The pod's namespace.
     Namespace,
-    /// The value of this pod label.
     Label(String),
-    /// The value of this pod annotation.
     Annotation(String),
 }
 
@@ -129,25 +105,18 @@ pub struct ServiceDiscoveryConfig {
     pub encode_selector: HashMap<String, String>,
     pub prefill_selector: HashMap<String, String>,
     pub decode_selector: HashMap<String, String>,
-    /// Bootstrap port annotation (Mooncake).
     pub bootstrap_port_annotation: String,
-    /// Annotation listing the pod's worker data ports, comma-separated; absent means one worker
-    /// at `port`.
     pub worker_ports_annotation: String,
-    /// Editing the KV annotations on a live Pod updates its worker in place.
     pub kv_connector_annotation: String,
     pub kv_engine_id_annotation: String,
-    /// Pod label holding the pairing protocol, trimmed; absent or empty states none.
-    /// Relabelling a live Pod updates its workers in place.
+    /// Trimmed; absent or empty states none. Relabelling a live Pod updates its workers in place.
     pub pairing_protocol_label: String,
-    /// Source of the per-worker `model_id` override.
     pub model_id_source: Option<ModelIdSource>,
 }
 
 impl ServiceDiscoveryConfig {
-    /// The label selector string for list calls: the worker selector, or in disaggregated mode
-    /// the labels common to the role selectors, so one list covers every role. Empty (no
-    /// server-side filtering) when none is common.
+    /// In disaggregated mode, the labels common to the role selectors, so one list covers every
+    /// role; empty when none is common.
     fn list_label_selector(&self) -> String {
         if self.disaggregated_mode {
             let selectors = self.disaggregated_selectors();
@@ -165,7 +134,6 @@ impl ServiceDiscoveryConfig {
         }
     }
 
-    /// The role selectors, in matching order.
     fn role_selectors(&self) -> [(&HashMap<String, String>, PodType); 3] {
         [
             (&self.encode_selector, PodType::Encode),
@@ -174,7 +142,6 @@ impl ServiceDiscoveryConfig {
         ]
     }
 
-    /// The role selectors that are set.
     fn disaggregated_selectors(&self) -> Vec<&HashMap<String, String>> {
         self.role_selectors()
             .into_iter()
@@ -196,8 +163,7 @@ impl ServiceDiscoveryConfig {
     }
 }
 
-/// A selector as the API server reads it: `key=value` pairs joined by commas. Shared with the
-/// mesh's router-peer watcher.
+/// A selector as the API server reads it: `key=value` pairs joined by commas.
 pub fn selector_string<'a>(pairs: impl IntoIterator<Item = (&'a String, &'a String)>) -> String {
     pairs
         .into_iter()
@@ -206,9 +172,8 @@ pub fn selector_string<'a>(pairs: impl IntoIterator<Item = (&'a String, &'a Stri
         .join(",")
 }
 
-/// A kube watcher `Config` that pushes `label_selector` down to the API server, and logs the
-/// `kind` watcher's start at INFO. An empty selector gives `Config::default()` (no server-side
-/// label filtering). Shared with the mesh's router-peer watcher.
+/// A kube watcher `Config` that pushes `label_selector` down to the API server, and logs the `kind`
+/// watcher's start at INFO.
 pub fn build_watcher_config(kind: &str, label_selector: &str) -> Config {
     info!("Starting K8s {kind} watcher | selector: '{label_selector}'");
     if label_selector.is_empty() {
@@ -222,15 +187,12 @@ pub fn build_watcher_config(kind: &str, label_selector: &str) -> Config {
 /// library's default bound until its 4.0 left a client with none, and a list call has no other.
 const WATCH_READ_TIMEOUT: Duration = Duration::from_secs(295);
 
-/// The client a watch runs on, from the `inferred` configuration. A read silent for 295
-/// seconds ends in an error. A try-later answer (429, 503, 504) comes back as it is: the
-/// watcher's backoff spaces the next call, and the client does not retry by itself. Shared
-/// with the mesh's router-peer watcher.
+/// A try-later answer (429, 503, 504) comes back as it is: the watcher's backoff spaces the next
+/// call, and the client does not retry by itself.
 pub fn watch_client(inferred: kube::Config) -> Result<Client, kube::Error> {
     Client::try_from(watch_config(inferred))
 }
 
-/// `inferred` with the read timeout set and client retries off.
 fn watch_config(mut inferred: kube::Config) -> kube::Config {
     inferred.read_timeout = Some(WATCH_READ_TIMEOUT);
     inferred.default_retry = false;
@@ -285,20 +247,15 @@ pub struct PodInfo {
     pub status: String,
     pub is_ready: bool,
     pub pod_type: Option<PodType>,
-    /// Worker data ports: the worker-ports annotation, else the configured port.
     pub ports: Vec<u16>,
-    /// Per-port bootstrap ports (Encode/Prefill only), aligned with `ports`.
     pub bootstrap_ports: Vec<Option<u16>>,
     pub kv_connector: Option<String>,
     pub kv_engine_ids: Vec<Option<String>>,
-    /// The trimmed value of the label [`ServiceDiscoveryConfig::pairing_protocol_label`] names;
-    /// `None` when absent or empty.
     pub pairing_protocol: Option<String>,
     pub model_id_override: Option<String>,
 }
 
-/// Whether every label of `selector` is on `pod`; an empty selector matches no Pod. Shared with
-/// the mesh's router-peer watcher.
+/// An empty selector matches no Pod.
 pub fn matches_selector(pod: &Pod, selector: &HashMap<String, String>) -> bool {
     if selector.is_empty() {
         return false;
@@ -310,7 +267,7 @@ pub fn matches_selector(pod: &Pod, selector: &HashMap<String, String>) -> bool {
         .is_some_and(|labels| selector.iter().all(|(k, v)| labels.get(k) == Some(v)))
 }
 
-/// Whether a Pod's conditions carry `Ready = True`. Shared with the mesh's router-peer watcher.
+/// Whether a Pod's conditions carry `Ready = True`.
 pub fn pod_is_ready(conditions: Option<&[PodCondition]>) -> bool {
     conditions.is_some_and(|conditions| {
         conditions
@@ -403,8 +360,6 @@ pub fn pod_ip(name: &str, raw: &str) -> Option<IpAddr> {
         .ok()
 }
 
-/// The KV connector a Pod announces. One with no disaggregated pairing profile is passed
-/// through as named, with a warning.
 fn kv_connector_of(name: &str, pod: &Pod, config: &ServiceDiscoveryConfig) -> Option<String> {
     let connector = annotation_value(pod, &config.kv_connector_annotation)?;
     if connector != MOONCAKE_CONNECTOR
@@ -420,11 +375,8 @@ fn kv_connector_of(name: &str, pod: &Pod, config: &ServiceDiscoveryConfig) -> Op
     Some(connector.to_string())
 }
 
-/// The most entries a worker-ports annotation may list; a longer list is refused like a
-/// malformed one.
 const MAX_WORKER_PORTS: usize = 256;
 
-/// Parse a comma-separated port list in order; `None` on a 0 or a non-port.
 fn parse_port_list(raw: &str) -> Option<Vec<u16>> {
     let mut ports = Vec::new();
     for part in raw.split(',') {
@@ -437,8 +389,6 @@ fn parse_port_list(raw: &str) -> Option<Vec<u16>> {
     Some(ports)
 }
 
-/// Data ports for the pod's workers: the worker-ports annotation when present (deduped, in
-/// order, at most `MAX_WORKER_PORTS` entries), else the configured port.
 fn resolve_worker_ports(pod_name: &str, pod: &Pod, config: &ServiceDiscoveryConfig) -> Vec<u16> {
     let Some(raw) = pod
         .metadata
@@ -480,7 +430,6 @@ fn annotation_value<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-/// The trimmed value of the Pod's label `key`; `None` when absent or empty.
 fn label_value(pod: &Pod, key: &str) -> Option<String> {
     pod.metadata
         .labels
@@ -491,8 +440,7 @@ fn label_value(pod: &Pod, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// One unique KV engine ID per worker port. Unlike bootstrap ports, one ID cannot be
-/// broadcast: each engine core owns a distinct ID.
+/// Unlike bootstrap ports, one ID cannot be broadcast: each engine core owns a distinct ID.
 fn resolve_kv_engine_ids(
     pod_name: &str,
     pod: &Pod,
@@ -518,8 +466,6 @@ fn resolve_kv_engine_ids(
     ids.into_iter().map(|id| Some(id.to_string())).collect()
 }
 
-/// Bootstrap ports aligned with the pod's worker ports: a single value applies to every
-/// worker; a list must match the worker port count.
 fn resolve_bootstrap_ports(
     pod_name: &str,
     pod: &Pod,
@@ -557,9 +503,7 @@ pub(super) async fn start_kubernetes_discovery(
     start_service_discovery_on(inferred, config, host)
 }
 
-/// Run discovery on the client configuration `inferred`: the one start of the watch, so it
-/// never runs on a client with the client library's defaults. The crate exports it only under
-/// `test-util`, for integration tests that hand it a scripted API server's configuration.
+/// The one start of the watch, so it never runs on a client with the client library's defaults.
 pub fn start_service_discovery_on(
     inferred: kube::Config,
     config: ServiceDiscoveryConfig,
@@ -595,13 +539,10 @@ pub fn start_service_discovery_on(
 
         debug!("K8s service discovery initialized");
 
-        // Level-triggered: store changes rebuild the desired workers; ticks reconcile the last
-        // build again.
         let (store, writer) = reflector::store::<Pod>();
         let notify = Notify::new();
 
         let watcher_config = build_watcher_config("worker", &config.list_label_selector());
-        // managed_fields dominate pod size and nothing here reads them.
         let stream = watcher(pods, watcher_config)
             .modify(|pod| pod.metadata.managed_fields = None)
             .default_backoff()
@@ -617,9 +558,8 @@ pub fn start_service_discovery_on(
     Ok(handle)
 }
 
-/// Wake the reconcile loop when the store changes. The initial list wakes the store's
-/// readiness waiter instead; later complete re-lists wake this loop too. A watcher error is
-/// logged, and the stream retries with its own backoff.
+/// The initial list wakes only the store's readiness waiter; later complete re-lists wake the
+/// reconcile loop too.
 pub(super) async fn drive_watch(
     mut stream: impl Stream<Item = watcher::Result<watcher::Event<Pod>>> + Unpin,
     notify: &Notify,
@@ -644,8 +584,6 @@ pub(super) async fn drive_watch(
     error!("K8s worker watcher stream ended; discovery no longer receives updates");
 }
 
-/// Once the store holds the initial list: rebuild on a store change, reconcile the last build
-/// on every tick.
 async fn reconcile_on_change(
     store: &Store<Pod>,
     notify: &Notify,
@@ -671,7 +609,6 @@ async fn reconcile_on_change(
     loop {
         let changed = tokio::select! {
             () = notify.notified() => {
-                // Coalesce event bursts (relists, rollouts) into one pass.
                 time::sleep(Duration::from_secs(1)).await;
                 true
             }
@@ -694,7 +631,6 @@ fn compute_desired_state(pods: &[Arc<Pod>], config: &ServiceDiscoveryConfig) -> 
         if !PodInfo::should_include(pod, config) {
             continue;
         }
-        // Terminating pods leave at once: their workers drain from the start of the grace period.
         if pod.metadata.deletion_timestamp.is_some() {
             continue;
         }
@@ -708,10 +644,7 @@ fn compute_desired_state(pods: &[Arc<Pod>], config: &ServiceDiscoveryConfig) -> 
         }
         for (index, port) in info.ports.iter().enumerate() {
             let url = SocketAddr::new(info.ip, *port).to_string();
-            // A socket address always parses; the fallible form guards against it ever not coming
-            // from one.
             let Ok(endpoint) = Endpoint::parse(&url) else {
-                // No userinfo to mask: the masked form would only read as its marker.
                 warn!(
                     "Pod {} has an unusable worker address '{}', skipping",
                     info.name, url

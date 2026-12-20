@@ -34,7 +34,6 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// What the resident form prices a request at, in context tokens.
 const RESIDENT: PowerOfTwoMetric = PowerOfTwoMetric::ResidentTokens {
     request_tokens: 2_048,
 };
@@ -46,9 +45,6 @@ fn form_of(metric: PowerOfTwoMetric) -> Engine {
         .expect("the form validates")
 }
 
-/// The fleet's view of engines that count resident tokens: every row counts
-/// them, a context of a few thousand tokens a request, different on each
-/// worker.
 fn view_of(n: usize) -> Vec<Candidate> {
     let fleet = fleet(n);
     let mut view = Vec::with_capacity(n);
@@ -91,7 +87,6 @@ fn decide_over(
 fn forms(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/power_of_two");
     for (form, engine) in [
-        // The preset under its bare name is the expected-wait form.
         ("expected_wait", engine_of("power_of_two")),
         ("requests", form_of(PowerOfTwoMetric::Requests)),
         ("least_requests", form_of(PowerOfTwoMetric::LeastRequests)),
@@ -101,11 +96,9 @@ fn forms(c: &mut Criterion) {
             decide_over(&mut group, form, &engine, &view_of(n));
         }
     }
-    // The resident form with one dispatch credit per row in the tally: every
-    // decision reads each reporting row's entry. The credits date after
-    // every sample instant, so no decision releases them. Each size takes
-    // an engine of its own: the fleet's ids repeat from size to size, and
-    // one engine would keep a smaller size's credits.
+    // The credits date after every sample instant, so no decision releases them. Each size takes
+    // its own engine because the fleet's ids repeat across sizes and one engine would keep a
+    // smaller size's credits.
     for &n in &SIZES {
         let engine = form_of(RESIDENT);
         let view = view_of(n);
@@ -122,9 +115,6 @@ fn forms(c: &mut Criterion) {
         }
         decide_over(&mut group, "resident_tokens_credited", &engine, &view);
     }
-    // The expected-wait form over reports that state no drain rate: no
-    // drawn row's own rate prices it, so every decision reads the mean
-    // rate of the kept rows.
     let engine = engine_of("power_of_two");
     for &n in &SIZES {
         let mut view = view_of(n);

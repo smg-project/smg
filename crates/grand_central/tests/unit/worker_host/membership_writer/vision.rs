@@ -1,5 +1,3 @@
-//! Vision defaults to enabled. Only `supports_vision=false` disables it.
-
 use std::slice;
 
 use smg_worker::{labels::SUPPORTS_VISION_LABEL, worker::ConnectionMode};
@@ -53,7 +51,6 @@ fn check_moved_vision_is_written_in_place(open: Open) -> Result<(), &'static str
     let (_, door) = open();
     let maker = Registrant::Control;
     let row = || door.read_under(URL).ok_or("the row under the URL");
-    // The door checks the verb without comparing objects, so `first` works across revisions.
     let first = seeing("gold", None);
 
     let registered = door.found_built(&maker, Precondition::Absent, &first, None);
@@ -106,12 +103,9 @@ fn an_add_tried_again_over_a_row_of_another_image_bit_is_refused() {
     check_add_again_over_another_vision(local_door).expect("the ranks and their writes");
 }
 
-/// After leadership loss between ranks, the retry checks rank 0 against the worker's label.
-/// An upsert can repair a mismatch.
 fn check_add_again_over_another_vision(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let maker = Registrant::Control;
-    // gRPC keeps the HTTP version absent on both the seeded row and the retry.
     let rank = |at: usize, says: Option<&str>| {
         let built = <BasicWorkerBuilder>::new(URL)
             .connection_mode(ConnectionMode::Grpc)
@@ -174,7 +168,6 @@ fn a_row_that_takes_images_weighs_three_bytes_more_at_its_bound() {
     check_vision_weighs_at_the_bound(local_door);
 }
 
-/// Equal-length labels isolate the three bytes charged for vision at the inclusive row limit.
 fn check_vision_weighs_at_the_bound(open: Open) {
     use MembershipWriteOutcome::Registered;
     let last = WorkerFacts::ROW_BYTES - weight(&filled("false", 0));

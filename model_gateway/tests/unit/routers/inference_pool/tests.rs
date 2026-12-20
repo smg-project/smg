@@ -167,13 +167,11 @@ fn with_pool_filter_preserves_pointer_when_unscoped_and_ands_when_scoped() {
         ..PlacementInputs::default()
     };
 
-    // Unscoped: exact same filter pointer.
     with_pool_filter(inputs, None, |passed| {
         let passed_ptr = passed.candidate_filter.map(ptr::from_ref);
         assert_eq!(passed_ptr, Some(ptr::from_ref(inner_ref)));
     });
 
-    // Scoped: ANDs pool membership with inner predicate.
     let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "pool-a").unwrap(), None);
     let in_pool_8000 = worker_with(
         "http://10.0.0.1:8000",
@@ -216,12 +214,10 @@ fn outbound_handles_unscoped_out_of_pool_ip_tls_dns_mismatch_grpc_missing_sni_an
         Some(INFERENCE_POOL_DISCOVERY_PROVIDER),
     );
 
-    // 1. Unscoped -> direct worker client & URL.
     let direct = outbound(ip_worker.as_ref(), "/v1/chat/completions", None, &cache).unwrap();
     assert_eq!(direct.url(), "http://127.0.0.1:8443/v1/chat/completions");
     assert!(ptr::eq(direct.client(), ip_worker.http_client().as_ref()));
 
-    // 2. Out-of-pool backstop -> 503 inference_pool_unavailable.
     let plain_scope = InferencePoolScope::new(pool_key.clone(), None);
     let err = match outbound(
         foreign_worker.as_ref(),
@@ -238,7 +234,6 @@ fn outbound_handles_unscoped_out_of_pool_ip_tls_dns_mismatch_grpc_missing_sni_an
         "inference_pool_unavailable"
     );
 
-    // 3. IP + TLS with sni_hostname -> https://sni:port/route?query & second call Arc::ptr_eq.
     let tls_ctx = Arc::new(
         PoolTlsContext::new(BackendTlsPolicyConfig {
             ca_certificates: vec![ca_pem.clone()],
@@ -275,7 +270,6 @@ fn outbound_handles_unscoped_out_of_pool_ip_tls_dns_mismatch_grpc_missing_sni_an
         _ => panic!("expected Outbound::Tls"),
     }
 
-    // 4. DNS host != sni_hostname -> 502 backend_tls_host_mismatch.
     let dns_mismatch_worker = worker_with(
         "http://other.internal:8443",
         Some("ml/llama-a"),
@@ -296,7 +290,6 @@ fn outbound_handles_unscoped_out_of_pool_ip_tls_dns_mismatch_grpc_missing_sni_an
         "backend_tls_host_mismatch"
     );
 
-    // 5. grpc:// worker under TLS -> 502 backend_tls_unsupported.
     let grpc_worker = worker_with(
         "grpc://127.0.0.1:9000",
         Some("ml/llama-a"),
@@ -317,7 +310,6 @@ fn outbound_handles_unscoped_out_of_pool_ip_tls_dns_mismatch_grpc_missing_sni_an
         "backend_tls_unsupported"
     );
 
-    // 6. IP worker with TLS policy missing sni_hostname -> 502 backend_tls_failed.
     let no_sni_ctx = Arc::new(
         PoolTlsContext::new(BackendTlsPolicyConfig {
             ca_certificates: vec![ca_pem],
@@ -341,7 +333,6 @@ fn outbound_handles_unscoped_out_of_pool_ip_tls_dns_mismatch_grpc_missing_sni_an
     assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(extract_error_code_from_response(&err), "backend_tls_failed");
 
-    // 7. Strong client cache cap clears at MAX_POOL_TLS_CLIENTS.
     let dummy_client = Arc::new(http_client());
     {
         let mut map = tls_ctx.clients.lock();

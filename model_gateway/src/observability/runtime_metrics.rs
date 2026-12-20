@@ -34,11 +34,9 @@ const WORKERS: &str = "smg_tokio_workers";
 const WORKER_BUSY_RATIO: &str = "smg_tokio_worker_busy_ratio";
 const WORKER_PARKS_TOTAL: &str = "smg_tokio_worker_parks_total";
 
-/// Healthy drift is expected around 0–50 ms. The 1 s bucket covers severe stalls.
 pub(crate) const EVENT_LOOP_DELAY_BUCKETS: &[f64] =
     &[0.0, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
 
-/// Register descriptions. Called once from `observability::metrics::init_metrics`.
 pub(crate) fn describe() {
     describe_histogram!(
         EVENT_LOOP_DELAY_SECONDS,
@@ -95,7 +93,6 @@ async fn canary_tick() -> Duration {
     drift
 }
 
-/// The sole observer owns the previous per-worker samples, so deltas need no locks.
 struct RuntimeSampler {
     last_sample: Instant,
     prev_busy: Vec<Duration>,
