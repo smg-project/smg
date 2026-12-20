@@ -306,6 +306,16 @@ impl Receipts {
             .collect()
     }
 
+    pub(crate) fn received_of(&self, send: &str, number: u32) -> Option<&[Receipt]> {
+        let i = self
+            .sent
+            .iter()
+            .position(|e| e.send == send && e.number == number)?;
+        let ok = self.ambiguous_by_sent.get(i).copied().flatten().is_none()
+            && is_acceptable_inbound_id(self.sent[i].effective_id());
+        ok.then(|| self.by_sent.get(i).map_or(&[][..], Vec::as_slice))
+    }
+
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {
         let has_indexed = self.by_sent.len() == self.sent.len();
         self.sent

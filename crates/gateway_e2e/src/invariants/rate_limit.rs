@@ -1252,10 +1252,10 @@ fn script_traffic(
         }
         let via = send.via.as_ref().and_then(Option::as_deref).or(default);
         if send.open && !send.held {
-            let placed = match seen.open_admitted.get(&send.name) {
-                Some(&count) => count > 0,
-                None => send.ends.is_none(),
-            };
+            let placed = seen
+                .open_admitted
+                .get(&send.name)
+                .map_or_else(|| send.ends.is_none(), |&n| n > 0);
             if placed {
                 if let Some(via) = via {
                     traffic.open_placed.insert(via.to_string());

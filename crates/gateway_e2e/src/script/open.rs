@@ -1,102 +1,49 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use reqwest::{header::CONTENT_TYPE, Body, Client, Request, RequestBuilder, Response, StatusCode};
+use reqwest::{header::CONTENT_TYPE, Body, Client, Request, RequestBuilder, Response};
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};
 
-use super::{error_code, CHAT, ROUTED_WORKER};
-use crate::cell::{Cancel, Ending};
+use super::{CHAT, ROUTED_WORKER};
+use crate::{
+    cell::{Cancel, Ending},
+    receipts::REQUEST_ID_HEADER,
+};
 
-const ERROR_CODE_HEADER: &str = "x-smg-error-code";
-const PREEMPTED: &str = "x-smg-preempted";
-const PRE_ADMISSION_CODES: [&str; 10] = [
-    "admission_queue_full",
-    "admission_queue_timeout",
-    "invalid_api_key",
-    "invalid_tenant_header",
-    "method_not_allowed",
-    "request_body_too_large",
-    "scheduler_queue_full",
-    "scheduler_queue_timeout",
-    "unknown_url",
-    "websocket_tenant_changed",
-];
-const PRE_DISPATCH_5XX_CODES: [&str; 13] = [
-    "grand_central_decision_failed",
-    "model_inventory_unavailable",
-    "no_available_workers",
-    "no_compatible_pd_pair",
-    "no_healthy_worker_pair",
-    "no_media_ref_capable_worker",
-    "no_policy_plan_for_model",
-    "no_prefill_servers",
-    "no_routers",
-    "no_workers",
-    "selection_queue_timeout",
-    "tenant_rate_limit_exceeded",
-    "worker_overload_protection_shed",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Outcome {
     Completed,
-    PreDispatchAdmitted,
-    PreAdmission,
+    EndedNoWorker(bool, Option<String>),
 }
 
-fn is_post_dispatch_4xx(code: &str) -> bool {
-    code.starts_with("call_upstream_")
-        || code.starts_with("prefill_")
-        || code.starts_with("decode_")
-        || code.starts_with("media_")
-        || matches!(
-            code,
-            "constraint_failed"
-                | "ec_encode_failed"
-                | "encode_dispatch_failed"
-                | "generation_failed"
-                | "invalid_multimodal_request"
-                | "invalid_request"
-                | "pd_rendezvous_failed"
-                | "prepared_input"
-                | "request_body_stalled"
-                | "request_body_timeout"
-                | "sglang_epd_capability"
-                | "start_embedding_failed"
-                | "start_generation_failed"
-                | "unsupported_constraint"
-                | "worker_stream_failed"
-        )
-}
-
-fn is_pre_dispatch_5xx(code: &str) -> bool {
-    PRE_DISPATCH_5XX_CODES.contains(&code)
-        || code.ends_with("_not_implemented")
-        || code.ends_with("_not_supported")
-}
-
-/// Only codes the gateway emits before any worker receives the request return a pre-dispatch
-/// outcome; a post-dispatch code here would end `until_counted` while another request is in flight.
-fn classify_ended(status: StatusCode, no_worker: bool, gateway_code: Option<&str>) -> Outcome {
-    let Some(code) = gateway_code.filter(|_| no_worker) else {
-        return Outcome::Completed;
-    };
-    if PRE_ADMISSION_CODES.contains(&code) {
-        return Outcome::PreAdmission;
-    }
-    let admitted_pre_dispatch = matches!(
+/// Error codes the gateway emits ahead of `ConcurrencyLimitLayer`, so `smg_http_rate_limit_total`
+/// records no `allowed` increment for them.
+fn is_pre_admission(code: &str) -> bool {
+    matches!(
         code,
-        "policy_hold_full" | "policy_hold_timeout" | "policy_rate_limit_exceeded"
-    ) || match status.as_u16() {
-        400..500 if !matches!(status.as_u16(), 408 | 499) => !is_post_dispatch_4xx(code),
-        500..600 => is_pre_dispatch_5xx(code),
-        _ => false,
-    };
-    if admitted_pre_dispatch {
-        Outcome::PreDispatchAdmitted
-    } else {
-        Outcome::Completed
+        "admission_queue_full"
+            | "admission_queue_timeout"
+            | "invalid_api_key"
+            | "invalid_tenant_header"
+            | "method_not_allowed"
+            | "request_body_too_large"
+            | "scheduler_queue_full"
+            | "scheduler_queue_timeout"
+            | "unknown_url"
+            | "websocket_tenant_changed"
+    )
+}
+
+/// `Some(Some(c))` when `error.code` is a string, `Some(None)` when a JSON `error` object omits
+/// `code` (as on `/v1/messages`), and `None` for non-JSON or malformed `error.code`.
+fn body_error_code(body: &[u8]) -> Option<Option<String>> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    let error = parsed.get("error")?.as_object()?;
+    match error.get("code") {
+        Some(Value::String(code)) => Some(Some(code.clone())),
+        Some(_) => None,
+        None => Some(None),
     }
 }
 
@@ -133,27 +80,20 @@ pub(super) async fn held_open(
     let (client, request) = request.build_split();
     let request = request.with_context(|| ended("no answer"))?;
     let streamed = asks_stream(&request);
-    match cancel.and_then(|cancel| cancel.after_ms) {
-        Some(after_ms) => {
-            let read = read_open(&name, number, client, request, streamed, None, &ends);
-            match timeout(Duration::from_millis(after_ms), read).await {
-                Ok(result) => result,
-                Err(_) => Ok(Outcome::Completed),
-            }
-        }
-        None => {
-            let after_events = cancel.and_then(|cancel| cancel.after_events);
-            read_open(
-                &name,
-                number,
-                client,
-                request,
-                streamed,
-                after_events,
-                &ends,
-            )
+    let after_events = cancel.and_then(|c| c.after_events);
+    let read = read_open(
+        &name,
+        number,
+        client,
+        request,
+        (streamed, after_events),
+        &ends,
+    );
+    match cancel.and_then(|c| c.after_ms) {
+        Some(ms) => timeout(Duration::from_millis(ms), read)
             .await
-        }
+            .unwrap_or(Ok(Outcome::Completed)),
+        None => read.await,
     }
 }
 
@@ -162,15 +102,18 @@ async fn read_open(
     number: usize,
     client: Client,
     request: Request,
-    streamed: bool,
-    after_events: Option<u64>,
+    stream: (bool, Option<u64>),
     ends: &[Ending],
 ) -> Result<Outcome> {
+    let (streamed, after_events) = stream;
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
-    let short = |seen: u64, want: u64| {
-        ended(&format!(
-            "only {seen} event(s), short of `cancel.after_events` {want}"
-        ))
+    let fail_short = |seen: u64| -> Result<()> {
+        if let Some(want) = after_events {
+            bail!(ended(&format!(
+                "only {seen} event(s), short of `cancel.after_events` {want}"
+            )));
+        }
+        Ok(())
     };
     let mut response = client
         .execute(request)
@@ -179,39 +122,36 @@ async fn read_open(
     let status = response.status();
     let cut = || ended("its answer cut");
     if !status.is_success() {
-        let candidates = || {
-            ends.iter()
-                .filter(|ending| ending.status == status.as_u16())
-        };
+        let candidates = || ends.iter().filter(|e| e.status == status.as_u16());
         ensure!(
             candidates().next().is_some(),
             ended(&format!("status {status}"))
         );
-        let header_code = response
-            .headers()
-            .get(ERROR_CODE_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
+        let hdr = |k| response.headers().get(k)?.to_str().ok().map(str::to_string);
+        let (header_code, echoed_id) = (hdr("x-smg-error-code"), hdr(REQUEST_ID_HEADER));
         let no_worker = !response.headers().contains_key(ROUTED_WORKER)
-            && !response.headers().contains_key(PREEMPTED);
+            && !response.headers().contains_key("x-smg-preempted");
         let body = read_body(&mut response, &ended, &cut).await?;
-        let code = std::str::from_utf8(&body).ok().and_then(error_code);
-        let match_code = code.as_deref().or(header_code.as_deref());
-        let matched = candidates().any(|ending| {
-            ending
-                .code
+        let body_code = body_error_code(&body);
+        let match_code = body_code
+            .as_ref()
+            .and_then(|c| c.as_deref().or(header_code.as_deref()));
+        if candidates().any(|e| e.code.as_deref().is_none_or(|w| match_code == Some(w))) {
+            if !no_worker {
+                return Ok(Outcome::Completed);
+            }
+            let gw = header_code
                 .as_deref()
-                .is_none_or(|want| match_code == Some(want))
-        });
-        if matched {
-            let gateway_code = header_code.as_deref().or(code.as_deref());
-            return Ok(classify_ended(status, no_worker, gateway_code));
+                .or_else(|| body_code.as_ref().and_then(Option::as_deref));
+            return Ok(Outcome::EndedNoWorker(
+                gw.is_some_and(is_pre_admission),
+                echoed_id,
+            ));
         }
-        let detail = match match_code {
+        bail!(ended(&match match_code {
             Some(code) => format!("status {status} (code `{code}`)"),
             None => format!("status {status} (no `error.code`)"),
-        };
-        bail!(ended(&detail));
+        }));
     }
     ensure!(
         !(streamed || after_events.is_some()) || is_of_type(&response, "text/event-stream"),
@@ -235,21 +175,16 @@ async fn read_open(
             if data == DONE.as_bytes() {
                 if last == Some(Last::Done) {
                     reached = true;
-                    if let Some(want) = after_events {
-                        bail!(short(seen_events, want));
-                    }
+                    fail_short(seen_events)?;
                 }
                 continue;
             }
             let event: Value = serde_json::from_slice(&data)
                 .map_err(|_| anyhow!(ended("an event that is no JSON")))?;
             ensure!(!fails(&event), ended("an error event"));
-            let is_last = matches!(last, Some(Last::OfType(kind)) if event["type"] == kind);
-            reached |= is_last;
-            if is_last {
-                if let Some(want) = after_events {
-                    bail!(short(seen_events, want));
-                }
+            if matches!(last, Some(Last::OfType(kind)) if event["type"] == kind) {
+                reached = true;
+                fail_short(seen_events)?;
                 continue;
             }
             seen_events += 1;
@@ -264,9 +199,7 @@ async fn read_open(
         Some(Last::OfType(kind)) => ensure!(reached, ended(&format!("no `{kind}` event"))),
         None => {}
     }
-    if let Some(want) = after_events {
-        bail!(short(seen_events, want));
-    }
+    fail_short(seen_events)?;
     Ok(Outcome::Completed)
 }
 

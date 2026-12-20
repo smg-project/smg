@@ -848,5 +848,40 @@ async fn send_ends_matches_code_from_header_on_messages_envelope() {
     )
     .await
     .unwrap();
-    assert_eq!(outcome, Outcome::PreDispatchAdmitted);
+    assert_eq!(outcome, Outcome::EndedNoWorker(false, None));
+}
+
+#[tokio::test]
+async fn send_ends_does_not_fall_back_to_header_on_malformed_json_or_non_string_code() {
+    let client = http::client().unwrap();
+    let ends = vec![Ending {
+        status: 429,
+        code: Some("policy_hold_full".to_string()),
+    }];
+    for body in [
+        r#"{"error":{"code":123}}"#,
+        "{not json",
+        r#"{"error":"bad"}"#,
+    ] {
+        let reply_text = format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n\
+             x-smg-error-code: policy_hold_full\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = writing(move |_| reply_text.clone());
+        let err = held_open(
+            "bad_body".to_string(),
+            0,
+            client.post(&server),
+            None,
+            ends.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("status 429 Too Many Requests (no `error.code`)"),
+            "unexpected error for `{body}`: {err:#}"
+        );
+    }
 }

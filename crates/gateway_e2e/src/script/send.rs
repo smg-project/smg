@@ -1,9 +1,6 @@
 use std::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -24,8 +21,10 @@ use crate::{
     bed::Bed,
     cell::{Role, SendStep},
     http,
-    receipts::{Receipts, REQUEST_ID_HEADER},
+    receipts::{is_acceptable_inbound_id, Receipts, REQUEST_ID_HEADER},
 };
+
+type EndedNoWorker = (u32, bool, Option<String>);
 
 pub(crate) const MODEL: &str = "mock-model";
 pub(crate) const ROUTED_WORKER: &str = "x-smg-routed-worker-id";
@@ -78,24 +77,22 @@ pub(super) async fn run<'a>(
         let started = state.started;
         let cancel = send.cancel.flatten();
         let ends = send.ends.as_ref().and_then(Option::as_deref).unwrap_or(&[]);
-        // Low 32 bits count pre-dispatch endings; high 32 bits count pre-admission endings so both
-        // publish in one atomic update before `until_counted` can observe the finish.
-        let skipped = Arc::new(AtomicU64::new(0));
+        let ended_no_worker = Arc::new(Mutex::new(Vec::<EndedNoWorker>::new()));
         let to_gateway = send.to.is_none();
         for (number, (_, request)) in requests.into_iter().enumerate() {
-            let name = send.name.clone();
-            let ended = Arc::clone(state.open_ended);
-            let skipped = Arc::clone(&skipped);
-            let ends = ends.to_vec();
+            let (name, ended, ended_no_worker, ends) = (
+                send.name.clone(),
+                Arc::clone(state.open_ended),
+                Arc::clone(&ended_no_worker),
+                ends.to_vec(),
+            );
             state.open.spawn(async move {
                 let outcome = held_open(name.clone(), number, request, cancel, ends).await?;
-                let delta = match outcome {
-                    Outcome::Completed => 0,
-                    Outcome::PreDispatchAdmitted => 1,
-                    Outcome::PreAdmission => (1_u64 << 32) | 1,
-                };
-                if to_gateway && delta != 0 {
-                    skipped.fetch_add(delta, Ordering::Release);
+                if let (true, Outcome::EndedNoWorker(pa, echoed)) = (to_gateway, outcome) {
+                    ended_no_worker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((number as u32, pa, echoed));
                 }
                 let at = started.elapsed();
                 if let Some(slot) = ended
@@ -112,10 +109,22 @@ pub(super) async fn run<'a>(
         // Each request is counted when it arrives, and the step ends when all are; held requests
         // reach a worker when the gateway lets them, so no worker count is read behind them.
         if !send.held {
-            until_counted(bed, client, state.open, target, before, sent, &skipped).await?;
+            let corr = (&*send.name, &mut state.seen.receipts, &*ended_no_worker);
+            let snap = until_counted(bed, client, state.open, target, before, sent, corr).await?;
             if to_gateway {
-                let admitted = sent.saturating_sub(skipped.load(Ordering::Acquire) >> 32);
-                state.seen.open_admitted.insert(send.name.clone(), admitted);
+                let receipts = &state.seen.receipts;
+                let pre = snap
+                    .iter()
+                    .filter(|(n, pa, _)| {
+                        *pa && receipts
+                            .received_of(&send.name, *n)
+                            .is_some_and(<[_]>::is_empty)
+                    })
+                    .count() as u64;
+                state
+                    .seen
+                    .open_admitted
+                    .insert(send.name.clone(), sent.saturating_sub(pre));
             }
         }
     } else {
@@ -166,10 +175,15 @@ impl<'a> CountTarget<'a> {
         }
     }
 
+    #[cfg(test)]
     fn reached(self, before: (u64, u64), now: (u64, u64), sent: u64) -> bool {
+        self.reached_sides(before, now, (sent, sent))
+    }
+
+    fn reached_sides(self, before: (u64, u64), now: (u64, u64), needed: (u64, u64)) -> bool {
         match self {
-            Self::Worker(_) | Self::SingleFleet => now.0 >= before.0 + sent,
-            Self::PairFleet => now.0 >= before.0 + sent && now.1 >= before.1 + sent,
+            Self::Worker(_) | Self::SingleFleet => now.0 >= before.0 + needed.0,
+            Self::PairFleet => now.0 >= before.0 + needed.0 && now.1 >= before.1 + needed.1,
         }
     }
 
@@ -204,6 +218,38 @@ async fn counted(bed: &Bed, client: &Client, target: CountTarget<'_>) -> Result<
     Ok((primary, secondary))
 }
 
+fn needed_after_ended(
+    bed: &Bed,
+    send_name: &str,
+    target: CountTarget<'_>,
+    sent: u64,
+    ended: &[EndedNoWorker],
+    receipts: &Receipts,
+) -> (u64, u64) {
+    let (mut p_skip, mut s_skip) = (0_u64, 0_u64);
+    for (number, _, _) in ended {
+        let Some(got) = receipts.received_of(send_name, *number) else {
+            continue;
+        };
+        let on = |role| {
+            got.iter().any(|r| {
+                bed.workers
+                    .iter()
+                    .any(|w| w.name == r.worker && w.role() == role)
+            })
+        };
+        match target {
+            CountTarget::SingleFleet if got.is_empty() => p_skip += 1,
+            CountTarget::PairFleet => {
+                p_skip += u64::from(!on(Role::Prefill));
+                s_skip += u64::from(!on(Role::Decode));
+            }
+            CountTarget::Worker(_) | CountTarget::SingleFleet => {}
+        }
+    }
+    (sent.saturating_sub(p_skip), sent.saturating_sub(s_skip))
+}
+
 /// For a send to the gateway the count assumes each request reaches one worker per side, once, so
 /// the bed holds the gateway of such a cell to one attempt a request.
 async fn until_counted(
@@ -213,9 +259,11 @@ async fn until_counted(
     target: CountTarget<'_>,
     before: (u64, u64),
     sent: u64,
-    skipped: &AtomicU64,
-) -> Result<()> {
+    correlation: (&str, &mut Receipts, &Mutex<Vec<EndedNoWorker>>),
+) -> Result<Vec<EndedNoWorker>> {
+    let (send_name, receipts, ended_no_worker) = correlation;
     let deadline = Instant::now() + COUNT_TIMEOUT;
+    let mut last_needed = (sent, sent);
     let arrived = async {
         loop {
             // A failure read with the count fails the step, though the count was reached.
@@ -223,11 +271,27 @@ async fn until_counted(
             while let Some(ended) = open.try_join_next() {
                 ended??;
             }
-            let pre_dispatch = skipped.load(Ordering::Acquire) & u64::from(u32::MAX);
-            let needed = sent.saturating_sub(pre_dispatch);
+            let snap = ended_no_worker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let needed = if snap.is_empty() {
+                (sent, sent)
+            } else {
+                for (n, _, echoed) in &snap {
+                    if let Some(id) = echoed.as_deref().filter(|id| is_acceptable_inbound_id(id)) {
+                        receipts.rebind(send_name, *n, id);
+                    }
+                }
+                let (records, collected) = beside_open(open, bed.collect_receipts(client)).await?;
+                collected?;
+                receipts.ingest(records);
+                needed_after_ended(bed, send_name, target, sent, &snap, receipts)
+            };
+            last_needed = needed;
             // A count read after the step's time does not end the wait.
-            if target.reached(before, count, needed) && Instant::now() < deadline {
-                return Ok::<(), anyhow::Error>(());
+            if target.reached_sides(before, count, needed) && Instant::now() < deadline {
+                return Ok::<Vec<EndedNoWorker>, anyhow::Error>(snap);
             }
             bed.all_alive()?;
             beside_open(open, sleep(POLL)).await?;
@@ -235,16 +299,13 @@ async fn until_counted(
     };
     match timeout(COUNT_TIMEOUT, arrived).await {
         Ok(arrived) => arrived,
-        Err(_) => {
-            let pre_dispatch = skipped.load(Ordering::Acquire) & u64::from(u32::MAX);
-            let needed = sent.saturating_sub(pre_dispatch);
-            bail!(
-                "within {} s {} did not count the {needed} open requests of the step: a worker counts \
-                 generation requests alone, and one that the gateway holds back reaches none",
-                COUNT_TIMEOUT.as_secs(),
-                target.describe()
-            )
-        }
+        Err(_) => bail!(
+            "within {} s {} did not count the {} open requests of the step: a worker counts \
+             generation requests alone, and one that the gateway holds back reaches none",
+            COUNT_TIMEOUT.as_secs(),
+            target.describe(),
+            last_needed.0.max(last_needed.1)
+        ),
     }
 }
 
@@ -321,7 +382,7 @@ fn requests(
                 _ => None,
             };
             if let Some(selected) = selected {
-                if crate::receipts::is_acceptable_inbound_id(&selected) {
+                if is_acceptable_inbound_id(&selected) {
                     receipts.rebind(&send.name, number, &selected);
                 }
             }
