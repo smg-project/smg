@@ -902,7 +902,7 @@ It builds the protocol and the clients, and no part of the controller.
 - It dials and asks `Leader`, opens a session and sends one decision at a time.
 
 - It reads the session's frames at each report: a pushed spec leaves the stream's window then.
-  Its `Hello` says no `reads_counts`, so a controller sends it no count frame.
+  Its `Hello` says no `reads_counts`, so a controller sends it no count frame and no `HashingPush`.
   A client that reports nothing reads none.
   A gateway that stays holds a `Link`, which reads every frame.
 
@@ -973,8 +973,13 @@ The call takes no principal.
 
 - Start with `Hello` naming the caller and a protocol range containing 2 or 3.
 
-- `Welcome` returns identity, limits and the spec generation in force, 0 where the controller runs none.
-  It leaves needs and hashing unset.
+- `Welcome` returns identity, limits, the spec generation in force (0 where the controller runs none) and each model's block size of record in `hashing`.
+  It leaves `needs` unset.
+
+- A size of record that moves behind the `Welcome` is told again in a `HashingPush` (`ControllerFrame.hashing`), the list whole, within a tenth of the grace period.
+  It goes to a session whose `Hello` sets `reads_counts`, and a reader that knows no such frame reads past it.
+
+- A gateway of this build reads neither list: it hashes a prompt by the spec's `view.block_size`, or by 16 tokens.
 
 - A new session replaces the earlier one for that gateway.
   Hello can restore vetoes.

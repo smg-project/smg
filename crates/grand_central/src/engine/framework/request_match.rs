@@ -4,8 +4,6 @@
 #[cfg(feature = "in-process")]
 use std::{collections::BTreeMap, mem::discriminant, sync::Arc};
 
-#[cfg(doc)]
-use super::BesideAPair;
 use super::{
     profile_index, slot, ByModel, Engine, Entry, Marks, Plan, Profile, PAIR_SIDES, PHASES,
 };
