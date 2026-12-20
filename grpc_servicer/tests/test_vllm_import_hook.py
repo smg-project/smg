@@ -7,6 +7,7 @@ import importlib.abc
 import importlib.machinery
 import importlib.util
 import sys
+import threading
 import types
 from collections.abc import Iterator
 from typing import Any
@@ -51,6 +52,7 @@ def _install_parent_packages(monkeypatch: pytest.MonkeyPatch) -> None:
     kv_mod.KVEventBatch = _FakeKVEventBatch  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "vllm.distributed.kv_events", kv_mod)
 
+    # setitem records absence or prior module so teardown cleans up imported fakes.
     for target in (*launcher_switch.LAUNCHER_MODULES, _ENGINE_CORE_TARGET):
         monkeypatch.setitem(sys.modules, target, types.ModuleType(target))
         del sys.modules[target]
@@ -384,11 +386,12 @@ def test_launcher_finder_binds_every_known_launcher_name(
     _assert_hook_applied("launcher_switch", module)
 
 
+@pytest.mark.parametrize("prewrapped", [False, True], ids=["raw", "prewrapped"])
 def test_overlapping_finders_compose_without_recursion_or_double_wrap(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, prewrapped: bool
 ) -> None:
     """Two distinct PostExecFinders targeting the same module compose without
-    recursing, and a spec whose loader already wraps a hook is not wrapped twice."""
+    recursing on an unwrapped loader and do not double-wrap a prewrapped one."""
     _install_parent_packages(monkeypatch)
     sys.meta_path.clear()
 
@@ -403,17 +406,18 @@ def test_overlapping_finders_compose_without_recursion_or_double_wrap(
     import_hook.install_post_exec_finder(_LAUNCHER_TARGET, first)
     import_hook.install_post_exec_finder(_LAUNCHER_TARGET, second)
     raw_loader = _ExecLoader("launcher_switch")
-    prewrapped_spec = importlib.machinery.ModuleSpec(
-        _LAUNCHER_TARGET, import_hook.PostExecLoader(raw_loader, first)
+    downstream_loader: Any = (
+        import_hook.PostExecLoader(raw_loader, first) if prewrapped else raw_loader
     )
+    downstream_spec = importlib.machinery.ModuleSpec(_LAUNCHER_TARGET, downstream_loader)
 
-    class _PrewrappedFinder(importlib.abc.MetaPathFinder):
+    class _DownstreamFinder(importlib.abc.MetaPathFinder):
         def find_spec(
             self, fullname: str, path: Any = None, target: Any = None
         ) -> importlib.machinery.ModuleSpec | None:
-            return prewrapped_spec if fullname == _LAUNCHER_TARGET else None
+            return downstream_spec if fullname == _LAUNCHER_TARGET else None
 
-    sys.meta_path.append(_PrewrappedFinder())
+    sys.meta_path.append(_DownstreamFinder())
 
     spec = importlib.util.find_spec(_LAUNCHER_TARGET)
     assert spec is not None and isinstance(spec.loader, import_hook.PostExecLoader)
@@ -424,6 +428,74 @@ def test_overlapping_finders_compose_without_recursion_or_double_wrap(
 
     importlib.import_module(_LAUNCHER_TARGET)
     assert order == ["first", "second"]
+
+
+def test_uninstall_preserves_concurrent_meta_path_insertions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Uninstalling an absent or present finder must not overwrite concurrent
+    sys.meta_path insertions, and concurrent install/uninstall calls serialize."""
+
+    def noop(mod: types.ModuleType) -> None:
+        pass
+
+    # Deterministic interleaving: another thread inserts at index 0 mid-scan.
+    for remove_present in (False, True):
+        third_party = _StaticSpecFinder("vllm._third_party", None)
+        target_finder = import_hook.PostExecFinder(_LAUNCHER_TARGET, noop)
+        injected = False
+
+        class _InterleavingMetaPath(list[Any]):
+            def __iter__(self) -> Iterator[Any]:
+                nonlocal injected
+                snapshot = list(super().__iter__())
+                if not injected:
+                    injected = True
+                    self.insert(0, third_party)
+                return iter(snapshot)
+
+        initial = [target_finder] if remove_present else []
+        monkeypatch.setattr(sys, "meta_path", _InterleavingMetaPath(initial))
+        removed = import_hook.uninstall_post_exec_finder(target_finder)
+        assert third_party in sys.meta_path
+        assert target_finder not in sys.meta_path
+        assert removed is remove_present
+
+    # Multi-threaded check: concurrent absent-uninstalls and installs lose nothing.
+    monkeypatch.setattr(sys, "meta_path", [])
+    absent = import_hook.PostExecFinder("vllm._never_installed", noop)
+    installed: list[import_hook.PostExecFinder] = []
+    barrier = threading.Barrier(2)
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def installer() -> None:
+        try:
+            barrier.wait()
+            for i in range(400):
+                installed.append(import_hook.install_post_exec_finder(f"vllm._t{i}", noop))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    def uninstaller() -> None:
+        try:
+            barrier.wait()
+            while not stop.is_set():
+                assert import_hook.uninstall_post_exec_finder(absent) is False
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=installer)
+    t2 = threading.Thread(target=uninstaller)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert not errors
+    assert len(installed) == 400
+    assert {id(f) for f in installed} == {id(f) for f in sys.meta_path}
 
 
 def test_loader_and_finder_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:

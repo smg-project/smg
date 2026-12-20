@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 PostExecHook = Callable[[types.ModuleType], Any]
+_META_PATH_LOCK = threading.RLock()
 
 
 def _normalize_targets(targets: str | Iterable[str]) -> frozenset[str]:
@@ -109,21 +110,29 @@ def install_post_exec_finder(
 ) -> PostExecFinder:
     """Install a :class:`PostExecFinder` at ``sys.meta_path[0]``, idempotently."""
     target_set = _normalize_targets(targets)
-    for finder in list(sys.meta_path):
-        if (
-            isinstance(finder, PostExecFinder)
-            and finder.targets == target_set
-            and _same_hook(finder.post_exec, post_exec)
-        ):
-            return finder
-    finder = PostExecFinder(target_set, post_exec)
-    sys.meta_path.insert(0, finder)
-    return finder
+    with _META_PATH_LOCK:
+        for finder in list(sys.meta_path):
+            if (
+                isinstance(finder, PostExecFinder)
+                and finder.targets == target_set
+                and _same_hook(finder.post_exec, post_exec)
+            ):
+                return finder
+        finder = PostExecFinder(target_set, post_exec)
+        sys.meta_path.insert(0, finder)
+        return finder
 
 
 def uninstall_post_exec_finder(finder: PostExecFinder) -> bool:
     """Remove ``finder`` from ``sys.meta_path`` by identity; returns whether it was present."""
-    kept = [entry for entry in sys.meta_path if entry is not finder]
-    removed = len(kept) != len(sys.meta_path)
-    sys.meta_path[:] = kept
-    return removed
+    removed = False
+    with _META_PATH_LOCK:
+        while True:
+            for index, entry in enumerate(list(sys.meta_path)):
+                if entry is finder:
+                    if index < len(sys.meta_path) and sys.meta_path[index] is finder:
+                        del sys.meta_path[index]
+                        removed = True
+                    break
+            else:
+                return removed
