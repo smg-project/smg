@@ -1625,3 +1625,94 @@ async fn real_refreshes_and_metadata_changes_still_advance_publication() {
         "departed rank advances publication"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_reversed_rank_fallback_poll_replay_preserves_publication_and_cursor() {
+    let (registry, monitor) = build_monitor();
+    let worker = overload_worker("http://w-rev:1");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let asked = time::Instant::now().into_std();
+    let received = asked + Duration::from_millis(1);
+    monitor.apply_pushed_load(&worker, 0, &pushed(2), received);
+    monitor.apply_pushed_load(&worker, 1, &pushed(4), received);
+    monitor.flush_pushed();
+    let before = monitor.load_snapshot();
+    let before_pub = before
+        .scored_for(worker.as_ref())
+        .expect("flushed push")
+        .0
+        .publication;
+    let before_cursor = before.cursor();
+
+    let mut reversed = answer_of(1, 9);
+    reversed.dp_rank_count = 2;
+    reversed.loads.push(answer_of(0, 8).loads.remove(0));
+    finish_poll(
+        &monitor,
+        open_poll(
+            &monitor,
+            std::slice::from_ref(&worker),
+            asked,
+            Some(reversed),
+        ),
+    )
+    .await;
+
+    let after = monitor.load_snapshot();
+    let after_pub = after
+        .scored_for(worker.as_ref())
+        .expect("replayed push")
+        .0
+        .publication;
+    assert_eq!(after_pub, before_pub);
+    assert_eq!(after.cursor(), before_cursor);
+}
+
+#[tokio::test(start_paused = true)]
+async fn suppressed_replays_do_not_increment_published_poll_rows() {
+    let ranks = PolledRanks {
+        newer: vec![0],
+        leaving: Vec::new(),
+    };
+    let (registry, monitor, sink) = build_recording(PollMode::Poll, ranks, true, false);
+    let replayed = overload_worker("http://w-rep:1");
+    let fresh = overload_worker("http://w-fresh:1");
+    registry
+        .register(Arc::clone(&replayed))
+        .expect("registered");
+    registry.register(Arc::clone(&fresh)).expect("registered");
+    let asked = time::Instant::now().into_std();
+    let received = asked + Duration::from_millis(1);
+    monitor.apply_pushed_load(&replayed, 0, &pushed(3), received);
+    monitor.flush_pushed();
+
+    let before_rows = monitor.poll_totals().rows;
+    let single = std::slice::from_ref(&replayed);
+    finish_poll(
+        &monitor,
+        open_poll(&monitor, single, asked, Some(answer_of(0, 9))),
+    )
+    .await;
+    assert_eq!(monitor.poll_totals().rows, before_rows);
+
+    sink.said.lock().clear();
+    let run = monitor.polls.lock().run;
+    let members = [Arc::clone(&replayed), Arc::clone(&fresh)];
+    let mut fresh_load = answer_of(0, 5);
+    fresh_load.dp_rank_count = 2;
+    fresh_load.loads.push(answer_of(1, 6).loads.remove(0));
+    let answers = vec![
+        PollAnswer::new(
+            asked,
+            None,
+            vec![(Arc::clone(&replayed), Some(answer_of(0, 9)))],
+        ),
+        PollAnswer::new(asked, None, vec![(Arc::clone(&fresh), Some(fresh_load))]),
+    ];
+    assert!(monitor.publish_polled(run, replayed.model_id(), &members, answers));
+    assert_eq!(monitor.poll_totals().rows, before_rows + 2);
+    assert!(sink.said.lock().iter().any(|event| matches!(
+        event,
+        Said::Tick(2, reports) if reports.len() == 2
+    )));
+}

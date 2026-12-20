@@ -685,6 +685,12 @@ struct MergedPoll {
     replayed_push: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct PollMerge {
+    carries_capacity: bool,
+    replayed_push: bool,
+}
+
 /// What one poll says of a worker's DP rank width.
 struct PolledWidth {
     declared: usize,
@@ -1784,11 +1790,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
-        let dropped_from_verdict = excluded || departed;
-        replayed_push &= pushed > 0 && pushed == load.loads.len() && !dropped_from_verdict;
+        replayed_push &= pushed > 0 && pushed == load.loads.len() && !excluded && !departed;
         MergedPoll {
             pushed,
-            dropped_from_verdict,
+            dropped_from_verdict: excluded || departed,
             replayed_push,
         }
     }
@@ -1906,7 +1911,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let times = (answer.asked, answer.received);
             let merged =
                 self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
-            for ((worker, response), (cap, replayed)) in engine.into_iter().zip(merged) {
+            for ((worker, response), merge) in engine.into_iter().zip(merged) {
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
@@ -1921,11 +1926,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 let mut report = LoadOutcome::report(Arc::clone(&load));
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
-                } else if replayed {
+                } else if merge.replayed_push {
                     report = report.replayed();
                 }
                 outcomes.push((Arc::clone(&worker), report));
-                group_loads.push((worker, load, cap));
+                group_loads.push((worker, load, merge.carries_capacity));
             }
         }
         debug!(
@@ -1933,13 +1938,14 @@ impl<G: Generation> WorkerMonitor<G> {
             group_loads.len(),
             outcomes.len()
         );
-        if !outcomes.is_empty() {
-            self.load_state.publish(outcomes);
-        }
+        let skipped = self.load_state.publish(outcomes);
         drop(reports);
         if !group_loads.is_empty() {
             let rows = group_loads.iter().map(|(_, load, _)| load.loads.len());
-            self.poll_counts.published(rows.sum());
+            let published = rows.sum::<usize>().saturating_sub(skipped);
+            if published > 0 {
+                self.poll_counts.published(published);
+            }
         }
         self.end_tick(workers, &group_loads);
         true
@@ -1962,7 +1968,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut reports = self.pushed_reports.lock();
         self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
             .into_iter()
-            .map(|(capacity, _)| capacity)
+            .map(|merge| merge.carries_capacity)
             .collect()
     }
 
@@ -1988,9 +1994,9 @@ impl<G: Generation> WorkerMonitor<G> {
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
         retired: &FxHashMap<usize, u64>,
-    ) -> Vec<(bool, bool)> {
+    ) -> Vec<PollMerge> {
         if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
-            return vec![(false, false); engine.len()];
+            return vec![PollMerge::default(); engine.len()];
         }
         for (worker, response) in &mut *engine {
             if let Some(load) = response.as_mut() {
@@ -2065,7 +2071,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                 }
             }
-            capacity.push((carries_capacity, merged.replayed_push));
+            capacity.push(PollMerge {
+                carries_capacity,
+                replayed_push: merged.replayed_push,
+            });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
                     let member = PolledMember {

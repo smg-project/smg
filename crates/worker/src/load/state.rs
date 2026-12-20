@@ -26,9 +26,9 @@
 //!   the publish instant), so a policy that books dispatches locally can
 //!   release the ones a report already reflects when it reads the report.
 //! - **Admission reads the latest publication per registration.** A start
-//!   fills only an empty history. Reports and withdrawals supersede it.
-//!   A failed fetch or registry rebuild preserves the publication and
-//!   sample time. A stop clears them for the next run.
+//!   fills only an empty history. Reports and withdrawals supersede it. A
+//!   failed fetch, a rebuild or a replay of a published push keeps the
+//!   publication and sample time. A stop clears them for the next run.
 //! - **A failed fetch retires the live row.** Admission judges the retained
 //!   report's age itself. Scoring ([`LoadSnapshot::report_or_kept_for_worker`])
 //!   checks the worker object that produced the report and keeps it only for
@@ -265,7 +265,7 @@ impl<'a> LoadUpdate<'a> {
 pub struct LoadSample<'a> {
     pub load: &'a WorkerLoadResponse,
     pub sampled_at: Instant,
-    /// Orders samples across monitor runs. A retained sample keeps its number.
+    /// Orders samples across monitor runs. Retained samples and exact push replays keep it.
     pub publication: u64,
     /// A starting record, which no engine stated: it says the worker is idle,
     /// but not which sends its engine has seen.
@@ -526,12 +526,8 @@ impl LoadSnapshot {
         &self,
         worker: &dyn Worker,
     ) -> Option<(&WorkerLoadResponse, Instant, Option<NonZeroU32>)> {
-        let entry = self
-            .entries
-            .get(worker.url())
-            .filter(|entry| entry.matches_worker(worker))?;
-        let sample = entry.sample.as_ref().filter(|s| s.scored())?;
-        Some((&sample.load, sample.sampled_at, sample.decode_slot))
+        let (sample, slot) = self.scored_for(worker)?;
+        Some((sample.load, sample.sampled_at, slot))
     }
 
     /// The live or retained report only if `worker` produced it. The registry
@@ -567,13 +563,12 @@ impl LoadSnapshot {
     /// publication number, which a report retained after a failed fetch keeps.
     #[inline]
     pub fn scored_for(&self, worker: &dyn Worker) -> Option<(LoadSample<'_>, Option<NonZeroU32>)> {
-        let entry = self.entries.get(worker.url())?;
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|entry| entry.matches_worker(worker))?;
         let scored = entry.sample.as_ref().filter(|s| s.scored())?;
-        let sample = entry
-            .update()
-            .sample()
-            .filter(|_| entry.matches_worker(worker))?;
-        Some((sample, scored.decode_slot))
+        Some((entry.update().sample()?, scored.decode_slot))
     }
 
     /// [`Self::report_for`] with the report's publication number and whether
@@ -940,20 +935,22 @@ impl<G: Generation> LoadState<G> {
     /// Only the current Ready registration may change a URL's load. Check
     /// every outcome under the writer lock and mirror scored changes to the
     /// engine gauges once the watch lock is released.
-    pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) {
+    pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
-            return;
+            return 0;
         }
         Self::read_baselines(&mut outcomes);
         let mut gauges = self.gauges.lock();
         let mut touched = Vec::new();
-        self.rebuild(|snapshot, changed| self.apply(snapshot, outcomes, &mut touched, changed));
+        let mut skipped = 0;
+        self.rebuild(|s, changed| skipped = self.apply(s, outcomes, &mut touched, changed));
         if !touched.is_empty() {
             // Every writer holds `gauges` across its rebuild: this is the snapshot it published.
             let mut updates = Vec::new();
             collect_gauge_updates(&self.snapshot(), touched, &mut updates);
             gauges.sync(&self.registry, updates);
         }
+        skipped
     }
 
     /// Read each report's local in-flight baseline at its sample, outside
@@ -974,9 +971,10 @@ impl<G: Generation> LoadState<G> {
         outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>,
         touched: &mut Vec<Arc<str>>,
         changed: &mut ChangedBuilder,
-    ) {
+    ) -> usize {
         let now = Instant::now();
         let publication = next_publication();
+        let mut skipped = 0;
         for (worker, outcome) in outcomes {
             if !self.is_current_incarnation(&worker) {
                 continue;
@@ -999,6 +997,7 @@ impl<G: Generation> LoadState<G> {
                     if report.replayed
                         && earlier.is_some_and(|old| same_published_push(old, &report))
                     {
+                        skipped += report.load.loads.len();
                         continue;
                     }
                     report.measure_decode(worker.as_ref(), &mut snapshot.counts);
@@ -1070,6 +1069,7 @@ impl<G: Generation> LoadState<G> {
                 changed.record(key);
             }
         }
+        skipped
     }
 
     /// Replacement can preserve a URL and runtime. Only the registered
@@ -1265,7 +1265,6 @@ fn collect_gauge_updates(
     }
 }
 
-/// Whether a poll's replayed push matches the live report already on file.
 fn same_published_push(old: &Reading, new: &Reading) -> bool {
     let (ol, nl) = (&old.load, &new.load);
     old.state == SampleState::Live
@@ -1275,14 +1274,17 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
         && ol.dp_rank_count == nl.dp_rank_count
         && ol.dp_rank_count_unverified == nl.dp_rank_count_unverified
         && ol.loads.len() == nl.loads.len()
-        && ol.loads.iter().zip(&nl.loads).all(|(o, n)| {
-            o.dp_rank == n.dp_rank
-                && o.sampled_at == n.sampled_at
-                && o.verdict_excluded == n.verdict_excluded
-                && o.is_placeholder == n.is_placeholder
-                && o.num_running_reqs == n.num_running_reqs
-                && o.num_waiting_reqs == n.num_waiting_reqs
-                && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens
+        && ol.loads.iter().enumerate().all(|(i, o)| {
+            ol.loads[..i].iter().all(|p| p.dp_rank != o.dp_rank)
+                && nl.loads.iter().any(|n| {
+                    n.dp_rank == o.dp_rank
+                        && o.sampled_at == n.sampled_at
+                        && o.verdict_excluded == n.verdict_excluded
+                        && o.is_placeholder == n.is_placeholder
+                        && o.num_running_reqs == n.num_running_reqs
+                        && o.num_waiting_reqs == n.num_waiting_reqs
+                        && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens
+                })
         })
 }
 
@@ -1551,15 +1553,31 @@ mod tests {
         assert_eq!(pub_of(&state.snapshot()), p1);
         assert_eq!(state.publish_count(), count1);
 
-        // Changing verification metadata, waiting count, or retiring advances publication.
-        for changed in [
-            LoadOutcome::report(make(2, 1, 1, true)).replayed(),
-            LoadOutcome::report(make(2, 2, 1, false)).replayed(),
-            LoadOutcome::report(Arc::clone(&base)).replayed().retired(),
+        // Each case starts from `base` so only its own field differs.
+        for (changed, expected_unverified, expected_waiting) in [
+            (LoadOutcome::report(make(2, 1, 1, true)).replayed(), true, 1),
+            (
+                LoadOutcome::report(make(2, 2, 1, false)).replayed(),
+                false,
+                2,
+            ),
+            (
+                LoadOutcome::report(Arc::clone(&base)).replayed().retired(),
+                false,
+                1,
+            ),
         ] {
+            state.publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::report(Arc::clone(&base)),
+            )]);
             let before = pub_of(&state.snapshot());
             state.publish(vec![(Arc::clone(&worker), changed)]);
-            assert!(pub_of(&state.snapshot()) > before);
+            let snap = state.snapshot();
+            let (sample, _) = snap.scored_for(worker.as_ref()).expect("scored");
+            assert!(sample.publication > before);
+            assert_eq!(sample.load.dp_rank_count_unverified, expected_unverified);
+            assert_eq!(sample.load.loads[0].num_waiting_reqs, expected_waiting);
         }
     }
 
