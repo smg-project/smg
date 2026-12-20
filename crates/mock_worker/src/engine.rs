@@ -1773,7 +1773,13 @@ impl BlockPool {
         capacity.saturating_sub(self.referenced()) >= n
     }
 
-    fn force_reserve(&mut self, n: u64) {
+    fn force_reserve(&mut self, n: u64, capacity: u64, evicted: &mut Vec<u64>) {
+        while capacity.saturating_sub(self.allocated) < n {
+            match self.evict_lru() {
+                Some(h) => evicted.push(h),
+                None => break,
+            }
+        }
         self.allocated += n;
     }
 
@@ -2225,22 +2231,27 @@ impl SchedulerState {
                 self.pool.hit(*k);
             }
             let mut freed = Vec::new();
-            let room = (!p.reserve_full_isl || self.pool.fits(need_full, p.capacity_blocks()))
-                && self.pool.reserve(need, p.capacity_blocks(), &mut freed);
+            let capacity = p.capacity_blocks();
+            let reserved = (!p.reserve_full_isl || self.pool.fits(need_full, capacity))
+                && self.pool.reserve(need, capacity, &mut freed);
+            let room = if reserved {
+                true
+            } else if self.running.is_empty() {
+                self.pool.force_reserve(need, capacity, &mut freed);
+                true
+            } else {
+                false
+            };
             evicted.extend(freed.iter().copied());
             self.push_removed(&mut kv, freed, p);
             if !room {
-                if self.running.is_empty() {
-                    self.pool.force_reserve(need);
-                } else {
-                    let Some(front) = self.waiting.front() else {
-                        break;
-                    };
-                    for k in &front.keys[..cached_blocks] {
-                        self.pool.unref(*k);
-                    }
+                let Some(front) = self.waiting.front() else {
                     break;
+                };
+                for k in &front.keys[..cached_blocks] {
+                    self.pool.unref(*k);
                 }
+                break;
             }
             let running_at_admit = self.running.len() as u32;
             let waiting_at_admit = self.waiting.len() as u32;
@@ -2476,7 +2487,8 @@ impl SchedulerState {
                 break Ok(());
             }
             if self.running.len() == 1 {
-                self.pool.force_reserve(need);
+                self.pool
+                    .force_reserve(need, p.capacity_blocks(), &mut freed);
                 break Ok(());
             }
             let victim = self.running.len() - 1;
@@ -5291,22 +5303,37 @@ mod tests {
             assert!(pool.register(h));
         }
         pool.unref_request(&[1, 2]);
-        pool.force_reserve(4);
+        let mut forced_evicted = Vec::new();
+        pool.force_reserve(4, 2, &mut forced_evicted);
+        assert_eq!(forced_evicted, vec![2, 1]);
         assert_eq!(
             (pool.allocated, pool.referenced(), pool.free_lru.len()),
+            (4, 4, 0)
+        );
+
+        let mut over = BlockPool {
+            allocated: 6,
+            ..Default::default()
+        };
+        for h in 1..=2u64 {
+            assert!(over.register(h));
+        }
+        over.unref_request(&[1, 2]);
+        assert_eq!(
+            (over.allocated, over.referenced(), over.free_lru.len()),
             (6, 4, 2)
         );
-        assert!(pool.fits(0, 2));
-        assert!(!pool.fits(1, 2));
-        assert!(!pool.fits(2, 2));
+        assert!(over.fits(0, 2));
+        assert!(!over.fits(1, 2));
+        assert!(!over.fits(2, 2));
         let mut evicted = Vec::new();
-        assert!(!pool.reserve(2, 2, &mut evicted));
+        assert!(!over.reserve(2, 2, &mut evicted));
         assert!(
             evicted.is_empty(),
             "refused reserve must not evict: {evicted:?}"
         );
-        assert_eq!(pool.refs.len(), 2);
-        assert_eq!(pool.allocated, 6);
+        assert_eq!(over.refs.len(), 2);
+        assert_eq!(over.allocated, 6);
 
         let mut idle = BlockPool {
             allocated: 5,
@@ -5330,14 +5357,13 @@ mod tests {
         assert_eq!(idle.allocated, 2);
 
         let mut partial = BlockPool {
-            allocated: 4,
+            allocated: 6,
             ..Default::default()
         };
         for h in 1..=4u64 {
             assert!(partial.register(h));
         }
         partial.unref_request(&[1, 2, 3, 4]);
-        partial.force_reserve(2);
         assert_eq!((partial.allocated, partial.referenced()), (6, 2));
         assert!(!partial.fits(3, 4));
         let mut evicted = Vec::new();
@@ -5390,11 +5416,12 @@ mod tests {
                 &mirror_keys,
                 &format!("reserve_full_isl={reserve_full_isl} pass 1"),
             );
-            assert!(
-                step1.evicted.is_empty(),
-                "reserve_full_isl={reserve_full_isl}: refused admission should not evict idle blocks"
+            assert_eq!(
+                step1.evicted.len(),
+                2,
+                "reserve_full_isl={reserve_full_isl}: forced admission reclaims and publishes r0's idle blocks"
             );
-            assert_eq!(st.pool.refs.len(), 5);
+            assert_eq!(st.pool.refs.len(), 3);
             assert_eq!(st.waiting.len(), 1, "r2 waits while oversized r1 runs");
 
             for pass in 2..20 {
@@ -5416,6 +5443,44 @@ mod tests {
                 "pool returns within capacity once r2 runs: {}",
                 st.pool.allocated
             );
+        }
+    }
+
+    #[test]
+    fn consecutive_oversized_requests_reclaim_idle_blocks_without_unbounded_growth() {
+        for reserve_full_isl in [true, false] {
+            let p = EngineParams {
+                block_size: 4,
+                kv_capacity_tokens: 8,
+                max_batched_tokens: 64,
+                max_running: 2,
+                prefix_cache: true,
+                reserve_full_isl,
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let mut event_keys = BTreeSet::new();
+            let mut mirror_keys = BTreeSet::new();
+            for i in 0..5u32 {
+                let base = (i + 1) * 100;
+                let (r, _rx) = req(&format!("big-{i}"), (base..base + 12).collect(), 0);
+                st.enqueue(r, &p);
+                let step = st.step(&p);
+                apply_step_cache(&step, &mut event_keys, &mut mirror_keys);
+                assert_cache_views_match(
+                    &st,
+                    &event_keys,
+                    &mirror_keys,
+                    &format!("reserve_full_isl={reserve_full_isl} req {i}"),
+                );
+                assert_eq!(
+                    step.evicted.len(),
+                    if i == 0 { 0 } else { 3 },
+                    "reserve_full_isl={reserve_full_isl} req {i}: previous idle blocks reclaimed"
+                );
+                assert_eq!(st.pool.refs.len(), 3);
+                assert_eq!(st.pool.allocated, 3);
+            }
         }
     }
 
