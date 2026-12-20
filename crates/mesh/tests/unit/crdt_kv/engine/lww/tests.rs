@@ -16,7 +16,7 @@ fn gc_tombstones_preserves_unlocked_waiting_writer_key_lock() {
     let waiting_writer_lock = engine.key_lock_for("k");
     assert_eq!(Arc::strong_count(&waiting_writer_lock), 2);
 
-    assert_eq!(engine.gc_tombstones(Duration::ZERO), 1);
+    assert_eq!(engine.gc_tombstones(Duration::ZERO), 0);
 
     let next_writer_lock = engine.key_lock_for("k");
     assert!(
@@ -27,7 +27,9 @@ fn gc_tombstones_preserves_unlocked_waiting_writer_key_lock() {
 
     drop(next_writer_lock);
     engine.try_cleanup_key_lock("k", &waiting_writer_lock);
+    drop(waiting_writer_lock);
     assert!(!engine.key_locks.contains_key("k"));
+    assert_eq!(engine.gc_tombstones(Duration::ZERO), 1);
 }
 
 #[test]
@@ -68,4 +70,28 @@ fn gc_tombstones_removes_unreferenced_tombstone_key_lock() {
 
     assert_eq!(engine.gc_tombstones(Duration::ZERO), 1);
     assert!(!engine.key_locks.contains_key("k"));
+}
+
+#[test]
+fn gc_tombstones_reclaims_lock_orphaned_after_concurrent_cleanup() {
+    let engine = new_engine();
+    engine.put_local("k", b"v".to_vec());
+    assert_eq!(engine.delete_local("k"), Some(b"v".to_vec()));
+
+    let first_writer = engine.key_lock_for("k");
+    let second_writer = engine.key_lock_for("k");
+    engine.try_cleanup_key_lock("k", &first_writer);
+    engine.try_cleanup_key_lock("k", &second_writer);
+    assert!(engine.key_locks.contains_key("k"));
+
+    drop(first_writer);
+    let first_gc = engine.gc_tombstones(Duration::ZERO);
+    drop(second_writer);
+    let second_gc = engine.gc_tombstones(Duration::ZERO);
+
+    assert_eq!(
+        (first_gc, second_gc, engine.key_locks.contains_key("k")),
+        (0, 1, false),
+        "GC orphaned key_locks entry instead of deferring tombstone purge"
+    );
 }
