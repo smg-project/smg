@@ -1243,15 +1243,31 @@ async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
         );
     }
 
-    resp.expire_response(&id, Duration::ZERO)
+    for key in &keys {
+        let _: () = redis::cmd("PEXPIRE")
+            .arg(key)
+            .arg(1_300)
+            .query_async(&mut server)
+            .await
+            .expect("seed 1300 ms PEXPIRE");
+    }
+    resp.expire_response(&id, Duration::from_secs(1))
         .await
-        .expect("clamp Duration::ZERO to 1 s");
+        .expect("tighten 1300 ms to 1000 ms");
     for key in &keys {
         let left = pttl(&mut server, key).await;
         assert!(
-            left == -2 || (left > 0 && left <= 1_000),
-            "{key}: {left} ms"
+            left > 0 && left <= 1_000,
+            "{key}: expected <= 1000 ms, got {left} ms"
         );
+    }
+
+    resp.expire_response(&id, Duration::ZERO)
+        .await
+        .expect("clamp Duration::ZERO to 1 ms");
+    for key in &keys {
+        let left = pttl(&mut server, key).await;
+        assert!(left == -2 || (0..=1).contains(&left), "{key}: {left} ms");
     }
     resp.delete_response(&id).await.expect("delete response");
 

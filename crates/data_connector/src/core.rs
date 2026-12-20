@@ -940,8 +940,8 @@ pub trait ResponseStorage: Send + Sync {
     /// Request expiry after `after` where the store supports deadlines. Monotonic: a store with
     /// deadlines never moves an existing earlier deadline later (it sets a missing deadline or
     /// tightens a later one, leaving an already-earlier deadline or missing record untouched;
-    /// sub-second durations clamp to 1 s on second-resolution backends). The default sets none;
-    /// stores without deadlines rely on [`Self::delete_unstored_older_than`].
+    /// sub-millisecond durations clamp to 1 ms on millisecond-resolution backends). The default
+    /// sets none; stores without deadlines rely on [`Self::delete_unstored_older_than`].
     async fn expire_response(
         &self,
         response_id: &ResponseId,

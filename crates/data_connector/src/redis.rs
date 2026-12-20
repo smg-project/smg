@@ -1783,18 +1783,30 @@ impl ResponseStorage for RedisResponseStorage {
 
         // The record and the output-item keys pointing at it go together;
         // the identifier index tolerates a member whose record is gone.
-        let mut keys = self
-            .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
-            .await?;
-        keys.push(key);
-        let seconds = i64::try_from(after.as_secs().max(1)).unwrap_or(i64::MAX);
+        let mut keys = vec![key];
+        keys.extend(self.output_item_keys_of_many(&mut conn, &keys).await?);
+        let millis = i64::try_from(after.as_millis().max(1)).unwrap_or(i64::MAX);
+        let mut pipe = redis::pipe();
+        pipe.ignore_errors();
         for key in &keys {
-            let _: i64 = EXPIRE_IF_EARLIER
-                .key(key)
-                .arg(seconds)
-                .invoke_async(&mut conn)
+            pipe.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+        }
+        let mut results: Vec<redis::RedisResult<i64>> = pipe
+            .query_async(&mut conn)
+            .await
+            .map_err(ResponseStorageError::from_redis)?;
+        if results.iter().any(|r| r.as_ref().is_err_and(is_noscript)) {
+            EXPIRE_IF_EARLIER
+                .load_async(&mut conn)
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
+            results = pipe
+                .query_async(&mut conn)
+                .await
+                .map_err(ResponseStorageError::from_redis)?;
+        }
+        for result in results {
+            result.map_err(ResponseStorageError::from_redis)?;
         }
         Ok(())
     }
@@ -1911,6 +1923,10 @@ fn server_answered(error: &redis::RedisError) -> bool {
     matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
 }
 
+fn is_noscript(error: &redis::RedisError) -> bool {
+    error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
+}
+
 /// [`store_script`] of [`ResponseStorage::store_response`] as the client runs it, built once:
 /// its text and the hash the server knows it by are the same at every write.
 static STORE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(&store_script(false)));
@@ -1920,14 +1936,14 @@ static STORE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(&sto
 static STORE_IF_OPEN: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(&store_if_open_script()));
 
-/// Monotonic single-key expiry (`KEYS[1]`, `ARGV[1]` = seconds >= 1): sets an expiry when none
-/// exists (`-1`) or tightens a longer one (`secs < ttl`), leaving missing (`-2`), imminent (`0`),
+/// Monotonic single-key expiry (`KEYS[1]`, `ARGV[1]` = milliseconds >= 1): sets an expiry when none
+/// exists (`-1`) or tightens a longer one (`ms < pttl`), leaving missing (`-2`), imminent (`0`),
 /// and earlier/equal deadlines untouched. One key per call avoids `CROSSSLOT` on Redis Cluster.
 const EXPIRE_IF_EARLIER_SCRIPT: &str = "
-local ttl = redis.call('TTL', KEYS[1])
-local secs = tonumber(ARGV[1])
-if ttl == -1 or (ttl > 0 and secs < ttl) then
-  return redis.call('EXPIRE', KEYS[1], ARGV[1])
+local pttl = redis.call('PTTL', KEYS[1])
+local ms = tonumber(ARGV[1])
+if pttl == -1 or (pttl > 0 and ms < pttl) then
+  return redis.call('PEXPIRE', KEYS[1], ARGV[1])
 end
 return 0
 ";

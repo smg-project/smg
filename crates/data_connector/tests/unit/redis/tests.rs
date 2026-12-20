@@ -176,13 +176,16 @@ fn the_scripts_built_once_carry_the_hash_of_their_texts() {
 fn expire_if_earlier_script_tightens_only_missing_or_longer_ttls() {
     let script = EXPIRE_IF_EARLIER_SCRIPT;
     let check = script
-        .find("if ttl == -1 or (ttl > 0 and secs < ttl) then")
-        .expect("monotonic TTL guard");
+        .find("if pttl == -1 or (pttl > 0 and ms < pttl) then")
+        .expect("monotonic PTTL guard");
     let expire = script
-        .find("return redis.call('EXPIRE', KEYS[1], ARGV[1])")
-        .expect("EXPIRE call");
-    assert!(script.contains("local ttl = redis.call('TTL', KEYS[1])"));
-    assert!(script.contains("local secs = tonumber(ARGV[1])"));
+        .find("return redis.call('PEXPIRE', KEYS[1], ARGV[1])")
+        .expect("PEXPIRE call");
+    assert!(script.contains("local pttl = redis.call('PTTL', KEYS[1])"));
+    assert!(script.contains("local ms = tonumber(ARGV[1])"));
+    assert_eq!(script.matches("redis.call(").count(), 2);
+    assert_eq!(script.matches("'PEXPIRE'").count(), 1);
+    assert_eq!(script.matches("'EXPIRE'").count(), 0);
     assert!(expire > check);
     assert!(!script.contains("KEYS[2]"));
     assert!(script.trim_end().ends_with("return 0"));
@@ -1964,40 +1967,57 @@ async fn a_walk_by_pages_lists_every_row_where_links_share_a_score() {
 #[derive(Default)]
 struct FakeRedisState {
     hashes: HashMap<String, String>,
-    ttls: HashMap<String, i64>,
+    pttls: HashMap<String, i64>,
     scripts: HashMap<String, String>,
     commands: Vec<(String, String, i64)>,
+    hold_evalsha_until: usize,
     script_loads: usize,
     expires_applied: usize,
     fail_scripts: bool,
+    fail_key: Option<String>,
 }
 
 impl FakeRedisState {
-    fn put_response(&mut self, id: &str, raw: &Value, ttl: i64) {
+    fn put_response(&mut self, id: &str, raw: &Value, pttl: i64) {
         self.hashes
             .insert(format!("response:{id}"), raw.to_string());
-        self.ttls.insert(format!("response:{id}"), ttl);
+        self.pttls.insert(format!("response:{id}"), pttl);
         for item_id in output_item_ids(raw) {
-            self.ttls.insert(format!("output_item:{item_id}"), ttl);
+            self.pttls.insert(format!("output_item:{item_id}"), pttl);
         }
     }
 
-    fn run_script(&mut self, script: &str, key: &str, secs: i64) -> i64 {
-        assert!(
-            script.contains("redis.call('TTL', KEYS[1])")
-                && script.contains("tonumber(ARGV[1])")
-                && script.contains("ttl == -1 or (ttl > 0 and secs < ttl)")
-                && script.contains("redis.call('EXPIRE', KEYS[1], ARGV[1])")
-                && !script.contains("KEYS[2]"),
-            "unexpected expiry script: {script}"
-        );
-        let ttl = self.ttls.get(key).copied().unwrap_or(-2);
-        if ttl == -1 || (ttl > 0 && secs < ttl) {
-            self.ttls.insert(key.to_string(), secs);
-            self.expires_applied += 1;
-            1
+    fn run_script(&mut self, script: &str, key: &str, arg: i64) -> i64 {
+        let pttl = self.pttls.get(key).copied().unwrap_or(-2);
+        if script.contains("redis.call('PTTL', KEYS[1])") {
+            assert!(
+                script.contains("tonumber(ARGV[1])")
+                    && script.contains("pttl == -1 or (pttl > 0 and ms < pttl)")
+                    && script.contains("redis.call('PEXPIRE', KEYS[1], ARGV[1])")
+                    && script.matches("redis.call(").count() == 2
+                    && script.matches("'PEXPIRE'").count() == 1
+                    && script.matches("'EXPIRE'").count() == 0
+                    && !script.contains("KEYS[2]"),
+                "unexpected expiry script: {script}"
+            );
+            if pttl == -1 || (pttl > 0 && arg < pttl) {
+                self.pttls.insert(key.to_string(), arg);
+                self.expires_applied += 1;
+                1
+            } else {
+                0
+            }
+        } else if script.contains("redis.call('TTL', KEYS[1])") {
+            let ttl = if pttl > 0 { (pttl + 500) / 1000 } else { pttl };
+            if ttl == -1 || (ttl > 0 && arg < ttl) {
+                self.pttls.insert(key.to_string(), arg.saturating_mul(1000));
+                self.expires_applied += 1;
+                1
+            } else {
+                0
+            }
         } else {
-            0
+            panic!("unexpected expiry script: {script}");
         }
     }
 }
@@ -2047,6 +2067,7 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
             tokio::spawn(async move {
                 let (read_half, mut write_half) = socket.into_split();
                 let mut reader = tokio::io::BufReader::new(read_half);
+                let mut held_replies: Vec<String> = Vec::new();
                 while let Some(args) = read_resp_array(&mut reader).await {
                     let cmd = args[0].to_ascii_uppercase();
                     let reply = match cmd.as_str() {
@@ -2065,8 +2086,10 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
                             guard
                                 .commands
                                 .push(("EXPIRE".into(), args[1].clone(), secs));
-                            if guard.ttls.contains_key(&args[1]) {
-                                guard.ttls.insert(args[1].clone(), secs);
+                            if guard.pttls.contains_key(&args[1]) {
+                                guard
+                                    .pttls
+                                    .insert(args[1].clone(), secs.saturating_mul(1000));
                                 guard.expires_applied += 1;
                                 ":1\r\n".to_string()
                             } else {
@@ -2075,16 +2098,18 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
                         }
                         "EVALSHA" => {
                             let mut guard = conn_state.lock();
-                            if guard.fail_scripts {
+                            if guard.fail_scripts
+                                || guard.fail_key.as_deref() == Some(args[3].as_str())
+                            {
                                 "-ERR script failed\r\n".to_string()
                             } else if args[2] != "1" {
                                 "-ERR CROSSSLOT multi-key script\r\n".to_string()
                             } else if let Some(script) = guard.scripts.get(&args[1]).cloned() {
-                                let secs: i64 = args[4].parse().unwrap();
+                                let arg: i64 = args[4].parse().unwrap();
                                 guard
                                     .commands
-                                    .push(("EVALSHA".into(), args[3].clone(), secs));
-                                let changed = guard.run_script(&script, &args[3], secs);
+                                    .push(("EVALSHA".into(), args[3].clone(), arg));
+                                let changed = guard.run_script(&script, &args[3], arg);
                                 format!(":{changed}\r\n")
                             } else {
                                 "-NOSCRIPT No matching script. Please use EVAL.\r\n".to_string()
@@ -2114,15 +2139,26 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
                             } else {
                                 let sha = redis::Script::new(&args[1]).get_hash().to_string();
                                 guard.scripts.insert(sha, args[1].clone());
-                                let secs: i64 = args[4].parse().unwrap();
-                                guard.commands.push(("EVAL".into(), args[3].clone(), secs));
-                                let changed = guard.run_script(&args[1], &args[3], secs);
+                                let arg: i64 = args[4].parse().unwrap();
+                                guard.commands.push(("EVAL".into(), args[3].clone(), arg));
+                                let changed = guard.run_script(&args[1], &args[3], arg);
                                 format!(":{changed}\r\n")
                             }
                         }
                         other => format!("-ERR unknown command {other}\r\n"),
                     };
-                    if write_half.write_all(reply.as_bytes()).await.is_err() {
+                    let hold = conn_state.lock().hold_evalsha_until;
+                    if cmd == "EVALSHA" && hold > 1 {
+                        held_replies.push(reply);
+                        if held_replies.len() < hold {
+                            continue;
+                        }
+                        for held in held_replies.drain(..) {
+                            if write_half.write_all(held.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    } else if write_half.write_all(reply.as_bytes()).await.is_err() {
                         break;
                     }
                 }
@@ -2154,13 +2190,15 @@ async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
         "id": "resp_ret",
         "output": [{"id": "rs_2"}, {"id": "msg_2"}]
     });
-    state.lock().put_response("resp_ret", &raw_ret, 2_592_000);
+    state
+        .lock()
+        .put_response("resp_ret", &raw_ret, 2_592_000_000);
     for (after, expected, applied_delta) in [
-        (Duration::from_secs(600), 600, 3),
-        (Duration::from_secs(300), 300, 3),
-        (Duration::from_secs(300), 300, 0),
-        (Duration::from_secs(600), 300, 0),
-        (Duration::MAX, 300, 0),
+        (Duration::from_secs(600), 600_000, 3),
+        (Duration::from_secs(300), 300_000, 3),
+        (Duration::from_secs(300), 300_000, 0),
+        (Duration::from_secs(600), 300_000, 0),
+        (Duration::MAX, 300_000, 0),
     ] {
         let before = state.lock().expires_applied;
         storage
@@ -2175,7 +2213,7 @@ async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
         );
         for key in ["output_item:rs_2", "output_item:msg_2", "response:resp_ret"] {
             assert_eq!(
-                guard.ttls.get(key),
+                guard.pttls.get(key),
                 Some(&expected),
                 "{key} after {after:?}"
             );
@@ -2185,9 +2223,9 @@ async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
     assert_eq!(
         state.lock().commands[..3],
         [
-            ("EVALSHA".into(), "output_item:rs_2".into(), 600),
-            ("EVALSHA".into(), "output_item:msg_2".into(), 600),
-            ("EVALSHA".into(), "response:resp_ret".into(), 600),
+            ("EVALSHA".into(), "response:resp_ret".into(), 600_000),
+            ("EVALSHA".into(), "output_item:rs_2".into(), 600_000),
+            ("EVALSHA".into(), "output_item:msg_2".into(), 600_000),
         ]
     );
 
@@ -2196,7 +2234,7 @@ async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
         .expire_response(&ResponseId::from("resp_missing"), Duration::from_secs(600))
         .await
         .unwrap();
-    assert!(!state.lock().ttls.contains_key("response:resp_missing"));
+    assert!(!state.lock().pttls.contains_key("response:resp_missing"));
     assert_eq!(state.lock().expires_applied, before);
 
     let raw_persist = json!({
@@ -2215,7 +2253,7 @@ async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
         "output_item:msg_1",
         "response:resp_persist",
     ] {
-        assert_eq!(state.lock().ttls.get(key), Some(&600), "{key}");
+        assert_eq!(state.lock().pttls.get(key), Some(&600_000), "{key}");
     }
 
     state
@@ -2226,22 +2264,121 @@ async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
         .expire_response(&ResponseId::from("resp_imminent"), Duration::ZERO)
         .await
         .unwrap();
-    assert_eq!(state.lock().ttls.get("response:resp_imminent"), Some(&0));
+    assert_eq!(state.lock().pttls.get("response:resp_imminent"), Some(&0));
     assert_eq!(state.lock().expires_applied, before);
+}
+
+#[tokio::test]
+async fn expire_response_tightens_sub_second_pttl_boundaries() {
+    let (url, state) = spawn_fake_redis().await;
+    let storage = fake_redis_storage(url);
+
+    state
+        .lock()
+        .put_response("resp_1300", &json!({"id": "resp_1300"}), 1_300);
+    let before = state.lock().expires_applied;
+    storage
+        .expire_response(&ResponseId::from("resp_1300"), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(state.lock().pttls.get("response:resp_1300"), Some(&1_000));
+    assert_eq!(state.lock().expires_applied - before, 1);
+
+    state
+        .lock()
+        .put_response("resp_800", &json!({"id": "resp_800"}), 800);
+    let before = state.lock().expires_applied;
+    storage
+        .expire_response(&ResponseId::from("resp_800"), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(state.lock().pttls.get("response:resp_800"), Some(&800));
+    assert_eq!(state.lock().expires_applied, before);
+
+    storage
+        .expire_response(&ResponseId::from("resp_800"), Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert_eq!(state.lock().pttls.get("response:resp_800"), Some(&500));
+    assert_eq!(state.lock().expires_applied - before, 1);
 
     for (id, after) in [
         ("resp_zero", Duration::ZERO),
-        ("resp_subsec", Duration::from_millis(500)),
+        ("resp_subms", Duration::from_micros(500)),
     ] {
-        state.lock().put_response(id, &json!({"id": id}), 600);
+        state.lock().put_response(id, &json!({"id": id}), 600_000);
         let before = state.lock().expires_applied;
         storage
             .expire_response(&ResponseId::from(id), after)
             .await
             .unwrap();
-        assert_eq!(state.lock().ttls.get(&format!("response:{id}")), Some(&1));
+        assert_eq!(state.lock().pttls.get(&format!("response:{id}")), Some(&1));
         assert_eq!(state.lock().expires_applied - before, 1);
     }
+}
+
+#[tokio::test]
+async fn expire_response_pipelines_single_key_scripts_in_one_round_trip() {
+    let (url, state) = spawn_fake_redis().await;
+    let storage = fake_redis_storage(url);
+
+    let items: Vec<Value> = (0..6).map(|i| json!({"id": format!("item_{i}")})).collect();
+    let raw = json!({"id": "resp_many", "output": items});
+    state.lock().put_response("resp_many", &raw, -1);
+    // Hold every EVALSHA reply until all 7 keys arrive on the socket: a serial caller deadlocks.
+    state.lock().hold_evalsha_until = 7;
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        storage.expire_response(&ResponseId::from("resp_many"), Duration::from_secs(600)),
+    )
+    .await
+    .expect("cold-start expiry must pipeline all 7 keys together")
+    .unwrap();
+    {
+        let guard = state.lock();
+        assert_eq!(guard.script_loads, 1);
+        assert_eq!(guard.pttls.get("response:resp_many"), Some(&600_000));
+        for i in 0..6 {
+            assert_eq!(
+                guard.pttls.get(&format!("output_item:item_{i}")),
+                Some(&600_000)
+            );
+        }
+    }
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        storage.expire_response(&ResponseId::from("resp_many"), Duration::from_secs(300)),
+    )
+    .await
+    .expect("warm expiry must pipeline all 7 keys together")
+    .unwrap();
+    {
+        let guard = state.lock();
+        assert_eq!(guard.script_loads, 1);
+        assert_eq!(guard.pttls.get("response:resp_many"), Some(&300_000));
+        for i in 0..6 {
+            assert_eq!(
+                guard.pttls.get(&format!("output_item:item_{i}")),
+                Some(&300_000)
+            );
+        }
+    }
+
+    state.lock().fail_key = Some("output_item:item_0".to_string());
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        storage.expire_response(&ResponseId::from("resp_many"), Duration::from_secs(120)),
+    )
+    .await
+    .expect("mid-pipeline error still sends all 7 keys together")
+    .unwrap_err();
+    assert!(
+        matches!(err, ResponseStorageError::StorageError(_)),
+        "expected StorageError, got {err:?}"
+    );
+    assert_eq!(state.lock().pttls.get("response:resp_many"), Some(&120_000));
 }
 
 #[tokio::test]
@@ -2250,7 +2387,7 @@ async fn expire_response_surfaces_server_error_without_plain_expire_fallback() {
     let storage = fake_redis_storage(url);
     state
         .lock()
-        .put_response("resp_err", &json!({"id": "resp_err"}), 300);
+        .put_response("resp_err", &json!({"id": "resp_err"}), 300_000);
     state.lock().fail_scripts = true;
 
     let err = storage
@@ -2262,7 +2399,7 @@ async fn expire_response_surfaces_server_error_without_plain_expire_fallback() {
         "expected StorageError, got {err:?}"
     );
     let guard = state.lock();
-    assert_eq!(guard.ttls.get("response:resp_err"), Some(&300));
+    assert_eq!(guard.pttls.get("response:resp_err"), Some(&300_000));
     assert!(
         guard.commands.iter().all(|(cmd, _, _)| cmd != "EXPIRE"),
         "must not fall back to plain EXPIRE: {:?}",
