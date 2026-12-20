@@ -153,6 +153,11 @@ impl LoadRecord for common::EngineLoad {
     fn dp_rank_count(&self) -> Option<u32> {
         self.dp_rank_count
     }
+
+    #[inline]
+    fn managed_rank_mask(&self) -> Option<u64> {
+        self.dp_rank_mask
+    }
 }
 
 #[cfg(test)]
@@ -364,5 +369,55 @@ mod tests {
         };
         assert_eq!(polled.bound_values(), values.len() - pushed.len());
         assert_eq!(polled.values, pushed);
+    }
+
+    #[test]
+    fn a_pushed_record_round_trips_dp_rank_mask_and_leaves_absent_as_none() {
+        struct Unstated;
+        impl LoadRecord for Unstated {
+            fn age(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn telemetry(&self) -> LoadTelemetry {
+                LoadTelemetry::empty()
+            }
+            fn fields(&self) -> SchedulerLoadSnapshot {
+                SchedulerLoadSnapshot::default()
+            }
+            fn values_sent(&self) -> usize {
+                0
+            }
+            fn engine_silence(&self) -> Option<Duration> {
+                None
+            }
+            fn reports_every_step(&self) -> bool {
+                false
+            }
+            fn prefill_pending(&self) -> Option<u64> {
+                None
+            }
+        }
+
+        let stated = common::EngineLoad {
+            dp_rank_count: Some(2),
+            dp_rank_mask: Some((1 << 4) | (1 << 5)),
+            ..Default::default()
+        };
+        let wire = stated.encode_to_vec();
+        let decoded = common::EngineLoad::decode(wire.as_slice()).unwrap();
+        assert_eq!(decoded.managed_rank_mask(), Some((1 << 4) | (1 << 5)));
+
+        let zero = common::EngineLoad {
+            dp_rank_mask: Some(0),
+            ..Default::default()
+        };
+        let zero_wire = zero.encode_to_vec();
+        assert_eq!(zero_wire, [0xe0, 0x01, 0x00]);
+        let decoded_zero = common::EngineLoad::decode(zero_wire.as_slice()).unwrap();
+        assert_eq!(decoded_zero.managed_rank_mask(), Some(0));
+
+        let older = common::EngineLoad::decode([].as_slice()).unwrap();
+        assert_eq!(older.managed_rank_mask(), None);
+        assert_eq!(Unstated.managed_rank_mask(), None);
     }
 }
