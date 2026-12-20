@@ -575,7 +575,6 @@ A gateway you host can call the standalone service.
 Use the generated client or the crate's `service::client::Client` or `service::client::blocking::Client`.
 The crate's clients need the `follower` feature.
 It builds the protocol and the clients, and no part of the controller.
-The `client` feature turns on `follower` and `controller` together.
 
 **The stock gateway.**
 
