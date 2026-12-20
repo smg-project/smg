@@ -10492,11 +10492,9 @@ mod tests {
         let width = (width, &WidthPass::new::<C>(width), height);
         pil_resample_both_into::<C>(
             src,
-            (in_w, in_h),
-            (out_w, out_h),
+            ((in_w, in_h), (out_w, out_h)),
             width,
-            band_bytes,
-            buffers,
+            (band_bytes, buffers, None),
             &mut out,
         );
         out
@@ -14000,6 +13998,195 @@ mod tests {
             translucent.as_raw(),
             "an unchanged size is a copy of the input"
         );
+    }
+
+    #[test]
+    fn clip_resize_scratch_poisoned_mid_and_out_match_fresh_across_family_and_200_random_ratios() {
+        let mut scratch = ClipResizeScratch {
+            mid: vec![0xA5_u8; 2 << 20],
+            slots: vec![vec![0xA5_u8; 2 << 20], vec![0xA5_u8; 2 << 20]],
+        };
+        let make_src = |w: u32, h: u32, seed: usize| -> Vec<u8> {
+            (0..w as usize * h as usize * 3)
+                .map(|i| ((i * 29 + seed * 73 + 11) % 251) as u8)
+                .collect()
+        };
+        let family_ratios = [
+            ((640_u32, 360_u32), (448_u32, 252_u32), false),
+            ((1920, 1080), (784, 448), false),
+            ((640, 360), (384, 384), false),
+            ((640, 360), (504, 504), false),
+            ((640, 360), (280, 280), true),
+            ((640, 360), (336, 336), true),
+            ((640, 360), (448, 256), false),
+            ((65, 17), (17, 1), false),
+            ((17, 1), (65, 3), true),
+        ];
+        let mut cases = family_ratios.to_vec();
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let odd_widths = [1_u32, 3, 5, 7, 9, 15, 17, 19, 31, 33, 47, 63, 65, 97];
+        for idx in 0..200_usize {
+            let in_w = if idx % 3 == 0 {
+                odd_widths[(next() as usize) % odd_widths.len()]
+            } else {
+                1 + (next() as u32) % 96
+            };
+            let in_h = if idx % 7 == 0 {
+                1 + (next() as u32) % 3
+            } else {
+                1 + (next() as u32) % 64
+            };
+            let out_w = if idx % 2 == 0 {
+                odd_widths[(next() as usize) % odd_widths.len()]
+            } else {
+                1 + (next() as u32) % 96
+            };
+            let out_h = if idx % 5 == 0 {
+                1 + (next() as u32) % 3
+            } else {
+                1 + (next() as u32) % 64
+            };
+            if (in_w, in_h) == (out_w, out_h) {
+                cases.push(((in_w, in_h), (out_w + 1, out_h), idx % 4 == 0));
+            } else {
+                cases.push(((in_w, in_h), (out_w, out_h), idx % 4 == 0));
+            }
+        }
+        let mut tested = 0_usize;
+        for (i, &(source, target, lanczos)) in cases.iter().enumerate() {
+            let kernels = if lanczos {
+                ClipBicubic::torch_aa_lanczos(2, source, target)
+            } else {
+                ClipBicubic::torch_aa(2, source, target)
+            };
+            let Some(kernels) = kernels else {
+                continue;
+            };
+            tested += 1;
+            let src = make_src(source.0, source.1, i);
+            let src2 = make_src(source.0, source.1, i + 1000);
+            let want = kernels.resize(source.0, source.1, &src).unwrap_or_else(|| {
+                panic!("fresh case {i} {source:?}->{target:?} lanczos={lanczos}")
+            });
+            let want2 = kernels
+                .resize(source.0, source.1, &src2)
+                .unwrap_or_else(|| {
+                    panic!("fresh2 case {i} {source:?}->{target:?} lanczos={lanczos}")
+                });
+            scratch.mid.fill(0xA5);
+            for slot in &mut scratch.slots {
+                slot.fill(0xA5);
+            }
+            let got0 = scratch
+                .resize(&kernels, source.0, source.1, &src)
+                .unwrap_or_else(|e| {
+                    panic!("reserve0 case {i} {source:?}->{target:?} lanczos={lanczos}: {e}")
+                })
+                .unwrap_or_else(|| {
+                    panic!("resize0 case {i} {source:?}->{target:?} lanczos={lanczos}")
+                });
+            assert_eq!(
+                got0,
+                want.as_slice(),
+                "slot0 case {i} {source:?}->{target:?} lanczos={lanczos}"
+            );
+            let ok1 = scratch
+                .resize_slot(&kernels, source.0, source.1, &src2, 1)
+                .unwrap_or_else(|e| {
+                    panic!("reserve1 case {i} {source:?}->{target:?} lanczos={lanczos}: {e}")
+                });
+            assert!(
+                ok1,
+                "resize1 case {i} {source:?}->{target:?} lanczos={lanczos}"
+            );
+            assert_eq!(
+                scratch.slot(0),
+                want.as_slice(),
+                "slot0 intact after slot1 case {i} {source:?}->{target:?} lanczos={lanczos}"
+            );
+            assert_eq!(
+                scratch.slot(1),
+                want2.as_slice(),
+                "slot1 case {i} {source:?}->{target:?} lanczos={lanczos}"
+            );
+
+            // A 1-row band exercises the narrowest mid slice where stale trailing bytes would leak.
+            if source.0 != target.0 && source.1 != target.1 && i < 20 {
+                let mut band_out = vec![0xA5_u8; want.len()];
+                let mut mid = vec![0xA5_u8; want.len().max(1024)];
+                let width = kernels.kernels.width.as_ref().expect("width");
+                let height = kernels.kernels.height.as_ref().expect("height");
+                pil_resample_both_into::<3>(
+                    &src,
+                    (
+                        (source.0 as usize, source.1 as usize),
+                        (target.0 as usize, target.1 as usize),
+                    ),
+                    (&width.0, &width.1, height),
+                    (target.0 as usize * 3, Buffers::Fresh, Some(&mut mid)),
+                    &mut band_out,
+                );
+                assert_eq!(
+                    band_out, want,
+                    "1-row band case {i} {source:?}->{target:?} lanczos={lanczos}"
+                );
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        assert!(tested >= 200, "expected >= 200 tested ratios, got {tested}");
+    }
+
+    #[test]
+    fn clip_resize_scratch_refuses_wrapping_and_mismatched_sizes_without_allocating() {
+        let Some(kernels) = ClipBicubic::torch_aa(2, (32, 24), (16, 16)) else {
+            return;
+        };
+        let mut scratch = ClipResizeScratch::default();
+        for (w, h, len) in [
+            (3_070_130_189_u32, 2_002_818_875_u32, 509_usize),
+            (65_536, 65_536, 0),
+            (37_838, 37_838, 175_436),
+            (32, 24, 32 * 24 * 3 - 3),
+        ] {
+            let buf = vec![7_u8; len];
+            assert!(
+                scratch.resize(&kernels, w, h, &buf).unwrap().is_none(),
+                "{w}x{h} len={len}: expected None"
+            );
+            assert_eq!(
+                scratch.mid.capacity(),
+                0,
+                "{w}x{h} len={len}: mid must stay unallocated"
+            );
+            assert!(
+                scratch.slots.is_empty(),
+                "{w}x{h} len={len}: slots must stay empty"
+            );
+        }
+        let good = vec![9_u8; 32 * 24 * 3];
+        let expected_out = 16 * 16 * 3;
+        for out_len in [0_usize, expected_out - 1, expected_out + 1] {
+            let mut out = vec![0x5A_u8; out_len];
+            assert!(
+                !scratch.resize_into(&kernels, 32, 24, &good, &mut out),
+                "out_len={out_len} (expected {expected_out}): resize_into must return false"
+            );
+            assert_eq!(
+                scratch.mid.capacity(),
+                0,
+                "out_len={out_len}: mid must stay unallocated"
+            );
+            assert!(
+                out.iter().all(|&b| b == 0x5A),
+                "out_len={out_len}: out must stay untouched"
+            );
+        }
     }
 
     #[test]

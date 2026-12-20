@@ -4388,6 +4388,385 @@ fn muse_spark_ragged_video_refuses_without_building_kernels() {
     );
 }
 
+#[test]
+fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
+    use llm_multimodal::vision::processors::{
+        Gemma4Processor, MiniMaxM3VisionProcessor, MuseSparkVisionProcessor, Qwen3VLProcessor,
+    };
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+    // (330, 250) resizes both width and height on every video family so BandedPasses::rows runs.
+    let (w, h) = (330_u32, 250_u32);
+    let raw_frames: Vec<Vec<u8>> = (0..8_usize)
+        .map(|k| {
+            (0..w as usize * h as usize * 3)
+                .map(|i| ((i * 31 + k * 73 + 7) % 251) as u8)
+                .collect()
+        })
+        .collect();
+    let frames: Vec<RgbFrameRef<'_>> = raw_frames
+        .iter()
+        .map(|data| RgbFrameRef {
+            width: w,
+            height: h,
+            data,
+        })
+        .collect();
+    let dyn_frames: Vec<DynamicImage> = raw_frames
+        .iter()
+        .map(|data| DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, data.clone()).expect("rgb")))
+        .collect();
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let two = &frames[..2];
+    let eight = &frames[..8];
+
+    let qwen = Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
+    let (_, c2) = counted(|| {
+        qwen.preprocess_video_rgb(two, &clip)
+            .expect("qwen 2f")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("qwen 2f bf16")
+    });
+    let (q8, c8) = counted(|| {
+        qwen.preprocess_video_rgb(eight, &clip)
+            .expect("qwen 8f")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("qwen 8f bf16")
+    });
+    let q8_ref = qwen
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("qwen dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("qwen dyn 8f bf16");
+    assert_eq!(q8, q8_ref, "qwen3_vl 8-distinct-frame byte parity");
+
+    let registry = ModelRegistry::new();
+    let q3o_cfg = serde_json::json!({ "model_type": "qwen3_omni_moe" });
+    let q3o_meta = ModelMetadata {
+        model_id: "qwen3-omni",
+        tokenizer: &NoTokenizer,
+        config: &q3o_cfg,
+    };
+    let q3o = registry
+        .lookup(&q3o_meta)
+        .expect("qwen3_omni spec")
+        .vision_processor(&q3o_cfg, &PreProcessorConfig::default(), Modality::Video)
+        .expect("qwen3_omni video");
+    let q3o_rgb = q3o
+        .preprocess_video_rgb(eight, &clip)
+        .expect("q3o rgb 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("q3o rgb bf16");
+    let q3o_ref = q3o
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("q3o dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("q3o dyn bf16");
+    assert_eq!(q3o_rgb, q3o_ref, "qwen3_omni 8-distinct-frame byte parity");
+
+    let mm3 = MiniMaxM3VisionProcessor::from_preprocessor_config(&PreProcessorConfig::default())
+        .expect("minimax_m3");
+    let mm3_rgb = mm3
+        .preprocess_video_rgb(eight, &clip)
+        .expect("mm3 rgb 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("mm3 rgb bf16");
+    let mm3_ref = mm3
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("mm3 dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("mm3 dyn bf16");
+    assert_eq!(mm3_rgb, mm3_ref, "minimax_m3 8-distinct-frame byte parity");
+
+    let gemma = Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+        .expect("gemma4 video");
+    let (_, g2) = counted(|| {
+        gemma
+            .preprocess_video_rgb(two, &clip)
+            .expect("gemma 2f")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float32)
+            .expect("gemma 2f f32")
+    });
+    let (gb8, g8) = counted(|| {
+        gemma
+            .preprocess_video_rgb(eight, &clip)
+            .expect("gemma 8f")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float32)
+            .expect("gemma 8f f32")
+    });
+    let g8_ref = gemma
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("gemma dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::Float32)
+        .expect("gemma dyn 8f f32");
+    assert_eq!(gb8, g8_ref, "gemma4 8-distinct-frame byte parity");
+
+    let muse = MuseSparkVisionProcessor::new();
+    let (_, m2) = counted(|| {
+        muse.preprocess_video_rgb(two, &clip)
+            .expect("muse 2f")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("muse 2f bf16")
+    });
+    let (mb8, m8) = counted(|| {
+        muse.preprocess_video_rgb(eight, &clip)
+            .expect("muse 8f")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("muse 8f bf16")
+    });
+    let m8_ref = muse
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("muse dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("muse dyn 8f bf16");
+    assert_eq!(mb8, m8_ref, "muse_spark 8-distinct-frame byte parity");
+
+    // Non-x86 builds return None from ClipBicubic::torch_aa* and resize per frame.
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(
+            c8.large, c2.large,
+            "qwen3_vl 8f large allocs grew: 2f={c2:?} 8f={c8:?}"
+        );
+        assert_eq!(
+            c8.calls,
+            c2.calls + 3,
+            "qwen3_vl 8f alloc calls mismatch: 2f={c2:?} 8f={c8:?}"
+        );
+        assert_eq!(
+            g8.large, g2.large,
+            "gemma4 8f large allocs grew: 2f={g2:?} 8f={g8:?}"
+        );
+        assert!(
+            g8.calls <= g2.calls,
+            "gemma4 8f alloc calls grew: 2f={g2:?} 8f={g8:?}"
+        );
+        assert_eq!(
+            m8.large, m2.large,
+            "muse_spark 8f large allocs grew: 2f={m2:?} 8f={m8:?}"
+        );
+        assert_eq!(
+            m8.calls,
+            m2.calls + 3,
+            "muse_spark 8f alloc calls mismatch: 2f={m2:?} 8f={m8:?}"
+        );
+
+        // Pin ReserveRefused propagation on slot reservation failure across all three families.
+        let big_raw: Vec<u8> = (0..650_usize * 500 * 3).map(|i| (i % 251) as u8).collect();
+        let big_f = RgbFrameRef {
+            width: 650,
+            height: 500,
+            data: &big_raw,
+        };
+        let big_two = [big_f, big_f];
+        let slot_size = |work: &dyn Fn()| -> usize {
+            let rec = common::counting_alloc::record();
+            work();
+            drop(rec);
+            let (sizes, total) = common::counting_alloc::recorded();
+            sizes[..total]
+                .iter()
+                .copied()
+                .find(|&sz| sz > 0 && sz % 3 == 0)
+                .unwrap_or_else(|| panic!("no 3-byte-aligned large slot in {:?}", &sizes[..total]))
+        };
+        let q_slot = slot_size(&|| {
+            let _ = qwen
+                .preprocess_video_rgb(&big_two, &clip)
+                .expect("qwen slot");
+        });
+        let g_slot = slot_size(&|| {
+            let _ = gemma
+                .preprocess_video_rgb(&big_two, &clip)
+                .expect("gemma slot");
+        });
+        let m_slot = slot_size(&|| {
+            let _ = muse
+                .preprocess_video_rgb(&big_two, &clip)
+                .expect("muse slot");
+        });
+        for (name, slot, res) in [
+            ("qwen", q_slot, {
+                let _r = common::counting_alloc::refuse(q_slot);
+                qwen.preprocess_video_rgb(&big_two, &clip)
+            }),
+            ("gemma", g_slot, {
+                let _r = common::counting_alloc::refuse(g_slot);
+                gemma.preprocess_video_rgb(&big_two, &clip)
+            }),
+            ("muse", m_slot, {
+                let _r = common::counting_alloc::refuse(m_slot);
+                muse.preprocess_video_rgb(&big_two, &clip)
+            }),
+        ] {
+            assert!(
+                matches!(res, Err(TransformError::ReserveRefused(_))),
+                "{name} slot={slot}: OOM must return ReserveRefused, got {res:?}"
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (c2, c8, g2, g8, m2, m8);
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let held_after = buffer_pool::trim_if_quiet();
+    assert_eq!(held_after, 0, "pool retained {held_after} B after clips");
+}
+
+#[test]
+fn clip_resize_wrapping_and_ragged_video_refuse_before_scratch_allocation() {
+    use llm_multimodal::vision::processors::{Gemma4Processor, Qwen3VLProcessor};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+    let registry = ModelRegistry::new();
+    let muse_model_cfg = serde_json::json!({
+        "architectures": ["MuseSparkForConditionalGeneration"],
+    });
+    let muse_meta = ModelMetadata {
+        model_id: "muse-spark",
+        tokenizer: &NoTokenizer,
+        config: &muse_model_cfg,
+    };
+    let muse_spec = registry.lookup(&muse_meta).expect("muse_spark spec");
+
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let wrapping: [(u32, u32, Vec<u8>); 3] = [
+        (3_070_130_189, 2_002_818_875, vec![1_u8; 509]),
+        (65_536, 65_536, Vec::new()),
+        (37_838, 37_838, vec![2_u8; 175_436]),
+    ];
+    for do_resize in [true, false] {
+        let cfg = PreProcessorConfig {
+            do_resize: Some(do_resize),
+            ..PreProcessorConfig::default()
+        };
+        let qwen = Qwen3VLProcessor::from_config_for(&cfg, Modality::Video);
+        let gemma = Gemma4Processor::from_config_for(&cfg, Modality::Video).expect("gemma4");
+        let muse = muse_spec
+            .vision_processor(&muse_model_cfg, &cfg, Modality::Video)
+            .expect("muse_spark video");
+        // Warm Gemma 4's two-frame output buffer once because Gemma 4 reserves batch output before
+        // preflight_layouts.
+        let ok_g = vec![7_u8; 48 * 48 * 3];
+        let ok_f = RgbFrameRef {
+            width: 48,
+            height: 48,
+            data: &ok_g,
+        };
+        if let Ok(w_out) = gemma.preprocess_video_rgb(&[ok_f, ok_f], &clip) {
+            drop(w_out.encoder_input.into_bytes_as(EncoderDtype::Float32));
+        }
+        let dummy = RgbFrameRef {
+            width: 3_070_130_189,
+            height: 2_002_818_875,
+            data: &wrapping[0].2,
+        };
+        let _ = qwen.preprocess_video_rgb(&[dummy, dummy], &clip);
+        let _ = gemma.preprocess_video_rgb(&[dummy, dummy], &clip);
+        let _ = muse.preprocess_video_rgb(&[dummy, dummy], &clip);
+
+        for (w, h, buf) in &wrapping {
+            let bad = RgbFrameRef {
+                width: *w,
+                height: *h,
+                data: buf,
+            };
+            for (name, res, count) in [
+                ("qwen", {
+                    let (r, c) = counted(|| qwen.preprocess_video_rgb(&[bad, bad], &clip));
+                    (r.err(), c)
+                }),
+                ("gemma", {
+                    let (r, c) = counted(|| gemma.preprocess_video_rgb(&[bad, bad], &clip));
+                    (r.err(), c)
+                }),
+                ("muse", {
+                    let (r, c) = counted(|| muse.preprocess_video_rgb(&[bad, bad], &clip));
+                    (r.err(), c)
+                }),
+            ]
+            .map(|(n, (r, c))| (n, r, c))
+            {
+                assert!(
+                    matches!(
+                        res,
+                        Some(TransformError::ShapeError(_) | TransformError::InvalidShape { .. })
+                    ),
+                    "{name} do_resize={do_resize} {w}x{h}: unexpected {res:?}"
+                );
+                assert_eq!(
+                    count.large, 0,
+                    "{name} do_resize={do_resize} {w}x{h}: allocated large buffer"
+                );
+                assert!(
+                    count.bytes < 512,
+                    "{name} do_resize={do_resize} {w}x{h}: allocated {} B (>= 512 B)",
+                    count.bytes
+                );
+            }
+        }
+        let short_buf = vec![3_u8; 48 * 48 * 3 - 3];
+        let short_f = RgbFrameRef {
+            width: 48,
+            height: 48,
+            data: &short_buf,
+        };
+        let (q_res, q_cnt) = counted(|| qwen.preprocess_video_rgb(&[ok_f, short_f], &clip));
+        assert!(
+            matches!(q_res, Err(TransformError::InvalidShape { .. })),
+            "qwen do_resize={do_resize} short frame: unexpected {q_res:?}"
+        );
+        assert_eq!(
+            q_cnt.large, 0,
+            "qwen do_resize={do_resize} short frame: allocated large buffer"
+        );
+        let (g_res, g_cnt) = counted(|| gemma.preprocess_video_rgb(&[ok_f, short_f], &clip));
+        assert!(
+            matches!(g_res, Err(TransformError::ShapeError(_))),
+            "gemma do_resize={do_resize} short frame: unexpected {g_res:?}"
+        );
+        assert_eq!(
+            g_cnt.large, 0,
+            "gemma do_resize={do_resize} short frame: allocated large buffer"
+        );
+        let (m_res, m_cnt) = counted(|| muse.preprocess_video_rgb(&[ok_f, short_f], &clip));
+        assert!(
+            matches!(m_res, Err(TransformError::ShapeError(_))),
+            "muse do_resize={do_resize} short frame: unexpected {m_res:?}"
+        );
+        assert_eq!(
+            m_cnt.large, 0,
+            "muse do_resize={do_resize} short frame: allocated large buffer"
+        );
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
