@@ -308,10 +308,10 @@ fn the_affinity_stage_lifts_its_prefill_profile_in_every_engine() {
         })
     };
     catalog.scorer("holds", reads_alone).expect("a free name");
-    let built = |score: &str, view: &str| {
+    let built = |score: &str| {
         let stages = r#""filter":["healthy","not-overloaded"]"#;
         let text = format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{view},
+            r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"decode":{{{stages},"pick":"best"}},
                     "prefill":{{{stages},"score":[{score}],"pick":"best"}}}},
                 "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
@@ -320,12 +320,10 @@ fn the_affinity_stage_lifts_its_prefill_profile_in_every_engine() {
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
     };
-    for view in ["{}", r#"{"max_report_age_ms":500}"#] {
-        let own = built(r#""prefix-affinity""#, view);
-        assert_eq!(pair(own.engine()), (0, 0), "{view}");
-        let registered = built(r#""holds""#, view);
-        assert_eq!(pair(registered.engine()), (1, 0), "{view}");
-        let both = built(r#""holds","prefix-affinity""#, view);
-        assert_eq!(pair(both.engine()), (0, 0), "{view}");
-    }
+    let own = built(r#""prefix-affinity""#);
+    assert_eq!(pair(own.engine()), (0, 0));
+    let registered = built(r#""holds""#);
+    assert_eq!(pair(registered.engine()), (1, 0));
+    let both = built(r#""holds","prefix-affinity""#);
+    assert_eq!(pair(both.engine()), (0, 0));
 }
