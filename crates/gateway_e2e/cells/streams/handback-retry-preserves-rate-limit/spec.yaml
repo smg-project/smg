@@ -1,0 +1,32 @@
+# One request a minute per tenant, enforced, over a one-request-per-worker
+# load limit on mock-model with least-load picking and not-tried filtering so
+# the idle killed worker is tried first on streamed handback and the retry
+# moves to the healthy worker without double-charging the rate limit.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  gate:
+    rate_limits:
+      - by: tenant
+        requests_per_minute: 1
+        mode: enforce
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+bindings:
+  - match: { model: mock-model }
+    profile: default
+    admission: gate
+  - match: { model: "*" }
+    profile: default
