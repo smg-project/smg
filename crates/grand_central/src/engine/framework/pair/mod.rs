@@ -140,7 +140,7 @@ mod kept {
             .flatten();
         let lifted = emptied.map_or(LiftedVeto::None, |_| buf.lifted);
         let pick = (lifted != LiftedVeto::Liveness)
-            .then(|| buf.keep_place(profile, facts, rows, kept, lifted))
+            .then(|| buf.keep_place::<false>(profile, index, facts, pool, rows, kept, lifted))
             .flatten();
         *room = match (pick, emptied) {
             (Some(pick), _) => pick,
@@ -577,7 +577,7 @@ impl Engine {
                     .flatten();
                 #[cfg(not(feature = "in-process"))]
                 let kept = None;
-                *room = vetoed::paired_decode_with(
+                *room = vetoed::paired_decode_with::<false>(
                     &decode_half(),
                     classes,
                     pool,
@@ -1077,7 +1077,7 @@ impl Engine {
             pick.targets.pair_under(
                 &target_of(prefill),
                 decode,
-                Placing::Stages,
+                Placing::Stages as u8,
                 canary.is_some(),
             );
             return decision;

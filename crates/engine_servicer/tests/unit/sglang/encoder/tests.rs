@@ -1639,3 +1639,27 @@ fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline()
     assert_eq!(server.runtime.cpu.available_permits(), 1);
     server.stop(Duration::from_secs(2)).unwrap();
 }
+
+#[test]
+fn encoder_rank_record_stamps_single_rank_mask() {
+    use crate::load_stream::RankedLoads;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}/commands.sock", dir.path().display());
+    cfg.native_events = format!("ipc://{}/events.sock", dir.path().display());
+    let server = EncoderServer::start(
+        cfg,
+        Arc::new(|_, _, _| Box::pin(async { Err(Status::unimplemented("unused")) })),
+    )
+    .unwrap();
+    let service = EncoderService {
+        runtime: server.runtime.clone(),
+    };
+    let record = service.rank_record(0).expect("rank 0 record");
+    assert_eq!(record.dp_rank_count, None);
+    assert_eq!(record.dp_rank_mask, Some(0b1));
+    assert!(service.rank_record(1).is_none());
+    server.stop(Duration::from_secs(2)).unwrap();
+}
