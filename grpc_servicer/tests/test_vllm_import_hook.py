@@ -296,23 +296,13 @@ def test_launcher_switch_and_plugin_finders_coexist_idempotently(
     _assert_hook_applied("plugin", core_mod)
 
 
-def test_install_uninstall_reinstall_and_identity_removal(
+def test_install_post_exec_finder_is_idempotent_and_normalizes_targets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """install_post_exec_finder is idempotent, uninstall removes by identity
-    without calling __eq__ on sibling finders, and reinstall works cleanly."""
+    """install_post_exec_finder normalizes bare string targets, returns the
+    existing finder on repeat calls, and reinstalls if sys.meta_path is cleared."""
     _install_parent_packages(monkeypatch)
     sys.meta_path.clear()
-
-    class _StrictEqFinder(importlib.abc.MetaPathFinder):
-        def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
-            return None
-
-        def __eq__(self, other: object) -> bool:
-            raise AssertionError("uninstall must compare by identity, not ==")
-
-    sibling = _StrictEqFinder()
-    sys.meta_path.append(sibling)
 
     seen: list[types.ModuleType] = []
 
@@ -324,28 +314,20 @@ def test_install_uninstall_reinstall_and_identity_removal(
     assert import_hook.install_post_exec_finder((_LAUNCHER_TARGET,), hook) is finder
     assert sum(isinstance(f, import_hook.PostExecFinder) for f in sys.meta_path) == 1
 
-    assert import_hook.uninstall_post_exec_finder(finder) is True
-    assert import_hook.uninstall_post_exec_finder(finder) is False
-    assert sys.meta_path == [sibling]
-
-    # Importing after uninstall does not invoke hook.
+    # Clearing sys.meta_path allows a fresh installation to hook subsequent imports.
+    sys.meta_path.clear()
     sys.meta_path.append(_StaticSpecFinder(_LAUNCHER_TARGET, _ExecLoader("launcher_switch")))
-    importlib.import_module(_LAUNCHER_TARGET)
-    assert seen == []
-
-    # Reinstalling restores post-exec invocation.
-    sys.modules.pop(_LAUNCHER_TARGET, None)
     reinstalled = import_hook.install_post_exec_finder(_LAUNCHER_TARGET, hook)
     assert reinstalled is not finder
     mod = importlib.import_module(_LAUNCHER_TARGET)
     assert seen == [mod]
 
 
-def test_uninstalled_finder_does_not_fire_on_cached_spec(
+def test_find_spec_does_not_mutate_cached_spec(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """find_spec must wrap a shallow copy of a cached spec so uninstalling the
-    finder before import does not leave the removed callback attached."""
+    """find_spec wraps a shallow copy of a downstream cached spec so removing
+    the finder from sys.meta_path does not leave its callback attached."""
     _install_parent_packages(monkeypatch)
     sys.meta_path.clear()
 
@@ -369,7 +351,7 @@ def test_uninstalled_finder_does_not_fire_on_cached_spec(
     spec = importlib.util.find_spec(_LAUNCHER_TARGET)
     assert spec is not None and isinstance(spec.loader, import_hook.PostExecLoader)
 
-    assert import_hook.uninstall_post_exec_finder(finder) is True
+    sys.meta_path[:] = [entry for entry in sys.meta_path if entry is not finder]
     importlib.import_module(_LAUNCHER_TARGET)
     assert seen == []
     assert spec is not cached_spec
@@ -431,137 +413,6 @@ def test_overlapping_finders_compose_without_recursion_or_double_wrap(
 
     importlib.import_module(_LAUNCHER_TARGET)
     assert order == ["first", "second"]
-
-
-def test_uninstall_preserves_concurrent_meta_path_insertions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Uninstalling an absent or present finder must not overwrite or delete
-    concurrent sys.meta_path insertions."""
-
-    def noop(mod: types.ModuleType) -> None:
-        pass
-
-    # Deterministic interleaving 1: another thread inserts at index 0 mid-scan.
-    for remove_present in (False, True):
-        third_party = _StaticSpecFinder("vllm._third_party", None)
-        target_finder = import_hook.PostExecFinder(_LAUNCHER_TARGET, noop)
-        injected = False
-
-        class _InterleavingMetaPath(list[Any]):
-            def __iter__(self) -> Iterator[Any]:
-                nonlocal injected
-                snapshot = list(super().__iter__())
-                if not injected:
-                    injected = True
-                    self.insert(0, third_party)
-                return iter(snapshot)
-
-        initial = [target_finder] if remove_present else []
-        monkeypatch.setattr(sys, "meta_path", _InterleavingMetaPath(initial))
-        removed = import_hook.uninstall_post_exec_finder(target_finder)
-        assert third_party in sys.meta_path
-        assert target_finder not in sys.meta_path
-        assert removed is remove_present
-
-    # Deterministic interleaving 2: third-party insert right before delete/pop.
-    third_party = _StaticSpecFinder("vllm._third_party_shift", None)
-    before = _StaticSpecFinder("vllm._before", None)
-    after = _StaticSpecFinder("vllm._after", None)
-    target_finder = import_hook.PostExecFinder(_LAUNCHER_TARGET, noop)
-    shifted = False
-
-    class _ShiftBeforeDeleteMetaPath(list[Any]):
-        def pop(self, index: Any = -1) -> Any:
-            nonlocal shifted
-            if not shifted:
-                shifted = True
-                self.insert(0, third_party)
-            return super().pop(index)
-
-    monkeypatch.setattr(
-        sys, "meta_path", _ShiftBeforeDeleteMetaPath([before, target_finder, after])
-    )
-    assert import_hook.uninstall_post_exec_finder(target_finder) is True
-    assert shifted is True
-    assert sys.meta_path == [third_party, before, after]
-
-    # Deterministic interleaving 3: prepend A before pop and B between pop and restore.
-    for initial_entries, expected_tail in (
-        ([target_finder], []),
-        ([before, target_finder, after], [before, after]),
-    ):
-        prepend_a = _StaticSpecFinder("vllm._prepend_a", None)
-        prepend_b = _StaticSpecFinder("vllm._prepend_b", None)
-        stage = 0
-
-        class _DoublePrependMetaPath(list[Any]):
-            def pop(self, index: Any = -1) -> Any:
-                nonlocal stage
-                if stage == 0:
-                    stage = 1
-                    self.insert(0, prepend_a)
-                    popped = super().pop(index)
-                    self.insert(0, prepend_b)
-                    return popped
-                return super().pop(index)
-
-        monkeypatch.setattr(sys, "meta_path", _DoublePrependMetaPath(initial_entries))
-        assert import_hook.uninstall_post_exec_finder(target_finder) is True
-        assert stage == 1
-        assert sys.meta_path == [prepend_b, prepend_a, *expected_tail]
-
-    # Deterministic interleaving 4: list shrinks before pop(index) runs.
-    shrunk = False
-
-    class _ShrinkingMetaPath(list[Any]):
-        def __iter__(self) -> Iterator[Any]:
-            nonlocal shrunk
-            snapshot = list(super().__iter__())
-            if not shrunk:
-                shrunk = True
-                self.clear()
-            return iter(snapshot)
-
-    monkeypatch.setattr(sys, "meta_path", _ShrinkingMetaPath([target_finder]))
-    assert import_hook.uninstall_post_exec_finder(target_finder) is False
-    assert sys.meta_path == []
-
-    # Multi-threaded check: concurrent absent-uninstalls and installs lose nothing.
-    monkeypatch.setattr(sys, "meta_path", [])
-    absent = import_hook.PostExecFinder("vllm._never_installed", noop)
-    installed: list[import_hook.PostExecFinder] = []
-    barrier = threading.Barrier(2)
-    stop = threading.Event()
-    errors: list[BaseException] = []
-
-    def installer() -> None:
-        try:
-            barrier.wait()
-            for i in range(400):
-                installed.append(import_hook.install_post_exec_finder(f"vllm._t{i}", noop))
-        except BaseException as exc:
-            errors.append(exc)
-        finally:
-            stop.set()
-
-    def uninstaller() -> None:
-        try:
-            barrier.wait()
-            while not stop.is_set():
-                assert import_hook.uninstall_post_exec_finder(absent) is False
-        except BaseException as exc:
-            errors.append(exc)
-
-    t1 = threading.Thread(target=installer)
-    t2 = threading.Thread(target=uninstaller)
-    t1.start()
-    t2.start()
-    t1.join(timeout=10)
-    t2.join(timeout=10)
-    assert not errors
-    assert len(installed) == 400
-    assert {id(f) for f in installed} == {id(f) for f in sys.meta_path}
 
 
 def test_concurrent_same_key_install_returns_one_finder(

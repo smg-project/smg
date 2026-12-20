@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 PostExecHook = Callable[[types.ModuleType], Any]
-# Orders SMG's own install/uninstall calls; other code writes sys.meta_path without it.
+# Serializes concurrent install_post_exec_finder calls so duplicates are not inserted.
 _META_PATH_LOCK = threading.RLock()
 
 
@@ -132,33 +132,3 @@ def install_post_exec_finder(
         finder = PostExecFinder(target_set, post_exec)
         sys.meta_path.insert(0, finder)
         return finder
-
-
-def uninstall_post_exec_finder(finder: PostExecFinder) -> bool:
-    """Remove ``finder`` from ``sys.meta_path`` by identity; returns whether it was present."""
-    removed = False
-    with _META_PATH_LOCK:
-        while True:
-            for index, entry in enumerate(list(sys.meta_path)):
-                if entry is not finder:
-                    continue
-                try:
-                    if sys.meta_path[index] is not finder:
-                        break
-                    popped = sys.meta_path.pop(index)
-                except IndexError:
-                    break
-                if popped is finder:
-                    removed = True
-                else:
-                    restore_at = index
-                    for current_index, current in enumerate(list(sys.meta_path)):
-                        if current is finder:
-                            restore_at = (
-                                current_index + 1 if current_index < index else current_index
-                            )
-                            break
-                    sys.meta_path.insert(restore_at, popped)
-                break
-            else:
-                return removed
