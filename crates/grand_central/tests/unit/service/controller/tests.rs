@@ -546,7 +546,14 @@ async fn a_serve_whose_deciding_thread_unwound_ends_with_an_error() {
             }
         };
         let (served, ()) = timeout(Duration::from_secs(20), async {
-            tokio::join!(controller.serve(pending()), unwinds)
+            if told == Told::BeforeReady {
+                tokio::join!(
+                    Box::pin(controller.serve_with(pending(), pending(), std::future::ready(()))),
+                    unwinds
+                )
+            } else {
+                tokio::join!(controller.serve(pending()), unwinds)
+            }
         })
         .await
         .expect("the serve ends within twenty seconds");

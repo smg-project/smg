@@ -1,4 +1,4 @@
-//! Reads the executable's mapped segments into the page cache before election or readiness.
+//! Reads the executable's loadable segments into the page cache before election or readiness.
 
 use std::{
     fs::File,
@@ -36,46 +36,100 @@ pub(super) async fn run(
     let stop = Arc::new(AtomicBool::new(false));
     let _cancel = Cancel(Arc::clone(&stop));
     let task = tokio::task::spawn_blocking(move || work(&stop));
-    match timeout(budget, task).await {
+    let error = match timeout(budget, task).await {
         Ok(Ok(Ok(bytes))) => return Some(bytes),
-        Err(_) => warn!(controller_id, ?budget, "warm-up timed out; reporting ready"),
-        Ok(Ok(Err(error))) => warn!(controller_id, %error, "warm-up failed; reporting ready"),
-        Ok(Err(error)) => warn!(controller_id, %error, "warm-up failed; reporting ready"),
-    }
+        Err(_) => {
+            warn!(
+                controller_id,
+                ?budget,
+                "warm-up timed out; starting without it"
+            );
+            return None;
+        }
+        Ok(Ok(Err(e))) => e.to_string(),
+        Ok(Err(e)) => e.to_string(),
+    };
+    warn!(controller_id, %error, "warm-up failed; starting without it");
     None
+}
+
+fn step(what: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{what}: {err}"))
 }
 
 fn warm_executable(stop: &AtomicBool) -> io::Result<u64> {
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let mut exe = File::open("/proc/self/exe")?;
-        let m = exe.metadata()?;
-        let (maj, min) = (rustix::fs::major(m.dev()), rustix::fs::minor(m.dev()));
-        let (dev, ino) = (format!("{maj:02x}:{min:02x}"), m.ino().to_string());
-        let maps = std::fs::read_to_string("/proc/self/maps")?;
-        let ranges = maps.lines().filter_map(|l| parse_map_line(l, &dev, &ino));
-        match read_ranges(&mut exe, ranges, stop)? {
-            0 if !stop.load(Relaxed) => Err(io::Error::other("no mapped executable segments")),
-            bytes => Ok(bytes),
-        }
-    }
+    let mut exe = File::open("/proc/self/exe").map_err(|e| step("open /proc/self/exe", e))?;
     #[cfg(not(target_os = "linux"))]
-    {
-        let mut exe = File::open(std::env::current_exe()?)?;
-        read_ranges(&mut exe, [(0, exe.metadata()?.len())], stop)
-    }
+    let mut exe = {
+        use std::env;
+        let path = env::current_exe().map_err(|e| step("locate current executable", e))?;
+        File::open(&path).map_err(|e| step(&format!("open {}", path.display()), e))?
+    };
+    let len = exe
+        .metadata()
+        .map_err(|e| step("stat executable", e))?
+        .len();
+    let ranges = elf_load_ranges(&mut exe, len)?.unwrap_or_else(|| vec![(0, len)]);
+    read_ranges(&mut exe, ranges, stop)
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn parse_map_line(line: &str, want_dev: &str, want_ino: &str) -> Option<(u64, u64)> {
-    let mut c = line.split_whitespace();
-    let (addrs, perms, off, dev, ino) = (c.next()?, c.next()?, c.next()?, c.next()?, c.next()?);
-    let (s, e) = addrs.split_once('-')?;
-    let hex = |v| u64::from_str_radix(v, 16).ok();
-    let (s, e, off) = (hex(s)?, hex(e)?, hex(off)?);
-    (perms.starts_with('r') && want_ino != "0" && dev == want_dev && ino == want_ino && e > s)
-        .then_some((off, e - s))
+/// Returns `(p_offset, p_filesz)` for ELF64 `PT_LOAD` segments so unmapped debug info is skipped.
+/// Returns `None` for non-ELF or unrecognized headers so callers fall back to reading the whole file.
+fn elf_load_ranges(file: &mut File, file_len: u64) -> io::Result<Option<Vec<(u64, u64)>>> {
+    if file_len < 64 {
+        return Ok(None);
+    }
+    let mut ehdr = [0u8; 64];
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| step("seek executable header", e))?;
+    file.read_exact(&mut ehdr)
+        .map_err(|e| step("read executable header", e))?;
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || !matches!(ehdr[5], 1 | 2) {
+        return Ok(None);
+    }
+    let le = ehdr[5] == 1;
+    let uint = |b: &[u8]| -> u64 {
+        let fold = |a, &x| (a << 8) | u64::from(x);
+        if le {
+            b.iter().rev().fold(0, fold)
+        } else {
+            b.iter().fold(0, fold)
+        }
+    };
+
+    let (phoff, phentsize, phnum) = (
+        uint(&ehdr[32..40]),
+        uint(&ehdr[54..56]),
+        uint(&ehdr[56..58]),
+    );
+    let table_len = phentsize.saturating_mul(phnum);
+    if phentsize < 56
+        || phnum == 0
+        || phnum == u64::from(u16::MAX)
+        || table_len > 64 * 1024
+        || phoff.checked_add(table_len).is_none_or(|e| e > file_len)
+    {
+        return Ok(None);
+    }
+    let (Ok(phentsize), Ok(table_len)) = (usize::try_from(phentsize), usize::try_from(table_len))
+    else {
+        return Ok(None);
+    };
+    let mut table = vec![0u8; table_len];
+    file.seek(SeekFrom::Start(phoff))
+        .map_err(|e| step("seek program headers", e))?;
+    file.read_exact(&mut table)
+        .map_err(|e| step("read program headers", e))?;
+    let ranges: Vec<_> = table
+        .chunks_exact(phentsize)
+        .filter(|ph| uint(&ph[0..4]) == 1)
+        .filter_map(|ph| {
+            let (off, sz) = (uint(&ph[8..16]), uint(&ph[32..40]));
+            (sz > 0 && off < file_len).then_some((off, sz.min(file_len - off)))
+        })
+        .collect();
+    Ok((!ranges.is_empty()).then_some(ranges))
 }
 
 fn read_ranges(
@@ -85,14 +139,18 @@ fn read_ranges(
 ) -> io::Result<u64> {
     let (mut buf, mut total) = (vec![0u8; CHUNK], 0u64);
     for (offset, mut left) in ranges {
-        file.seek(SeekFrom::Start(offset))?;
+        if stop.load(Relaxed) {
+            break;
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| step("seek executable", e))?;
         while left > 0 && !stop.load(Relaxed) {
             let want = usize::try_from(left.min(CHUNK as u64)).unwrap_or(CHUNK);
             match file.read(&mut buf[..want]) {
                 Ok(0) => break,
                 Ok(n) => (left, total) = (left - n as u64, total + n as u64),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Err(e) => return Err(step("read executable", e)),
             }
         }
     }

@@ -846,21 +846,32 @@ impl Controller {
         });
         let mut shutdown = pin!(shutdown);
         let mut fault = pin!(fault);
-        // Warm before election so no lease, Leader answer or readiness probe fires while cold.
+        // Warm before election: no lease is taken and nothing reports ready or leader while cold.
         let early = tokio::select! {
-            _ = warm => None,
-            () = &mut shutdown => Some(Ok(())),
+            biased;
             joined = tasks.join_next() => Some(Err(match joined {
                 Some(Ok(Err(error))) => error,
                 Some(Err(join)) => Error::Task(join.to_string()),
                 Some(Ok(Ok(()))) | None => Error::Stopped,
             })),
             error = &mut fault => Some(Err(error)),
+            () = &mut shutdown => Some(Ok(())),
+            _ = warm => None,
         };
-        if let Some(result) = early {
+        if let Some(mut result) = early {
             phase.send_replace(Phase::Draining);
             tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
+            while let Some(joined) = tasks.join_next().await {
+                if result.is_ok() {
+                    match joined {
+                        Ok(Err(error)) => result = Err(error),
+                        Err(join) if !join.is_cancelled() => {
+                            result = Err(Error::Task(join.to_string()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             match &result {
                 Ok(()) => info!(controller_id = %config.controller_id, "stopped"),
                 Err(error) => error!(

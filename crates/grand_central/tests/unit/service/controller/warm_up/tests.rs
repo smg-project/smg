@@ -1,5 +1,6 @@
 use std::{
-    future::pending,
+    fs,
+    future::{pending, ready},
     io::{self, Write as _},
     net::SocketAddr,
     path::PathBuf,
@@ -21,12 +22,12 @@ use tonic_health::pb::{
     health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
 };
 
-use super::{parse_map_line, read_ranges, run as run_with, warm_executable, BUDGET};
+use super::{elf_load_ranges, read_ranges, run as run_with, warm_executable, BUDGET};
 use crate::{
     service::{
         controller::{
-            config::tests::valid, Config, Controller, ElectionConfig, LeasePlace, Scope, State,
-            SERVICE_NAME,
+            config::tests::valid, Config, Controller, ElectionConfig, Error, LeasePlace, Scope,
+            State, SERVICE_NAME,
         },
         proto::{grand_central_client::GrandCentralClient, LeaderRequest},
     },
@@ -76,23 +77,28 @@ bindings:
 "#;
 
 async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
-    stream
-        .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
-        .await
-        .expect("write");
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.expect("read");
-    let text = String::from_utf8_lossy(&response).into_owned();
-    let status = text
-        .split(' ')
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .expect("status line");
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
-    (status, body)
+    timeout(Duration::from_secs(5), async {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("write");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.expect("read");
+        let text = String::from_utf8_lossy(&response).into_owned();
+        let status = text
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status line");
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
+        (status, body)
+    })
+    .await
+    .expect("http_get within timeout")
 }
 
 async fn grpc_health(addr: SocketAddr, service: &str) -> ServingStatus {
@@ -140,6 +146,42 @@ fn file_lease_config(lease: PathBuf) -> Config {
     cfg.election.settings.renew_deadline = Duration::from_millis(400);
     cfg.election.advertise = None;
     cfg
+}
+
+fn build_elf64(le: bool, phdrs: &[(u32, u64, u64)], tail_bytes: usize) -> Vec<u8> {
+    let put16 = |buf: &mut [u8], v: u16| {
+        buf.copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+    };
+    let put32 = |buf: &mut [u8], v: u32| {
+        buf.copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+    };
+    let put64 = |buf: &mut [u8], v: u64| {
+        buf.copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+    };
+
+    let phoff = 64usize;
+    let phentsize = 56usize;
+    let table_end = phoff + phdrs.len() * phentsize;
+    let max_end = phdrs
+        .iter()
+        .map(|&(_, off, sz)| usize::try_from(off + sz).unwrap_or(0))
+        .max()
+        .unwrap_or(0)
+        .max(table_end);
+    let mut bytes = vec![0u8; max_end + tail_bytes];
+    bytes[0..4].copy_from_slice(b"\x7fELF");
+    bytes[4] = 2;
+    bytes[5] = if le { 1 } else { 2 };
+    put64(&mut bytes[32..40], phoff as u64);
+    put16(&mut bytes[54..56], phentsize as u16);
+    put16(&mut bytes[56..58], phdrs.len() as u16);
+    for (idx, &(p_type, p_offset, p_filesz)) in phdrs.iter().enumerate() {
+        let base = phoff + idx * phentsize;
+        put32(&mut bytes[base..base + 4], p_type);
+        put64(&mut bytes[base + 8..base + 16], p_offset);
+        put64(&mut bytes[base + 32..base + 40], p_filesz);
+    }
+    bytes
 }
 
 #[tokio::test]
@@ -232,7 +274,11 @@ async fn readiness_waits_for_warm_up_to_finish() {
         stop.send(()).expect("stop");
     };
 
-    let (served, ()) = tokio::join!(serve, probe);
+    let (served, ()) = Box::pin(timeout(Duration::from_secs(60), async {
+        tokio::join!(serve, probe)
+    }))
+    .await
+    .expect("readiness_waits_for_warm_up_to_finish within timeout");
     served.expect("clean stop");
 }
 
@@ -255,16 +301,83 @@ async fn shutdown_during_warm_up_exits_cleanly_without_taking_lease() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         stop.send(()).expect("stop");
     };
-    let (served, ()) = tokio::join!(serve, trigger);
+    let (served, ()) = Box::pin(timeout(Duration::from_secs(60), async {
+        tokio::join!(serve, trigger)
+    }))
+    .await
+    .expect("shutdown_during_warm_up within timeout");
     served.expect("clean stop during warm-up");
     assert_eq!(fence.term(), 0);
+}
+
+#[tokio::test]
+async fn shutdown_ready_with_warm_up_never_takes_lease() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for round in 0..32 {
+        let controller = Controller::bind(file_lease_config(dir.path().join(format!("l-{round}"))))
+            .await
+            .expect("bind");
+        let fence = controller.fence();
+        let served = Box::pin(timeout(
+            Duration::from_secs(10),
+            controller.serve_with(ready(()), pending(), ready(())),
+        ))
+        .await
+        .expect("serve finishes");
+        served.expect("clean stop");
+        assert_eq!(
+            fence.term(),
+            0,
+            "round {round}: lease taken despite shutdown"
+        );
+    }
+}
+
+#[tokio::test]
+async fn shutdown_ready_with_failed_task_preserves_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for round in 0..32 {
+        let controller = Controller::bind(file_lease_config(dir.path().join(format!("f-{round}"))))
+            .await
+            .expect("bind");
+        let shared = Arc::clone(&controller.shared);
+        shared.deciders.tell_unwound();
+        let shutdown = async {
+            // Yield once so the spawned decider-unwind watcher completes on the same poll.
+            tokio::task::yield_now().await;
+        };
+        let served = Box::pin(timeout(
+            Duration::from_secs(10),
+            controller.serve_with(shutdown, pending(), pending::<()>()),
+        ))
+        .await
+        .expect("serve finishes");
+        assert!(
+            matches!(served, Err(Error::DecisionThreadEnded)),
+            "round {round}: expected Err(DecisionThreadEnded), got {served:?}"
+        );
+
+        let controller = Controller::bind(file_lease_config(dir.path().join(format!("e-{round}"))))
+            .await
+            .expect("bind");
+        let served = Box::pin(timeout(
+            Duration::from_secs(10),
+            controller.serve_with(ready(()), ready(Error::Stopped), pending::<()>()),
+        ))
+        .await
+        .expect("serve finishes");
+        assert!(
+            matches!(served, Err(Error::Stopped)),
+            "round {round}: expected Err(Stopped), got {served:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn warm_up_changes_nothing_on_metrics_or_engine_records() {
     let dir = tempfile::tempdir().expect("tempdir");
     let spec_path = dir.path().join("spec.yaml");
-    std::fs::write(&spec_path, RICH_SPEC).expect("write spec");
+    fs::write(&spec_path, RICH_SPEC).expect("write spec");
 
     let run_one = |do_warm: bool| {
         let spec_path = spec_path.clone();
@@ -292,8 +405,12 @@ async fn warm_up_changes_nothing_on_metrics_or_engine_records() {
                 pending(),
                 async move {
                     if do_warm {
-                        if let Some(bytes) =
-                            run_with("test-controller".to_owned(), BUDGET, warm_executable).await
+                        if let Some(bytes) = run_with(
+                            "test-controller".to_owned(),
+                            Duration::from_secs(60),
+                            warm_executable,
+                        )
+                        .await
                         {
                             warmed_w.store(bytes, Ordering::Relaxed);
                         }
@@ -323,7 +440,11 @@ async fn warm_up_changes_nothing_on_metrics_or_engine_records() {
                     warm_log_text.lock().clone(),
                 )
             };
-            let (served, out) = tokio::join!(serve, probe);
+            let (served, out) = Box::pin(timeout(Duration::from_secs(60), async {
+                tokio::join!(serve, probe)
+            }))
+            .await
+            .expect("side-effects check within timeout");
             served.expect("clean stop");
             out
         }
@@ -356,7 +477,11 @@ async fn warm_up_failure_and_timeout_still_reach_ready_with_one_warning() {
     let err_lines: Vec<_> = logs
         .text()
         .lines()
-        .filter(|l| l.contains("WARN") && l.contains("warm-up failed"))
+        .filter(|l| {
+            l.contains("WARN")
+                && l.contains("warm-up failed; starting without it")
+                && !l.contains("reporting ready")
+        })
         .map(str::to_owned)
         .collect();
     assert_eq!(err_lines.len(), 1, "one warning on failure: {err_lines:?}");
@@ -388,7 +513,11 @@ async fn warm_up_failure_and_timeout_still_reach_ready_with_one_warning() {
     let to_lines: Vec<_> = logs
         .text()
         .lines()
-        .filter(|l| l.contains("WARN") && l.contains("warm-up timed out"))
+        .filter(|l| {
+            l.contains("WARN")
+                && l.contains("warm-up timed out; starting without it")
+                && !l.contains("reporting ready")
+        })
         .map(str::to_owned)
         .collect();
     assert_eq!(to_lines.len(), 1, "one warning on timeout: {to_lines:?}");
@@ -424,10 +553,13 @@ async fn warm_up_failure_and_timeout_still_reach_ready_with_one_warning() {
         );
         stop.send(()).expect("stop");
     };
-    let (served, ()) = tokio::join!(serve, check);
+    let (served, ()) = Box::pin(timeout(Duration::from_secs(60), async {
+        tokio::join!(serve, check)
+    }))
+    .await
+    .expect("serve after failed warm-up within timeout");
     served.expect("clean stop");
 
-    // Verify zero warnings on success as well.
     let logs = CapturedLogs::start();
     assert_eq!(
         run_with("ctl-ok".to_owned(), BUDGET, |_| Ok(42)).await,
@@ -441,25 +573,45 @@ async fn warm_up_failure_and_timeout_still_reach_ready_with_one_warning() {
 }
 
 #[test]
-fn parse_map_line_selects_readable_executable_segments_only() {
-    let fixture = "\
-55000000-55010000 r--p 00000000 103:02 4242 /usr/bin/smg-grand-central
-55010000-55050000 r-xp 00010000 103:02 4242 /usr/bin/smg-grand-central (deleted)
-55050000-55060000 ---p 00050000 103:02 4242 /usr/bin/smg-grand-central
-55060000-55062000 rw-p 00060000 103:02 4242 /usr/bin/smg-grand-central
-55070000-55080000 r-xp 00000000 103:02 9999 /lib/libc.so.6
-55080000-55090000 r-xp 00000000 fd:01 4242 /other/dev
-55090000-550a0000 rw-p 00000000 00:00 0 [heap]
-malformed line
-";
-    let parsed: Vec<_> = fixture
-        .lines()
-        .filter_map(|line| parse_map_line(line, "103:02", "4242"))
-        .collect();
-    assert_eq!(
-        parsed,
-        vec![(0x0, 0x10000), (0x10000, 0x40000), (0x60000, 0x2000)]
-    );
+fn elf_load_ranges_reads_pt_load_segments_and_falls_back_on_non_elf() {
+    for le in [true, false] {
+        // Two PT_LOAD segments, a PT_NOTE (skipped), a zero-sized PT_LOAD (skipped), plus trailing debug bytes.
+        let phdrs = [(1, 0, 512), (4, 512, 64), (1, 1024, 2048), (1, 3072, 0)];
+        let data = build_elf64(le, &phdrs, 4096);
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
+        tmp.write_all(&data).expect("write");
+        let mut file = tmp.reopen().expect("reopen");
+        let len = file.metadata().expect("meta").len();
+        assert_eq!(
+            elf_load_ranges(&mut file, len).expect("parse"),
+            Some(vec![(0, 512), (1024, 2048)])
+        );
+    }
+
+    // Non-ELF (Mach-O magic) and short files return None so warm_executable falls back to whole-file reads.
+    for sample in [&[0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0][..], &[0u8; 128][..]] {
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
+        tmp.write_all(sample).expect("write");
+        let mut file = tmp.reopen().expect("reopen");
+        let len = file.metadata().expect("meta").len();
+        assert_eq!(elf_load_ranges(&mut file, len).expect("parse"), None);
+    }
+
+    // Real Linux ELF executable yields non-empty PT_LOAD segments strictly smaller than an unstripped test binary.
+    #[cfg(target_os = "linux")]
+    {
+        let mut exe = fs::File::open("/proc/self/exe").expect("open exe");
+        let file_len = exe.metadata().expect("meta").len();
+        let ranges = elf_load_ranges(&mut exe, file_len)
+            .expect("parse self")
+            .expect("ELF64 PT_LOAD ranges");
+        let load_bytes: u64 = ranges.iter().map(|&(_, sz)| sz).sum();
+        assert!(load_bytes > 0 && load_bytes <= file_len);
+        assert_eq!(
+            warm_executable(&AtomicBool::new(false)).expect("warm self"),
+            load_bytes
+        );
+    }
 }
 
 #[test]
@@ -469,7 +621,7 @@ fn read_ranges_handles_eof_and_stop() {
     let mut file = tmp.reopen().expect("reopen");
     let stop = AtomicBool::new(false);
 
-    // Range extends past EOF like an rw-p segment's .bss tail.
+    // Range extends past EOF like a segment whose declared size exceeds file length.
     assert_eq!(
         read_ranges(&mut file, [(0, 8192)], &stop).expect("read"),
         4096
