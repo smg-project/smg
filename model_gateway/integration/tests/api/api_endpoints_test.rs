@@ -76,7 +76,6 @@ mod health_tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // With no workers, readiness should return SERVICE_UNAVAILABLE
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         ctx.shutdown().await;
     }
@@ -220,11 +219,6 @@ mod generation_tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // For streaming responses, the router might use chunked encoding or other streaming mechanisms
-        // The exact content-type can vary based on the router implementation
-        // Just verify we got a successful response
-        // Note: In a real implementation, we'd check for text/event-stream or appropriate streaming headers
-
         ctx.shutdown().await;
     }
 
@@ -299,11 +293,6 @@ mod generation_tests {
         ctx.shutdown().await;
     }
 
-    /// The route reads its body through the gateway's validated extractor, as
-    /// the chat route does: a negative temperature, a `top_p` above one, an
-    /// `n` of zero, an empty `input_ids` and a negative token id in it are
-    /// refused in the error envelope with the chat route's codes before a
-    /// worker sees them, and a body within the rules is served.
     #[tokio::test]
     async fn generate_refuses_the_sampling_values_the_chat_route_refuses() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -418,10 +407,6 @@ mod generation_tests {
         ctx.shutdown().await;
     }
 
-    /// `/v1/completions` serves a `max_tokens` of zero: it is the
-    /// prompt-scoring request (`echo` with `logprobs`, nothing generated),
-    /// so the gateway forwards the zero to the worker as written, where the
-    /// chat route refuses its own `max_tokens: 0`.
     #[tokio::test]
     async fn test_v1_completions_max_tokens_zero_reaches_the_worker_as_written() {
         let recorder = RequestRecorder::new();
@@ -498,7 +483,6 @@ mod model_info_tests {
             .unwrap();
         let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(body_json.is_object());
-        // Check for actual sglang server fields
         assert!(body_json.get("version").is_some());
         assert!(body_json.get("model_path").is_some());
         assert!(body_json.get("tokenizer_path").is_some());
@@ -536,7 +520,6 @@ mod model_info_tests {
             .unwrap();
         let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(body_json.is_object());
-        // Check for actual sglang model info fields
         assert_eq!(
             body_json.get("model_path").and_then(|v| v.as_str()),
             Some("mock-model")
@@ -622,7 +605,6 @@ mod model_info_tests {
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
-        // Router may return various error codes when no workers
         assert!(
             resp.status() == StatusCode::OK
                 || resp.status() == StatusCode::SERVICE_UNAVAILABLE
@@ -638,7 +620,6 @@ mod model_info_tests {
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
-        // Router may return various error codes when no workers
         assert!(
             resp.status() == StatusCode::OK
                 || resp.status() == StatusCode::SERVICE_UNAVAILABLE
@@ -654,7 +635,6 @@ mod model_info_tests {
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        // Router may return various error codes when no workers
         assert!(
             resp.status() == StatusCode::OK
                 || resp.status() == StatusCode::SERVICE_UNAVAILABLE
@@ -732,7 +712,6 @@ mod model_info_tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Worker with fail_rate: 1.0 should always return an error status
         assert!(
             resp.status() == StatusCode::INTERNAL_SERVER_ERROR
                 || resp.status() == StatusCode::SERVICE_UNAVAILABLE,
@@ -768,7 +747,6 @@ mod router_policy_tests {
         ])
         .await;
 
-        // Send multiple requests and verify they succeed
         let app = ctx.create_app();
 
         for i in 0..10 {
@@ -887,7 +865,6 @@ mod responses_endpoint_tests {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Check that content-type indicates SSE
         let headers = resp.headers().clone();
         let ct = headers
             .get("content-type")
@@ -895,7 +872,6 @@ mod responses_endpoint_tests {
             .unwrap_or("");
         assert!(ct.contains("text/event-stream"));
 
-        // We don't fully consume the stream in this test harness.
         ctx.shutdown().await;
     }
 
@@ -931,7 +907,6 @@ mod responses_endpoint_tests {
             .await
             .expect("Failed to store response");
 
-        // Retrieve the response
         let req = Request::builder()
             .method("GET")
             .uri(format!("/v1/responses/{resp_id}"))
@@ -1008,7 +983,6 @@ mod responses_endpoint_tests {
 
     #[tokio::test]
     async fn test_v1_responses_input_items() {
-        // The input_items endpoint is storage-backed and needs no workers.
         let mut config = RouterConfig::builder()
             .regular_mode(vec![])
             .random_policy()
@@ -1032,7 +1006,6 @@ mod responses_endpoint_tests {
 
         let app = ctx.create_app();
 
-        // Directly store a response in the storage to test the retrieval endpoint
         use smg_data_connector::{ResponseId, StoredResponse};
         let mut stored_response = StoredResponse::new(None);
         stored_response.id = ResponseId::from("resp_test_input_items");
@@ -1052,7 +1025,6 @@ mod responses_endpoint_tests {
             .await
             .expect("Failed to store response");
 
-        // Fetch input_items for the created response
         let req = Request::builder()
             .method("GET")
             .uri("/v1/responses/resp_test_input_items/input_items")
@@ -1066,11 +1038,9 @@ mod responses_endpoint_tests {
             .unwrap();
         let items_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-        // Verify response structure
         assert_eq!(items_json["object"], "list");
         assert!(items_json["data"].is_array());
 
-        // Should have 2 input items
         let items = items_json["data"].as_array().unwrap();
         assert_eq!(items.len(), 2);
 
@@ -1079,7 +1049,6 @@ mod responses_endpoint_tests {
 
     #[tokio::test]
     async fn test_v1_responses_get_multi_worker_uses_shared_storage() {
-        // Start two mock workers
         let ctx = AppTestContext::new(vec![
             MockWorkerConfig {
                 port: 18960,
@@ -1119,7 +1088,6 @@ mod responses_endpoint_tests {
             .await
             .expect("Failed to store response");
 
-        // Retrieval should succeed regardless of worker count because data layer is authoritative.
         let req = Request::builder()
             .method("GET")
             .uri(format!("/v1/responses/{rid}"))
@@ -1378,7 +1346,6 @@ mod error_tests {
 
         let app = ctx.create_app();
 
-        // GET request to POST-only endpoint
         let req = Request::builder()
             .method("GET")
             .uri("/generate")
@@ -1386,10 +1353,8 @@ mod error_tests {
             .unwrap();
 
         let resp = app.clone().oneshot(req).await.unwrap();
-        // Note: Axum returns 405 for wrong methods on matched routes
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-        // POST request to GET-only endpoint
         let req = Request::builder()
             .method("POST")
             .uri("/health")
@@ -1416,7 +1381,6 @@ mod error_tests {
 
         let app = ctx.create_app();
 
-        // Send invalid JSON
         let req = Request::builder()
             .method("POST")
             .uri("/generate")
@@ -1427,7 +1391,6 @@ mod error_tests {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // Send empty body
         let req = Request::builder()
             .method("POST")
             .uri("/generate")
@@ -1468,7 +1431,6 @@ mod error_tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Invalid model should return 404 (no worker serves this model)
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         ctx.shutdown().await;
@@ -1501,13 +1463,11 @@ mod cache_tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // The response might be empty or contain a message
         let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
         if !body_bytes.is_empty() {
             if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-                // Check that we got a successful response with expected fields
                 assert!(body.is_object());
                 assert!(body.get("message").is_some() || body.get("status").is_some());
             }
@@ -1530,9 +1490,6 @@ mod cache_tests {
         serde_json::from_slice(&body).unwrap()
     }
 
-    /// The body names the gateway's own package on both routes: the code
-    /// that builds it lives in the worker crate, which has a version of its
-    /// own.
     #[tokio::test]
     async fn the_loads_routes_name_the_gateways_own_version() {
         let ctx = AppTestContext::new(vec![]).await;
@@ -1567,9 +1524,8 @@ mod cache_tests {
         ])
         .await;
 
-        // Both mocks serve `/v1/loads`, and the monitor polls each group as
-        // it is created. Wait for that first tick so the assertions run
-        // against a populated snapshot rather than an empty one.
+        // The monitor polls each group on creation; wait for the first tick so the assertions see a
+        // populated snapshot.
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
         loop {
             let body = loads_body(&ctx, "/loads").await;
@@ -1583,7 +1539,6 @@ mod cache_tests {
             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         }
 
-        // `/get_loads` is a deprecated alias and must answer identically.
         for uri in ["/loads", "/get_loads"] {
             let body_json = loads_body(&ctx, uri).await;
 
@@ -1594,8 +1549,6 @@ mod cache_tests {
                 .as_str()
                 .is_some_and(|t| !t.is_empty()));
 
-            // Every rank names the worker it came from — the two fields a
-            // fleet view adds to the engine schema.
             let mut reporters: Vec<&str> = loads
                 .iter()
                 .map(|entry| entry["worker"].as_str().expect("worker"))
@@ -1610,7 +1563,6 @@ mod cache_tests {
                 assert_eq!(entry["num_used_tokens"], 1024, "{uri}");
             }
 
-            // The aggregate rolls up the fleet, not one engine.
             assert_eq!(body_json["aggregate"]["total_running_reqs"], 4, "{uri}");
             assert_eq!(body_json["aggregate"]["total_waiting_reqs"], 2, "{uri}");
             assert_eq!(body_json["aggregate"]["total_reqs"], 6, "{uri}");
@@ -1633,7 +1585,6 @@ mod cache_tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Should either succeed (no-op) or return service unavailable
         assert!(
             resp.status() == StatusCode::OK || resp.status() == StatusCode::SERVICE_UNAVAILABLE
         );
@@ -1648,7 +1599,6 @@ mod load_balancing_tests {
 
     #[tokio::test]
     async fn test_request_distribution() {
-        // Create multiple workers
         let ctx = AppTestContext::new(vec![
             MockWorkerConfig {
                 port: 18601,
@@ -1669,7 +1619,6 @@ mod load_balancing_tests {
 
         let app = ctx.create_app();
 
-        // Send multiple requests and track distribution
         let mut request_count = 0;
         for i in 0..10 {
             let payload = json!({
@@ -1690,7 +1639,6 @@ mod load_balancing_tests {
             }
         }
 
-        // With random policy, all requests should succeed
         assert_eq!(request_count, 10);
 
         ctx.shutdown().await;
@@ -1704,7 +1652,6 @@ mod pd_mode_tests {
 
     #[tokio::test]
     async fn test_pd_mode_routing() {
-        // Create PD mode configuration with prefill and decode workers
         let mut prefill_worker = MockWorker::new(MockWorkerConfig {
             port: 18701,
             worker_type: WorkerType::Prefill,
@@ -1726,7 +1673,6 @@ mod pd_mode_tests {
 
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
-        // Extract port from prefill URL
         let prefill_port = prefill_url
             .split(':')
             .next_back()
@@ -1747,18 +1693,13 @@ mod pd_mode_tests {
             .build_unchecked();
         config.health_check.disable_health_check = true;
 
-        // Create app context
         let app_context = create_test_context(config).await;
 
         let router_result = RouterFactory::create_router(&app_context).await;
 
-        // Clean up workers
         prefill_worker.stop().await;
         decode_worker.stop().await;
 
-        // A prefill-decode configuration over HTTP builds the prefill-decode router; what the
-        // pair then does with a request is pinned by the grpc_pd_tests binary and the
-        // disaggregated e2e classes.
         let router =
             router_result.expect("a prefill-decode configuration over HTTP builds its router");
         assert_eq!(
@@ -1801,7 +1742,6 @@ mod request_id_tests {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Check that response has x-request-id header
         let request_id = resp.headers().get("x-request-id");
         assert!(
             request_id.is_some(),
@@ -1877,7 +1817,6 @@ mod request_id_tests {
 
     #[tokio::test]
     async fn test_request_id_with_custom_headers() {
-        // Create config with custom request ID headers
         let mut config = RouterConfig::builder()
             .regular_mode(vec![])
             .random_policy()
@@ -1934,7 +1873,6 @@ mod request_id_tests {
 #[cfg(test)]
 mod rerank_tests {
     use super::*;
-    // Note: RerankRequest and RerankResult are available for future use
 
     #[tokio::test]
     async fn test_rerank_success() {
@@ -2028,7 +1966,6 @@ mod rerank_tests {
             .unwrap();
         let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-        // Should only return top_k results
         let results = body_json["results"].as_array().unwrap();
         assert_eq!(results.len(), 1);
 
@@ -2070,7 +2007,6 @@ mod rerank_tests {
             .unwrap();
         let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-        // Documents should be null when return_documents is false
         let results = body_json["results"].as_array().unwrap();
         for result in results {
             assert!(result.get("document").is_none());
@@ -2106,7 +2042,6 @@ mod rerank_tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Should return the worker's error response
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
         ctx.shutdown().await;
@@ -2114,9 +2049,8 @@ mod rerank_tests {
 
     #[tokio::test]
     async fn test_rerank_oversized_worker_body_returns_502() {
-        // Upstream rerank reads are capped at max_payload_size; the mock
-        // worker inflates its response via "PAD:<n>" documents, which echo
-        // back as n-byte strings.
+        // The mock worker inflates its response via "PAD:<n>" documents, which echo back as n-byte
+        // strings.
         let mut config = RouterConfig::builder()
             .regular_mode(vec![])
             .random_policy()
@@ -2145,7 +2079,6 @@ mod rerank_tests {
 
         let app = ctx.create_app();
 
-        // Worker response (~64KB document) exceeds the 16KB cap.
         let payload = json!({
             "query": "test query",
             "documents": ["PAD:65536"],
@@ -2172,7 +2105,6 @@ mod rerank_tests {
         let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body_json["error"]["code"], "upstream_response_too_large");
 
-        // A worker response under the cap is rebuilt normally.
         let payload = json!({
             "query": "test query",
             "documents": ["PAD:1024"],
@@ -2237,8 +2169,6 @@ mod rerank_tests {
         ctx.shutdown().await;
     }
 
-    /// `/v1/rerank` routes by the body's `model`, as `/v1/embeddings` does:
-    /// the worker receives it, and `top_n` holds on the answer.
     #[tokio::test]
     async fn test_v1_rerank_carries_the_model_and_top_n() {
         let recorder = RequestRecorder::new();
@@ -2379,10 +2309,6 @@ mod rerank_tests {
 mod single_model_tests {
     use super::*;
 
-    /// `GET /v1/models/{id}` takes the whole rest of the path: a served model
-    /// answers 200, and an unknown id with a slash in it (the usual shape of
-    /// a self-hosted id) answers the model_not_found envelope, not the
-    /// unknown-route 404 a one-segment route would fall through to.
     #[tokio::test]
     async fn test_single_model_route_takes_a_slashed_id() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -2433,18 +2359,10 @@ mod single_model_tests {
     }
 }
 
-/// Five routes whose handlers took their body through axum's plain
-/// extractor read it through the gateway's validated extractor: a body that
-/// does not parse, a wrong type and a failed rule answer the gateway's error
-/// envelope with the status and code the chat route answers, before the
-/// router sees the body.
 #[cfg(test)]
 mod validated_body_tests {
     use super::*;
 
-    /// The status, the content type and the body of `body` posted to `path`;
-    /// a body that is not JSON is kept under `not_json`, so an assertion
-    /// names it.
     async fn post(
         app: &axum::Router,
         path: &str,
@@ -2473,10 +2391,6 @@ mod validated_body_tests {
         (status, content_type, body)
     }
 
-    /// `body` is the gateway's envelope for a refused request: the type is
-    /// `invalid_request_error`, the code is `code`, the message a string, and
-    /// `param` names the field when the case pins one (a body that is no
-    /// object carries serde's path to the value it stopped at, or none).
     fn assert_envelope(body: &serde_json::Value, code: &str, param: Option<&str>, context: &str) {
         assert_eq!(
             body["error"]["type"], "invalid_request_error",
@@ -2489,10 +2403,8 @@ mod validated_body_tests {
         assert!(body["error"]["message"].is_string(), "{context}: {body}");
     }
 
-    /// A refusal raised while a request body is read and validated names its
-    /// code in the `x-smg-error-code` header, as a route's own refusal does.
-    /// On the Messages door, whose envelope has no code field, the header is
-    /// the only place the code is.
+    /// On the Messages door, whose envelope has no code field, the header is the only place the
+    /// code appears.
     #[tokio::test]
     async fn a_body_reading_refusal_names_its_code_in_the_header() {
         let ctx = AppTestContext::new(vec![]).await;
@@ -2519,7 +2431,6 @@ mod validated_body_tests {
                 r#"{"model":"mock-model","text":7}"#,
                 "invalid_type",
             ),
-            // A rule run on the body after it is read.
             (
                 "/generate",
                 r#"{"model":"mock-model","text":""}"#,
@@ -2555,9 +2466,6 @@ mod validated_body_tests {
         ctx.shutdown().await;
     }
 
-    /// `/v1/rerank` runs the rules of the native route on its body before the
-    /// worker sees it: a body that passes them is served, an empty `query`
-    /// or `documents` list and a missing `query` are refused in the envelope.
     #[tokio::test]
     async fn v1_rerank_runs_the_rules_of_the_native_route_before_the_worker() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -2604,12 +2512,6 @@ mod validated_body_tests {
         ctx.shutdown().await;
     }
 
-    /// `/generate` serves a body with `text` and `input_ids` (the engine takes
-    /// the ids first), an empty `text` beside ids among them, and passes an
-    /// empty `text` beside a media item through the door (the gRPC path then
-    /// refuses the media as before, not the text); an empty `text` alone is
-    /// refused under `text` and a body with no prompt at all as a rule over
-    /// the request, in the envelope before the worker sees it.
     #[tokio::test]
     async fn generate_takes_the_ids_over_the_text_and_an_empty_text_with_ids_or_media() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -2621,8 +2523,6 @@ mod validated_body_tests {
         }])
         .await;
         let app = ctx.create_app();
-        // The media-only prompt passes the door and the relay forwards it as the
-        // engine takes it; the gRPC path's media refusal is that stage's own.
         for served in [
             r#"{"model":"mock-model","text":"hi","sampling_params":{"max_new_tokens":2}}"#,
             r#"{"model":"mock-model","text":"hi","input_ids":[1,2],"sampling_params":{"max_new_tokens":2}}"#,
@@ -2656,9 +2556,6 @@ mod validated_body_tests {
         ctx.shutdown().await;
     }
 
-    /// `/v1/embeddings` answers a body of the wrong shape, a body under
-    /// another content type and a body that does not parse in the envelope,
-    /// as the chat route does, not with axum's text/plain 422, 415 and 400.
     #[tokio::test]
     async fn v1_embeddings_answers_a_malformed_body_in_the_envelope() {
         let ctx = AppTestContext::new(vec![]).await;
@@ -2690,8 +2587,6 @@ mod validated_body_tests {
         ctx.shutdown().await;
     }
 
-    /// `/v1/classify` names the field a body misses or mistypes in the
-    /// envelope's `param`, as the chat route does.
     #[tokio::test]
     async fn v1_classify_names_the_refused_field_in_the_envelope() {
         let ctx = AppTestContext::new(vec![]).await;
@@ -2723,26 +2618,14 @@ mod validated_body_tests {
         ctx.shutdown().await;
     }
 
-    /// The body of an embeddings or classify request for `input`, as a client
-    /// sends it.
     fn input_body(input: serde_json::Value) -> String {
         json!({"model": "mock-model", "input": input}).to_string()
     }
 
-    /// An array of `n` one-letter inputs.
     fn inputs(n: usize) -> serde_json::Value {
         serde_json::Value::Array(vec![json!("x"); n])
     }
 
-    /// `/v1/embeddings` runs the public API's shape rules on its body at the
-    /// door both the gRPC path and the HTTP relay read through: every `input`
-    /// shape the API refuses and a `dimensions` under one are refused in the
-    /// envelope under the existing code for the fault, with the field in
-    /// `param`; the shapes the API takes pass the door, a long batch, an encoding
-    /// format the gateway does not read and the serving engine's array of
-    /// objects among them (no worker serves
-    /// the model here, so the gateway's own not-found answer follows, never a
-    /// refusal).
     #[tokio::test]
     async fn v1_embeddings_refuses_the_inputs_the_public_api_refuses() {
         let ctx = AppTestContext::new(vec![]).await;
@@ -2826,10 +2709,6 @@ mod validated_body_tests {
         ctx.shutdown().await;
     }
 
-    /// `/v1/classify` runs the public API's `input` rule at the same door, the
-    /// embeddings route's without its array of objects: the shapes the public
-    /// API refuses are refused in the envelope under `input`, the shapes it
-    /// takes pass to routing.
     #[tokio::test]
     async fn v1_classify_refuses_the_inputs_the_public_api_refuses() {
         let ctx = AppTestContext::new(vec![]).await;

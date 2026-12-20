@@ -1,17 +1,5 @@
-//! A pair without a lease: the entry that issues no lease decides it as
-//! the leasing entry does, keeps the test of its wires, and decides it
-//! over no worker where it hands no lists.
-
 use super::*;
 
-/// The entry that issues no lease decides a pair as the leasing entry
-/// does ([`InProcess::decide_without_lease`]). Of two engines made
-/// alike it names, call by call, the targets the other issues a lease
-/// for, and it takes no lease id and tells no stage. The decode asked
-/// again behind the target a first decision names
-/// ([`InProcess::decide_decode_without_lease`]) is the decode the
-/// leasing entry answers a guard, over the lists as they stand at the
-/// call: the decode the first decision named is not ready by then.
 #[test]
 fn a_pair_without_a_lease_is_decided_as_the_leasing_entry_decides_it() {
     let (bare, leasing) = (Host::of(2, 3), Host::of(2, 3));
@@ -26,8 +14,6 @@ fn a_pair_without_a_lease_is_decided_as_the_leasing_entry_decides_it() {
         assert!(!named(&decision).is_empty(), "call {call}: a pick");
         assert_eq!(named(&decision), named(&outcome.decision), "call {call}");
     }
-    // A pair whose decode is sent later, then that decode decided again
-    // behind the target each engine's first decision names.
     let asks = bare.asks(&classes, true);
     let first = bare.engine.decide_without_lease(&asks, now);
     let (first, _) = first.expect("a decision");
@@ -68,8 +54,6 @@ fn a_pair_without_a_lease_is_decided_as_the_leasing_entry_decides_it() {
     let (kept, decode) = bare.picked(&again);
     assert_eq!(kept, prefill, "the held prefill");
     assert_ne!(decode, chosen, "a decode that is ready at the call");
-    // The leasing entry took an id a pair and told each side's issue.
-    // The other took none and told nobody.
     assert_eq!(
         leasing.engine.leases.0.load(Ordering::Relaxed),
         LeaseId::OWN + 7
@@ -79,15 +63,6 @@ fn a_pair_without_a_lease_is_decided_as_the_leasing_entry_decides_it() {
     assert!(bare.words().is_empty(), "no stage heard a word");
 }
 
-/// The entry that issues no lease keeps the test of a request's wires
-/// that a pair's decision makes ([`decide`]), at the pair's first
-/// decision and at its decode's behind a held target. The prefills
-/// here are dialed on one wire and the decodes on another. A request
-/// that states one of the two is declined under the wires' name: a
-/// worker of the other list is dialed on a wire it does not state. A
-/// request that states both is decided, and so is one that states a
-/// third beside them and one that states none. The leasing entry
-/// answers each request alike.
 #[test]
 fn a_pair_without_a_lease_keeps_the_test_of_its_wires() {
     let dialed = |name: &str, worker_type, mode| -> Arc<[Arc<dyn Worker>]> {
@@ -147,9 +122,6 @@ fn a_pair_without_a_lease_keeps_the_test_of_its_wires() {
     }
 }
 
-/// A request that hands no pair's lists is decided over no worker by
-/// the entries that issue no lease, as the leasing entries answer it: a
-/// pair's prefill, and its decode asked again behind a held target.
 #[test]
 fn a_pair_without_a_lease_that_hands_no_lists_is_decided_over_no_worker() {
     let host = Host::of(1, 1);
@@ -172,7 +144,6 @@ fn a_pair_without_a_lease_that_hands_no_lists_is_decided_over_no_worker() {
             chosen: true,
         },
     };
-    // The request by itself is a maker that hands no list.
     let alone: &Request<'_> = &asks.0;
     let none = (ShedReason::NoEndpoints, "none");
     let prefill = host.engine.decide_without_lease(alone, now);

@@ -1,9 +1,3 @@
-//! Chat Completions logprobs over a real gRPC worker connection: a unary
-//! response's `logprobs.content` has one entry per generated token, as the
-//! engine's own server returns them, and the stream carries the same entries
-//! chunk by chunk, each on the chunk's delta or on an empty delta when the
-//! chunk's text made none.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::body::to_bytes;
@@ -23,18 +17,13 @@ use crate::{common, scripted_tokenizer, scripted_worker};
 
 const MODEL: &str = "chat-logprobs-model";
 
-/// The model's output, one chunk per token; the worker sends one more token
-/// that decodes to nothing, like an EOS token.
+/// The worker sends one more token that decodes to nothing, like an EOS token.
 const CHUNKS: &[&str] = &[
     "<think>", "check", " the", " map", "</think>", "Hello", " my", " friend", ".",
 ];
 
-/// A model of the channel format, which the gateway reads by its name: the
-/// thought on the analysis channel, the answer on the final one.
 const CHANNEL_MODEL: &str = "gpt-oss-logprobs-model";
 
-/// Its output, one chunk per token, the markers included, plus the extra empty token as in
-/// `CHUNKS`.
 const CHANNEL_CHUNKS: &[&str] = &[
     "<|channel|>",
     "analysis",
@@ -54,8 +43,6 @@ const CHANNEL_CHUNKS: &[&str] = &[
     ".",
 ];
 
-/// A model the worker serves: its name, its output and the reasoning parser
-/// the gateway is started with (the one its name marks where `None`).
 struct Served {
     model: &'static str,
     chunks: &'static [&'static str],
@@ -74,8 +61,6 @@ const CHANNELS: Served = Served {
     reasoning_parser: None,
 };
 
-/// A router over one in-process TokenSpeed worker that serves `served`, and
-/// that worker's task, for the caller to abort after its request.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -140,8 +125,6 @@ async fn served_router(served: &Served) -> (Box<dyn RouterTrait>, JoinHandle<()>
     )
 }
 
-/// The `(token, logprob)` pairs of a chat response: a unary response's
-/// `logprobs.content`, or the logprobs of a stream's chunks, in order.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -203,8 +186,6 @@ fn every_token(chunks: &[&str]) -> Vec<(String, f64)> {
         .collect()
 }
 
-/// A unary response has one logprob entry per generated token, reasoning and delimiters included;
-/// the stream carries the same, the opener's, closer's and EOS entries on empty deltas.
 #[tokio::test]
 async fn unary_and_streamed_logprobs_cover_every_generated_token() {
     let every_token = every_token(CHUNKS);
@@ -212,8 +193,6 @@ async fn unary_and_streamed_logprobs_cover_every_generated_token() {
     assert_eq!(chat_logprobs(&THINK_TAGS, true).await, every_token);
 }
 
-/// The same for the channel-format model: every generated token's logprob, markers and thought
-/// included, reaches the client once, unary and streamed (the markers' on empty deltas).
 #[tokio::test]
 async fn a_channel_format_models_logprobs_cover_every_generated_token() {
     let every_token = every_token(CHANNEL_CHUNKS);
@@ -221,8 +200,6 @@ async fn a_channel_format_models_logprobs_cover_every_generated_token() {
     assert_eq!(chat_logprobs(&CHANNELS, true).await, every_token);
 }
 
-/// A Responses request naming `message.output_text.logprobs` gets the scores of the answer's own
-/// tokens, each with the alternatives asked for; the reasoning and the EOS token stay out.
 #[tokio::test]
 async fn a_responses_request_gets_the_scores_of_its_answer() {
     let (router, server) = served_router(&THINK_TAGS).await;

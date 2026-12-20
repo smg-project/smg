@@ -1,4 +1,3 @@
-//! The scorer the signal benches register: it reads two signals of every row.
 use smg_grand_central::{
     document::Needs,
     engine::{Candidate, RequestFacts, Scorer, TieBand},
@@ -6,7 +5,6 @@ use smg_grand_central::{
     stages::Lifecycle,
 };
 
-/// Scores a row by the two values it reads: the less of both, the better.
 #[derive(Debug)]
 pub struct ReadsTwo(pub SignalColumn, pub SignalColumn);
 

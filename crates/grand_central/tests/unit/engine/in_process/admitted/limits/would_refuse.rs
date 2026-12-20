@@ -1,7 +1,4 @@
-//! A `count-only` limit with insufficient room reports its amount without refusing the request.
-//! Local placement writes to `PlaceRequest::would_refuse_kept` and leaves no thread-local amount.
-//! Use a fresh cell per request because nothing clears it. The controller's deciding thread takes
-//! the same result once after the decision. Each request here declares four body tokens.
+//! Use a fresh cell per request because nothing clears it.
 
 use super::*;
 use crate::{
@@ -17,8 +14,6 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
-/// Picks, draws and full decisions leave the cell empty with room or on enforced refusal.
-/// An enforced refusal carries the amount itself.
 #[test]
 fn a_counted_limit_with_no_room_tells_the_host_its_amount() {
     for name in ["round_robin", "random", "power_of_two", "least_load"] {
@@ -42,8 +37,6 @@ fn a_counted_limit_with_no_room_tells_the_host_its_amount() {
     }
 }
 
-/// With token limits the engine tracks charges but still reports in refusal order, regardless
-/// of list order. Retries incur no charge and report no amount.
 #[test]
 fn several_counted_limits_tell_the_first_amount_in_a_refusals_order() {
     let of_requests = json!({ "by": "admission", "requests_per_minute": 2 });
@@ -71,14 +64,12 @@ fn several_counted_limits_tell_the_first_amount_in_a_refusals_order() {
         };
         assert_eq!(told("a", 0), None, "{order}: room in both limits");
         assert_eq!(told("a", 0), Some(LimitAmount::Tokens), "{order}");
-        // Tenant b lacks only requests. Tenant a lacks both.
         assert_eq!(told("b", 0), Some(LimitAmount::Requests), "{order}");
         assert_eq!(told("a", 0), Some(LimitAmount::Requests), "{order}");
         assert_eq!(told("a", 1), None, "{order}: a retry is charged nothing");
     }
 }
 
-/// Another admission enables charge tracking, but this request-only check keeps no charge record.
 #[test]
 fn a_limit_of_requests_beside_another_admissions_tokens_tells_its_amount() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);

@@ -3,13 +3,8 @@ use axum::http::header::CONTENT_TYPE;
 use super::*;
 use crate::test_support::{answering, http_client, text_of, upstream, RefusedAddress, StubWorker};
 
-/// The provider's error envelope as its realtime REST endpoints answer
-/// it: the message names the operator's organization and project.
 const REALTIME_REFUSAL: &str = r#"{"error":{"message":"Rate limit reached for realtime-model in organization org-abc123 project proj_xyz789 on requests per min (RPM): Limit 3, Used 3, Requested 1.","type":"requests","param":null,"code":"rate_limit_exceeded"}}"#;
 
-/// A refusal of a realtime REST call reaches the caller under its status
-/// and content type with the operator's organization and project gone
-/// and the rest of the message kept.
 #[tokio::test]
 async fn a_realtime_refusal_reaches_the_caller_without_the_operators_identifiers() {
     let response = proxy_response(
@@ -29,7 +24,6 @@ async fn a_realtime_refusal_reaches_the_caller_without_the_operators_identifiers
     assert!(text.contains(r#""code":"rate_limit_exceeded""#), "{text}");
 }
 
-/// A success passes as it came, byte for byte.
 #[tokio::test]
 async fn a_realtime_success_passes_as_it_came() {
     const SESSION: &str =
@@ -44,10 +38,6 @@ async fn a_realtime_success_passes_as_it_came() {
     assert_eq!(text_of(response).await, SESSION);
 }
 
-/// A realtime REST call nothing answers, to an address registered with a
-/// query: the failure line names the worker masked and says why without
-/// the query. The HTTP client's own error text ends with the request URL,
-/// its query kept.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_failed_realtime_send_goes_without_the_clients_url_in_its_line() {
@@ -75,9 +65,6 @@ async fn a_failed_realtime_send_goes_without_the_clients_url_in_its_line() {
     assert!(!logs_contain("s3cret"));
 }
 
-/// A realtime answer lost mid-body: the failure line names the model and
-/// says why without the request URL. The HTTP client's text of a failed
-/// body read ends with it, its query kept.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_realtime_body_cut_short_goes_without_the_clients_url_in_its_line() {

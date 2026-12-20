@@ -1,8 +1,3 @@
-//! What a start refuses beside a controller's address, of the settings that
-//! stand beside the router configuration: the discovery's runtime settings
-//! and the mesh. Each writes the worker registry too, and under an address
-//! the controller's worker list alone does.
-
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
@@ -15,11 +10,8 @@ use smg_service_discovery::{FileProviderConfig, Roles, RuntimeDiscoveryConfig};
 use super::{beside_a_controller, startup, ServerConfig};
 use crate::{config::RouterConfig, mesh::discovery::MeshDiscoveryConfig};
 
-/// The words every refusal of the address begins with: its field and its
-/// value.
 const REFUSED: &str = "Invalid value for field 'grand_central_address': controller:30100 - ";
 
-/// A router configuration under a controller's address.
 fn under() -> RouterConfig {
     RouterConfig {
         grand_central: true,
@@ -45,14 +37,10 @@ fn mesh() -> MeshServerConfig {
     }
 }
 
-/// The refusal's words, or `None` where the start goes on.
 fn refusal(config: &ServerConfig) -> Option<String> {
     beside_a_controller(config).map(|refused| refused.to_string())
 }
 
-/// Under an address the discovery settings are refused first, then the
-/// mesh, each by the address's field, its value and the flags to remove. A
-/// gateway under no address is held to neither, whatever it brings.
 #[test]
 fn a_start_under_an_address_refuses_the_discovery_and_the_mesh_beside_it() {
     assert_eq!(refusal(&ServerConfig::minimal(under())), None);
@@ -87,8 +75,6 @@ fn a_start_under_an_address_refuses_the_discovery_and_the_mesh_beside_it() {
     assert_eq!(refusal(&plain), None);
 }
 
-/// A watch of router pods that a caller hands in beside an address is
-/// refused: the controller alone states the count of gateways.
 #[test]
 fn a_start_under_an_address_refuses_a_watch_of_router_pods() {
     let selecting = MeshDiscoveryConfig {
@@ -112,8 +98,6 @@ fn a_start_under_an_address_refuses_a_watch_of_router_pods() {
     assert_eq!(refusal(&unselected), None);
 }
 
-/// The start itself refuses a mesh beside an address, in those words, before
-/// anything is bound.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn a_start_refuses_a_mesh_beside_an_address() {

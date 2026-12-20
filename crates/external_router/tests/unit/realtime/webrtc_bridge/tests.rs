@@ -7,8 +7,6 @@ const TXN: [u8; 12] = [
     0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
 ];
 
-/// A STUN Binding Success Response carrying `addr` in XOR-MAPPED-ADDRESS,
-/// encoded as RFC 5389 section 15.2 says.
 fn binding_success(addr: SocketAddr) -> Vec<u8> {
     let cookie = 0x2112_A442u32.to_be_bytes();
     let mut attr = vec![0u8, if addr.is_ipv4() { 0x01 } else { 0x02 }];
@@ -64,7 +62,6 @@ async fn an_unspecified_ipv4_bind_takes_the_route_to_the_probe() {
 
 #[tokio::test]
 async fn an_unspecified_ipv6_bind_takes_the_route_to_the_probe() {
-    // Nothing to assert on a host without an IPv6 loopback.
     if std::net::UdpSocket::bind("[::1]:0").is_err() {
         return;
     }
@@ -117,25 +114,16 @@ fn active_call_within_limits_does_not_time_out() {
 
 #[test]
 fn outcome_classification_matches_who_left() {
-    // cancelled → success regardless of anything else.
     assert!(bridge_ended_successfully(true, true, true, true));
-    // client hung up (client not alive) → success.
     assert!(bridge_ended_successfully(false, false, false, true));
-    // upstream died while client connected → worker failure.
     assert!(!bridge_ended_successfully(false, false, true, false));
-    // upstream timed out silently while client connected → worker failure.
     assert!(!bridge_ended_successfully(false, true, true, true));
-    // client-side idle timeout (upstream not flagged), both still alive → success.
     assert!(bridge_ended_successfully(false, false, true, true));
     // client hung up first, even if the upstream had also gone idle → success
     // (a client close must never be recorded as an upstream 502).
     assert!(bridge_ended_successfully(false, true, false, true));
 }
 
-/// A data-channel packet that arrives before the far side's channel is
-/// open waits in the pending queue with its bytes and its binary flag,
-/// in both directions; the queue holds a thousand packets and drops the
-/// next.
 #[tokio::test]
 async fn a_packet_buffered_before_the_far_channel_opens_keeps_its_bytes() {
     use str0m::channel::ChannelConfig;
@@ -186,8 +174,6 @@ async fn a_packet_buffered_before_the_far_channel_opens_keeps_its_bytes() {
     }
 }
 
-/// A datagram the peer state does not accept is not read as activity of
-/// the call, on either side.
 #[tokio::test]
 async fn a_datagram_the_peer_state_does_not_accept_is_no_activity() {
     let now = Instant::now();
@@ -221,9 +207,6 @@ async fn a_datagram_the_peer_state_does_not_accept_is_no_activity() {
     }
 }
 
-/// A datagram the peer state accepts is still activity of the call, on
-/// either side: the first connectivity check of a peer that holds the ICE
-/// credentials of that side.
 #[tokio::test]
 async fn a_datagram_the_peer_state_accepts_is_activity() {
     let now = Instant::now();
@@ -274,9 +257,6 @@ async fn a_datagram_the_peer_state_accepts_is_activity() {
     }
 }
 
-/// An offer nothing answers fails without the request URL in its text,
-/// which the setup's failure line writes. The HTTP client's own error
-/// text ends with the URL, its query kept.
 #[tokio::test]
 async fn an_offer_nothing_answers_goes_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
@@ -293,7 +273,6 @@ async fn an_offer_nothing_answers_goes_without_the_clients_url() {
     assert!(!text.contains(&refused.addr().to_string()), "{text}");
 }
 
-/// A peer with one host candidate on `port` of the loopback address.
 fn a_loopback_peer(port: u16) -> Rtc {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut peer = RtcConfig::new().build(Instant::now());
@@ -301,7 +280,6 @@ fn a_loopback_peer(port: u16) -> Rtc {
     peer
 }
 
-/// An audio offer of a loopback peer on `port`.
 fn an_audio_offer(port: u16) -> SdpOffer {
     let mut offerer = a_loopback_peer(port);
     let mut api = offerer.sdp_api();
@@ -310,15 +288,12 @@ fn an_audio_offer(port: u16) -> SdpOffer {
     offer
 }
 
-/// `sdp` with each `sha-256` fingerprint line renamed `sha-1`.
 fn sha1_alone(sdp: &str) -> String {
     let renamed = sdp.replace("a=fingerprint:sha-256 ", "a=fingerprint:sha-1 ");
     assert!(renamed.contains("a=fingerprint:sha-1 "), "{renamed}");
     renamed
 }
 
-/// An upstream answer that names no sha-256 fingerprint fails the send:
-/// the certificate of the far peer is checked by that digest alone.
 #[tokio::test]
 async fn an_answer_with_no_sha256_fingerprint_fails_the_send() {
     let offer = an_audio_offer(50000);
@@ -342,8 +317,6 @@ async fn an_answer_with_no_sha256_fingerprint_fails_the_send() {
     );
 }
 
-/// A client offer that names no sha-256 fingerprint fails the setup ahead
-/// of any socket or upstream request: the bridge filters both legs itself.
 #[tokio::test]
 async fn a_client_offer_with_no_sha256_fingerprint_fails_the_setup() {
     let offer = sha1_alone(&an_audio_offer(50000).to_sdp_string());

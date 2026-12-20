@@ -1,12 +1,7 @@
-//! Tenant context for multi-tenant MCP operations.
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-/// Unique identifier for a tenant.
-///
-/// Uses `Arc<str>` internally for cheap cloning in hot paths.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TenantId(Arc<str>);
 
@@ -57,9 +52,6 @@ impl<'de> Deserialize<'de> for TenantId {
     }
 }
 
-/// Unique identifier for a session within a tenant.
-///
-/// Uses `Arc<str>` internally for cheap cloning.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(Arc<str>);
 

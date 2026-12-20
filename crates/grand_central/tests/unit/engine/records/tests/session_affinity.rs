@@ -1,5 +1,3 @@
-//! Session-affinity scoring against the session table's pins.
-
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -234,18 +232,15 @@ fn session_affinity_fails_over_when_preferred_is_filtered_and_prefers_primary_wh
         worker_id(workers[1].as_ref()),
         clock.micros(now),
     );
-    // Worker 0 (preferred) is heavier than worker 1 (failover), which is heavier than idle worker 2.
     workers[0].increment_load();
     workers[0].increment_load();
     workers[1].increment_load();
 
-    // Both pins survive: preferred worker 0 beats failover worker 1 and idle worker 2.
     assert_eq!(
         decide_keyed(engine, &pool, &workers, &clock, now, Some("talk-1")),
         0
     );
 
-    // Preferred worker 0 unhealthy: failover worker 1 beats idle worker 2.
     workers[0].set_status(WorkerStatus::NotReady);
     assert_eq!(
         decide_keyed(engine, &pool, &workers, &clock, now, Some("talk-1")),
@@ -253,7 +248,6 @@ fn session_affinity_fails_over_when_preferred_is_filtered_and_prefers_primary_wh
     );
     workers[0].set_status(WorkerStatus::Ready);
 
-    // Preferred worker 0 stalled via mask: failover worker 1 beats idle worker 2.
     let live = Live::at(engine, &clock, now, None, None);
     let mut facts = RequestFacts {
         session_key: Identity::plain("talk-1"),
@@ -268,7 +262,6 @@ fn session_affinity_fails_over_when_preferred_is_filtered_and_prefers_primary_wh
         1
     );
 
-    // Preferred worker 0 outside cx.places: failover worker 1 beats idle worker 2.
     let cx = Constraints {
         places: Some(&[1, 2]),
         ..Constraints::default()
@@ -278,7 +271,6 @@ fn session_affinity_fails_over_when_preferred_is_filtered_and_prefers_primary_wh
         1
     );
 
-    // Preferred worker 0 in facts.tried under not-tried: failover worker 1 beats idle worker 2.
     let tried = [worker_id(workers[0].as_ref())];
     let mut tried_facts = RequestFacts {
         tried: &tried,
@@ -297,7 +289,6 @@ fn session_affinity_fails_over_when_preferred_is_filtered_and_prefers_primary_wh
         1
     );
 
-    // Preferred worker 0 in cx.excluded: failover worker 1 beats idle worker 2.
     let excluded = [worker_id(workers[0].as_ref())];
     let cx = Constraints {
         excluded: &excluded,
@@ -308,7 +299,6 @@ fn session_affinity_fails_over_when_preferred_is_filtered_and_prefers_primary_wh
         1
     );
 
-    // Soft fallback when all workers are tried: preferred worker 0 survives and wins.
     let all_tried = [
         worker_id(workers[0].as_ref()),
         worker_id(workers[1].as_ref()),
@@ -472,7 +462,6 @@ fn session_affinity_fails_over_under_configured_has_room_rule() {
         worker_id(workers[1].as_ref()),
         clock.micros(now),
     );
-    // Worker 0 exceeds capacity 1 (dropped by soft has-room); worker 1 has load 1; worker 2 idle.
     workers[0].increment_load();
     workers[0].increment_load();
     workers[1].increment_load();
@@ -601,7 +590,6 @@ fn shadow_resolves_session_affinity_against_its_own_filters_and_reuses_live_snap
     let live_pick = engine.decide_keeping(&facts, &pool_facts, written, &cx, &mut scratch);
     assert_eq!(picked(&live_pick).0, 0, "live keeps tried pin 0");
 
-    // Mutate the session table between live and shadow: shadow must reuse live's saved snapshot.
     engine
         .sessions()
         .respilled(facts.session(), w2, live.now_micros());
@@ -614,7 +602,6 @@ fn shadow_resolves_session_affinity_against_its_own_filters_and_reuses_live_snap
         "shadow uses live's pre-mutation pins [w0, w1] and fails over past tried w0 to w1"
     );
 
-    // Live miss snapshot is also preserved when a concurrent pin arrives before shadow.
     workers[0].increment_load();
     let (written, pool_facts) = pool.write(&workers, &live, &mut rows);
     let miss_facts = RequestFacts {
@@ -683,7 +670,6 @@ fn session_affinity_resolves_under_ranked_pass_with_kv_pressure() {
     );
     workers[pinned].increment_load();
 
-    // Verify all workers have reports so `run_ranked` -> `combine_ranked` executes.
     let live = Live::at(engine, &clock, now, Some(&loads), None);
     let mut rows = Vec::new();
     let (written, pool_facts) = pool.write(&workers, &live, &mut rows);
@@ -795,10 +781,6 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
         store::EncodeHandoff,
     };
 
-    /// The worker each nested decision picked: the encode decision's encoder, the encode pair's
-    /// prefill, decode and encoder, the pair's prefill and decode, the prefill's shadow's, the
-    /// decode's shadow's, the decode decided again, that decode's shadow's, and the encoder of
-    /// an encode decision handed a copy of the record.
     type Picks = [Option<WorkerId>; 11];
 
     #[derive(Debug)]
@@ -837,10 +819,6 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
             let mut scratch = Scratch::new();
             let first = |decision: &Decision| Some(*decision.pick()?.targets.first()?);
 
-            // Each nested decision is handed the outer request's own record where its entry takes
-            // a record at any phase, and where the outer request is an encode request. At the
-            // phase the two share, the nested request is the outer one, asked of another engine.
-            // The encode decision is asked of a copy too: the same key, model and phase.
             let at_encode = RequestFacts {
                 phase: Phase::Encode,
                 ..*outer
@@ -853,7 +831,6 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
             let direct = inner.decide(encode_facts, &pool_facts, &encoders, &cx, &mut scratch);
             let copied = inner.decide(&at_encode, &pool_facts, &encoders, &cx, &mut scratch);
 
-            // Each side lists the outer pin's worker, busy, ahead of an idle one.
             let side = |role| {
                 let mut rows = [(0, 10), (1, 20)].map(|(position, id)| Candidate {
                     pair_class: 1,
@@ -907,8 +884,6 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
             );
             let encoder = placed.encoders().first().map(|target| target.id);
 
-            // The pair's own entry and each side's shadow behind it, then the decode decided
-            // again and that decode's shadow.
             let pair = inner.decide_pair(outer, &pool_facts, pools, &cx, &cx, &mut scratch);
             let shadows = PairSide::BOTH.map(|side| {
                 let shadow = inner.shadow_side(
@@ -1027,9 +1002,6 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
     };
     let mut scratch = Scratch::new();
 
-    // A binding of the single plan takes a request of every phase and arms its pin under that
-    // phase. So each outer request but the first is, in key, model and phase, a request the
-    // nested engine decides: its encode item, its pair's prefill or its pair's decode.
     let phases = [
         (Phase::Single, Role::Single),
         (Phase::Encode, Role::Encode),

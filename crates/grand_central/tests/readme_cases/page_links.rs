@@ -1,11 +1,5 @@
-//! The case of the pages' links: the paths and the headings they name, and
-//! the reading of a heading's anchor and of a link's target on short texts.
-
 use super::*;
 
-/// The anchors of a page's headings, as the forge makes them: the heading
-/// in lower case, its marks dropped, a dash for each space, and a number
-/// behind a name that stands again.
 fn anchors(page: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut anchors: Vec<String> = Vec::new();
@@ -37,8 +31,6 @@ fn anchors(page: &str) -> Vec<String> {
     anchors
 }
 
-/// The targets of a page's links, each with its line: what stands between
-/// `](` and the next `)`, outside the fenced blocks and the code spans.
 fn links(page: &str) -> Vec<(usize, String)> {
     let mut links = Vec::new();
     let mut fenced = false;
@@ -50,8 +42,6 @@ fn links(page: &str) -> Vec<(usize, String)> {
         if fenced {
             continue;
         }
-        // A code span is no text: every second part of a line cut at its
-        // backticks.
         let text = line.split('`').step_by(2).collect::<Vec<_>>().join(" ");
         links.extend(
             text.split("](")
@@ -63,9 +53,6 @@ fn links(page: &str) -> Vec<(usize, String)> {
     links
 }
 
-/// The links of the page at `path` that lead nowhere, each with its line: a
-/// path the checkout does not hold, or a heading its page does not hold. A
-/// link to another site is not followed.
 fn dead_links(path: &Path) -> Vec<String> {
     let Ok(page) = fs::read_to_string(path) else {
         return vec![format!("{}: the page is not readable", path.display())];
@@ -115,8 +102,6 @@ fn every_link_of_a_page_resolves_heading_and_all() {
             dead.join("\n")
         );
     }
-    // No other walk reads the design's pages, so their links are held here
-    // too. A name of the list that `docs/` does not hold is refused first.
     for (name, path) in design() {
         assert!(
             path.is_file(),
@@ -129,8 +114,6 @@ fn every_link_of_a_page_resolves_heading_and_all() {
             dead.join("\n")
         );
     }
-    // The reading itself, on short texts: a heading's anchor and a link's
-    // target are what the forge makes of them.
     assert_eq!(
         anchors("# One\n## Two words\n```\n# no heading\n```\n## Two words\n### 9.3 The `options` **[partly]**"),
         ["one", "two-words", "two-words-1", "93-the-options-partly"],

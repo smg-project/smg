@@ -1,5 +1,3 @@
-//! Registered stages can use the view's own cutoff through [`LoadReportReader`].
-
 use crate::engine::{
     view::{Candidate, LoadReportCutoff, LoadRow},
     RequestFacts,
@@ -64,7 +62,6 @@ impl LoadReportReader {
         self.max_age_ms
     }
 
-    /// Reuse one pass across all rows of a decision to compute the cutoff once.
     #[inline]
     pub fn pass(&self, facts: &RequestFacts<'_>) -> LoadReportPass {
         LoadReportPass {
@@ -83,7 +80,6 @@ impl LoadReportReader {
     }
 }
 
-/// The shared report cutoff for one request, from [`LoadReportReader::pass`].
 #[derive(Clone, Copy, Debug)]
 pub struct LoadReportPass {
     cutoff: LoadReportCutoff,

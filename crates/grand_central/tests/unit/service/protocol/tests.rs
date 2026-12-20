@@ -1,5 +1,3 @@
-//! Check omitted fields against older encodings and added fields against older readers.
-
 use std::fmt::Debug;
 
 use prost::Message;
@@ -138,7 +136,6 @@ fn both_hellos_keep_the_peer_name_with_or_without_a_settings_digest() {
     }
 }
 
-/// Only the two fields used here out of protocol 2's nine `DecideRequest` fields.
 #[derive(Clone, PartialEq, Message)]
 struct OlderRequest {
     #[prost(bytes = "vec", tag = "1")]
@@ -147,7 +144,6 @@ struct OlderRequest {
     decode_later: bool,
 }
 
-/// A protocol 2 peer still reads sequence and term for an unknown `ControllerFrame` case.
 #[derive(Clone, PartialEq, Message)]
 struct OlderFrame {
     #[prost(uint64, tag = "1")]
@@ -156,7 +152,6 @@ struct OlderFrame {
     term: u64,
 }
 
-/// A `WorkerRow` as such a peer reads one: its first field and its last.
 #[derive(Clone, PartialEq, Message)]
 struct OlderRow {
     #[prost(fixed64, tag = "1")]
@@ -165,14 +160,12 @@ struct OlderRow {
     drain_settle_secs: Option<u32>,
 }
 
-/// A `SnapshotRequest` as such a peer reads one: its last field.
 #[derive(Clone, PartialEq, Message)]
 struct OlderSnapshotRequest {
     #[prost(uint32, tag = "4")]
     limit: u32,
 }
 
-/// The worker and final two protocol 2 `LeaseAssertion` fields.
 #[derive(Clone, PartialEq, Message)]
 struct OlderAssertion {
     #[prost(fixed64, tag = "3")]
@@ -183,7 +176,6 @@ struct OlderAssertion {
     age_ms: u32,
 }
 
-/// A reader without the worker key still knows the session key and worker ID.
 #[derive(Clone, PartialEq, Message)]
 struct OlderPin {
     #[prost(fixed64, tag = "1")]
@@ -219,7 +211,6 @@ fn a_frame_states_a_named_profile_and_a_ticket_and_an_older_peer_reads_past_both
     let bytes = crossed(&stated);
     assert_eq!(OlderRequest::decode(bytes.as_slice()), Ok(before));
 
-    // Zero is a present ticket, distinct from omission.
     let zero = proto::DecideRequest {
         ticket: Some(0),
         ..plain.clone()
@@ -229,7 +220,6 @@ fn a_frame_states_a_named_profile_and_a_ticket_and_an_older_peer_reads_past_both
     assert_eq!(read.ticket, Some(0));
 }
 
-/// Ticket order matters. Even an empty list selects the `Turns` case.
 #[test]
 fn a_frame_tells_turns_and_an_older_peer_reads_its_term_alone() {
     let told = proto::ControllerFrame {
@@ -272,7 +262,6 @@ fn a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it() {
             ..plain.clone()
         };
         let bytes = crossed(&counted);
-        // Six bytes: a key and a number each for the frame's three words.
         assert_eq!(bytes, [1 << 3, 9, 2 << 3, 4, 8 << 3, stated]);
         assert_eq!(OlderFrame::decode(bytes.as_slice()), Ok(before.clone()));
         let read = proto::ControllerFrame::decode(bytes.as_slice()).expect("read");
@@ -291,12 +280,10 @@ fn a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it() {
         ..welcome.clone()
     };
     let mut older = crossed(&welcome);
-    // The key of field 8 as a varint, and the count.
     older.extend([8 << 3, 3]);
     assert_eq!(crossed(&among), older);
 }
 
-/// The row retains an unknown HTTP version's number. Its typed accessor returns `Unspecified`.
 #[test]
 fn a_row_states_a_wire_number_and_an_http_version_and_an_older_peer_reads_past_both() {
     let plain = proto::WorkerRow {
@@ -336,7 +323,6 @@ fn a_row_states_a_wire_number_and_an_http_version_and_an_older_peer_reads_past_b
     );
 }
 
-/// Session keys are packed, eight bytes each.
 #[test]
 fn a_snapshot_request_states_its_session_keys_and_an_older_peer_reads_past_them() {
     let keys: Vec<u64> = (1..=128_u64)
@@ -353,7 +339,6 @@ fn a_snapshot_request_states_its_session_keys_and_an_older_peer_reads_past_them(
         session_keys: Vec::new(),
         ..stated
     };
-    // The field's tag, the length of two bytes, and the keys.
     assert_eq!(bytes.len(), bare.encoded_len() + 1 + 2 + 128 * 8);
     let read = proto::SnapshotRequest::decode(bytes.as_slice()).expect("read");
     assert_eq!(read.session_keys, keys);
@@ -392,7 +377,6 @@ fn an_assertion_states_a_chosen_side_and_an_older_peer_reads_past_it() {
     assert!(read.leases.first().is_some_and(|lease| lease.chosen) && read.last);
 }
 
-/// Each nonzero worker key costs nine bytes in lease field 8 or pin field 6.
 #[test]
 fn a_pages_rows_state_their_workers_key_and_an_older_peer_reads_past_it() {
     // A fixed64 field's tag: its number, and the wire type 1.

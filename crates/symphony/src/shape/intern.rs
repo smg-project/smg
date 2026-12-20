@@ -6,27 +6,19 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-/// One copy of each distinct value, kept for the life of the process: a value built at run time,
-/// a call's shape compiled from a model's template, becomes `&'static` data, so that a type that
-/// holds it stays `Copy` as one that holds a table written in the crate does.
-///
-/// A value seen before is not stored again: the first copy is returned and the new one dropped. So
-/// what is kept is bounded by the distinct values a process builds (the templates of the models it
-/// loads, whose tables are built once per tokenizer), and nothing is freed. An interner is a
-/// `static`, one per type it keeps.
+/// Nothing is freed: what is kept is bounded by the distinct values a process builds. An interner
+/// is a `static`, one per type it keeps.
 pub struct Interner<T: 'static> {
     values: Mutex<HashSet<&'static T, BuildHasherDefault<DefaultHasher>>>,
 }
 
 impl<T: Eq + Hash + Sync + 'static> Interner<T> {
-    /// An interner that holds nothing yet.
     pub const fn new() -> Self {
         Self {
             values: Mutex::new(HashSet::with_hasher(BuildHasherDefault::new())),
         }
     }
 
-    /// The process's one copy of `value`.
     pub fn intern(&self, value: T) -> &'static T {
         // A panic elsewhere while the lock was held leaves the set as it was: every insert is one
         // step, so the set is never half-written and is safe to keep using.

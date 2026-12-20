@@ -6,10 +6,6 @@ use crate::{
     test_support::upstream,
 };
 
-/// An upstream error status ends the iteration with the error the client
-/// is told and one error counted against the model under `backend_error`
-/// and the status's reason, with a duration sample; a success passes
-/// uncounted.
 #[test]
 fn an_upstream_error_status_is_counted_against_the_model() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -38,9 +34,6 @@ fn an_upstream_error_status_is_counted_against_the_model() {
     assert!(series_line(&handle, "smg_router_request_errors_total", "loop-ok").is_none());
 }
 
-/// A stream that broke under the loop is counted by what broke, its
-/// error text passing through; a client that went away is passed through
-/// uncounted.
 #[test]
 fn a_broken_stream_is_counted_by_what_broke_and_a_departed_client_is_not() {
     let recorder = PrometheusBuilder::new().build_recorder();

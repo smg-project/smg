@@ -1,8 +1,5 @@
-//! What a hand-off waits for while the leader's replay moves a copy's debt.
-
 use super::*;
 
-/// A policy's copy points on, and the limits return in two copies before its replacement.
 #[test]
 fn each_copy_of_a_returned_policy_inherits_the_wait_of_the_pointer_it_replaces() {
     let leader = Leader::leading();
@@ -40,8 +37,7 @@ fn a_policy_without_limits_releases_the_sample_of_the_one_before() {
 
 #[test]
 fn a_redial_reporting_a_copy_behind_its_place_that_it_lacks_is_restored_not_credited() {
-    // The copies' places, what the standby reports installed at its place 100, and
-    // whether the leader restores it: replay never sends a copy at or behind the place.
+    // Replay never sends a copy at or behind the place.
     type Row = (&'static [u64], &'static [u64], bool);
     let cases: [Row; 7] = [
         (&[90, 95], &[100, 100], false),
@@ -74,7 +70,6 @@ fn a_redial_reporting_a_copy_behind_its_place_that_it_lacks_is_restored_not_cred
     }
 }
 
-/// A policy landing in the replay window releases the sample, and a copy waits for the next.
 #[test]
 fn a_negotiated_stream_idles_where_the_sample_of_a_limits_entry_is_gone() {
     let leader = Leader::leading();
@@ -105,7 +100,6 @@ fn a_negotiated_stream_idles_where_the_sample_of_a_limits_entry_is_gone() {
     assert_eq!(copies(&live).len(), live.events.len());
 }
 
-/// The policy removing the limits, replaced before replay sends it, lands with its replacement.
 #[test]
 fn a_removal_sent_without_its_document_lands_with_the_policy_that_carries_it() {
     let leader = Leader::leading();
@@ -143,11 +137,8 @@ fn a_removal_sent_without_its_document_lands_with_the_policy_that_carries_it() {
     assert_eq!(feed.said.load(Ordering::Relaxed), removal + 1);
 }
 
-/// With no limits left, a hand-off waits for the latest policy only where the standby may run removed ones.
 #[test]
 fn a_removal_sent_with_its_document_lands_at_its_own_place() {
-    // Whether replay sends the removal with its document (none: a redial at the removal),
-    // and whether its acknowledgement lands it.
     type Reached = (&'static str, Option<bool>, bool);
     let cases: [Reached; 3] = [
         ("with its document", Some(true), true),
@@ -180,7 +171,6 @@ fn a_removal_sent_with_its_document_lands_at_its_own_place() {
     }
 }
 
-/// A policy's document lands at its place where the sample counted it or no limit runs from there.
 #[test]
 fn a_document_replaced_past_the_door_lands_where_no_limit_runs_from_it_on() {
     let limited = POLICY.replace("requests_per_minute: 1", "requests_per_minute: 2");
@@ -198,7 +188,6 @@ fn a_document_replaced_past_the_door_lands_where_no_limit_runs_from_it_on() {
             .apply(managed.into(), Format::Yaml)
             .expect("the door's policy");
         let at = leader.log.head().seq;
-        // The door still holds its document: the store's policy moved past it.
         let past = leader.store.snapshot().spec().generation() + 1;
         leader
             .store

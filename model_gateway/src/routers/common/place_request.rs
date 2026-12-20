@@ -1,12 +1,5 @@
-//! Build Grand Central's `PlaceRequest` from the route's `PlacementInputs` and `Stated` facts.
-//! Classic placement uses the inputs and never invokes the closure that supplies `Stated`.
-//!
-//! A route may pin a first attempt to a wire. A pinned retry keeps its retained plan's wire.
-//! `stated_facts` and `place_request` must use the same nonzero `wire_number` for each
-//! runtime and transport. Equality must agree with `WireConstraint::admits`. Zero means
-//! no pin. A pin restricts selection to workers with that number, on each side for a pair.
-//! Gateway numbers stay local. Controller requests use the controller's number for pinned workers.
-//! The route remains responsible for the retained plan's other constraints.
+//! `stated_facts` and `place_request` must use the same nonzero `wire_number` for each runtime and
+//! transport; zero means no pin.
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
@@ -38,13 +31,6 @@ use crate::{
     tenant::RouteRequestMeta,
 };
 
-/// `RouterConfig::stage_table` declares that the gateway supplies the resolved tenant.
-/// `Engine::asks_of_callers` requests it for bindings or canaries that match by tenant,
-/// admissions that count or order by tenant, and priorities or caps under a tenant ID.
-/// Priority stays zero here so the engine can derive it from the spec, headers and tenant.
-///
-/// One read checks both flags. If neither is set, skip caller lookup and body sizing.
-/// See `read_spec_too` for the overlap during a spec change.
 #[derive(Default)]
 pub(crate) struct Callers {
     asked: AtomicU8,
@@ -63,7 +49,6 @@ impl Callers {
         }
     }
 
-    /// Warn for new requests only. Reloads can refile waiting tickets by their original band.
     pub(crate) fn read_spec(&self, spec: &AppliedSpec) {
         if self.set_flags(spec) {
             self.warn_of_queue_out_of_reach(spec);
@@ -71,18 +56,13 @@ impl Callers {
     }
 
     /// Store both flags together and report whether the spec reads priority.
-    /// A rejected push restores the flags without repeating any warning.
     pub(crate) fn set_flags(&self, spec: &AppliedSpec) -> bool {
         let (word, bands) = Self::word_of(spec);
         self.asked.store(word, Ordering::Release);
         bands
     }
 
-    /// Call before applying a spec. After success, call `read_spec` with the new spec alone.
-    /// In between, include facts required by either spec so a newly capped tenant avoids
-    /// a potentially higher `"*"` cap.
-    /// Requests built before this call retain the old facts even if decided under the new
-    /// spec. If the old spec skipped the tenant and the new one caps it, the `"*"` cap applies.
+    /// Call before applying a spec; after success, call `read_spec` with the new spec alone.
     pub(crate) fn read_spec_too(&self, spec: &AppliedSpec) {
         let (word, _) = Self::word_of(spec);
         self.asked.fetch_or(word, Ordering::AcqRel);
@@ -119,7 +99,6 @@ impl Callers {
         );
     }
 
-    /// Check later specs against the tenants served by the latest keys, or config keys until set.
     pub(crate) fn follow_serving_keys(&self, keys: AuthConfig) {
         *self.serving_keys.write() = Some(keys);
     }
@@ -129,7 +108,6 @@ impl Callers {
         self.states_by(stated, || caller)
     }
 
-    /// Call `caller` only if the spec reads a tenant or limits tokens.
     #[inline]
     pub(crate) fn states_by<'m>(
         &self,
@@ -142,9 +120,6 @@ impl Callers {
         }
     }
 
-    /// Routes charged by the gateway limiter use `tokens` to count the whole body under
-    /// an admission token limit. Otherwise skip the count and leave the size at its default
-    /// of zero. Placement still uses the prompt, which may cover less than the body.
     #[inline]
     pub(crate) fn states_sized(
         &self,
@@ -174,14 +149,11 @@ impl Callers {
         }
     }
 
-    /// Read HTTP response usage for the request's end only under an admission token limit.
     #[inline]
     pub(crate) fn limits_tokens(&self) -> bool {
         self.asked.load(Ordering::Relaxed) & Self::SIZES != 0
     }
 
-    /// Without route metadata there is no caller to add. Hash the tenant key only when
-    /// requested. A size-only spec leaves the tenant at zero.
     #[cold]
     #[inline(never)]
     fn read(stated: Stated, asked: u8, caller: Option<&RouteRequestMeta>) -> Stated {
@@ -208,10 +180,7 @@ pub(crate) fn stating<'a>(
 /// `should_forward_request_header` excludes this header from requests to workers.
 pub(crate) static PROFILE_HEADER: HeaderName = HeaderName::from_static("x-smg-policy-profile");
 
-/// Read `PROFILE_HEADER` only for Grand Central specs that allow requests to name profiles.
-/// A missing or disabled header gives an empty slice. Keep up to 256 bytes verbatim,
-/// including non-text values. Longer values become `0xff`, which names no profile.
-/// Local and controller placement honor the name only for a binding with `override: allowed`.
+/// Longer values than 256 bytes become `0xff`, which names no profile.
 #[inline]
 #[must_use]
 pub(crate) fn named_profile<'a>(engine: &InProcess, headers: Option<&'a HeaderMap>) -> &'a [u8] {
@@ -221,12 +190,8 @@ pub(crate) fn named_profile<'a>(engine: &InProcess, headers: Option<&'a HeaderMa
 
 pub(crate) type TriedIds = Vec<WorkerId>;
 
-/// Replace `ids` with address fingerprints for every rank of `pool` at a tried base URL,
-/// matching classic placement. Engines outside the pool contribute nothing. Each tried
-/// URL is looked up in `snapshot`, so a retry reads the ranks of the engines it tried
-/// alone, and a first attempt reads none. `snapshot` is the generation the placement's
-/// lists are of: an engine those lists still hold is found though it left since. An
-/// engine tried twice names its ranks once.
+/// `snapshot` is the generation the placement's lists are of: an engine those lists still hold is
+/// found though it left since.
 pub(crate) fn tried_ids(
     snapshot: &RoutingSnapshot,
     pool: RoutingPool,
@@ -243,10 +208,8 @@ pub(crate) fn tried_ids(
     }
 }
 
-/// Keys for a lent tree or placement map must match classic selection under the same
-/// `CacheNamespace`. Token IDs take precedence over text. Without either there is no key.
-/// A token marker fills whole pages at the tree's page size. Unpartitioned keys have no
-/// marker. The engine asks for a key only when the decision uses the tree or map.
+/// Keys must match classic selection under the same `CacheNamespace`; token IDs take precedence
+/// over text.
 impl PromptEntry for PlacementInputs<'_> {
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         let (tokens, marker) =
@@ -263,18 +226,8 @@ impl PromptEntry for PlacementInputs<'_> {
     }
 }
 
-/// Build once per list at first lending, in worker order, for reuse across specs. Stock
-/// stages use media facts only for encode requests. A plugin's candidate view includes
-/// the gateway's `vision` decision on every request, even when it differs from registration.
-///
-/// Match classic encode here because the engine applies no runtime-specific vision rule.
-/// Non-decodes and vLLM decodes take images unless `supports_vision=false`. Decodes on
-/// other specified runtimes ignore the label and take images. Classic encode excludes
-/// decodes with no runtime from pairs serving items. Mark them as lacking vision so the
-/// engine won't prefer them for forwarded images.
-///
-/// Media references require a processor accepted by `worker_accepts_media_refs`.
-/// `PipelinePin::Only` tests whether it runs the gateway's own pipeline.
+/// Classic encode excludes decodes with no runtime from pairs serving items, so mark them as
+/// lacking vision.
 #[must_use]
 pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
     let stated = |worker: &Arc<dyn Worker>| {
@@ -294,17 +247,8 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
     workers.iter().map(stated).collect()
 }
 
-/// Pass the body's raw `rid`, even without a sticky override. The spec controls routing
-/// sources and how the engine strips retry and turn suffixes. The classic sticky `rid_key`
-/// already lacks those suffixes and must never substitute for a missing ID.
-///
-/// Pass `tried_ids` for failed attempts. The retry count uses distinct engines, capped at
-/// 255, so repeated tries on one engine can undercount. A failed pair can name two engines.
-/// `with_pair_request` overrides the count for pairs.
-///
-/// Zero `max_output_tokens` means no stated limit, including when the route parsed no body.
-/// This request carries no budget or media count. For encode requests `with_pair_request`
-/// adds the items, media count and reference pipeline demand.
+/// The classic sticky `rid_key` lacks retry and turn suffixes and must never substitute for a
+/// missing `rid`.
 #[must_use]
 pub(crate) fn place_request<'a>(
     model_id: &'a str,
@@ -327,9 +271,6 @@ pub(crate) fn place_request<'a>(
     request.request_id = inputs.rid;
     request.attempt = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
     request.tried = tried;
-    // Classic placement filters up front. The engine can check the pick and may first
-    // filter the whole list so only admitted workers take turns on an unnamed single
-    // request. See `PlaceRequest::admits` for exceptions.
     request.admits = inputs
         .candidate_filter
         .map(|rule| -> WorkerRule<'a> { rule });
@@ -337,16 +278,12 @@ pub(crate) fn place_request<'a>(
     request.body_tokens = stated.body_tokens;
     request.tenant_hash = stated.tenant;
     request.priority = stated.priority;
-    // Pass only the name. For sampling or session ID issuance, `request_id::restate` can
-    // supply the response's `x-request-id` here. Sample lookup falls back to it for an
-    // absent or empty `rid`. A route that passes no headers supplies no gateway ID.
     request.explain_id_header = Some(request_id::OWN_REQUEST_ID.as_str());
     request.demands.runtime = wire.map_or(0, |wire| wire_number(wire.runtime, wire.connection));
     request
 }
 
-/// Prompt hashes use these seeds even for text alone. The event seed must match worker
-/// block hashing. The partition seed identifies the whole namespace.
+/// The event seed must match worker block hashing.
 fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
     namespace.map_or(HashSeeds::PLAIN, |namespace| {
         let mut seeds = HashSeeds::PLAIN;
@@ -722,7 +659,6 @@ mod tests {
         let keyed = namespace.prefixed_text("a prompt");
         assert_eq!(text_of(&worded), Some((keyed, TEXT_MARKER_LEN)));
         assert_eq!(text_of(&worded), classic(Some(namespace), "a prompt"));
-        // A text of several bytes a char, and one that forges a marker.
         for text in ["a prompt", "un prompt d'été", "\u{1}0123\u{1}forged"] {
             let plain = PlacementInputs {
                 text: Some(text),
