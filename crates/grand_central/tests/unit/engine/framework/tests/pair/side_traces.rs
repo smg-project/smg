@@ -40,6 +40,8 @@ fn a_joined_sides_pick_names_no_best_row_and_its_shed_names_them() {
         let plan = StagePlan::of(profile);
         let planned = Planned::new(profile, &plan);
         if joined {
+            #[cfg(feature = "in-process")]
+            let pools = PairPools::default();
             run_profile_joined(
                 planned,
                 0,
@@ -49,6 +51,8 @@ fn a_joined_sides_pick_names_no_best_row_and_its_shed_names_them() {
                 &cx,
                 &mut buf,
                 false,
+                #[cfg(feature = "in-process")]
+                (&pools, 1, false),
                 &mut decision,
             );
         } else {
@@ -115,6 +119,8 @@ fn a_joined_sides_pick_under_the_fronts_word_names_no_best_row_either() {
         let plan = StagePlan::of(&profile);
         let planned = Planned::new(&profile, &plan);
         if joined {
+            #[cfg(feature = "in-process")]
+            let pools = PairPools::default();
             run_profile_joined(
                 planned,
                 0,
@@ -124,6 +130,8 @@ fn a_joined_sides_pick_under_the_fronts_word_names_no_best_row_either() {
                 &cx,
                 &mut buf,
                 false,
+                #[cfg(feature = "in-process")]
+                (&pools, 1, false),
                 &mut decision,
             );
         } else {

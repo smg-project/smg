@@ -1,5 +1,7 @@
 //! The credit of the sends to one rank since its last report.
 
+#[cfg(feature = "in-process")]
+use std::sync::atomic::fence;
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -151,10 +153,10 @@ impl Dispatches {
 }
 
 /// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
-/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..5: ended sends ([`Ended`]), what its
-/// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`), ended-request test
-/// words (`RankCredit::told`), and the told report's delay (`RankCredit::told_delay`). A send and
-/// an end read the mark only where a copy took the row's tally (`Credits::copy_told`).
+/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..6: ended sends ([`Ended`]), what the
+/// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`),
+/// [`RankCredit::released_through`], ended-request test words (`RankCredit::told`), and the told
+/// report's delay (`RankCredit::told_delay`). A send/end reads `copied` only after `copy_told`.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -639,6 +641,8 @@ impl RankCredit {
     pub(crate) fn each_through(&self, through_micros: u64, mut each: impl FnMut(u64, u32)) {
         let mut held_lanes = self.lock_lanes();
         if self.release_from.load(Ordering::Acquire) <= through_micros {
+            self.released_through()
+                .fetch_max(through_micros, Ordering::SeqCst);
             self.release_held(&mut held_lanes, through_micros);
         } else {
             self.settle_under(&mut held_lanes);
@@ -664,6 +668,11 @@ impl RankCredit {
             (sends, of.since.load(Ordering::SeqCst))
         };
         then((*folds, lanes, [words(self.ended()), words(self.gone())]))
+    }
+
+    #[inline(always)]
+    fn released_through(&self) -> &AtomicU64 {
+        &self.lanes[3].ended.since
     }
 
     /// The row's mark, in the third lane's spare room: the generation of the newest engine whose
@@ -701,18 +710,18 @@ impl RankCredit {
         &self.lanes[1].ended
     }
 
-    /// Fourth lane's spare room: `since` is the newest report's release cutoff, `sends[0]` is
+    /// Fifth lane's spare room: `since` is the newest report's release cutoff, `sends[0]` is
     /// when it was told, and `sends[1]` is the instant the row stands behind (its membership
     /// note, or for a copy the source's `ended().since`). A copy carries no count.
     #[inline(always)]
     fn told(&self) -> &Ended {
-        &self.lanes[3].ended
+        &self.lanes[4].ended
     }
 
     #[cfg(feature = "controller")]
     #[inline(always)]
     fn told_delay(&self) -> &AtomicU64 {
-        &self.lanes[4].ended.since
+        &self.lanes[5].ended.since
     }
 
     /// Starts or refreshes the ended-request count behind `publication`, evaluating `sampled`
@@ -921,6 +930,28 @@ impl RankCredit {
         (counts, (ahead.0.min(behind.0), ahead.1.min(behind.1)))
     }
 
+    /// Lock-free live sends: `min(ahead, behind)` absorbs concurrent ends and born-ended sends.
+    /// Report release callers (`release_through`, `each_through`) must `fetch_max` `released_through`
+    /// (`SeqCst`) before `release_held` resets `ended` and lowers `held`, so releases past `max_since`
+    /// return `None` (and `<= max_since` cannot undercount). `end_held` skips raising it because it
+    /// immediately marks the whole held balance ended.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn flying_live(&self, max_since: u64) -> Option<(u32, u64)> {
+        let e = self.ended();
+        let a_tok = e.sends[1].load(Ordering::SeqCst);
+        let a_req = e.sends[0].load(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::ended::run_the_live_read_step(0);
+        let c = self.counts_behind(&self.held_word());
+        #[cfg(test)]
+        tests::ended::run_the_live_read_step(1);
+        fence(Ordering::SeqCst);
+        let (b_req, b_tok) = self.ended_so_far();
+        let reqs = (i128::from(c.requests) - i128::from(a_req.min(b_req))).max(0);
+        let toks = (i128::from(c.tokens) - i128::from(a_tok.min(b_tok))).max(0);
+        (self.released_through().load(Ordering::SeqCst) <= max_since)
+            .then_some((reqs.min(i128::from(u32::MAX)) as u32, toks as u64))
+    }
     #[cold]
     #[inline(never)]
     fn start_ended(&self, through_micros: u64) {
@@ -1010,6 +1041,8 @@ impl RankCredit {
             return self.held.load(Ordering::Relaxed);
         }
         let mut held_lanes = self.lock_lanes();
+        self.released_through()
+            .fetch_max(sampled_at_micros, Ordering::SeqCst);
         self.release_held(&mut held_lanes, sampled_at_micros);
         // Loaded behind the locks, as a reader's own load is: under them
         // the value would be carried across the unlocking.

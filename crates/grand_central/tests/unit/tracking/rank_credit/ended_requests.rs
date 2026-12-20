@@ -104,6 +104,7 @@ fn each_through_does_not_reset_ended_sends_when_no_dispatch_is_due() {
         ),
         (0, 0)
     );
+    assert_eq!(row.flying_live(0), Some((0, 0)));
 }
 
 #[test]
