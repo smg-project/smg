@@ -178,11 +178,10 @@ pub(crate) enum OwnLimit {
     RunningWindow,
 }
 
-/// A fresh nonzero `load.max_running` takes precedence over ageless registration labels.
-/// `Worker::max_running_requests` can retain a window from a stale report.
+/// A nonzero `load.max_running` takes precedence over registration labels.
 #[inline(never)]
-fn running_window(worker: &dyn Worker, fresh: Option<&(LoadRow, u64)>) -> Option<u32> {
-    fresh
+fn running_window(worker: &dyn Worker, report: Option<&(LoadRow, u64)>) -> Option<u32> {
+    report
         .map(|(row, _)| row.max_running)
         .filter(|&window| window != 0)
         .or_else(|| worker.metadata().running_window.map(u32::from))
@@ -219,7 +218,7 @@ impl LoadLimitRule {
 
     /// Returns use, ceiling and the host's sends in that use for share accounting. Supply the
     /// worker's rank range and signal row. Only a running-window limit reads `window`.
-    /// `None` means a required fresh field or signal is missing or signal capacity is nonpositive.
+    /// `None` means a required field or fresh signal is missing or signal capacity is nonpositive.
     /// Under a running-window limit, a worker with no running window counts with no ceiling.
     ///
     /// # Invariants
@@ -239,15 +238,12 @@ impl LoadLimitRule {
         ranks: (u16, u16),
         (window, report): (Option<u32>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
-        (now_micros, max_age_micros): (u64, u64),
+        now_micros: u64,
         stated_out: &Stated,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
-            let (row, sampled_at_micros) = report?;
-            if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
-                return None;
-            }
+            let (row, _) = report?;
             used = self.terms.report_sum(row)?;
         }
         let reported = used;
@@ -1626,18 +1622,10 @@ impl Held {
     /// and the part read can count twice until the next restate, but cannot slip between them.
     /// Workers unroutable before the overload veto have no room. For missing inputs see
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
-    fn restate(
-        &mut self,
-        (id, first): Key,
-        now_micros: u64,
-        max_age_micros: u64,
-        wake_sized: bool,
-    ) -> bool {
+    fn restate(&mut self, (id, first): Key, now_micros: u64, wake_sized: bool) -> bool {
         let worker = &self.worker;
         let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
-        let fresh_report =
-            report.filter(|(_, at)| now_micros.saturating_sub(*at) <= max_age_micros);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
         for member in &mut self.of {
@@ -1649,10 +1637,10 @@ impl Held {
             let needs_window = load_limits.limits().any(|(rule, _)| {
                 rule.pool == pool
                     && matches!(rule.capacity, Some(OwnLimit::RunningWindow))
-                    && (!rule.loads || fresh_report.is_some())
+                    && (!rule.loads || report.is_some())
             });
             let window = needs_window
-                .then(|| running_window(&**worker, fresh_report.as_ref()))
+                .then(|| running_window(&**worker, report.as_ref()))
                 .flatten();
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
@@ -1699,7 +1687,7 @@ impl Held {
                     ranks,
                     (window, report.as_ref()),
                     cells,
-                    (now_micros, max_age_micros),
+                    now_micros,
                     stated,
                 );
                 let Some((used, cap, sends)) = *part else {
@@ -2105,7 +2093,7 @@ fn rebind_held(
 enum Update<'a> {
     Join(Option<&'a LoadSnapshot>),
     Publication,
-    /// A report or a named value aged out: restate those workers alone.
+    /// A named value aged out: restate those workers alone.
     Refresh,
     Sweep,
 }
@@ -2139,7 +2127,6 @@ pub(crate) struct Admitted {
     limited: Vec<Limited>,
     limited_of_binding: Vec<Option<usize>>,
     trues: bool,
-    max_age_micros: u64,
     valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
@@ -2179,14 +2166,13 @@ impl Drop for Admitted {
 }
 
 impl Admitted {
-    pub(crate) fn new(bindings: usize, max_age_micros: u64) -> Self {
+    pub(crate) fn new(bindings: usize) -> Self {
         Self {
             admissions: Vec::new(),
             of_binding: vec![None; bindings],
             limited: Vec::new(),
             limited_of_binding: vec![None; bindings],
             trues: false,
-            max_age_micros,
             valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
             kept: Mutex::default(),
@@ -2655,7 +2641,7 @@ impl Admitted {
         let _ = self.restated(&mut kept, Update::Publication, None, clock, now);
     }
 
-    /// Once a second, refresh health, report age and list membership. Sweep ended eviction
+    /// Once a second, refresh health and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> DeferredDrops {
@@ -2901,13 +2887,8 @@ impl Admitted {
                         if let Some(held) = workers.get_mut(&key) {
                             let old = held.valid_through;
                             let new = held.read(None, published, clock, &self.columns);
-                            let (until, woke) = held.refresh_until(
-                                key,
-                                now_micros,
-                                self.max_age_micros,
-                                &self.columns,
-                                new,
-                            );
+                            let (until, woke) =
+                                held.refresh_until(key, now_micros, &self.columns, new);
                             update_expiry(expiries, key, old, until);
                             reopened |= woke;
                         }
@@ -2937,13 +2918,7 @@ impl Admitted {
                 let old = held.valid_through;
                 let new = held.read(given, published, clock, &self.columns);
                 let changed = new || force_all || (is_sweep && held.readiness_changed());
-                let (until, woke) = held.refresh_until(
-                    key,
-                    now_micros,
-                    self.max_age_micros,
-                    &self.columns,
-                    changed,
-                );
+                let (until, woke) = held.refresh_until(key, now_micros, &self.columns, changed);
                 if whole || published.is_some() {
                     update_expiry(expiries, key, old, until);
                     if is_sweep && old == until && until != u64::MAX {
@@ -2984,8 +2959,7 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let (until, woke) =
-                    held.refresh_until(key, now_micros, self.max_age_micros, &self.columns, false);
+                let (until, woke) = held.refresh_until(key, now_micros, &self.columns, false);
                 if until == 0 {
                     reinsert_zero.push(key);
                 } else if until != u64::MAX {
@@ -3055,8 +3029,7 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    reopened_for_waiters |=
-                        held.restate(key, now_micros, self.max_age_micros, wake_sized);
+                    reopened_for_waiters |= held.restate(key, now_micros, wake_sized);
                 }
             }
         }
