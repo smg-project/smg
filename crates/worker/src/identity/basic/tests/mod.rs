@@ -2511,3 +2511,117 @@ fn basic_worker_card_provider_index_tracks_spec_and_overrides() {
     let wildcard = BasicWorkerBuilder::new("http://proxy:8003").build();
     assert_eq!(wildcard.single_spec_provider(), None);
 }
+
+#[test]
+fn test_worker_models_find_prefers_canonical_id_over_earlier_alias() {
+    let models = WorkerModels::Multi(vec![
+        ModelCard::new("a")
+            .with_alias("b")
+            .with_alias("shared")
+            .with_context_length(1024),
+        ModelCard::new("b")
+            .with_alias("shared")
+            .with_context_length(4096),
+        ModelCard::new("a").with_context_length(9999),
+    ]);
+
+    let card_b = models.find("b").expect("canonical b must resolve");
+    assert_eq!(card_b.id, "b");
+    assert_eq!(card_b.context_length, Some(4096));
+
+    let card_a = models.find("a").expect("first canonical a must win");
+    assert_eq!(card_a.id, "a");
+    assert_eq!(card_a.context_length, Some(1024));
+
+    let shared = models
+        .find("shared")
+        .expect("first alias match must win when no canonical ID matches");
+    assert_eq!(shared.id, "a");
+
+    assert!(models.find("missing").is_none());
+    assert!(WorkerModels::Wildcard.find("a").is_none());
+    assert!(WorkerModels::Wildcard.supports("a"));
+    assert!(!WorkerModels::Multi(vec![]).supports("a"));
+}
+
+#[test]
+fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
+    use crate::worker::ProviderType;
+
+    let native_b = BasicWorkerBuilder::new("http://proxy:8004")
+        .models(vec![
+            ModelCard::new("a")
+                .with_alias("b")
+                .with_provider(ProviderType::OpenAI)
+                .with_context_length(1024),
+            ModelCard::new("b").with_context_length(4096),
+        ])
+        .build();
+
+    assert_eq!(native_b.known_card_provider("b"), Some(None));
+    assert_eq!(native_b.provider_for_model("b"), None);
+    assert_eq!(
+        native_b.provider_for_model("a"),
+        Some(&ProviderType::OpenAI)
+    );
+    assert_eq!(native_b.context_length("b"), Some(4096));
+    assert!(native_b.supports_model("b"));
+    assert!(!native_b.supports_model("missing"));
+
+    let worker = BasicWorkerBuilder::new("http://proxy:8005")
+        .models(vec![
+            ModelCard::new("a")
+                .with_alias("b")
+                .with_alias("shared")
+                .with_provider(ProviderType::OpenAI)
+                .with_context_length(1024),
+            ModelCard::new("b")
+                .with_alias("shared")
+                .with_provider(ProviderType::Anthropic)
+                .with_context_length(4096),
+        ])
+        .build();
+    let cloned = worker.clone();
+
+    assert_eq!(
+        worker.provider_for_model("b"),
+        Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        worker.provider_for_model("shared"),
+        Some(&ProviderType::OpenAI)
+    );
+    assert_eq!(
+        worker.known_card_provider("b"),
+        Some(Some(ProviderType::Anthropic))
+    );
+    assert_eq!(worker.context_length("b"), Some(4096));
+    assert_eq!(worker.context_length("missing"), Some(1024));
+
+    worker.set_models(vec![
+        ModelCard::new("a")
+            .with_alias("b")
+            .with_provider(ProviderType::OpenAI)
+            .with_context_length(2048),
+        ModelCard::new("b")
+            .with_provider(ProviderType::Gemini)
+            .with_context_length(8192),
+    ]);
+    assert_eq!(cloned.context_length("b"), Some(8192));
+    assert_eq!(cloned.context_length("missing"), Some(2048));
+    assert!(cloned.supports_model("b"));
+    assert!(!cloned.supports_model("shared"));
+    assert_eq!(
+        cloned.known_card_provider("b"),
+        Some(Some(ProviderType::Gemini))
+    );
+
+    worker.set_models(vec![]);
+    assert_eq!(cloned.context_length("b"), Some(4096));
+    assert!(cloned.supports_model("shared"));
+    assert_eq!(
+        cloned.known_card_provider("b"),
+        Some(Some(ProviderType::Anthropic))
+    );
+    assert_eq!(cloned.models().len(), 2);
+}
