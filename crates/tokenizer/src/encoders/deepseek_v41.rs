@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 // API, and `pub(super)` items are not reachable from outside `encoders` on
 // their own.
 pub use super::deepseek_common::DsEncodingError;
+#[cfg(test)]
+use super::deepseek_common::SMALL_SCAN_HITS;
 use super::deepseek_common::{
     drop_thinking_would_change_keeping, field, merge_tool_messages_would_change,
     tool_results_need_sorting, SMALL_OBJECT_MAX,
@@ -289,30 +291,34 @@ static IMAGE_PLACEHOLDER_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::n
 static IMAGE_TOKEN_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
 
 #[inline]
-fn contains_image_placeholder(s: &str) -> bool {
-    s.len() >= IMAGE_PLACEHOLDER.len()
-        && IMAGE_PLACEHOLDER_FINDER
-            .get_or_init(|| memmem::Finder::new(IMAGE_PLACEHOLDER.as_bytes()))
+fn contains_lit(lock: &OnceLock<memmem::Finder<'static>>, needle: &'static str, s: &str) -> bool {
+    s.len() >= needle.len()
+        && lock
+            .get_or_init(|| memmem::Finder::new(needle.as_bytes()))
             .find(s.as_bytes())
             .is_some()
 }
 
 #[inline]
+fn contains_image_placeholder(s: &str) -> bool {
+    contains_lit(&IMAGE_PLACEHOLDER_FINDER, IMAGE_PLACEHOLDER, s)
+}
+
+#[inline]
 fn contains_image_token(s: &str) -> bool {
-    s.len() >= IMAGE.len()
-        && IMAGE_TOKEN_FINDER
-            .get_or_init(|| memmem::Finder::new(IMAGE.as_bytes()))
-            .find(s.as_bytes())
-            .is_some()
+    contains_lit(&IMAGE_TOKEN_FINDER, IMAGE, s)
 }
 
 /// Validates `messages` against image-placeholder rules and reports whether
 /// [`process_image_messages`] needs to mutate any message.
 fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingError> {
     for msg in messages {
-        let (mut role, mut content, mut reasoning, mut blocks) = ("", None, None, None);
-        if let Some(obj) = msg.as_object() {
-            if obj.len() <= SMALL_OBJECT_MAX {
+        let (role, content, reasoning, blocks) = match msg.as_object() {
+            None => ("", None, None, None),
+            Some(obj) if obj.len() <= SMALL_OBJECT_MAX => {
+                #[cfg(test)]
+                SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
+                let (mut role, mut content, mut reasoning, mut blocks) = ("", None, None, None);
                 for (k, v) in obj {
                     match k.as_str() {
                         "role" => role = v.as_str().unwrap_or(""),
@@ -322,13 +328,15 @@ fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingErr
                         _ => {}
                     }
                 }
-            } else {
-                role = obj.get("role").and_then(Value::as_str).unwrap_or("");
-                content = obj.get("content");
-                reasoning = obj.get("reasoning_content");
-                blocks = obj.get("content_blocks");
+                (role, content, reasoning, blocks)
             }
-        }
+            Some(obj) => (
+                obj.get("role").and_then(Value::as_str).unwrap_or(""),
+                obj.get("content"),
+                obj.get("reasoning_content"),
+                obj.get("content_blocks"),
+            ),
+        };
         // Validate in fixed order so object key order never chooses the error.
         validate_no_image_sp_tokens(content, reasoning)?;
         if matches!(content, Some(Value::Array(_))) {
@@ -383,13 +391,14 @@ fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsE
 /// fills it for every role.
 fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEncodingError> {
     for msg in &mut messages {
-        validate_no_image_sp_tokens(field(msg, "content"), field(msg, "reasoning_content"))?;
-        let content_is_text = matches!(msg.get("content"), Some(Value::String(_)));
+        let content = field(msg, "content");
+        validate_no_image_sp_tokens(content, field(msg, "reasoning_content"))?;
+        let content_is_text = matches!(content, Some(Value::String(_)));
         let flattened = match msg.get_mut("content") {
             Some(Value::Array(parts)) => Some(flatten_content_parts_owned(parts)?),
             _ => None,
         };
-        let blocks = match msg.get("content_blocks") {
+        let blocks = match field(msg, "content_blocks") {
             Some(Value::Array(blocks)) => Some(process_content_blocks(text(msg, "role"), blocks)?),
             _ => None,
         };
@@ -1395,7 +1404,7 @@ mod tests {
                 format!("pre{cut_start}post"),
             ];
             for s in &cases {
-                assert_eq!(check(s), s.contains(needle), "s={s:?}");
+                assert_eq!(check(s), s.contains(needle), "needle={needle:?} s={s:?}");
             }
         }
     }
@@ -1441,7 +1450,7 @@ mod tests {
                     ("pad_1", json!(1)),
                     ("pad_2", json!(2)),
                     ("pad_3", json!(3)),
-                    ("pad_4", json!(4)),
+                    ("content_blocks", json!([{"type": "image"}])),
                 ],
                 Want::Placeholder,
             ),
@@ -1469,7 +1478,7 @@ mod tests {
                 Want::InvalidDev,
             ),
         ];
-        for (entries, want) in pairs {
+        for (i, (entries, want)) in pairs.into_iter().enumerate() {
             let fwd = mk(&entries);
             let mut rev_entries = entries.clone();
             rev_entries.reverse();
@@ -1488,21 +1497,37 @@ mod tests {
             .unwrap_err();
             match want {
                 Want::Placeholder => {
-                    assert!(matches!(ef, DsEncodingError::PlaceholderInText));
-                    assert_eq!(ef.to_string(), er.to_string());
+                    assert!(
+                        matches!(ef, DsEncodingError::PlaceholderInText),
+                        "case {i}: ef={ef:?} er={er:?}"
+                    );
+                    assert_eq!(
+                        ef.to_string(),
+                        er.to_string(),
+                        "case {i}: ef={ef:?} er={er:?}"
+                    );
                 }
                 Want::Unsupported => {
-                    assert!(matches!(ef, DsEncodingError::UnsupportedContentPart(_)));
-                    assert_eq!(ef.to_string(), er.to_string());
+                    assert!(
+                        matches!(ef, DsEncodingError::UnsupportedContentPart(ref kind) if kind == "bogus"),
+                        "case {i}: ef={ef:?} er={er:?}"
+                    );
+                    assert_eq!(
+                        ef.to_string(),
+                        er.to_string(),
+                        "case {i}: ef={ef:?} er={er:?}"
+                    );
                 }
                 Want::InvalidDev => {
                     let fwd_s = fwd.to_string();
                     let rev_s = rev.to_string();
                     assert!(
-                        matches!(ef, DsEncodingError::InvalidMessage { ref role, ref msg } if role == "developer" && *msg == fwd_s)
+                        matches!(ef, DsEncodingError::InvalidMessage { ref role, ref msg } if role == "developer" && *msg == fwd_s),
+                        "case {i}: ef={ef:?} er={er:?}"
                     );
                     assert!(
-                        matches!(er, DsEncodingError::InvalidMessage { ref role, ref msg } if role == "developer" && *msg == rev_s)
+                        matches!(er, DsEncodingError::InvalidMessage { ref role, ref msg } if role == "developer" && *msg == rev_s),
+                        "case {i}: ef={ef:?} er={er:?}"
                     );
                 }
             }
@@ -1954,6 +1979,50 @@ mod tests {
             ),
             "{err}"
         );
+        let wide_placeholder = [json!({
+            "role": "user",
+            "content": IMAGE_PLACEHOLDER,
+            "p0": 0, "p1": 1, "p2": 2, "p3": 3, "p4": 4,
+        })];
+        assert_eq!(
+            wide_placeholder[0].as_object().unwrap().len(),
+            SMALL_OBJECT_MAX + 1
+        );
+        let err =
+            encode_messages(&wide_placeholder, ThinkingMode::Chat, &params(None)).unwrap_err();
+        assert!(matches!(err, DsEncodingError::PlaceholderInText), "{err}");
+
+        let wide_array_image = [json!({
+            "role": "user",
+            "content": [{ "type": "image", "url": "https://x" }],
+            "p0": 0, "p1": 1, "p2": 2, "p3": 3, "p4": 4,
+        })];
+        assert_eq!(
+            wide_array_image[0].as_object().unwrap().len(),
+            SMALL_OBJECT_MAX + 1
+        );
+        let prompt = encode_messages(&wide_array_image, ThinkingMode::Chat, &params(None)).unwrap();
+        assert_eq!(
+            prompt,
+            "<｜begin▁of▁sentence｜><｜User｜><｜deepseek_image｜><｜Assistant｜></think>"
+        );
+
+        for len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let mut m = serde_json::Map::with_capacity(len);
+            m.insert("role".to_string(), json!("user"));
+            m.insert("content".to_string(), json!("ok"));
+            for i in 0..(len - 2) {
+                m.insert(format!("p{i}"), json!(i));
+            }
+            let msgs = [Value::Object(m)];
+            SMALL_SCAN_HITS.with(|c| c.set(0));
+            assert!(!image_messages_need_rewrite(&msgs).unwrap());
+            assert_eq!(
+                SMALL_SCAN_HITS.with(|c| c.get()),
+                usize::from(len <= SMALL_OBJECT_MAX),
+                "image_messages_need_rewrite len={len} scan gate"
+            );
+        }
     }
 
     /// The image step edits the conversation it consumes in place: a message

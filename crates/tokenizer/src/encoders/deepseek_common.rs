@@ -176,7 +176,7 @@ pub(super) const SMALL_OBJECT_MAX: usize = 6;
 
 #[cfg(test)]
 thread_local! {
-    static SMALL_SCAN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SMALL_SCAN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A field of a JSON object, as `Value::get` reads it. `preserve_order` makes `Map`
@@ -746,35 +746,46 @@ impl<'m> Turn<'m> {
                 len: messages.len(),
             });
         };
-        let (mut role, mut content, mut reasoning_content) = ("", "", "");
-        let (mut tools_raw, mut tool_calls_raw, mut response_format) = (None, None, None);
-        if let Some(obj) = msg.as_object() {
-            if obj.len() <= SMALL_OBJECT_MAX {
-                #[cfg(test)]
-                SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
-                for (k, v) in obj {
-                    match k.as_str() {
-                        "role" => role = v.as_str().unwrap_or(""),
-                        "content" => content = v.as_str().unwrap_or(""),
-                        "reasoning_content" => reasoning_content = v.as_str().unwrap_or(""),
-                        "tools" => tools_raw = v.as_array(),
-                        "tool_calls" => tool_calls_raw = v.as_array(),
-                        "response_format" => response_format = Some(v).filter(|v| truthy(v)),
-                        _ => {}
+        let (role, content, reasoning_content, tools_raw, tool_calls_raw, response_format) =
+            match msg.as_object() {
+                None => ("", "", "", None, None, None),
+                Some(obj) if obj.len() <= SMALL_OBJECT_MAX => {
+                    #[cfg(test)]
+                    SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
+                    let (mut role, mut content, mut reasoning_content) = ("", "", "");
+                    let (mut tools_raw, mut tool_calls_raw, mut response_format) =
+                        (None, None, None);
+                    for (k, v) in obj {
+                        match k.as_str() {
+                            "role" => role = v.as_str().unwrap_or(""),
+                            "content" => content = v.as_str().unwrap_or(""),
+                            "reasoning_content" => reasoning_content = v.as_str().unwrap_or(""),
+                            "tools" => tools_raw = v.as_array(),
+                            "tool_calls" => tool_calls_raw = v.as_array(),
+                            "response_format" => response_format = Some(v).filter(|v| truthy(v)),
+                            _ => {}
+                        }
                     }
+                    (
+                        role,
+                        content,
+                        reasoning_content,
+                        tools_raw,
+                        tool_calls_raw,
+                        response_format,
+                    )
                 }
-            } else {
-                role = obj.get("role").and_then(Value::as_str).unwrap_or("");
-                content = obj.get("content").and_then(Value::as_str).unwrap_or("");
-                reasoning_content = obj
-                    .get("reasoning_content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                tools_raw = obj.get("tools").and_then(Value::as_array);
-                tool_calls_raw = obj.get("tool_calls").and_then(Value::as_array);
-                response_format = obj.get("response_format").filter(|v| truthy(v));
-            }
-        }
+                Some(obj) => (
+                    obj.get("role").and_then(Value::as_str).unwrap_or(""),
+                    obj.get("content").and_then(Value::as_str).unwrap_or(""),
+                    obj.get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    obj.get("tools").and_then(Value::as_array),
+                    obj.get("tool_calls").and_then(Value::as_array),
+                    obj.get("response_format").filter(|v| truthy(v)),
+                ),
+            };
         let tools = tools_raw
             .map(|tools| tools_from_openai_format(tools))
             .filter(|tools| !tools.is_empty());
@@ -1277,7 +1288,11 @@ mod tests {
     #[test]
     fn small_object_field_matches_map_get_and_falls_back_above_cap() {
         for non_obj in [json!(null), json!(true), json!(7), json!("s"), json!([1])] {
-            assert_eq!(field(&non_obj, "role"), non_obj.get("role"));
+            assert_eq!(
+                field(&non_obj, "role"),
+                non_obj.get("role"),
+                "non_obj={non_obj:?}"
+            );
         }
         assert_eq!(SMALL_OBJECT_MAX, 6);
         for len in 0..=12usize {
@@ -1330,6 +1345,19 @@ mod tests {
             "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "NYC"}}}],
             "response_format": {"type": "json_schema"},
         });
+        let wide_inner = json!({
+            "role": "assistant",
+            "content": "wide",
+            "tools": [{
+                "type": "function",
+                "function": {"name": "calc", "parameters": {}, "e0": 0, "e1": 1, "e2": 2, "e3": 3, "e4": 4},
+                "t0": 0, "t1": 1, "t2": 2, "t3": 3, "t4": 4,
+            }],
+            "tool_calls": [{
+                "function": {"name": "calc", "arguments": {"x": 1}, "f0": 0, "f1": 1, "f2": 2, "f3": 3, "f4": 4},
+                "c0": 0, "c1": 1, "c2": 2, "c3": 3, "c4": 4, "c5": 5,
+            }],
+        });
         let non_obj = json!([1, 2]);
         let empty = json!({});
 
@@ -1342,27 +1370,46 @@ mod tests {
             }
             m
         };
+        let is_small = |v: &Value| v.as_object().is_some_and(|o| o.len() <= SMALL_OBJECT_MAX);
         let assert_turn_matches_map_get = |msg: &Value, label: &str| {
             let slice = [msg.clone()];
             SMALL_SCAN_HITS.with(|c| c.set(0));
             let turn = Turn::read(0, &slice).unwrap();
             let total_hits = SMALL_SCAN_HITS.with(|c| c.get());
-            SMALL_SCAN_HITS.with(|c| c.set(0));
-            let want_tools = msg
+            let mut expect_inner = 0usize;
+            let want_tools: Option<Vec<&Value>> = msg
                 .get("tools")
                 .and_then(Value::as_array)
-                .map(|a| tools_from_openai_format(a))
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| {
+                            expect_inner += usize::from(is_small(t));
+                            t.get("function")
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .filter(|t| !t.is_empty());
-            let want_calls = msg
+            let want_calls: Option<Vec<Value>> = msg
                 .get("tool_calls")
                 .and_then(Value::as_array)
-                .map(|a| tool_calls_from_openai_format(a))
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|tc| {
+                            expect_inner += usize::from(is_small(tc));
+                            let f = tc.get("function")?;
+                            expect_inner += 2 * usize::from(is_small(f));
+                            Some(json!({
+                                "name": f.get("name").cloned().unwrap_or(Value::Null),
+                                "arguments": f.get("arguments").cloned().unwrap_or(Value::Null),
+                            }))
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .filter(|t| !t.is_empty());
-            let inner_hits = SMALL_SCAN_HITS.with(|c| c.get());
-            let expect_scan = msg.as_object().is_some_and(|o| o.len() <= SMALL_OBJECT_MAX);
+            let expect_scan = is_small(msg);
             assert_eq!(
-                total_hits - inner_hits,
-                usize::from(expect_scan),
+                total_hits,
+                usize::from(expect_scan) + expect_inner,
                 "{label} scan gate"
             );
             assert_eq!(
@@ -1398,6 +1445,7 @@ mod tests {
             &wrong_types,
             &truthy_rf,
             &all_six,
+            &wide_inner,
             &non_obj,
             &empty,
         ]
@@ -1405,10 +1453,10 @@ mod tests {
         .enumerate()
         {
             assert_turn_matches_map_get(msg, &format!("raw case {i}"));
-            let pad_one = padded(msg, SMALL_OBJECT_MAX + 1);
-            assert_turn_matches_map_get(&pad_one, &format!("padded+1 case {i}"));
-            let pad_many = padded(msg, SMALL_OBJECT_MAX + 10);
-            assert_turn_matches_map_get(&pad_many, &format!("padded+10 case {i}"));
+            let pad_seven = padded(msg, SMALL_OBJECT_MAX + 1);
+            assert_turn_matches_map_get(&pad_seven, &format!("padded+7 case {i}"));
+            let pad_sixteen = padded(msg, SMALL_OBJECT_MAX + 10);
+            assert_turn_matches_map_get(&pad_sixteen, &format!("padded+16 case {i}"));
         }
         assert_eq!(Turn::read(0, &[dup]).unwrap().role, "assistant");
         assert_eq!(Turn::read(0, &[esc]).unwrap().role, "user");
