@@ -2527,10 +2527,9 @@ mod tests {
         assert!(reported(&events).is_empty(), "{:?}", reported(&events));
         assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
 
-        // The count is no match of names: an opening tag inside the markup that never closes
-        // (a generic's `<String>`) holds it up, so the separator-led close of the element
-        // around the string after it is the string's text, as every such close was before
-        // closes behind a separator were read; the invoke's close then ends the string.
+        // The count is no match of names: an opening tag inside the markup that never closes (a
+        // generic's `<String>`) holds it up, so the separator-led close of the element around the
+        // string after it is the string's text; the invoke's close then ends the string.
         let output = format!(
             "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"typed\">{sep}<o>{sep}<k>{sep}<pre>\
              Vec<String>{sep}</pre>{sep}</o>{sep}<i>5{sep}</i>{sep}</invoke>\n{sep}</tool_call>"

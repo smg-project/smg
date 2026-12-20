@@ -130,14 +130,13 @@ pub struct Assembler {
     skipped: Option<usize>,
     /// A tag being read: the bytes after its `<`, while they still spell a tag.
     tag: Option<String>,
-    /// Opening tags the open leaf took as its text right after the template's separator, and
-    /// any it took inside one of those, each until a closing tag pairs with it, with or without
-    /// the separator (a count, not a match of names): the model is writing tags of its own
-    /// inside the value, and their closing tags are the value's text as they are
-    /// ([`Self::close_tag`]). An opening tag that never closes (`<br>`, a generic's
-    /// `<String>`) holds the count up to the value's own close, so a separator-led close of an
-    /// element around it after one is the value's text too: the reading stays the value's,
-    /// as it was before closes behind a separator were read at all.
+    /// Opening tags the open leaf took as its text right after the template's separator, and any it
+    /// took inside one of those, each until a closing tag pairs with it, with or without the
+    /// separator (a count, not a match of names): the model is writing tags of its own inside the
+    /// value, and their closing tags are the value's text as they are ([`Self::close_tag`]). An
+    /// opening tag that never closes (`<br>`, a generic's `<String>`) holds the count up to the
+    /// value's own close, so a separator-led close of an element around it after one is the value's
+    /// text too.
     nested: u32,
     /// Where the open leaf's held text was found to have a `<` ([`Self::holds_text_alone`]): a
     /// hint, trusted only while that byte is still a `<`, so a text cleared and held again
@@ -354,7 +353,7 @@ impl Assembler {
     }
 
     /// The model's own end of output, not a cut: the call ends as its closing tag would, but for an
-    /// element it finds open holding text, which it refuses ([`Self::end`]). One
+    /// element it finds open holding text, or nothing, which it refuses ([`Self::end`]). One
     /// `Malformed { OpenAtTheStop }` of no bytes announces a string the stop closed, or else a call
     /// read whole where the table's stop row does not close it (`!as_marker`).
     pub fn stop(mut self, as_marker: bool, out: &mut Events) {
@@ -731,13 +730,13 @@ impl Assembler {
     /// element further out closes it and everything inside it ([`Self::close_through`]), and one
     /// naming nothing open is refused at no cost ([`Self::refuse_stray_close`]). Inside an element
     /// holding text, or nothing yet, a closing tag is text unless the template's separator stands
-    /// right before it (never inside a value); then it closes through as between elements, or,
-    /// naming nothing open, stands for the element's own close, misnamed
-    /// ([`Self::close_left_open`]). One that pairs with a tag the value took as its text behind a
-    /// separator, or inside one (`nested`), stays text, and a held value with the start of a tag in
-    /// its text closes at its own tag alone. Without the separator, an element declared a list or
-    /// an object holding only whitespace is written empty as the tag naming the element directly
-    /// around it closes through it; where that would nest past [`DEEPEST`] the tag is text.
+    /// right before it (never inside a value); then one naming an element further out closes
+    /// through, and one naming nothing open stands for the element's own close, misnamed
+    /// ([`Self::close_left_open`]); one that pairs with a tag the value took as its text behind a
+    /// separator, or inside one (`nested`), stays text, and a held value with a `<` in its text
+    /// closes at its own tag alone. Without the separator, an element declared a list or an object
+    /// holding only whitespace is written empty as the tag naming the element directly around it
+    /// closes through it, unless that would nest past [`DEEPEST`].
     fn close_tag(&mut self, name: &str, bytes: String, declared: &Declared, out: &mut Events) {
         if self.open.last().is_some_and(|element| element.key == name) {
             self.close_element(&bytes, out);
