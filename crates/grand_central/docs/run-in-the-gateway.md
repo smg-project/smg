@@ -54,6 +54,9 @@ If only some tenant keys are invalid, it warns and keeps the valid keys and the 
 It also refuses a spec larger than the 131,072 bytes that `--policy-spec` reads, and says the size.
 A scheduler file of several thousand tenants prints more than that, so such a gateway runs its built spec and cannot move it into a file.
 
+`--print-policy-spec` also exits 1 when flags leave a served request family (`single`, `pd-pair` or `epd`) without a plan, while still printing the spec.
+It names the omitted families and the refusal that left them out; a start with the same flags warns once and answers those requests 501.
+
 ## The four flags
 
 | Flag | What it does | Default |
