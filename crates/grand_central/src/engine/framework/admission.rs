@@ -361,11 +361,20 @@ impl LoadLimitRule {
 
     #[inline(always)]
     fn added_on(&self, load: &WorkerLoad) -> f64 {
+        self.added_live(load, ReadMode::Admit)
+    }
+
+    fn added_for_usage(&self, load: &WorkerLoad) -> f64 {
+        self.added_live(load, ReadMode::Usage)
+    }
+
+    #[inline(always)]
+    fn added_live(&self, load: &WorkerLoad, mode: ReadMode) -> f64 {
         let (requests, tokens, left) = load.on.read();
         let in_flight = if self.terms.in_flight == 0.0 {
             0.0
         } else {
-            live_count(load.in_flight())
+            live_count(load.read_in_flight(mode))
         };
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
@@ -964,8 +973,6 @@ struct WorkerLoad {
     rejudge: AtomicBool,
     /// Set when `worker.load()` panics; only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    /// Bounds the load-panic warning to once per failure episode.
-    load_panic_warned: AtomicBool,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -1101,8 +1108,15 @@ fn live_count(count: i64) -> f64 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Admit,
+    Restate,
+    Usage,
+}
+
 #[inline(never)]
-fn read_live_load(worker: &dyn Worker, panicked: &AtomicBool, warned: &AtomicBool) -> Option<i64> {
+fn read_live_load(worker: &dyn Worker, panicked: &AtomicBool, latch: bool) -> Option<i64> {
     match catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
         tests::load_panics::run_the_worker_load_step(worker);
@@ -1110,7 +1124,11 @@ fn read_live_load(worker: &dyn Worker, panicked: &AtomicBool, warned: &AtomicBoo
     })) {
         Ok(guards) => Some(i64::try_from(guards).unwrap_or(i64::MAX)),
         Err(panic) => {
-            worker::unread(worker, panicked, warned, panic);
+            if latch {
+                worker::unread(worker, panicked, panic);
+            } else {
+                super::release(panic);
+            }
             None
         }
     }
@@ -1134,25 +1152,25 @@ impl WorkerLoad {
 
     #[inline(always)]
     pub(super) fn in_flight(&self) -> i64 {
-        self.read_in_flight(false)
+        self.read_in_flight(ReadMode::Admit)
     }
 
     #[inline(always)]
-    fn read_in_flight(&self, retry: bool) -> i64 {
+    fn read_in_flight(&self, mode: ReadMode) -> i64 {
         let Some(worker) = self.live_worker.as_ref().and_then(Weak::upgrade) else {
             return self.unsent_in_flight.load(SeqCst);
         };
-        let was_panicked = self.load_panicked.load(SeqCst);
-        if was_panicked && !retry {
-            return i64::MAX;
-        }
+        let retry = matches!(mode, ReadMode::Restate);
+        let latch = !matches!(mode, ReadMode::Usage);
         let mut spins = 0_u32;
         loop {
+            let was_panicked = self.load_panicked.load(SeqCst);
+            if was_panicked && !retry {
+                return i64::MAX;
+            }
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let Some(guards) =
-                    read_live_load(&*worker, &self.load_panicked, &self.load_panic_warned)
-                else {
+                let Some(guards) = read_live_load(&*worker, &self.load_panicked, latch) else {
                     return i64::MAX;
                 };
                 #[cfg(test)]
@@ -1162,9 +1180,10 @@ impl WorkerLoad {
                 // transfer that finished between checks.
                 fence(Acquire);
                 if self.tx_active.load(SeqCst) == 0 && self.tx_epoch.load(SeqCst) == epoch {
+                    if !retry && self.load_panicked.load(SeqCst) {
+                        return i64::MAX;
+                    }
                     if was_panicked {
-                        // Clear warning flag first so any later failure episode warns again.
-                        self.load_panic_warned.store(false, Relaxed);
                         self.load_panicked.store(false, SeqCst);
                     }
                     return guards.saturating_add(unsent);
@@ -1544,7 +1563,12 @@ impl Held {
             let mut try_live = true;
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
-                let live = load.read_in_flight(try_live);
+                let mode = if try_live {
+                    ReadMode::Restate
+                } else {
+                    ReadMode::Admit
+                };
+                let live = load.read_in_flight(mode);
                 if live == i64::MAX {
                     try_live = false;
                 }
@@ -1614,7 +1638,12 @@ impl Held {
                 let in_flight = if rule.terms.in_flight == 0.0 {
                     0
                 } else {
-                    let live = load.read_in_flight(try_live);
+                    let mode = if try_live {
+                        ReadMode::Restate
+                    } else {
+                        ReadMode::Admit
+                    };
+                    let live = load.read_in_flight(mode);
                     if live == i64::MAX {
                         try_live = false;
                     }
@@ -1741,7 +1770,6 @@ impl Held {
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
                 load_panicked: AtomicBool::new(false),
-                load_panic_warned: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
@@ -1810,7 +1838,7 @@ impl Held {
                 if rule.unbound(*cap) {
                     held.2 += 1;
                 } else {
-                    let total = used + rule.added_on(&member.since.load);
+                    let total = used + rule.added_for_usage(&member.since.load);
                     held.0 += if total.is_finite() { total } else { *cap };
                     held.1 += cap;
                 }

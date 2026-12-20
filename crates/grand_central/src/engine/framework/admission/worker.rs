@@ -461,7 +461,38 @@ impl Since {
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
         }
+        if self.unobservable {
+            self.judged_unobservable(part, left);
+        } else {
+            self.judged();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn judged_unobservable(&self, part: Part, left: i64) {
+        struct UndoOnUnwind<'a> {
+            since: &'a Since,
+            part: Part,
+            left: i64,
+            armed: bool,
+        }
+        impl Drop for UndoOnUnwind<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.since
+                        .unpicked_without_rejudge(self.part, self.left, true);
+                }
+            }
+        }
+        let mut rollback = UndoOnUnwind {
+            since: self,
+            part,
+            left,
+            armed: true,
+        };
         self.judged();
+        rollback.armed = false;
     }
 
     #[inline(always)]
@@ -813,19 +844,14 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// Contains a panic from [`Worker::load`]: latches `panicked`, releases the payload, and warns
-/// once per failure episode with the worker's masked address.
+/// Contains a panic from [`Worker::load`]: latches `panicked` (electing the single logger per
+/// failure episode), releases the payload, and warns once with the worker's masked address.
 #[cold]
 #[inline(never)]
-pub(super) fn unread(
-    worker: &dyn Worker,
-    panicked: &AtomicBool,
-    warned: &AtomicBool,
-    panic: Box<dyn Any + Send>,
-) {
-    panicked.store(true, SeqCst);
+pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
+    let first = !panicked.swap(true, SeqCst);
     release(panic);
-    if !warned.swap(true, Relaxed) {
+    if first {
         contained(|| {
             warn!(
                 worker = %worker.redacted_url(),

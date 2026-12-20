@@ -6259,10 +6259,21 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     });
                 });
                 assert!(place_wu(-100, Some(t_u2)).is_err());
-                assert_eq!(stood(engine_wu).1, 0);
+                assert_eq!(stood(engine_wu), (vec![vec![0.0]], 0));
                 assert!(!room_wu.open());
                 assert_eq!(kept_wu(), 0);
                 assert_wu_budgets(3.0 * whole, 0.0, "unrecorded charge rollback");
+                let p_after_wu = engine_wu
+                    .place(&request(
+                        -100,
+                        0,
+                        None,
+                        WorkerLists::Single(members_wu.lent()),
+                    ))
+                    .map(Placement::kept)
+                    .expect("next arrival places cleanly after rolled-back Since::picked");
+                drop(p_after_wu);
+                assert!(room_wu.open());
             }
 
             // 3c) `single_sized`: contained `Worker::load()` panic in `worker_verdicts` keeps
