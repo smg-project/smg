@@ -10,7 +10,6 @@ use super::*;
 
 static SIGNAL_LOCK: Mutex<()> = Mutex::new(());
 
-/// The cell `name` under `cells`, under a controller where `controller` holds.
 fn cell_at(cells: &Path, name: &str, controller: &str) -> Loaded {
     let dir = cells.join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -48,7 +47,6 @@ fn a_run_looks_for_the_controller_only_where_a_cell_it_runs_states_one() {
         "--controller-bin",
         absent,
     ];
-    // The cells a run names, and whether it looks for the absent controller.
     let cases: [(&[&str], bool); 3] = [
         (&["plans/alone"], false),
         (&["controller/led"], true),
@@ -1105,8 +1103,6 @@ fn list_prints_a_line_a_cell_and_coverage_its_tables_or_its_findings_then_the_to
     }
 }
 
-/// The crate's own cells are the one input whose check is clean: the gaps file must be exact
-/// for them, by the coverage test over the same folder.
 #[test]
 fn a_clean_coverage_check_prints_the_totals_alone_and_exits_0() {
     let cells = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");

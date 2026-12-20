@@ -1,26 +1,17 @@
-//! The controller lists an eligible pair once by lease ID on its first reported send. A decode
-//! completion that fails `sent_no_byte` removes it even if the prefill is still running.
-//! Successful preemption counts once at the pair's last event. The controller must refresh both
-//! workers' sums before offering the first ticket room in that call. One sum may still include
-//! a send that ended earlier on the other side.
-
 use super::{
     super::put_out::{counted_out, granting, pass, session_of, tries, turned},
     *,
 };
 use crate::{service::proto::completed::Class, store::Hand};
 
-/// Two pairs fill the prefill pool. The prefill limit reopens at 25% of its ceiling.
 fn full_at_two_pairs() -> Bed {
     full_at([1, 4])
 }
 
-/// Two pairs fill the decode pool instead.
 fn full_at_two_decodes() -> Bed {
     full_at([4, 1])
 }
 
-/// `sends` gives per-worker limits in prefill, decode order. `granting` sets the priorities.
 fn full_at(sends: [u32; 2]) -> Bed {
     pair_bed(full_document(sends))
 }
@@ -47,14 +38,12 @@ fn full_document(sends: [u32; 2]) -> AppliedSpec {
     granting(document, load_limits, true)
 }
 
-/// Priority -5 falls in the queue that can preempt under `granting` with `right` set.
 pub(super) fn arrival(n: u8) -> proto::DecideRequest {
     let mut frame = pair_frame(n, false);
     frame.facts.as_mut().expect("the frame's facts").priority = -5;
     frame
 }
 
-/// With `later`, the decode is chosen but has no lease yet.
 fn pair_of(bed: &Bed, n: u8, later: bool) -> (Lease, Option<Lease>) {
     let filed = filed_pair(bed, (n, later), 1).expect("the store files the leases");
     filed.expect("a pick")
@@ -74,7 +63,6 @@ fn two_sent(bed: &Bed, hand: &Hand, later: bool) -> [(Lease, Option<Lease>); 2] 
     })
 }
 
-/// Cancellation with zero time to first token represents giving up after dispatch.
 fn given_up(lease: &Lease, side: proto::Side, served: WorkerId) -> proto::Completed {
     proto::Completed {
         side: side.into(),
@@ -102,7 +90,6 @@ fn an_arrival_names_a_pair_once_by_the_send_heard_of_it() {
     assert_eq!(counted_out(store), None, "named, and not put out yet");
 }
 
-/// Between sends, cancelling the prefill leaves the issued decode on the list.
 #[test]
 fn a_pair_put_out_between_its_sends_is_counted_at_its_last_word() {
     let bed = full_at_two_pairs();
@@ -161,7 +148,6 @@ fn a_pair_whose_decode_sent_a_byte_is_put_out_by_nobody() {
     assert_eq!(session.take(), [ticket], "one prefill has room again");
 }
 
-/// With the decode still chosen, cancelling the prefill before its first byte ends the pair.
 #[test]
 fn a_pair_whose_decode_stands_chosen_ends_at_its_prefills_word() {
     let bed = full_at_two_pairs();
@@ -226,11 +212,8 @@ fn call_decode((store, objects): &Bed, lease: LeaseId, tokens: u32) -> DecodeIss
 
 #[derive(Clone, Copy, Debug)]
 enum Decodes {
-    /// A dispatch under an index its pick holds no target at.
     Nowhere,
-    /// A dispatch to the pick's first target.
     Sent,
-    /// A decode call that issues the side.
     Called,
     TakenBack,
     Late,

@@ -1,7 +1,5 @@
-//! WebAssembly (WASM) module support for Shepherd Model Gateway
-//!
-//! This crate provides WASM component execution capabilities using the WebAssembly Component Model.
-//! It supports middleware execution at various attach points (OnRequest, OnResponse) with async support.
+//! WebAssembly component support for Shepherd Model Gateway: runs middleware at attach points such
+//! as OnRequest and OnResponse.
 
 pub mod config;
 pub mod errors;
@@ -15,7 +13,6 @@ pub mod storage_hook;
 mod storage_spec;
 pub mod types;
 
-// Re-export commonly used types
 pub use config::WasmRuntimeConfig;
 pub use errors::{Result, WasmError, WasmManagerError, WasmModuleError, WasmRuntimeError};
 pub use module::{

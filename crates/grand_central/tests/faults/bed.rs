@@ -1,5 +1,3 @@
-//! A fault case owns its controllers, gateways and HTTP workers until it drops them.
-
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -53,8 +51,6 @@ pub mod churn;
 mod receipts;
 mod unit;
 
-/// The leader's address and the standby's: replicas of one lease listen on
-/// one replication port, each at an address of its own.
 const LEADER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
@@ -63,10 +59,8 @@ const GATEWAY_HOST: &str = "faults";
 const DECISION_PRECISION: Duration = Duration::from_micros(1);
 const ASKS_FOR_A_DATE: u32 = 3;
 
-/// A wait's step.
 pub const PACE: Duration = Duration::from_millis(10);
 
-/// The harness calls the gateway's data and control routes without credentials.
 const NOT_HANDED: [&str; 15] = [
     "http_proxy",
     "https_proxy",
@@ -85,9 +79,8 @@ const NOT_HANDED: [&str; 15] = [
     "JWT_JWKS_URI",
 ];
 
-/// A program's port is picked free and bound by the program a moment later.
-/// Another process can take it between the two: the program then fails its
-/// bind with these words, and starts again on another port, this many times.
+/// A program's port is picked free and bound later, so another process can take it; the program
+/// then fails its bind with this text and is started again on another port, up to this many times.
 const PORT_TAKEN: &str = "Address already in use";
 const START_TRIES: u32 = 3;
 
@@ -174,7 +167,6 @@ fn gateway_ports() -> io::Result<(SocketAddr, SocketAddr, [TcpListener; 2])> {
     Ok((http.local_addr()?, metrics.local_addr()?, [http, metrics]))
 }
 
-/// `start` once, and again where its program found its port taken.
 async fn on_free_ports<T, F>(mut start: impl FnMut() -> F) -> Result<T, String>
 where
     F: Future<Output = Result<T, String>>,
@@ -248,7 +240,6 @@ impl Receipt {
     }
 
     /// A server's two clock reads can only date a pick late: re-ask past entry, keep the earliest.
-    /// An error stands on any ask; a record evicted since leaves the date read.
     async fn earliest(
         &self,
         source: &str,
@@ -287,7 +278,6 @@ impl Receipt {
         Ok(())
     }
 
-    // Only a pre-exit write can carry a pick from the baseline, and no decision may contradict it.
     fn record_interval(
         self,
         write: WriteTimes,
@@ -443,8 +433,6 @@ impl Fleet {
         self.urls.iter().map(String::as_str).collect()
     }
 
-    /// The worker the fleet's `slot`th request reached, by its place in
-    /// `urls`, and when it arrived: waits until that many have arrived.
     #[cfg_attr(
         not(feature = "discovery"),
         expect(dead_code, reason = "only the discovery case reads arrivals")
@@ -477,7 +465,6 @@ impl Fleet {
         }
     }
 
-    /// Capture picks through drain before the shared decision history evicts them.
     pub async fn observe<T>(
         &self,
         kill_to_acquisition: Range<Instant>,
@@ -627,7 +614,6 @@ fn leader_picks(
     }
 }
 
-// Only local decisions enter the gateway's ring.
 pub async fn local_pick(gateway: SocketAddr, id: usize, worker: &str) -> PickTime {
     let (status, body) = http_get(gateway, &format!("/policy/explain/{id}")).await?;
     let record: Value =
@@ -686,8 +672,6 @@ impl Usage {
         }
     }
 
-    /// Count each guard from entry until release. Only a local send still active
-    /// on that worker can account for an excess, and only after the kill.
     pub fn peaks(&self, window: Range<Instant>, limit: usize) -> Result<(usize, usize), String> {
         let mut edges = Vec::with_capacity(self.intervals.len() * 2);
         for request in &self.intervals {
@@ -735,7 +719,6 @@ impl Usage {
     }
 }
 
-/// A local send's reason explains a selection already counted by the gateway.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decisions {
     by_controller: u64,
@@ -781,9 +764,6 @@ impl Decisions {
         Ok(decisions)
     }
 
-    /// Without a copied list, a pick can precede the gateway's new worker list.
-    /// The queue covers the client timeout, so retryable sends must stay flat.
-    /// Reasons count at send, after selection. Only the drained totals must agree.
     fn held(self, drained: Self, alone_during: u64, replication: Replication) -> bool {
         drained.sent_instead_of_retrying == self.sent_instead_of_retrying
             && drained.sent_instead_of_retrying + drained.nonretryable == drained.alone
@@ -799,8 +779,6 @@ impl Decisions {
     }
 }
 
-/// The first confirmed receipt marks recovery for one gateway. Both local and
-/// controller picks count by decision time, even when a receipt comes later.
 #[derive(Clone, Copy, Debug)]
 pub struct Recovery {
     first: Instant,
@@ -850,7 +828,6 @@ impl Recovery {
     }
 }
 
-/// One real gateway under a controller.
 pub struct Gateway {
     address: SocketAddr,
     metrics: SocketAddr,
@@ -858,11 +835,8 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// Starts the gateway under the controller whose gateway listener is at
-    /// `controller`, and returns once it is ready and lists every one of
-    /// `workers`: a process that answers on a taken port lists none of them.
-    /// Two starts at once may pick the same port and both take the gateway
-    /// that binds it, so gateways of one fleet start one at a time.
+    /// Two starts at once may pick the same port and both take the gateway that binds it, so
+    /// gateways of one fleet start one at a time.
     pub async fn start(
         controller: SocketAddr,
         workers: &[&str],
@@ -919,11 +893,9 @@ impl Gateway {
     }
 }
 
-/// Both replicas share the case's spec and a default file lease.
 pub struct Controllers {
     processes: ControllerProcesses,
     record: Record,
-    /// Index of the leader in the order the replicas started.
     leads: usize,
     election: ElectionSettings,
     lease_file: FileLease,
@@ -931,7 +903,6 @@ pub struct Controllers {
     _lease: tempfile::TempDir,
 }
 
-// Keep logs even if the replicas never agree on the first term.
 struct ControllerProcesses {
     replicas: Vec<Replica>,
     log_dir: PathBuf,
@@ -955,16 +926,12 @@ impl Drop for ControllerProcesses {
 pub enum Replication {
     Copying,
     Off,
-    /// The standby follows, but the leader refuses its replication calls.
     Refused,
 }
 
-/// Where a kill lands in the leader's renew cycle.
 #[derive(Clone, Copy, Debug)]
 pub enum KillAt {
-    /// As soon as the test can date a renewal in the lease file.
     AfterRenewal,
-    /// `AHEAD_OF_RENEWAL` before the next renewal is due.
     BeforeRenewal,
 }
 
@@ -1014,7 +981,6 @@ impl LeaseRead {
         Ok(sample)
     }
 
-    /// A shared take reaches at least the current second and exceeds the term it replaces.
     fn promoted(
         &self,
         file: &mut FileLease,
@@ -1060,7 +1026,6 @@ impl LeaseRead {
         })
     }
 
-    // From agreement through exit only the renewal stamp may advance.
     fn advance(&mut self, next: Self) -> Result<bool, String> {
         let old = self.record.renewed_at_micros;
         let new = next.record.renewed_at_micros;
@@ -1090,7 +1055,6 @@ impl LeaseRead {
         wall: impl Future<Output = SystemTime>,
         kill: impl Future<Output = Result<(), String>>,
     ) -> Result<Option<(RangeInclusive<Instant>, SystemTime, Duration)>, String> {
-        // Keep rejected reads so a retry must see a fresh renewal.
         let previous = self.started;
         let renewed = self.advance(read()?)?;
         let due = time::Instant::now() + delay;
@@ -1147,7 +1111,6 @@ fn check_exit(
     Ok(())
 }
 
-/// How many of the pairs' own numbers a leader's start tries.
 const NUMBERS: usize = 16;
 
 fn start_leader<T>(
@@ -1168,7 +1131,6 @@ fn start_leader<T>(
     Err(format!("no free replication port in {NUMBERS} attempts"))
 }
 
-/// The controllers' load polls: a load limit reads each worker's report.
 const LOAD_POLL_MS: &str = "100";
 
 pub fn load_poll() -> Duration {
@@ -1176,12 +1138,10 @@ pub fn load_poll() -> Duration {
 }
 
 impl Controllers {
-    /// Plaintext replication needs both replicas to accept stated identities.
     pub async fn start(spec: &Path, replication: Replication) -> Result<Self, String> {
         Self::start_with(spec, replication, &[]).await
     }
 
-    /// As `start`, with `extra` flags on both replicas.
     pub async fn start_with(
         spec: &Path,
         replication: Replication,
@@ -1251,13 +1211,10 @@ impl Controllers {
         self.election
     }
 
-    /// Where a gateway dials, as it would dial a service's address: the
-    /// standby names its leader, and after the leader's death it leads.
     pub fn standby_address(&self) -> SocketAddr {
         self.processes.replicas[1].gateway
     }
 
-    /// The process ids of the leader and of the standby.
     pub fn pids(&self) -> [u32; 2] {
         let replicas = &self.processes.replicas;
         [replicas[self.leads].pid(), replicas[1 - self.leads].pid()]
@@ -1288,9 +1245,6 @@ impl Controllers {
         Ok(leader_picks(ids, explain))
     }
 
-    /// Registers each of `urls` at the replica that leads as a worker of
-    /// the load's model, its checks off so it is ready at its registration,
-    /// and returns the ids.
     pub async fn register(&self, urls: &[&str]) -> Result<Vec<u64>, String> {
         let mut door = self.control().await?;
         let mut ids = Vec::with_capacity(urls.len());
@@ -1328,9 +1282,6 @@ impl Controllers {
         }
     }
 
-    /// Waits until the standby holds every one of `workers`: a watch it
-    /// serves, which it does once synced with its leader's log, opens with
-    /// a snapshot of them.
     pub async fn caught_up(&self, workers: &[u64]) -> Result<(), String> {
         let started = Instant::now();
         loop {
@@ -1342,8 +1293,6 @@ impl Controllers {
         }
     }
 
-    /// Bracket the signal and date the oldest the last renewal could be then.
-    /// A missed window can be retried only before sending SIGKILL; also counts skipped renewals by step.
     pub async fn kill_leader(
         &mut self,
         at: KillAt,
@@ -1394,7 +1343,6 @@ impl Controllers {
         ))
     }
 
-    /// The RPC proves the new term is live. Polling and delivery take time.
     pub async fn wait_for_leader(&mut self, killed: SystemTime) -> Result<Duration, String> {
         let term = self.latest.record.term;
         let answer = self
@@ -1412,8 +1360,6 @@ impl Controllers {
         self.latest.acquired_after(killed)
     }
 
-    /// The time and sync state must come from the same term's first leading line.
-    /// The standby never led before the kill, so one takeover leads in one term.
     pub async fn promotion_after(&self, killed: SystemTime) -> Result<(Duration, bool), String> {
         let replica = &self.processes.replicas[self.leads];
         let term = self.latest.record.term;
@@ -1436,7 +1382,6 @@ impl Controllers {
         Some(proven)
     }
 
-    /// A crashed controller leaves its lease in place, so ask again after drain.
     pub async fn check(&mut self) -> Result<(), String> {
         let answers = self
             .record
@@ -1513,7 +1458,6 @@ async fn snapshot_at(replica: &Replica, registered: &[u64]) -> Result<(), String
     ))
 }
 
-/// The first snapshot of a watch at `replica`.
 async fn first_snapshot(replica: &Replica) -> Result<proto::WorkerSnapshot, String> {
     let channel = Channel::from_shared(format!("http://{}", replica.gateway))
         .map_err(|error| error.to_string())?

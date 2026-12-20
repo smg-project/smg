@@ -6,9 +6,6 @@ use std::{
     },
 };
 
-/// The re-read gate: after a failure always, while pending only without
-/// an id, while Ready only until a re-read has confirmed the id, never
-/// while draining.
 #[test]
 fn the_engine_id_is_re_read_after_a_failure_while_pending_without_one_or_until_confirmed() {
     let worker = |kv_engine_id: Option<&str>| -> Arc<dyn Worker> {
@@ -46,9 +43,6 @@ fn the_engine_id_is_re_read_after_a_failure_while_pending_without_one_or_until_c
     }
 }
 
-/// A recovered worker whose engine accepts the connection but never
-/// answers the metadata read must not hold the probe slot: the read
-/// expires and the previous engine id stays (#2491).
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -59,7 +53,6 @@ async fn a_hanging_engine_id_read_expires_and_keeps_the_previous_id() {
         .await
         .expect("bind a loopback listener");
     let port = listener.local_addr().expect("listener address").port();
-    // Accept every connection and never answer on it.
     let hold = tokio::spawn(async move {
         let mut held = Vec::new();
         loop {
@@ -86,15 +79,11 @@ async fn a_hanging_engine_id_read_expires_and_keeps_the_previous_id() {
         "the re-read must be bounded by the timeout"
     );
     assert_eq!(worker.kv_engine_id().as_deref(), Some("eng-old"));
-    // Not confirmed: a later Ready probe re-reads instead of giving up.
     assert!(!worker.kv_engine_id_confirmed());
     assert!(engine_id_may_be_stale(WorkerStatus::Ready, worker.as_ref()));
     hold.abort();
 }
 
-/// The re-read makes a connection of its own through the worker's connector,
-/// one a read, and leaves the worker's slot alone. A read the engine does not
-/// answer and a worker without a connector are each an error that says which.
 #[tokio::test]
 async fn the_engine_id_read_connects_through_the_workers_connector() {
     let connector = Arc::new(CountingConnector::default());
@@ -123,8 +112,6 @@ async fn the_engine_id_read_connects_through_the_workers_connector() {
     );
 }
 
-/// A connector that refuses every connect with the address it was asked to
-/// dial, so a case reads that address in its caller's error.
 #[derive(Debug)]
 struct EchoingConnector;
 
@@ -147,10 +134,6 @@ impl EngineConnector for EchoingConnector {
     }
 }
 
-/// The read dials the gRPC base of the worker's address. A data-parallel
-/// rank row carries its rank after the base, and its read reaches the engine
-/// the row's own connection reaches. A worker registered under an HTTP
-/// scheme is dialed as gRPC.
 #[tokio::test]
 async fn the_engine_id_read_dials_the_base_address_of_a_rank_row() {
     let connector = || Arc::new(EchoingConnector) as Arc<dyn EngineConnector>;
@@ -177,8 +160,6 @@ async fn the_engine_id_read_dials_the_base_address_of_a_rank_row() {
     );
 }
 
-/// A connector that revokes the pool's plaintext policy during each connect,
-/// as a pool update that lands mid-dial does, and counts the connects.
 #[derive(Debug)]
 struct RevokingConnector {
     registry: Arc<PoolBackendTlsRegistry>,
@@ -207,9 +188,6 @@ impl EngineConnector for RevokingConnector {
     }
 }
 
-/// The engine id read carries the worker's key, so a pool that revokes
-/// plaintext during its dial gets no call on that connection, and a later
-/// read under the revoked policy dials nothing.
 #[tokio::test]
 async fn the_engine_id_read_asks_nothing_once_the_pool_revokes_plaintext() {
     let registry = Arc::new(PoolBackendTlsRegistry::new());
@@ -288,7 +266,6 @@ fn test_config() -> WorkerManagerConfig {
     }
 }
 
-/// `test_config()` removing the unhealthy workers of `scope`.
 fn config_removing(scope: UnhealthyRemovalScope) -> WorkerManagerConfig {
     WorkerManagerConfig {
         remove_unhealthy: scope,
@@ -296,8 +273,6 @@ fn config_removing(scope: UnhealthyRemovalScope) -> WorkerManagerConfig {
     }
 }
 
-/// A registry holding one worker whose probes have failed, and that worker's
-/// id: what a bootstrap reconcile finds after a restart.
 fn registry_with_a_failed_worker() -> (Arc<WorkerRegistry>, WorkerId) {
     let registry = Arc::new(WorkerRegistry::new());
     let failed_worker = make_worker("http://failed:1", 2, 3);
@@ -306,8 +281,6 @@ fn registry_with_a_failed_worker() -> (Arc<WorkerRegistry>, WorkerId) {
     (registry, failed_id)
 }
 
-/// The completion of a passing probe of `worker`, launched while the worker
-/// was not ready: the result that brings a worker into service.
 fn passing_probe(worker_id: WorkerId, worker: &Arc<dyn Worker>) -> ProbeCompletion {
     ProbeCompletion {
         worker_id,
@@ -318,10 +291,9 @@ fn passing_probe(worker_id: WorkerId, worker: &Arc<dyn Worker>) -> ProbeCompleti
     }
 }
 
-/// The probes promote a demoted worker through `apply_probe_completion`,
-/// not through `transition_status`: that path has to put the worker's
-/// open circuit breaker on trial too, or a restarted engine is Ready and
-/// still unroutable until the breaker's timeout.
+/// The probes promote a demoted worker through `apply_probe_completion`, not `transition_status`,
+/// so that path must put the open circuit breaker on trial too, or a restarted engine stays
+/// unroutable until the breaker's timeout.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn a_passing_probe_run_readmits_a_demoted_worker_with_its_breaker_on_trial() {
@@ -330,8 +302,6 @@ async fn a_passing_probe_run_readmits_a_demoted_worker_with_its_breaker_on_trial
     let worker_id = registry.register(worker.clone()).unwrap();
     worker.set_status(WorkerStatus::Ready);
 
-    // The engine died: its requests failed until the breaker opened, and
-    // the probes demoted it.
     for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         worker.record_circuit_breaker_outcome(false);
     }
@@ -339,8 +309,6 @@ async fn a_passing_probe_run_readmits_a_demoted_worker_with_its_breaker_on_trial
     worker.set_status(WorkerStatus::NotReady);
     assert!(!worker.is_available());
 
-    // The engine is back on the same address: the first passing probe
-    // (success threshold 1) promotes the worker.
     let completion = passing_probe(worker_id, &worker);
     let applied = apply_probe_completion(&registry, &*registry, completion, None, None).await;
     assert!(matches!(
@@ -350,7 +318,6 @@ async fn a_passing_probe_run_readmits_a_demoted_worker_with_its_breaker_on_trial
             new: WorkerStatus::Ready
         }
     ));
-    // The transition is the INFO line an outage is read from.
     assert!(logs_contain("Worker status transition"));
     assert!(logs_contain("new=Ready"));
     assert_eq!(worker.status(), WorkerStatus::Ready);
@@ -365,9 +332,6 @@ async fn a_passing_probe_run_readmits_a_demoted_worker_with_its_breaker_on_trial
     );
 }
 
-/// Labels follow the engine for a worker this node registered itself over
-/// a transport with metadata endpoints; a mesh import carries its owner's
-/// labels and a ZMQ engine reports its geometry at the handshake.
 fn discovered_worker(url: &str) -> Arc<dyn Worker> {
     discovered_worker_with(
         url,
@@ -406,8 +370,6 @@ fn labels_follow_the_engine_for_local_self_hosted_workers_only() {
     let local_id = registry.register(local.clone()).unwrap();
     assert!(labels_follow_the_engine(&registry, &local_id, &local));
 
-    // Registration discovered nothing (its read failed, or the engine
-    // offers no metadata): the labels follow once the engine answers.
     let undiscovered = make_worker("http://local:2", 1, 1);
     let undiscovered_id = registry.register(undiscovered.clone()).unwrap();
     assert!(labels_follow_the_engine(
@@ -416,7 +378,6 @@ fn labels_follow_the_engine_for_local_self_hosted_workers_only() {
         &undiscovered
     ));
 
-    // An external provider is never read for engine metadata.
     let external: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("https://provider.example")
             .runtime_type(RuntimeType::External)
@@ -429,8 +390,6 @@ fn labels_follow_the_engine_for_local_self_hosted_workers_only() {
         &external
     ));
 
-    // A ZMQ engine reports its geometry at the handshake: the worker's own
-    // link holds it, and the refresh step reads the link.
     let zmq: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("ipc:///tmp/engine.sock")
             .connection_mode(ConnectionMode::Zmq)
@@ -452,8 +411,6 @@ fn labels_follow_the_engine_for_local_self_hosted_workers_only() {
     assert!(!labels_follow_the_engine(&registry, &mesh_id, &mesh));
 }
 
-/// A transition into Ready submits a label refresh for the worker's URL,
-/// with no removal queue (the shape of `remove_unhealthy = false`).
 #[tokio::test]
 async fn a_transition_into_ready_submits_a_label_refresh() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -483,9 +440,6 @@ async fn a_transition_into_ready_submits_a_label_refresh() {
     );
 }
 
-/// Registration's read can fail while an engine is still loading, and the
-/// step registers the worker with no labels rather than failing; the first
-/// transition into service is then what fills them in.
 #[tokio::test]
 async fn a_worker_registered_without_labels_is_refreshed_when_it_comes_into_service() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -547,27 +501,19 @@ async fn the_health_manager_asks_as_health() {
     );
 }
 
-/// The job a [`RecordedQueue`] holds for an address.
 #[derive(Clone)]
 struct HeldJob {
     job_type: &'static str,
     asker: Option<WorkerJobAsker>,
 }
 
-/// A `WorkerJobs` in the job queue's place, for a case that reads what the
-/// manager asked of it: it holds one job an address, takes a label refresh
-/// as the job of a free address and keeps it behind the job of a held one,
-/// as the trait says of the queue.
 #[derive(Default)]
 struct RecordedQueue {
-    /// The job in flight for each address, by its type.
     held: parking_lot::Mutex<HashMap<String, HeldJob>>,
-    /// The refreshes that wait behind the job in flight.
     kept: parking_lot::Mutex<Vec<(String, WorkerJobAsker)>>,
 }
 
 impl RecordedQueue {
-    /// Hold `url` for a job of `job_type`, as a job in flight does.
     fn hold_url_for_tests(&self, url: &str, job_type: &'static str) {
         self.held.lock().insert(
             url.to_string(),
@@ -578,12 +524,10 @@ impl RecordedQueue {
         );
     }
 
-    /// Whether a refresh waits behind the job that holds `url`.
     fn kept_for(&self, url: &str) -> bool {
         self.kept.lock().iter().any(|(kept, _)| kept == url)
     }
 
-    /// The job that holds `url`.
     fn get_status(&self, url: &str) -> Option<HeldJob> {
         self.held.lock().get(url).cloned()
     }
@@ -634,10 +578,8 @@ impl WorkerJobs for RecordedQueue {
     }
 }
 
-/// A removal's address, worker id, revision and asker.
 type Removal = (String, String, u64, WorkerJobAsker);
 
-/// A `WorkerJobs` that keeps the removals it is asked for.
 #[derive(Default)]
 struct RecordedJobs(parking_lot::Mutex<Vec<Removal>>);
 
@@ -683,8 +625,6 @@ impl WorkerJobs for RecordedJobs {
     }
 }
 
-/// A worker that fails under a removal scope is handed over for removal
-/// once: at its address, named by its own id at the revision its probe saw.
 #[tokio::test]
 async fn a_worker_that_fails_under_a_removal_scope_is_handed_over_by_id_and_revision() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -705,8 +645,6 @@ async fn a_worker_that_fails_under_a_removal_scope_is_handed_over_by_id_and_revi
         }),
     };
 
-    // A failure threshold of one: the tenth failed probe of a pending worker
-    // fails it.
     for _ in 1..10 {
         let applied =
             apply_probe_completion(&registry, &*registry, failed_probe(), removal, None).await;
@@ -745,8 +683,6 @@ fn make_zmq_worker(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A worker with a health probe on the given wire, an hour between
-/// probes: the probes a test sees are the ones it brings forward.
 fn probed_worker(url: &str, connection_mode: ConnectionMode) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -764,8 +700,6 @@ fn probed_worker(url: &str, connection_mode: ConnectionMode) -> Arc<dyn Worker> 
     )
 }
 
-/// A probed worker promoted on `success_threshold` reads, probed every
-/// `check_interval_secs`, with a one-second probe timeout.
 fn probed_worker_with(
     url: &str,
     connection_mode: ConnectionMode,
@@ -804,8 +738,6 @@ fn probed_worker_with_timeout(
     )
 }
 
-/// A worker whose health checks are off: its contacts are all the
-/// gateway will hear from it.
 fn unprobed_worker(url: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -818,8 +750,6 @@ fn unprobed_worker(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A `/health` that answers 200 while `serving` is set and 503 otherwise,
-/// counting its hits; returns its base URL.
 async fn start_health_stub(serving: Arc<AtomicBool>, hits: Arc<AtomicUsize>) -> String {
     let app = axum::Router::new().route(
         "/health",
@@ -917,10 +847,6 @@ async fn maybe_start_runs_when_health_enabled() {
 
 #[tokio::test]
 async fn maybe_start_runs_when_zmq_transport_enabled_even_with_empty_registry() {
-    // Config workers register in the background after startup, so the
-    // registry is empty when maybe_start runs. With ZMQ configured the
-    // manager must still start — otherwise those late ZMQ workers would
-    // fire the connect signal at a manager that never took the receiver.
     let registry = Arc::new(WorkerRegistry::new());
     let mut manager = WorkerManager::maybe_start(
         registry,
@@ -938,11 +864,6 @@ async fn maybe_start_runs_when_zmq_transport_enabled_even_with_empty_registry() 
 
 #[tokio::test]
 async fn manager_loop_promotes_zmq_worker_on_connect_signal() {
-    // End-to-end promotion through the running loop: the signal travels the
-    // registry sender -> manager select! -> apply_connect_signal, flipping
-    // the pending ZMQ worker to Ready. The worker starts Pending and its
-    // health probe (against a socket with no backend) can only fail, so the
-    // connect signal is the sole path to Ready under test.
     let registry = Arc::new(WorkerRegistry::new());
     let zmq = make_zmq_worker("ipc:///tmp/connect.ipc");
     let revision = zmq.revision();
@@ -992,18 +913,10 @@ fn make_dp_worker(base: &str, rank: usize, size: usize) -> Arc<dyn Worker> {
     Arc::new(BasicWorkerBuilder::from_spec(spec).build())
 }
 
-/// The one decision behind every slot: a Failed worker that a removal
-/// will take has no slot whatever its health settings, one the removal
-/// skips keeps its probe, a worker whose checks are off or whose drain is
-/// the removal workflow's is never probed, everyone else is probed at its
-/// own interval or the default. Whether a removal takes a worker
-/// (`removable`) is the removal scope's word: off, a mesh import, or a
-/// static worker under the discovery default all come to `false`.
 #[test]
 fn the_probe_slot_follows_the_status_and_the_health_settings() {
     let config = config_removing(UnhealthyRemovalScope::AllLocal);
     let probe = |secs| ProbeSlot::Probe(Duration::from_secs(secs));
-    // (status, checks disabled, own interval, removable, slot)
     let cases = [
         (WorkerStatus::Pending, false, 0, true, probe(5)),
         (WorkerStatus::Pending, false, 7, true, probe(7)),
@@ -1025,11 +938,8 @@ fn the_probe_slot_follows_the_status_and_the_health_settings() {
     }
 }
 
-/// A mesh import that the local probes took to Failed is owner-managed:
-/// `--remove-unhealthy-workers` never removes it, so it must keep its
-/// probe slot (the reconcile and the due-probe pass alike), take no
-/// removal, and answer its connect signal with a probe now, or it stays
-/// Failed and unroutable on this node until its owner re-publishes it.
+/// A mesh import is owner-managed and never removed by `--remove-unhealthy-workers`, so a failed
+/// one must keep its probe slot and probe on a connect signal.
 #[tokio::test]
 async fn a_failed_mesh_import_under_removal_keeps_its_probe_slot() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1126,12 +1036,8 @@ fn apply_connect_signal_promotes_pending_worker() {
     );
 }
 
-/// A worker with a health probe is not promoted by its contact: a
-/// servicer answers its load poll and relays KV events through a warm-up
-/// whose health it holds at not-serving, and a worker promoted on that
-/// contact took requests before its engine served (forty seconds before,
-/// on the bed the defect was found on). The signal moves the probe to
-/// now and leaves the status to it, on every wire with a health probe.
+/// A servicer answers load polls and relays KV events while its health is held at not-serving, so a
+/// contact must not promote a probed worker; it only moves the probe to now.
 #[test]
 fn a_contact_from_a_demoted_probed_worker_moves_its_probe_to_now_and_promotes_nothing() {
     for (url, connection_mode, demoted) in [
@@ -1178,8 +1084,6 @@ fn a_contact_from_a_demoted_probed_worker_moves_its_probe_to_now_and_promotes_no
     }
 }
 
-/// A signal from a replaced worker moves nothing: not the replacement's
-/// status and not its probe.
 #[test]
 fn a_stale_contact_moves_no_probe_of_the_replacement() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1213,8 +1117,6 @@ fn a_stale_contact_moves_no_probe_of_the_replacement() {
     );
 }
 
-/// The signal promotes outright where it is all the gateway will hear: a
-/// worker whose health checks are off has nothing to read.
 #[test]
 fn a_contact_promotes_a_worker_without_health_checks_outright() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1243,7 +1145,6 @@ fn a_contact_promotes_a_worker_without_health_checks_outright() {
     );
 }
 
-/// Starts the manager over `registry` with an hour's default interval.
 fn manager_over(registry: &Arc<WorkerRegistry>) -> WorkerManager {
     WorkerManager::maybe_start(
         registry.clone(),
@@ -1258,7 +1159,6 @@ fn manager_over(registry: &Arc<WorkerRegistry>) -> WorkerManager {
     .expect("health checks on: the manager runs")
 }
 
-/// Polls every 10 ms until `done` holds or `deadline` passes.
 async fn wait_until(deadline: tokio::time::Instant, what: &str, done: impl Fn() -> bool) {
     while !done() {
         assert!(tokio::time::Instant::now() < deadline, "{what}");
@@ -1266,11 +1166,6 @@ async fn wait_until(deadline: tokio::time::Instant, what: &str, done: impl Fn() 
     }
 }
 
-/// Registers `worker` demoted under the running manager and waits for the
-/// registration's probe to read the health stub (`hits`), which is held:
-/// the worker is still demoted once that read has landed. Returns the
-/// instant read before the registration: the manager's schedule for the
-/// worker runs from the launch of that probe, not from its answer.
 async fn registered_and_held(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
@@ -1289,19 +1184,12 @@ async fn registered_and_held(
     registered
 }
 
-/// Through the running loop, against a `/health` that is held: the probe
-/// the contact brings forward reads the hold and the worker stays
-/// demoted; the contact's probe re-arms the deadline an interval out: no
-/// further probe without a signal. Once the health answers, the scheduled
-/// probe promotes it.
 #[tokio::test]
 async fn a_demoted_worker_stays_out_on_its_contacts_read_and_returns_on_the_scheduled_one() {
     let serving = Arc::new(AtomicBool::new(false));
     let hits = Arc::new(AtomicUsize::new(0));
     let url = start_health_stub(serving.clone(), hits.clone()).await;
     let registry = Arc::new(WorkerRegistry::new());
-    // Two seconds between probes: the first probe this test sees is the
-    // one the signal brings forward, the second the scheduled one.
     let worker = probed_worker_with(&url, ConnectionMode::Http, 1, 2);
     worker.set_status(WorkerStatus::NotReady);
     let revision = worker.revision();
@@ -1354,14 +1242,6 @@ async fn a_demoted_worker_stays_out_on_its_contacts_read_and_returns_on_the_sche
     manager.shutdown().await;
 }
 
-/// A demoted worker whose health answers again returns on consecutive
-/// reads, not consecutive intervals. Through the running loop, a
-/// threshold of two reads, three seconds between probes and a one-second
-/// probe timeout: the stub is held until the registration's probe has
-/// read it, so the next probe is an interval away; it passes, and the
-/// read that promotes the worker follows a probe's timeout later (three
-/// reads, one interval and a second) instead of an interval later (three
-/// reads, two intervals).
 #[tokio::test]
 async fn a_demoted_worker_returns_on_consecutive_reads_not_consecutive_intervals() {
     let serving = Arc::new(AtomicBool::new(false));
@@ -1370,17 +1250,10 @@ async fn a_demoted_worker_returns_on_consecutive_reads_not_consecutive_intervals
     let registry = Arc::new(WorkerRegistry::new());
     let mut manager = manager_over(&registry);
 
-    // Registered under the running manager: probed at once, and held.
     let worker = probed_worker_with(&url, ConnectionMode::Http, 2, 3);
     let registered = registered_and_held(&registry, &worker, &hits).await;
 
-    // The engine is back; the next probe is an interval after the
-    // registration's, however long the held read took.
     serving.store(true, Ordering::SeqCst);
-    // The return is due 4 s after the registration. The deadline leaves
-    // 1.5 s for the launch lag and the two later round trips, which took
-    // under 0.1 s of it under load, and still ends before the 6 s of two
-    // whole intervals, the return this test rules out.
     wait_until(
         registered + Duration::from_millis(5500),
         "the worker did not return within one interval and a probe timeout",
@@ -1402,12 +1275,6 @@ async fn a_demoted_worker_returns_on_consecutive_reads_not_consecutive_intervals
     manager.shutdown().await;
 }
 
-/// The read a pass brings forward never lands after the one the schedule
-/// already holds. With two seconds between probes and a five-second probe
-/// timeout, a demoted worker's promoting read follows the interval, not
-/// the timeout: three reads over two intervals (the held read, the
-/// scheduled pass, the pass an interval later), not two intervals and a
-/// timeout.
 #[tokio::test]
 async fn a_brought_forward_read_never_lands_after_the_scheduled_one() {
     let serving = Arc::new(AtomicBool::new(false));
@@ -1440,9 +1307,6 @@ async fn a_brought_forward_read_never_lands_after_the_scheduled_one() {
     manager.shutdown().await;
 }
 
-/// A worker whose probe interval is past what the clock can hold does not
-/// stop the loop: its registration probe reads, and a worker registered
-/// after it is probed on its own interval.
 #[tokio::test]
 async fn an_interval_past_the_clock_leaves_the_other_workers_probed() {
     let serving = Arc::new(AtomicBool::new(true));
@@ -1482,10 +1346,6 @@ async fn an_interval_past_the_clock_leaves_the_other_workers_probed() {
     manager.shutdown().await;
 }
 
-/// A demoted worker whose probe timeout is past what the clock can hold does
-/// not stop the loop either: its pass short of the success threshold brings
-/// its next read forward by that timeout, and a worker registered after it
-/// is probed on its own interval.
 #[tokio::test]
 async fn a_timeout_past_the_clock_leaves_the_other_workers_probed() {
     let serving = Arc::new(AtomicBool::new(true));
@@ -1520,10 +1380,6 @@ async fn a_timeout_past_the_clock_leaves_the_other_workers_probed() {
     manager.shutdown().await;
 }
 
-/// A worker its host built no client for does not stop the loop: its probe
-/// fails with the cause, which demotes it at its threshold as any failed
-/// probe does, and a worker registered after it is probed on its own
-/// interval.
 #[tokio::test]
 async fn a_worker_with_no_client_leaves_the_other_workers_probed() {
     let serving = Arc::new(AtomicBool::new(true));
@@ -1568,8 +1424,6 @@ async fn a_worker_with_no_client_leaves_the_other_workers_probed() {
     manager.shutdown().await;
 }
 
-/// A deadline whose sum the clock cannot hold is put thirty years out: the
-/// worker keeps its slot, and the slot is never due.
 #[test]
 fn a_deadline_past_the_clock_is_put_at_the_schedules_bound() {
     let registry = WorkerRegistry::new();
@@ -1600,9 +1454,6 @@ fn a_deadline_past_the_clock_is_put_at_the_schedules_bound() {
 
 #[test]
 fn apply_connect_signal_reschedules_a_promoted_worker() {
-    // A worker that hit the Pending cap is dropped from the schedule. A
-    // late handshake promotes it to Ready, so it must re-enter the probe
-    // schedule — otherwise it would serve traffic unmonitored forever.
     let registry = Arc::new(WorkerRegistry::new());
     let worker = make_zmq_worker("ipc:///tmp/w.ipc");
     worker.set_status(WorkerStatus::Failed);
@@ -1628,9 +1479,6 @@ fn apply_connect_signal_reschedules_a_promoted_worker() {
     );
 }
 
-/// A replacement inherits the status of the worker it replaces, so the
-/// replacement of a draining worker is off the schedule. A transition out of
-/// `Draining` is the only notice the loop gets that the worker serves again.
 #[test]
 fn a_worker_activated_over_a_draining_registration_is_probed_at_once() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1665,9 +1513,6 @@ fn a_worker_activated_over_a_draining_registration_is_probed_at_once() {
     assert!(due.is_some_and(|due| due <= tokio::time::Instant::now()));
 }
 
-/// The signal's promotion is reported for what follows a transition into
-/// service (the label refresh): the worker it moved, and nothing when the
-/// signal moved nothing (already Ready, or an unknown URL).
 #[test]
 fn apply_connect_signal_reports_the_promoted_worker() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1718,8 +1563,6 @@ fn apply_connect_signal_reports_the_promoted_worker() {
     );
 }
 
-/// A promotion by contact is a transition into service like one by probe:
-/// the label refresh is submitted for a locally registered worker.
 #[tokio::test]
 async fn a_connect_signal_promotion_submits_a_label_refresh() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1756,12 +1599,8 @@ async fn a_connect_signal_promotion_submits_a_label_refresh() {
     );
 }
 
-/// A handshake can complete while the worker's registration job is still
-/// running its last steps (the worker is in the registry from the register
-/// step on). The refresh that signal asks for is kept behind that job and
-/// run when it ends, never dropped: on the ZMQ wire it is what gives the
-/// worker its window, and a worker that stays in service has no next
-/// transition to retry on. The registration's status stays its own.
+/// A connect signal during the registration job keeps its label refresh behind that job and runs it
+/// afterwards; on ZMQ it gives the worker its window and no later transition retries it.
 #[tokio::test]
 async fn a_connect_signal_during_the_registration_job_keeps_the_refresh() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1814,8 +1653,6 @@ fn apply_connect_signal_ignores_stale_revision() {
     let stale_revision = worker.revision();
     let worker_id = registry.register(worker).unwrap();
 
-    // A same-URL replace bumps the revision; a handshake that started
-    // against the old worker must not promote its replacement.
     let replacement = make_zmq_worker("ipc:///tmp/w.ipc");
     assert!(registry.replace(&worker_id, replacement));
     let current = registry.get(&worker_id).unwrap();
@@ -1842,8 +1679,6 @@ fn apply_connect_signal_ignores_stale_revision() {
 
 #[test]
 fn apply_connect_signal_ignores_unknown_url() {
-    // A signal for a worker that was removed before its handshake landed
-    // must be a silent no-op, not a panic.
     let registry = Arc::new(WorkerRegistry::new());
     apply_connect_signal(
         &registry,
@@ -1859,7 +1694,6 @@ fn apply_connect_signal_ignores_unknown_url() {
 
 const STUB_METRICS: &str = "# HELP test_metric stub\n# TYPE test_metric gauge\ntest_metric 1\n";
 
-/// Tiny HTTP stub counting GET /metrics hits; returns its base URL.
 async fn start_metrics_stub(hits: Arc<AtomicUsize>) -> String {
     let app = axum::Router::new().route(
         "/metrics",
@@ -1874,9 +1708,6 @@ async fn start_metrics_stub(hits: Arc<AtomicUsize>) -> String {
     serve_stub(app).await
 }
 
-/// The same stub behind basic authentication: a request whose
-/// `Authorization` header is not the given user and password is answered
-/// 401. Every request counts, answered or refused.
 async fn start_metrics_stub_with_basic_auth(
     hits: Arc<AtomicUsize>,
     user: &str,
@@ -1907,8 +1738,6 @@ async fn start_metrics_stub_with_basic_auth(
     serve_stub(app).await
 }
 
-/// A stub whose engine is broken: every GET /metrics is counted and
-/// answered 500.
 async fn start_failing_stub(hits: Arc<AtomicUsize>) -> String {
     let app = axum::Router::new().route(
         "/metrics",
@@ -1923,7 +1752,6 @@ async fn start_failing_stub(hits: Arc<AtomicUsize>) -> String {
     serve_stub(app).await
 }
 
-/// Serves a stub router on a free local port; returns its base URL.
 async fn serve_stub(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1941,7 +1769,6 @@ async fn serve_stub(app: axum::Router) -> String {
 
 #[tokio::test]
 async fn engine_metrics_scrapes_dp_workers_via_base_url_once() {
-    // The two ranks share one metrics endpoint without the internal @rank suffix (#1993).
     let (sent, mut requests) = mpsc::unbounded_channel();
     let metrics = move |uri: http::Uri| {
         let _ = sent.send(uri);
@@ -1990,11 +1817,6 @@ fn grpc_worker(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A mixed fleet: the HTTP worker's `/metrics` is scraped and aggregated
-/// under its `worker_addr`, the gRPC worker gets no HTTP request (its base
-/// URL is a gRPC listener) and is named in a comment line of the answer.
-/// Neither worker's credentials reach the answer: the label and the comment
-/// line carry the redacted address.
 #[tokio::test]
 async fn engine_metrics_scrapes_the_http_workers_and_names_the_others() {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -2030,10 +1852,6 @@ async fn engine_metrics_scrapes_the_http_workers_and_names_the_others() {
     assert!(!text.contains("secret"), "{text}");
 }
 
-/// Two registrations of one address under other credentials are one scrape
-/// target: the first in URL order answers, the second gets no request, and
-/// a comment line names the registration that answered, so the aggregate
-/// carries one `worker_addr` per address and no credential.
 #[tokio::test]
 async fn engine_metrics_scrapes_an_address_once_whatever_its_credentials() {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -2075,12 +1893,6 @@ async fn engine_metrics_scrapes_an_address_once_whatever_its_credentials() {
     }
 }
 
-/// One address under two credentials, the first stale: the registrations
-/// are tried in URL order, so the stale one is scraped first and answers
-/// 401, the valid one is tried next and answers. The address's series are
-/// present once, the failed scrape is a warn line and the comment line names
-/// the registration that answered. Registration order plays no part: the
-/// valid registration is registered first and still tried second.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn engine_metrics_tries_the_next_registration_when_stale_credentials_get_a_401() {
@@ -2128,15 +1940,9 @@ async fn engine_metrics_tries_the_next_registration_when_stale_credentials_get_a
     }
 }
 
-/// A credentialed registration whose engine is down: the scrape fails, the
-/// warn line names the masked address and the failure, and the credentials
-/// reach neither the line nor the answer. The HTTP client moves a URL's
-/// credentials into a header as it builds the request, and the line logs
-/// the error without its URL: neither path can carry them.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn engine_metrics_logs_a_failed_scrape_without_its_credentials() {
-    // The down engine's port: held and refused for the whole case.
     let down = RefusedAddress::reserve();
     let closed = down.port();
     let registry = WorkerRegistry::new();
@@ -2167,16 +1973,9 @@ async fn engine_metrics_logs_a_failed_scrape_without_its_credentials() {
     });
 }
 
-/// Two registrations of one address at a host that refuses the connection
-/// (the engine down behind a port nothing listens on): a transport error
-/// says nothing of the credentials, so the first registration's failure
-/// closes the address in its round, one request and one warn line, and the
-/// comment line says so. The healthy worker beside it is answered as usual.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn engine_metrics_closes_an_address_on_a_transport_error() {
-    // The down engine's port: held and refused for the whole case, so no
-    // later bind, the healthy stub's included, can draw it.
     let down = RefusedAddress::reserve();
     let closed = down.port();
     let healthy_hits = Arc::new(AtomicUsize::new(0));
@@ -2228,10 +2027,6 @@ async fn engine_metrics_closes_an_address_on_a_transport_error() {
     });
 }
 
-/// Two registrations of one address whose engine answers 500: the group
-/// shares the host, so the first failure that is not a credential refusal
-/// closes the address in its round (one request, one warn line) and the
-/// comment line says so; the healthy worker beside it is answered as usual.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn engine_metrics_closes_an_address_on_a_failure_other_than_a_credential_refusal() {
@@ -2282,8 +2077,6 @@ async fn engine_metrics_closes_an_address_on_a_failure_other_than_a_credential_r
     }
 }
 
-/// A fleet with no HTTP worker is not a failed scrape: the route answers
-/// the comment lines alone, a 200 with no series.
 #[tokio::test]
 async fn engine_metrics_answers_a_fleet_without_http_workers_as_an_empty_aggregate() {
     let registry = WorkerRegistry::new();
@@ -2318,10 +2111,6 @@ fn cfg(success_threshold: u32, failure_threshold: u32) -> HealthCheckConfig {
     }
 }
 
-/// A failed worker's removal follows the scope: every local worker under
-/// `AllLocal`, only one a discovery provider registered (its provider
-/// label) under `DiscoveryOwned`, none under `Disabled`. A mesh import
-/// never goes: it is owner-managed.
 #[test]
 fn a_failed_workers_removal_follows_the_scope() {
     use UnhealthyRemovalScope::{AllLocal, Disabled, DiscoveryOwned};
@@ -2347,7 +2136,6 @@ fn a_failed_workers_removal_follows_the_scope() {
     });
     let mesh_id = registry.get_id_by_url("http://remote:1").unwrap();
 
-    // (scope, static or API-added, discovered, mesh-imported)
     for (scope, static_goes, discovered_goes) in [
         (Disabled, false, false),
         (DiscoveryOwned, false, true),
@@ -2384,7 +2172,6 @@ fn test_state_machine_ready_to_notready_after_failure_threshold() {
     let worker = make_worker("http://w:1", 2, 3);
     worker.set_status(WorkerStatus::Ready);
 
-    // 1 fail, 2 fail: still Ready
     assert_eq!(
         compute_next_status(
             &worker,
@@ -2405,7 +2192,6 @@ fn test_state_machine_ready_to_notready_after_failure_threshold() {
     );
     assert_eq!(worker.status(), WorkerStatus::Ready);
 
-    // 3rd fail: Ready → NotReady
     assert_eq!(
         compute_next_status(
             &worker,
@@ -2422,7 +2208,6 @@ fn test_state_machine_notready_to_failed_after_liveness_threshold() {
     let worker = make_worker("http://w:1", 2, 3);
     worker.set_status(WorkerStatus::NotReady);
 
-    // liveness_threshold = 3 × failure_threshold = 9
     for i in 1..9 {
         assert_eq!(
             compute_next_status(
@@ -2436,7 +2221,6 @@ fn test_state_machine_notready_to_failed_after_liveness_threshold() {
         );
     }
 
-    // 9th consecutive failure → Failed
     assert_eq!(
         compute_next_status(
             &worker,
@@ -2451,10 +2235,7 @@ fn test_state_machine_notready_to_failed_after_liveness_threshold() {
 #[test]
 fn test_state_machine_pending_to_failed_after_max_pending_probes() {
     let worker = make_worker("http://w:1", 2, 3);
-    // max_pending_probes = 10 × failure_threshold = 30
 
-    // Simulate 30 failed probes — increment counter manually since the
-    // loop usually does this before calling compute_next_status.
     for _ in 0..29 {
         worker
             .runtime_state()
@@ -2474,7 +2255,6 @@ fn test_state_machine_pending_to_failed_after_max_pending_probes() {
         .runtime_state()
         .unwrap()
         .total_pending_probes_increment();
-    // 30th: Pending → Failed
     assert_eq!(
         compute_next_status(
             &worker,
@@ -2502,14 +2282,10 @@ fn test_state_machine_pending_promotes_on_success_after_prior_failures() {
     assert_eq!(worker.runtime_state().unwrap().total_pending_probes(), 0);
 }
 
-/// A worker that keeps no state has no probe counted on it, so the Pending
-/// cap reads no pending probe for it: the verdict leaves it Pending on a
-/// passing probe and on a failing one, however many it was sent.
 #[test]
 fn the_pending_cap_reads_no_pending_probe_for_a_worker_with_no_state() {
     let worker = make_worker("http://w:1", 2, 3);
     assert_eq!(worker.status(), WorkerStatus::Pending);
-    // The worker's own state is past the cap; the verdict is handed none.
     for _ in 0..30 {
         worker
             .runtime_state()
@@ -2531,7 +2307,6 @@ fn test_state_machine_failed_recovers_after_success_threshold() {
     let worker = make_worker("http://w:1", 2, 3);
     worker.set_status(WorkerStatus::Failed);
 
-    // Failures keep it Failed.
     assert_eq!(
         compute_next_status(
             &worker,
@@ -2543,8 +2318,7 @@ fn test_state_machine_failed_recovers_after_success_threshold() {
     );
     assert_eq!(worker.status(), WorkerStatus::Failed);
 
-    // The engine came back on the same address: success_threshold
-    // consecutive successes promote it exactly like NotReady, because a
+    // Failed workers recover on success_threshold consecutive successes like NotReady, because a
     // static fleet has no other way to rejoin.
     assert_eq!(
         compute_next_status(&worker, worker.runtime_state().as_deref(), true, &cfg(2, 3)),
@@ -2576,7 +2350,6 @@ fn test_state_machine_success_resets_failure_counter() {
     let worker = make_worker("http://w:1", 2, 3);
     worker.set_status(WorkerStatus::Ready);
 
-    // 2 failures (not yet at threshold)
     assert_eq!(
         compute_next_status(
             &worker,
@@ -2596,13 +2369,11 @@ fn test_state_machine_success_resets_failure_counter() {
         None
     );
 
-    // Single success resets the counter
     assert_eq!(
         compute_next_status(&worker, worker.runtime_state().as_deref(), true, &cfg(2, 3)),
         None
     );
 
-    // Now 2 failures again — still no transition because counter was reset
     assert_eq!(
         compute_next_status(
             &worker,
@@ -2623,7 +2394,6 @@ fn test_state_machine_success_resets_failure_counter() {
     );
     assert_eq!(worker.status(), WorkerStatus::Ready);
 
-    // 3rd failure now triggers transition
     assert_eq!(
         compute_next_status(
             &worker,
@@ -2637,11 +2407,8 @@ fn test_state_machine_success_resets_failure_counter() {
 
 #[tokio::test]
 async fn test_removal_candidate_strips_dp_rank_suffix() {
-    // Regression test: a DP-aware worker is registered under
-    // "{base}@{rank}", but the removal workflow prefix-matches
-    // "{url}@" in dp_aware mode. Submitting the registered (suffixed)
-    // URL made the prefix "{base}@{rank}@", which matched nothing, so
-    // unhealthy DP workers were never removed.
+    // A DP-aware worker is registered as "{base}@{rank}" but the removal workflow prefix-matches
+    // "{url}@", so the removal candidate must be the base URL.
     let registry = Arc::new(WorkerRegistry::new());
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://10.130.99.80:30000")
@@ -2672,9 +2439,7 @@ async fn test_removal_candidate_strips_dp_rank_suffix() {
     assert_eq!(removals[0].url, "http://10.130.99.80:30000");
 }
 
-/// With more workers due than probe slots are free, the slots go to the
-/// workers that have been due longest, so a worker a full round left out
-/// goes ahead of every worker that round probed. Taken in map order, the
+/// With more workers due than probe slots, slots go to the workers due longest; in map order the
 /// same workers filled every round and the rest were never probed.
 #[tokio::test]
 async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
@@ -2704,9 +2469,6 @@ async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
     assert!(removals.is_empty());
     assert_eq!(in_flight.len(), MAX_CONCURRENT_HEALTH_PROBES);
 
-    // Every probe of the first round has ended and every worker is due
-    // again: the workers of that round since their interval passed, the
-    // workers it left out since the start.
     let probed_first = std::mem::take(&mut in_flight);
     let second_round = first_round + Duration::from_secs(60);
     let removals = queue_due_probes(
@@ -2727,10 +2489,6 @@ async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
     assert_eq!(never_probed, 0, "workers that no round has probed");
 }
 
-/// Under the discovery default, a failed static or API-added worker is
-/// not removed: nothing would register it again, so it keeps its probe
-/// and rejoins when its engine answers. A failed discovered worker beside
-/// it is removed, and its provider registers it again.
 #[tokio::test]
 async fn the_discovery_default_removes_only_the_discovered_failed_worker() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -2790,8 +2548,6 @@ fn test_reconcile_from_registry_skips_failed_workers_on_bootstrap() {
 
 #[test]
 fn test_reconcile_from_registry_keeps_failed_workers_probed_without_removal() {
-    // Without --remove-unhealthy-workers a Failed worker is kept on the
-    // schedule: the probe is how a restart on the same address rejoins.
     let (registry, failed_id) = registry_with_a_failed_worker();
     let mut next_check = DeadlineSchedule::new();
     reconcile_from_registry(&registry, &mut next_check, &test_config());
@@ -2803,12 +2559,6 @@ fn test_reconcile_from_registry_keeps_failed_workers_probed_without_removal() {
 
 #[test]
 fn test_reconcile_from_registry_captures_pending_and_ready_workers() {
-    // Positive complement to the "skips failed" test: the startup
-    // reconcile must pick up Pending (not-yet-probed) and Ready
-    // workers that existed at registry snapshot time. This is what
-    // makes WorkerManager::start() deterministic — the schedule is
-    // captured on the caller's thread, not whenever the spawned task
-    // happens to run.
     let registry = Arc::new(WorkerRegistry::new());
 
     let pending_worker = make_worker("http://pending:1", 2, 3);
@@ -2836,9 +2586,6 @@ fn test_reconcile_from_registry_captures_pending_and_ready_workers() {
     );
 }
 
-/// The bootstrap schedules a worker without a verdict as a registration
-/// would: due now, not an interval out. A worker that carries a verdict
-/// keeps its interval.
 #[test]
 fn the_bootstrap_schedules_a_pending_worker_now_and_a_ready_one_an_interval_out() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -2864,11 +2611,6 @@ fn the_bootstrap_schedules_a_pending_worker_now_and_a_ready_one_an_interval_out(
     );
 }
 
-/// Through the running loop: a worker registered before the manager started
-/// (a start-up worker whose registration won the race with the manager's
-/// start) is probed on the loop's first tick, as one registered under the
-/// running loop is. With an hour between probes, the only probe this test
-/// can see is that first one.
 #[tokio::test]
 async fn a_worker_registered_before_the_manager_starts_is_probed_at_once_not_an_interval_later() {
     let serving = Arc::new(AtomicBool::new(true));
@@ -2898,8 +2640,6 @@ async fn a_worker_registered_before_the_manager_starts_is_probed_at_once_not_an_
     manager.shutdown().await;
 }
 
-/// A worker the bootstrap finds with a verdict is not read at the start: its
-/// interval stands; only the workers without one are brought forward.
 #[tokio::test]
 async fn a_ready_worker_registered_before_the_manager_starts_keeps_its_interval() {
     let serving = Arc::new(AtomicBool::new(true));
@@ -2921,8 +2661,6 @@ async fn a_ready_worker_registered_before_the_manager_starts_keeps_its_interval(
     manager.shutdown().await;
 }
 
-/// A probed worker registered at `status`. A `check_interval_secs` of 0
-/// leaves its interval to the manager's default.
 fn registered_at(
     registry: &WorkerRegistry,
     url: &str,
@@ -2942,10 +2680,6 @@ fn registered_at(
     registry.register(worker).unwrap()
 }
 
-/// A worker that carries a verdict, probed every minute over a scripted
-/// connection that answers `healthy` and opens no socket: under a paused
-/// clock its probe ends at the instant the schedule launches it. One failed
-/// probe demotes it.
 fn ready_scripted_worker(url: &str, healthy: bool) -> Arc<dyn Worker> {
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
@@ -2965,11 +2699,6 @@ fn ready_scripted_worker(url: &str, healthy: bool) -> Arc<dyn Worker> {
     worker
 }
 
-/// The seed of the standing starts, to the instant: what `start` and
-/// `start_with_sink` wrote before a start that takes a host's first due
-/// times stood beside them, and what the rebuild behind a lagged
-/// subscription writes. A host that states no time of any worker seeds the
-/// same schedule.
 #[tokio::test(start_paused = true)]
 async fn the_standing_seed_arms_every_worker_at_the_instant_it_did() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3012,10 +2741,6 @@ async fn the_standing_seed_arms_every_worker_at_the_instant_it_did() {
     assert_eq!(removing, standing, "the standing seed under removal moved");
 }
 
-/// Through the running loop, both standing starts: a worker that carries a
-/// verdict is first probed one interval behind the start, to the second.
-/// Under `start` the registry judges, so a failing engine's first probe
-/// shows as the worker's demotion. Under `start_with_sink` the sink is told.
 #[tokio::test(start_paused = true)]
 async fn the_standing_starts_first_probe_a_worker_with_a_verdict_one_interval_out() {
     let judged = Arc::new(WorkerRegistry::new());
@@ -3058,11 +2783,6 @@ async fn the_standing_starts_first_probe_a_worker_with_a_verdict_one_interval_ou
     over_a_sink.shutdown().await;
 }
 
-/// The seed of the start that takes a host's first due times. A worker that
-/// carries a verdict is armed at the host's wait from now: at once where the
-/// wait is nothing, at its own interval where the wait is longer or the host
-/// states none. The host is asked of no other worker: one with no verdict is
-/// due at once, and one that is not probed holds no time.
 #[tokio::test(start_paused = true)]
 async fn a_hosts_first_due_time_arms_a_worker_that_carries_a_verdict() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3110,11 +2830,6 @@ async fn a_hosts_first_due_time_arms_a_worker_that_carries_a_verdict() {
     );
 }
 
-/// Through the running loop under the start that takes first due times: a
-/// worker its host says is due is probed at once, one its host gives a wait
-/// at that wait, and one its host states no time of an interval out. From
-/// its first probe on each is armed from the launch, as under every start:
-/// the second probe comes one interval behind the first.
 #[tokio::test(start_paused = true)]
 async fn the_loop_first_probes_each_worker_at_its_hosts_time_and_then_at_its_interval() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3169,15 +2884,6 @@ async fn the_loop_first_probes_each_worker_at_its_hosts_time_and_then_at_its_int
 
 #[tokio::test]
 async fn test_worker_manager_start_is_deterministic_with_preexisting_workers() {
-    // End-to-end contract for fix #2: a worker that exists in the
-    // registry before WorkerManager::start() returns must be on the
-    // schedule the moment the spawned task begins running — no race
-    // with task scheduling. We can't observe `next_check` directly,
-    // so we run the full start/shutdown lifecycle with a very long
-    // probe interval (so no probe actually fires) and verify the
-    // happy path doesn't panic. Together with the reconcile unit
-    // test above, this covers both the "reconcile captures workers"
-    // and "start() calls reconcile synchronously" invariants.
     let registry = Arc::new(WorkerRegistry::new());
     let worker = make_worker("http://pre-existing:1", 2, 3);
     worker.set_status(WorkerStatus::Ready);
@@ -3194,11 +2900,6 @@ async fn test_worker_manager_start_is_deterministic_with_preexisting_workers() {
     manager.shutdown().await;
 }
 
-/// A worker that never passes a probe leaves `Pending` through its probes'
-/// own count: every completion of a probe launched while it was pending
-/// adds one, and the cap (ten times the failure threshold) fails it.
-/// Nothing else adds to that count, so a completion that did not would
-/// leave such a worker pending for good.
 #[tokio::test]
 async fn a_pending_worker_that_never_passes_fails_at_the_cap_through_its_probes_own_count() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3216,7 +2917,6 @@ async fn a_pending_worker_that_never_passes_fails_at_the_cap_through_its_probes_
         }),
     };
 
-    // A failure threshold of one: the cap is ten probes.
     for probe in 1..10 {
         let applied =
             apply_probe_completion(&registry, &*registry, failed_probe(), None, None).await;
@@ -3374,8 +3074,6 @@ impl Worker for ReplacedDuringProbeQueue {
     }
 }
 
-/// A same-URL replacement landing while a probe is being queued must not inherit
-/// the replaced worker's passing probe as its own revision.
 #[tokio::test]
 async fn a_replacement_during_probe_queue_is_not_admitted_by_the_replaced_workers_probe() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3434,10 +3132,6 @@ async fn a_replacement_during_probe_queue_is_not_admitted_by_the_replaced_worker
     );
 }
 
-/// A Failed mesh import claimed as local after `snapshot_for_probe` must not
-/// queue a stale removal carrying the pre-claim revision; processing the
-/// resulting `Replaced` event and stale probe completion queues exactly one
-/// removal at the claimed revision.
 #[tokio::test]
 async fn a_failed_mesh_import_claimed_during_probe_queue_is_not_queued_for_stale_removal() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3570,8 +3264,6 @@ async fn a_failed_mesh_import_claimed_during_probe_queue_is_not_queued_for_stale
     assert_eq!(*jobs.0.lock(), [expected]);
 }
 
-/// Claiming local ownership of a Failed mesh import under `AllLocal` removes it
-/// at the claimed revision when the health loop processes the `Replaced` event.
 #[tokio::test]
 async fn a_failed_mesh_import_claimed_as_local_is_removed_by_the_health_loop() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3628,9 +3320,6 @@ async fn a_failed_mesh_import_claimed_as_local_is_removed_by_the_health_loop() {
     assert_eq!(*jobs.0.lock(), [expected]);
 }
 
-/// A `PUT` claiming a Failed mesh import under `AllLocal` resets the status
-/// under the replacement lock before publishing `Replaced`, so the health loop
-/// never queues a removal for the worker that activation is about to mark Ready.
 #[tokio::test]
 async fn a_put_claiming_a_failed_mesh_import_is_not_removed_by_the_health_loop() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3735,9 +3424,6 @@ async fn a_put_claiming_a_failed_mesh_import_is_not_removed_by_the_health_loop()
     );
 }
 
-/// An `Upsert` (`register_or_replace_clearing_drain`) claiming a Failed mesh
-/// import under `AllLocal` must not be queued for health removal before or
-/// after activation marks it Ready.
 #[tokio::test]
 async fn an_upsert_claiming_a_failed_mesh_import_is_not_removed_by_the_health_loop() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3833,9 +3519,6 @@ async fn an_upsert_claiming_a_failed_mesh_import_is_not_removed_by_the_health_lo
     );
 }
 
-/// A `PATCH` disabling health checks on a Failed mesh import under `AllLocal`
-/// establishes Ready under the replacement lock before `Replaced` is announced,
-/// so no removal is queued, while a Draining worker keeps its Draining status.
 #[tokio::test]
 async fn a_patch_disabling_health_checks_on_a_failed_mesh_import_is_not_removed() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3880,7 +3563,6 @@ async fn a_patch_disabling_health_checks_on_a_failed_mesh_import_is_not_removed(
         "PATCH disabling health checks must set Ready under the replacement lock"
     );
 
-    // Draining must still stand even when health checks are disabled.
     let draining_url = "http://local:5-draining";
     let draining_old: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(draining_url)
@@ -3958,9 +3640,6 @@ async fn a_patch_disabling_health_checks_on_a_failed_mesh_import_is_not_removed(
     );
 }
 
-/// If a Failed mesh import is claimed just before a due snapshot (zero first
-/// deadline), `queue_due_probes` and the buffered `Replaced` event must not
-/// submit the same `(worker_id, revision)` removal twice.
 #[tokio::test]
 async fn a_claim_before_due_snapshot_submits_only_one_removal() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3987,9 +3666,6 @@ async fn a_claim_before_due_snapshot_submits_only_one_removal() {
         |_| Some(Duration::ZERO),
     );
 
-    // Claim before the spawned health loop runs its first turn so both
-    // `queue_due_probes` (due at zero) and the buffered `Replaced` event
-    // observe the claimed revision.
     let replacement: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
@@ -3999,8 +3675,6 @@ async fn a_claim_before_due_snapshot_submits_only_one_removal() {
     );
     assert!(registry.replace_claiming_local(&worker_id, Arc::clone(&replacement), old_revision));
 
-    // Enqueue a sentinel claim after the first claim so FIFO event delivery
-    // proves the first `Replaced` event has already been processed.
     let sentinel_url = "http://remote:6-sentinel";
     registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
         worker_id: "peer-w6-sentinel".to_string(),
@@ -4056,9 +3730,6 @@ async fn a_claim_before_due_snapshot_submits_only_one_removal() {
     );
 }
 
-/// A `Registered` event processed after the worker has already been removed
-/// must not leave a phantom deadline in `next_check`, and `Registered`,
-/// `Removed`, and `StatusChanged` never submit a removal job.
 #[test]
 fn other_registry_events_do_not_queue_removal_or_schedule_removed_workers() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -4074,7 +3745,6 @@ fn other_registry_events_do_not_queue_removal_or_schedule_removed_workers() {
     let registered_event = events.try_recv().expect("Registered event");
     assert!(matches!(registered_event, WorkerEvent::Registered { .. }));
 
-    // Remove the worker before the loop processes `Registered`.
     registry.remove(&worker_id);
     let removed_event = events.try_recv().expect("Removed event");
     assert!(matches!(removed_event, WorkerEvent::Removed { .. }));
@@ -4104,8 +3774,6 @@ fn other_registry_events_do_not_queue_removal_or_schedule_removed_workers() {
     assert!(!next_check.contains_key(&worker_id));
     assert!(!pending_removals.contains_key(&worker_id));
 
-    // A Failed -> Ready StatusChanged re-arms the schedule and clears any
-    // pending removal without queuing a removal.
     let url2 = "http://local:8";
     let worker_id2 = registry
         .register(probed_worker(url2, ConnectionMode::Http))
@@ -4133,9 +3801,6 @@ fn other_registry_events_do_not_queue_removal_or_schedule_removed_workers() {
     assert!(!pending_removals.contains_key(&worker_id2));
 }
 
-/// Lag recovery must retain `pending_removals` entries whose current locked
-/// snapshot still shows the same failed revision in removal scope so a buffered
-/// `Replaced` event cannot submit a duplicate removal, while pruning stale entries.
 #[tokio::test]
 async fn lag_recovery_retains_pending_removal_for_still_failed_revision() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -4171,8 +3836,6 @@ async fn lag_recovery_retains_pending_removal_for_still_failed_revision() {
     assert!(matches!(replaced_event, WorkerEvent::Replaced { .. }));
     let claimed_rev = replacement.revision();
 
-    // A second worker whose removal became stale (promoted back to Ready) must
-    // be dropped from `pending_removals` on lag.
     let stale_id = registry
         .register(probed_worker("http://local:9-stale", ConnectionMode::Http))
         .unwrap();
@@ -4220,8 +3883,6 @@ async fn lag_recovery_retains_pending_removal_for_still_failed_revision() {
     );
 }
 
-/// Spawn a loopback HTTP server stubbing the engine admin endpoints,
-/// answering every admin POST with the given status.
 async fn spawn_admin_stub(status: StatusCode) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -4422,7 +4083,6 @@ async fn test_profile_all_targets_single_worker_via_url_filter() {
         "Successfully stopped profiling on all 1 workers"
     );
 
-    // Neither call finds a worker the fleet does not have, and both say so the same way.
     let none = WorkerManager::stop_profile_all(&registry, Some("http://nowhere:1")).await;
     assert_eq!(none.total_workers, 0);
     assert_eq!(none.message, "No worker matching url 'http://nowhere:1'");
@@ -4465,7 +4125,6 @@ fn make_model_worker(url: &str, model: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A rank the poll left out counts whether or not the report still carries its row.
 #[test]
 fn fleet_loads_counts_each_report_at_its_stated_width() {
     let registry = WorkerRegistry::new();
@@ -4481,7 +4140,6 @@ fn fleet_loads_counts_each_report_at_its_stated_width() {
     }
 }
 
-/// Two reports whose stated widths add past `i32::MAX` keep the total at the ceiling, so the answer stays short of a rank.
 #[test]
 fn fleet_loads_saturates_the_total_width() {
     let registry = WorkerRegistry::new();
@@ -4500,7 +4158,6 @@ fn fleet_loads_saturates_the_total_width() {
 #[test]
 fn fleet_loads_tags_ranks_and_aggregates() {
     let registry = WorkerRegistry::new();
-    // Registered out of order to prove the response sorts by URL.
     registry.register(make_worker("http://w:2", 1, 1)).unwrap();
     registry.register(make_worker("http://w:1", 1, 1)).unwrap();
 
@@ -4516,7 +4173,6 @@ fn fleet_loads_tags_ranks_and_aggregates() {
 
     let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
 
-    // A withdrawn rank lists no row, so the answer reads as short of a rank.
     assert_eq!(body.dp_rank_count, 4);
     assert_eq!(body.loads.len(), 3);
     assert_eq!(body.version, "smg-1.2.3");
@@ -4577,8 +4233,6 @@ fn fleet_loads_omits_workers_without_a_report() {
     registry.register(make_worker("http://w:1", 1, 1)).unwrap();
     registry.register(make_worker("http://w:2", 1, 1)).unwrap();
 
-    // Only one worker has been polled: the other must be absent rather
-    // than reported as idle.
     let snapshot = LoadSnapshot::from_loads_for_test(vec![(
         "http://w:2".to_string(),
         load_report(&[(0, 7, 2, 0.4)]),
@@ -4602,10 +4256,6 @@ fn fleet_loads_with_no_polled_workers_has_no_aggregate() {
     assert!(body.aggregate.is_none());
 }
 
-/// The fleet's loads are answered on a public route: a worker registered
-/// with a password and a token in its query is named by its masked address,
-/// one with nothing to mask by the address as registered, byte for byte: its
-/// trailing slash stays, where the parsed rendering drops it.
 #[test]
 fn fleet_loads_names_a_worker_by_its_masked_address() {
     let registry = WorkerRegistry::new();
@@ -4635,8 +4285,6 @@ fn fleet_loads_names_a_worker_by_its_masked_address() {
     assert_eq!(named[1], plain);
 }
 
-/// A withdrawn rank lists no row and adds nothing to the aggregate, but still
-/// counts in `dp_rank_count`, so the answer reads as short of a rank.
 #[test]
 fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
     let registry = WorkerRegistry::new();
@@ -4662,8 +4310,6 @@ fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
     assert_eq!(decoded.loads[0].num_waiting_reqs, 0);
 }
 
-/// A fleet where one worker's admin endpoint fails: both calls count the failed worker in
-/// their summary and name it in the failed list.
 #[tokio::test]
 async fn test_profile_all_over_a_mixed_fleet_counts_the_failed() {
     let url_ok = spawn_admin_stub(StatusCode::OK).await;
@@ -4703,11 +4349,6 @@ async fn test_profile_all_url_filter_without_match() {
     assert!(result.message.contains("No worker matching"));
 }
 
-/// A sink that only records: what the collector says is kept, every probe's
-/// outcome gets the same answer and every connect signal no transition, and
-/// nothing is written to a worker object. A host's sink has to write the
-/// status there (the doc of `HealthSink`); this one leaves it, so a case can
-/// tell what the collector itself wrote or read.
 struct RecordingSink {
     answer: ProbeAnswer,
     probes: parking_lot::Mutex<Vec<(WorkerId, bool, u64, WorkerStatus)>>,
@@ -4826,10 +4467,6 @@ async fn maybe_start_with_sink_hands_every_fact_to_the_sink_it_was_given() {
     assert_eq!(unprobed.status(), WorkerStatus::Pending);
 }
 
-/// The plain start hands its job queue and its removal rule on to the loop.
-/// A worker that fails its probe under a removal scope is failed by the
-/// registry, the sink of that start, and handed over for removal once: at
-/// its address, by its id and revision.
 #[tokio::test(start_paused = true)]
 async fn maybe_start_hands_its_job_queue_and_its_removal_rule_to_the_loop() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -4876,21 +4513,11 @@ async fn maybe_start_hands_its_job_queue_and_its_removal_rule_to_the_loop() {
     assert_eq!(*jobs.0.lock(), [removal]);
 }
 
-/// The collector says its two facts to the sink it was handed and writes no
-/// status itself. A probe's outcome crosses with the id, pass or fail, the
-/// revision and the status the probe was launched at, and the sink's answer
-/// comes back as given; a connect signal crosses with the id and the
-/// revision, and a sink that moves nothing leaves the worker where it was.
-/// The worker objects, which this sink never writes, keep their status and
-/// their counts.
 #[tokio::test]
 async fn the_collectors_facts_cross_the_port_and_it_writes_no_status_itself() {
     let registry = Arc::new(WorkerRegistry::new());
     let sink = RecordingSink::answering(ProbeAnswer::Stood(WorkerStatus::NotReady));
 
-    // The object says ready while the probe was launched at pending: the
-    // launched status is the one that crosses. A failure threshold of one:
-    // this crate's state machine would demote the worker on this outcome.
     let probed = make_worker("http://probed:1", 1, 1);
     let probed_id = registry.register(probed.clone()).unwrap();
     probed.set_status(WorkerStatus::Ready);
@@ -4946,14 +4573,6 @@ async fn the_collectors_facts_cross_the_port_and_it_writes_no_status_itself() {
     );
 }
 
-/// The loop reads a stood worker's status in the sink's answer, where the
-/// outcome was judged, not on the worker object a second time. To tell the
-/// two apart this sink answers "stood, not ready" to every outcome and never
-/// writes the object, which keeps the status it registered with. The
-/// worker's passing probes are then a demoted worker's: each brings the next
-/// read forward to a probe's timeout (one second), and three reads land
-/// within seconds. Read on the object, the status would leave the second
-/// read a whole interval (thirty seconds) away.
 #[tokio::test]
 async fn the_loop_reads_a_stood_status_in_the_sinks_answer_not_on_the_worker_object() {
     let serving = Arc::new(AtomicBool::new(true));
@@ -4988,11 +4607,6 @@ async fn the_loop_reads_a_stood_status_in_the_sinks_answer_not_on_the_worker_obj
     manager.shutdown().await;
 }
 
-/// The registry answers the status that stands, not the status the probe
-/// was launched at. A probe launched at ready completes after another hand
-/// demoted the worker. Its pass is one short of the success threshold, so
-/// nothing moves, and the answer names the demoted status: the loop lays
-/// the worker's next read by it.
 #[test]
 fn the_registry_answers_the_status_that_stands_not_the_one_at_the_launch() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -5007,8 +4621,6 @@ fn the_registry_answers_the_status_that_stands_not_the_one_at_the_launch() {
     assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::NotReady));
 }
 
-/// A sink that answers every connect signal with one transition and writes
-/// no worker object.
 struct PromotingSink {
     old: WorkerStatus,
     new: WorkerStatus,
@@ -5034,10 +4646,6 @@ impl HealthSink for PromotingSink {
     }
 }
 
-/// After a connect signal promotes a worker, its next check sits where the
-/// status it took puts it, not where the status it left would. The sink
-/// answers that a draining worker became ready: a draining worker holds no
-/// deadline, and a ready one is read an interval out.
 #[test]
 fn a_promoted_workers_next_check_follows_the_status_it_took() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -5072,10 +4680,6 @@ fn a_promoted_workers_next_check_follows_the_status_it_took() {
     );
 }
 
-/// One loop holds the registry's connect-signal receiver, and hands it back
-/// at its end: a loop started behind it is signalled from then on. A host
-/// that runs a loop for each term of its lead starts the next as the last
-/// one ends, so the second loop here starts while the first still runs.
 #[tokio::test]
 async fn a_loop_started_behind_another_is_signalled_once_the_first_ends() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -5097,8 +4701,6 @@ async fn a_loop_started_behind_another_is_signalled_once_the_first_ends() {
     let _second =
         WorkerManager::start_with_sink(registry.clone(), second_sink.clone(), test_config(), None);
 
-    // The first loop holds the receiver: its sink is told, the second's
-    // is not.
     signal();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     wait_until(deadline, "the first loop reads the signal", || {
@@ -5107,8 +4709,6 @@ async fn a_loop_started_behind_another_is_signalled_once_the_first_ends() {
     .await;
     assert!(second_sink.connects.lock().is_empty());
 
-    // The first loop ends, by the abort at its manager's drop. The second
-    // takes the receiver and reads the next signal.
     drop(first);
     signal();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -5127,10 +4727,6 @@ async fn a_loop_started_behind_another_is_signalled_once_the_first_ends() {
     );
 }
 
-/// The collector tells its sink of a worker's liveness in three places: for
-/// every worker at the loop's start, at each move of a worker's veto, and
-/// where a worker is laid in another's place. Each tell carries the id and
-/// the revision of the worker that stands there, and no reading.
 #[tokio::test]
 async fn the_collector_tells_its_sink_each_move_of_a_workers_liveness() {
     use crate::runtime::StallReason;
@@ -5158,7 +4754,6 @@ async fn the_collector_tells_its_sink_each_move_of_a_workers_liveness() {
     let _manager =
         WorkerManager::start_with_sink(registry.clone(), sink.clone(), test_config(), None);
 
-    // The start: every worker, each at its revision.
     wait_until(deadline(), "the start tells every worker", || {
         told(&sink, 2)
     })
@@ -5167,7 +4762,6 @@ async fn the_collector_tells_its_sink_each_move_of_a_workers_liveness() {
     assert!(at_start.contains(&(moved_id.clone(), moved.revision())));
     assert!(at_start.contains(&(quiet_id, quiet.revision())));
 
-    // A move of the veto: one tell, of that worker.
     assert!(moved.set_stall(Some(StallReason::Unreachable)));
     wait_until(deadline(), "the move is told", || told(&sink, 3)).await;
     assert_eq!(
@@ -5175,21 +4769,16 @@ async fn the_collector_tells_its_sink_each_move_of_a_workers_liveness() {
         (moved_id.clone(), moved.revision())
     );
 
-    // Two moves before the loop runs again are one signal and one tell:
-    // the sink reads the veto on the object.
     assert!(moved.set_stall(None));
     assert!(moved.set_stall(Some(StallReason::Wedged)));
     wait_until(deadline(), "the two moves are told", || told(&sink, 4)).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(told(&sink, 4), "one signal waited for the two moves");
 
-    // A veto that stands is no move.
     assert!(!moved.set_stall(Some(StallReason::Wedged)));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(told(&sink, 4));
 
-    // A worker laid in another's place took its running state, the veto
-    // with it: the sink is told at the replacement's revision.
     let replacement = build("http://moved:1");
     assert!(registry.replace(&moved_id, replacement.clone()));
     wait_until(deadline(), "the replacement is told", || told(&sink, 5)).await;
@@ -5199,8 +4788,6 @@ async fn the_collector_tells_its_sink_each_move_of_a_workers_liveness() {
     );
     assert_eq!(replacement.stall_reason(), Some(StallReason::Wedged));
 
-    // A registered worker starts with no veto, and the signal of a worker
-    // that left is nobody's: neither is told.
     registry.register(build("http://new:1")).unwrap();
     registry
         .connect_signal_sender()
@@ -5212,7 +4799,6 @@ async fn the_collector_tells_its_sink_each_move_of_a_workers_liveness() {
     assert!(told(&sink, 5));
 }
 
-/// Counts the wakes of a future polled by hand.
 #[derive(Default)]
 struct WakeCount(AtomicUsize);
 
@@ -5222,9 +4808,6 @@ impl std::task::Wake for WakeCount {
     }
 }
 
-/// A health loop over `workers` workers whose probes are never answered,
-/// the first `gone` of which left the registry before the loop began, and
-/// the listeners that hold the probes.
 async fn a_loop_with_held_probes(
     workers: usize,
     gone: usize,
@@ -5235,8 +4818,6 @@ async fn a_loop_with_held_probes(
 ) {
     let registry = Arc::new(WorkerRegistry::new());
     let mut next_check = DeadlineSchedule::new();
-    // Nothing accepts or answers: the host takes each connection, and the
-    // probe waits for its answer until its own timeout.
     let mut listeners = Vec::new();
     for index in 0..workers {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -5255,8 +4836,6 @@ async fn a_loop_with_held_probes(
         );
         let worker_id = registry.register(worker).expect("a worker");
         next_check.insert(worker_id.clone(), tokio::time::Instant::now());
-        // A worker that left keeps its deadline: the loop hears of no event
-        // from before it began.
         if index < gone {
             registry.remove(&worker_id);
         }
@@ -5278,17 +4857,9 @@ async fn a_loop_with_held_probes(
     (health_loop, listeners)
 }
 
-/// Whether a health loop comes to rest while the probes of its `workers`
-/// workers are held. A little over a second in, the loop is polled by hand
-/// until one poll leaves it unwoken. A loop with nothing to wait for turns
-/// until its task's budget is spent and is woken once the task yields, by
-/// every poll; a loop that waits is left unwoken once its probes have
-/// settled.
 async fn a_loop_with_held_probes_rests(workers: usize, check_interval_secs: u64) -> bool {
     let (mut health_loop, _listeners) =
         a_loop_with_held_probes(workers, 0, check_interval_secs).await;
-    // The probes start, and an interval of one second passes while they
-    // are held.
     tokio::select! {
         () = &mut health_loop => panic!("the loop ended"),
         () = tokio::time::sleep(Duration::from_millis(1100)) => {}
@@ -5304,7 +4875,6 @@ async fn a_loop_with_held_probes_rests(workers: usize, check_interval_secs: u64)
             &mut std::task::Context::from_waker(&waker),
         );
         assert!(polled.is_pending());
-        // A poll that spent its task's budget is woken once the task yields.
         tokio::task::yield_now().await;
         if wakes.0.load(Ordering::Relaxed) == before {
             return true;
@@ -5313,33 +4883,21 @@ async fn a_loop_with_held_probes_rests(workers: usize, check_interval_secs: u64)
     false
 }
 
-/// While a probe outlasts its worker's interval the loop waits for the
-/// probe to end: the worker's deadline lies behind the clock, and a sleep
-/// until it returns at once. A loop that slept until it turned without a
-/// wait for as long as the probe ran.
 #[tokio::test]
 async fn the_loop_waits_while_a_probe_outlasts_its_interval() {
     assert!(a_loop_with_held_probes_rests(1, 1).await);
 }
 
-/// While every probe slot is taken the loop waits for a probe to end: the
-/// worker left out is due, and no pass can probe it before.
 #[tokio::test]
 async fn the_loop_waits_while_every_probe_slot_is_taken() {
     let workers = MAX_CONCURRENT_HEALTH_PROBES + 1;
     assert!(a_loop_with_held_probes_rests(workers, 3600).await);
 }
 
-/// A due worker a pass left out while a slot stayed free is probed by the
-/// next pass at once: the worker picked ahead of it had left the registry
-/// and took no slot. A loop that waited for a probe to end left it
-/// unprobed for as long as the probes ran.
 #[tokio::test]
 async fn the_loop_turns_at_once_for_a_due_worker_beside_a_free_slot() {
     let workers = MAX_CONCURRENT_HEALTH_PROBES + 1;
     let (mut health_loop, listeners) = a_loop_with_held_probes(workers, 1, 3600).await;
-    // The first pass picks the worker that left ahead of the one registered
-    // last, and leaves that one out.
     let left_out = listeners.last().expect("a listener");
     let probed = tokio::select! {
         () = &mut health_loop => panic!("the loop ended"),
@@ -5348,9 +4906,6 @@ async fn the_loop_turns_at_once_for_a_due_worker_beside_a_free_slot() {
     assert!(probed.is_ok(), "the worker left out was not probed");
 }
 
-/// A `WorkerJobs` with a line as the job queue's: a removal waits there for
-/// a slot, first come first served, and is recorded once it has one; so does
-/// a label refresh where `refresh_waits` is set. It starts with no slot.
 struct GatedJobs {
     slots: tokio::sync::Semaphore,
     refresh_waits: AtomicBool,
@@ -5372,7 +4927,6 @@ impl Default for GatedJobs {
 }
 
 impl GatedJobs {
-    /// Waits in the line for a slot and keeps it.
     async fn slot(&self) {
         self.slots
             .acquire()
@@ -5381,7 +4935,6 @@ impl GatedJobs {
             .forget();
     }
 
-    /// Gives every hand-over a slot from now on.
     fn open(&self) {
         self.slots.add_permits(1 << 16);
     }
@@ -5427,9 +4980,6 @@ impl WorkerJobs for GatedJobs {
     }
 }
 
-/// A job queue with no free slot does not hold the loop: a worker registered
-/// behind a removal the queue did not take is probed, the removal waits its turn
-/// and is handed over once the queue takes it, and the shutdown ends.
 #[tokio::test]
 async fn a_removal_the_queue_has_no_slot_for_waits_its_turn_and_holds_no_probe() {
     let failing = Arc::new(AtomicBool::new(false));
@@ -5493,9 +5043,6 @@ async fn a_removal_the_queue_has_no_slot_for_waits_its_turn_and_holds_no_probe()
         .expect("the shutdown ends while nothing waits");
 }
 
-/// The shutdown ends while the queue has no slot for a removal: the loop
-/// that owes it hears the shutdown. The removal that waited is not lost: the
-/// queue takes it once it has a slot.
 #[tokio::test]
 async fn the_shutdown_ends_while_the_queue_has_no_slot_for_a_removal() {
     let failing_url = start_health_stub(
@@ -5544,10 +5091,6 @@ async fn the_shutdown_ends_while_the_queue_has_no_slot_for_a_removal() {
     );
 }
 
-/// A hand-over that finds no slot keeps its place in the line: the wrapper
-/// answers its caller at once, the queue is asked each once, and as slots
-/// free it takes the removal and the label refresh in the order they came.
-/// One that still waits when the loop ends is waited out.
 #[tokio::test]
 async fn a_hand_over_without_a_slot_keeps_its_place_in_the_line() {
     let jobs = Arc::new(GatedJobs::default());
@@ -5657,7 +5200,6 @@ fn count_schedule_visits<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, after - before)
 }
 
-/// Join, leave, and overdue-backlog lookups stay constant-work across fleet sizes.
 #[tokio::test(start_paused = true)]
 async fn health_schedule_due_and_sleep_do_not_scan_whole_fleet() {
     let config = test_config();
@@ -5752,7 +5294,6 @@ async fn health_schedule_due_and_sleep_do_not_scan_whole_fleet() {
             next_check.next_sleep_until(now, &in_flight, true, default_interval)
         });
 
-        // Put `fleet_size - 1` workers overdue and keep one strictly in the future.
         let future_deadline = now + Duration::from_secs(60);
         next_check.insert(ids[fleet_size - 1].clone(), future_deadline);
         let backlog_now = now + Duration::from_secs(31);
@@ -5800,7 +5341,6 @@ async fn deadline_schedule_handles_ties_in_flight_full_slots_and_bring_forward()
     schedule.insert(b.clone(), now);
     schedule.insert(c.clone(), now + Duration::from_secs(15));
 
-    // With `a` in flight and a slot free, `b` is still due at `now`.
     let in_flight = HashSet::from([a.clone()]);
     assert_eq!(
         schedule.next_sleep_until(now, &in_flight, true, default_interval),
@@ -5810,13 +5350,11 @@ async fn deadline_schedule_handles_ties_in_flight_full_slots_and_bring_forward()
     assert_eq!(schedule.take_due(now, &in_flight, 1), vec![b.clone()]);
     assert_eq!(schedule.take_due(now, &in_flight, 4), vec![b.clone()]);
 
-    // With no slot free, all `<= now` entries are skipped in favor of `c`.
     assert_eq!(
         schedule.next_sleep_until(now, &in_flight, false, default_interval),
         now + Duration::from_secs(15)
     );
 
-    // Removing one tied entry leaves the other intact.
     schedule.remove(&b);
     assert_eq!(schedule.get(&a), Some(&now), "the other tied entry stays");
     assert_eq!(
@@ -5829,13 +5367,11 @@ async fn deadline_schedule_handles_ties_in_flight_full_slots_and_bring_forward()
         now + Duration::from_secs(15)
     );
 
-    // `bring_forward` moves `c` earlier, never later.
     schedule.bring_forward(c.clone(), now + Duration::from_secs(20));
     assert_eq!(schedule[&c], now + Duration::from_secs(15));
     schedule.bring_forward(c.clone(), now + Duration::from_secs(5));
     assert_eq!(schedule[&c], now + Duration::from_secs(5));
 
-    // When no strictly future deadline exists and no slot is free, fall back.
     schedule.remove(&c);
     assert_eq!(
         schedule.next_sleep_until(now, &in_flight, false, default_interval),

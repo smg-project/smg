@@ -1,5 +1,3 @@
-//! [`CrdtOrMap`] delegates each registered prefix to a separate namespace engine.
-
 use std::{cmp::Reverse, collections::BTreeMap, sync::Arc, time::Duration};
 
 use parking_lot::RwLock;
@@ -16,8 +14,6 @@ pub const DEFAULT_TOMBSTONE_GRACE: Duration = Duration::from_secs(300);
 
 type EngineTable = Arc<[(String, EngineHandle)]>;
 
-/// Routes each key to its longest matching prefix. Unmatched keys use LWW so callers
-/// that register no prefixes retain the default behavior.
 #[derive(Clone)]
 pub struct CrdtOrMap {
     /// Keep longer prefixes first so the first match wins for both local and remote operations.
@@ -30,7 +26,6 @@ pub struct CrdtOrMap {
     op_snapshot: OpSnapshotCache,
 }
 
-/// Cached sum of log generations and the corresponding gossip snapshot.
 type OpSnapshotCache = Arc<RwLock<Option<(u64, Arc<OperationLog>)>>>;
 
 impl CrdtOrMap {
@@ -50,8 +45,7 @@ impl CrdtOrMap {
         }
     }
 
-    /// Register each prefix exactly once per map. Like `MeshKV::configure_crdt_prefix`, this
-    /// panics on duplicates because replacing an engine would orphan its data.
+    /// Panics on duplicates because replacing an engine would orphan its data.
     pub(crate) fn register_merge_strategy(&self, prefix: String, strategy: MergeStrategy) {
         let engine: EngineHandle = match strategy {
             MergeStrategy::LastWriterWins => {
@@ -115,7 +109,6 @@ impl CrdtOrMap {
         self.engine_for_key(key).contains_key(key)
     }
 
-    /// Monotone counter for detecting state changes across all engines.
     pub fn generation(&self) -> u64 {
         self.all_engines().iter().map(|e| e.generation()).sum()
     }
@@ -152,7 +145,6 @@ impl CrdtOrMap {
         self.replica_id
     }
 
-    /// Counts metadata entries removed across engines using the default 300-second grace period.
     pub fn gc_tombstones(&self) -> usize {
         self.gc_tombstones_with_grace(DEFAULT_TOMBSTONE_GRACE)
     }
@@ -164,7 +156,6 @@ impl CrdtOrMap {
             .sum()
     }
 
-    /// Combines all engines' retained operations into one gossip log.
     pub fn get_operation_log(&self) -> OperationLog {
         let mut ops = Vec::new();
         for engine in self.all_engines() {
@@ -173,12 +164,9 @@ impl CrdtOrMap {
         OperationLog::from_operations(ops)
     }
 
-    /// Reuses the same `Arc` across unchanged gossip rounds to avoid cloning full values.
-    /// Each log mutation increases the sum of log generations. A mutation between
-    /// reading that sum and rebuilding can leave the snapshot ahead of its cache key.
-    /// A lookup that sees the higher sum rejects that key and may rebuild the snapshot again.
+    /// A mutation between reading the generation sum and rebuilding can leave the snapshot ahead of
+    /// its cache key; a later lookup then rebuilds again.
     pub fn operation_log_snapshot(&self) -> Arc<OperationLog> {
-        // Avoid allocating `all_engines` just to read counters on each 1 Hz gossip round.
         let engines = self.engines_snapshot();
         let generation: u64 = engines
             .iter()
@@ -195,8 +183,6 @@ impl CrdtOrMap {
         fresh
     }
 
-    /// Combines [`CrdtChange`] records from all engines so callers can notify
-    /// subscribers once for the whole merge.
     pub fn merge(&self, log: &OperationLog) -> Vec<CrdtChange> {
         debug!(
             "Merging {} operations into replica {}",
