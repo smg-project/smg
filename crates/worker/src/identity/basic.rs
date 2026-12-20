@@ -1162,12 +1162,19 @@ impl BasicWorker {
         }
     }
 
-    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
-        let allows = self.circuit_breaker.load().can_execute();
-        if allows && rt.published_state() & BREAKER_OPEN_BIT != 0 {
+    #[inline]
+    fn breaker_state(&self, rt: &WorkerRuntime) -> CircuitState {
+        let (state, transitioned) = self.circuit_breaker.load().state_with_transition();
+        if transitioned
+            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+        {
             self.publish_state_under(rt, false);
         }
-        allows
+        state
+    }
+
+    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
+        self.breaker_state(rt) != CircuitState::Open
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
@@ -1670,7 +1677,7 @@ impl Worker for BasicWorker {
     }
 
     fn circuit_breaker_state(&self) -> CircuitState {
-        self.circuit_breaker.load().state()
+        self.breaker_state(&self.runtime.load())
     }
 
     fn circuit_breaker_can_execute(&self) -> bool {
@@ -1727,6 +1734,10 @@ impl Worker for BasicWorker {
             return true;
         }
         breaker.clear_failure_streak();
+        let rt = self.runtime.load();
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+            self.publish_state_under(&rt, false);
+        }
         false
     }
 
