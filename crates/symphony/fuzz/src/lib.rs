@@ -583,8 +583,9 @@ fn check_well_formed(case: &Case, which: &str, replayed: &Replayed) {
     let mut broke: Vec<u32> = Vec::new();
     let mut reasoning_open = false;
     let mut finished = false;
-    // Whether the last event was a `Malformed` of no bytes that closed a string; the fragment right
-    // after it may then close the string with no output byte behind it.
+    // Whether the last event was a `Malformed` of no bytes for a call or string that the stop, the
+    // call's marker or a sibling's tag closed; the next fragment may then close the string with no
+    // output byte behind it.
     let mut after_the_stops_word = false;
     for (at, event) in replayed.events.iter().enumerate() {
         let place = || format!("{} ({which}), event {at}: {event:?}", describe(case));

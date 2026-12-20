@@ -25,6 +25,7 @@ use crate::{
     worker_host::Objects,
 };
 
+/// Why a watcher lost its place in the watch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum WatchPositionLost {
@@ -92,6 +93,7 @@ fn lets_through(worker: &dyn Worker) -> bool {
     })
 }
 
+/// One store and its host's worker objects, written as a controller's watch tells them.
 #[derive(Debug)]
 pub struct Watcher<G> {
     store: Arc<MemoryStore>,
@@ -100,12 +102,14 @@ pub struct Watcher<G> {
     snapshots: u64,
 }
 
+/// One stream of the watch as its watcher follows it, writing each event into the watcher's store.
 #[derive(Debug)]
 pub struct WatchStream<'w, G> {
     watcher: &'w mut Watcher<G>,
     watch: Watch,
 }
 
+/// Why a stream is followed no further.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum WatchStreamEnd {
@@ -142,6 +146,7 @@ impl<G: Generation> WatchStream<'_, G> {
         }
     }
 
+    /// The watcher that follows the stream.
     #[must_use]
     pub fn watcher(&self) -> &Watcher<G> {
         self.watcher
@@ -168,16 +173,20 @@ impl<G: Generation> Watcher<G> {
         }
     }
 
+    /// The store the watcher writes.
     #[must_use]
     pub fn store(&self) -> &Arc<MemoryStore> {
         &self.store
     }
 
+    /// The holder of the worker objects the watcher lays.
     #[must_use]
     pub fn objects(&self) -> &Arc<Objects<G>> {
         &self.objects
     }
 
+    /// The place of the last event taken: none before a snapshot's last page, and after a lost
+    /// place.
     #[must_use]
     pub fn at(&self) -> Option<Position> {
         match self.stands {
@@ -186,11 +195,15 @@ impl<G: Generation> Watcher<G> {
         }
     }
 
+    /// The count of snapshots applied so far; a stream opened while the watcher holds a place is
+    /// told the tail alone and adds none.
     #[must_use]
     pub fn snapshots(&self) -> u64 {
         self.snapshots
     }
 
+    /// Opens the watch's next stream on `client` and follows it: the tail after the last event
+    /// taken, or a snapshot first where the watcher holds no place.
     pub async fn open(&mut self, client: &mut Client) -> Result<WatchStream<'_, G>, client::Error> {
         self.open_with(move |request| client.watch_workers(request))
             .await
@@ -222,6 +235,8 @@ impl<G: Generation> Watcher<G> {
             self.stands = Stands::Nowhere;
         }
         proto::WatchWorkersRequest {
+            // Every model: a watch that names some is told some changes only, and a followed
+            // write takes the next epoch alone.
             models: Vec::new(),
             resume_seq: at.seq,
             with_needs: false,

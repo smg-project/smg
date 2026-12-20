@@ -105,6 +105,7 @@ fn a_pairs_older_send_is_counted_by_the_counts_in_force() {
         let document = PolicySpec::pair_presets("least_load", "least_load");
         let mut document = document.expect("the pair presets");
         document.generation = number;
+        // The later document's delay changes its count settings, so it builds a new count.
         if number > 3 {
             for profile in document.profiles.values_mut() {
                 profile.sent_report_delay_ms = Some(60_000);

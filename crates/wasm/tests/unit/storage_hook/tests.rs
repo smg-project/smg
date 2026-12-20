@@ -168,8 +168,8 @@ fn invalid_wasm_bytes_returns_error() {
     assert!(err.contains("component compilation failed"), "got: {err}");
 }
 
-/// Both functions return address 0, which stays zero because `cabi_realloc` hands out memory only
-/// from past the first kibibyte.
+/// `before` and `after` return address 0, which stays zero because `cabi_realloc` hands out memory
+/// only from past the first kibibyte.
 const QUIET_GUEST: &[u8] = br#"
     (component
         (core module $guest

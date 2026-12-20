@@ -12,6 +12,7 @@ pub const HEADER_X_SMG_PREEMPTED: &str = "X-SMG-Preempted";
 /// Client-Closed-Request (nginx convention).
 const STATUS_CLIENT_CLOSED_REQUEST: u16 = 499;
 
+/// A scheduler refusal, answered to the client with its own status and error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulerError {
     QueueFull,

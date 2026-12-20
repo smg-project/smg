@@ -1148,6 +1148,7 @@ fn made<T>(decided: Result<T, DecisionRefused>, caught: &mut bool) -> Result<T, 
     }
 }
 
+/// Whether `decision` is a shed under no stage's name ([`NO_STAGE`]).
 /// While the list is unproven such a shed does not leave, as the worker may still register: `Busy`
 /// with no reason and no cause counted.
 fn over_no_worker(decision: &Decision) -> bool {

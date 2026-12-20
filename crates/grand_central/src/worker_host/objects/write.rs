@@ -1,5 +1,6 @@
-//! The store is told first and the registry is written behind its yes; a lease is filed on a member
-//! alone, the moment a decision picks the worker off the registry.
+//! The store is told first and the registry is written behind its yes: the store's write files the
+//! member, and a lease is filed on a member alone, the moment a decision picks the worker off the
+//! registry.
 
 use std::{sync::atomic::Ordering::Release, time::Instant};
 
@@ -15,6 +16,8 @@ use crate::{
 };
 
 impl<G: Generation> Objects<G> {
+    /// Write `facts` registered by `maker` over the row under their key, deciding the change by
+    /// `WorkerRow::laid_over`.
     pub fn upsert(
         &self,
         store: &MemoryStore,
@@ -39,6 +42,7 @@ impl<G: Generation> Objects<G> {
         self.lay_decided(store, change, &row, seen, before.as_mut(), term)
     }
 
+    /// Write `patch` over the row `id` where its object was built at `revision`.
     pub fn patch(
         &self,
         store: &MemoryStore,
@@ -107,6 +111,7 @@ impl<G: Generation> Objects<G> {
         self.registry.get(object).map(|laid| laid.revision())
     }
 
+    /// Remove the row `id` where its object was built at `revision`.
     pub fn remove(
         &self,
         store: &MemoryStore,

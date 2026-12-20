@@ -424,7 +424,7 @@ pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
             model_id, max_tree_size
         );
     });
-    // DO NOT call tree.snapshot() here: it clones all edge text (~170 MB) every cycle.
+    // DO NOT call tree.snapshot() here: it clones all edge text every cycle.
     tracing::info!(
         "Tree memory: string_trees={} models / {} chars with 1024 a node / {} hashed paths, \
          token_trees={} models / {} tokens / {} hashed paths",
@@ -590,11 +590,13 @@ impl CacheAwarePolicy {
         self.mesh_attached()
     }
 
+    /// Attach the mesh outbound bridge and raise the mesh flag in one atomic step; pass `None` to
+    /// detach and lower it.
     pub fn set_mesh_tree_sync(&self, adapter: Option<Arc<TreeSyncAdapter>>) {
         let attached = adapter.is_some();
         let mut guard = self.mesh_tree_sync.write();
         *guard = adapter;
-        // Store under the guard so no observer can see the adapter and the flag split.
+        // Stored under the guard, so a reader holding the lock sees the flag match the adapter.
         self.mesh_attached.store(attached, Ordering::Relaxed);
     }
 
@@ -611,6 +613,7 @@ impl CacheAwarePolicy {
         }
     }
 
+    /// Set the KV event monitor, or clear it with `None`; callable at any time after construction.
     pub fn set_kv_event_monitor(&self, monitor: Option<Arc<KvEventMonitor>>) {
         *self.kv_monitor.write() = monitor;
     }
@@ -685,12 +688,15 @@ impl CacheAwarePolicy {
         bounds
     }
 
+    /// Give each worker a root in its model's string and token trees, so they route to it before
+    /// it has served a request; a no-op under the hash cache index.
     pub fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
         for worker in workers {
             self.add_worker(worker.as_ref());
         }
     }
 
+    /// Give one worker a root in its model's string and token trees; a no-op under the hash index.
     pub fn add_worker(&self, worker: &dyn Worker) {
         if self.config.cache_index == CacheIndexKind::Hash {
             return;
@@ -810,12 +816,14 @@ impl CacheAwarePolicy {
     }
 }
 
+/// Which local tree, string or token, a hash query targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TreeKind {
     String,
     Token,
 }
 
+/// What the policy exposes to the mesh for applying remote tenant inserts to its local trees.
 pub trait TreeHandle: Send + Sync + std::fmt::Debug {
     /// Returns `false` when the path was evicted or never seen; the caller is expected to request
     /// repair from a peer.
@@ -1231,8 +1239,8 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
     }
 
     fn remove_worker(&self, url: &str) {
-        // The CacheAware removal path already prunes trees and hash placements; keep this hook to
-        // LeastLoad state so churn does not repeat the all-model cache scan.
+        // The CacheAware removal path already prunes trees and hash placements; keep this hook off
+        // the trees and placements so churn does not repeat the all-model cache scan.
         self.load_scorer.remove_worker(url);
         if let Some(accounting) = &self.accounting {
             accounting.forget_worker(url);
@@ -1603,7 +1611,7 @@ impl CacheAwarePolicy {
         rows
     }
 
-    /// `None` when the indexer is empty (startup, reconnect), so routing falls through to the
+    /// `None` also when the indexer is empty (startup, reconnect), so routing falls through to the
     /// approximate token tree.
     fn event_index_for<'a>(&self, model_id: &'a str) -> Option<EventIndex<'a>> {
         let guard = self.kv_monitor.read();
@@ -1869,6 +1877,8 @@ impl CacheAwarePolicy {
             }
             match pick {
                 Some((_, load)) if state.load > load => {}
+                // Equal loads draw uniformly, so an idle warming fleet does not send every slice to
+                // its first worker.
                 Some((_, load)) if state.load == load => {
                     tied += 1;
                     if rng.random_range(0..=tied) == 0 {
@@ -2541,8 +2551,8 @@ impl CacheAwarePolicy {
             return Vec::new();
         }
         let caps = indexer.cap_by_groups(content_hashes, block_size, &mut overlap);
-        // The count is read after both reads of the index by id: an id handed on since the rows
-        // were read holds its new worker's blocks.
+        // The reuse count is read after both reads of the index by id: an id handed on since the
+        // rows were read holds its new worker's blocks.
         if overlap.scores.is_empty() || !table.rows().numbered(indexer) {
             return Vec::new();
         }

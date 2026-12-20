@@ -1000,11 +1000,13 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
     let (exit_tx, exit_rx) = oneshot::channel::<()>();
     let (done_tx, done) = watch::channel(());
     let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
-    let (slots, host, sinks, registry) = (
+    let (slots, host, sinks, registry, freed_places, stopped) = (
         Arc::clone(&collector.worker_handles),
         Arc::clone(&collector.host),
         Arc::clone(&collector.load_sink),
         Arc::clone(&collector.worker_registry),
+        collector.freed_places.clone(),
+        Arc::clone(&collector.stopped),
     );
     let task_key = key.clone();
     #[expect(
@@ -1018,6 +1020,8 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
             host: &host,
             load_sink: &sinks,
             registry: &registry,
+            freed_places: &freed_places,
+            stopped: &stopped,
         };
         KvEventCollector::<RecordingHost>::lift_turn(&start, &task_key, id).await;
         drop(done_tx);

@@ -21,7 +21,6 @@ use crate::common::{
     test_app::create_test_app_with_context,
 };
 
-/// Test context that manages mock workers and app
 struct ParserTestContext {
     workers: Vec<MockWorker>,
     router: Arc<dyn RouterTrait>,
@@ -35,9 +34,7 @@ impl ParserTestContext {
         Self::new_with_config(Self::config(), worker_configs).await
     }
 
-    /// The router config of these tests, with the default parser choice.
     fn config() -> RouterConfig {
-        // Create router config with parser support enabled
         let mut config = RouterConfig::builder()
             .regular_mode(vec![])
             .random_policy()
@@ -62,7 +59,6 @@ impl ParserTestContext {
         let mut workers = Vec::new();
         let mut worker_urls = Vec::new();
 
-        // Start mock workers if any
         for worker_config in worker_configs {
             let mut worker = MockWorker::new(worker_config);
             let url = worker.start().await.unwrap();
@@ -74,7 +70,6 @@ impl ParserTestContext {
             tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
         }
 
-        // Update config with worker URLs if not already set
         match &mut config.mode {
             RoutingMode::Regular {
                 worker_urls: ref mut urls,
@@ -94,7 +89,6 @@ impl ParserTestContext {
 
         let app_context = create_test_context(config.clone()).await;
 
-        // Create router
         let router = RouterFactory::create_router(&app_context).await.unwrap();
         let router = Arc::from(router);
 
@@ -160,7 +154,6 @@ mod parse_function_call_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Parser endpoint should return 200 for valid requests
         assert_eq!(
             resp.status(),
             StatusCode::OK,
@@ -168,7 +161,6 @@ mod parse_function_call_tests {
             resp.status()
         );
 
-        // Verify response contains tool_calls
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -199,7 +191,6 @@ mod parse_function_call_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Should return 400 (parser not found)
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
@@ -222,7 +213,6 @@ mod parse_function_call_tests {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
 
-        // Missing 'text' field
         let payload = json!({
             "tool_call_parser": "json",
             "tools": []
@@ -239,7 +229,6 @@ mod parse_function_call_tests {
 
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // Missing 'tool_call_parser' field
         let payload = json!({
             "text": "some text",
             "tools": []
@@ -278,7 +267,6 @@ mod parse_function_call_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Parser should handle empty text gracefully - return 200
         assert_eq!(
             resp.status(),
             StatusCode::OK,
@@ -325,7 +313,6 @@ mod separate_reasoning_tests {
             .unwrap();
         let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-        // Check response structure
         assert_eq!(body_json["success"], true);
         assert!(body_json.get("normal_text").is_some());
         assert!(body_json.get("reasoning_text").is_some());
@@ -352,7 +339,6 @@ mod separate_reasoning_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Should return 400 (parser not found)
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
@@ -375,7 +361,6 @@ mod separate_reasoning_tests {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
 
-        // Missing 'text' field
         let payload = json!({
             "reasoning_parser": "steptml"
         });
@@ -391,7 +376,6 @@ mod separate_reasoning_tests {
 
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // Missing 'reasoning_parser' field
         let payload = json!({
             "text": "some text"
         });
@@ -428,7 +412,6 @@ mod separate_reasoning_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Parser should handle empty text gracefully
         assert_eq!(
             resp.status(),
             StatusCode::OK,
@@ -458,7 +441,6 @@ mod separate_reasoning_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Should return 200, parser should handle gracefully
         assert_eq!(
             resp.status(),
             StatusCode::OK,
@@ -483,7 +465,6 @@ mod separate_reasoning_tests {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
 
-        // Some parsers may handle multiple reasoning blocks
         let payload = json!({
             "text": "<think>First thought</think>Text 1<think>Second thought</think>Text 2",
             "reasoning_parser": "steptml"
@@ -498,7 +479,6 @@ mod separate_reasoning_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Should handle multiple blocks gracefully
         assert_eq!(
             resp.status(),
             StatusCode::OK,
@@ -534,7 +514,6 @@ mod api_routing_tests {
 
         let resp = app.clone().oneshot(req).await.unwrap();
 
-        // Should not be 404
         assert_ne!(resp.status(), StatusCode::NOT_FOUND);
 
         let payload = json!({
@@ -551,7 +530,6 @@ mod api_routing_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Should not be 404
         assert_ne!(resp.status(), StatusCode::NOT_FOUND);
 
         ctx.shutdown().await;
@@ -562,7 +540,6 @@ mod api_routing_tests {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
 
-        // Test GET request to parse/function_call
         let req = Request::builder()
             .method("GET")
             .uri("/parse/function_call")
@@ -571,7 +548,6 @@ mod api_routing_tests {
 
         let resp = app.clone().oneshot(req).await.unwrap();
 
-        // Should not accept GET (should be 405 or 404)
         assert!(
             resp.status() == StatusCode::METHOD_NOT_ALLOWED
                 || resp.status() == StatusCode::NOT_FOUND,
@@ -579,7 +555,6 @@ mod api_routing_tests {
             resp.status()
         );
 
-        // Test GET request to parse/reasoning
         let req = Request::builder()
             .method("GET")
             .uri("/parse/reasoning")
@@ -588,7 +563,6 @@ mod api_routing_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Should not accept GET
         assert!(
             resp.status() == StatusCode::METHOD_NOT_ALLOWED
                 || resp.status() == StatusCode::NOT_FOUND,
@@ -599,7 +573,6 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// Both endpoints select the Qwen3 table and leave the other part of the text as written.
     #[tokio::test]
     async fn both_routes_read_the_same_named_table() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -638,7 +611,6 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// The one tool the cases declare.
     fn weather_tools() -> serde_json::Value {
         json!([{
             "type": "function",
@@ -649,7 +621,6 @@ mod api_routing_tests {
         }])
     }
 
-    /// The status and the JSON that `path` answers to `payload`.
     async fn answer(
         app: &axum::Router,
         path: &str,
@@ -669,9 +640,6 @@ mod api_routing_tests {
         (status, serde_json::from_slice(&body).unwrap())
     }
 
-    /// The two routes in a row under a table that frames each message (`inkling`): the reasoning
-    /// route takes the thought out and hands the rest on with the frame of each message as the
-    /// model wrote it, and of that text the function-call route reads the answer and both calls.
     #[tokio::test]
     async fn a_framed_text_the_reasoning_route_hands_on_reads_its_answer_and_both_calls() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -719,9 +687,6 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// The reasoning route alone under a table that frames each message (`inkling`): a turn with
-    /// no call is the thought and the answer as the table reads them, the answer without its
-    /// frame, with a thought before it or with none, and with its end mark or cut short of it.
     #[tokio::test]
     async fn a_framed_turn_with_no_call_reads_its_answer_alone_on_the_reasoning_route() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -751,12 +716,6 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// Where its table meets a call, with no tool declared, the reasoning route hands the text on
-    /// with the call as the model wrote it and, under a table that frames its messages, with
-    /// the frame of each message; only a marker that also opens the thought is not shown, and
-    /// neither text here holds one: a call the table gives up (under `inkling` a message that
-    /// names a tool and writes no call, handed on with every frame), and a call it tells (under
-    /// `lfm2.5` a list of calls between its markers, handed on with them).
     #[tokio::test]
     async fn a_call_the_table_tells_or_gives_up_is_handed_on_as_written() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -788,9 +747,6 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// A route carries no prompt, and the prompt of `kimi_k3` opens the answer by a marker of its
-    /// own: a text that ends with the close of that answer began inside it, so both routes read
-    /// the close and give the answer back without it.
     #[tokio::test]
     async fn an_answer_the_prompt_opened_is_read_to_its_close_on_both_routes() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -819,7 +775,6 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// The registered format defines how a whole response is read without a prompt.
     #[tokio::test]
     async fn a_thought_name_reads_its_tag_pair_the_closing_tag_alone_and_no_tag() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -917,7 +872,6 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// The function route preserves argument bytes and applies the same size limit to each table.
     #[tokio::test]
     async fn the_function_route_reads_calls_in_the_selected_format() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -967,7 +921,6 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// Both parse routes accept every registered table name.
     #[tokio::test]
     async fn every_name_a_table_answers_to_is_read_on_both_routes() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -996,16 +949,13 @@ mod api_routing_tests {
     }
 }
 
-/// The plain-body routes of the admin plane (the two parse routes, the two
-/// profile routes) refuse a body the type does not take in the control
-/// plane's envelope (`{"error", "code"}`), as the worker, WASM module and
-/// tokenizer routes do, not with the framework's text/plain answer.
+/// The plain-body routes of the admin plane (the two parse routes, the two profile routes) refuse a
+/// body the type does not take in the control plane's envelope (`{"error", "code"}`), not with the
+/// framework's text/plain answer.
 #[cfg(test)]
 mod admin_body_refusals {
     use super::*;
 
-    /// The status and the body of `body` posted to `path` under
-    /// `content_type` (no header when `None`).
     async fn post(
         app: &axum::Router,
         path: &str,
@@ -1028,8 +978,6 @@ mod admin_body_refusals {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// `text` is the control plane's envelope: an `error` string and the
-    /// code `BAD_REQUEST`; the panic names the route and the body otherwise.
     fn assert_refusal(case: &str, status: StatusCode, text: &str) {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {text}");
         let body: serde_json::Value = serde_json::from_str(text)
@@ -1038,15 +986,6 @@ mod admin_body_refusals {
         assert!(body["error"].is_string(), "{case}: {text}");
     }
 
-    /// An array, null, a string and broken JSON under `application/json`
-    /// are a 400 in the envelope on the parse routes and on `/start_profile`;
-    /// `/stop_profile` refuses the same bodies but an array, which serde
-    /// reads as a struct of defaults from an empty positional form. An object
-    /// under no content type is refused on the parse routes, whose body is
-    /// required, and read as no body on the profile routes, whose optional
-    /// form reads a request without a content-type header as no body, as
-    /// the framework's does. A profile route with no body at all answers as
-    /// it does with an empty object: the defaults.
     #[tokio::test]
     async fn the_plain_body_routes_refuse_a_body_the_type_does_not_take_in_the_envelope() {
         let ctx = ParserTestContext::new(vec![]).await;

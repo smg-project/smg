@@ -535,8 +535,8 @@ async fn a_hello_behind_a_queue_that_its_asker_read_does_not_say_that_it_states_
     link.lets_go(9);
     assert!(states_all(&link, PAGED), "the host let the ticket go");
 
-    // Three dispatch deadlines behind the longest wait the answer stated, since a turn told inside
-    // that wait stands behind it.
+    // A ticket its asker read and never let go holds for the answer's longest wait and three
+    // dispatch deadlines more, since a turn told inside that wait stands behind it.
     let mut asked = Box::pin(link.ask(request(2), budget));
     assert!(poll(asked.as_mut()).is_pending());
     assert_eq!(within(peer.requests.next()).await, Some(request(2)));
@@ -707,7 +707,7 @@ async fn a_session_that_stood_refuses_its_pages_by_their_name_alone() {
 
 #[test]
 fn a_lease_never_dispatched_leaves_the_table_once_no_file_remembers_it() {
-    // 120 seconds is the time a file remembers a lease behind that end. The table is pruned at a
+    // A file remembers a lease for 120 seconds past its dispatch deadline. The table is pruned at a
     // hello alone: a lease never dispatched nor reported stays until the first hello past that age.
     let link = Link::idle();
     held(&link, 4, 8);
@@ -837,7 +837,6 @@ fn pins_of(link: &Link, keys: std::ops::RangeInclusive<u64>) {
 
 #[test]
 fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
-    // Pages of pins alone would have its controller free every lease it holds.
     let link = Link::idle();
     pins_of(&link, 1..=2_049);
     let frames = link.shared.hello(GATEWAY, LEADER_TERM, PAGED);
@@ -877,6 +876,8 @@ fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
     let frame = numbered(u64::MAX, u64::MAX, gateway_frame::Frame::HelloPage(page));
     assert!(frame.encoded_len() <= MAX_FRAME, "{}", frame.encoded_len());
 
+    // More leases than a hello counts list no pin either: pages of pins alone would have the
+    // controller free every lease the link holds.
     held(&link, u64::from(HELLO_LEASES) + 1, 8);
     assert_eq!(paged(&link, PAGED).0, (0, 0));
 }

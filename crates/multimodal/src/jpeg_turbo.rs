@@ -1,22 +1,5 @@
-//! Runtime (dlopen) binding to libjpeg-turbo's TurboJPEG API for JPEG decode.
-//!
-//! PIL/Pillow (and so vLLM) decode with libjpeg-turbo's defaults: accurate (islow) integer IDCT
-//! and "fancy" (bilinear) chroma upsampling. The pure-Rust `image`/`zune-jpeg` decoder differs by
-//! a few levels per pixel, which the vision encoder amplifies into a large embedding shift
-//! (TokenSpeed's multimodal accuracy diverges from vLLM). Decoding through libjpeg-turbo with the
-//! same defaults matches vLLM's pixels.
-//!
-//! libturbojpeg is loaded at runtime (`dlopen`), not linked, so the crate and its consumers (the
-//! Python bindings, CI builds without libturbojpeg) compile on any platform with no build script.
-//! Where the library is absent, `decode_jpeg_rgb` returns `None` and the caller falls back to
-//! the pure-Rust decoder.
-//!
-//! CMYK and YCCK JPEGs (four components, usually with an Adobe APP14 marker) are decoded as CMYK,
-//! the one output TurboJPEG offers for them, and converted to RGB the way PIL converts them: see
-//! [`pil_cmyk_to_rgb`].
-//!
-//! This module is one of the crate's FFI surfaces (with `webp_native` and the optional
-//! `opencv_buffer`), so it locally overrides the workspace-wide `unsafe_code = "deny"`.
+//! Runtime (dlopen) binding to libjpeg-turbo's TurboJPEG, decoding with Pillow's defaults so pixels
+//! match vLLM; without the library `decode_jpeg_rgb` returns `None` for the pure-Rust fallback.
 #![allow(unsafe_code)]
 
 use std::{
@@ -34,11 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::buffer_pool;
 
 type TjHandle = *mut c_void;
-/// TurboJPEG pixel formats (`enum TJPF`).
 const TJPF_RGB: c_int = 0;
 const TJPF_GRAY: c_int = 6;
 const TJPF_CMYK: c_int = 11;
-/// TurboJPEG JPEG colorspaces (`enum TJCS`) as `tjDecompressHeader3` reports them.
 const TJCS_GRAY: c_int = 2;
 const TJCS_CMYK: c_int = 3;
 const TJCS_YCCK: c_int = 4;
@@ -73,27 +54,22 @@ type TjGetErrorCode = unsafe extern "C" fn(TjHandle) -> c_int;
 /// have followed it (`TurboJpeg::warned`), or `TJERR_FATAL` (1), a fatal error with no warning.
 const TJERR_WARNING: c_int = 0;
 
-/// Resolved TurboJPEG entry points. Holds the loaded `Library` so the function
-/// pointers stay valid for the process lifetime.
 struct TurboJpeg {
     _lib: Library,
     init: TjInitDecompress,
     header: TjDecompressHeader3,
     decompress: TjDecompress2,
     destroy: TjDestroy,
-    /// TurboJPEG 2.0 and later; a 1.x library has no such reading, and every
-    /// non-zero return is a failure with it.
+    /// TurboJPEG 2.0 and later; with a 1.x library every non-zero return is a failure.
     error_code: Option<TjGetErrorCode>,
 }
 
 impl TurboJpeg {
-    /// Whether the last call on `handle` raised a warning: a defect (stray bytes before a marker, a
-    /// corrupt scan, a scan ending early) that the library read past before returning -1. The flag
-    /// is set at the call's first warning and never cleared, so a fatal error after a warning in
-    /// the same call reads as a warning too: the caller checks the frame itself. A 1.x library,
-    /// without the reading, warns of nothing.
+    /// The warning flag is set at the call's first warning and never cleared, so a fatal error
+    /// after it reads as warned too.
     ///
     /// # Safety
+    ///
     /// `handle` is a live handle of this library, and the call read is the last one made on it.
     unsafe fn warned(&self, handle: TjHandle) -> bool {
         self.error_code
@@ -106,8 +82,6 @@ impl TurboJpeg {
 unsafe impl Send for TurboJpeg {}
 unsafe impl Sync for TurboJpeg {}
 
-/// The names the library is tried under: the runtime soname first (shipped
-/// by the runtime package), then the dev symlink and common macOS names.
 const CANDIDATES: &[&str] = &[
     "libturbojpeg.so.0",
     "libturbojpeg.so",
@@ -119,18 +93,14 @@ fn load_turbojpeg() -> Option<TurboJpeg> {
     load_turbojpeg_from(CANDIDATES)
 }
 
-/// Load the library under the first of `candidates` the loader resolves, or `None`; a test passes
-/// candidates that resolve to nothing, without touching the process-wide binding.
 fn load_turbojpeg_from(candidates: &[&str]) -> Option<TurboJpeg> {
     // SAFETY: loading a system shared library by name; we only resolve the five
     // documented TurboJPEG symbols below and keep the handle for their lifetime.
     let lib = candidates
         .iter()
         .find_map(|name| unsafe { Library::new(name) }.ok())?;
-    // SAFETY: each symbol is resolved against the just-loaded library with the
-    // signature documented by the TurboJPEG API. We copy the bare function
-    // pointers out (dropping the borrowing `Symbol`s) and keep `lib` alive in
-    // the returned struct, so the pointers remain valid.
+    // SAFETY: each symbol has its documented TurboJPEG signature; the bare pointers are copied out
+    // and `lib` stays alive in the returned struct, so they remain valid.
     let (init, header, decompress, destroy, error_code) = unsafe {
         let init: Symbol<TjInitDecompress> = lib.get(b"tjInitDecompress\0").ok()?;
         let header: Symbol<TjDecompressHeader3> = lib.get(b"tjDecompressHeader3\0").ok()?;
@@ -155,7 +125,6 @@ fn load_turbojpeg_from(candidates: &[&str]) -> Option<TurboJpeg> {
     })
 }
 
-/// Process-wide cached TurboJPEG binding, or `None` if the library is absent.
 fn turbojpeg() -> Option<&'static TurboJpeg> {
     static TJ: OnceLock<Option<TurboJpeg>> = OnceLock::new();
     TJ.get_or_init(load_turbojpeg).as_ref()
@@ -165,39 +134,26 @@ fn turbojpeg() -> Option<&'static TurboJpeg> {
 /// `decode_image_bytes` reserves it on the RGB size, so a CMYK JPEG refused here may decode there.
 const MAX_DECODED_BYTES: usize = 512 * 1024 * 1024;
 
-/// Byte length of a `w` x `h` buffer of `channels` bytes per pixel, or `None`
-/// if it overflows or exceeds `MAX_DECODED_BYTES`.
 fn decoded_buffer_len(w: usize, h: usize, channels: usize) -> Option<usize> {
     w.checked_mul(h)?
         .checked_mul(channels)
         .filter(|&n| n <= MAX_DECODED_BYTES)
 }
 
-/// One CMYK pixel as libjpeg hands it out (a YCCK source already converted to CMYK), to the RGB
-/// PIL produces for it.
-///
-/// PIL reads every four-component JPEG as raw mode `CMYK;I` (bytes inverted, Adobe marker or not),
-/// and `convert("RGB")` applies libImaging/Convert.c's `cmyk2rgb` to `C' = 255 - C`, ...: with
-/// `nk = 255 - K'`, `R = CLIP8(nk - MULDIV255(C', nk))`, likewise G from M' and B from Y'.
-/// `MULDIV255(a, b)` is `(t + (t >> 8)) >> 8` for `t = a * b + 128` (a rounded `a * b / 255`).
-/// On libjpeg's bytes that is `R = MULDIV255(C, K)`: `K - MULDIV255(255 - C, K)` equals it for
-/// every pair of bytes (a test checks all 65,536), so the clip never engages.
+/// PIL reads every four-component JPEG as inverted `CMYK;I` and applies `cmyk2rgb`; on libjpeg's
+/// bytes that equals `R = MULDIV255(C, K)` for every byte pair, so the clip never engages.
 #[inline]
 pub fn pil_cmyk_to_rgb(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
     let k = u32::from(k);
     let channel = |ink: u8| {
         let t = u32::from(ink) * k + 128;
-        // At most (255 * 255 + 128 + 254) >> 8 = 255: fits.
         ((t + (t >> 8)) >> 8) as u8
     };
     [channel(c), channel(m), channel(y)]
 }
 
-/// Convert a packed CMYK8 buffer (as decoded by libjpeg) to packed RGB8, PIL's way, in place:
-/// pixel `i` is read from `4i..4i+4` before `3i..3i+3` is written, so no unread byte is overwritten
-/// and the decoded buffer stays the one allocation `MAX_DECODED_BYTES` bounds. On AArch64 and
-/// x86-64 the vector unit does sixteen pixels at a time in 16-bit lanes; the rest, and every other
-/// target, is the formula.
+/// Pixel `i` is read from `4i..4i+4` before `3i..3i+3` is written, so no unread byte is
+/// overwritten.
 fn cmyk_to_rgb_like_pil(mut buf: Vec<u8>) -> Vec<u8> {
     let pixels = buf.len() / 4;
     #[cfg(target_arch = "aarch64")]
@@ -211,8 +167,6 @@ fn cmyk_to_rgb_like_pil(mut buf: Vec<u8>) -> Vec<u8> {
     buf
 }
 
-/// Pixels `from` onwards of `buf` (`4 * n` bytes of CMYK) converted in place
-/// to RGB at `3i` by the pixel formula; returns `n`.
 fn convert_pixels(buf: &mut [u8], from: usize) -> usize {
     let pixels = buf.len() / 4;
     for i in from..pixels {
@@ -229,9 +183,6 @@ mod neon {
         vld4q_u8, vmlal_high_u8, vmlal_u8, vshrn_n_u16, vshrq_n_u16, vst3q_u8,
     };
 
-    /// The leading whole blocks of sixteen CMYK pixels of `buf` (`4 * n` bytes) converted in place
-    /// to RGB at `3i`; returns the pixels done, the rest (fewer than sixteen) being the caller's.
-    /// Zero on a core without the vector unit.
     pub(super) fn convert_in_place(buf: &mut [u8]) -> usize {
         if !std::arch::is_aarch64_feature_detected!("neon") {
             return 0;
@@ -240,8 +191,6 @@ mod neon {
         unsafe { convert_blocks(buf) }
     }
 
-    /// `MULDIV255(ink, k)` on sixteen pixels in 16-bit lanes: `ink * k + 128` is at most 65,153 and
-    /// `t + (t >> 8)` at most 65,407, within a `u16`; its high byte is the scalar formula's value.
     #[inline]
     #[target_feature(enable = "neon")]
     fn muldiv255(ink: uint8x16_t, k: uint8x16_t) -> uint8x16_t {
@@ -260,11 +209,9 @@ mod neon {
         let base = buf.as_mut_ptr();
         let mut i = 0;
         while i < full {
-            // SAFETY: `i + 16 <= full <= pixels`, so the 64 bytes read at
-            // `4 * i` and the 48 bytes written at `3 * i` (which end before
-            // `4 * i + 64`) lie within `buf`; the read completes before the
-            // write, so their overlap within this block is harmless, and no
-            // pixel still to be read is overwritten.
+            // SAFETY: `i + 16 <= full <= pixels`, so the 64 bytes read at `4 * i` and the 48
+            // written at `3 * i` lie within `buf`; the read completes before the write, so no
+            // unread pixel is overwritten.
             unsafe {
                 let pixel = vld4q_u8(base.add(4 * i).cast_const());
                 let rgb = uint8x16x3_t(
@@ -280,12 +227,6 @@ mod neon {
     }
 }
 
-/// The x86-64 path of the CMYK conversion: sixteen pixels per step, the four planes gathered with
-/// byte shuffles, `MULDIV255` in 16-bit lanes, the three result planes rejoined with the
-/// channel-run module's shuffles. Dispatched by `multiversion`; the clone for a core without AVX2
-/// is the pixel formula. No `unsafe` of its own: words move through `bytemuck` casts of exact-size
-/// arrays. A build with AVX2 on for all of its code runs the pixel formula and calls no kernel:
-/// `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(
     target_feature = "avx2",
@@ -304,8 +245,6 @@ mod avx2 {
 
     use crate::vision::rgb_runs::avx2::{interleave16, kernel_or_plain, place};
 
-    /// The leading whole blocks of sixteen CMYK pixels of `buf` (`4 * n` bytes) converted in place
-    /// to RGB at `3i`; returns the pixels done, the rest being the caller's. Zero without AVX2.
     pub(super) fn convert_in_place(buf: &mut [u8]) -> usize {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return 0;
@@ -318,8 +257,6 @@ mod avx2 {
         kernel_or_plain!(convert_blocks_avx2(buf), super::convert_pixels(buf, 0))
     }
 
-    /// The masks gathering plane `p` of sixteen four-byte pixels from the block's four words: byte
-    /// `i` is source byte `4 i + p`, in word `i / 4`.
     const fn plane_masks(p: usize) -> [[u8; 16]; 4] {
         let mut masks = [[0x80; 16]; 4];
         let mut word = 0;
@@ -353,8 +290,6 @@ mod avx2 {
         )
     }
 
-    /// `MULDIV255(ink, k)` on sixteen pixels in 16-bit lanes, as `neon::muldiv255`: the sums stay
-    /// within a `u16` (`t + (t >> 8)` is at most 65,407).
     #[inline]
     #[target_feature(enable = "avx2")]
     fn muldiv255(ink: __m128i, k: __m128i) -> __m128i {
@@ -373,8 +308,6 @@ mod avx2 {
         _mm_packus_epi16(_mm_srli_epi16::<8>(low), _mm_srli_epi16::<8>(high))
     }
 
-    /// Reads the 64 bytes at `4 i` before writing the 48 bytes at `3 i` (which end before
-    /// `4 i + 64`), so no pixel still to be read is overwritten.
     #[target_feature(enable = "avx2")]
     fn convert_blocks_avx2(buf: &mut [u8]) -> usize {
         let pixels = buf.len() / 4;
@@ -395,8 +328,6 @@ mod avx2 {
         full
     }
 
-    /// The leading whole blocks of sixteen pixels of [`super::spread_levels`], spread in place;
-    /// returns the pixels done, the rest being the caller's. Zero on a core without AVX2.
     pub(super) fn spread_in_place(buf: &mut [u8]) -> usize {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return 0;
@@ -412,8 +343,6 @@ mod avx2 {
         })
     }
 
-    /// The masks that write sixteen levels as sixteen pixels: byte `i` of
-    /// output word `word` is pixel `(16 word + i) / 3`'s level.
     const fn spread_masks() -> [[u8; 16]; 3] {
         let mut masks = [[0; 16]; 3];
         let mut word = 0;
@@ -429,8 +358,6 @@ mod avx2 {
     }
     const SPREAD: [[u8; 16]; 3] = spread_masks();
 
-    /// Reads the sixteen levels at `2 n + i` before writing the 48 bytes at `3 i`, which end at or
-    /// before `2 n + i + 16`, the first level of the next block.
     #[target_feature(enable = "avx2")]
     fn spread_blocks_avx2(buf: &mut [u8]) -> usize {
         let pixels = buf.len() / 3;
@@ -451,12 +378,8 @@ mod avx2 {
     }
 }
 
-/// The gray levels in the last third of `buf` (`3 * n` bytes) spread in place to `n` RGB pixels,
-/// each level written to its pixel's three bytes, as the library's own gray-to-RGB step does.
-/// Level `p` sits at `2 n + p` and is read before pixel `p` is written to `3 p..3 p + 3`, which
-/// ends at or before `2 n + p + 1`, so no level still to be read is overwritten. With AVX2 on
-/// x86-64 the vector unit spreads sixteen levels a step; the rest, and every other target, is
-/// [`spread_pixels`].
+/// Level `p` of the `n` levels in the last third of `buf` sits at `2 n + p` and is read before
+/// pixel `p` is written to `3 p..3 p + 3`, so no level still to be read is overwritten.
 fn spread_levels(buf: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
     let start = avx2::spread_in_place(buf);
@@ -465,10 +388,8 @@ fn spread_levels(buf: &mut [u8]) {
     spread_pixels(buf, start);
 }
 
-/// Pixels `from` onwards of [`spread_levels`]: blocks of 64 levels copied out of the buffer, then
-/// written as overlapping four-byte words (`level * 0x010101`) into a row copied to the pixels, a
-/// word a pixel; the last pixels one at a time. A block of 64 pixels from `p` writes
-/// `3 p..3 p + 192`, which ends at or before the first level after the block, `2 n + p + 64`.
+/// A block of 64 pixels from `p` writes `3 p..3 p + 192`, which ends at or before the first level
+/// after the block, `2 n + p + 64`.
 fn spread_pixels(buf: &mut [u8], from: usize) {
     const BLOCK: usize = 64;
     let n = buf.len() / 3;
@@ -495,11 +416,8 @@ pub fn turbojpeg_available() -> bool {
     turbojpeg().is_some()
 }
 
-/// What a process does when the library cannot be loaded.
-///
-/// `Prefer` (the default) decodes with the pure-Rust decoder then, whose pixels differ from the
-/// reference decoder's by a few levels on a share of every JPEG's bytes. `Require` refuses to
-/// come up without the library, for a deployment whose pixels must be the reference decoder's.
+/// What the process does when libjpeg-turbo cannot be loaded: decode with pure Rust, or fail
+/// [`enforce_policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TurboJpegPolicy {
@@ -518,7 +436,6 @@ impl TurboJpegPolicy {
         }
     }
 
-    /// Canonical lowercase name.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Prefer => "prefer",
@@ -542,7 +459,7 @@ impl FromStr for TurboJpegPolicy {
     }
 }
 
-/// The library could not be loaded and the policy is [`TurboJpegPolicy::Require`].
+/// libjpeg-turbo could not be loaded and the policy is [`TurboJpegPolicy::Require`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
     "libturbojpeg.so.0 (libjpeg-turbo's TurboJPEG library) could not be loaded and the TurboJPEG \
@@ -552,14 +469,12 @@ impl FromStr for TurboJpegPolicy {
 )]
 pub struct TurboJpegUnavailable;
 
-/// Apply `policy` to this process: `Ok` unless the policy requires the
-/// library and the loader did not find it.
+/// Apply `policy` to this process: `Ok` unless the policy requires libjpeg-turbo and the loader
+/// did not find it.
 pub fn enforce_policy(policy: TurboJpegPolicy) -> Result<(), TurboJpegUnavailable> {
     enforce(policy, turbojpeg_available())
 }
 
-/// The decision for an availability the caller states: the process-wide
-/// loader's in [`enforce_policy`], a stated one in tests.
 fn enforce(policy: TurboJpegPolicy, available: bool) -> Result<(), TurboJpegUnavailable> {
     match policy {
         TurboJpegPolicy::Require if !available => Err(TurboJpegUnavailable),
@@ -572,7 +487,6 @@ pub fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
 }
 
-/// What a JPEG's frame header says: the dimensions and the component count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameHeader {
     pub(crate) width: i32,
@@ -580,18 +494,12 @@ pub(crate) struct FrameHeader {
     pub(crate) components: u8,
 }
 
-/// The first marker segment of `bytes` whose marker `wanted` accepts: the marker, its payload and
-/// the offset of what follows the segment. Fill bytes, stray bytes before a marker, a stuffed zero
-/// (`FF 00`; defects both decoders warn of and read past) and the standalone markers (restart
-/// markers, SOI, TEM) are stepped over. The walk ends at the end of the image, at a segment cut
-/// short, and at the scan header unless that is the one wanted: no walk crosses the scan's data.
 fn segment(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> Option<(u8, &[u8], usize)> {
     if !is_jpeg(bytes) {
         return None;
     }
     let mut at = 2;
     loop {
-        // Stray bytes before a marker are stepped over to the next 0xFF, as libjpeg does.
         at += bytes.get(at..)?.iter().position(|&byte| byte == 0xFF)?;
         let marker = *bytes.get(at + 1)?;
         match marker {
@@ -621,34 +529,21 @@ fn segment(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> Option<(u8, &[u8], usiz
     }
 }
 
-/// The bytes of a JPEG up to the end of the first scan header, by [`segment`]'s walk: every table,
-/// the frame header and the metadata before the entropy-coded data. `None` where the walk meets
-/// no scan header.
 pub(crate) fn header_part(bytes: &[u8]) -> Option<&[u8]> {
     let (_, _, end) = segment(bytes, |marker| marker == 0xDA)?;
     bytes.get(..end)
 }
 
-/// Whether `marker` opens a frame header: SOF0 to SOF15, less DHT, JPG and
-/// DAC, which share the range.
 fn is_frame_header(marker: u8) -> bool {
     matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC)
 }
 
-/// The frame header of a JPEG, read from its marker segments. `None` when the scan or the end of
-/// the image comes before a frame header, or a segment is cut short.
-///
-/// The TurboJPEG header call reports the same when it can classify the frame's sampling;
-/// libjpeg-turbo 2.x refuses a frame whose components are sampled unlike each other (a CMYK file
-/// with subsampled inks and a full-resolution black) with "Could not determine subsampling type",
-/// though its decoder takes it. This reader supplies the component count for such a frame whose
-/// dimensions agree with the call's (`fallback_frame`).
+/// libjpeg-turbo 2.x's header call refuses a frame whose components are sampled unlike each other,
+/// though its decoder takes it; this reader then supplies the component count.
 pub(crate) fn frame_header(bytes: &[u8]) -> Option<FrameHeader> {
     frame_header_end(bytes).map(|(frame, _)| frame)
 }
 
-/// [`frame_header`] and the offset in `bytes` behind its segment, which tells
-/// it apart from another frame header of the same dimensions.
 pub(crate) fn frame_header_end(bytes: &[u8]) -> Option<(FrameHeader, usize)> {
     let (_, payload, end) = segment(bytes, is_frame_header)?;
     let (&[_precision, h0, h1, w0, w1, components], _) = payload.split_first_chunk::<6>()?;
@@ -663,26 +558,14 @@ pub(crate) fn frame_header_end(bytes: &[u8]) -> Option<(FrameHeader, usize)> {
     })
 }
 
-/// Where a JPEG's data ends, read behind the scan header as libjpeg reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
-    /// At the end-of-image marker.
     Marker,
-    /// Behind a segment libjpeg reads past, with no marker after it: the
-    /// entropy-coded data ended at that segment's marker.
     Segment,
-    /// With no marker behind the scan header: in the entropy-coded data, or
-    /// in bytes behind it that hold no marker.
     Data,
-    /// At a marker libjpeg refuses behind a scan, at a segment with a length
-    /// libjpeg refuses, or with no scan header.
     Refused,
 }
 
-/// Where a JPEG's data ends and what the walk to it stepped over: a scan
-/// header, which libjpeg refuses behind a single-scan frame's scan, and a
-/// table segment (DHT, DAC, DQT, DRI), which libjpeg parses there and
-/// refuses when malformed, where the walk only steps over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScanEnd {
     end: End,
@@ -690,11 +573,6 @@ struct ScanEnd {
     table: bool,
 }
 
-/// Where a JPEG's data ends, read behind the scan header as libjpeg reads it. A stuffed zero
-/// (`FF 00`), fill bytes, restart markers and TEM are data. A segment is stepped over by its
-/// length, so a marker in its payload is not the image's and the data may end inside it; scan
-/// headers and tables are noted, since libjpeg parses them. A marker libjpeg refuses (a second
-/// SOI, a frame header, a reserved marker) fails the file, so none behind it is the end either.
 fn scan_end(bytes: &[u8]) -> ScanEnd {
     let mut tail = ScanEnd {
         end: End::Refused,
@@ -723,8 +601,6 @@ fn scan_end(bytes: &[u8]) -> ScanEnd {
                 tail.end = End::Marker;
                 return tail;
             }
-            // The segments libjpeg reads behind a scan: DHT, DAC, DQT, DRI, DNL, the next scan's
-            // header (SOS), application segments and comments. The length counts its own two bytes.
             0xC4 | 0xCC | 0xDA..=0xDD | 0xE0..=0xEF | 0xFE => {
                 tail.end = End::Segment;
                 let (Some(&high), Some(&low)) = (bytes.get(at + 2), bytes.get(at + 3)) else {
@@ -732,8 +608,6 @@ fn scan_end(bytes: &[u8]) -> ScanEnd {
                 };
                 let length = usize::from(u16::from_be_bytes([high, low]));
                 match marker {
-                    // The next scan's header: libjpeg refuses a length short of its own bytes;
-                    // whether a second scan is refused depends on the frame, the caller's to read.
                     0xDA => {
                         if length < 2 {
                             tail.end = End::Refused;
@@ -741,8 +615,6 @@ fn scan_end(bytes: &[u8]) -> ScanEnd {
                         }
                         tail.scan_header = true;
                     }
-                    // A table or the restart interval: libjpeg refuses a length short of its own
-                    // bytes (four for the restart interval).
                     0xC4 | 0xCC | 0xDB | 0xDD => {
                         if length < 2 || (marker == 0xDD && length != 4) {
                             tail.end = End::Refused;
@@ -750,14 +622,10 @@ fn scan_end(bytes: &[u8]) -> ScanEnd {
                         }
                         tail.table = true;
                     }
-                    // An application segment, a comment or the line count:
-                    // skipped by the length past its own two bytes, nothing
-                    // for a shorter one.
                     _ => {}
                 }
                 at += 2 + length.max(2);
             }
-            // A second start of image, a frame header or a reserved marker: libjpeg fails the file.
             _ => {
                 tail.end = End::Refused;
                 return tail;
@@ -766,43 +634,21 @@ fn scan_end(bytes: &[u8]) -> ScanEnd {
     }
 }
 
-/// Whether a JPEG is decoded in one scan: a sequential frame whose first scan names every
-/// component. libjpeg reads such a file row by row and the reference decoder serves the rows as
-/// they come; a progressive or multi-scan file is read through to its end marker before the
-/// first row.
 fn single_scan(bytes: &[u8]) -> bool {
     let Some((marker, frame, _)) = segment(bytes, is_frame_header) else {
         return false;
     };
-    // SOF2, SOF6, SOF10 and SOF14 are the progressive frames.
     if matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE) {
         return false;
     }
     let Some((_, scan, _)) = segment(bytes, |marker| marker == 0xDA) else {
         return false;
     };
-    // The frame's component count is the sixth byte of its header, the
-    // scan's the first of its own.
     frame
         .get(5)
         .is_some_and(|count| scan.first() == Some(count))
 }
 
-/// Whether the reference decoder serves a frame from a file that ends as this one does, read
-/// without a decode. The decoder ignores a missing end-of-image marker once every row is out,
-/// which for a single-scan file is once a marker ends its entropy-coded data. It refuses:
-/// - a file whose entropy-coded data runs out (a scan cut short, or a bare end with nothing behind
-///   it), or a marker libjpeg refuses;
-/// - a progressive or multi-scan file that does not reach its end marker (read through to it
-///   before the first row);
-/// - a second scan header behind a single-scan frame's scan, end marker or not;
-/// - a malformed table there, end marker or not, which the walk cannot tell from a valid one.
-///
-/// Three files the reference serves are refused here: a single-scan file whose data is followed by
-/// bytes holding no marker (the walk cannot tell them from the data); one whose data is followed
-/// by a valid table, with or without the end marker (no encoder writes it); and one with a restart
-/// interval whose scan data holds a reserved marker, which libjpeg resyncs past at the next
-/// restart boundary where the walk reads a marker it refuses.
 pub(crate) fn end_is_served(bytes: &[u8]) -> bool {
     let tail = scan_end(bytes);
     match tail.end {
@@ -812,8 +658,7 @@ pub(crate) fn end_is_served(bytes: &[u8]) -> bool {
     }
 }
 
-/// Two alternating bytes carried in a frame's last row into the decode, so a pooled buffer filled
-/// with one byte never reads as written. A real last row that matches falls back to pure Rust.
+/// A warned decode whose real last row matches the sentinel falls back to pure Rust.
 const SENTINEL_ROW: [u8; 2] = [0x5A, 0xA5];
 
 fn write_sentinel(row: &mut [u8]) {
@@ -828,12 +673,8 @@ fn holds_sentinel(row: &[u8]) -> bool {
         .all(|(byte, pattern)| byte == pattern)
 }
 
-/// The frame taken when the header call read the frame and refused only its sampling: the
-/// library's dimensions (filled before the refusal) with the component count from the marker
-/// reader, whose frame must be the one the library read (the dimensions agree); a file whose
-/// markers read two ways would size the buffer by a frame the library never writes, and the
-/// sentinel would prove nothing. Four components decode as CMYK and three as RGB; the decoder has
-/// no colour conversion for any other count.
+/// The marker reader's frame must have the library's dimensions, else the buffer could be sized for
+/// a frame the library never writes.
 fn fallback_frame(w: c_int, h: c_int, frame: Option<FrameHeader>) -> Option<(c_int, c_int, bool)> {
     let frame = frame?;
     (matches!(frame.components, 3 | 4) && (frame.width, frame.height) == (w, h)).then_some((
@@ -843,23 +684,12 @@ fn fallback_frame(w: c_int, h: c_int, frame: Option<FrameHeader>) -> Option<(c_i
     ))
 }
 
-/// Decode a JPEG to an RGB8 `DynamicImage` via libjpeg-turbo (PIL-compatible defaults). A CMYK or
-/// YCCK JPEG is decompressed to CMYK, the only output TurboJPEG offers for it, and converted with
-/// [`pil_cmyk_to_rgb`]. A grayscale JPEG whose header the library read with no warning, and whose
-/// frame is wide enough for the spread to pay (`levels_pay`), is decompressed to its levels and
-/// spread to RGB as the library's own gray-to-RGB step spreads them; a frame of levels is kept by
-/// the same rule as an RGB frame, and one that rule cannot settle from its levels is decoded
-/// again to RGB. A frame the library finished with a warning (a defect in the data it decoded
-/// past) is returned as the reference decoder returns it, unless the file ends where that decoder
-/// refuses it (`end_is_served`). Returns `None` on any failure, including libturbojpeg not being
-/// available at runtime, so the caller can fall back to the pure-Rust decoder.
+/// Decode a JPEG to an RGB8 `DynamicImage` via libjpeg-turbo, matching PIL's pixels; `None` when
+/// the bytes are not a JPEG, the library is absent, or the decode fails.
 pub fn decode_jpeg_rgb(bytes: &[u8]) -> Option<DynamicImage> {
     decode_jpeg_rgb_beside(bytes, 0)
 }
 
-/// [`decode_jpeg_rgb`] where `held` bytes stand beside the pixel buffer until
-/// the decode ends (the coefficients of a frame decoded whole): the buffer is
-/// held to [`MAX_DECODED_BYTES`] with them.
 pub(crate) fn decode_jpeg_rgb_beside(bytes: &[u8], held: usize) -> Option<DynamicImage> {
     if !is_jpeg(bytes) {
         return None;
@@ -867,54 +697,11 @@ pub(crate) fn decode_jpeg_rgb_beside(bytes: &[u8], held: usize) -> Option<Dynami
     decode_with(turbojpeg()?, bytes, held)
 }
 
-/// [`decode_jpeg_rgb_beside`] through the binding `tj`.
 fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage> {
-    // SAFETY:
-    // - `tj.init` returns a handle that is null-checked before use; every early
-    //   return below calls `tj.destroy(handle)` first, so the handle is freed
-    //   exactly once and never used after destruction.
-    // - `bytes` is a live `&[u8]`; its ptr/len describe a valid immutable region
-    //   for the duration of the calls (libjpeg-turbo only reads it).
-    // - `buf` is an owned `Vec<u8>` whose length is exactly `w*h*channels`
-    //   (overflow-checked) from the dimensions the header call read (when it
-    //   refuses only the sampling, the frame header adds the component count
-    //   and must name the same dimensions, `fallback_frame`; the decoder
-    //   never writes past the size it is given), with `channels` the
-    //   pixel size of the format requested (3 for `TJPF_RGB`, 4 for
-    //   `TJPF_CMYK`); a pooled buffer has a larger capacity, the length is
-    //   what matters. It is the sole alias passed to the decoder; with
-    //   `pitch=0` (=> `w*channels`) the decoder writes at most `w*h*channels`
-    //   bytes, so no out-of-bounds write occurs. The image is built only after
-    //   the write is known complete, which covers every byte of the buffer
-    //   (its contents before the write are a previous frame's, not zeros):
-    //   `rc == 0`, or -1 with the library's warning reading and the frame's
-    //   last row overwritten. The reading alone proves nothing: a fatal error
-    //   after a warning in the same call keeps it, and leaves by a long jump
-    //   before the write reaches the end of the frame, so the sentinel
-    //   written into the last row before the call stays there.
-    // - A grayscale frame that `levels_pay` admits (any other takes only the
-    //   `TJPF_RGB` call above) is first decompressed to `TJPF_GRAY` (one byte a
-    //   pixel) into the same buffer, sized for RGB as above (`channels` is
-    //   3), at `buf.as_mut_ptr() + 2*w*h` with `pitch = w`: row `r` of the
-    //   `h` rows is written at `2*w*h + r*w`, `w` bytes, so the decoder
-    //   writes at most `w*h` bytes, ending at `3*w*h`, the buffer's length.
-    //   `w` and `h` are positive and `3*w*h` passed the checked product of
-    //   `decoded_buffer_len`, so `2*w*h` neither overflows nor passes the
-    //   end, and the pointer stays inside the buffer. Before the call the
-    //   last row of levels, the `w` bytes at `3*w*h - w` (inside the levels'
-    //   third, as `w <= w*h`), is filled with the levels' sentinel, bytes
-    //   drawn from a value chosen once a process. What happens next is
-    //   `after_levels` of the call's return, the library's warning reading,
-    //   whether the file's end is served and whether that row still holds
-    //   the sentinel: the rule of the RGB call below, asked of the row of
-    //   levels. The levels are read only on `Keep`: a return of 0, or -1
-    //   with the warning reading, the end served and the row overwritten.
-    //   A row still holding the sentinel after a warning is a write that a
-    //   fatal error stopped short, or a written row that equals it; that
-    //   frame takes the `TJPF_RGB` call, sentinel first, which decides as
-    //   for every other frame. Any other return is refused, as that call
-    //   refuses it: the return and the warning reading are the same for
-    //   either pixel format, as the entropy decode is.
+    // SAFETY: the handle is null-checked and destroyed once on every path; `bytes` is only read;
+    // `buf` is exactly `w*h*channels` (checked) and the decoder writes at most that (pitch 0), or
+    // `w*h` levels at `2*w*h` (pitch `w`); pixels are read only once the write is known complete:
+    // `rc == 0`, or a warning with the last row's sentinel overwritten.
     unsafe {
         let handle = (tj.init)();
         if handle.is_null() {
@@ -930,27 +717,16 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
             &mut subsamp,
             &mut colorspace,
         );
-        // A header read in full but warned about (stray bytes before a marker, most often) has
-        // its dimensions, sampling and colorspace filled: the decode meets the same defect and
-        // keeps its frame, as the reference decoder does. A header refused after a warning reads
-        // as warned too (the flag stays set); the sampling it left unclassified tells them apart.
-        // Read before any other call on the handle.
+        // Read before any other call on the handle; a header refused after a warning also reads as
+        // warned, and the unclassified sampling tells them apart.
         let warned_header = hdr != 0 && subsamp >= 0 && tj.warned(handle);
-        // The header call fills the dimensions once it has read the frame, before it classifies
-        // the sampling; a header it could not read leaves them at zero (3.x reports -1), and the
-        // file falls back with no buffer taken and no second read on the handle.
+        // A header the library could not read leaves the dimensions at zero (3.x reports -1).
         if w <= 0 || h <= 0 {
             (tj.destroy)(handle);
             return None;
         }
-        // A CMYK or YCCK source can only come out as CMYK; everything else (YCbCr, grayscale,
-        // RGB) comes out as RGB. When the call read the frame and refused only its sampling
-        // (libjpeg-turbo 2.x on components sampled unlike each other; the call writes that refusal
-        // into the sampling before it throws), the frame header supplies the component count (the
-        // dimensions agree) and four components mean CMYK. A frame of two, or of five or more
-        // components, is refused on its sampling too and the decoder has no colour conversion for
-        // it: only three and four components take the fallback. Any other failure of the call is
-        // fatal, and the file falls back.
+        // libjpeg-turbo 2.x writes its sampling refusal into `subsamp` before it throws; only three
+        // and four components take the fallback.
         let (w, h, cmyk) = if hdr == 0 || warned_header {
             (w, h, colorspace == TJCS_CMYK || colorspace == TJCS_YCCK)
         } else if subsamp < 0 {
@@ -966,11 +742,8 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
             return None;
         };
         let (wu, hu) = (w as usize, h as usize);
-        // A one-component frame whose header came clean; a header read with a warning has a
-        // defect the decode meets again, and goes to RGB at once.
         let gray = hdr == 0 && colorspace == TJCS_GRAY;
         let (pixel_format, channels) = if cmyk { (TJPF_CMYK, 4) } else { (TJPF_RGB, 3) };
-        // Guard against absurd dimensions before allocating, counting `held` beside the buffer.
         let nbytes = match decoded_buffer_len(wu, hu, channels)
             .filter(|&n| n.saturating_add(held) <= MAX_DECODED_BYTES)
         {
@@ -983,9 +756,6 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
         // A frame under the pool's floor is kept between requests too (`take_kept`): the library
         // writes every byte of it, so nothing in it has to be zero.
         let mut buf = buffer_pool::take_kept(nbytes);
-        // A gray frame that `levels_pay` admits decodes its levels into the buffer's last third,
-        // from which `spread_levels` writes the pixels; any other takes the RGB call below. Their
-        // last row carries the sentinel into the call; `after_levels` decides what follows.
         if gray && levels_pay(w, h) {
             let last_levels = nbytes - wu;
             write_levels_sentinel(&mut buf[last_levels..]);
@@ -1000,8 +770,6 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
                 TJPF_GRAY,
                 TJFLAG_LIMITSCANS,
             );
-            // Each fact is read only where the decision needs it, in the RGB
-            // call's order: the warning, then the file's end, then the row.
             let warned = rc != 0 && tj.warned(handle);
             let served = warned && end_is_served(bytes);
             let holds = served && holds_levels_sentinel(&buf[last_levels..]);
@@ -1016,10 +784,7 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
                     return None;
                 }
                 // The second call decides a failed decode whose last row still reads as the
-                // sentinel: the `TJPF_RGB` frame tells a row the library never wrote from one whose
-                // real levels equal the sentinel, which the levels cannot. A file whose decode
-                // stopped early pays it and is refused; one whose real last row equals the
-                // sentinel pays it and is kept.
+                // sentinel, which the levels cannot tell from real levels equal to the sentinel.
                 AfterLevels::DecodeRgb => {}
             }
         }
@@ -1036,17 +801,10 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
             0, // pitch = 0 -> width * pixelsize
             h,
             pixel_format,
-            // Pillow's defaults (accurate IDCT, fancy upsampling), plus the scan bound.
             TJFLAG_LIMITSCANS,
         );
-        // A -1 after the whole frame is written is a warning: the library noted a defect in the
-        // data (stray bytes before a marker, a corrupt scan) and went on; the reference decoder
-        // serves the same pixels from the same library, so the frame is kept when the file ends
-        // where that decoder serves it (`end_is_served`) and the last row was written. Not kept:
-        // a file cut short (the library fills the rest of the frame and warns of the premature
-        // end; the reference decoder refuses it), a fatal error (it reads as a warning when one
-        // came first, and leaves the sentinel in the last row), and a library without the
-        // reading. The buffer goes back and the file falls back.
+        // A fatal error after a warning still reads as a warning, so the sentinel left in the last
+        // row is what refuses it.
         let kept = rc == 0
             || (tj.warned(handle) && end_is_served(bytes) && !holds_sentinel(&buf[last_row..]));
         (tj.destroy)(handle);
@@ -1059,33 +817,18 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
     }
 }
 
-/// Whether a gray frame of `w` x `h` is decoded to its levels: at least fourteen pixels wide, or
-/// at least four wide with at least 96 pixels (the crossover counted with cachegrind on x86-64
-/// with AVX2). Any other gray frame takes the `TJPF_RGB` call.
 fn levels_pay(w: c_int, h: c_int) -> bool {
     w >= 14 || (w >= 4 && i64::from(w) * i64::from(h) >= 96)
 }
 
-/// What the decode does after the call for a gray frame's levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AfterLevels {
-    /// Spread the levels to RGB and serve them.
     Keep,
-    /// Decode the frame again as `TJPF_RGB` into the same buffer, which
-    /// decides as for every other frame.
     DecodeRgb,
-    /// Serve nothing, as the `TJPF_RGB` call would.
     Refuse,
 }
 
-/// The rule the `TJPF_RGB` call keeps a frame by, asked of a frame of levels: `rc` is the call's
-/// return, `warned` the library's reading, `end_served` whether the file ends where the reference
-/// decoder serves it, `holds_sentinel` whether the last row of levels still holds the sentinel. A
-/// fact the answer does not need may be passed as false: all three when `rc` is 0, the last two
-/// when `warned` is false, and `holds_sentinel` when the end is not served. A row still holding
-/// the sentinel after a warning cannot tell a write a fatal error stopped short (which the RGB
-/// call refuses) from a written row that equals it (which it keeps): that frame alone is decoded
-/// again.
+/// A fact the answer does not need may be passed as false.
 fn after_levels(rc: c_int, warned: bool, end_served: bool, holds_sentinel: bool) -> AfterLevels {
     if rc == 0 {
         AfterLevels::Keep
@@ -1105,8 +848,6 @@ fn levels_sentinel_seed() -> u64 {
     *SEED.get_or_init(|| RandomState::new().hash_one(0x6772_6179_u64))
 }
 
-/// The levels' sentinel for a row of `row_len` bytes: a SplitMix64 byte stream from
-/// [`levels_sentinel_seed`], handed in words of eight bytes to `each` with the chunk's offset.
 fn levels_sentinel(row_len: usize, mut each: impl FnMut(usize, [u8; 8]) -> bool) -> bool {
     let mut state = levels_sentinel_seed();
     for chunk in 0..row_len.div_ceil(8) {
@@ -1137,16 +878,12 @@ fn holds_levels_sentinel(row: &[u8]) -> bool {
     })
 }
 
-/// The frame of `w` x `h` gray levels in the last third of `buf`, spread to
-/// RGB in place ([`spread_levels`]), as an RGB8 image.
 #[inline(never)]
 fn levels_to_rgb(w: c_int, h: c_int, mut buf: Vec<u8>) -> Option<DynamicImage> {
     spread_levels(&mut buf);
     RgbImage::from_raw(w as u32, h as u32, buf).map(DynamicImage::ImageRgb8)
 }
 
-/// Whether the library found reads a call's warning (`tjGetErrorCode`, TurboJPEG 2.0 and later),
-/// so a frame it decoded with a warning is kept; a 1.x library falls back on every -1.
 #[cfg(test)]
 pub(crate) fn turbojpeg_reads_warnings() -> bool {
     turbojpeg().is_some_and(|tj| tj.error_code.is_some())
@@ -1173,13 +910,9 @@ mod tests {
         }
         let bytes = progressive_jpeg(3);
         assert!(decode_jpeg_rgb_beside(&bytes, 0).is_some());
-        // The 8 by 8 RGB buffer and the bytes beside it pass the cap by one.
         assert!(decode_jpeg_rgb_beside(&bytes, MAX_DECODED_BYTES - 8 * 8 * 3 + 1).is_none());
     }
 
-    /// An 8x8 grey progressive JPEG of `scans` scans: the DC scan, then scans of the whole AC band.
-    /// Each Huffman table holds one code (the bit `0`) for symbol 0, so every scan codes its one
-    /// block in one byte.
     fn progressive_jpeg(scans: usize) -> Vec<u8> {
         let mut jpeg = vec![0xFF, 0xD8];
         jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
@@ -1195,15 +928,12 @@ mod tests {
         for scan in 0..scans {
             let (start, end) = if scan == 0 { (0, 0) } else { (1, 63) };
             jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, start, end, 0x00]);
-            // The code `0`, padded with one bits.
             jpeg.push(0x7F);
         }
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
         jpeg
     }
 
-    /// The decompress call holds the library's bound on progressive scans: a file above it is
-    /// refused here, and the same frame with a few scans decodes (the fallback has its own bound).
     #[test]
     fn a_progressive_jpeg_above_the_scan_bound_is_refused() {
         let fallback = |scans| {
@@ -1220,35 +950,17 @@ mod tests {
         assert!(decode_jpeg_rgb(&progressive_jpeg(600)).is_none());
     }
 
-    /// Hand-computed from PIL's arithmetic (`CMYK;I` inversion, then `cmyk2rgb`, as in
-    /// `pil_cmyk_to_rgb`): each expected value below is worked out by hand.
     #[test]
     fn pil_cmyk_to_rgb_matches_pils_arithmetic() {
-        // Raw 0 everywhere = full ink everywhere after the inversion: black.
         assert_eq!(pil_cmyk_to_rgb(0, 0, 0, 0), [0, 0, 0]);
-        // Raw 255 everywhere = no ink: white.
         assert_eq!(pil_cmyk_to_rgb(255, 255, 255, 255), [255, 255, 255]);
-        // Full magenta and yellow ink, no cyan, no black: red.
         assert_eq!(pil_cmyk_to_rgb(255, 0, 0, 255), [255, 0, 0]);
-        // Any black ink at full strength (raw K = 0) wins: nk = 0.
         assert_eq!(pil_cmyk_to_rgb(245, 243, 18, 0), [0, 0, 0]);
-        // Raw (29, 200, 60, 180) inverts to (226, 55, 195, 75), nk = 180:
-        //   R: t = 226*180+128 = 40808, (40808 + 159) >> 8 = 160, 180-160 = 20
-        //   G: t = 55*180+128 = 10028, (10028 + 39) >> 8 = 39, 180-39 = 141
-        //   B: t = 195*180+128 = 35228, (35228 + 137) >> 8 = 138, 180-138 = 42
         assert_eq!(pil_cmyk_to_rgb(29, 200, 60, 180), [20, 141, 42]);
-        // Raw (21, 40, 230, 96) inverts to (234, 215, 25, 159), nk = 96:
-        //   R: t = 22592, (22592 + 88) >> 8 = 88, 96-88 = 8
-        //   G: t = 20768, (20768 + 81) >> 8 = 81, 96-81 = 15
-        //   B: t = 2528, (2528 + 9) >> 8 = 9, 96-9 = 87
         assert_eq!(pil_cmyk_to_rgb(21, 40, 230, 96), [8, 15, 87]);
-        // Raw (200, 100, 50, 180): G rounds up (100*180/255 = 70.6 -> 71), where
-        // a truncating product would give 70.
         assert_eq!(pil_cmyk_to_rgb(200, 100, 50, 180), [141, 71, 35]);
     }
 
-    /// The buffer conversion is the pixel formula on every pixel, for every
-    /// pixel count around and across the vector block size, tails included.
     #[test]
     fn cmyk_to_rgb_like_pil_converts_every_pixel_whatever_the_count() {
         for pixels in (0..=300).chain([511, 512, 513, 1000, 4096 + 7]) {
@@ -1265,8 +977,6 @@ mod tests {
         }
     }
 
-    /// Every `(ink, k)` byte pair through the buffer conversion (the vector
-    /// path on AArch64), against the pixel formula.
     #[test]
     fn cmyk_to_rgb_like_pil_agrees_with_the_formula_on_every_ink_and_k() {
         let cmyk: Vec<u8> = (0..=255u8)
@@ -1284,8 +994,6 @@ mod tests {
         assert_eq!(cmyk_to_rgb_like_pil(cmyk), expected);
     }
 
-    /// The shortcut `MULDIV255(C, K)` is PIL's `CMYK;I` inversion followed by
-    /// `cmyk2rgb`, written out literally, on every pair of bytes.
     #[test]
     fn pil_cmyk_to_rgb_equals_pils_literal_formula_on_every_byte_pair() {
         fn muldiv255(a: i32, b: i32) -> i32 {
@@ -1320,16 +1028,12 @@ mod tests {
         })
     }
 
-    /// The three 16x16 four-component fixtures (CMYK by PIL; YCCK 4:4:4 and 4:2:0 by TurboJPEG)
-    /// decode to PIL 12.3's pixels and FNV-1a 64 hash on libjpeg-turbo 2.1.5; skips without
-    /// libturbojpeg (the fallback's pixels differ), or fails where `SMG_REQUIRE_TURBOJPEG` is set.
     #[test]
     fn cmyk_and_ycck_jpegs_decode_to_pils_pixels() {
         if !turbojpeg_or_skip("the CMYK parity test") {
             return;
         }
         type Pixel = (u32, u32, [u8; 3]);
-        // (file, hash, [(x, y, rgb)])
         let cases: [(&str, u64, &[Pixel]); 3] = [
             (
                 "cmyk_adobe_16x16.jpg",
@@ -1376,12 +1080,6 @@ mod tests {
         }
     }
 
-    /// A 16x8 baseline JPEG of one MCU with every coefficient zero (every sample decodes to 128),
-    /// its components sampled as `sampling` says (one byte each, the horizontal factor in the high
-    /// nibble). The scan holds one block per sampling unit, which is the scan's count only for an
-    /// interleaved MCU (two or more components) at least 16 columns wide; 4:4:4 takes two MCUs, so
-    /// libjpeg would warn of the premature end and keep a grey frame no pixel check can tell. The
-    /// builder refuses other lists.
     fn unequal_sampling_jpeg(sampling: &[u8]) -> Vec<u8> {
         assert!(
             sampling.len() >= 2 && sampling.iter().any(|&factors| factors >> 4 >= 2),
@@ -1390,11 +1088,8 @@ mod tests {
         );
         let count = sampling.len();
         let mut jpeg = vec![0xFF, 0xD8];
-        // DQT: one table of ones.
         jpeg.extend([0xFF, 0xDB, 0x00, 0x43, 0x00]);
         jpeg.extend([1u8; 64]);
-        // SOF0: 8 bits, 8 rows, 16 columns, the components with their
-        // sampling, all on quantization table 0.
         jpeg.extend([
             0xFF,
             0xC0,
@@ -1410,22 +1105,16 @@ mod tests {
         for (id, &factors) in (1..).zip(sampling) {
             jpeg.extend([id, factors, 0]);
         }
-        // DHT: a DC table and an AC table with one code each, for symbol 0 (a
-        // zero difference; the end of a block).
         for class in [0x00, 0x10] {
             jpeg.extend([0xFF, 0xC4, 0x00, 0x14, class, 1]);
             jpeg.extend([0u8; 15]);
             jpeg.push(0x00);
         }
-        // SOS: every component on tables 0 and 0, the whole spectrum.
         jpeg.extend([0xFF, 0xDA, 0x00, 6 + 2 * count as u8, count as u8]);
         for id in 1..=count as u8 {
             jpeg.extend([id, 0]);
         }
         jpeg.extend([0, 0x3F, 0]);
-        // One block per sampling unit of each component, each a zero
-        // difference and an end of block: two zero bits a block, padded
-        // with ones to the byte.
         let blocks: usize = sampling
             .iter()
             .map(|&factors| usize::from(factors >> 4) * usize::from(factors & 0x0F))
@@ -1441,30 +1130,22 @@ mod tests {
         jpeg
     }
 
-    /// The four-component file: its first component sampled 2x2, the other three 1x1 (CMYK with
-    /// chroma subsampling), which libjpeg-turbo 2.x's header call cannot name.
     fn unequal_sampling_cmyk_jpeg() -> Vec<u8> {
         unequal_sampling_jpeg(&[0x22, 0x11, 0x11, 0x11])
     }
 
-    /// A list the builder cannot write is refused rather than written short:
-    /// three components sampled 1x1 each take two MCUs across the 16 columns.
     #[test]
     #[should_panic(expected = "one MCU of 16x8 takes two or more components")]
     fn the_builder_refuses_a_list_whose_mcu_is_narrower_than_the_frame() {
         unequal_sampling_jpeg(&[0x11, 0x11, 0x11]);
     }
 
-    /// A single component's scan is not interleaved: its block count is the
-    /// component's own, not one MCU's.
     #[test]
     #[should_panic(expected = "one MCU of 16x8 takes two or more components")]
     fn the_builder_refuses_a_single_component() {
         unequal_sampling_jpeg(&[0x22]);
     }
 
-    /// The reader finds the frame header behind the tables and steps over fill bytes; it reads
-    /// nothing from a scan-first, zero-height, cut-short or non-JPEG file.
     #[test]
     fn the_frame_header_reads_the_dimensions_and_the_component_count() {
         let jpeg = unequal_sampling_cmyk_jpeg();
@@ -1501,7 +1182,6 @@ mod tests {
             Some(frame),
             "fill bytes before a marker"
         );
-        // A standalone marker (TEM) carries no length and is stepped over.
         let mut standalone = jpeg.clone();
         standalone.splice(2..2, [0xFF, 0x01]);
         assert_eq!(
@@ -1509,8 +1189,6 @@ mod tests {
             Some(frame),
             "a standalone marker before the frame header"
         );
-        // A zero height (a file that defines it by a DNL segment) is no frame
-        // header: the height sits five bytes into the segment at 71.
         let mut dnl = jpeg.clone();
         dnl[76..78].copy_from_slice(&[0, 0]);
         assert_eq!(frame_header(&dnl), None, "a zero height");
@@ -1521,8 +1199,6 @@ mod tests {
         );
     }
 
-    /// libjpeg-turbo 2.x's header call refuses a four-component frame whose black is sampled unlike
-    /// the first component; the decoder takes it, so the frame header stands in.
     #[test]
     fn a_four_component_jpeg_with_unequal_sampling_decodes_through_turbojpeg() {
         if !turbojpeg_or_skip("the unequal-sampling test") {
@@ -1539,15 +1215,8 @@ mod tests {
         );
     }
 
-    /// The hand-built file with two frame headers, read two ways: a stuffed zero (`FF 00`) followed
-    /// by a length, the real frame header, the head of an APP1 segment, four zero bytes and a
-    /// second frame header (17 columns wide), then the tables and the scan. libjpeg discards the
-    /// stuffed zero, reads the real header and skips the APP1 segment, which spans the second; a
-    /// walk that took the stuffed zero for a segment would land in the APP1 payload and read it.
     fn two_frame_jpeg() -> Vec<u8> {
         let plain = unequal_sampling_cmyk_jpeg();
-        // SOI and the quantization table are 71 bytes; the 22-byte frame
-        // header follows.
         let (head, rest) = plain.split_at(71);
         let (frame, tail) = rest.split_at(22);
         let mut wide = frame.to_vec();
@@ -1561,8 +1230,6 @@ mod tests {
         jpeg
     }
 
-    /// The reader steps over a stuffed zero as libjpeg does and reads the frame header the library
-    /// reads: 16 columns, not the 17 behind the APP1 segment.
     #[test]
     fn the_reader_steps_over_a_stuffed_zero_as_libjpeg_does() {
         assert_eq!(
@@ -1575,8 +1242,6 @@ mod tests {
         );
     }
 
-    /// The two-frame file decodes (warned, kept) to the plain file's pixels, in a buffer sized by
-    /// the frame the library wrote (16 columns): the second header's 17 would leave a tail.
     #[test]
     fn a_two_frame_file_decodes_the_frame_the_library_reads() {
         if !warned_decode_or_skip("the two-frame test") {
@@ -1592,8 +1257,6 @@ mod tests {
         assert_eq!(two.as_raw(), plain.as_raw());
     }
 
-    /// The fallback frame is the library's dimensions with the reader's component count, and only
-    /// when the reader saw that frame: other dimensions, two or five components, no header: none.
     #[test]
     fn the_fallback_frame_needs_the_reader_to_see_the_library_frame() {
         let frame = |width, height, components| {
@@ -1612,8 +1275,6 @@ mod tests {
         assert_eq!(fallback_frame(16, 8, None), None);
     }
 
-    /// The three-component half of the fallback's key: a second component sampled 2x1 and the
-    /// others 1x1, which the header call names no subsampling for, decodes through the library.
     #[test]
     fn a_three_component_jpeg_with_unequal_sampling_decodes_through_turbojpeg() {
         if !turbojpeg_or_skip("the three-component test") {
@@ -1639,8 +1300,6 @@ mod tests {
         );
     }
 
-    /// A header the library cannot read (the hand-built file at 9-bit precision, which no build
-    /// reads, grown to 1024x1024) leaves the dimensions unset: `None`, no buffer taken.
     #[test]
     fn a_header_the_library_cannot_read_takes_no_buffer() {
         use crate::buffer_pool::{self, BufferPool};
@@ -1648,7 +1307,6 @@ mod tests {
             return;
         }
         let mut jpeg = unequal_sampling_cmyk_jpeg();
-        // The frame header at 71: marker, length, precision, height, width.
         jpeg[75] = 9;
         jpeg[76..80].copy_from_slice(&[0x04, 0x00, 0x04, 0x00]);
         assert_eq!(
@@ -1666,17 +1324,12 @@ mod tests {
         assert_eq!(MINE.held(), 0, "no buffer was taken for the frame");
     }
 
-    /// A header read but warned about (two stray bytes after the frame header) is not the sampling
-    /// refusal: dimensions and sampling are filled, and the decode serves the reference's pixels.
     #[test]
     fn a_header_with_a_warning_decodes_through_the_library() {
         if !warned_decode_or_skip("the warned-header test") {
             return;
         }
         let mut jpeg = fixture("ycck_adobe_16x16_420.jpg");
-        // SOI, APP14 and two quantization tables are 156 bytes; the frame
-        // header follows and ends at 178, where the first Huffman table
-        // begins.
         assert_eq!(
             jpeg[178..180],
             [0xFF, 0xC4],
@@ -1691,8 +1344,6 @@ mod tests {
         );
     }
 
-    /// A decode the library finished with a warning is served: `small.jpg` with two stray bytes
-    /// before its scan header decodes to the clean file's pixels, the reference decoder's.
     #[test]
     fn a_frame_the_library_finished_with_a_warning_is_kept() {
         if !warned_decode_or_skip("the warned-decode test") {
@@ -1708,7 +1359,6 @@ mod tests {
             "the reference decoder's pixels for the clean file"
         );
         let mut jpeg = clean;
-        // The scan header sits at 609, behind the four Huffman tables.
         assert_eq!(jpeg[609..611], [0xFF, 0xDA], "the fixture's scan header");
         jpeg.splice(609..609, [0x12, 0x34]);
         let warned = decode_jpeg_rgb(&jpeg)
@@ -1720,8 +1370,6 @@ mod tests {
         );
     }
 
-    /// A corrupt scan the library decodes past (`small.jpg` with its byte at 703 flipped) is served
-    /// with the reference decoder's pixels, as PIL 12.3 on libjpeg-turbo hashes them.
     #[test]
     fn a_corrupt_scan_decodes_to_the_reference_decoders_pixels() {
         if !warned_decode_or_skip("the corrupt-scan test") {
@@ -1738,8 +1386,6 @@ mod tests {
         );
     }
 
-    /// A file whose data ends before its end-of-image marker is not served from the frame the
-    /// library filled: `large.jpg` minus its last two bytes answers `None`, its buffer returned.
     #[test]
     fn a_frame_cut_before_its_end_marker_is_not_kept() {
         use crate::buffer_pool::{self, BufferPool};
@@ -1754,8 +1400,6 @@ mod tests {
         assert_eq!(MINE.held(), 64 << 20, "the buffer went back to its class");
     }
 
-    /// A single-scan file whose end marker is replaced by a comment segment (its payload the
-    /// marker's two bytes) is served with the clean file's pixels, as the reference serves it.
     #[test]
     fn a_single_scan_file_ending_in_a_comment_is_kept() {
         if !warned_decode_or_skip("the comment-tail test") {
@@ -1776,8 +1420,6 @@ mod tests {
         );
     }
 
-    /// Where the data ends, as libjpeg reads it: at the marker, in the data, behind a comment or an
-    /// application segment, refused where libjpeg refuses; crossed scan headers and tables noted.
     #[test]
     fn scan_end_reads_the_data_behind_the_scan() {
         let jpeg = unequal_sampling_cmyk_jpeg();
@@ -1807,9 +1449,6 @@ mod tests {
         let mut cut = jpeg[..jpeg.len() - 2].to_vec();
         cut.push(0x00);
         assert_eq!(scan_end(&cut), plain(End::Data), "a byte after a cut scan");
-        // Stray bytes before the scan header, which the decoders warn of and
-        // read past, are stepped over on the way to the scan; the same file
-        // cut before its marker is still cut.
         let mut stray = appended.clone();
         let scan = stray
             .windows(2)
@@ -1826,8 +1465,6 @@ mod tests {
             plain(End::Data),
             "the stray file cut before its marker"
         );
-        // A marker inside an application segment before the scan (an embedded
-        // thumbnail's end) is not the image's.
         let mut thumbnail = jpeg[..jpeg.len() - 2].to_vec();
         thumbnail.splice(2..2, [0xFF, 0xE1, 0x00, 0x04, 0xFF, 0xD9]);
         assert_eq!(
@@ -1934,8 +1571,6 @@ mod tests {
         assert_eq!(scan_end(b"not a jpeg"), plain(End::Refused));
     }
 
-    /// A sequential frame whose first scan names every component is one scan; a progressive frame,
-    /// a first scan naming fewer components, and a file with no scan header are not.
     #[test]
     fn single_scan_reads_the_frame_and_its_first_scan() {
         let jpeg = unequal_sampling_cmyk_jpeg();
@@ -1957,8 +1592,6 @@ mod tests {
         assert!(!single_scan(&jpeg[..scan]), "no scan header");
     }
 
-    /// The rule of `end_is_served`: served at the marker, or behind a comment of a one-scan frame;
-    /// not in the data, at a refused marker, or behind a one-scan frame's second scan or table.
     #[test]
     fn end_is_served_follows_the_reference_decoders_rule() {
         let jpeg = unequal_sampling_cmyk_jpeg();
@@ -2023,19 +1656,12 @@ mod tests {
         assert!(!end_is_served(&refused), "a marker libjpeg refuses");
     }
 
-    /// The hand-built file cut to two components and grown to 1024x1024.
     fn two_component_jpeg() -> Vec<u8> {
         let mut jpeg = unequal_sampling_cmyk_jpeg();
-        // The frame header at 71: its length 20 becomes 14, the count 4
-        // becomes 2, the height and width grow, and the third and fourth
-        // component specs (six bytes from 87) go.
         jpeg[74] = 0x0E;
         jpeg[76..80].copy_from_slice(&[0x04, 0x00, 0x04, 0x00]);
         jpeg[80] = 2;
         jpeg.drain(87..93);
-        // The scan header, now at 131: its length 14 becomes 10, the count 4
-        // becomes 2, and the third and fourth component selectors (four bytes
-        // from 140) go.
         assert_eq!(jpeg[131..133], [0xFF, 0xDA], "the scan header");
         jpeg[134] = 0x0A;
         jpeg[135] = 2;
@@ -2043,8 +1669,6 @@ mod tests {
         jpeg
     }
 
-    /// A two-component frame is refused on its sampling like the four-component file, and the
-    /// decoder has no colour conversion for it: `None` with no buffer taken.
     #[test]
     fn a_two_component_frame_takes_no_buffer() {
         use crate::buffer_pool::{self, BufferPool};
@@ -2070,8 +1694,6 @@ mod tests {
         assert_eq!(MINE.held(), 0, "no buffer was taken for the frame");
     }
 
-    /// A fatal error after a warning in the decode call is not kept though the reading says warning
-    /// for the whole call: `large.jpg` with stray bytes and table 0 renumbered 3 answers `None`.
     #[test]
     fn a_fatal_error_after_a_warning_in_the_decode_is_not_kept() {
         use crate::buffer_pool::{self, BufferPool};
@@ -2096,8 +1718,6 @@ mod tests {
         assert_eq!(MINE.held(), 64 << 20, "the buffer went back to its class");
     }
 
-    /// The same through the header call: the two-component file with two stray bytes before its
-    /// first Huffman table reads as warned with the sampling unclassified, so it takes no buffer.
     #[test]
     fn a_warned_header_with_the_sampling_refused_takes_no_buffer() {
         use crate::buffer_pool::{self, BufferPool};
@@ -2116,8 +1736,6 @@ mod tests {
         assert_eq!(MINE.held(), 0, "no buffer was taken for the frame");
     }
 
-    /// A file with stray bytes before its scan header and bytes after its end-of-image marker is
-    /// served with the clean file's pixels: the marker walk steps over the stray bytes.
     #[test]
     fn a_warned_file_with_an_appendage_is_kept() {
         if !warned_decode_or_skip("the warned-appendage test") {
@@ -2140,8 +1758,6 @@ mod tests {
         );
     }
 
-    /// The policy reads its two values in any case and spacing, names an
-    /// unknown one, and round-trips through serde as its lowercase name.
     #[test]
     fn turbojpeg_policy_parses_its_two_values_and_names_an_unknown_one() {
         assert_eq!(TurboJpegPolicy::default(), TurboJpegPolicy::Prefer);
@@ -2164,12 +1780,8 @@ mod tests {
         assert!(serde_json::from_str::<TurboJpegPolicy>("\"Require\"").is_err());
     }
 
-    /// `require` with a loader that found nothing is the one refusal, naming the library; `prefer`
-    /// never refuses, and `require` with the library loaded passes.
     #[test]
     fn require_refuses_without_the_library_and_prefer_never_does() {
-        // A loader given a name nothing resolves: the "absent" case, stated
-        // rather than depending on what this host has installed.
         let absent = load_turbojpeg_from(&["libturbojpeg-absent-for-this-test.so.0"]);
         assert!(absent.is_none());
         let available = absent.is_some();
@@ -2181,7 +1793,6 @@ mod tests {
         assert_eq!(enforce(TurboJpegPolicy::Prefer, available), Ok(()));
         assert_eq!(enforce(TurboJpegPolicy::Require, true), Ok(()));
         assert_eq!(enforce(TurboJpegPolicy::Prefer, true), Ok(()));
-        // The process-wide check agrees with what this process's loader found.
         assert_eq!(
             enforce_policy(TurboJpegPolicy::Require).is_ok(),
             turbojpeg_available()
@@ -2198,8 +1809,6 @@ mod buffer_pool_tests {
         test_support::turbojpeg_or_skip,
     };
 
-    /// The decoded frame is a pooled buffer: the second decode of a frame takes the buffer the
-    /// first returned and writes the same pixels into it.
     #[test]
     fn a_decode_reuses_the_returned_buffer_and_writes_the_same_pixels() {
         if !turbojpeg_or_skip("the pooled decode test") {
@@ -2231,8 +1840,6 @@ mod buffer_pool_tests {
         });
     }
 
-    /// A frame under the pool's floor is a pooled buffer too: a 100x100 decode takes the lowest
-    /// class and the next takes that buffer back; both hold the pixels pinned from a zeroed buffer.
     #[test]
     fn a_frame_under_the_floor_is_decoded_into_a_kept_buffer_with_the_same_pixels() {
         if !turbojpeg_or_skip("the small pooled decode test") {
@@ -2265,8 +1872,6 @@ mod buffer_pool_tests {
         });
     }
 
-    /// A decode the library refuses (a truncated file's premature end-of-file warning, which the
-    /// binding reads as a failure) returns its buffer to the pool, so the next decode is warm.
     #[test]
     fn a_failed_decode_returns_its_buffer_to_the_pool() {
         if !turbojpeg_or_skip("the failed-decode pool test") {
@@ -2306,8 +1911,6 @@ mod gray_tests {
         test_support::{turbojpeg_or_skip, warned_decode_or_skip},
     };
 
-    /// A one-component JPEG of `w` x `h` levels in a pattern that varies
-    /// along both axes, written by the `image` crate's encoder at quality 90.
     fn gray_jpeg(w: u32, h: u32) -> Vec<u8> {
         let levels: Vec<u8> = (0..h)
             .flat_map(|y| (0..w).map(move |x| (((x * 7 + y * 13 + (x * y) % 29) * 3) % 256) as u8))
@@ -2319,8 +1922,6 @@ mod gray_tests {
         jpeg
     }
 
-    /// Gray sizes: one pixel, one column, one row, two columns, sizes off the 16 pixels of a vector
-    /// step and the 64 of a block, a row past 4096. `levels_pay` turns some to the `TJPF_RGB` call.
     const SIZES: [(u32, u32); 14] = [
         (1, 1),
         (1, 37),
@@ -2338,8 +1939,6 @@ mod gray_tests {
         (4100, 2),
     ];
 
-    /// `jpeg` with two stray bytes before its first Huffman table: the header call warns, so the
-    /// file takes the `TJPF_RGB` call; its entropy-coded data is unchanged.
     fn rgb_twin(jpeg: &[u8]) -> Vec<u8> {
         let dht = jpeg
             .windows(2)
@@ -2350,8 +1949,6 @@ mod gray_tests {
         twin
     }
 
-    /// The pixels of the `TJPF_RGB` call for `jpeg`, from its twin, which is
-    /// checked to take that call alone.
     fn rgb_road(jpeg: &[u8]) -> Option<DynamicImage> {
         let twin = rgb_twin(jpeg);
         let (asked, _) = calls(&twin, -1);
@@ -2366,8 +1963,6 @@ mod gray_tests {
         decode_jpeg_rgb(&twin)
     }
 
-    /// A gray JPEG decodes at every size of [`SIZES`] to an RGB8 frame whose pixels' three bytes
-    /// are one level; on a library that reads warnings, also to the `TJPF_RGB` pixels of its twin.
     #[test]
     fn a_gray_jpeg_decodes_to_the_rgb_roads_pixels() {
         if !turbojpeg_or_skip("the gray road's pixels test") {
@@ -2394,8 +1989,6 @@ mod gray_tests {
         }
     }
 
-    /// The border of `levels_pay`: the RGB road for a width of 3 or less, or 13 or less with fewer
-    /// than 96 pixels; the level road from 14 wide, or 4 to 13 wide from 96 pixels.
     const RGB_SIDE: [(u32, u32); 6] = [(3, 1), (3, 1001), (13, 7), (4, 23), (5, 19), (13, 1)];
     const LEVEL_SIDE: [(u32, u32); 6] = [(14, 1), (13, 8), (4, 24), (12, 8), (6, 16), (4, 1001)];
 
@@ -2412,8 +2005,6 @@ mod gray_tests {
         assert!(!levels_pay(3, 65_535), "the tallest narrow frame");
     }
 
-    /// Either side of the border, the decode makes the call its road names (read through the calls
-    /// seam) and gives the `TJPF_RGB` call's pixels (read live from the twin).
     #[test]
     fn either_side_of_the_border_takes_its_road_with_the_rgb_roads_pixels() {
         if !warned_decode_or_skip("the border test") {
@@ -2442,14 +2033,10 @@ mod gray_tests {
     }
 
     thread_local! {
-        /// What each call of [`standing_in`] was asked for, on this thread.
         static ASKED: RefCell<Vec<Asked>> = const { RefCell::new(Vec::new()) };
-        /// What [`standing_in`] returns.
         static ANSWER: RefCell<c_int> = const { RefCell::new(-1) };
     }
 
-    /// One decompress call: the pixel format, the pitch, the flags, and
-    /// where its rows start in the buffer it was given.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Asked {
         pixel_format: c_int,
@@ -2458,7 +2045,6 @@ mod gray_tests {
         dst: usize,
     }
 
-    /// A decompress entry that records the call and writes nothing.
     extern "C" fn standing_in(
         _handle: TjHandle,
         _jpeg: *const c_uchar,
@@ -2481,9 +2067,6 @@ mod gray_tests {
         ANSWER.with_borrow(|answer| *answer)
     }
 
-    /// The calls [`decode_with`] makes for `jpeg` through the library's own
-    /// header call and a decompress entry that answers `answer`, with the
-    /// decode's result and the address of the buffer it was given.
     fn calls(jpeg: &[u8], answer: c_int) -> (Vec<Asked>, Option<DynamicImage>) {
         let mut tj = load_turbojpeg_from(CANDIDATES).expect("the library loads");
         tj.decompress = standing_in;
@@ -2493,8 +2076,6 @@ mod gray_tests {
         (ASKED.with_borrow(Vec::clone), decoded)
     }
 
-    /// A gray JPEG asks for its levels (kept on a return of 0; a failure with no warning is refused
-    /// after that call); every other frame asks for RGB or CMYK alone.
     #[test]
     fn a_gray_jpeg_asks_for_its_levels_and_every_other_frame_for_rgb() {
         if !turbojpeg_or_skip("the gray road's calls test") {
@@ -2521,8 +2102,6 @@ mod gray_tests {
             }],
             "a gray JPEG asks for its levels once, in the last third"
         );
-        // A failure the library reads as fatal: refused after the one call,
-        // which a decode that made the RGB call regardless would not be.
         let (asked, decoded) = {
             let mut tj = load_turbojpeg_from(CANDIDATES).expect("the library loads");
             tj.decompress = standing_in;
@@ -2560,8 +2139,6 @@ mod gray_tests {
         );
     }
 
-    /// A gray header the library read with a warning (two stray bytes before the first Huffman
-    /// table) goes to the RGB call at once. A library without the reading refuses it instead.
     #[test]
     fn a_warned_gray_header_goes_to_the_rgb_call_at_once() {
         if !warned_decode_or_skip("the warned gray header test") {
@@ -2587,18 +2164,13 @@ mod gray_tests {
     }
 
     thread_local! {
-        /// The readings [`warning`] gave, on this thread.
         static READINGS: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// The library's reading of a call that ended with a fatal error
-    /// (`TJERR_FATAL`).
     extern "C" fn fatal(_handle: TjHandle) -> c_int {
         1
     }
 
-    /// `after_levels` row by row: 0 keeps the levels; a failure without both the warning and a
-    /// served end is refused; a warned, served one keeps them if written, else decodes as RGB.
     #[test]
     fn after_levels_answers_by_the_rgb_calls_rule() {
         use AfterLevels::{DecodeRgb, Keep, Refuse};
@@ -2616,7 +2188,6 @@ mod gray_tests {
                         want,
                         "-1, warned {warned}, served {served}, holds {holds}"
                     );
-                    // The facts the decode leaves unread, passed as false.
                     let read_served = warned && served;
                     let read_holds = read_served && holds;
                     assert_eq!(
@@ -2629,8 +2200,6 @@ mod gray_tests {
         }
     }
 
-    /// The levels' sentinel reads back from its row at every width, is the same at each writing,
-    /// and is not read from a row that differs from it in any one byte.
     #[test]
     fn the_levels_sentinel_is_read_back_and_only_whole() {
         for width in [1, 2, 3, 7, 8, 9, 16, 17, 1024] {
@@ -2648,16 +2217,11 @@ mod gray_tests {
         }
     }
 
-    /// The library's reading of a call that ended with a warning, counted: the decode asks once
-    /// for each decompress call that returns -1, so a file whose calls all warn counts the calls.
     extern "C" fn warning(_handle: TjHandle) -> c_int {
         READINGS.set(READINGS.get() + 1);
         TJERR_WARNING
     }
 
-    /// The decode of `jpeg` through [`decode_with`], the body of the
-    /// request's entry, with the library's own entries but its reading,
-    /// and the readings it asked for.
     fn readings(jpeg: &[u8]) -> (usize, Option<DynamicImage>) {
         let mut tj = load_turbojpeg_from(CANDIDATES).expect("the library loads");
         tj.error_code = Some(warning);
@@ -2666,8 +2230,6 @@ mod gray_tests {
         (READINGS.get(), decoded)
     }
 
-    /// A gray frame whose decode ends with a warning (one flipped byte in the scan) is kept with
-    /// the RGB call's pixels (read live from its twin), after one reading of the warning.
     #[test]
     fn a_warned_gray_frame_is_kept_with_no_second_call_and_the_rgb_roads_pixels() {
         if !warned_decode_or_skip("the warned gray decode test") {
@@ -2686,14 +2248,11 @@ mod gray_tests {
         );
     }
 
-    /// A warned gray frame whose last row of levels still holds the sentinel makes the RGB call
-    /// into the same buffer, each call reading the warning once; if that writes nothing, refused.
     #[test]
     fn a_warned_gray_frame_whose_last_row_reads_as_the_sentinel_takes_the_rgb_call() {
         if !turbojpeg_or_skip("the sentinel road's calls test") {
             return;
         }
-        // A frame well inside the level road, and its narrowest frame.
         for (w, h) in [(17, 9), (4, 24)] {
             let mut tj = load_turbojpeg_from(CANDIDATES).expect("the library loads");
             tj.decompress = standing_in;
@@ -2720,8 +2279,6 @@ mod gray_tests {
         }
     }
 
-    /// A progressive gray frame with a warning and then a fatal error before any row is written is
-    /// refused: the sentinel is still in the last row of levels, so the RGB call decides.
     #[test]
     fn a_fatal_error_after_a_warning_in_a_gray_decode_is_not_kept() {
         if !warned_decode_or_skip("the warned-then-fatal gray decode test") {
@@ -2729,21 +2286,16 @@ mod gray_tests {
         }
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
         jpeg.extend([1_u8; 64]);
-        // SOF2: 16 x 8 (on the level road), one component (id 1, sampling 1x1, table 0).
         jpeg.extend([
             0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
         ]);
-        // DC table 0: one code of one bit, for a difference of zero.
         jpeg.extend([0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01]);
         jpeg.extend([0_u8; 15]);
         jpeg.push(0x00);
-        // The DC scan: two blocks, the code 0 twice padded with ones; then stray
-        // bytes, more than the entropy decoder reads ahead.
         jpeg.extend([
             0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3F,
         ]);
         jpeg.extend([0x12; 32]);
-        // An AC scan naming AC table 1, which is not defined.
         jpeg.extend([0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x01, 0x01, 0x3F, 0x00]);
         jpeg.extend([0xFF, 0xD9]);
         assert_eq!(
@@ -2764,8 +2316,6 @@ mod gray_tests {
         );
     }
 
-    /// A gray file whose data ends before its end-of-image marker is not served (the reference
-    /// decoder refuses that end), and its one buffer goes back to its class.
     #[test]
     fn a_gray_frame_cut_before_its_end_marker_is_not_kept() {
         if !turbojpeg_or_skip("the cut gray file test") {
@@ -2782,15 +2332,12 @@ mod gray_tests {
         );
     }
 
-    /// A gray frame is held to the cap on its RGB size before any buffer is taken: 13,378 squared
-    /// levels are 179 MB but 536,912,652 bytes of RGB, past the cap; a frame within it takes one.
     #[test]
     fn a_gray_frame_is_held_to_the_cap_on_its_rgb_size() {
         if !turbojpeg_or_skip("the gray cap test") {
             return;
         }
         let mut jpeg = gray_jpeg(64, 64);
-        // SOF0: marker, length, precision, then the height and the width.
         let sof = jpeg
             .windows(2)
             .position(|pair| pair == [0xFF, 0xC0])
@@ -2817,8 +2364,6 @@ mod gray_tests {
         });
     }
 
-    /// The spread in place, on this host's road and on the portable one, at every pixel count to
-    /// 300: each pixel's three bytes are its level, which an overwritten level would not give.
     #[test]
     fn the_spread_writes_each_level_to_its_three_bytes() {
         for n in (0..300).chain([1023, 1024, 1025, 4095, 4096, 4097, 8191]) {

@@ -1,5 +1,6 @@
 //! Acquiring an existing Lease requires the version observed because a reset can restore an
-//! identical record; a new `acquireTime` on a held record increments `leaseTransitions`.
+//! identical record; after the first acquisition, a new `acquireTime` on a held record increments
+//! `leaseTransitions`.
 
 use std::{borrow::Cow, collections::BTreeMap, fmt, io};
 
@@ -13,6 +14,7 @@ use tokio::runtime::Handle;
 
 use super::{ConditionalWriteOutcome, ElectError, LeaseBackend, LeaseRecord};
 
+/// The annotation on the `Lease` object that carries the fencing term.
 pub const TERM_ANNOTATION: &str = "smg.policy/term";
 const RELEASE_ANNOTATION: &str = "smg.policy/released-by";
 
@@ -41,6 +43,8 @@ impl fmt::Debug for KubernetesLease {
 }
 
 impl KubernetesLease {
+    /// `handle` must be a multi-thread runtime's: on a current-thread one, `Handle::block_on`
+    /// needs another thread to drive the I/O.
     pub fn new(client: Client, namespace: &str, name: &str, handle: Handle) -> Self {
         Self {
             api: Api::namespaced(client, namespace),

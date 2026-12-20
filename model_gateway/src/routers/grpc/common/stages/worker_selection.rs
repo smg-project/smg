@@ -153,7 +153,7 @@ type AdmittedEpdSelection = (
     RuntimeType,
 );
 
-/// Client-visible, gateway-owned code for a request refused before worker selection because it
+/// Client-visible, gateway-owned code for a request refused at worker selection because it
 /// waited longer than the queue timeout inside the gateway.
 pub(crate) const SELECTION_QUEUE_TIMEOUT_ERROR_CODE: &str = "selection_queue_timeout";
 
@@ -358,7 +358,7 @@ impl WorkerSelectionStage {
     }
 
     /// The admission bound caps how many requests the gateway holds, not for how long; checked
-    /// again after the prefill admission wait, which can outlast the bound.
+    /// again after a wait cut at the bound, since an admission or an answer can land right at it.
     fn refuse_if_expired(&self, ctx: &RequestContext, accepted: Instant) -> Option<Response> {
         let timeout = self.queue_timeout?;
         let waited = waited_past_timeout(accepted, AcceptedAt::clock_now(), timeout)?;
@@ -806,8 +806,6 @@ impl WorkerSelectionStage {
                                 &inputs.placement(None),
                                 caller().limited(inputs.context_requirements.output_tokens()),
                             );
-                            // An answer that lands at the bound falls here, and its lease is given
-                            // up.
                             let asked = self.admit_within_budget(ctx, accepted, ask.map(Ok));
                             let answer = asked.await?;
                             let expired = accepted.and_then(|at| self.refuse_if_expired(ctx, at));
@@ -1441,6 +1439,8 @@ impl WorkerSelectionStage {
             let Some(decode) = held.find(|held| same_worker(held, worker)) else {
                 return false;
             };
+            // Only a connected decode: a connect after the prefill's answer could fail a request
+            // the first decode would serve.
             let Some(client) = connected_backend_client(worker) else {
                 return false;
             };
@@ -1817,6 +1817,8 @@ fn same_worker(held: &Arc<dyn Worker>, worker: &dyn Worker) -> bool {
     std::ptr::addr_eq(Arc::as_ptr(held), std::ptr::from_ref(worker))
 }
 
+/// The decode request is built whole for the first decode before the prefill goes out, and
+/// nothing rebuilds it for a moved one; a MoRI-IO prefill was told its decode.
 fn takes_the_built_request(
     first: &dyn Worker,
     worker: &dyn Worker,
@@ -1890,6 +1892,8 @@ fn stripped_side_exempts(refs_stripped_decode: bool, worker: &dyn Worker) -> boo
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PairDemands {
     context: ContextRequirements,
+    /// A prefill without a vision encoder admits pixel media and never schedules it, and no
+    /// dispatch check catches that.
     prefill: bool,
     decode: bool,
     /// The request forwards media references, which only a worker that
@@ -2323,6 +2327,7 @@ impl WorkerSelectionStage {
         scope: Option<&InferencePoolScope>,
     ) -> Response {
         let media = media.with_wire(wire);
+        // Membership, not health: a large worker that is down must not turn a 503 into a 400.
         let mut capable = self.capable_regular(model_id, wire, media, scope);
         if capable.is_empty() {
             return self.selection_failure_scoped(
@@ -3820,7 +3825,6 @@ fn media_ref_routing_hash(item: &smg_grpc_client::vllm_proto::MediaRef) -> Vec<u
 /// or above it they collapse onto one encoder.
 const FANOUT_MAX_ENCODER_LOAD: usize = 2;
 
-/// Expects `1 <= num_chunks <= num_items`.
 fn chunk_anchor_indices(num_items: usize, num_chunks: usize) -> Vec<usize> {
     if num_items == 0 || num_chunks == 0 {
         return Vec::new();
@@ -4072,6 +4076,8 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// The stage's own selections under a benchmark: regular, pair and encode placement, each as a
+/// request's first attempt runs it.
 #[cfg(any(test, feature = "test-util"))]
 pub struct SelectionBench {
     stage: WorkerSelectionStage,
@@ -4081,6 +4087,8 @@ pub struct SelectionBench {
 
 #[cfg(any(test, feature = "test-util"))]
 impl SelectionBench {
+    /// The regular stage over `registry` and `policies`, for requests of `input_tokens` tokens with
+    /// a completion budget of `budget`.
     pub fn regular(
         registry: Arc<WorkerRegistry>,
         policies: Arc<PolicyRegistry>,
@@ -4097,6 +4105,8 @@ impl SelectionBench {
         )
     }
 
+    /// The prefill-decode stage over `registry` and `policies`, with no admission window, for
+    /// requests of `input_tokens` tokens with a completion budget of `budget`.
     pub fn pair(
         registry: Arc<WorkerRegistry>,
         policies: Arc<PolicyRegistry>,
@@ -4113,6 +4123,8 @@ impl SelectionBench {
         )
     }
 
+    /// The encode stage over `registry` and `policies`, with no admission window, for requests that
+    /// carry images.
     pub fn encode(
         registry: Arc<WorkerRegistry>,
         policies: Arc<PolicyRegistry>,
@@ -4139,6 +4151,7 @@ impl SelectionBench {
         }
     }
 
+    /// One regular placement of a request carrying `tokens`, as the stage runs a first attempt's.
     pub fn place(&self, tokens: Option<&[u32]>) -> Option<Arc<dyn Worker>> {
         let (media, admits, wire) = std::hint::black_box((MediaDemands::NONE, None, None));
         self.stage
@@ -4165,6 +4178,8 @@ impl SelectionBench {
             .map(Placed::into_worker)
     }
 
+    /// One pair placement of a request carrying `tokens`, as the stage runs a first attempt's: the
+    /// prefill and the decode paired with it.
     pub fn place_pair(&self, tokens: Option<&[u32]>) -> Option<(Arc<dyn Worker>, Arc<dyn Worker>)> {
         let inputs = PlacementInputs {
             tokens,
@@ -5977,6 +5992,7 @@ mod tests {
                 })
             };
             let (_refused_ahead, held) = until_one_waits(turn).await;
+            // Half the time the link takes to drop a silent session, so a late refusal fails here.
             let at_the_bound = tokio::time::timeout(KEEPALIVE, held).await;
             let (refused, unplaced) = at_the_bound.expect("the bound's refusal, in time");
             let refused = refused.expect_err("a request held past the queue bound is refused");

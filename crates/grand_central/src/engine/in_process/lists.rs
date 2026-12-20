@@ -62,6 +62,7 @@ impl ListCell {
         )
     }
 
+    /// The pre-built routing summary attached to this cell, if any.
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
@@ -165,7 +166,6 @@ struct Made {
     next: ListCell,
 }
 
-/// A lookup costs what a walk of this many workers costs.
 #[cfg(feature = "follower")]
 pub(super) const WALKED: usize = 21;
 
@@ -220,6 +220,8 @@ pub struct LentList<'a> {
 }
 
 impl<'a> LentList<'a> {
+    /// A list and the cell its program keeps beside it, with no facts of its workers: every worker
+    /// then states the default ([`Self::facts`]).
     #[inline]
     #[must_use]
     pub const fn of(workers: &'a Arc<[Arc<dyn Worker>]>, cell: &'a ListCell) -> Self {
@@ -230,6 +232,7 @@ impl<'a> LentList<'a> {
         }
     }
 
+    /// The pre-built routing summary carried by this list's cell, if any.
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&'a Arc<PoolRoutingSummary>> {
@@ -271,6 +274,7 @@ pub struct PublishedList {
 }
 
 impl PublishedList {
+    /// `workers` published with nothing stated of them: each states the default.
     #[must_use]
     pub fn new(workers: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::with_summary(workers, None)
@@ -296,6 +300,8 @@ impl PublishedList {
         }
     }
 
+    /// `workers` published with what `facts_of` states of each: asked once a worker, in the list's
+    /// order.
     #[must_use]
     pub fn with_facts(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -305,11 +311,14 @@ impl PublishedList {
         Self::stating(workers, facts)
     }
 
+    /// `workers` published with `facts`, one per worker in the list's order; panics if the counts
+    /// differ.
     #[must_use]
     pub fn stating(workers: Arc<[Arc<dyn Worker>]>, facts: Box<[FixedFacts]>) -> Self {
         Self::stating_with_summary(workers, facts, None)
     }
 
+    /// [`Self::stating`] with `summary`, which must be the pre-built routing summary of `workers`.
     #[must_use]
     pub fn stating_with_summary(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -334,6 +343,7 @@ impl PublishedList {
         }
     }
 
+    /// The list, lent with its cell and its facts.
     #[inline]
     #[must_use]
     pub fn lent(&self) -> LentList<'_> {
@@ -350,6 +360,7 @@ impl PublishedList {
         &self.workers
     }
 
+    /// The pre-built routing summary attached to this list, if any.
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
@@ -357,9 +368,12 @@ impl PublishedList {
     }
 }
 
+/// A program's worker lists by model, as the engine is handed them: each list with its cell and
+/// with what the program knows of its workers.
 pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// Hold no registry guard while calling `hand`, which reads each worker of a list it fills, and
-    /// do not wait here: waiting blocks event handling and load snapshot updates.
+    /// do not wait here: waiting blocks event handling and load snapshot updates. A filled cell
+    /// keeps its facts, so pass no list whose facts wait on a membership change not yet recorded.
     fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>));
 }
 
@@ -373,12 +387,15 @@ impl HandedLists {
 }
 
 impl InProcess {
+    /// Registers the program's worker lists; only the first call counts.
     pub fn set_lists(&self, lists: Arc<dyn ModelLists>) {
         drop(self.lists.0.set(lists));
     }
 }
 
 impl InProcess {
+    /// The bench's count: how many times the reports of `lent`'s list were converted under the
+    /// document in force so far.
     #[doc(hidden)]
     #[must_use]
     pub fn conversions(&self, lent: LentList<'_>) -> u64 {

@@ -556,6 +556,7 @@ mod a_followed_worker {
             spawn_worker_event_reactions(&app);
             let state = ProbeState::new(app.inflight_tracker.clone());
 
+            // The HTTP worker first: the task handles its event before the gRPC worker's.
             tell(&plain_url, PLAIN_MODEL, WireModes::HTTP);
             let id = tell(&url, MODEL, WireModes::GRPC);
             let healthy = || {
@@ -2058,6 +2059,8 @@ fn startup_with_future_is_send() {
     assert_send(&sw);
 }
 
+/// On a current-thread runtime an aborted but unjoined task still holds its port, so a missing
+/// join fails the immediate rebind.
 #[tokio::test]
 async fn startup_with_bind_failure_releases_metrics_and_probe_ports_for_immediate_rebind() {
     use metrics_exporter_prometheus::PrometheusBuilder;

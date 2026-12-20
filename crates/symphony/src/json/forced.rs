@@ -1,5 +1,5 @@
 //! The forced call: under the gateway's JSON-schema constraint the output is the arguments value
-//! alone, with no marker; the stream's end closes the call.
+//! alone, with no call marker; the value's end, or the stream's, closes the call.
 
 use crate::{
     event::{CallEnd, Event, Events, MalformedReason, Text},
@@ -10,6 +10,7 @@ use crate::{
     Declared,
 };
 
+/// The events of the forced call, from the output's first byte.
 #[derive(Debug)]
 pub struct Assembler {
     index: u32,
@@ -21,6 +22,7 @@ pub struct Assembler {
 }
 
 impl Assembler {
+    /// An assembler at the output's start, for the call at `index` with the id the format minted.
     pub fn new(index: u32, id: impl Into<String>) -> Self {
         Self {
             index,
@@ -71,6 +73,8 @@ impl Assembler {
         taken
     }
 
+    /// The stream ended: a value still open ends with what arrived, whole when a number or a word
+    /// the bytes end on completes it.
     pub fn finish(mut self, out: &mut Events) {
         if self.started && !self.ended {
             self.arguments.finish(out);

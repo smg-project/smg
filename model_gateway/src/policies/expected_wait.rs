@@ -1,5 +1,6 @@
 /// Default KV-pressure time penalty, in seconds.
 pub const DEFAULT_KV_PRESSURE_WEIGHT: f64 = 0.15;
+/// Token estimate for a request without a known token count.
 pub const DEFAULT_MEAN_PREFILL_TOKENS: u32 = 1024;
 /// Fallback aggregate throughput, in tokens per second.
 pub const DEFAULT_THROUGHPUT: f64 = 2000.0;
@@ -12,6 +13,7 @@ pub(crate) struct ExpectedWait {
 }
 
 impl ExpectedWait {
+    /// The caller validates `throughput` (positive) and owns every missing-data fallback.
     pub(crate) fn new(queued_tokens: f64, throughput: f64, usage: f64, weight: f64) -> Self {
         let k = usage.clamp(0.0, 0.999);
         Self {

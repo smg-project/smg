@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use super::openai_bridge;
 
+/// Per item type, the fields of its stored `content` that `item_to_json` returns.
 pub const ITEM_TYPE_FIELDS: &[(&str, &[&str])] = &[
     (
         "mcp_call",
@@ -46,6 +47,8 @@ pub const ITEM_TYPE_FIELDS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The object the Conversations API returns for a stored item: id, type, role, the content fields,
+/// then status.
 pub fn item_to_json(item: ConversationItem) -> Value {
     let ConversationItem {
         id,
@@ -106,6 +109,8 @@ pub fn item_to_json(item: ConversationItem) -> Value {
     Value::Object(obj)
 }
 
+/// Split stored message content `{content, phase}` into `(content parts, phase)`; any other value
+/// comes back whole with no phase.
 pub fn split_stored_message_content(raw: Value) -> (Value, Option<MessagePhase>) {
     if let Value::Object(mut map) = raw {
         // Only an object with a `content` key is the wrapped shape; any other object (malformed or
@@ -176,6 +181,8 @@ fn get_string(json: &Value, key: &str) -> Option<String> {
     json.get(key).and_then(|v| v.as_str()).map(String::from)
 }
 
+/// The [`StoredResponse`] for a response's JSON, with gaps such as the model filled from the
+/// original request.
 pub fn build_stored_response(
     response_json: Value,
     original_body: &ResponsesRequest,
@@ -210,6 +217,7 @@ pub fn build_stored_response(
     stored
 }
 
+/// Normalize `input` into item JSON values; each item gets an id (generated if missing).
 pub fn extract_input_items(input: &ResponseInput) -> Result<Vec<Value>, String> {
     let items = match input {
         ResponseInput::Text(text) => {
@@ -392,6 +400,8 @@ async fn link_items_to_conversation(
     Ok(())
 }
 
+/// Persist the response record, which holds all the turn's items, and link the items to the
+/// request's conversation if it names one that exists and is visible to `tenant`.
 pub async fn persist_conversation_items(
     conversation_storage: Arc<dyn ConversationStorage>,
     item_storage: Arc<dyn ConversationItemStorage>,
@@ -417,6 +427,7 @@ pub async fn persist_conversation_items(
     .map(|_| ())
 }
 
+/// [`persist_conversation_items`] taking the response JSON by value, so it is not copied.
 pub async fn persist_conversation_items_owned(
     conversation_storage: Arc<dyn ConversationStorage>,
     item_storage: Arc<dyn ConversationItemStorage>,
@@ -468,8 +479,8 @@ pub async fn persist_conversation_items_if_open(
     }
 }
 
-/// A failed persist step other than the response record leaves the record stored; retrying the
-/// whole persist then stores it again and links the items twice.
+/// Only a `ConversationLookup` or `Linking` failure leaves the record stored; retrying the whole
+/// persist then stores it again and may link the items twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistStep {
     Input,

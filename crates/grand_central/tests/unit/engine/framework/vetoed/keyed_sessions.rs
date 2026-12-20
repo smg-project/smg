@@ -864,7 +864,7 @@ fn a_key_handed_on_at_the_cap_passes_a_worker_over_its_thresholds() {
     let under = decide(&engine, &request, &pool);
     assert_eq!(order(&under)[0], ring[0], "the pin under its thresholds");
     pool[owner].health.overloaded = true;
-    // The free workers carry the cap too, so the veto as it stands still keeps them; no veto is
+    // The free workers carry the cap too, yet the veto as it stands still keeps them; no veto is
     // lifted and no pin moves to a worker at the cap.
     pool[ring[2] as usize].session_in_flight = 2;
     pool[ring[3] as usize].session_in_flight = 2;

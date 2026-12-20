@@ -756,6 +756,7 @@ async fn the_engines_own_reasoning_count_is_the_same_streamed_and_not() {
     let choices = 2;
     for (name, texts, separate_reasoning, reasoning) in [
         ("the gateway's parser off", vec!["ab", "cd"], false, 3),
+        // The engine's 1 sits below the parser's 2 a choice, so a rule taking the higher fails.
         (
             "the gateway's parser on",
             vec!["<think>", "ab", "</think>", "de"],
@@ -2084,6 +2085,7 @@ fn continuous_chat_usage_snapshot_equals_the_walk_after_every_record() {
             (seed >> 8) % bound
         };
         for step in 0..600 {
+            // Three choices are expected; a fourth joins on its first frame.
             let index = next(4);
             match next(4) {
                 0 => tracker.record_chunk(&ProtoGenerateStreamChunk::Sglang(
@@ -2269,6 +2271,7 @@ fn continuous_spec_usage_terminal_coverage_controls() {
         ));
         tracker.record_reasoning(0, 3);
         tracker.record_complete(&complete(0, first));
+        // A duplicate terminal for choice 0 must not stand in for choice 1.
         tracker.record_complete(&complete(0, first));
         let usage = snapshot(&tracker);
         assert_eq!(usage["prompt_tokens"], 7);

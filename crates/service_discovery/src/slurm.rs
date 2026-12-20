@@ -33,6 +33,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 const STDERR_EXCERPT: usize = 200;
 
+/// Slurm discovery as the running host needs it.
 #[derive(Debug, Clone)]
 pub struct SlurmProviderConfig {
     /// In name order so that `--name` is the same on every poll.
@@ -283,6 +284,7 @@ async fn poll(
                 }
             };
             workers.push(DiscoveredWorker {
+                // A requeued job keeps its id but starts again, so its workers are new instances.
                 discovery_id: format!(
                     "{}/{}/{}/{}/{}/{worker_type}",
                     job.cluster, job.id, start_time, job.restart_count, node.name

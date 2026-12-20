@@ -11,6 +11,7 @@ mod lark;
 
 pub use self::lark::{AddedTokens, Inexpressible, Lark};
 
+/// The grammar backend a worker's engine compiles constraints on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GrammarBackend {
     #[default]
@@ -36,12 +37,14 @@ impl fmt::Display for GrammarBackend {
     }
 }
 
+/// A grammar spelled for one backend: the constraint the request carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Spelling {
     StructuralTag(String),
     JsonSchema(String),
 }
 
+/// A grammar the backend has no spelling for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unspelled {
     pub backend: GrammarBackend,
@@ -60,6 +63,8 @@ impl fmt::Display for Unspelled {
 impl std::error::Error for Unspelled {}
 
 impl Grammar {
+    /// The grammar spelled for `backend`: a structural tag in `vocabulary` for xgrammar, a JSON
+    /// schema alone for outlines; `Unspelled` where the backend has no spelling for it.
     pub fn spelled(
         self,
         backend: GrammarBackend,

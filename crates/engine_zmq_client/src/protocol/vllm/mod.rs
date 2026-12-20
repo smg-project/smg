@@ -1,13 +1,7 @@
-//! vLLM EngineCore wire protocol.
-//!
-//! Clean-room port of vLLM's Apache-2.0 `vllm-engine-core-client`
-//! (vllm-project/vllm, `rust/src/engine-core-client/src/protocol`). Struct
-//! shapes, field order, and `array_like` positional-tuple encoding are the wire
-//! contract with Python `EngineCoreProc` — do not reorder fields.
-//!
-//! Text generation, structured outputs (guided decoding), multimodal features
-//! and pooling (embedding) requests are typed fully. Prompt embeds are carried
-//! as [`crate::codec::OpaqueValue`] — they serialize as `nil` on supported paths.
+//! vLLM EngineCore wire protocol, a clean-room port of vLLM's Apache-2.0 `vllm-engine-core-client`
+//! (vllm-project/vllm, `rust/src/engine-core-client/src/protocol`). Struct shapes, field order and
+//! `array_like` positional-tuple encoding are the wire contract with Python `EngineCoreProc`: do
+//! not reorder fields.
 
 pub mod logprobs;
 pub mod lora;
@@ -120,6 +114,8 @@ impl VllmLayout {
     }
 }
 
+/// The vLLM EngineCore protocol: drives [`EngineCoreRequest`] over the shared ZMQ transport and
+/// decodes [`EngineCoreOutputs`] back.
 pub struct VllmProtocol;
 
 fn transfer_flag(request: &EngineCoreRequest, key: &str) -> bool {
@@ -191,8 +187,6 @@ impl EngineProtocol for VllmProtocol {
         )
     }
 
-    /// The engine decodes an add-request outside any handler, so one it cannot decode ends its
-    /// input thread and every later request with it.
     fn read_layout(ready: &EngineCoreReadyResponse) -> VllmLayout {
         let version = ready.vllm_version.as_str();
         if VllmLayout::release(version).is_some_and(|release| release > VllmLayout::NEWEST_READ) {

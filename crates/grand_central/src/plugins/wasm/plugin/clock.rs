@@ -148,7 +148,8 @@ impl ThreadRing {
 }
 
 /// Late means at or past the bound rounded up to whole ticks; adding the tick in flight could hide
-/// a host delay, the raw bound could flag a sub-tick frame.
+/// a host delay, the raw bound could flag a sub-tick frame. `cpu` must read the same thread clock
+/// as `watch.start`: only that pair can show a host delay.
 #[inline]
 pub(super) fn judge(
     watch: &Watch,

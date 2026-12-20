@@ -461,6 +461,8 @@ async fn an_encode_call_sends_the_workers_api_key() {
     assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
     assert_eq!(encoder.key_refusals(), 0);
     let message = credential_refusal(tonic::Code::Unauthenticated).expect("redacted refusal");
+    // The rows share one cached endpoint in order, so a refused row after a keyed one shows no
+    // registration inherits a previous one's key.
     for (rank, key, accepted) in [
         (None, Some(KEY), true),
         (Some(0), Some(KEY), true),

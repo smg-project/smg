@@ -76,6 +76,7 @@ fn the_place_drawn_under_a_rule_is_the_draws_pick_with_the_refused_workers_exclu
                 worker.increment_load();
             }
         }
+        // Every rule here takes workers 5 and 9, so only the profile's filters refuse them.
         list[5].set_status(WorkerStatus::NotReady);
         list[9].set_overloaded(true);
         let members = PublishedList::new(Arc::clone(&list));
@@ -550,6 +551,8 @@ fn a_wary_list_forgets_a_rule_that_comes_no_more() {
     assert_eq!(asks_under(&none), (16 + DRAW_BOUND, false));
     let (whole, placed) = asks_under(&every);
     assert!(whole >= 16 && placed, "asked whole: {whole} calls");
+    // A narrow rule sets wariness to `RULED_WARY_MOST` (15); about one answered draw in 256
+    // lowers it by one.
     for turn in 0..200 {
         assert_eq!(asks_under(&every), (4, true), "turn {turn}");
     }

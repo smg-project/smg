@@ -7,14 +7,14 @@
 //! - Freeing a slot starts its members' stream; ended tasks restart on join.
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{fence, AtomicBool, AtomicU64, Ordering},
     Arc, OnceLock, Weak,
 };
 
 use arc_swap::ArcSwap;
 use futures::FutureExt as _;
 use tokio::{
-    sync::{oneshot, watch, Mutex},
+    sync::{broadcast, oneshot, watch, Mutex},
     task::JoinHandle,
 };
 use tracing::{debug, error, info};
@@ -35,32 +35,37 @@ use crate::{
     UNKNOWN_MODEL_ID,
 };
 
+/// Outcome of [`KvEventHost::open_stream`].
 pub enum KvEventOpen<S: KvEventSink> {
     Feed(KvEventFeed<S>),
-    /// Current worker that cannot be indexed; run a loads-only stream.
+    /// Current worker that the sink has no place for: run a loads-only
+    /// stream, and ask for it again as places of its model free.
     LoadsOnly,
-    /// Start no stream for this registration.
+    /// Start no stream for this registration, and end its loads-only one.
     Skip,
 }
 
+/// What the collector asks of the side its events subscriptions feed.
 pub trait KvEventHost: Send + Sync + 'static {
+    /// The sink a worker's events subscription feeds.
     type Sink: KvEventSink<Batch = KvEventBatch> + 'static;
+    /// What an add hands the task it starts.
     type Ticket: Send + 'static;
 
-    /// An events subscription of `model` is added for `worker`, or reopened
+    /// An events subscription of `model` is added for `worker`, reopened
     /// after a relay failure once the task has called `removed` on the old
-    /// feed.
+    /// feed, or asked for again behind a `LoadsOnly` answer.
     ///
     /// Called under the slot lock, which orders it against
     /// [`model_left`](Self::model_left): it must not wait, and it must not
     /// call the collector.
     fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) -> Self::Ticket;
 
-    /// The task opens the worker's place in the sink ahead of its first round,
-    /// and again after its own `removed` when reopening events after a relay
-    /// failure. Through the default [`Self::open_stream`], `None` ends the
-    /// task: the host has said why and counted it, and the slot stays taken
-    /// until removal or re-registration.
+    /// Opens the worker's place in the sink ahead of its first round and behind
+    /// each later [`Self::enroll`] (reopen or retry), unless stopped or dropped.
+    /// Through the default [`Self::open_stream`], `None` ends the task: the
+    /// host has said why and counted it, and the slot stays taken until
+    /// removal or re-registration.
     fn open(
         &self,
         ticket: Self::Ticket,
@@ -68,6 +73,8 @@ pub trait KvEventHost: Send + Sync + 'static {
         model: &str,
     ) -> Option<KvEventFeed<Self::Sink>>;
 
+    /// Opens the worker's place in the sink like [`Self::open`], but can answer
+    /// [`KvEventOpen::LoadsOnly`] as well as [`KvEventOpen::Skip`].
     fn open_stream(
         &self,
         ticket: Self::Ticket,
@@ -112,11 +119,20 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// sink, a peer in the host. Unset in a collector built alone (the
     /// tests), which holds every object.
     worker_registry: Arc<OnceLock<Weak<dyn WorkerLookup>>>,
-    /// Set by [`Self::stop`] and never cleared: a stopped collector starts
-    /// no subscription. Written and read under the slot lock, so an add
-    /// finds it on the turn that would have started its task.
-    stopped: AtomicBool,
+    /// Set by [`Self::stop`] under the slot lock and never cleared: a stopped
+    /// collector starts no subscription. `Drop` sets it and fences before
+    /// `try_lock`, and a task fences and reads it behind its enroll turn, so a
+    /// task holding the lock at that try reads it set and opens no stream.
+    stopped: Arc<AtomicBool>,
+    /// Says each place the sink has let go: its model, and a mark. A task
+    /// whose open the host answered `LoadsOnly` listens, and the one that
+    /// sets the mark of a place of its model asks the host again.
+    freed_places: broadcast::Sender<(Arc<str>, Arc<AtomicBool>)>,
 }
+
+/// The freed places a listener may fall behind before it is told only that
+/// it lagged: it then asks the host again whatever the places were.
+const FREED_PLACES_KEPT: usize = 64;
 
 /// The registry as the collector holds it: it asks one thing of it, the
 /// worker registered under a URL. Such a holder reads no generation, so it
@@ -181,6 +197,8 @@ struct Start<'a, H: KvEventHost> {
     host: &'a Arc<H>,
     load_sink: &'a Arc<OnceLock<Weak<dyn PushedLoadSink>>>,
     registry: &'a Arc<OnceLock<Weak<dyn WorkerLookup>>>,
+    freed_places: &'a broadcast::Sender<(Arc<str>, Arc<AtomicBool>)>,
+    stopped: &'a Arc<AtomicBool>,
 }
 
 enum Settled {
@@ -199,7 +217,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             worker_handles: Arc::new(Mutex::new(Slots::default())),
             load_sink: Arc::new(OnceLock::new()),
             worker_registry: Arc::new(OnceLock::new()),
-            stopped: AtomicBool::new(false),
+            stopped: Arc::default(),
+            freed_places: broadcast::channel(FREED_PLACES_KEPT).0,
         }
     }
 
@@ -209,6 +228,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             host: &self.host,
             load_sink: &self.load_sink,
             registry: &self.worker_registry,
+            freed_places: &self.freed_places,
+            stopped: &self.stopped,
         }
     }
 
@@ -233,6 +254,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let _ = self.load_sink.set(sink);
     }
 
+    /// Makes [`Self::on_worker_added`] check `registry` before it stops or starts a stream, so a
+    /// worker no longer registered under its URL gets none; a later call is ignored.
     pub fn set_worker_registry<G: Generation>(&self, registry: &Arc<WorkerRegistry<G>>) {
         let registry = Arc::downgrade(registry);
         let _ = self.worker_registry.set(registry);
@@ -453,6 +476,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let slots = Arc::downgrade(start.slots);
         let (sinks, load_sink) = (Arc::clone(start.load_sink), start.load_sink.get().cloned());
         let (slot_key, registry) = (key.to_string(), Arc::clone(start.registry));
+        let (freed_places, stopped) = (start.freed_places.clone(), Arc::clone(start.stopped));
         let roster = Arc::new(ArcSwap::from_pointee(Self::roster(handles, start, key)));
         let reached = Arc::downgrade(&roster);
 
@@ -470,31 +494,76 @@ impl<H: KvEventHost> KvEventCollector<H> {
             // sink silently without this worker's events until then.
             let opener = &host;
             let (task_slots, key) = (&slots, &slot_key);
+            let (task_freed, task_stopped) = (&freed_places, &stopped);
             let mut shutdown_rx = shutdown_rx;
             let result = std::panic::AssertUnwindSafe(async move {
                 let mut next_ticket = ticket;
+                let mut feed = None;
                 let mut backoff = Backoff::new();
+                let say_freed =
+                    || drop(task_freed.send((Arc::from(loop_model_id.as_str()), Arc::default())));
                 loop {
-                    let feed = match next_ticket.take() {
-                        Some(ticket) => match opener.open_stream(ticket, &worker, &loop_model_id) {
-                            KvEventOpen::Feed(feed) => Some(feed),
-                            KvEventOpen::LoadsOnly => None,
+                    // A refused task listens from ahead of its open: a place
+                    // that frees behind the host's answer is not missed.
+                    let mut refused = None;
+                    if let Some(ticket) = next_ticket.take() {
+                        let freed = task_freed.subscribe();
+                        // Pairs with the fence in the drop, behind its store of the flag.
+                        fence(Ordering::SeqCst);
+                        if task_stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match opener.open_stream(ticket, &worker, &loop_model_id) {
+                            KvEventOpen::Feed(opened) => feed = Some(opened),
+                            KvEventOpen::LoadsOnly => refused = Some(freed),
                             KvEventOpen::Skip => return,
-                        },
-                        None => None,
-                    };
-                    if !Rounds::subscription_loop(
+                        }
+                    }
+                    let rounds = Rounds::subscription_loop(
                         Arc::clone(&worker),
                         worker_url.clone(),
                         Arc::clone(&roster),
-                        feed,
+                        feed.take(),
                         loop_model_id.clone(),
                         &mut shutdown_rx,
                         load_sink.clone(),
                         &mut backoff,
-                    )
-                    .await
-                    {
+                        say_freed,
+                    );
+                    if let Some(mut freed) = refused {
+                        let place = Self::open_at_a_freed_place(
+                            &mut freed,
+                            say_freed,
+                            task_slots,
+                            task_stopped,
+                            opener,
+                            &worker,
+                            &loop_model_id,
+                            id,
+                        );
+                        tokio::pin!(place);
+                        // Its loads alone until the host opens its place.
+                        let mut opened = tokio::select! {
+                            biased;
+                            _ = rounds => None,
+                            opened = &mut place => Some(opened),
+                        };
+                        // The rounds ended by themselves: the engine streams no
+                        // loads alone, and the place is waited for with no stream.
+                        if opened.is_none() && !shutdown_rx.is_terminated() {
+                            opened = tokio::select! {
+                                biased;
+                                _ = &mut shutdown_rx => None,
+                                opened = place => Some(opened),
+                            };
+                        }
+                        feed = opened.flatten();
+                        if feed.is_none() {
+                            return;
+                        }
+                        continue;
+                    }
+                    if !rounds.await {
                         return;
                     }
                     let Some(slots) = task_slots.upgrade() else {
@@ -543,6 +612,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     host: &host,
                     load_sink: &sinks,
                     registry: &registry,
+                    freed_places: &freed_places,
+                    stopped: &stopped,
                 };
                 Self::lift_turn(&start, key, id).await;
             }
@@ -567,6 +638,58 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 ended: false,
             }),
         );
+    }
+
+    /// Waits for a freed place of `model` no other listener has marked, enrolls
+    /// under the slot lock, and asks the host to open: `Some(feed)` on open,
+    /// waits on `LoadsOnly`, says the place again and returns `None` on `Skip`,
+    /// or waits for shutdown once stopped or the slot is gone.
+    #[expect(clippy::too_many_arguments, reason = "what the task's loop holds")]
+    async fn open_at_a_freed_place(
+        freed: &mut broadcast::Receiver<(Arc<str>, Arc<AtomicBool>)>,
+        say_freed: impl FnOnce(),
+        slots: &Weak<Mutex<Slots<Slot>>>,
+        stopped: &AtomicBool,
+        host: &H,
+        worker: &Arc<dyn Worker>,
+        model: &str,
+        id: u64,
+    ) -> Option<KvEventFeed<H::Sink>> {
+        loop {
+            let asked = match freed.recv().await {
+                Ok((of_model, _)) if *of_model != *model => continue,
+                Ok((_, asked)) => Some(asked),
+                // A listener that lagged cannot name the places it missed.
+                Err(broadcast::error::RecvError::Lagged(_)) => None,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            let ticket = {
+                let Some(slots) = slots.upgrade() else { break };
+                let handles = slots.lock().await;
+                if !matches!(handles.get(worker.url()), Some(Slot::Active(sub)) if sub.id == id) {
+                    break;
+                }
+                // One listener asks for a place, and the one that marks it asks.
+                if asked.is_some_and(|asked| asked.swap(true, Ordering::Relaxed)) {
+                    continue;
+                }
+                host.enroll(worker, model)
+            };
+            // Pairs with the fence in the drop: stopped or dropped under the enroll, open nothing.
+            fence(Ordering::SeqCst);
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            match host.open_stream(ticket, worker, model) {
+                KvEventOpen::Feed(feed) => return Some(feed),
+                KvEventOpen::LoadsOnly => {}
+                KvEventOpen::Skip => {
+                    say_freed();
+                    return None;
+                }
+            }
+        }
+        std::future::pending().await
     }
 
     /// The task's own lift turn: its last turn of the slot lock, at the end
@@ -699,6 +822,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         self.finish_removal(&key, settled).await;
     }
 
+    /// Ends the stream a former worker object has under the URL of `worker`, which streams nothing.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
         let (key, settled) = {
@@ -804,6 +928,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         Self::lift_reservation(&mut handles, &self.start(), key, id);
     }
 
+    /// Stop every subscription, for good.
     pub async fn stop(&self) {
         let (subscriptions, leaving) = {
             let mut handles = self.worker_handles.lock().await;
@@ -847,12 +972,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
+    /// The id of the URL's active subscription and the id of its reservation while a removal is
+    /// under way, each `None` when absent.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn slot_ids(&self, worker_url: &str) -> (Option<u64>, Option<u64>) {
         let handles = self.worker_handles.lock().await;
         Self::ids_under(&handles, worker_url)
     }
 
+    /// Whether the task under a URL's slot has ended: `true` too for an empty slot, `false` while a
+    /// removal is under way.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn task_ended(&self, worker_url: &str) -> bool {
         let handles = self.worker_handles.lock().await;
@@ -863,6 +992,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
+    /// Turns the URL's active slot into a reservation and aborts its task, so no task lifts
+    /// that reservation.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn strand_reservation(&self, worker_url: &str) {
         let taken = {
@@ -897,6 +1028,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
 
 impl<H: KvEventHost> Drop for KvEventCollector<H> {
     fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        // Pairs with the fence ahead of a task's read of the flag.
+        fence(Ordering::SeqCst);
         if let Ok(mut handles) = self.worker_handles.try_lock() {
             for (_, slot) in handles.drain() {
                 if let Slot::Active(sub) = slot {
@@ -910,6 +1044,7 @@ impl<H: KvEventHost> Drop for KvEventCollector<H> {
 
 #[cfg(test)]
 mod tests {
+    mod refusal_tests;
     mod shared_stream_tests;
 
     use std::time::Duration;
@@ -1983,8 +2118,9 @@ mod tests {
 
     /// The one place that starts a slot's task reads the slot's member for
     /// what to stream, and takes nothing of the collector but what a task
-    /// holds: the slots, the host, the load sink and the registry. A slot
-    /// with no member, or with one whose object is gone, starts nothing.
+    /// holds: the slots, the host, the load sink, the registry, the channel
+    /// of freed places and the stopped flag. A slot with no member, or with
+    /// one whose object is gone, starts nothing.
     #[tokio::test]
     async fn a_slots_task_starts_from_its_member_alone() {
         let host = Arc::new(RecordingHost::default());
@@ -2193,12 +2329,12 @@ mod tests {
         );
     }
 
-    /// A refused open is final for the worker object: the slot stays taken
-    /// and a second add of the same object asks the host nothing. A new
+    /// An open the host skips is final for the worker object: the slot stays
+    /// taken and a second add of the same object asks the host nothing. A new
     /// object under the URL is a new registration: the model leaves with
     /// the old subscription, then the new one enrolls and asks to open.
     #[tokio::test]
-    async fn a_refused_open_is_final_for_the_worker_object() {
+    async fn a_skipped_open_is_final_for_the_worker_object() {
         let host = Arc::new(RecordingHost {
             refuses_open: true,
             ..Default::default()
@@ -2209,7 +2345,7 @@ mod tests {
         collector
             .on_worker_added(&refused, SubscriptionKind::Events)
             .await;
-        wait_until("the host refuses the open", || host.calls().len() == 2).await;
+        wait_until("the host skips the open", || host.calls().len() == 2).await;
         collector
             .on_worker_added(&refused, SubscriptionKind::Events)
             .await;

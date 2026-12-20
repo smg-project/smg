@@ -36,7 +36,7 @@ use crate::{
     },
 };
 
-/// No store bounds leases, so the session does (leases 6.5 MiB, pins 2 MiB).
+/// No store bounds leases, so the session does.
 pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;
 
 // A link lists its leases up to the bound the two sides hold alike.

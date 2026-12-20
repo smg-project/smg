@@ -43,6 +43,7 @@ fn hex_digest(digest: &[u8; 32]) -> String {
     out
 }
 
+/// A certificate chain and private key from a TLS Secret, for a listener or a Gateway client.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CompiledTlsCertificate {
     pub cert_pem: Vec<u8>,
@@ -79,6 +80,7 @@ impl fmt::Debug for CompiledTlsCertificate {
     }
 }
 
+/// The CA certificates a listener checks client certificates against (GEP-91).
 #[derive(Clone)]
 pub struct CompiledClientValidation {
     pub ca_pems: Vec<Vec<u8>>,
@@ -158,6 +160,7 @@ impl fmt::Debug for CompiledClientValidation {
     }
 }
 
+/// A `BackendTLSPolicy` target, optionally scoped to a named port.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BackendTlsTargetKey {
     /// `""` for a core `Service`, `"inference.networking.k8s.io"` for an `InferencePool`.
@@ -198,12 +201,14 @@ impl BackendTlsTargetKey {
     }
 }
 
+/// A `BackendTLSPolicy` matcher for a DNS hostname or URI Subject Alternative Name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CompiledSubjectAltName {
     Hostname(String),
     Uri(String),
 }
 
+/// Backend verification policy (GEP-713) with an optional Gateway mTLS identity.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CompiledBackendTls {
     pub ca_certificates: Vec<Vec<u8>>,
@@ -241,6 +246,7 @@ impl CompiledBackendTls {
         }
     }
 
+    /// A copy of this policy that presents `cert` as the Gateway client certificate.
     pub fn with_client_certificate(&self, cert: CompiledTlsCertificate) -> Self {
         Self::new(
             self.ca_certificates.clone(),
@@ -398,6 +404,7 @@ pub(crate) fn index_config_maps(
         .collect()
 }
 
+/// How a Gateway reaches a backend target: in plaintext, over a TLS policy, or not at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendTlsResolution {
     Plaintext,

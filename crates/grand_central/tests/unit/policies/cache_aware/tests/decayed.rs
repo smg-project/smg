@@ -319,7 +319,7 @@ fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval(
     );
     assert_eq!(scored_near_one[2], 0.5);
 
-    // 3. Rounding near 0.5: an extreme decay with positive standing must stay above 0.5.
+    // Rounding near 0.5: an extreme decay with positive standing must stay above 0.5.
     let near_half = [
         waiting(0, 0, 10, 0),
         waiting(1, 0, 10, 65_536),

@@ -306,8 +306,8 @@ fn has_backend_queue(score: &[ScoreSpec]) -> bool {
     ])
 }
 
-/// The classic policy floors the credit at its load scorer's mean prefill; a profile that writes
-/// the word and holds no reader of the count builds no count.
+/// `spill.uncached_credit` is floored at the mean prefill, as the classic policy floors the
+/// credit at its load scorer's; a profile that writes it and reads no count builds none.
 fn uncached_floor(p: &ProfileSpec) -> Option<u32> {
     credited_at(p)?;
     Some(mean_prefill(p))
@@ -511,8 +511,8 @@ fn picker_of(
     }
 }
 
-/// A shed under such a name reads as the engine's word, so no document runs a stage registered
-/// under one.
+/// A shed under a name of [`KEPT`](crate::engine::decision::KEPT) reads as the engine's word, so
+/// no document runs a stage registered under one.
 fn kept_name(path: String, kind: StageKind, name: &str) -> SpecError {
     SpecError::BadStage {
         path,

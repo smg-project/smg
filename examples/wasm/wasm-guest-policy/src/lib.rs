@@ -17,6 +17,7 @@ static SESSION_BONUS_MILLIS: AtomicU32 = AtomicU32::new(200);
 
 const COMPLETED: u32 = 0;
 
+/// The host's log levels: 0 error, 1 warn, 2 info, 3 debug, 4 trace.
 const INFO: u8 = 2;
 
 struct Plugin;

@@ -151,10 +151,6 @@ impl GenerationRequest for InteractionsRequest {
     }
 }
 
-// ============================================================================
-// Response Type
-// ============================================================================
-
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Interaction {

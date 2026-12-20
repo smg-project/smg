@@ -150,6 +150,8 @@ impl Gateway {
         }
     }
 
+    /// The gateway with `policies`, the registry the routers select workers with, which it reads
+    /// for routing keys and placement.
     pub fn with_policies(mut self, policies: Arc<PolicyRegistry>) -> Self {
         self.policies = Some(policies);
         self
@@ -713,6 +715,8 @@ impl Gateway {
         })
     }
 
+    /// The default router outside IGW mode when one is mounted, else the router that serves
+    /// `model_id`; `None` when no router serves the request.
     pub fn select_router_for_request(
         &self,
         model_id: Option<&str>,
@@ -861,7 +865,7 @@ impl Gateway {
             return None;
         }
         // `route_generate` reads a model-less body to answer `missing_model` on an untagged fleet.
-        // The first worker speaks for the fleet.
+        // The first worker speaks for the fleet: a mixed one buffers in `request_body_path`.
         if route == Some("/generate")
             && http_regular
                 .first()

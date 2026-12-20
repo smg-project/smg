@@ -51,8 +51,6 @@ async fn a_complete_body_passes_through_untouched() {
     assert_eq!(&body[..], b"payload");
 }
 
-/// The request stamp gains the time from the first pending poll to body drop, before the
-/// handler gets the bytes. A body that never waits adds nothing.
 #[tokio::test(start_paused = true)]
 async fn the_upload_wait_of_a_body_that_came_in_parts_is_what_its_read_waited() {
     const PAUSE: Duration = Duration::from_secs(2);
@@ -135,7 +133,6 @@ async fn a_stalled_body_is_408_request_body_stalled() {
     );
 }
 
-/// Progress within the stall window resets the watchdog but leaves the total deadline in place.
 #[tokio::test(start_paused = true)]
 async fn a_trickling_body_is_cut_at_the_request_timeout() {
     let started = Instant::now();
@@ -152,7 +149,6 @@ async fn a_trickling_body_is_cut_at_the_request_timeout() {
     );
 }
 
-/// The layer wraps the body after admission, so permit waits leave the full request timeout.
 #[tokio::test(start_paused = true)]
 async fn time_before_this_layer_leaves_the_request_timeout_whole() {
     let started = Instant::now();
@@ -238,7 +234,6 @@ async fn the_stall_clock_alone_serves_a_moving_body_past_the_request_timeout() {
     assert_eq!(error_code(response).await, REQUEST_BODY_STALLED);
 }
 
-/// Each new wait rearms the same boxed timer for a full stall interval.
 #[tokio::test(start_paused = true)]
 async fn a_body_read_in_many_waits_holds_one_stall_timer() {
     let mut body = TimedBody::new(
@@ -255,7 +250,6 @@ async fn a_body_read_in_many_waits_holds_one_stall_timer() {
         let Some(timer) = body.stall_timer.as_ref() else {
             panic!("the stall timer of a body that waited is held past its frame");
         };
-        // The wait of this frame began 3 s ago, and its timer runs 5 s from then.
         assert_eq!(timer.deadline(), Instant::now() + Duration::from_secs(2));
     }
     assert_eq!(frames, 4);

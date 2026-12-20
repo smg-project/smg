@@ -9,7 +9,7 @@ use smg_worker::{
     periodic_task::PeriodicTask,
     registry::{Generation, WorkerRegistry},
 };
-use tracing::{error, warn};
+use tracing::warn;
 
 use super::index_backend::KvIndex;
 use crate::policies::normalize_model_key;
@@ -39,6 +39,8 @@ pub(crate) struct KvBlockSize {
     pub(crate) from_events: bool,
 }
 
+/// Manages per-worker KV cache event subscriptions: one tokio task per gRPC worker feeds the
+/// backend's KV cache event stream into a [`KvIndex`] shared by the workers of a `model_id`.
 pub struct KvEventMonitor {
     /// `Arc` so the stats task shares the map without the monitor: `PeriodicTask` joins its thread
     /// on drop, so a task owning the last monitor reference would join itself.
@@ -54,11 +56,27 @@ struct IndexHost {
     sink: Arc<IndexSink>,
 }
 
+/// What `enroll` hands a task: the model's index as the enroll found or made it, the one
+/// the task feeds. Dropped unopened, it takes back the engine's pending entry.
+struct Enrolled {
+    index: Arc<KvIndex>,
+    sink: Arc<IndexSink>,
+    pending_engine: Option<String>,
+}
+
+impl Drop for Enrolled {
+    fn drop(&mut self) {
+        if let Some(engine) = self.pending_engine.take() {
+            self.sink.take_pending(&engine);
+        }
+    }
+}
+
 impl KvEventHost for IndexHost {
     type Sink = OpenRow;
-    type Ticket = Arc<KvIndex>;
+    type Ticket = Enrolled;
 
-    fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) -> Arc<KvIndex> {
+    fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) -> Enrolled {
         let (indexer, created) = match self.indexers.entry(model.to_string()) {
             Entry::Occupied(entry) => (Arc::clone(entry.get()), false),
             Entry::Vacant(entry) => {
@@ -82,24 +100,31 @@ impl KvEventHost for IndexHost {
             }
         }
         self.sink.prepare_engine(worker.base_url());
-        indexer
+        Enrolled {
+            index: indexer,
+            sink: Arc::clone(&self.sink),
+            pending_engine: Some(worker.base_url().to_string()),
+        }
     }
 
     fn open(
         &self,
-        ticket: Arc<KvIndex>,
+        mut ticket: Enrolled,
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> Option<KvEventFeed<OpenRow>> {
         let (engine, url, rank) = (worker.base_url(), worker.url(), worker.dp_rank());
-        match self.sink.open(ticket, model, engine, url, rank, false) {
+        ticket.pending_engine = None;
+        let index = Arc::clone(&ticket.index);
+        match self.sink.open(index, model, engine, url, rank, false) {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
-                error!(
+                warn!(
                     worker_url = %Endpoint::redacted_str(worker.url()),
+                    model_id = model,
                     error = %e,
-                    "Failed to intern worker; KV events from this worker will \
-                     not feed cache-aware routing"
+                    "No row in the model's KV index for this worker: its KV events are not read, \
+                     and cache-aware routing sees nothing of its cache, until a row frees"
                 );
                 Metrics::record_kv_event_subscription_failure(worker.url(), "intern_failed");
                 None
@@ -109,7 +134,7 @@ impl KvEventHost for IndexHost {
 
     fn open_stream(
         &self,
-        ticket: Arc<KvIndex>,
+        ticket: Enrolled,
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> KvEventOpen<OpenRow> {
@@ -138,6 +163,7 @@ impl KvEventHost for IndexHost {
 }
 
 impl KvEventMonitor {
+    /// A monitor whose models get chain indexes.
     pub fn new() -> Self {
         let indexers = Arc::new(DashMap::new());
         let block_sizes = Arc::new(DashMap::new());
@@ -154,10 +180,14 @@ impl KvEventMonitor {
         }
     }
 
+    /// Route the load records on every worker's event stream to the worker monitor (once; a later
+    /// call is ignored).
     pub fn set_load_sink<G: Generation>(&self, monitor: &Arc<WorkerMonitor<G>>) {
         self.collector.set_load_sink(monitor);
     }
 
+    /// Makes each worker's add check the registry first, so a worker it no longer holds under its
+    /// URL gets no stream; a later call is ignored.
     pub fn set_worker_registry<G: Generation>(&self, registry: &Arc<WorkerRegistry<G>>) {
         self.collector.set_worker_registry(registry);
     }
@@ -200,6 +230,7 @@ impl KvEventMonitor {
         Metrics::set_kv_block_size(model_id, 0);
     }
 
+    /// Starts a periodic task that publishes every model's index size and shape as gauges.
     pub fn start_stats_task(&self) {
         let indexers = Arc::clone(&self.indexers);
         let task = PeriodicTask::spawn(STATS_INTERVAL_SECS, "KvIndexStats", move || {
@@ -208,19 +239,24 @@ impl KvEventMonitor {
         *self.stats_task.lock() = Some(task);
     }
 
+    /// Start a worker's stream: its KV events into the model's `KvIndex` (`Events`), or its load
+    /// records alone (`Loads`).
     pub async fn on_worker_added(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
         self.collector.on_worker_added(worker, kind).await;
     }
 
+    /// Ends the KV event stream under `worker_url`, unless that stream belongs to the worker the
+    /// registry now holds under the URL.
     pub async fn on_worker_removed(&self, worker_url: &str) {
         self.collector.on_worker_removed(worker_url).await;
     }
 
+    /// For a worker that streams nothing, ends the stream an earlier worker left under its URL.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         self.collector.on_worker_added_without_stream(worker).await;
     }
 
-    /// Stop all subscriptions and clean up.
+    /// Ends every worker's stream and drops every model's index and block size.
     pub async fn stop(&self) {
         self.collector.stop().await;
         self.indexers.clear();
@@ -245,14 +281,17 @@ impl KvEventMonitor {
         self.collector.strand_reservation(worker_url).await;
     }
 
+    /// The model's index, for `CacheAwarePolicy` queries.
     pub fn get_indexer(&self, model_id: &str) -> Option<Arc<KvIndex>> {
         self.indexers.get(model_id).map(|r| Arc::clone(&r))
     }
 
+    /// The model's block size, learned from events or set via `set_block_size`.
     pub fn block_size(&self, model_id: &str) -> Option<usize> {
         self.block_sizes.get(model_id).map(|v| v.tokens)
     }
 
+    /// Sets the model's block size unless one is already known, from events or an earlier call.
     pub fn set_block_size(&self, model_id: &str, block_size: usize) {
         self.block_sizes
             .entry(model_id.to_string())
@@ -277,6 +316,8 @@ impl CacheIndexes for KvEventMonitor {
     }
 }
 
+/// Hooks for benchmarks and integration tests that install a model's index and feed it events
+/// through a subscription's apply path, without a stream.
 #[cfg(any(test, feature = "test-util"))]
 pub mod bench_support {
     use std::sync::Arc;
@@ -289,17 +330,21 @@ pub mod bench_support {
     use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
 
     impl KvEventMonitor {
+        /// Make `index` the model's index, as a worker's first subscription would; a later
+        /// subscription for the model shares it.
         pub fn set_index(&self, model_id: &str, index: Arc<KvIndex>) {
             self.indexers.insert(model_id.to_string(), index);
         }
     }
 
+    /// One worker's feed into an index.
     pub struct IndexFeed {
         worker: u32,
         state: WorkerIndexState<WorkerBlocks>,
     }
 
     impl IndexFeed {
+        /// Intern `worker_url` in `index` and start with empty state.
         pub fn new(index: &KvIndex, worker_url: &str) -> Result<Self, WorkerIdExhausted> {
             Ok(Self {
                 worker: index.intern_worker(worker_url)?,
@@ -311,10 +356,12 @@ pub mod bench_support {
             self.worker
         }
 
+        /// Apply every event of `batch`, as an admitted batch is applied.
         pub fn apply(&mut self, index: &KvIndex, batch: &KvEventBatch) {
             apply_events(&batch.events, self.worker, index, &mut self.state);
         }
 
+        /// The worker leaves: its blocks go with it.
         pub fn remove(self, index: &KvIndex) {
             index.remove_worker(self.worker, self.state.blocks);
         }

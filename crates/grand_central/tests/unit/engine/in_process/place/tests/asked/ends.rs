@@ -409,6 +409,7 @@ async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_
 
     document.generation = 2;
     document.view.headers = vec!["x-talk".to_owned()];
+    // Counting this request against its own pin would reach the cap of two and move the decode.
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":2}"#)
         .expect("a sessions rule");
     document.sessions.insert("sticky".to_owned(), rule);

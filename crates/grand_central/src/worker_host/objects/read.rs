@@ -52,6 +52,7 @@ impl<G: Generation> Objects<G> {
 
     /// A snapshot carries the published status and overload veto, while [`Self::read_row`] reads
     /// both from the object, which may have a newer verdict.
+    /// `store` must be the one the holder's writes tell: nothing checks the pair.
     pub fn checkpoint(&self, store: &MemoryStore) -> StoreCheckpoint {
         let (turn, told) = self.told_turn(store);
         let mut rows: Vec<WorkerRow> = {
@@ -111,22 +112,10 @@ impl<G: Generation> Objects<G> {
         }
     }
 
-    /// What `read` reads off the worker object that stands for the row
-    /// `row`: an operator's read of what a decision reads of the object.
-    /// `None` where no object stands for the row. Under the entries' lock
-    /// and in no turn: no row is built, and `read` must not ask the
-    /// holder.
-    ///
-    /// `read` is handed the status the object stands in at this read, with
-    /// the instant that status has stood from at this replica, where the
-    /// holder dated it ([`Self::date_status`]). It is handed none where
-    /// the object stands in another status than the one last dated. A
-    /// move is under way then, or a writer that tells the holder nothing
-    /// made it.
-    ///
-    /// The object can move behind this read, with no word to the holder
-    /// yet. So `read` tells the instant only beside what that status
-    /// states of the object, never beside what it reads of another.
+    /// `read` runs under the entries' lock and in no turn: it must not ask the holder. It is handed
+    /// the instant only where the object stands in the status last dated ([`Self::date_status`]);
+    /// the object can move behind this read, so `read` tells the instant only beside what that
+    /// status states of the object.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn read_object<T>(
         &self,
