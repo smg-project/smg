@@ -1,5 +1,3 @@
-//! Approval system for MCP tool execution.
-
 pub mod audit;
 pub mod manager;
 pub mod policy;

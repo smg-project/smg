@@ -1,5 +1,3 @@
-//! The block hashes of a request's prompt: [`PromptHashes`] and its seeds.
-
 #[cfg(feature = "in-process")]
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -13,17 +11,13 @@ use crate::{
     engine::view::{HashKind, RequestFacts, TEXT_BYTES_PER_TOKEN},
 };
 
-/// The two seeds of a prompt's hashes. A request with no cache partition uses
-/// [`HashSeeds::PLAIN`]; a caller that partitions its workers' caches derives both from the
-/// request's partition (a salt, an adapter or a key of its own).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HashSeeds {
     /// The seed the token blocks are hashed under; it must be the seed the workers hash this
     /// partition's blocks under, so the index of their cache events finds the request's blocks.
     pub event: u64,
-    /// The partition's whole identity, stated as [`RequestFacts::namespace_seed`]. A text is hashed
-    /// under it too; no worker hashes text, so it need match no other seed.
+    /// No worker hashes text, so this need match no other seed.
     pub partition: u64,
 }
 
@@ -36,26 +30,16 @@ impl HashSeeds {
     };
 }
 
-/// The block hashes of one request's prompt, with what a decision reads beside them. One value
-/// serves every decision of the request.
-///
-/// A stage that reads a cache reads the prompt as block hashes ([`RequestFacts::block_hashes`]):
-/// one per block of the token ids, or per window of the text where the caller holds no token
-/// ids. The caller names the seeds ([`HashSeeds`]). The hashing reads no spec and is private: a
-/// rule of this crate sizes a window of text, which a caller with no spec would have to repeat.
 #[derive(Debug, Default)]
 pub struct PromptHashes {
     blocks: Vec<u64>,
-    /// What the blocks hash: token blocks, or windows of the text.
     kind: HashKind,
     /// The size of one block: in tokens, or in bytes for a window.
     block_size: u32,
     namespace_seed: u64,
     prompt_tokens: u32,
-    /// The length of a prompt of text in characters, where the spec reads a request's size; `0`
-    /// otherwise, and for token ids.
+    /// In characters where the spec reads a request's size; `0` otherwise, and for token ids.
     prompt_chars: u32,
-    /// The length of a prompt of text in bytes: `0` for token ids.
     prompt_bytes: u32,
     /// The count [`Self::held_blocks`] reads, stored plus one so `0` means none was taken.
     #[cfg(feature = "in-process")]
@@ -63,9 +47,8 @@ pub struct PromptHashes {
 }
 
 impl PromptHashes {
-    /// The hashes of a prompt's token ids: one per whole block of `block_size` tokens, `depth`
-    /// blocks at most, under [`HashSeeds::event`]; a prompt with none is one block, as the
-    /// classic's prefix policy keys a short prompt too.
+    /// A prompt with no whole block is one block, as the classic's prefix policy keys a short
+    /// prompt too.
     fn of_tokens(tokens: &[u32], block_size: u32, depth: usize, seeds: HashSeeds) -> Self {
         let size = block_size as usize;
         let end = tokens.len().min(depth.saturating_mul(size));
@@ -86,9 +69,6 @@ impl PromptHashes {
         }
     }
 
-    /// The hashes of a prompt held as text: one per whole window of `window` bytes, `depth`
-    /// windows at most, under [`HashSeeds::partition`]. Its length in bytes is always stated; in
-    /// characters, only where `sized` says a stage reads the size.
     #[inline]
     fn of_text(text: &str, window: u32, depth: usize, sized: bool, seeds: HashSeeds) -> Self {
         let bytes = text.as_bytes();
@@ -111,13 +91,6 @@ impl PromptHashes {
         }
     }
 
-    /// The hashes of a prompt under the policy `spec`: those of its token ids where the caller
-    /// holds them, else those of its text, else none.
-    ///
-    /// A block is `block_size_of_record` (what the model's workers reported), else the spec's, so
-    /// a model whose workers publish no cache events is hashed too. A window of text is that
-    /// size times [`TEXT_BYTES_PER_TOKEN`] bytes; the spec bounds the number of blocks
-    /// ([`AppliedSpec::block_hashes_read`]).
     pub fn under_document(
         spec: &AppliedSpec,
         block_size_of_record: Option<u32>,
@@ -130,9 +103,6 @@ impl PromptHashes {
         })
     }
 
-    /// What [`Self::under_document`] states of a prompt beside its list, with no block hashed:
-    /// the token count, or a text's length in bytes (and in characters where a stage reads a
-    /// request's size). For a list hashed where it is read ([`Self::whole`]) or read by no stage.
     #[cfg(feature = "in-process")]
     pub(crate) fn unhashed(
         spec: &AppliedSpec,
@@ -147,10 +117,7 @@ impl PromptHashes {
         })
     }
 
-    /// The hashes [`Self::under_document`] makes of the prompt this unhashed value
-    /// ([`Self::unhashed`]) was made of, by the block size it was made with, as deep as `spec`
-    /// reads. `None` where `spec` reads no block: this value holds all a decision reads. A text's
-    /// lengths stand in the request's facts already: this hashing counts no character.
+    /// `None` where `spec` reads no block.
     #[cfg(feature = "in-process")]
     pub(crate) fn whole(
         &self,
@@ -164,9 +131,6 @@ impl PromptHashes {
             .then(|| Self::of_prompt(tokens, text, seeds, |_| (self.block_size, depth, false)))
     }
 
-    /// The hashes of a prompt by what its caller holds: token ids win, else text, else none.
-    /// `read` is asked once, for the kind hashed; a prompt with neither asks nothing and keeps
-    /// the seed of its partition.
     fn of_prompt(
         tokens: Option<&[u32]>,
         text: Option<&str>,
@@ -189,10 +153,6 @@ impl PromptHashes {
         }
     }
 
-    /// Writes the hashes into a request's facts: the blocks (borrowed), what they hash, the size
-    /// of one and the partition's seed. A prompt size or text length the facts already hold
-    /// stays; the hashing's own count is written only where they hold none. Called by every
-    /// decision from another crate, hence `#[inline]`.
     #[inline]
     pub fn write_to<'a>(&'a self, facts: &mut RequestFacts<'a>) {
         facts.block_hashes = &self.blocks;
@@ -208,11 +168,8 @@ impl PromptHashes {
         }
     }
 
-    /// What [`Self::write_to`] writes of a prompt with no block hashed, for a spec that reads
-    /// no block of any request (`AppliedSpec::reads_no_block`): the kind, the seed and the sizes
-    /// (token count, or bytes and, where `sized`, characters). A size the facts already hold
-    /// stays; a prompt held in neither form writes nothing. The block size stays `0`, which reads
-    /// the view's ([`RequestFacts::block_size`]), so no size of record is looked up.
+    /// The block size stays `0`, which reads the view's ([`RequestFacts::block_size`]), so no size
+    /// of record is looked up.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn sizes_into(
@@ -239,8 +196,6 @@ impl PromptHashes {
         }
     }
 
-    /// A copy of `facts` with these hashes written over it ([`Self::write_to`]), for a decision
-    /// that reads the list of a request made unhashed ([`Self::unhashed`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn over<'a>(&'a self, facts: &RequestFacts<'a>) -> RequestFacts<'a> {
         // Copied as one block: a field-by-field copy costs more with every field the record gains.
@@ -249,31 +204,22 @@ impl PromptHashes {
         whole
     }
 
-    /// The leading blocks of this prompt that a worker of the request's list holds, as kept by
-    /// [`Self::keep_held_blocks`]; `None` while none was kept.
     #[cfg(feature = "in-process")]
     pub(crate) fn held_blocks(&self) -> Option<u16> {
         let kept = self.held.load(Ordering::Relaxed).checked_sub(1)?;
         u16::try_from(kept).ok()
     }
 
-    /// Keeps `blocks` as the held leading blocks for every later statement of the request under
-    /// this value: a call's request is estimated once.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_held_blocks(&self, blocks: u16) {
         self.held.store(u32::from(blocks) + 1, Ordering::Relaxed);
     }
 
-    /// The size the prompt's blocks were counted with, as [`Self::write_to`] states it; a count
-    /// of blocks is read by it ([`RequestFacts::uncached_tokens`]).
     #[cfg(feature = "in-process")]
     pub(crate) const fn block_size(&self) -> u32 {
         self.block_size
     }
 
-    /// The size in tokens of a prompt whose request states `stated`: that size, or the hashing's
-    /// own count where it states none (`0`), as [`Self::write_to`] leaves it in the facts, for a
-    /// caller that states the size with no request made.
     #[inline]
     #[must_use]
     pub fn prompt_tokens_or(&self, stated: u32) -> u32 {
@@ -285,8 +231,6 @@ impl PromptHashes {
     }
 }
 
-/// The size of one block of `kind` under `spec`, how many blocks the spec reads, and whether a
-/// stage reads a request's size ([`Needs::prompt_size`](crate::document::Needs::prompt_size)).
 fn block_size_and_depth(
     spec: &AppliedSpec,
     block_size_of_record: Option<u32>,
@@ -305,13 +249,10 @@ fn prompt_token_count(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// The count of the token ids of a prompt held as `tokens`, with no hash made; zero otherwise.
 pub(crate) fn prompt_tokens_of(tokens: Option<&[u32]>) -> u32 {
     tokens.map_or(0, |tokens| prompt_token_count(tokens.len()))
 }
 
-/// The length in characters of a prompt held as `text` and not as `tokens`, with no hash made,
-/// where `sized` says a stage of the spec reads a request's size; zero otherwise.
 pub(crate) fn prompt_chars_of(tokens: Option<&[u32]>, text: Option<&str>, sized: bool) -> u32 {
     match (tokens, text) {
         (None, Some(text)) if sized => prompt_token_count(text.chars().count()),
@@ -319,8 +260,6 @@ pub(crate) fn prompt_chars_of(tokens: Option<&[u32]>, text: Option<&str>, sized:
     }
 }
 
-/// The length in bytes of a prompt held as `text` and not as `tokens`, with no hash made and no
-/// pass over the text; zero otherwise.
 pub(crate) fn prompt_bytes_of(tokens: Option<&[u32]>, text: Option<&str>) -> u32 {
     match (tokens, text) {
         (None, Some(text)) => prompt_token_count(text.len()),

@@ -1,5 +1,3 @@
-//! Decision origin under a controller: controller vs local gateway engine.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -15,19 +13,16 @@ use crate::{
     receipts::{Receipts, Sent},
 };
 
-/// Gateway counter of placements made without its controller, by reason.
 pub const PLACED_WITHOUT_CONTROLLER: &str = "smg_policy_placed_without_controller_total";
 const SELECTION: &str = "smg_worker_selection_total";
 const SHEDS: &str = "smg_policy_sheds_total";
 
-/// Local explain hits split into uniquely owned request IDs and shared lookup keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Explained {
     pub locally: BTreeSet<String>,
     pub ambiguous: BTreeSet<String>,
 }
 
-/// Decision origin counts and local gateway explain hits for a cell run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trace {
     pub by_controller: u64,
@@ -42,7 +37,6 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// Reads controller and local-fallback counts from a gateway's metrics page.
     pub fn from_metrics<'a>(page: impl IntoIterator<Item = &'a Sample>) -> Self {
         let mut trace = Self::default();
         for sample in page {
@@ -85,12 +79,10 @@ impl Trace {
         trace
     }
 
-    /// Total placements made locally without the controller.
     pub fn placed_locally(&self) -> u64 {
         self.without_controller.values().sum()
     }
 
-    /// Total refusals answered by the gateway's own local engine.
     pub fn shed_locally(&self) -> u64 {
         self.local_sheds.values().sum()
     }
@@ -114,7 +106,6 @@ impl Trace {
     }
 }
 
-/// Returns `explain.sample` from a cell's `spec.yaml` when positive.
 pub fn spec_explain_sample(spec_text: &[u8]) -> Option<u64> {
     let spec: Value = serde_yaml::from_slice(spec_text).ok()?;
     spec["explain"]["sample"]
@@ -122,8 +113,6 @@ pub fn spec_explain_sample(spec_text: &[u8]) -> Option<u64> {
         .filter(|sample| *sample > 0)
 }
 
-/// The `metric` entries of `expected` that read the page of `gateway` (`is_first` marks the
-/// cell's first gateway for entries that omit `of`).
 fn read_on<'a>(
     expected: &'a [Entry],
     gateway: &'a str,
@@ -142,8 +131,6 @@ fn read_on<'a>(
     })
 }
 
-/// Whether `expected` explicitly expects positive local placements without a controller
-/// on `gateway`.
 pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: bool) -> bool {
     read_on(expected, gateway, is_first).any(|metric| {
         metric.name == PLACED_WITHOUT_CONTROLLER
@@ -152,8 +139,6 @@ pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: 
     })
 }
 
-/// Whether `expected` states a count of `sample` on `gateway`: an entry reads the sample's
-/// series there under labels the sample carries, so the entry holds its value.
 fn states(expected: &[Entry], gateway: &str, is_first: bool, sample: &Sample) -> bool {
     read_on(expected, gateway, is_first).any(|metric| {
         let mut labels = metric.labels.iter();
@@ -162,7 +147,6 @@ fn states(expected: &[Entry], gateway: &str, is_first: bool, sample: &Sample) ->
     })
 }
 
-/// Checks decision origin for a controller cell, over what its entries state no count of.
 pub fn check_controller(trace: &Trace) -> Vec<String> {
     let mut findings = Vec::new();
     let placed = trace.placed_locally();
@@ -198,9 +182,6 @@ pub fn check_controller(trace: &Trace) -> Vec<String> {
     findings
 }
 
-/// Queries `GET /policy/explain/{id}` on one gateway for every gateway-sent request,
-/// recording shared lookup keys as ambiguous instead of attributing one decision
-/// to multiple requests.
 pub async fn explain_requests(
     gateway: &str,
     client: &Client,
@@ -209,7 +190,6 @@ pub async fn explain_requests(
     explain_sent(gateway, client, receipts.gateway_sent()).await
 }
 
-/// Queries `GET /policy/explain/{id}` on `gateway` only for requests sent through `via`.
 pub async fn explain_requests_via(
     gateway: &str,
     via: &str,
@@ -294,7 +274,6 @@ async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<bool> {
     }
 }
 
-/// Collects decision-origin evidence and checks controller origin rules per gateway.
 pub async fn check(
     cell: &Loaded,
     receipts: &Receipts,
@@ -358,7 +337,6 @@ pub async fn check(
             let expected = &cell.cell.expect;
             let unstated = (page.iter()).filter(|sample| !states(expected, name, is_first, sample));
             let mut rest = Trace::from_metrics(unstated);
-            // Local decisions that the cell expects leave their explain records.
             if !expects_local_placement_for(expected, name, is_first) {
                 rest.explained_locally
                     .clone_from(&gw_trace.explained_locally);

@@ -2,7 +2,6 @@ use super::*;
 
 mod pin_lookups;
 
-/// Delegation must give scorers the same narrowed set the picker compares, as for unkeyed requests.
 #[test]
 fn a_delegating_sessions_rule_narrows_as_the_profile_run_does() {
     let (engine, handed) = probed(Box::new(CountFirst), Some(SESSIONS));
@@ -58,7 +57,6 @@ fn a_keyed_request_stays_on_its_pin_and_recovers_by_the_rule() {
     }
 }
 
-/// A respill to a failover below cap changes the lead even under `Original` recovery.
 #[test]
 fn a_saturated_owner_respills_onto_its_failover_and_the_failover_leads_after() {
     let engine = session_engine(SessionRule {
@@ -95,7 +93,6 @@ fn a_saturated_owner_respills_onto_its_failover_and_the_failover_leads_after() {
     );
 }
 
-/// At the cap the stages still consider every candidate, including other capped workers.
 #[test]
 fn at_the_cap_a_request_goes_where_the_stages_say_and_the_pin_moves_only_under_the_cap() {
     let engine = session_engine(SESSIONS);
@@ -135,7 +132,6 @@ fn at_the_cap_a_request_goes_where_the_stages_say_and_the_pin_moves_only_under_t
     );
 }
 
-/// Following a pin counts as rule placement even when the profile handles misses and respills.
 #[test]
 fn a_keyed_pick_says_who_placed_it() {
     use decision::PlacedBy;
@@ -163,7 +159,6 @@ fn a_keyed_pick_says_who_placed_it() {
     }
 }
 
-/// Dispatch promotes whichever target took the respill, so even alternates must be below cap.
 #[test]
 fn a_respill_names_no_alternate_at_the_cap() {
     let engine = session_engine(SESSIONS);
@@ -204,8 +199,6 @@ fn a_respill_names_no_alternate_at_the_cap() {
     );
 }
 
-/// The gateway's sticky map moves pins at selection and writes none at send time.
-/// Here the next request follows the move before dispatch while the new worker is below cap.
 #[test]
 fn a_respill_fronts_its_worker_where_it_is_decided() {
     let engine = session_engine(SESSIONS);
@@ -242,8 +235,6 @@ fn a_respill_fronts_its_worker_where_it_is_decided() {
     assert_eq!(pins(), Some([taken.id, home.id]), "behind its dispatch");
 }
 
-/// Date leases at decision time. After expiry and a new claim on the same worker, the old
-/// lease's refusal or dispatch elsewhere must leave the new claim intact.
 #[test]
 fn a_leases_word_takes_back_the_claim_of_its_own_decision_alone() {
     let engine = session_engine(SessionRule {
@@ -265,7 +256,6 @@ fn a_leases_word_takes_back_the_claim_of_its_own_decision_alone() {
             ..Lease::default()
         }
     };
-    // The key idles out between the two decisions.
     let (older, later) = (leased(10), leased(1_200));
     assert_eq!(pins(), Some([claimed, WorkerId(0)]));
     engine.on_released(&older, ReleaseReason::CommitFailed);
@@ -279,7 +269,6 @@ fn a_leases_word_takes_back_the_claim_of_its_own_decision_alone() {
     assert_eq!(pins(), Some([claimed, WorkerId(0)]), "the later claim");
     engine.on_released(&later, ReleaseReason::CommitFailed);
     assert_eq!(pins(), Some([WorkerId(0); 2]), "its own refusal");
-    // A lease that states no instant reaches a claim by its worker.
     let undated = Lease {
         issued_micros: 0,
         ..leased(2_400)
@@ -289,7 +278,6 @@ fn a_leases_word_takes_back_the_claim_of_its_own_decision_alone() {
     assert_eq!(pins(), Some([WorkerId(0); 2]), "by its worker");
 }
 
-/// An alternate dispatch could move the pin by recovery even to another capped worker.
 #[test]
 fn the_pin_taken_again_at_the_cap_names_no_alternate() {
     let engine = session_engine(SESSIONS);
@@ -349,7 +337,6 @@ fn a_key_without_a_routable_pin_is_placed_by_the_rules_assignment() {
 fn a_join_under_an_id_that_left_ends_its_absence() {
     let engine = session_engine(SESSIONS);
     let pool = vec![candidate(0, 1), candidate(1, 4)];
-    // A key in the table: a table that holds none files no absence.
     place_keyed(&engine, &pool, 7, 10);
     let (a, b) = (WorkerId(100), WorkerId(101));
     engine.on_membership(&Membership::Removed(a));
@@ -377,7 +364,6 @@ fn a_removed_workers_keys_fall_to_their_failover_and_go_back_with_the_worker() {
         candidate(2, 2),
         candidate(3, 3),
     ];
-    // Key 8 keeps worker 100 as failover when it moves to 102. Key 7 has no failover.
     assert_eq!(place_keyed(&engine, &pool, 7, 10).position, 0);
     assert_eq!(place_keyed(&engine, &pool, 8, 10).position, 0);
     pool[0].health.healthy = false;
@@ -405,7 +391,6 @@ fn a_removed_workers_keys_fall_to_their_failover_and_go_back_with_the_worker() {
         "the pins stand through the leave"
     );
     assert_eq!(place_keyed(&engine, &pool, 8, 40).id, WorkerId(100));
-    // The host recognizes the same worker under a new ID, so its pins follow.
     engine.on_membership(&Membership::Added(WorkerId(202)));
     engine.pins_follow(WorkerId(102), WorkerId(202));
     pool.push(Candidate {
@@ -418,7 +403,6 @@ fn a_removed_workers_keys_fall_to_their_failover_and_go_back_with_the_worker() {
         "the pins follow the key"
     );
     assert_eq!(place_keyed(&engine, &pool, 8, 50).id, WorkerId(202));
-    // The host treats the replacement as a different worker and forgets the old pins.
     engine.on_membership(&Membership::Replaced {
         old: WorkerId(100),
         new: WorkerId(200),
@@ -440,8 +424,6 @@ fn a_removed_workers_keys_fall_to_their_failover_and_go_back_with_the_worker() {
     assert_eq!(place_keyed(&engine, &pool, 8, 60).id, WorkerId(202));
 }
 
-/// When the host renames a worker between the row read and the claim, the table uses the
-/// current ID. The verdict and dispatch still use the ID read and can confirm that claim.
 #[test]
 fn a_claim_behind_its_workers_rename_leads_under_the_id_that_stands() {
     let engine = session_engine(SESSIONS);
@@ -478,8 +460,6 @@ fn a_claim_behind_its_workers_rename_leads_under_the_id_that_stands() {
     assert_eq!(pins(), Some([rows[0].id, WorkerId(0)]), "confirmed");
 }
 
-/// The old rows lack the pin's new ID. Rotation can still pick that worker by its old ID,
-/// so the table must recognize an existing pin and the rule must enforce its cap.
 #[test]
 fn a_pick_answered_as_a_pin_already_is_put_to_the_rules_cap() {
     let engine = session_engine_of(round_robin_profile(), SESSIONS);
@@ -509,7 +489,6 @@ fn a_pick_answered_as_a_pin_already_is_put_to_the_rules_cap() {
         let pick = decision.pick().expect("a pick");
         pick.targets.first().expect("a target").position
     };
-    // Three keyless turns reach the pinned worker again. At cap the next turn takes the key.
     let behind: Vec<u32> = (0..3).map(|step| turn(20 + step)).collect();
     assert!(!behind.contains(&home.position), "{behind:?}");
     let under = decide_keyed(&engine, &read, 7, 30);
@@ -539,8 +518,6 @@ fn two_first_decisions_of_a_fresh_key_agree_on_the_first_claim() {
     assert_eq!(first_pick.targets.first().map(|t| t.position), Some(0));
     let claimed = first_pick.targets.first().expect("a target").id;
     assert_eq!(first_pick.session_verdict, SessionVerdict::Claimed(claimed));
-    // The second decision sees the claim before commit. Even a claim made between
-    // lookup and claim is followed if its worker survives.
     pool[0].in_flight = 9;
     let second = decide_keyed(&engine, &pool, 7, 11);
     let targets = second.pick().expect("a pick").targets;
@@ -554,7 +531,6 @@ fn two_first_decisions_of_a_fresh_key_agree_on_the_first_claim() {
         engine.sessions.pins(key),
         Some([WorkerId(100), WorkerId(0)])
     );
-    // The commits, in either order, keep the one pin.
     let lease = |decision: &Decision, now| Lease {
         session: key,
         session_verdict: decision.pick().expect("a pick").session_verdict,
@@ -577,8 +553,6 @@ fn two_first_decisions_of_a_fresh_key_agree_on_the_first_claim() {
     );
 }
 
-/// With the owner down under `Original`, dispatching the alternate replaces the claim
-/// in the failover slot and preserves the owner.
 #[test]
 fn an_alternate_commit_withdraws_the_claim_and_keeps_the_owner() {
     let engine = session_engine(SessionRule {
@@ -612,7 +586,6 @@ fn an_alternate_commit_withdraws_the_claim_and_keeps_the_owner() {
     assert_eq!(place_keyed(&engine, &pool, 7, 30).position, 0);
 }
 
-/// Either binding can trigger the shared sweep. Each idle key retains its own rule's expiry.
 #[test]
 fn the_table_sweeps_at_the_shortest_interval_of_the_bindings_rules() {
     let hourly = SessionRule {
@@ -707,15 +680,12 @@ fn a_key_whose_pins_are_all_down_is_claimed_at_its_decision_too() {
     assert_eq!(lead(&second), Some(2), "the claim is the pin");
 }
 
-/// Expiry rounds up to the first sweep boundary at or after the idle deadline.
 const ENDING: SessionRule = SessionRule {
     ttl_micros: Some(1_000),
     sweep_micros: 100,
     ..SESSIONS
 };
 
-/// The pick must be from 20 µs, while the table was full. Sweep before dispatch to
-/// measure any entries added by dispatch alone.
 fn dispatched_behind_room(
     engine: &Engine,
     key: Session,
@@ -737,8 +707,6 @@ fn dispatched_behind_room(
     (pick.session_verdict, table.pins(key), table.len() - held)
 }
 
-/// Like the gateway's sticky map, the full table places this new key without recording
-/// it. Space freed after the decision cannot turn the dispatch into a new pin.
 #[test]
 fn a_key_a_full_table_gave_no_room_says_no_verdict_and_its_dispatch_writes_nothing() {
     let engine = session_engine(ENDING);
@@ -757,7 +725,6 @@ fn a_key_a_full_table_gave_no_room_says_no_verdict_and_its_dispatch_writes_nothi
     );
 }
 
-/// Even a key denied a slot takes its round-robin turn.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_draw_for_a_key_a_full_table_gave_no_room_says_no_verdict_and_writes_nothing() {
@@ -803,7 +770,6 @@ fn a_draw_for_a_key_a_full_table_gave_no_room_says_no_verdict_and_writes_nothing
     );
 }
 
-/// The session table and host sweep time in microseconds.
 type StagedPass = (Arc<SessionTable>, u64);
 
 /// Model a host timer firing once between lookup and claim. The initial `sweep_due(0)`
@@ -848,8 +814,6 @@ fn sent_keyed(engine: &Engine, pool: &[Candidate], key: u64, now: u64) -> (Targe
     (target, pick.session_verdict)
 }
 
-/// When a sweep frees space between lookup and claim, the new entry gets the rule's
-/// full idle time, as in the gateway's sticky map at selection.
 #[test]
 fn a_key_whose_claim_makes_its_entry_keeps_its_pin_for_its_idle_time() {
     let staged = Arc::new(Mutex::new(None));
@@ -858,7 +822,6 @@ fn a_key_whose_claim_makes_its_entry_keeps_its_pin_for_its_idle_time() {
     let table = engine.sessions();
     table.sweep_due(0);
     let mut pool = [candidate(0, 0), candidate(1, 0)];
-    // Key 40's idle deadline of 1,010 µs rounds up to 1,100 µs.
     table.one_room_left();
     let (_, last) = sent_keyed(&engine, &pool, 40, 10);
     assert!(matches!(last, SessionVerdict::Claimed(_)), "{last:?}");
@@ -870,19 +833,15 @@ fn a_key_whose_claim_makes_its_entry_keeps_its_pin_for_its_idle_time() {
     assert_eq!(first.position, 1);
     assert_eq!(verdict, SessionVerdict::Claimed(first.id));
     assert_eq!(table.len(), full, "key 40 left, and key 41 took its room");
-    // Before renewal, the claim's idle deadline of 2,150 µs rounds up to 2,200 µs.
     let ends = table.held(session(41)).map(|(_, ends)| ends);
     assert_eq!(ends, Some(SessionExpiry::At(2_200)));
     pool[0].health.healthy = true;
     let (next, verdict) = sent_keyed(&engine, &pool, 41, 1_160);
     assert_eq!((next.position, verdict), (1, SessionVerdict::Pinned));
-    // The renewed deadline of 2,160 µs rounds to the same expiry.
     let (afresh, _) = sent_keyed(&engine, &pool, 41, 3_300);
     assert_eq!(afresh.position, 0, "a new life");
 }
 
-/// Construct the draw directly because this picker takes no turn. A pin leaves the
-/// next request to the whole decision.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_draw_whose_claim_makes_its_keys_entry_keeps_the_pin_for_its_idle_time() {
@@ -940,7 +899,6 @@ fn a_draw_whose_claim_makes_its_keys_entry_keeps_the_pin_for_its_idle_time() {
     table.one_room_left();
     let last = draw(&fixed, 40, 10).map(|(_, verdict)| verdict);
     assert!(matches!(last, Some(SessionVerdict::Claimed(_))), "{last:?}");
-    // The staged sweep frees key 40's slot during the draw.
     fixed[0].health.healthy = false;
     let pass = (Arc::clone(&engine.sessions), 1_150);
     *staged.lock().expect("the staged pass") = Some(pass);
@@ -952,7 +910,6 @@ fn a_draw_whose_claim_makes_its_keys_entry_keeps_the_pin_for_its_idle_time() {
         None,
         "a pin is the whole decision's"
     );
-    // The pin check returned before the draw could renew the entry.
     let ends = table.held(session(41)).map(|(_, ends)| ends);
     assert_eq!(ends, Some(SessionExpiry::At(2_200)));
     let (next, verdict) = sent_keyed(&engine, &fixed, 41, 1_160);
@@ -994,8 +951,6 @@ fn a_keyed_request_under_a_binding_without_a_sessions_rule_pins_nothing() {
     assert!(engine.sessions.is_empty(), "no rule, no row");
 }
 
-/// On one engine, two hosts must agree on the session for a plain key and its fingerprint
-/// when model and phase match.
 #[test]
 fn two_hosts_requests_for_one_key_model_and_phase_meet_on_one_pin() {
     let engine = session_engine(SESSIONS);
@@ -1110,8 +1065,6 @@ fn decide_seeded(
     )
 }
 
-/// With the same assignment and seed here, a manual keyed miss and a keyless request
-/// must pick the same worker.
 #[test]
 fn the_manual_picker_places_a_keyed_miss_and_a_keyless_request_by_one_assignment() {
     let mut pool = vec![
@@ -1128,7 +1081,6 @@ fn the_manual_picker_places_a_keyed_miss_and_a_keyless_request_by_one_assignment
         (Assignment::Random, &[0u32, 1, 2, 3][..]),
         (Assignment::MinLoad, &[0, 2][..]),
         (Assignment::MinGroup, &[1, 3][..]),
-        // No stages of its own to delegate to: the fewest in flight.
         (Assignment::Delegate, &[0, 2][..]),
     ] {
         let rule = SessionRule {
@@ -1181,8 +1133,6 @@ fn without_a_rule_the_manual_picker_takes_the_fewest_in_flight() {
     assert!(engine.sessions.is_empty());
 }
 
-/// The manual picker's fallback to fewest in flight is internal. Readers still see
-/// the declared `Delegate` assignment.
 #[test]
 fn the_engine_answers_a_binding_as_it_was_declared() {
     for assignment in [
@@ -1241,8 +1191,6 @@ fn a_key_under_the_manual_picker_stays_on_its_worker_and_the_first_owner_leads_a
     );
 }
 
-/// Under manual `Delegate`, picking a different worker below cap by fewest in flight
-/// counts as a respill.
 #[test]
 fn a_respill_under_the_manual_picker_takes_the_fewest_in_flight() {
     let engine = manual_engine(Some(SESSIONS));
@@ -1256,7 +1204,6 @@ fn a_respill_under_the_manual_picker_takes_the_fewest_in_flight() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(2));
 }
 
-/// For keyless requests, profile filters run before manual placement even without a rule.
 #[test]
 fn a_keyless_request_under_the_manual_picker_passes_the_profiles_filters() {
     let mut pool = vec![candidate(0, 0), candidate(1, 3), candidate(2, 2)];
@@ -1284,8 +1231,6 @@ fn a_keyless_request_under_the_manual_picker_passes_the_profiles_filters() {
     }
 }
 
-/// Take the session from the keyed request even without a rule. The pick's verdict
-/// tells dispatch whether to pin the target.
 #[test]
 fn a_lease_takes_the_requests_session_and_the_picks_verdict() {
     let pool = vec![candidate(0, 3), candidate(1, 1)];
@@ -1329,7 +1274,6 @@ fn a_lease_takes_the_requests_session_and_the_picks_verdict() {
     assert!(bare.sessions.is_empty(), "no rule, no row");
 }
 
-/// With a TTL the row survives a decline until expiry. A retry can still claim the key.
 #[test]
 fn a_keyed_decision_that_names_no_worker_gives_its_keys_room_back_under_no_ttl() {
     let ttl = SessionRule {
@@ -1346,15 +1290,12 @@ fn a_keyed_decision_that_names_no_worker_gives_its_keys_room_back_under_no_ttl()
         assert_eq!(engine.sessions().len(), rows, "{site}");
         pool[0].pair_class = 0;
         assert_eq!(place_keyed(&engine, &pool, 41, 20).position, 0, "{site}");
-        // The pin answers where the picker would decline again.
         pool[0].pair_class = 7;
         assert_eq!(place_keyed(&engine, &pool, 41, 30).position, 0, "{site}");
         assert_eq!(engine.sessions().len(), 1, "{site}");
     }
 }
 
-/// Only `CommitFailed` and `LateDecision` releases undo this new key's unconfirmed claim.
-/// The release removes the row too if there is no TTL and no other request read it.
 #[test]
 fn a_release_that_takes_its_claim_back_gives_its_keys_room_back_under_no_ttl() {
     let pool = [candidate(0, 0), candidate(1, 5)];

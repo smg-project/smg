@@ -1,5 +1,3 @@
-//! Shared response functionality of the Responses implementation
-
 pub(crate) mod background;
 pub(crate) mod context;
 pub(crate) mod driven;
@@ -8,7 +6,6 @@ pub(crate) mod history;
 pub(crate) mod streaming;
 pub(crate) mod utils;
 
-// Re-export commonly used items
 pub(crate) use background::{spawn_unstored_sweeper, BackgroundResponses, BackgroundStream};
 pub(crate) use context::ResponsesContext;
 #[cfg(test)]

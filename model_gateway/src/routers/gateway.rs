@@ -1,12 +1,6 @@
-//! The gateway: one router-shaped front that owns the family routers and
-//! hands each request to the one whose workers serve the model.
-//!
-//! In single-router mode every request goes to the one router the config
-//! built. In IGW mode the choice is made per request from the model's
-//! routing snapshot: an external worker sends the request to the provider
-//! router that takes it; otherwise the family routers are weighted by the
-//! size of the pools they would select from, so traffic can migrate between
-//! HTTP and gRPC and between regular and disaggregated fleets gradually.
+//! The gateway: one router-shaped front that owns the family routers and hands each request to the
+//! one whose workers serve the model. In IGW mode the family routers are weighted by the size of
+//! the pools they would select from.
 
 use std::{
     collections::HashMap,
@@ -76,23 +70,15 @@ use crate::{
     tenant::storage_tenant,
 };
 
-/// A router family the weighted selection chooses among: its router and the
-/// pools whose workers give it weight. A disaggregated family needs every
-/// one of its pools before it takes any weight; the weight is then the pools'
-/// worker counts summed, so operators migrate traffic between HTTP and gRPC
-/// and between regular and disaggregated workers by moving workers. The
-/// gRPC PD family stands aside while the EPD family has weight: a fleet with
-/// encode workers is served as EPD.
+/// A disaggregated family needs every one of its pools before it takes any weight. The gRPC PD
+/// family stands aside while the EPD family has weight: a fleet with encode workers is served as
+/// EPD.
 struct RouterFamily {
     router: RouterId,
     pools: &'static [RoutingPool],
-    /// A family whose weight takes this one's place.
     shadowed_by: Option<RouterId>,
 }
 
-/// The families in the order the weighted pick walks them. A family's shadow
-/// is judged on the shadowing family's own pools and router, not on the order
-/// of this table.
 const ROUTER_FAMILIES: [RouterFamily; 5] = [
     RouterFamily {
         router: router_ids::GRPC_EPD,
@@ -127,12 +113,7 @@ const ROUTER_FAMILIES: [RouterFamily; 5] = [
 
 const HTTP_REGULAR_FAMILY: usize = 4;
 
-/// The default router, resolved when it is set or mounted and read per
-/// request as it is: a single-router gateway reached its one router through
-/// a hash of the id and a probe of the map on every request (about 0.5 % of
-/// a chat request's user instructions on the mock bed). `router` is `None`
-/// while the id names a router that is not mounted, which the lookup read as
-/// no router before.
+/// `router` is `None` while the id names a router that is not mounted.
 struct DefaultRouter {
     id: RouterId,
     router: Option<Arc<dyn RouterTrait>>,
@@ -140,33 +121,17 @@ struct DefaultRouter {
 
 pub struct Gateway {
     worker_registry: Arc<WorkerRegistry>,
-    /// Copy-on-write: routers are registered at startup and only read per
-    /// request, so a wait-free `load()` replaces a `DashMap` shard lock (and a
-    /// `RwLock` for the default) that every request would contend on.
     routers: ArcSwap<HashMap<RouterId, Arc<dyn RouterTrait>>>,
-    /// The mounted router of every family in [`ROUTER_FAMILIES`] order, read
-    /// by the weighted pick per request: the pick and the weights hashed every
-    /// family's id against the map, twice, on every request (a dozen SipHash
-    /// runs for five families); the array is resolved once, at the mount.
     family_routers: ArcSwap<[Option<Arc<dyn RouterTrait>>; ROUTER_FAMILIES.len()]>,
     default_router: ArcSwapOption<DefaultRouter>,
-    /// The mount path's lock: `register_router` and `set_default_router`
-    /// each read one swapped value and store another (the map, then the
-    /// default), and two of them interleaving could leave the default
-    /// without a router that is mounted; serialized, a mount and a default
-    /// named for it converge in either order. Requests never take it.
+    /// Serializes `register_router` and `set_default_router`: interleaved, they could leave the
+    /// default without a mounted router. Requests never take it.
     mounts: Mutex<()>,
     enable_igw: bool,
-    /// The message threads of the Messages route: resolved before the
-    /// family routers see a request, stored after one answers.
     threads: MessageThreads,
-    /// The policies' reading of the routing key, for a thread turn's lineage
-    /// key; `None` where a gateway is built without them (tests).
     policies: Option<Arc<PolicyRegistry>>,
 }
 
-/// The answer when no router serves a request: the JSON error object, a 404
-/// under `no_router`, as the endpoint-specific misses answer.
 fn no_router() -> Response {
     route_error::not_found("no_router", "No router available for this request")
 }
@@ -185,15 +150,11 @@ impl Gateway {
         }
     }
 
-    /// The gateway with the policies a thread turn's routing key is read
-    /// through: the registry the routers select workers with.
     pub fn with_policies(mut self, policies: Arc<PolicyRegistry>) -> Self {
         self.policies = Some(policies);
         self
     }
 
-    /// The gateway with its message threads in a store bounded as the
-    /// operator's `memory` section says.
     fn with_thread_bounds(mut self, memory: &MemoryConfig) -> Self {
         self.threads = MessageThreads::from_config(memory);
         self
@@ -318,8 +279,6 @@ impl Gateway {
                 info!("Set default router to {}", id.as_str());
                 self.store_default_router(id, Some(router));
             }
-            // The default named before its router was mounted, or mounted
-            // again under its id: the default reads the router just mounted.
             Some(default) if default.id == id => self.store_default_router(id, Some(router)),
             Some(_) => {}
         }
@@ -340,16 +299,11 @@ impl Gateway {
         self.routers.load().len()
     }
 
-    /// The families' weights for a model, in [`ROUTER_FAMILIES`] order: a
-    /// family's pools' worker counts summed when every pool has workers and
-    /// its router is mounted, else 0; 0 as well for a family shadowed by a
-    /// family that has weight.
     fn family_weights(
         &self,
         size: impl Fn(RoutingPool) -> usize,
     ) -> [usize; ROUTER_FAMILIES.len()] {
         let mounted = self.family_routers.load();
-        // A family has weight when its router is mounted and every pool has workers.
         let has_weight = |i: usize, family: &RouterFamily| {
             mounted[i].is_some() && family.pools.iter().all(|pool| size(*pool) > 0)
         };
@@ -368,60 +322,6 @@ impl Gateway {
         weights
     }
 
-    /// `weights`, the families' weights by their pools' sizes
-    /// ([`Self::family_weights`]), with each family that the labels of the
-    /// model's binding reach weighed by the workers they leave it, where
-    /// Grand Central places the request
-    /// ([`InProcess::labelled_count`](smg_grand_central::engine::InProcess::labelled_count)).
-    /// A regular family's pool is asked at the single phase. A pair
-    /// family's two sides are asked at the prefill's, over the lists its
-    /// route lends: a pair's decode is held to the labels of the binding
-    /// its prefill's lookup finds. The EPD family's encoders are asked at
-    /// the encode's, and are left out where the plan places no encode
-    /// request: under a pair plan the family is weighed by its pair alone.
-    /// A family weighs the sum of its sides' counts where each side of its
-    /// pair holds a worker, else nothing: its router would shed each
-    /// request under the labels' name while another family has weight.
-    /// Encoders add to the sum and take nothing from it: a family whose
-    /// encoders carry no label still serves a request with no item, which
-    /// its route holds to its pair alone.
-    ///
-    /// The plan is asked ahead of the labels
-    /// ([`InProcess::plan_places`](smg_grand_central::engine::InProcess::plan_places)):
-    /// a kind of family, regular or pair, none of whose requests a binding
-    /// places weighs nothing, since its route would decline each one. A
-    /// regular family's request is a single one, a pair family's a pair. It
-    /// is asked where both kinds have weight: in a fleet of one kind every
-    /// family is placed, or none is. Where no binding places the model the
-    /// sizes stand. Where a request's facts choose among the model's
-    /// bindings, a kind weighs nothing where none of them places its
-    /// request: the draw is handed the model alone.
-    ///
-    /// The draw states what a router's placement states: the model's own
-    /// name behind an alias. The count is the engine's: the gateway keeps
-    /// no rule of what carries a label. A family's shadow stands as the
-    /// pools' sizes judged it ([`Self::family_weights`]): a family that
-    /// stands aside is asked nothing.
-    ///
-    /// The weights stand as they were:
-    ///
-    /// - With no engine, and for a request that names no model.
-    /// - Where fewer than two families have weight: the draw has one
-    ///   answer, and nothing is asked.
-    /// - For a kind of family, regular or pair, that hears no count at its
-    ///   first phase: the labelled binding places no request of that kind,
-    ///   the model's binding lists no label, or no one binding takes the
-    ///   model's every request (the call's own page lists each case). The
-    ///   kind is asked no more: under a document that binds no label that
-    ///   is one read of a flag a kind.
-    /// - Where the labels leave no family a weight: the weights the plan
-    ///   left stand, and the drawn family's router sheds the request under
-    ///   the labels' name. With every weight at zero the default router
-    ///   would answer in its place.
-    ///
-    /// A kind that a second binding places with no label keeps its pools'
-    /// sizes beside the labelled one, and takes the model's every request
-    /// where the labelled families hold no labelled worker.
     fn by_labelled_workers(
         &self,
         model: Option<&str>,
@@ -440,9 +340,6 @@ impl Gateway {
         }
         let canonical = self.worker_registry.resolve_model_alias(model);
         let model = canonical.as_deref().unwrap_or(model);
-        // The plan ahead of the labels. A kind of family, regular or pair,
-        // none of whose requests a binding places weighs nothing. Asked
-        // where both kinds have weight.
         let kind_of = |family: &RouterFamily| usize::from(family.pools.len() > 1);
         let weighs = |kind: usize| {
             let mut families = ROUTER_FAMILIES.iter().zip(&weights);
@@ -457,14 +354,11 @@ impl Gateway {
                     *weight = 0;
                 }
             }
-            // No binding places the model: the sizes stand.
             if placed.iter().all(|weight| *weight == 0) {
                 placed = weights;
             }
         }
         let count = |phase: Phase, list: LentList<'_>| engine.labelled_count(model, phase, list);
-        // A family's weight by its sides. `None` where its kind's first
-        // phase hears nothing: the single phase, or a pair's prefill.
         let of_sides = |pools: &[RoutingPool]| {
             if let [pool] = *pools {
                 return count(Phase::Single, snapshot.lent(pool));
@@ -479,9 +373,8 @@ impl Gateway {
             // prefill's lookup finds.
             let prefill = count(Phase::Prefill, prefills)?;
             let decode = count(Phase::Prefill, decodes)?;
-            // Encoders are a side where the plan places the encode phase.
-            // They add to the weight and never empty it: a request with no
-            // item is held to its pair alone.
+            // Encoders add to the weight and never empty it: a request with no item is held to its
+            // pair alone.
             let encode = if pools.contains(&RoutingPool::GrpcEncode) {
                 count(Phase::Encode, snapshot.lent(RoutingPool::GrpcEncode))
             } else {
@@ -495,8 +388,6 @@ impl Gateway {
             })
         };
         let mut labelled = placed;
-        // A kind of family that hears no count keeps its weight, and is
-        // asked no more.
         let mut unheard = [false; 2];
         for (weight, family) in labelled.iter_mut().zip(&ROUTER_FAMILIES) {
             let kind = kind_of(family);
@@ -514,11 +405,6 @@ impl Gateway {
         }
     }
 
-    /// One router drawn with probability proportional to its family's
-    /// weight, `weights` in [`ROUTER_FAMILIES`] order ([`Self::family_weights`]
-    /// for the model-serving draw; other routes weigh the families their own
-    /// way). A family whose router is not mounted takes no part; `None` when
-    /// none has weight.
     fn pick_router_by_weights(
         &self,
         weights: &[usize; ROUTER_FAMILIES.len()],
@@ -548,8 +434,6 @@ impl Gateway {
         None
     }
 
-    /// The mounted external router that takes workers of `provider`, resolved
-    /// through the crate's identity table so dispatch and admission agree.
     fn external_router_for(&self, provider: Option<&ProviderType>) -> Option<Arc<dyn RouterTrait>> {
         let spec = spec_for_provider(provider)?;
         self.routers
@@ -558,11 +442,8 @@ impl Gateway {
             .cloned()
     }
 
-    /// Read one model's published pools, or the fleet when `model_id` is absent.
-    /// A named model's first external worker requires its provider's router.
-    /// A missing provider must never fall through to the default.
-    /// Otherwise [`Self::by_labelled_workers`] adjusts the weights of complete
-    /// families. Only a draw with no weight tries an incomplete family.
+    /// A named model's first external worker requires its provider's router; a missing provider
+    /// must never fall through to the default.
     fn select_router_for_model(&self, model_id: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self
             .worker_registry
@@ -595,24 +476,8 @@ impl Gateway {
             })
     }
 
-    /// The router for a model whose only workers are the pools of a
-    /// disaggregated family with a pool missing (one pool restarting or not yet
-    /// discovered, the other still registered). Such a family takes no weight
-    /// in [`Self::select_router_for_model`], so a fleet with another family
-    /// that can serve the request sends it there; when none can, the request
-    /// still belongs to this family, whose selection refuses it with the pool
-    /// that is missing: a retryable 503 with a `Retry-After`, counted under
-    /// the family's labels. Falling to the default router instead answered
-    /// that the model does not exist (404 `model_not_found`) and counted the
-    /// refusal under that router's labels, for a model that is served and
-    /// merely has no complete pair at the moment. An encode pool is the EPD
-    /// family's alone: registered beside a missing prefill or decode pool it
-    /// makes that family the first choice, and registered alone it takes the
-    /// EPD router when one is mounted (whose selection answers the incomplete
-    /// set itself) and the default router otherwise, never the PD router,
-    /// whose refusal would count and log it as prefill/decode traffic.
-    /// `None` when no pool of the model is registered on either wire, or no
-    /// family's router is mounted: the default router's answer stands.
+    /// An incomplete disaggregated family's router refuses with a retryable 503, where the default
+    /// router would answer 404 `model_not_found`. An encode pool alone never goes to the PD router.
     fn incomplete_disaggregated_router(
         &self,
         grpc_encode: usize,
@@ -637,15 +502,8 @@ impl Gateway {
         None
     }
 
-    /// The router for a Messages request with `max_tokens: 0`. Its answer,
-    /// the public API's empty message carrying the prompt's token count, is
-    /// given by a router that renders the prompt itself (the gRPC families);
-    /// the HTTP relay refuses the shape. A model served over both wires goes
-    /// to a gRPC router whenever one serves it, so the answer does not depend
-    /// on the weighted draw; a disaggregated pool qualifies by its prefill
-    /// pool alone, as for count_tokens, since no worker takes part. A model no
-    /// gRPC pool serves takes the normal draw: the relay's refusal, an
-    /// external provider's router, or the default router's model_not_found.
+    /// Only the gRPC families render an empty message's token count; the HTTP relay refuses the
+    /// shape.
     fn select_router_for_empty_message(&self, model_id: &str) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         if !snapshot.pool(RoutingPool::External).is_empty() {
@@ -663,19 +521,8 @@ impl Gateway {
         .or_else(|| self.select_router_for_request(Some(model_id)))
     }
 
-    /// The router for a fleet-wide info GET (`/get_server_info`,
-    /// `/get_model_info`). The info is rendered by a router that proxies the
-    /// GET to a healthy worker of its pool (the HTTP families; a
-    /// disaggregated family qualifies by its prefill pool alone, the pool its
-    /// proxy reads), so each HTTP family weighs its pool's healthy workers: a
-    /// fleet served over both wires answers from an HTTP router every time
-    /// rather than by the weighted draw, which gave such a fleet a gRPC
-    /// router's not-implemented answer on a share of the calls, and an HTTP
-    /// family whose workers are all unhealthy takes no part, where its share
-    /// of a membership draw was a `503` beside a router that could answer. A
-    /// fleet with no healthy HTTP worker takes the normal draw: a gRPC
-    /// router's not-implemented answer (the honest one on a fleet that is
-    /// up), an HTTP router's `503`, or the default router's answer.
+    /// HTTP routers proxy the info GET to a healthy worker of their pool and answer 503 without
+    /// one; gRPC routers answer not-implemented.
     fn select_router_for_fleet_info(&self) -> Option<Arc<dyn RouterTrait>> {
         if !self.enable_igw {
             return self.select_router_for_request(None);
@@ -702,19 +549,12 @@ impl Gateway {
         self.enable_igw && (model_id.trim().is_empty() || model_id == UNKNOWN_MODEL_ID)
     }
 
-    /// The model a model-less `/generate` goes to: the one named model of
-    /// the workers in reach, those of `scope` where the request has one,
-    /// else every worker. An untagged worker serves no model. Several named
-    /// models, or untagged workers alone outside a pool, are
-    /// `400 missing_model`. A pool with no named model, or an empty model
-    /// index, is a 503: naming a model would not help.
     fn model_for_model_less_generate(
         &self,
         scope: Option<&InferencePoolScope>,
     ) -> Result<String, Response> {
         let registry = &self.worker_registry;
         let mut sole: Option<String> = None;
-        // False at a second distinct model.
         let mut take = |model: &str| {
             model == UNKNOWN_MODEL_ID || sole.get_or_insert_with(|| model.to_string()) == model
         };
@@ -764,14 +604,8 @@ impl Gateway {
         }
     }
 
-    /// Selects the router serving `model_id` strictly within `scope`.
-    ///
-    /// In single-router mode (`!enable_igw`), returns the default router so it
-    /// enforces the scope itself. In IGW mode, weights only the regular HTTP
-    /// and regular gRPC families by their in-pool worker counts, never falling
-    /// back to disaggregated, external, or default routers. When the scope
-    /// carries a backend TLS policy, gRPC workers are excluded and a gRPC-only
-    /// pool fails closed with `502 backend_tls_unsupported`.
+    /// When the scope carries a backend TLS policy, gRPC workers are excluded and a gRPC-only pool
+    /// fails closed with `502 backend_tls_unsupported`.
     fn select_router_in_pool(
         &self,
         scope: &InferencePoolScope,
@@ -824,8 +658,7 @@ impl Gateway {
             })
     }
 
-    /// Preserve HTTP-only native contracts. When the model has a SGLang
-    /// gRPC pool, an explicit adapter must not fall through to a family
+    /// When the model has a SGLang gRPC pool, an explicit adapter must not fall through to a family
     /// that may ignore it, even if that family's router is the default.
     fn select_router_for_adapter(
         &self,
@@ -880,13 +713,10 @@ impl Gateway {
         })
     }
 
-    /// The router that serves `model_id`, or the default router when the
-    /// fleet gives no answer.
     pub fn select_router_for_request(
         &self,
         model_id: Option<&str>,
     ) -> Option<Arc<dyn RouterTrait>> {
-        // In single-router mode (enable_igw=false), always use the default router
         if !self.enable_igw {
             if let Some(default) = &*self.default_router.load() {
                 debug!(
@@ -901,9 +731,6 @@ impl Gateway {
         self.select_router_for_model(model_id)
     }
 
-    /// Hand a request to the router that serves `model`, or answer with the
-    /// refusal `miss` builds (built on a miss alone: a request a router takes
-    /// pays nothing for it).
     async fn dispatch<F, Fut>(
         &self,
         model: Option<&str>,
@@ -917,7 +744,6 @@ impl Gateway {
         Self::dispatch_to(self.select_router_for_request(model), miss, run).await
     }
 
-    /// [`Self::dispatch`] to a router already selected (`None`: the miss).
     async fn dispatch_to<F, Fut>(
         router: Option<Arc<dyn RouterTrait>>,
         miss: impl FnOnce() -> Response,
@@ -933,9 +759,6 @@ impl Gateway {
         }
     }
 
-    /// The router of a Messages request: in IGW mode an empty message (a
-    /// `max_tokens` of 0) may go to a router that answers it without an
-    /// engine. Takes the request's `max_tokens`, the one field it reads.
     fn select_messages_router(
         &self,
         max_tokens: u32,
@@ -948,13 +771,6 @@ impl Gateway {
         }
     }
 
-    /// Under the routing-key override a plain request routes on its `rid`
-    /// lineage; a thread turn's `rid` is the minted message id by the time a
-    /// router reads it, so its client's key rides the configured routing-key
-    /// header instead, when the request set none. The headers with that key,
-    /// or `None` when nothing changes: no policies, the override off, no
-    /// client `rid`, a routing-key header already set (it wins), or a key
-    /// that is no header value.
     fn thread_lineage_headers(
         &self,
         headers: Option<&HeaderMap>,
@@ -967,15 +783,8 @@ impl Gateway {
             return None;
         }
         let name = policies.routing_key_header()?.clone();
-        // The header carries the client's rid itself: placement strips its
-        // lineage suffixes once, as `derive_rid_key` does for a plain
-        // request, so both paths key a nested rid alike. A rid over the
-        // header's byte cap goes as the derived key, and placement's strip
-        // then takes a further suffix off a nested one: a key one level
-        // coarser than the plain request's, by choice, since no header would
-        // scatter the turns. A nested rid that crosses the cap mid-thread (a
-        // turn number gaining a digit, a `_r<n>` retry) moves to that coarser
-        // key at the crossing.
+        // A rid over the header's byte cap goes as the derived key, which placement strips once
+        // more: a key one level coarser than the plain request's, by choice.
         let carried = if rid.len() <= ROUTING_KEY_HINT_MAX_BYTES {
             rid
         } else {
@@ -987,10 +796,6 @@ impl Gateway {
         Some(with_key)
     }
 
-    /// A thread turn: resolved before the router sees it (a create as it
-    /// came, a continue as the rebuilt conversation), routed under its
-    /// client's lineage key where the override asks one, stored after the
-    /// router answers.
     async fn route_messages_thread(
         &self,
         headers: Option<&HeaderMap>,
@@ -998,8 +803,6 @@ impl Gateway {
         body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
-        // The resolver rebuilds a continued turn, so it takes the request
-        // out of the pointer; the resolved request goes on behind a new one.
         let (body, turn) = match self
             .threads
             .resolve(Arc::unwrap_or_clone(body), storage_tenant(tenant_meta))
@@ -1035,12 +838,8 @@ impl Gateway {
         }
     }
 
-    /// The one router every request to the current fleet reaches without
-    /// reading its body. In IGW mode (including `--grand-central-address`
-    /// and service discovery), this holds when every registered worker belongs
-    /// to the non-external regular HTTP pool. `route` names the request path
-    /// (`None` means any route, so `request_body_policy` skips the `/generate`
-    /// untagged-fleet exception).
+    /// `route` names the request path; `None` means any route, so `request_body_policy` skips the
+    /// `/generate` untagged-fleet exception.
     fn sole_body_router(&self, route: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         if !self.enable_igw {
             if self.router_count() != 1 {
@@ -1061,10 +860,8 @@ impl Gateway {
         if http_regular.len() != fleet.len() || !routing.pool(RoutingPool::External).is_empty() {
             return None;
         }
-        // `route_generate` reads a model-less body to answer `missing_model` on
-        // an untagged fleet. The first worker speaks for the fleet: one mixing
-        // untagged and named workers counts two models and buffers in
-        // `Router::request_body_path` (`model_ambiguous`).
+        // `route_generate` reads a model-less body to answer `missing_model` on an untagged fleet.
+        // The first worker speaks for the fleet.
         if route == Some("/generate")
             && http_regular
                 .first()
@@ -1075,8 +872,6 @@ impl Gateway {
         self.family_routers.load()[HTTP_REGULAR_FAMILY].clone()
     }
 
-    /// The forward-capable router that may stream a request on `route`, or
-    /// the reason the body must be buffered instead.
     pub(crate) fn forward_capable_router(
         &self,
         route: &str,
@@ -1146,11 +941,6 @@ impl RouterTrait for Gateway {
                 Err(resp) => resp,
             };
         }
-        // Fleet-wide, as the server info is: an HTTP router when one has a
-        // healthy worker, else the request draw (see
-        // `select_router_for_fleet_info`), not the router mounted first,
-        // whose answer for a wire it has no worker on read as an outage on a
-        // fleet that was up.
         let miss = || route_error::service_unavailable("no_routers", "No routers available");
         Self::dispatch_to(
             self.select_router_for_fleet_info(),
@@ -1274,9 +1064,8 @@ impl RouterTrait for Gateway {
         body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
-        // A thread turn runs as its own boxed future: its locals (the chain
-        // walk, the rebuild, the answer read back) would otherwise size every
-        // plain request's task, which holds the request's pointer alone.
+        // A thread turn runs as its own boxed future: its locals would otherwise size every plain
+        // request's task.
         if body.thread.is_some() {
             return Box::pin(self.route_messages_thread(headers, tenant_meta, body, model_id))
                 .await;
@@ -1321,9 +1110,8 @@ impl RouterTrait for Gateway {
         let router = if self.enable_igw {
             let snapshot = self.worker_registry.get_routing_snapshot(model_id);
             if snapshot.pool(RoutingPool::External).is_empty() {
-                // Counting needs only the model's tokenizer, which every
-                // self-hosted router holds: a disaggregated pool qualifies by
-                // its prefill pool alone, whichever gRPC family is mounted.
+                // Counting needs only the model's tokenizer, which every self-hosted router holds:
+                // a disaggregated pool qualifies by its prefill pool alone.
                 let size = |pool| snapshot.pool(pool).len();
                 let grpc_prefill = size(RoutingPool::GrpcPrefill);
                 self.pick_router_by_weights(&[
@@ -1333,8 +1121,6 @@ impl RouterTrait for Gateway {
                     size(RoutingPool::GrpcPipelineRegular),
                     size(RoutingPool::HttpRegular),
                 ])
-                // A model no pool serves goes to the default router, like
-                // every other route, so the answer is its model_not_found.
                 .or_else(|| self.select_router_for_request(Some(model_id)))
             } else {
                 self.select_router_for_request(Some(model_id))
@@ -1525,8 +1311,6 @@ impl RouterTrait for Gateway {
             if snapshot.is_empty() {
                 return route_error::model_not_found(model_id);
             }
-            // Weight only transports that can serve this endpoint. The gRPC
-            // pipeline also filters its initial and retry worker selections.
             let http = snapshot.pool(RoutingPool::HttpRegular).len();
             let grpc = snapshot
                 .pool(RoutingPool::GrpcPipelineRegular)

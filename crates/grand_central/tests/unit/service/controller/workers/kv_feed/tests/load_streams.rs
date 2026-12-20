@@ -1,7 +1,3 @@
-//! The mock gRPC worker's registration requests no cache events, so the worker is unindexed.
-//! Each replica requests a load-only stream when the monitor passed to `KvFeed::set_loads_wanted`
-//! wants this worker's load.
-
 use std::{rc::Rc, time::Instant};
 
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -23,9 +19,7 @@ use crate::{
     worker_host::KvHost,
 };
 
-/// The worker crate's count of the streams that connected to a worker.
 const STREAMS: &str = "smg_kv_event_subscriptions_total";
-/// The worker crate counts batches by disposition, including records the standby drops.
 const BATCHES: &str = "smg_kv_event_batches_total";
 const LOAD_ONLY: &str = "disposition=\"load_only\"";
 /// The monitor tags streamed reports. Polled reports carry the engine's version.
@@ -86,7 +80,6 @@ impl Replica {
         worker.expect("the record's object")
     }
 
-    /// The monitor sets the flag on the first stream record it takes. Polls never set it.
     fn pushes(&self) -> bool {
         let state = self.worker().runtime_state();
         state.is_some_and(|state| state.pushes_load_records())
@@ -97,7 +90,6 @@ impl Replica {
         snapshot.get(&self.url).map(|report| report.version.clone())
     }
 
-    /// A missing series counts as zero.
     fn count(&self, name: &str, label: &str) -> u64 {
         let worker = format!("worker=\"{}\"", self.url);
         let open = format!("{name}{{");
@@ -112,7 +104,6 @@ impl Replica {
     }
 }
 
-/// The local recorder counts the worker's streams on the case's thread.
 async fn served<F: Future<Output = ()>>(
     config: Config,
     streams_load: bool,
@@ -184,8 +175,7 @@ async fn served<F: Future<Output = ()>>(
         .expect("the mock worker stops cleanly");
 }
 
-/// Keep the directory alive for the file lease. The replica starts on standby until the
-/// other election thread releases the lease.
+/// Keep the directory alive for the file lease.
 async fn held_by_another() -> (tempfile::TempDir, Config, Running) {
     let directory = tempfile::tempdir().expect("a directory for the lease");
     let mut config = valid();
@@ -212,7 +202,6 @@ async fn held_by_another() -> (tempfile::TempDir, Config, Running) {
     (directory, config, held)
 }
 
-/// Registration follows election, so only the group's initial poll can precede the record.
 #[tokio::test]
 async fn a_worker_that_is_not_indexed_streams_its_load_to_the_leader_ahead_of_the_next_poll() {
     served(valid(), true, |replica| async move {

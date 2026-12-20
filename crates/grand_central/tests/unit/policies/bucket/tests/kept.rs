@@ -1,6 +1,3 @@
-//! `Left` keeps a listed worker's place, range and load for that model. While kept, the place
-//! takes no new bookings. The nearest seated owner below covers its range, else the nearest above.
-
 use super::*;
 
 fn view(pool: &[Candidate], rows: &[usize]) -> Vec<Candidate> {
@@ -24,7 +21,6 @@ fn leader(scorer: &Bucket, view: &[Candidate], tokens: u32, now_micros: u64) -> 
     led(scorer, view, tokens, now_micros).map(|row| view[row as usize].id)
 }
 
-/// Model `m` in listing order, including workers with kept places.
 fn members(scorer: &Bucket) -> Vec<WorkerId> {
     let partition = of(scorer, "m");
     let pool = partition.lock();
@@ -70,7 +66,6 @@ fn a_worker_back_at_its_model_takes_its_place_its_range_and_its_load_again() {
     assert_eq!(loads(&scorer), (vec![77, 0, 0], 77));
 }
 
-/// Moving kept members last avoids ID lookups for one row per active worker in listing order.
 #[test]
 fn a_kept_place_moves_no_other_worker_off_its_rows_position() {
     let (scorer, pool) = booked(NEVER, 1.5, &[10, 20, 30, 40]);
@@ -136,7 +131,6 @@ fn a_worker_back_at_its_own_position_takes_its_place_again() {
     assert_eq!(loads(&scorer), (vec![10, 20, 35], 65));
 }
 
-/// A join anywhere flags partitions with kept places for their next prefill view with survivors.
 #[test]
 fn the_word_of_a_join_settles_the_kept_places_by_the_next_view() {
     let thirds = [(0, 0, 1_364), (1, 1_365, 2_729), (2, 2_730, u32::MAX)];
@@ -152,7 +146,6 @@ fn the_word_of_a_join_settles_the_kept_places_by_the_next_view() {
         ..pool(1)[0]
     };
 
-    // No join: the place stands.
     let (scorer, pool) = booked(NEVER, 1.5, &[10, 20, 30]);
     left(&scorer, pool[0].id);
     let rest = view(&pool, &[1, 2]);
@@ -169,7 +162,6 @@ fn the_word_of_a_join_settles_the_kept_places_by_the_next_view() {
     assert_eq!(ranges(&scorer), halves);
     assert_eq!(loads(&scorer), (vec![20, 30], 60));
 
-    // Only the newcomer triggers a split. The returning worker keeps its original place.
     let (scorer, pool) = booked(NEVER, 1.5, &[10, 20, 30]);
     left(&scorer, pool[0].id);
     scorer.on_membership(&Membership::Added(newcomer.id));
@@ -197,14 +189,12 @@ fn the_word_of_a_join_settles_the_kept_places_by_the_next_view() {
     assert!(kept_of(&scorer, "m").is_empty());
 }
 
-/// Removal or omission from a snapshot drops a kept place. A fresh replacement ID inherits it.
 #[test]
 fn a_kept_place_leaves_with_its_worker_and_follows_its_handle() {
     let (scorer, pool) = booked(NEVER, 1.5, &[10, 20, 30]);
     left(&scorer, pool[0].id);
     left(&scorer, pool[2].id);
     assert_eq!(kept_of(&scorer, "m"), [pool[0].id, pool[2].id]);
-    // Later kept places shift down by one without changing owners.
     scorer.on_membership(&Membership::Removed(pool[0].id));
     assert_eq!(members(&scorer), [pool[1].id, pool[2].id]);
     assert_eq!(kept_of(&scorer, "m"), [pool[2].id]);
@@ -260,7 +250,6 @@ fn a_cut_counts_a_kept_place_and_its_sizes_go_to_the_owner_below() {
     assert_eq!(leader(&scorer, &back, 300, 15 * SECOND), Some(pool[1].id));
 }
 
-/// Balance counts each seated worker once and excludes kept places from both extremes and spill.
 #[test]
 fn the_balance_rule_weighs_no_kept_place() {
     let (scorer, pool) = booked(64, 1.5, &[0, 500, 100]);
@@ -292,7 +281,6 @@ fn two_kept_places_side_by_side_hand_their_sizes_to_one_worker() {
     left(&scorer, pool[2].id);
     assert_eq!(kept_of(&scorer, "m"), [pool[1].id, pool[2].id]);
     let rest = view(&pool, &[0, 3]);
-    // The second and the third quarter of the span are the kept places'.
     for tokens in [1_500, 2_500] {
         assert_eq!(leader(&scorer, &rest, tokens, SECOND), Some(pool[0].id));
     }

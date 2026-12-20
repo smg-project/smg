@@ -29,12 +29,10 @@ const A: &str = "grpc://a:9000";
 const B: &str = "grpc://b:9000";
 const C: &str = "grpc://c:9000";
 
-/// The default interval in `facts` is the shortest the object supports.
 const INTERVAL: Duration = Duration::from_secs(1);
 
 const MINUTE: Duration = Duration::from_secs(60);
 
-/// One success makes the row ready. `failures` consecutive failures take it out of service.
 fn facts(key: &str, failures: u32) -> WorkerFacts {
     WorkerFacts {
         key: key.to_owned(),
@@ -67,7 +65,6 @@ fn says(healthy: bool) -> HealthAnswer {
     }
 }
 
-/// The scripted engine answers in process under the paused runtime clock.
 struct Replica {
     store: Arc<MemoryStore>,
     workers: Arc<WorkerObjects>,
@@ -75,7 +72,6 @@ struct Replica {
     connector: Arc<ScriptedConnector>,
     elector: Elector,
     prober: Arc<Prober>,
-    /// The standby's sole writer for the lag the prober reads.
     heard: LagWriter,
     role: watch::Sender<Option<u64>>,
     stop: watch::Sender<bool>,
@@ -87,7 +83,6 @@ impl Replica {
         Self::over(ScriptedAnswers::answering_health(Ok(says(true))))
     }
 
-    /// Start the prober before taking the lease.
     fn over(engine: ScriptedAnswers) -> Result<Self, ElectError> {
         let store = Arc::new(MemoryStore::new());
         let engine = Arc::new(engine);
@@ -125,7 +120,6 @@ impl Replica {
         })
     }
 
-    /// For the standby restore, the test marks each row ready and sets its admission time.
     fn restored_from(&self, told: &Self, admitted: impl Fn(&str) -> Instant) -> bool {
         let mut cut = told.workers.holder().checkpoint(&told.store);
         for row in &mut cut.rows {
@@ -146,7 +140,6 @@ impl Replica {
         Ok(self.elector.fence().term())
     }
 
-    /// Publish the term after the take, as the service does.
     fn lead(&mut self) -> Result<u64, ElectError> {
         let term = self.take()?;
         self.role.send_replace(Some(term));
@@ -192,7 +185,6 @@ impl Replica {
     }
 }
 
-/// Give tasks a bounded number of turns without advancing the paused clock.
 async fn comes(mut holds: impl FnMut() -> bool) -> bool {
     for _ in 0..64 {
         if holds() {
@@ -278,7 +270,6 @@ async fn a_standby_probes_nothing() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// Count once per completed probe with a registered object, as in the worker crate's series.
 #[tokio::test(start_paused = true)]
 async fn a_probe_counts_under_its_objects_type_and_its_result() {
     let mut replica = Replica::new().expect("a replica");
@@ -306,7 +297,6 @@ async fn a_probe_counts_under_its_objects_type_and_its_result() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// Counting precedes the sink's verdict, so even a stale result can count.
 #[tokio::test(start_paused = true)]
 async fn an_outcome_behind_its_terms_end_is_counted() {
     let mut replica = Replica::new().expect("a replica");
@@ -332,7 +322,6 @@ async fn an_outcome_behind_its_terms_end_is_counted() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A pending row registered between terms is due immediately in the next term.
 #[tokio::test(start_paused = true)]
 async fn a_terms_end_stops_the_probes_and_the_next_term_starts_them() {
     let mut replica = Replica::new().expect("a replica");
@@ -370,7 +359,6 @@ async fn a_terms_end_stops_the_probes_and_the_next_term_starts_them() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// Once the role or fence ends the term, a late result must leave status and revision unchanged.
 #[tokio::test(start_paused = true)]
 async fn an_outcome_behind_its_terms_end_is_not_written() {
     let mut replica = Replica::new().expect("a replica");
@@ -435,7 +423,6 @@ async fn a_row_whose_policy_turns_probes_off_is_not_probed() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A gateway-only row stays unchecked by the replica even when its policy enables probes.
 #[tokio::test(start_paused = true)]
 async fn a_row_one_gateway_alone_reaches_is_not_probed() {
     let mut replica = Replica::new().expect("a replica");
@@ -457,7 +444,6 @@ async fn a_row_one_gateway_alone_reaches_is_not_probed() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// Probe the replacement immediately and judge the result under the new revision.
 #[tokio::test(start_paused = true)]
 async fn a_replaced_object_is_probed_in_the_place_of_the_old_one() {
     let mut replica = Replica::new().expect("a replica");
@@ -480,7 +466,6 @@ async fn a_replaced_object_is_probed_in_the_place_of_the_old_one() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// The service expects the task to outlive the probe loop until shutdown.
 #[tokio::test(start_paused = true)]
 async fn a_closed_word_ends_the_probes_and_the_task_stays_until_the_stop() {
     for leads in [true, false] {
@@ -511,7 +496,6 @@ fn ready(replica: &Replica, row: WorkerId) -> bool {
     replica.status(row) == Some(WorkerStatus::Ready)
 }
 
-/// Forgetting lag before seeding must preserve the last frame time for scheduling.
 #[tokio::test(start_paused = true)]
 async fn a_take_probes_at_once_a_row_whose_point_found_no_loop_and_each_other_at_its_next() {
     let start = clock();
@@ -551,7 +535,6 @@ async fn a_take_probes_at_once_a_row_whose_point_found_no_loop_and_each_other_at
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// With no intervening leader heard, only the 60 s row missed a point between terms.
 #[tokio::test(start_paused = true)]
 async fn a_replica_that_leads_again_reads_the_grid_from_its_last_loops_end() {
     let mut replica = Replica::new().expect("a replica");
@@ -590,7 +573,6 @@ async fn a_replica_that_leads_again_reads_the_grid_from_its_last_loops_end() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// With no known prior loop, the ready row waits 60 s even though its next point is 58 s away.
 #[tokio::test(start_paused = true)]
 async fn a_first_take_that_heard_no_leader_probes_a_ready_row_one_interval_out() {
     let start = clock();
@@ -615,8 +597,6 @@ async fn a_first_take_that_heard_no_leader_probes_a_ready_row_one_interval_out()
 
 const ENGINE_ID: &str = "kv_engine_id";
 
-/// On takeover, only gRPC prefill or decode workers with a KV connector need an ID refresh.
-/// A standby inherits the ID from the row. Confirmation is local, and the engine may restart.
 fn kv_worker(key: &str, engine_id: &str) -> WorkerFacts {
     let mut facts = facts(key, 1);
     facts.role = Role::Prefill;
@@ -626,7 +606,6 @@ fn kv_worker(key: &str, engine_id: &str) -> WorkerFacts {
     facts
 }
 
-/// The first passing probe of this ready KV worker must try to refresh the ID on takeover.
 #[tokio::test(start_paused = true)]
 async fn a_take_reads_again_the_engine_id_a_kv_workers_row_states() {
     let leader = Replica::new().expect("a leader");
@@ -636,7 +615,6 @@ async fn a_take_reads_again_the_engine_id_a_kv_workers_row_states() {
     let row = leader.register(kv_worker(A, "engine-1"));
     let mut single = kv_worker(B, "engine-1");
     single.role = Role::Single;
-    // A row off gRPC states no probes: no case here dials over HTTP.
     let mut off_grpc = kv_worker("http://d:9000", "engine-1");
     off_grpc.wire_modes = WireModes::HTTP;
     off_grpc.health.probes = false;
@@ -672,13 +650,11 @@ async fn a_take_reads_again_the_engine_id_a_kv_workers_row_states() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// With a nonzero interval, the row is due now if its last grid point is at or after `served`.
 #[test]
 fn a_rows_first_probe_waits_for_its_next_point_or_is_due_where_its_last_found_no_loop() {
     let start = Instant::now();
     let at = |millis| start + Duration::from_millis(millis);
     let wait = |millis| Some(Duration::from_millis(millis));
-    // Admitted at 50 s: the row's points stand at 110 s and 170 s.
     let due = |now, served| first_due(at(now), at(served), at(50_000), MINUTE);
     assert_eq!(due(150_000, 120_000), wait(20_000), "a point a loop served");
     assert_eq!(due(150_000, 110_001), wait(20_000));
@@ -701,7 +677,6 @@ fn a_rows_first_probe_waits_for_its_next_point_or_is_due_where_its_last_found_no
     );
 }
 
-/// Stagger admissions by one second so each missed second accounts for one row.
 #[test]
 fn three_seconds_with_no_loop_make_up_one_row_in_twenty_of_a_minutes_grid() {
     let start = Instant::now();
@@ -714,7 +689,6 @@ fn three_seconds_with_no_loop_make_up_one_row_in_twenty_of_a_minutes_grid() {
     assert_eq!((0..60).filter(at_once).count(), 3);
 }
 
-/// Initial admission readies on the first pass; recovery from NotReady still needs `success_threshold`.
 #[tokio::test(start_paused = true)]
 async fn a_default_policy_pending_row_readies_on_its_first_pass_while_recovery_keeps_its_threshold()
 {
