@@ -4,7 +4,9 @@ use rustc_hash::FxHashMap;
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
+    identity::running_window::{DecodeWindowBound, DecodeWindowBucket, RunningWindowObserver},
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
+    pd::pairing::{PdPairing, PdPairingMode},
     runtime::PoolRoutingSummary,
     UNKNOWN_MODEL_ID,
 };
@@ -14,6 +16,170 @@ type Workers = Arc<[Arc<dyn Worker>]>;
 type Wire = (RuntimeType, ConnectionMode);
 
 type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
+
+const PAIRED_UNPINNED: u8 = 1;
+const PAIRED_PINNED: u8 = 2;
+
+#[derive(Debug)]
+struct ModeBucket {
+    tracked: Arc<DecodeWindowBucket>,
+    untracked: Box<[Arc<dyn Worker>]>,
+}
+
+impl ModeBucket {
+    fn bound(&self) -> DecodeWindowBound {
+        let mut widest = match self.tracked.bound() {
+            DecodeWindowBound::Unbounded => return DecodeWindowBound::Unbounded,
+            DecodeWindowBound::Bounded(w) => w,
+        };
+        for worker in &*self.untracked {
+            let Some(w) = worker.max_running_requests() else {
+                return DecodeWindowBound::Unbounded;
+            };
+            widest = widest.max(w);
+        }
+        DecodeWindowBound::Bounded(widest)
+    }
+}
+
+#[derive(Debug, Default)]
+struct GrpcDecodeWindows {
+    by_runtime: Box<[(RuntimeType, Arc<ModeBucket>)]>,
+    by_wire: Box<[(Wire, Arc<ModeBucket>)]>,
+}
+
+fn push_member<K: Copy + Eq>(groups: &mut Vec<(K, Vec<usize>)>, key: K, idx: usize) {
+    match groups.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, indices)) => indices.push(idx),
+        None => groups.push((key, vec![idx])),
+    }
+}
+
+fn build_mode_bucket(
+    decodes: &[Arc<dyn Worker>],
+    facts: &[(Wire, &PdPairing, Option<Option<u16>>)],
+    indices: &[usize],
+) -> Arc<ModeBucket> {
+    if indices.iter().any(|&i| facts[i].2 == Some(None)) {
+        return Arc::new(ModeBucket {
+            tracked: DecodeWindowBucket::new(None),
+            untracked: Box::from([]),
+        });
+    }
+    let fixed_max = indices
+        .iter()
+        .filter_map(|&i| facts[i].2.flatten())
+        .max()
+        .unwrap_or(0);
+    let tracked = DecodeWindowBucket::new(Some(fixed_max));
+    let observer = RunningWindowObserver(Arc::clone(&tracked));
+    let untracked = indices
+        .iter()
+        .copied()
+        .filter(|&i| facts[i].2.is_none() && !decodes[i].subscribe_running_window(&observer))
+        .map(|i| Arc::clone(&decodes[i]))
+        .collect();
+    Arc::new(ModeBucket { tracked, untracked })
+}
+
+fn build_grpc_decode_windows(
+    prefills: &[Arc<dyn Worker>],
+    decodes: &[Arc<dyn Worker>],
+) -> [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT] {
+    let empty = Arc::new(GrpcDecodeWindows::default());
+    if prefills.is_empty() || decodes.is_empty() {
+        return std::array::from_fn(|_| Arc::clone(&empty));
+    }
+    let conn_bit = |mode| match mode {
+        ConnectionMode::Http => 1u8,
+        ConnectionMode::Grpc => 2,
+        ConnectionMode::Zmq => 4,
+    };
+    let mut prefill_groups: Vec<(&PdPairing, u8)> = Vec::new();
+    for p in prefills {
+        let (desc, bit) = (p.pd_pairing(), conn_bit(*p.connection_mode()));
+        match prefill_groups.iter_mut().find(|(d, _)| *d == desc) {
+            Some((_, conns)) => *conns |= bit,
+            None => prefill_groups.push((desc, bit)),
+        }
+    }
+    let facts: Vec<(Wire, &PdPairing, Option<Option<u16>>)> = decodes
+        .iter()
+        .map(|d| {
+            let fixed = d
+                .running_window_moves()
+                .is_none()
+                .then(|| d.max_running_requests());
+            (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), fixed)
+        })
+        .collect();
+    let mut out = std::array::from_fn(|_| Arc::clone(&empty));
+    let mut built: Vec<(Vec<u8>, Arc<GrpcDecodeWindows>)> = Vec::new();
+    for mode in [
+        PdPairingMode::Off,
+        PdPairingMode::Lenient,
+        PdPairingMode::Strict,
+    ] {
+        let mut flags = vec![0u8; decodes.len()];
+        for (i, &((d_rt, d_conn), d_desc, _)) in facts.iter().enumerate() {
+            let d_bit = conn_bit(d_conn);
+            let mut flag = 0u8;
+            for &(p_desc, p_conns) in &prefill_groups {
+                if p_desc.runtime() != d_rt || p_desc.mismatch(d_desc, mode).is_some() {
+                    continue;
+                }
+                flag |= PAIRED_UNPINNED;
+                if (p_conns & d_bit) != 0 {
+                    flag |= PAIRED_PINNED;
+                    break;
+                }
+            }
+            flags[i] = flag;
+        }
+        if flags.iter().all(|&f| f == 0) {
+            continue;
+        }
+        out[mode.index()] = match built.iter().find(|(prev, _)| *prev == flags) {
+            Some((_, existing)) => Arc::clone(existing),
+            None => {
+                let (mut rt_members, mut wire_members) = (Vec::new(), Vec::new());
+                for (i, &f) in flags.iter().enumerate() {
+                    if (f & PAIRED_UNPINNED) != 0 {
+                        push_member(&mut rt_members, facts[i].0 .0, i);
+                    }
+                    if (f & PAIRED_PINNED) != 0 {
+                        push_member(&mut wire_members, facts[i].0, i);
+                    }
+                }
+                let by_runtime: Box<[_]> = rt_members
+                    .iter()
+                    .map(|(rt, idxs)| (*rt, build_mode_bucket(decodes, &facts, idxs)))
+                    .collect();
+                let by_wire: Box<[_]> = wire_members
+                    .iter()
+                    .map(|(wire, idxs)| {
+                        let bucket = rt_members
+                            .iter()
+                            .zip(&*by_runtime)
+                            .find(|((rt, r_idxs), _)| *rt == wire.0 && r_idxs == idxs)
+                            .map_or_else(
+                                || build_mode_bucket(decodes, &facts, idxs),
+                                |(_, (_, b))| Arc::clone(b),
+                            );
+                        (*wire, bucket)
+                    })
+                    .collect();
+                let summary = Arc::new(GrpcDecodeWindows {
+                    by_runtime,
+                    by_wire,
+                });
+                built.push((flags, Arc::clone(&summary)));
+                summary
+            }
+        };
+    }
+    out
+}
 
 /// A request that names no model is placed under the primary model even where its cards leave that
 /// model out.
@@ -134,6 +300,7 @@ pub struct RoutingSnapshot {
     members: Workers,
     pools: [Workers; RoutingPool::COUNT],
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
+    grpc_decode_windows: [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), Workers>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
     empty: Workers,
@@ -227,6 +394,10 @@ impl Generation for RoutingSnapshot {
                 pool_summaries[i] = PoolRoutingSummary::from_workers(&pools[i]);
             }
         }
+        let grpc_decode_windows = build_grpc_decode_windows(
+            &pools[RoutingPool::GrpcPrefill.index()],
+            &pools[RoutingPool::GrpcDecode.index()],
+        );
         let on_wire = parts
             .into_iter()
             .map(|((pool, wire), part)| ((pool, wire), part_of(part, &pools[pool.index()])))
@@ -247,6 +418,7 @@ impl Generation for RoutingSnapshot {
             members,
             pools,
             pool_summaries,
+            grpc_decode_windows,
             on_wire,
             ranks,
             empty,
@@ -270,6 +442,31 @@ impl RoutingSnapshot {
     /// `None` when `pool` is empty or contains any non-[`BasicWorker`](crate::identity::basic::BasicWorker).
     pub fn pool_summary(&self, pool: RoutingPool) -> Option<&Arc<PoolRoutingSummary>> {
         self.pool_summaries[pool.index()].as_ref()
+    }
+
+    /// Running-window bound across paired gRPC decodes on `(runtime, connection)` under `mode`.
+    pub fn grpc_decode_window_on(
+        &self,
+        mode: PdPairingMode,
+        runtime: RuntimeType,
+        connection: ConnectionMode,
+    ) -> Option<DecodeWindowBound> {
+        self.grpc_decode_windows[mode.index()]
+            .by_wire
+            .iter()
+            .find(|(wire, _)| *wire == (runtime, connection))
+            .map(|(_, bucket)| bucket.bound())
+    }
+
+    /// Running-window bounds per runtime across paired gRPC decodes under `mode`.
+    pub fn grpc_decode_windows(
+        &self,
+        mode: PdPairingMode,
+    ) -> impl Iterator<Item = (RuntimeType, DecodeWindowBound)> + '_ {
+        self.grpc_decode_windows[mode.index()]
+            .by_runtime
+            .iter()
+            .map(|(runtime, bucket)| (*runtime, bucket.bound()))
     }
 
     /// The workers of `pool` on `runtime` over `connection`, in the pool's order; empty when there

@@ -314,8 +314,39 @@ impl WorkerSelectionStage {
         {
             return None;
         }
-        let pairs = snapshot.pd_pairs(PdWire::Grpc, mode);
-        pairs.widest_decode_short_of(pin.map(|wire| (wire.runtime, wire.connection)), rooms_on)
+        let routing = snapshot.routing();
+        match pin {
+            Some(wire) => {
+                PdProtocol::for_runtime(wire.runtime)?;
+                let window = usize::from(
+                    routing
+                        .grpc_decode_window_on(mode, wire.runtime, wire.connection)?
+                        .bounded()?,
+                );
+                let rooms = rooms_on(wire.runtime);
+                (rooms > window).then_some((rooms, window))
+            }
+            None => {
+                let mut widest: Option<(usize, usize)> = None;
+                for (runtime, bound) in routing.grpc_decode_windows(mode) {
+                    if PdProtocol::for_runtime(runtime).is_none() {
+                        continue;
+                    }
+                    let window = usize::from(bound.bounded()?);
+                    let rooms = rooms_on(runtime);
+                    if rooms <= window {
+                        return None;
+                    }
+                    let wider = widest.is_none_or(|(needed, widest)| {
+                        window > widest || (window == widest && rooms < needed)
+                    });
+                    if wider {
+                        widest = Some((rooms, window));
+                    }
+                }
+                widest
+            }
+        }
     }
 
     pub(crate) fn with_queue_timeout(mut self, timeout: Duration) -> Self {

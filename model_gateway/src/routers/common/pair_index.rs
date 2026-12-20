@@ -1,168 +1,15 @@
 use std::sync::{Arc, OnceLock};
 
-use rustc_hash::FxHashSet;
 use smg_grand_central::engine::{LentList, PartnerClasses, PublishedList};
 use smg_worker::{
-    identity::basic::{ConnectionMode, RuntimeType, Worker},
+    identity::basic::Worker,
     pd::pairing::{PairingMismatch, PdPairing, PdPairingMode},
     registry::RoutingSnapshot,
 };
 
-use crate::routers::common::{
-    pair_classes, pd_admission, place_request::stated_facts, snapshot::RoutingPool,
-};
+use crate::routers::common::{pair_classes, place_request::stated_facts, snapshot::RoutingPool};
 
 type Workers = Arc<[Arc<dyn Worker>]>;
-type Wire = (RuntimeType, ConnectionMode);
-
-const fn conn_bit(mode: ConnectionMode) -> u8 {
-    match mode {
-        ConnectionMode::Http => 1 << 0,
-        ConnectionMode::Grpc => 1 << 1,
-        ConnectionMode::Zmq => 1 << 2,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowBound {
-    Unbounded,
-    Bounded(u16),
-}
-
-impl WindowBound {
-    fn include(current: Option<Self>, window: Option<u16>) -> Self {
-        match (current, window) {
-            (Some(Self::Unbounded), _) | (_, None) => Self::Unbounded,
-            (None, Some(w)) => Self::Bounded(w),
-            (Some(Self::Bounded(prev)), Some(w)) => Self::Bounded(prev.max(w)),
-        }
-    }
-}
-
-/// Fixed-label decodes settle once per generation; unlabelled decodes keep a deduplicated list
-/// because load records move their running window without publishing a new generation.
-#[derive(Debug, Default)]
-struct BucketWindow {
-    fixed: Option<WindowBound>,
-    dynamic: Box<[Arc<dyn Worker>]>,
-}
-
-impl BucketWindow {
-    fn short_of(&self, rooms: usize) -> Option<usize> {
-        let mut widest = match self.fixed {
-            Some(WindowBound::Unbounded) => return None,
-            Some(WindowBound::Bounded(window)) => {
-                let window = usize::from(window);
-                if rooms <= window {
-                    return None;
-                }
-                Some(window)
-            }
-            None => None,
-        };
-        for decode in &*self.dynamic {
-            let window = usize::from(decode.max_running_requests()?);
-            if rooms <= window {
-                return None;
-            }
-            widest = Some(widest.map_or(window, |prev| prev.max(window)));
-        }
-        widest
-    }
-}
-
-#[derive(Default)]
-struct BucketBuilder {
-    fixed: Option<WindowBound>,
-    dynamic: Vec<Arc<dyn Worker>>,
-    dynamic_ptrs: FxHashSet<usize>,
-}
-
-impl BucketBuilder {
-    fn add(&mut self, decode: &Arc<dyn Worker>, is_dynamic: bool, fixed_window: Option<u16>) {
-        if self.fixed == Some(WindowBound::Unbounded) {
-            return;
-        }
-        if is_dynamic {
-            if self.dynamic_ptrs.insert(Arc::as_ptr(decode).addr()) {
-                self.dynamic.push(Arc::clone(decode));
-            }
-        } else {
-            self.fixed = Some(WindowBound::include(self.fixed, fixed_window));
-            if self.fixed == Some(WindowBound::Unbounded) {
-                self.dynamic.clear();
-                self.dynamic_ptrs.clear();
-            }
-        }
-    }
-
-    fn finish(self) -> BucketWindow {
-        BucketWindow {
-            fixed: self.fixed,
-            dynamic: self.dynamic.into_boxed_slice(),
-        }
-    }
-}
-
-fn bucket_mut<K: Copy + Eq>(list: &mut Vec<(K, BucketBuilder)>, key: K) -> &mut BucketBuilder {
-    let idx = match list.iter().position(|(existing, _)| *existing == key) {
-        Some(idx) => idx,
-        None => {
-            list.push((key, BucketBuilder::default()));
-            list.len() - 1
-        }
-    };
-    &mut list[idx].1
-}
-
-#[derive(Debug, Default)]
-struct DecodeWindows {
-    by_runtime: Box<[(RuntimeType, BucketWindow)]>,
-    by_wire: Box<[(Wire, BucketWindow)]>,
-}
-
-impl DecodeWindows {
-    fn build(by_descriptor: &[(&PdPairing, Workers, u8)]) -> Self {
-        let mut by_runtime: Vec<(RuntimeType, BucketBuilder)> = Vec::new();
-        let mut by_wire: Vec<(Wire, BucketBuilder)> = Vec::new();
-        for &(descriptor, ref partners, conns) in by_descriptor {
-            if conns == 0 {
-                continue;
-            }
-            let runtime = descriptor.runtime();
-            for decode in &**partners {
-                let (d_runtime, d_conn) = RoutingSnapshot::wire_of(decode.as_ref());
-                if d_runtime != runtime {
-                    continue;
-                }
-                let is_dynamic = decode.running_window_moves().is_some();
-                let fixed_window = if is_dynamic {
-                    None
-                } else {
-                    decode.max_running_requests()
-                };
-                bucket_mut(&mut by_runtime, runtime).add(decode, is_dynamic, fixed_window);
-                if (conns & conn_bit(d_conn)) != 0 {
-                    bucket_mut(&mut by_wire, (runtime, d_conn)).add(
-                        decode,
-                        is_dynamic,
-                        fixed_window,
-                    );
-                }
-            }
-        }
-        Self {
-            by_runtime: by_runtime
-                .into_iter()
-                .map(|(runtime, builder)| (runtime, builder.finish()))
-                .collect(),
-            by_wire: by_wire
-                .into_iter()
-                .map(|(wire, builder)| (wire, builder.finish()))
-                .collect(),
-        }
-    }
-}
 
 /// PD rendezvous uses the transport, so each wire has its own prefill and decode pools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,7 +79,6 @@ pub(crate) struct PdPairIndex {
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
     generation: Arc<RoutingSnapshot>,
-    decode_windows: DecodeWindows,
     published: OnceLock<Published>,
 }
 
@@ -271,13 +117,13 @@ impl PdPairIndex {
         wire: PdWire,
         mode: PdPairingMode,
     ) -> Self {
-        let mut by_descriptor: Vec<(&PdPairing, Workers, u8)> = Vec::new();
+        let mut by_descriptor: Vec<(&PdPairing, Workers)> = Vec::new();
         let mut prefill: Vec<Arc<dyn Worker>> = Vec::new();
         let mut partners: Vec<Workers> = Vec::new();
-        for worker in &*prefill_pool {
+        for worker in prefill_pool.iter() {
             let descriptor = worker.pd_pairing();
-            let idx = match by_descriptor.iter().position(|(d, _, _)| *d == descriptor) {
-                Some(idx) => idx,
+            let list = match by_descriptor.iter().find(|(d, _)| *d == descriptor) {
+                Some((_, list)) => Arc::clone(list),
                 None => {
                     let pairs = |d: &Arc<dyn Worker>| {
                         wire.mismatch(descriptor, d.pd_pairing(), mode).is_none()
@@ -288,24 +134,15 @@ impl PdPairIndex {
                         } else {
                             decode_pool.iter().filter(|d| pairs(d)).cloned().collect()
                         };
-                    by_descriptor.push((descriptor, list, 0));
-                    by_descriptor.len() - 1
+                    by_descriptor.push((descriptor, Arc::clone(&list)));
+                    list
                 }
             };
-            let (_, list, conns) = &mut by_descriptor[idx];
             if !list.is_empty() {
-                if wire == PdWire::Grpc {
-                    *conns |= conn_bit(*worker.connection_mode());
-                }
                 prefill.push(Arc::clone(worker));
-                partners.push(Arc::clone(list));
+                partners.push(list);
             }
         }
-        let decode_windows = if wire == PdWire::Grpc && !prefill.is_empty() {
-            DecodeWindows::build(&by_descriptor)
-        } else {
-            DecodeWindows::default()
-        };
         let refusal = (prefill.is_empty() && !prefill_pool.is_empty() && !decode_pool.is_empty())
             .then(|| PairingRefusal {
                 prefill: pairing_keys(&prefill_pool),
@@ -320,55 +157,7 @@ impl PdPairIndex {
             partners,
             refusal,
             generation,
-            decode_windows,
             published: OnceLock::new(),
-        }
-    }
-
-    pub(crate) fn widest_decode_short_of(
-        &self,
-        pin: Option<Wire>,
-        rooms_on: impl Fn(RuntimeType) -> usize,
-    ) -> Option<(usize, usize)> {
-        if pd_admission::is_disabled() {
-            return None;
-        }
-        match pin {
-            Some(wire) => {
-                let (_, bucket) = self
-                    .decode_windows
-                    .by_wire
-                    .iter()
-                    .find(|(entry, _)| *entry == wire)?;
-                if bucket.fixed == Some(WindowBound::Unbounded) {
-                    return None;
-                }
-                let rooms = rooms_on(wire.0);
-                let window = bucket.short_of(rooms)?;
-                Some((rooms, window))
-            }
-            None => {
-                if self
-                    .decode_windows
-                    .by_runtime
-                    .iter()
-                    .any(|(_, bucket)| bucket.fixed == Some(WindowBound::Unbounded))
-                {
-                    return None;
-                }
-                let mut widest: Option<(usize, usize)> = None;
-                for (runtime, bucket) in &*self.decode_windows.by_runtime {
-                    let rooms = rooms_on(*runtime);
-                    let window = bucket.short_of(rooms)?;
-                    let wider = widest.is_none_or(|(needed, widest)| {
-                        window > widest || (window == widest && rooms < needed)
-                    });
-                    if wider {
-                        widest = Some((rooms, window));
-                    }
-                }
-                widest
-            }
         }
     }
 
@@ -416,7 +205,6 @@ impl PdPairIndex {
             partners: Vec::new(),
             refusal: None,
             generation: Arc::new(RoutingSnapshot::of(Arc::from([]))),
-            decode_windows: DecodeWindows::default(),
             published: OnceLock::new(),
         }
     }
@@ -767,33 +555,6 @@ mod tests {
                 .pool_summary(RoutingPool::GrpcDecode)
                 .expect("generation decode summary"),
         ));
-    }
-
-    #[test]
-    fn decode_windows_deduplicates_dynamic_partners_and_skips_http() {
-        let prefills: Workers = Arc::from([
-            worker("grpc://p:nixl", WorkerType::Prefill, Some("NixlConnector")),
-            worker("grpc://p:silent", WorkerType::Prefill, None),
-        ]);
-        let decodes: Workers = Arc::from([worker(
-            "grpc://d:nixl",
-            WorkerType::Decode,
-            Some("NixlConnector"),
-        )]);
-        let grpc = PdPairIndex::build(
-            Arc::clone(&prefills),
-            Arc::clone(&decodes),
-            PdWire::Grpc,
-            PdPairingMode::Lenient,
-        );
-        assert_eq!(grpc.decode_windows.by_runtime.len(), 1);
-        assert_eq!(grpc.decode_windows.by_runtime[0].1.dynamic.len(), 1);
-        assert_eq!(grpc.decode_windows.by_wire.len(), 1);
-        assert_eq!(grpc.decode_windows.by_wire[0].1.dynamic.len(), 1);
-
-        let http = PdPairIndex::build(prefills, decodes, PdWire::Http, PdPairingMode::Lenient);
-        assert!(http.decode_windows.by_runtime.is_empty());
-        assert!(http.decode_windows.by_wire.is_empty());
     }
 }
 

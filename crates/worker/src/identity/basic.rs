@@ -17,7 +17,10 @@ use tokio::{
     time,
 };
 
-use super::{metadata::http_route_url, running_window::ReportedWindow};
+use super::{
+    metadata::http_route_url,
+    running_window::{ReportedWindow, RunningWindowObserver},
+};
 pub use super::{
     metadata::WorkerMetadata,
     running_window::{running_window, WINDOW_LABELS},
@@ -382,6 +385,11 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// event says.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
         None
+    }
+
+    /// Subscribe `observer` to live running-window moves when this worker has no fixed label.
+    fn subscribe_running_window(&self, _observer: &RunningWindowObserver) -> bool {
+        false
     }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST relay).
@@ -1574,6 +1582,14 @@ impl Worker for BasicWorker {
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
         let labelled = self.metadata.running_window.is_some();
         (!labelled).then(|| self.reported_window.moves())
+    }
+
+    fn subscribe_running_window(&self, observer: &RunningWindowObserver) -> bool {
+        if self.metadata.running_window.is_some() {
+            return false;
+        }
+        self.reported_window.attach(&observer.0);
+        true
     }
 
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
