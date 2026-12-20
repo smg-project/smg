@@ -465,9 +465,10 @@ fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Resu
 }
 
 /// Holds each tenant named by a binding (`match` or `canary`) or a rate limit's `tenants`
-/// map to the document's `tenants` section, refusing the first unlisted id by its path
-/// ([`SpecError::TenantNotListed`]). `"*"` lists nobody (it stands for requests no id names);
-/// an empty id is left to the field's own check.
+/// map to the document's `tenants` section, refusing the first unlisted id by its path, or a
+/// map's by the map's path ([`SpecError::TenantNotListed`]). `"*"` lists nobody (it stands for
+/// requests no id names). A binding's empty id is left to the field's own check; a map's empty
+/// id is refused here, since the section lists none ([`check_tenants`]).
 fn check_tenants_listed(spec: &PolicySpec) -> Result<(), SpecError> {
     let listed = |id: &str| id != super::EVERY_OTHER_TENANT && spec.tenants.contains_key(id);
     for (index, binding) in spec.bindings.iter().enumerate() {
