@@ -1167,7 +1167,7 @@ async fn an_add_ended_ahead_of_its_open_leaves_no_pending_engine() {
             indexers: Arc::new(DashMap::new()),
             sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
             block_sizes,
-            shared: true,
+            shared_engines: true,
         });
         let collector = KvEventCollector::new(Arc::clone(&host));
         let worker: Arc<dyn Worker> = Arc::new(
@@ -1217,7 +1217,7 @@ fn non_shared_enroll_leaves_engine_rows_empty_and_preserves_existing_engine_row(
         indexers: Arc::new(DashMap::new()),
         sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
         block_sizes,
-        shared: false,
+        shared_engines: false,
     };
     let engine = "grpc://non-shared-engine:9000";
     let rank0: Arc<dyn Worker> = Arc::new(
@@ -1298,7 +1298,7 @@ fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_
         indexers: Arc::new(DashMap::new()),
         sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
         block_sizes,
-        shared: true,
+        shared_engines: true,
     };
     let unranked: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://solo-shared-host:9000")
@@ -1330,11 +1330,12 @@ fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_
             .build(),
     );
 
-    let stale = host.enroll(&rank0, "m");
+    let stale_before_open = host.enroll(&rank0, "m");
+    let stale_after_open = host.enroll(&rank0, "m");
     let current = host.enroll(&rank0, "m");
     assert!(!host.enroll_member(engine, &rank1, "m"));
 
-    drop(stale);
+    drop(stale_before_open);
     assert_eq!(
         host.sink.engine_rows.lock().len(),
         1,
@@ -1348,6 +1349,14 @@ fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_
         host.sink.engine_rows.lock().get(engine),
         Some(EngineRow::Open(id)) if *id == row_id
     ));
+    drop(stale_after_open);
+    assert!(
+        matches!(
+            host.sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Open(id)) if *id == row_id
+        ),
+        "dropping a stale ticket after open must not remove EngineRow::Open"
+    );
     let index = host.indexers.get("m").map(|r| Arc::clone(&r)).unwrap();
     let id0 = index.worker_id(rank0.url()).expect("rank 0 interned");
     let id1 = index.worker_id(rank1.url()).expect("rank 1 attached");
@@ -1361,6 +1370,10 @@ fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_
     );
     assert_eq!(index.worker_block_count(id0), 1);
     assert_eq!(index.worker_block_count(id1), 1);
+    host.remove_member(engine, rank1.url());
+    assert!(index.worker_id(rank1.url()).is_none());
+    assert!(host.enroll_member(engine, &rank1, "m"));
+    assert!(index.worker_id(rank1.url()).is_some());
     feed.removed(row_id);
     assert_eq!(host.sink.engine_rows.lock().len(), 0);
     assert_eq!(index.current_size(), 0);
@@ -1460,6 +1473,8 @@ fn stale_shared_open_does_not_steal_or_overwrite_newer_pending_enrollment() {
 
         let index = Arc::new(KvIndex::chain());
         let stale_ok = sink.prepare_engine(engine);
+        let stale_err_after_open = sink.prepare_engine(engine);
+        let stale_ok_after_open = sink.prepare_engine(engine);
         let current_ok = sink.prepare_engine(engine);
         assert!(!sink.enroll_member(engine, &rank1, Some(1)));
 
@@ -1490,15 +1505,147 @@ fn stale_shared_open_does_not_steal_or_overwrite_newer_pending_enrollment() {
             Some(EngineRow::Open(id)) if *id == current_row.id
         ));
 
-        drop(stale_row);
+        assert!(sink
+            .open(
+                Arc::clone(&full_index),
+                "m",
+                &rank0,
+                Some(0),
+                Some(stale_err_after_open),
+            )
+            .is_err());
         assert!(
             matches!(
                 sink.engine_rows.lock().get(engine),
                 Some(EngineRow::Open(id)) if *id == current_row.id
             ),
-            "dropping stale row must not clear current row's EngineRow::Open"
+            "failed stale open after current opened must not remove EngineRow::Open"
+        );
+
+        let stale_after_row = sink
+            .open(
+                Arc::clone(&index),
+                "m",
+                &rank0,
+                Some(0),
+                Some(stale_ok_after_open),
+            )
+            .expect("stale open after current opened returns standalone row");
+        assert!(
+            sink.row(stale_after_row.id)
+                .unwrap()
+                .state
+                .lock()
+                .targets
+                .is_none(),
+            "stale open after current opened falls back to standalone"
+        );
+        assert!(
+            matches!(
+                sink.engine_rows.lock().get(engine),
+                Some(EngineRow::Open(id)) if *id == current_row.id
+            ),
+            "successful stale open after current opened must not overwrite EngineRow::Open"
+        );
+
+        drop(stale_row);
+        drop(stale_after_row);
+        assert!(
+            matches!(
+                sink.engine_rows.lock().get(engine),
+                Some(EngineRow::Open(id)) if *id == current_row.id
+            ),
+            "dropping stale rows must not clear current row's EngineRow::Open"
         );
         drop(current_row);
         assert_eq!(sink.engine_rows.lock().len(), 0);
+    });
+}
+
+#[test]
+fn re_preparing_a_pending_engine_carries_over_queued_members() {
+    use crate::observability::logging::test_support::every_line;
+
+    let logs = every_line();
+    let engine = "grpc://re-prepare:9000";
+    let rank0 = format!("{engine}@0");
+    let rank1 = format!("{engine}@1");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    let first = sink.prepare_engine(engine);
+    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    let second = sink.prepare_engine(engine);
+    drop(first);
+
+    let row = sink
+        .open(Arc::clone(&index), "m", &rank0, Some(0), Some(second))
+        .expect("open second reservation");
+    assert!(
+        index.worker_id(&rank1).is_some(),
+        "members queued before re-prepare must carry over to the new reservation"
+    );
+
+    let replacement = sink.prepare_engine(engine);
+    drop(replacement);
+    drop(row);
+    logs.assert(|lines: &[&str]| {
+        if lines
+            .iter()
+            .any(|line| line.contains("WARN") && line.contains("Overwriting open engine row"))
+        {
+            Ok(())
+        } else {
+            Err("expected warning when prepare_engine overwrites an Open row".to_string())
+        }
+    });
+}
+
+#[test]
+fn superseded_shared_open_falls_back_to_standalone_row() {
+    use crate::observability::logging::test_support::every_line;
+
+    let logs = every_line();
+    let engine = "grpc://superseded-standalone:9000";
+    let rank1 = format!("{engine}@1");
+    let rank2 = format!("{engine}@2");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    let stale = sink.prepare_engine(engine);
+    let current = sink.prepare_engine(engine);
+    assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+
+    let stale_row = sink
+        .open(Arc::clone(&index), "m", &rank1, Some(1), Some(stale))
+        .expect("stale open returns standalone row");
+    assert!(
+        sink.row(stale_row.id)
+            .unwrap()
+            .state
+            .lock()
+            .targets
+            .is_none(),
+        "superseded shared open must fall back to standalone admission"
+    );
+    assert_eq!(
+        admit(&sink, stale_row.id, &stored(1, 1_000, None)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        index.worker_block_count(index.worker_id(&rank1).unwrap()),
+        1,
+        "standalone fallback indexes unranked batches on a nonzero rank"
+    );
+    drop(current);
+    assert_eq!(sink.engine_rows.lock().len(), 0);
+    logs.assert(|lines: &[&str]| {
+        if lines.iter().any(|line| {
+            line.contains("WARN") && line.contains("Shared engine reservation superseded")
+        }) {
+            Ok(())
+        } else {
+            Err("expected warning when a superseded shared open falls back".to_string())
+        }
     });
 }

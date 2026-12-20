@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -186,9 +186,23 @@ impl IndexSink {
     #[must_use]
     pub(super) fn prepare_engine(self: &Arc<Self>, engine_key: &str) -> PendingEngine {
         let id = self.next_pending.fetch_add(1, Ordering::Relaxed);
-        self.engine_rows
-            .lock()
-            .insert(engine_key.to_string(), EngineRow::Pending(id, Vec::new()));
+        let mut engine_rows = self.engine_rows.lock();
+        match engine_rows.entry(engine_key.to_string()) {
+            Entry::Occupied(mut occupied) => match occupied.get_mut() {
+                EngineRow::Pending(prev_id, _) => *prev_id = id,
+                EngineRow::Open(row_id) => {
+                    warn!(
+                        engine = %Endpoint::redacted_str(engine_key),
+                        ?row_id,
+                        "Overwriting open engine row with pending reservation"
+                    );
+                    *occupied.get_mut() = EngineRow::Pending(id, Vec::new());
+                }
+            },
+            Entry::Vacant(vacant) => {
+                vacant.insert(EngineRow::Pending(id, Vec::new()));
+            }
+        }
         PendingEngine {
             sink: Arc::clone(self),
             engine_key: Some(engine_key.to_string()),
@@ -204,18 +218,27 @@ impl IndexSink {
         }
     }
 
-    fn take_pending(&self, key: &str, pid: u64, to: Option<RowId>) -> Vec<(String, Option<usize>)> {
-        let mut rows = self.engine_rows.lock();
-        if !matches!(rows.get(key), Some(EngineRow::Pending(id, _)) if *id == pid) {
-            return Vec::new();
+    /// Removes matching `Pending` when `promote_to` is `None`, or promotes it to `Open(row_id)`.
+    fn take_pending(
+        &self,
+        engine_key: &str,
+        pending_id: u64,
+        promote_to: Option<RowId>,
+    ) -> Option<Vec<(String, Option<usize>)>> {
+        let mut engine_rows = self.engine_rows.lock();
+        if !matches!(
+            engine_rows.get(engine_key),
+            Some(EngineRow::Pending(id, _)) if *id == pending_id
+        ) {
+            return None;
         }
-        let prev = match to {
-            Some(r) => rows.insert(key.to_string(), EngineRow::Open(r)),
-            None => rows.remove(key),
+        let prev = match promote_to {
+            Some(row_id) => engine_rows.insert(engine_key.to_string(), EngineRow::Open(row_id)),
+            None => engine_rows.remove(engine_key),
         };
         match prev {
-            Some(EngineRow::Pending(_, members)) => members,
-            _ => Vec::new(),
+            Some(EngineRow::Pending(_, members)) => Some(members),
+            _ => None,
         }
     }
 
@@ -232,7 +255,7 @@ impl IndexSink {
             Ok(id) => id,
             Err(error) => {
                 if let Some((engine, id)) = pending.and_then(PendingEngine::take) {
-                    for (url, _) in self.take_pending(&engine, id, None) {
+                    for (url, _) in self.take_pending(&engine, id, None).into_iter().flatten() {
                         warn!(worker_url = %Endpoint::redacted_str(&url), engine = %Endpoint::redacted_str(&engine), %error, "Dropping queued KV-event member: carrier intern failed");
                         Metrics::record_kv_event_subscription_failure(&url, "intern_failed");
                     }
@@ -269,14 +292,20 @@ impl IndexSink {
             // Hold row.state across publishing Open(id) so a concurrent remove_member waits.
             let mut state = row.state.lock();
             self.rows.insert(id, Arc::clone(&row));
-            let members = self.take_pending(engine_key, pending_id, Some(id));
-            if !members.is_empty() {
+            if let Some(members) = self.take_pending(engine_key, pending_id, Some(id)) {
                 for (url, member_rank) in members {
                     if let (_, Some(old)) = Self::attach_target(&row, &mut state, &url, member_rank)
                     {
                         replaced.push(old);
                     }
                 }
+            } else {
+                state.targets = None;
+                warn!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    engine = %Endpoint::redacted_str(engine_key),
+                    "Shared engine reservation superseded before open; opening standalone row"
+                );
             }
         } else {
             self.rows.insert(id, Arc::clone(&row));

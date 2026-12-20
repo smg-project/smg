@@ -54,7 +54,8 @@ struct IndexHost {
     indexers: Arc<DashMap<String, Arc<KvIndex>>>,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
     sink: Arc<IndexSink>,
-    shared: bool,
+    /// Stays `false` until shared engine streams (#12782) enroll DP siblings as members.
+    shared_engines: bool,
 }
 
 /// What `enroll` hands a task: the model's index as the enroll found or made it, the one
@@ -93,7 +94,7 @@ impl KvEventHost for IndexHost {
         }
         Enrolled {
             index: indexer,
-            pending: (self.shared && worker.dp_rank().is_some())
+            pending: (self.shared_engines && worker.dp_rank().is_some())
                 .then(|| self.sink.prepare_engine(worker.base_url())),
         }
     }
@@ -161,7 +162,7 @@ impl KvEventMonitor {
             indexers: Arc::clone(&indexers),
             sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
             block_sizes: Arc::clone(&block_sizes),
-            shared: false,
+            shared_engines: false,
         });
         Self {
             indexers,
