@@ -4130,8 +4130,8 @@ impl HuggingFaceTokenizer {
         self.render_marked_with_controls(messages, params, None, &[])
     }
 
-    /// [`Self::render_marked`] for a caller that appends `assistant_prefix` after the render;
-    /// DeepSeek V4 reads whether one follows (see `apply_deepseek_v4`).
+    /// [`Self::render_marked`] with trusted `control_spans` (marked Jinja only), for a caller that
+    /// appends `assistant_prefix` after the render; DeepSeek V4 reads whether one follows.
     fn render_marked_with_controls(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
