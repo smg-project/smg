@@ -5,7 +5,6 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
-  max_report_age_ms: 5000
 profiles:
   default:
     # The load limit holds a request only where no worker has room; it

@@ -12,8 +12,6 @@ const MISSING_LIMIT: &str = "WARNING: Grand Central: bindings[0] requests overlo
                              an admission attached to the binding\n";
 
 const HOLDING: &str = r#"apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 tenants:
   "*": { max_priority: 200 }
 profiles:
