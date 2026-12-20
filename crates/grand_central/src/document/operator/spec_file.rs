@@ -444,7 +444,7 @@ impl SpecFile {
             Seen::File(identity) => match read(identity) {
                 Some(document) => document,
                 None => {
-                    // A file replaced between look and read keeps its pending digest and unread record.
+                    // If the same identity returns, avoid restarting settling or reporting the same read error twice.
                     if !matches!(&self.pending, Some(Pending::File { identity: p, .. }) if p == identity)
                     {
                         self.pending = None;
