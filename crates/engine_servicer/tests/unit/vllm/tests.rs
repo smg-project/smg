@@ -177,6 +177,7 @@ fn shm_pixel_batch(tag: &str) -> vllm::MultimodalInputs {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn inline_i64_tensor(shape: Vec<u32>, values: &[i64]) -> vllm::TensorData {
     vllm::TensorData {
         shape,
