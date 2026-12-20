@@ -414,12 +414,13 @@ async fn a_poll_counts_only_if_a_polled_rank_survives_the_push() {
         let raised = replica.log.head();
         // The paused clock moves on only once the poll's answer, due after 100 ms, is merged.
         time::sleep(EVERY / 2).await;
+        let answers = replica.engine.answers.load(SeqCst);
         let counted = (replica.counts)().polls.rows > 0;
         let holder = replica.workers.holder();
         let veto = holder.checkpoint(&replica.store).rows[0].overloaded;
         assert_eq!(
-            (counted, replica.overloaded(A), veto),
-            (rank == 1, local, published),
+            (answers, counted, replica.overloaded(A), veto),
+            (1, rank == 1, local, published),
             "rank {rank} pushed during a poll reporting {waiting} waiting"
         );
         if rank == 0 {
