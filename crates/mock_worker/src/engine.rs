@@ -7017,4 +7017,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn empty_prompt_prefill_first_drains_after_self_preemption() {
+        for prefix_cache in [false, true] {
+            for r1_max_new in [1u32, 2] {
+                let p = EngineParams {
+                    block_size: 4,
+                    kv_capacity_tokens: 8,
+                    max_batched_tokens: 3,
+                    max_running: 2,
+                    prefill_first: true,
+                    reserve_full_isl: false,
+                    prefix_cache,
+                    ..Default::default()
+                };
+                let mut st = SchedulerState::new();
+                let (r0, rx0) = req("r0", vec![1], 2);
+                let (r1, rx1) = req("r1", vec![], r1_max_new);
+                let (r2, rx2) = req("r2", vec![1, 2, 3, 4], 1);
+                let ctx = format!("prefix_cache={prefix_cache} r1_max_new={r1_max_new}");
+                run_and_verify(
+                    &mut st,
+                    &p,
+                    vec![(0, r0), (1, r1), (1, r2)],
+                    vec![(1, 2, rx0), (0, r1_max_new, rx1), (4, 1, rx2)],
+                    32,
+                    &ctx,
+                );
+                if r1_max_new == 1 {
+                    assert!(
+                        st.preemptions >= 1,
+                        "{ctx}: expected r2 to self-preempt before draining"
+                    );
+                }
+            }
+        }
+    }
 }
