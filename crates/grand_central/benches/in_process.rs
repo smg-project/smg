@@ -60,6 +60,14 @@ mod rebuilt;
 use place::priority;
 #[path = "in_process/entry/ruled.rs"]
 mod ruled;
+// The program's `memcmp` and `bcmp`: a short compare's count follows no placement.
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    not(target_feature = "crt-static")
+))]
+#[path = "common/short_compare.rs"]
+mod short_compare;
 #[path = "in_process/profile/signals.rs"]
 mod signals;
 #[path = "../tests/common/spans.rs"]
@@ -2241,6 +2249,7 @@ fn run() -> Run {
             "--other-profile" => run.other_profile = Some(value.clone()),
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
             "--overloaded" => run.overloaded = number() != 0,
+            "--planted" => PLANTED.store(number(), Ordering::Relaxed),
             "--priority-header" => run.priority_header = Some(priority::Header::named(&value)),
             "--prepared" => conversations::prepare(number()),
             "--priority-tenants" => {
@@ -2409,6 +2418,19 @@ impl LendsLists for Stated<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         WorkerLists::Single(self.host.list.lent())
     }
+}
+
+/// `--planted N` keeps N strings of 1 to N bytes, made where the run starts and where each
+/// caller starts: a layout change outside every decision's path, which no count may follow.
+static PLANTED: AtomicU64 = AtomicU64::new(0);
+
+fn plant() {
+    let count = PLANTED.load(Ordering::Relaxed) as usize;
+    if count == 0 {
+        return;
+    }
+    let strings = (1..=count).map(|len| "x".repeat(len));
+    std::mem::forget(strings.collect::<Vec<_>>());
 }
 
 /// `--end-tokens` sets the prompt token count before any requests. Zero omits
@@ -2585,6 +2607,7 @@ fn main() {
         run.cell.caller.is_some() || !conversations::prepares(),
         "--prepared on a conversation's cell alone"
     );
+    plant();
     if pair::runs(&run) || encode::runs(&run) {
         return;
     }
@@ -2961,6 +2984,7 @@ fn measure(
     let wall = thread::scope(|scope| {
         let one_caller = |caller: u64| {
             smg_grand_central::same_seeds_each_run(caller + 1);
+            plant();
             let seed = |turn: u64| mix(caller << 40 | turn);
             let (took, nanos, allocated) = match run.cell.caller {
                 Some(turns) => turns(host, &start, run.decisions, caller),
@@ -3034,6 +3058,10 @@ fn measure(
     );
     if run.cold_kb > 0 {
         print!(" cold_kb={}", run.cold_kb);
+    }
+    match PLANTED.load(Ordering::Relaxed) {
+        0 => {}
+        planted => print!(" planted={planted}"),
     }
     if run.new_keys {
         print!(" new_keys=1");
