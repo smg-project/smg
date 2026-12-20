@@ -162,6 +162,7 @@ fn the_scripts_built_once_carry_the_hash_of_their_texts() {
         (&*STORE, store_script(false)),
         (&*STORE_IF_OPEN, store_if_open_script()),
         (&*CREATE_ITEM, CREATE_ITEM_SCRIPT.to_string()),
+        (&*EXPIRE_IF_EARLIER, EXPIRE_IF_EARLIER_SCRIPT.to_string()),
     ] {
         assert_eq!(
             built.get_hash(),
@@ -169,6 +170,22 @@ fn the_scripts_built_once_carry_the_hash_of_their_texts() {
             "the script built once is the script of its text: {text}"
         );
     }
+}
+
+#[test]
+fn expire_if_earlier_script_tightens_only_missing_or_longer_ttls() {
+    let script = EXPIRE_IF_EARLIER_SCRIPT;
+    let check = script
+        .find("if ttl == -1 or (ttl > 0 and secs < ttl) then")
+        .expect("monotonic TTL guard");
+    let expire = script
+        .find("return redis.call('EXPIRE', KEYS[1], ARGV[1])")
+        .expect("EXPIRE call");
+    assert!(script.contains("local ttl = redis.call('TTL', KEYS[1])"));
+    assert!(script.contains("local secs = tonumber(ARGV[1])"));
+    assert!(expire > check);
+    assert!(!script.contains("KEYS[2]"));
+    assert!(script.trim_end().ends_with("return 0"));
 }
 
 /// Both sides of the take-out's check on a live server: an id whose record
@@ -1942,4 +1959,313 @@ async fn a_walk_by_pages_lists_every_row_where_links_share_a_score() {
         }
     }
     assert_eq!(walks, 73 * 9 * 3);
+}
+
+#[derive(Default)]
+struct FakeRedisState {
+    hashes: HashMap<String, String>,
+    ttls: HashMap<String, i64>,
+    scripts: HashMap<String, String>,
+    commands: Vec<(String, String, i64)>,
+    script_loads: usize,
+    expires_applied: usize,
+    fail_scripts: bool,
+}
+
+impl FakeRedisState {
+    fn put_response(&mut self, id: &str, raw: &Value, ttl: i64) {
+        self.hashes
+            .insert(format!("response:{id}"), raw.to_string());
+        self.ttls.insert(format!("response:{id}"), ttl);
+        for item_id in output_item_ids(raw) {
+            self.ttls.insert(format!("output_item:{item_id}"), ttl);
+        }
+    }
+
+    fn run_script(&mut self, script: &str, key: &str, secs: i64) -> i64 {
+        assert!(
+            script.contains("redis.call('TTL', KEYS[1])")
+                && script.contains("tonumber(ARGV[1])")
+                && script.contains("ttl == -1 or (ttl > 0 and secs < ttl)")
+                && script.contains("redis.call('EXPIRE', KEYS[1], ARGV[1])")
+                && !script.contains("KEYS[2]"),
+            "unexpected expiry script: {script}"
+        );
+        let ttl = self.ttls.get(key).copied().unwrap_or(-2);
+        if ttl == -1 || (ttl > 0 && secs < ttl) {
+            self.ttls.insert(key.to_string(), secs);
+            self.expires_applied += 1;
+            1
+        } else {
+            0
+        }
+    }
+}
+
+async fn read_resp_array<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Option<Vec<String>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    let mut line = String::new();
+    if reader.read_line(&mut line).await.ok()? == 0 {
+        return None;
+    }
+    let count: usize = line.trim().strip_prefix('*')?.parse().ok()?;
+    let mut parts = Vec::with_capacity(count);
+    for _ in 0..count {
+        line.clear();
+        if reader.read_line(&mut line).await.ok()? == 0 {
+            return None;
+        }
+        let len: usize = line.trim().strip_prefix('$')?.parse().ok()?;
+        let mut buf = vec![0u8; len + 2];
+        reader.read_exact(&mut buf).await.ok()?;
+        parts.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+    }
+    Some(parts)
+}
+
+async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(parking_lot::Mutex::new(FakeRedisState::default()));
+    let server_state = Arc::clone(&state);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in-process loopback test server exits when the test runtime drops"
+    )]
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let conn_state = Arc::clone(&server_state);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "in-process loopback test connection exits when client drops"
+            )]
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = socket.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half);
+                while let Some(args) = read_resp_array(&mut reader).await {
+                    let cmd = args[0].to_ascii_uppercase();
+                    let reply = match cmd.as_str() {
+                        "CLIENT" => "+OK\r\n".to_string(),
+                        "PING" => "+PONG\r\n".to_string(),
+                        "HGET" => {
+                            let guard = conn_state.lock();
+                            match guard.hashes.get(&args[1]) {
+                                Some(v) => format!("${}\r\n{v}\r\n", v.len()),
+                                None => "$-1\r\n".to_string(),
+                            }
+                        }
+                        "EXPIRE" => {
+                            let secs: i64 = args[2].parse().unwrap();
+                            let mut guard = conn_state.lock();
+                            guard
+                                .commands
+                                .push(("EXPIRE".into(), args[1].clone(), secs));
+                            if guard.ttls.contains_key(&args[1]) {
+                                guard.ttls.insert(args[1].clone(), secs);
+                                guard.expires_applied += 1;
+                                ":1\r\n".to_string()
+                            } else {
+                                ":0\r\n".to_string()
+                            }
+                        }
+                        "EVALSHA" => {
+                            let mut guard = conn_state.lock();
+                            if guard.fail_scripts {
+                                "-ERR script failed\r\n".to_string()
+                            } else if args[2] != "1" {
+                                "-ERR CROSSSLOT multi-key script\r\n".to_string()
+                            } else if let Some(script) = guard.scripts.get(&args[1]).cloned() {
+                                let secs: i64 = args[4].parse().unwrap();
+                                guard
+                                    .commands
+                                    .push(("EVALSHA".into(), args[3].clone(), secs));
+                                let changed = guard.run_script(&script, &args[3], secs);
+                                format!(":{changed}\r\n")
+                            } else {
+                                "-NOSCRIPT No matching script. Please use EVAL.\r\n".to_string()
+                            }
+                        }
+                        "SCRIPT"
+                            if args
+                                .get(1)
+                                .is_some_and(|sub| sub.eq_ignore_ascii_case("LOAD")) =>
+                        {
+                            let mut guard = conn_state.lock();
+                            if guard.fail_scripts {
+                                "-ERR script failed\r\n".to_string()
+                            } else {
+                                let sha = redis::Script::new(&args[2]).get_hash().to_string();
+                                guard.scripts.insert(sha.clone(), args[2].clone());
+                                guard.script_loads += 1;
+                                format!("${}\r\n{sha}\r\n", sha.len())
+                            }
+                        }
+                        "EVAL" => {
+                            let mut guard = conn_state.lock();
+                            if guard.fail_scripts {
+                                "-ERR script failed\r\n".to_string()
+                            } else if args[2] != "1" {
+                                "-ERR CROSSSLOT multi-key script\r\n".to_string()
+                            } else {
+                                let sha = redis::Script::new(&args[1]).get_hash().to_string();
+                                guard.scripts.insert(sha, args[1].clone());
+                                let secs: i64 = args[4].parse().unwrap();
+                                guard.commands.push(("EVAL".into(), args[3].clone(), secs));
+                                let changed = guard.run_script(&args[1], &args[3], secs);
+                                format!(":{changed}\r\n")
+                            }
+                        }
+                        other => format!("-ERR unknown command {other}\r\n"),
+                    };
+                    if write_half.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (format!("redis://{addr}"), state)
+}
+
+fn fake_redis_storage(url: String) -> RedisResponseStorage {
+    RedisResponseStorage::new(
+        RedisStore::new(RedisConfig {
+            url,
+            pool_max: 2,
+            op_timeout_secs: 5,
+            schema: None,
+            retention_days: Some(30),
+        })
+        .expect("pool builds without connecting"),
+    )
+}
+
+#[tokio::test]
+async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
+    let (url, state) = spawn_fake_redis().await;
+    let storage = fake_redis_storage(url);
+
+    let raw_ret = json!({
+        "id": "resp_ret",
+        "output": [{"id": "rs_2"}, {"id": "msg_2"}]
+    });
+    state.lock().put_response("resp_ret", &raw_ret, 2_592_000);
+    for (after, expected, applied_delta) in [
+        (Duration::from_secs(600), 600, 3),
+        (Duration::from_secs(300), 300, 3),
+        (Duration::from_secs(300), 300, 0),
+        (Duration::from_secs(600), 300, 0),
+        (Duration::MAX, 300, 0),
+    ] {
+        let before = state.lock().expires_applied;
+        storage
+            .expire_response(&ResponseId::from("resp_ret"), after)
+            .await
+            .unwrap();
+        let guard = state.lock();
+        assert_eq!(
+            guard.expires_applied - before,
+            applied_delta,
+            "applied count after {after:?}"
+        );
+        for key in ["output_item:rs_2", "output_item:msg_2", "response:resp_ret"] {
+            assert_eq!(
+                guard.ttls.get(key),
+                Some(&expected),
+                "{key} after {after:?}"
+            );
+        }
+    }
+    assert_eq!(state.lock().script_loads, 1);
+    assert_eq!(
+        state.lock().commands[..3],
+        [
+            ("EVALSHA".into(), "output_item:rs_2".into(), 600),
+            ("EVALSHA".into(), "output_item:msg_2".into(), 600),
+            ("EVALSHA".into(), "response:resp_ret".into(), 600),
+        ]
+    );
+
+    let before = state.lock().expires_applied;
+    storage
+        .expire_response(&ResponseId::from("resp_missing"), Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert!(!state.lock().ttls.contains_key("response:resp_missing"));
+    assert_eq!(state.lock().expires_applied, before);
+
+    let raw_persist = json!({
+        "id": "resp_persist",
+        "output": [{"id": "rs_1"}, {"id": "msg_1"}]
+    });
+    state.lock().put_response("resp_persist", &raw_persist, -1);
+    let before = state.lock().expires_applied;
+    storage
+        .expire_response(&ResponseId::from("resp_persist"), Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert_eq!(state.lock().expires_applied - before, 3);
+    for key in [
+        "output_item:rs_1",
+        "output_item:msg_1",
+        "response:resp_persist",
+    ] {
+        assert_eq!(state.lock().ttls.get(key), Some(&600), "{key}");
+    }
+
+    state
+        .lock()
+        .put_response("resp_imminent", &json!({"id": "resp_imminent"}), 0);
+    let before = state.lock().expires_applied;
+    storage
+        .expire_response(&ResponseId::from("resp_imminent"), Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(state.lock().ttls.get("response:resp_imminent"), Some(&0));
+    assert_eq!(state.lock().expires_applied, before);
+
+    for (id, after) in [
+        ("resp_zero", Duration::ZERO),
+        ("resp_subsec", Duration::from_millis(500)),
+    ] {
+        state.lock().put_response(id, &json!({"id": id}), 600);
+        let before = state.lock().expires_applied;
+        storage
+            .expire_response(&ResponseId::from(id), after)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().ttls.get(&format!("response:{id}")), Some(&1));
+        assert_eq!(state.lock().expires_applied - before, 1);
+    }
+}
+
+#[tokio::test]
+async fn expire_response_surfaces_server_error_without_plain_expire_fallback() {
+    let (url, state) = spawn_fake_redis().await;
+    let storage = fake_redis_storage(url);
+    state
+        .lock()
+        .put_response("resp_err", &json!({"id": "resp_err"}), 300);
+    state.lock().fail_scripts = true;
+
+    let err = storage
+        .expire_response(&ResponseId::from("resp_err"), Duration::from_secs(600))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ResponseStorageError::StorageError(_)),
+        "expected StorageError, got {err:?}"
+    );
+    let guard = state.lock();
+    assert_eq!(guard.ttls.get("response:resp_err"), Some(&300));
+    assert!(
+        guard.commands.iter().all(|(cmd, _, _)| cmd != "EXPIRE"),
+        "must not fall back to plain EXPIRE: {:?}",
+        guard.commands
+    );
 }

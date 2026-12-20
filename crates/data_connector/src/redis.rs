@@ -1788,14 +1788,14 @@ impl ResponseStorage for RedisResponseStorage {
             .await?;
         keys.push(key);
         let seconds = i64::try_from(after.as_secs().max(1)).unwrap_or(i64::MAX);
-        let mut pipe = redis::pipe();
         for key in &keys {
-            pipe.expire(key, seconds);
+            let _: i64 = EXPIRE_IF_EARLIER
+                .key(key)
+                .arg(seconds)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(ResponseStorageError::from_redis)?;
         }
-        let _: () = pipe
-            .query_async(&mut conn)
-            .await
-            .map_err(ResponseStorageError::from_redis)?;
         Ok(())
     }
 
@@ -1919,6 +1919,21 @@ static STORE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(&sto
 /// knows it by are the same at every conditional write.
 static STORE_IF_OPEN: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(&store_if_open_script()));
+
+/// Monotonic single-key expiry (`KEYS[1]`, `ARGV[1]` = seconds >= 1): sets an expiry when none
+/// exists (`-1`) or tightens a longer one (`secs < ttl`), leaving missing (`-2`), imminent (`0`),
+/// and earlier/equal deadlines untouched. One key per call avoids `CROSSSLOT` on Redis Cluster.
+const EXPIRE_IF_EARLIER_SCRIPT: &str = "
+local ttl = redis.call('TTL', KEYS[1])
+local secs = tonumber(ARGV[1])
+if ttl == -1 or (ttl > 0 and secs < ttl) then
+  return redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return 0
+";
+
+static EXPIRE_IF_EARLIER: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(EXPIRE_IF_EARLIER_SCRIPT));
 
 /// The script of [`ResponseStorage::store_response_if_open`]:
 /// [`store_script`] with the status check.
