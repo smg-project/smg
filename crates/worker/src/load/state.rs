@@ -492,8 +492,8 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
-    /// The report available for scoring ([`Self::decode_report`]) with its
-    /// publication number, which a report retained after a failed fetch keeps.
+    /// The live or kept-for-scoring report, only if `worker` produced it, with its publication
+    /// number and its decode position in [`Self::decode_pages`].
     #[inline]
     pub fn scored_for(&self, worker: &dyn Worker) -> Option<(LoadSample<'_>, Option<NonZeroU32>)> {
         let entry = self
