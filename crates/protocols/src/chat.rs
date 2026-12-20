@@ -867,6 +867,27 @@ fn validate_verbosity(verbosity: &str) -> Result<(), validator::ValidationError>
     }
 }
 
+#[cold]
+#[inline(never)]
+fn empty_tool_name_at(index: usize) -> validator::ValidationError {
+    let field = format!("tools[{index}].function.name");
+    on_field(empty_tool_name(&field), field)
+}
+
+#[cold]
+#[inline(never)]
+fn non_object_tool_parameters_at(index: usize, schema: &Value) -> validator::ValidationError {
+    invalid_at(
+        format!("tools[{index}].function.parameters"),
+        "invalid_type",
+        format!(
+            "Invalid 'tools[{index}].function.parameters': expected an object, but got {} \
+             instead",
+            json_type_name(schema)
+        ),
+    )
+}
+
 /// Schema-level validation for cross-field dependencies. Each rule names the
 /// field it is about (`invalid_at`), which the error envelope reports as
 /// `param`; the provider profiles' rules keep their own form.
@@ -930,19 +951,9 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 5. Validate mutually exclusive structured output constraints
-    let constraint_count = [
-        req.regex.is_some(),
-        req.ebnf.is_some(),
-        matches!(req.response_format, Some(ResponseFormat::JsonSchema { .. })),
-    ]
-    .iter()
-    .filter(|&&x| x)
-    .count();
-
-    // Only `regex` beside `ebnf` reaches this rule (a format beside either
-    // was refused above); the second constraint is the one named.
-    if constraint_count > 1 {
+    // 5. Validate mutually exclusive structured output constraints: only `regex`
+    //    beside `ebnf` reaches this rule (a format beside either was refused above).
+    if req.regex.is_some() && req.ebnf.is_some() {
         return Err(invalid_at(
             "ebnf",
             "multiple_constraints",
@@ -958,10 +969,11 @@ fn validate_chat_cross_parameters(
 
     // 7. A function has a name. The rule stands ahead of the choice's, so
     //    the unnamed tool is the one refused whatever `tool_choice` says
-    for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
-        if tool.function.name.is_empty() {
-            let field = format!("tools[{index}].function.name");
-            return Err(on_field(empty_tool_name(&field), field));
+    if let Some(tools) = req.tools.as_deref() {
+        for (index, tool) in tools.iter().enumerate() {
+            if tool.function.name.is_empty() {
+                return Err(empty_tool_name_at(index));
+            }
         }
     }
 
@@ -971,25 +983,24 @@ fn validate_chat_cross_parameters(
 
     // 8. A tool_choice against the tools the model will see
     if let Some(tool_choice) = &req.tool_choice {
-        validate_tool_choice(req, provider, tool_choice)?;
+        if !matches!(
+            tool_choice,
+            ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
+        ) {
+            validate_tool_choice(req, provider, tool_choice)?;
+        }
     }
 
     // 9. A function's `parameters`, when given, is a JSON Schema object (an
     //    absent or null schema was read as none and passes)
-    for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
-        let Some(schema) = &tool.function.parameters else {
-            continue;
-        };
-        if !schema.is_object() {
-            return Err(invalid_at(
-                format!("tools[{index}].function.parameters"),
-                "invalid_type",
-                format!(
-                    "Invalid 'tools[{index}].function.parameters': expected an object, but got {} \
-                     instead",
-                    json_type_name(schema)
-                ),
-            ));
+    if let Some(tools) = req.tools.as_deref() {
+        for (index, tool) in tools.iter().enumerate() {
+            let Some(schema) = &tool.function.parameters else {
+                continue;
+            };
+            if !schema.is_object() {
+                return Err(non_object_tool_parameters_at(index, schema));
+            }
         }
     }
 
@@ -1024,6 +1035,7 @@ const SEARCHED_ALLOWED_ENTRIES: usize = 36;
 /// `provider`, the request's profile the caller derived. Only `none` and
 /// `auto` are allowed without tools; a named function must be declared; an
 /// allowed-tools choice names a mode and function tools only, each declared.
+#[inline(never)]
 fn validate_tool_choice(
     req: &ChatCompletionRequest,
     provider: ProviderProfile,
@@ -1261,6 +1273,51 @@ impl ChatCompletionRequest {
 // Normalizable Implementation
 // ============================================================================
 
+impl ChatCompletionRequest {
+    #[cold]
+    #[inline(never)]
+    fn migrate_deprecated_functions(&mut self) {
+        #[expect(
+            deprecated,
+            reason = "the migration of the deprecated functions to tools"
+        )]
+        {
+            tracing::warn!("functions is deprecated, use tools instead");
+            self.tools = self.functions.as_ref().map(|functions| {
+                functions
+                    .iter()
+                    .map(|func| Tool {
+                        tool_type: "function".to_string(),
+                        function: func.clone(),
+                    })
+                    .collect()
+            });
+            self.functions = None;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn migrate_deprecated_function_call(&mut self) {
+        #[expect(
+            deprecated,
+            reason = "the migration of the deprecated function_call to tool_choice"
+        )]
+        {
+            tracing::warn!("function_call is deprecated, use tool_choice instead");
+            self.tool_choice = self.function_call.as_ref().map(|fc| match fc {
+                FunctionCall::None => ToolChoice::Value(ToolChoiceValue::None),
+                FunctionCall::Auto => ToolChoice::Value(ToolChoiceValue::Auto),
+                FunctionCall::Function { name } => ToolChoice::Function {
+                    tool_type: "function".to_string(),
+                    function: FunctionChoice { name: name.clone() },
+                },
+            });
+            self.function_call = None;
+        }
+    }
+}
+
 impl Normalizable for ChatCompletionRequest {
     /// Normalize the request:
     /// 1. Migrate the deprecated `functions` to `tools` and `function_call` to
@@ -1282,18 +1339,8 @@ impl Normalizable for ChatCompletionRequest {
             deprecated,
             reason = "the migration of the deprecated functions to tools"
         )]
-        if self.tools.is_none() && self.functions.is_some() {
-            tracing::warn!("functions is deprecated, use tools instead");
-            self.tools = self.functions.as_ref().map(|functions| {
-                functions
-                    .iter()
-                    .map(|func| Tool {
-                        tool_type: "function".to_string(),
-                        function: func.clone(),
-                    })
-                    .collect()
-            });
-            self.functions = None; // Clear deprecated field
+        if self.functions.is_some() && self.tools.is_none() {
+            self.migrate_deprecated_functions();
         }
 
         // Migrate deprecated function_call → tool_choice
@@ -1301,24 +1348,15 @@ impl Normalizable for ChatCompletionRequest {
             deprecated,
             reason = "the migration of the deprecated function_call to tool_choice"
         )]
-        if self.tool_choice.is_none() && self.function_call.is_some() {
-            tracing::warn!("function_call is deprecated, use tool_choice instead");
-            self.tool_choice = self.function_call.as_ref().map(|fc| match fc {
-                FunctionCall::None => ToolChoice::Value(ToolChoiceValue::None),
-                FunctionCall::Auto => ToolChoice::Value(ToolChoiceValue::Auto),
-                FunctionCall::Function { name } => ToolChoice::Function {
-                    tool_type: "function".to_string(),
-                    function: FunctionChoice { name: name.clone() },
-                },
-            });
-            self.function_call = None; // Clear deprecated field
+        if self.function_call.is_some() && self.tool_choice.is_none() {
+            self.migrate_deprecated_function_call();
         }
 
         ProviderProfile::for_model(&self.model).normalize_chat(self);
 
         // Apply tool_choice defaults
-        if self.tool_choice.is_none() {
-            if let Some(tools) = &self.tools {
+        if let Some(tools) = &self.tools {
+            if self.tool_choice.is_none() {
                 let choice_value = if tools.is_empty() {
                     ToolChoiceValue::None
                 } else {
@@ -1326,7 +1364,6 @@ impl Normalizable for ChatCompletionRequest {
                 };
                 self.tool_choice = Some(ToolChoice::Value(choice_value));
             }
-            // If tools is None, leave tool_choice as None (don't set it)
         }
     }
 }

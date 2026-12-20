@@ -460,3 +460,155 @@ fn deprecated_tool_fields_normalize_as_their_replacements_under_every_profile() 
         }
     }
 }
+
+#[test]
+fn chat_cross_parameter_rules_ordering_tool_choice_and_profiles() {
+    let parse_validate = |body: Value| {
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.normalize();
+        req.validate()
+    };
+
+    let code_of = |body: Value| -> (String, Option<String>) {
+        let errs = parse_validate(body).unwrap_err();
+        let err = &errs.field_errors()["__all__"][0];
+        let field = err
+            .params
+            .get("field")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        (err.code.to_string(), field)
+    };
+
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "regex": "[a-z]+",
+            "ebnf": "root ::= \"a\""
+        })),
+        ("multiple_constraints".to_string(), Some("ebnf".to_string()))
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "regex": "[a-z]+",
+            "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}
+        })),
+        (
+            "regex_conflicts_with_json".to_string(),
+            Some("regex".to_string())
+        )
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "ebnf": "root ::= \"a\"",
+            "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}
+        })),
+        (
+            "ebnf_conflicts_with_json".to_string(),
+            Some("ebnf".to_string())
+        )
+    );
+
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "", "parameters": 123}}],
+            "tool_choice": {"type": "function", "function": {"name": "missing"}}
+        })),
+        (
+            "empty_string".to_string(),
+            Some("tools[0].function.name".to_string())
+        )
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": 123}}],
+            "tool_choice": {"type": "function", "function": {"name": "missing"}}
+        })),
+        (
+            "tool_choice_function_not_found".to_string(),
+            Some("tool_choice".to_string())
+        )
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": 123}}],
+            "tool_choice": "auto"
+        })),
+        (
+            "invalid_type".to_string(),
+            Some("tools[0].function.parameters".to_string())
+        )
+    );
+
+    for choice in ["none", "auto"] {
+        parse_validate(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": choice
+        }))
+        .unwrap();
+    }
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": "required"
+        })),
+        (
+            "tool_choice_requires_tools".to_string(),
+            Some("tool_choice".to_string())
+        )
+    );
+
+    for (model, expects_ok) in [
+        ("MiniMax-M3", true),
+        ("m", false),
+        ("gpt-4o", false),
+        ("kimi-k3", false),
+        ("glm-5.3-flash", false),
+        ("deepseek-v4-pro", false),
+    ] {
+        let res = parse_validate(json!({
+            "model": model,
+            "messages": [{"role": "root", "content": "top"}, {"role": "user", "content": "hi"}]
+        }));
+        assert_eq!(res.is_ok(), expects_ok, "root message under {model}");
+        if !expects_ok {
+            assert_eq!(
+                res.unwrap_err().field_errors()["__all__"][0].code,
+                "invalid_role"
+            );
+        }
+    }
+
+    assert_eq!(
+        code_of(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 10,
+            "max_completion_tokens": 20
+        }))
+        .0,
+        "invalid_parameter_combination"
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"thinking": "yes"}
+        }))
+        .0,
+        "invalid_thinking_override"
+    );
+}

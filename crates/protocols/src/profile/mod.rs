@@ -611,32 +611,50 @@ impl ProviderProfile {
     }
 
     /// Contract rules applied on top of core validation.
+    #[inline]
     pub fn validate_chat(
         self,
         req: &ChatCompletionRequest,
     ) -> Result<(), validator::ValidationError> {
         match self {
-            ProviderProfile::Kimi => {
-                reject_root(req)?;
-                kimi::validate_chat(req)
-            }
-            ProviderProfile::Minimax => minimax::validate_chat(req),
-            ProviderProfile::Zai => {
-                reject_root(req)?;
-                zai::validate_chat(req)
-            }
-            ProviderProfile::DeepSeek => {
-                reject_root(req)?;
-                openai::validate_tool_message_pairing(&req.messages)?;
-                deepseek::validate_chat(req)
-            }
-            ProviderProfile::OpenAi => {
-                reject_root(req)?;
-                openai::validate_chat(req)
-            }
             ProviderProfile::Generic => reject_root(req),
+            ProviderProfile::Kimi => validate_kimi_chat(req),
+            ProviderProfile::Minimax => validate_minimax_chat(req),
+            ProviderProfile::Zai => validate_zai_chat(req),
+            ProviderProfile::DeepSeek => validate_deepseek_chat(req),
+            ProviderProfile::OpenAi => validate_openai_chat(req),
         }
     }
+}
+
+#[inline(never)]
+fn validate_kimi_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    kimi::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_minimax_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    minimax::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_zai_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    zai::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_deepseek_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    openai::validate_tool_message_pairing(&req.messages)?;
+    deepseek::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_openai_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    openai::validate_chat(req)
 }
 
 /// The count of call ids of one assistant turn up to which a tool result
@@ -762,15 +780,22 @@ fn is_openai_reasoning_series(segment: &str) -> bool {
 
 /// The `root` role is a MiniMax-only extension; other dialects reject it the
 /// way their reference APIs do.
+#[inline]
 fn reject_root(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if req
         .messages
         .iter()
         .any(|m| matches!(m, ChatMessage::Root { .. }))
     {
-        return Err(invalid("invalid_role", "invalid role: root"));
+        return Err(root_role_error());
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn root_role_error() -> validator::ValidationError {
+    invalid("invalid_role", "invalid role: root")
 }
 
 #[cfg(test)]
