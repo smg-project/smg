@@ -863,65 +863,148 @@ fn every_cell_of_the_crate_reads_and_checks() {
     }
 }
 
+fn realistic_worker_output_tokens(worker: &Worker) -> Option<u64> {
+    let mut realistic = false;
+    let mut output_tokens = 8_u64;
+    let mut args = worker.args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--engine" => {
+                if let Some(kind) = args.next() {
+                    realistic = kind == "realistic";
+                }
+            }
+            "--output-tokens" => {
+                if let Some(count) = args.next().and_then(|value| value.parse::<u64>().ok()) {
+                    output_tokens = count;
+                }
+            }
+            _ => {}
+        }
+    }
+    realistic.then_some(output_tokens)
+}
+
+fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
+    let sends: BTreeMap<&str, &SendStep> = cell
+        .script
+        .iter()
+        .filter_map(|step| match step {
+            Step::Send(send) => Some((send.name.as_str(), send)),
+            _ => None,
+        })
+        .collect();
+    let mut violations = Vec::new();
+    for entry in &cell.expect {
+        let Expectation::Answers(answers) = &entry.expectation else {
+            continue;
+        };
+        let expects_ok = match (&answers.only, &answers.status) {
+            (Some(status), Statuses::Every(_)) => (200..300).contains(status),
+            (Some(status), Statuses::Counted(counts)) => {
+                (200..300).contains(status)
+                    && counts.get(status).is_none_or(|bound| bound.max != Some(0))
+            }
+            (None, Statuses::Every(status)) => (200..300).contains(status),
+            (None, Statuses::Counted(counts)) => counts
+                .iter()
+                .any(|(status, bound)| (200..300).contains(status) && bound.max != Some(0)),
+        };
+        if answers.ended_after.is_none() || !expects_ok {
+            continue;
+        }
+        let Some(send) = sends.get(answers.of.as_str()) else {
+            continue;
+        };
+        let fallback_tokens = match send.to.as_deref() {
+            Some(target) => cell
+                .workers
+                .iter()
+                .find(|worker| worker.name == target)
+                .and_then(realistic_worker_output_tokens),
+            None => cell
+                .workers
+                .iter()
+                .filter_map(realistic_worker_output_tokens)
+                .min(),
+        };
+        let Some(fallback_tokens) = fallback_tokens else {
+            continue;
+        };
+        let Some(body) = send.body.as_ref() else {
+            continue;
+        };
+        let effective_tokens = ["max_completion_tokens", "max_tokens", "max_new_tokens"]
+            .iter()
+            .find_map(|key| body.get(*key).and_then(Value::as_u64))
+            .unwrap_or(fallback_tokens);
+        if effective_tokens <= 1 {
+            violations.push(format!(
+                "{name}: `{}` checks `ended_after` with only {effective_tokens} output token(s)",
+                send.name
+            ));
+        }
+    }
+    violations
+}
+
 #[test]
 fn ended_after_on_realistic_workers_runs_a_decode_pass() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
     let mut violations = Vec::new();
     for dir in find(&root).unwrap() {
         let loaded = load(&root, &dir).unwrap_or_else(|error| panic!("{error:#}"));
-        let realistic = loaded.cell.workers.iter().any(|worker| {
-            worker
-                .args
-                .windows(2)
-                .any(|pair| pair[0] == "--engine" && pair[1] == "realistic")
-                || worker.args.iter().any(|arg| arg == "--engine=realistic")
-        });
-        if !realistic {
-            continue;
-        }
-        let sends: BTreeMap<&str, &SendStep> = loaded
-            .cell
-            .script
-            .iter()
-            .filter_map(|step| match step {
-                Step::Send(send) => Some((send.name.as_str(), send)),
-                _ => None,
-            })
-            .collect();
-        for entry in &loaded.cell.expect {
-            let Expectation::Answers(answers) = &entry.expectation else {
-                continue;
-            };
-            let expects_ok = match answers.only {
-                Some(status) => (200..300).contains(&status),
-                None => match &answers.status {
-                    Statuses::Every(status) => (200..300).contains(status),
-                    Statuses::Counted(counts) => {
-                        counts.keys().any(|status| (200..300).contains(status))
-                    }
-                },
-            };
-            if answers.ended_after.is_none() || !expects_ok {
-                continue;
-            }
-            let Some(send) = sends.get(answers.of.as_str()) else {
-                continue;
-            };
-            let Some(body) = send.body.as_ref() else {
-                continue;
-            };
-            let max_tokens = ["max_completion_tokens", "max_tokens", "max_new_tokens"]
-                .iter()
-                .find_map(|key| body.get(*key).and_then(Value::as_u64));
-            if let Some(tokens) = max_tokens.filter(|&tokens| tokens <= 1) {
-                violations.push(format!(
-                    "{}: `{}` checks `ended_after` with only {tokens} output token(s)",
-                    loaded.name, send.name
-                ));
-            }
-        }
+        violations.extend(ended_after_token_violations(&loaded.name, &loaded.cell));
     }
     assert!(violations.is_empty(), "{violations:#?}");
+
+    let inherited_one = parse(
+        "shows: Worker fallback output-tokens of 1 is caught.
+workers:
+  - name: a
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("fallback", &inherited_one),
+        vec!["fallback: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let zero_ok = parse(
+        "shows: Zero-count 200 bound is excluded.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: { 200: 0, 429: 1 }, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("zero-ok", &zero_ok).is_empty());
+
+    let joined_flag = parse(
+        "shows: Invalid joined engine flag is not treated as realistic.
+workers:
+  - name: a
+    args: [--engine=realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("joined-flag", &joined_flag).is_empty());
 }
 
 #[test]

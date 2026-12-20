@@ -36,8 +36,8 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 0
-  # 16 passes of 250 ms: this request runs 4 seconds, and fills the load
-  # limit while it runs.
+  # 15 decode passes of 250 ms after prefill: this request runs about 3.75 s,
+  # and fills the load limit while it runs.
   - send:
       as: ahead
       open: true

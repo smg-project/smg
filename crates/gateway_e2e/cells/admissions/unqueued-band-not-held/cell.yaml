@@ -20,8 +20,8 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 0
-  # Unmarked, band 0, so never held. 32 passes of 250 ms: it runs 8
-  # seconds, and fills the load limit while it runs.
+  # Unmarked, band 0, so never held. 31 decode passes of 250 ms after
+  # prefill: it runs about 7.75 s, and fills the load limit while it runs.
   - send:
       as: ahead
       open: true
