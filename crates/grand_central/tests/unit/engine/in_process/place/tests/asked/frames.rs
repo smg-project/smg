@@ -850,3 +850,207 @@ async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     assert_eq!(key_of(&back), key, "the id brought back");
     assert_eq!(key_of(&own), None, "a request lent no value is asked no id");
 }
+
+#[tokio::test(start_paused = true)]
+async fn prompt_hashes_and_placement_share_explicit_view_block_size_on_a_follower() {
+    use crate::engine::{DecisionEngine, HashSeeds};
+
+    const TOLD: u32 = 256;
+    const EXPLICIT: u32 = 64;
+
+    let hashing = vec![proto::ModelHashing {
+        model: MODEL.to_owned(),
+        block_size: TOLD,
+        kind: proto::HashKind::Token.into(),
+        seed_rule: String::new(),
+    }];
+    let mut peer = Peer::hashing(4, hashing);
+    peer.read_hello().await;
+
+    let mut explicit_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    explicit_doc.generation = 1;
+    explicit_doc.view.block_size = Some(EXPLICIT);
+    let explicit_spec = AppliedSpec::validate(&explicit_doc).expect("valid spec");
+    let host = Host::of(InProcess::new(explicit_spec), 2, &peer);
+    host.engine
+        .affinity()
+        .set_told_block_sizes(host.link.hashing());
+
+    let prompt: Vec<u32> = (1..=2 * TOLD).collect();
+    let req = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts = host
+        .frame(&mut peer, &req)
+        .facts
+        .expect("asked request facts");
+    let helper =
+        DecisionEngine::prompt_hashes(host.engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    let mut helper_facts = RequestFacts::default();
+    helper.write_to(&mut helper_facts);
+    assert_eq!(facts.block_size, EXPLICIT);
+    assert_eq!(helper_facts.block_size, EXPLICIT);
+    assert_eq!(helper_facts.block_hashes.len(), facts.block_hashes.len());
+    assert_eq!(
+        host.engine
+            .affinity()
+            .block_size_under(&host.engine.spec(), MODEL),
+        Some(EXPLICIT)
+    );
+
+    let mut unset_doc = explicit_doc;
+    unset_doc.generation = 2;
+    unset_doc.view.block_size = None;
+    host.engine
+        .apply(AppliedSpec::validate(&unset_doc).expect("valid spec"))
+        .expect("apply gen 2");
+    let req2 = PlaceRequest {
+        request_id: Some("2"),
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts2 = host
+        .frame(&mut peer, &req2)
+        .facts
+        .expect("asked request facts");
+    let helper2 =
+        DecisionEngine::prompt_hashes(host.engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    let mut helper2_facts = RequestFacts::default();
+    helper2.write_to(&mut helper2_facts);
+    assert_eq!(facts2.block_size, TOLD);
+    assert_eq!(helper2_facts.block_size, TOLD);
+    assert_eq!(helper2_facts.block_hashes.len(), facts2.block_hashes.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_miss_after_redial_does_not_reuse_stale_told_block_size() {
+    use crate::engine::{CacheIndex, CacheIndexes};
+
+    struct FixedSize(u32);
+    impl CacheIndexes for FixedSize {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+        fn block_size(&self, _: &str) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    const OLD_TOLD: u32 = 256;
+    const LOCAL: u32 = 64;
+
+    let hashing = vec![proto::ModelHashing {
+        model: MODEL.to_owned(),
+        block_size: OLD_TOLD,
+        kind: proto::HashKind::Token.into(),
+        seed_rule: String::new(),
+    }];
+    let mut peer = Peer::hashing(4, hashing);
+    peer.read_hello().await;
+
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.block_size = None;
+    let engine = InProcess::new(AppliedSpec::validate(&doc).expect("valid spec"));
+    engine.affinity().set_indexes(Arc::new(FixedSize(LOCAL)));
+    let host = Host::of(engine, 2, &peer);
+    host.engine
+        .affinity()
+        .set_told_block_sizes(host.link.hashing());
+
+    let _old = peer.redial(4);
+    peer.read_hello().await;
+
+    let prompt: Vec<u32> = (1..=2 * OLD_TOLD).collect();
+    let req = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts = host
+        .frame(&mut peer, &req)
+        .facts
+        .expect("asked request facts");
+    assert_eq!(facts.block_size, LOCAL);
+    assert_eq!(facts.block_hashes.len(), (2 * OLD_TOLD / LOCAL) as usize);
+
+    let mut told_peer = Peer::hashing(
+        4,
+        vec![proto::ModelHashing {
+            model: MODEL.to_owned(),
+            block_size: OLD_TOLD,
+            kind: proto::HashKind::Token.into(),
+            seed_rule: String::new(),
+        }],
+    );
+    told_peer.read_hello().await;
+    host.engine
+        .affinity()
+        .set_told_block_sizes(told_peer.link.hashing());
+    let req2 = PlaceRequest {
+        request_id: Some("2"),
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts2 = host
+        .frame(&mut peer, &req2)
+        .facts
+        .expect("asked request facts");
+    assert_eq!(facts2.block_size, LOCAL);
+    assert_eq!(facts2.block_hashes.len(), (2 * OLD_TOLD / LOCAL) as usize);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_standalone_host_ignores_worker_kv_block_size() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder,
+        model_card::ModelCard,
+        worker::{WorkerModels, WorkerSpec},
+    };
+
+    use crate::engine::{
+        in_process::membership::tests::Registry, DecisionEngine, HashSeeds, WorkerData,
+    };
+
+    const SPEC_BLOCK: u32 = 16;
+    const WORKER_BLOCK: usize = 256;
+
+    let registry = Arc::new(Registry::new());
+    let mut worker_spec = WorkerSpec::new("http://worker-0:8000");
+    worker_spec.models = WorkerModels::from(vec![ModelCard::new(MODEL)]);
+    worker_spec.kv_block_size = Some(WORKER_BLOCK);
+    registry
+        .register(Arc::new(
+            <BasicWorkerBuilder>::from_spec(worker_spec).build(),
+        ))
+        .expect("register worker");
+
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.block_size = Some(SPEC_BLOCK);
+    let (engine, task) = InProcess::start(
+        AppliedSpec::validate(&doc).expect("valid spec"),
+        WorkerData::of(registry as _, None, None),
+    );
+    drop(task);
+
+    let prompt: Vec<u32> = (1..=64).collect();
+    let hashes =
+        DecisionEngine::prompt_hashes(engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    let mut facts = RequestFacts::default();
+    hashes.write_to(&mut facts);
+    assert_eq!(engine.affinity().block_size(MODEL), None);
+    assert_eq!(facts.block_size, SPEC_BLOCK);
+}

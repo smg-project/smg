@@ -54,7 +54,7 @@ async fn the_link_keeps_the_count_of_gateways_that_a_frame_stated_last() {
     assert_eq!(next(&mut counts).await, 2);
 }
 
-/// This build's link holds no reader of the block sizes that a controller tells.
+/// A `HashingPush` updates both the frame envelope and the link's told block sizes.
 #[tokio::test]
 async fn a_frame_that_tells_block_sizes_is_read_by_its_term_and_its_count_alone() {
     let peer = Peer::patient(1);
@@ -68,6 +68,7 @@ async fn a_frame_that_tells_block_sizes_is_read_by_its_term_and_its_count_alone(
     peer.counting(WELCOME_TERM + 1, 3, Some(push));
     assert_eq!(next(&mut counts).await, 3);
     assert_eq!(peer.link.term_floor(), WELCOME_TERM + 1);
+    assert_eq!(peer.link.hashing_block_size("model-a"), Some(256));
     assert!(peer.link.ended().is_none(), "the session stands");
 }
 

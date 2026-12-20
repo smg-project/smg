@@ -22,6 +22,8 @@ use kv_index::{
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::identity::basic::Worker;
+#[cfg(feature = "follower")]
+use smg_worker::UNKNOWN_MODEL_ID;
 
 use self::list_rows::{ListRows, RowsByAddress, RowsById};
 use crate::{
@@ -279,11 +281,48 @@ pub trait CacheIndexes: Send + Sync {
     }
 }
 
+#[cfg(feature = "follower")]
+pub(crate) type ModelBlockSizes = FxHashMap<Box<str>, u32>;
+
+#[cfg(feature = "follower")]
+#[derive(Debug, Default)]
+pub(crate) struct ToldBlockSizes {
+    sizes: ArcSwapOption<ModelBlockSizes>,
+    present: AtomicBool,
+}
+
+#[cfg(feature = "follower")]
+impl ToldBlockSizes {
+    pub(crate) fn set(&self, sizes: Option<Arc<ModelBlockSizes>>) -> Option<Arc<ModelBlockSizes>> {
+        let present = sizes.is_some();
+        let previous = self.sizes.swap(sizes);
+        self.present.store(present, Ordering::Release);
+        previous
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, model: &str) -> Option<u32> {
+        if !self.present.load(Ordering::Acquire) {
+            return None;
+        }
+        let key = if model.is_empty() {
+            UNKNOWN_MODEL_ID
+        } else {
+            model
+        };
+        self.sizes.load().as_deref()?.get(key).copied()
+    }
+}
+
 /// What the engine keeps for the affinity stages across decisions: the host's
 /// indexes of cache events, and its own record of sent prefixes per model.
 #[derive(Default)]
 pub struct Affinity {
     indexes: OnceLock<Arc<dyn CacheIndexes>>,
+    #[cfg(feature = "follower")]
+    told: ArcSwapOption<ToldBlockSizes>,
+    #[cfg(feature = "follower")]
+    mode: AtomicU8,
     /// Each model's record, by the id a list's first worker lists the model under. A naming or a
     /// write never locks this map: it reaches the record through its table, or a kept write.
     records: Mutex<FxHashMap<Box<str>, Arc<PrefixRecord>>>,
@@ -307,16 +346,63 @@ impl fmt::Debug for Affinity {
 }
 
 impl Affinity {
+    #[cfg(feature = "follower")]
+    const HAS_TOLD: u8 = 1;
+    #[cfg(feature = "follower")]
+    const ASKS_CONTROLLER: u8 = 2;
+
     /// Set once, at the host's start; a later call is ignored.
     pub fn set_indexes(&self, indexes: Arc<dyn CacheIndexes>) {
         drop(self.indexes.set(indexes));
     }
 
-    /// The size of one cache block of `model` in tokens, as the host's
-    /// indexes know it, which its prompts are hashed by. `None` where they
-    /// know none, and the spec's size is used.
-    pub fn block_size(&self, model: &str) -> Option<u32> {
+    #[cfg(feature = "follower")]
+    pub(crate) fn set_told_block_sizes(&self, told: Arc<ToldBlockSizes>) {
+        self.told.store(Some(told));
+        self.mode.fetch_or(Self::HAS_TOLD, Ordering::Release);
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn set_asks_controller(&self) {
+        self.mode.fetch_or(Self::ASKS_CONTROLLER, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn local_block_size(&self, model: &str) -> Option<u32> {
         self.indexes.get()?.block_size(model)
+    }
+
+    /// The size of one cache block of `model` in tokens, as a controller told it or the host's
+    /// indexes know it. `None` where neither knows one, and the spec's size is used.
+    pub fn block_size(&self, model: &str) -> Option<u32> {
+        #[cfg(feature = "follower")]
+        if self.mode.load(Ordering::Acquire) & Self::HAS_TOLD != 0 {
+            if let Some(size) = self.told.load().as_deref().and_then(|t| t.get(model)) {
+                return Some(size);
+            }
+        }
+        self.local_block_size(model)
+    }
+
+    #[inline]
+    pub(super) fn block_size_under(&self, spec: &AppliedSpec, model: &str) -> Option<u32> {
+        #[cfg(not(feature = "follower"))]
+        let _ = spec;
+        #[cfg(feature = "follower")]
+        {
+            let mode = self.mode.load(Ordering::Acquire);
+            if mode != 0 {
+                if let Some(explicit) = spec.view_block_size() {
+                    return Some(explicit);
+                }
+                if mode & Self::HAS_TOLD != 0 {
+                    if let Some(size) = self.told.load().as_deref().and_then(|t| t.get(model)) {
+                        return Some(size);
+                    }
+                }
+            }
+        }
+        self.local_block_size(model)
     }
 
     /// How many leaves were notified ([`Self::forget`], [`Self::keep`]):
@@ -1015,7 +1101,7 @@ impl Table {
         // A table that took a lent map keeps no record. Under a hash index the record is keyed at
         // the view's boundaries and no tree is asked for.
         if let Some(alone) = record.filter(|_| table.placed.is_none()) {
-            let size = affinity.block_size(registered);
+            let size = affinity.block_size_under(spec, registered);
             let size = size.unwrap_or_else(|| spec.block_size()).max(1);
             let behind = named != registered;
             let boundaries: Option<Box<[u32]>> = hash.then(|| spec.boundaries().into());

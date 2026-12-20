@@ -18,6 +18,8 @@ use super::{
     },
     InProcess, LendsLists, Loaded, WorkerLists,
 };
+#[cfg(feature = "follower")]
+use crate::service::client::Link;
 use crate::{
     document::{spec::AppliedSpec, DerivedKey, DerivedKeys, KeySource, KeySources},
     engine::{
@@ -71,6 +73,8 @@ pub(super) struct Made<'r, 'a> {
     /// The decode a pair's request names where the decision counts it behind its picked prefill
     /// ([`Call::named_decode`]); stated as [`Constraints::target_worker`]. `None` otherwise.
     pub(super) named_decode: Option<u32>,
+    #[cfg(feature = "follower")]
+    pub(super) asking: Option<&'r Link>,
 }
 
 /// What a call's maker answered on a decision's targets where the decision
@@ -175,6 +179,8 @@ impl<'r, 'a> Made<'r, 'a> {
             side_trees: false,
             key_from: Cell::new(KeyRead::NONE),
             named_decode: None,
+            #[cfg(feature = "follower")]
+            asking: None,
         }
     }
 
@@ -403,7 +409,7 @@ impl<'r, 'a> Made<'r, 'a> {
                 WorkerLists::Encode(lists) => lists.pair.prefill.workers.first(),
             };
             let model = listed.map_or(request.model, |worker| worker.model_id());
-            let size = self.engine.affinity.block_size(model);
+            let size = self.block_size_for(spec, model);
             let prompt = request.prompt;
             // A list the lookup alone reads is hashed where it is read, and no
             // stage reads the list of a request its caller's ring places.
@@ -413,6 +419,18 @@ impl<'r, 'a> Made<'r, 'a> {
                 PromptHashes::under_document(spec, size, prompt.tokens, prompt.text, prompt.seeds)
             }
         })
+    }
+
+    #[inline(always)]
+    fn block_size_for(&self, spec: &AppliedSpec, model: &str) -> Option<u32> {
+        #[cfg(feature = "follower")]
+        if let Some(link) = self.asking {
+            return spec
+                .view_block_size()
+                .or_else(|| link.hashing_block_size(model))
+                .or_else(|| self.engine.affinity.local_block_size(model));
+        }
+        self.engine.affinity.block_size_under(spec, model)
     }
 
     /// Writes into `facts` ([`Self::matched`]) what the estimate of uncached tokens reads under
