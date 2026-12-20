@@ -558,10 +558,13 @@ mod tests {
             }],
             ..Default::default()
         };
-        feed.publish(&HashMap::from([
-            (workers[0].url().to_owned(), decode_load(3, 0.45)),
-            (workers[1].url().to_owned(), decode_load(4, 0.60)),
-        ]));
+        feed.publish_with_workers(
+            &workers,
+            &HashMap::from([
+                (workers[0].url().to_owned(), decode_load(3, 0.45)),
+                (workers[1].url().to_owned(), decode_load(4, 0.60)),
+            ]),
+        );
         assert_eq!(
             policy.select_worker(&workers, &SelectWorkerInfo::default()),
             Some(1),

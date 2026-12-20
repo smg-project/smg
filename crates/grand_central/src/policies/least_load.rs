@@ -165,10 +165,12 @@ impl LeastLoad {
             } else {
                 f64::from(r.queued) * mean
             };
-            let work = (queued + f64::from(r.running) * mean).max(f64::from(active));
+            let base_reported = queued + f64::from(r.running) * mean;
+            let work = base_reported.max(f64::from(active));
             let unaccounted_mean = f64::from(pool_mean).max(mean);
             let unaccounted_work = if unaccounted > 0 {
-                let excess_kv = (f64::from(active) - reported as f64 * unaccounted_mean).max(0.0);
+                let explained_kv = base_reported.max(reported as f64 * unaccounted_mean);
+                let excess_kv = (f64::from(active) - explained_kv).max(0.0);
                 (unaccounted as f64 * unaccounted_mean - excess_kv).max(unaccounted as f64 * mean)
             } else {
                 0.0

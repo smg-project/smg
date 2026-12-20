@@ -4,17 +4,19 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::collections::HashMap;
 use std::{
-    collections::BTreeMap,
+    cmp::Ordering,
+    hash::BuildHasher,
     num::NonZeroU32,
     ptr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
         Arc, Weak,
     },
     time::Instant,
 };
 
 use parking_lot::Mutex;
+use rustc_hash::FxBuildHasher;
 use tokio::sync::{watch, Notify};
 
 use super::{
@@ -31,6 +33,7 @@ use crate::{
     worker::{
         LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType,
     },
+    UNKNOWN_MODEL_ID,
 };
 
 /// The watch guard must not be held across a scan.
@@ -76,14 +79,69 @@ enum SampleState {
     AdmissionOnly,
 }
 
-#[cfg_attr(test, derive(Debug))]
-#[derive(Clone)]
-struct DecodeMeanSample {
-    model: Arc<str>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DecodeMeanKey {
+    sampled_at: Instant,
+    slot: NonZeroU32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecodeContribution {
     active_tokens: u32,
     reported_requests: u64,
     effective_requests: u64,
     clean: bool,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+enum DecodeMeanModels {
+    None,
+    One(Arc<str>),
+    Many(Vec<Arc<str>>),
+}
+
+impl DecodeMeanModels {
+    fn contains(&self, model: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(existing) => existing.as_ref() == model,
+            Self::Many(models) => models.iter().any(|existing| existing.as_ref() == model),
+        }
+    }
+
+    fn push(&mut self, model: Arc<str>) {
+        match self {
+            Self::None => *self = Self::One(model),
+            Self::One(_) => {
+                if let Self::One(first) = std::mem::replace(self, Self::None) {
+                    *self = Self::Many(vec![first, model]);
+                }
+            }
+            Self::Many(models) => models.push(model),
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(&str)) {
+        match self {
+            Self::None => {}
+            Self::One(model) => f(model),
+            Self::Many(models) => {
+                for model in models {
+                    f(model);
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+struct DecodeMeanSample {
+    key: DecodeMeanKey,
+    #[cfg(test)]
+    contrib: DecodeContribution,
+    models: DecodeMeanModels,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -125,22 +183,24 @@ impl Reading {
         if worker.worker_type() == &WorkerType::Decode {
             if let Some(tokens) = self.load.decode_active_kv_tokens(&worker.metadata().spec) {
                 self.decode_slot = counts.insert(tokens);
-                if self.decode_slot.is_some() {
-                    let reported = u64::try_from(
-                        self.load.total_running_reqs() + self.load.total_waiting_reqs(),
-                    )
-                    .unwrap_or(0);
+                if let Some(slot) = self.decode_slot.filter(|_| self.scored()) {
+                    let reported = u64::try_from(self.load.total_running_reqs().max(0))
+                        .unwrap_or(0)
+                        + u64::try_from(self.load.total_waiting_reqs().max(0)).unwrap_or(0);
                     let local = self.local_at_sample.unwrap_or_else(|| worker.load()) as u64;
                     let effective = reported.max(local);
                     if effective > 0 {
-                        let clean = reported > 0 && local <= reported;
-                        self.decode_mean = Some(counts.add_mean(
-                            worker.model_id(),
-                            tokens,
-                            reported,
-                            effective,
-                            clean,
-                        ));
+                        let contrib = DecodeContribution {
+                            active_tokens: tokens,
+                            reported_requests: reported,
+                            effective_requests: effective,
+                            clean: reported > 0 && local <= reported,
+                        };
+                        let key = DecodeMeanKey {
+                            sampled_at: self.sampled_at,
+                            slot,
+                        };
+                        self.decode_mean = Some(counts.add_mean(worker, key, contrib));
                     }
                 }
             } else {
@@ -228,7 +288,7 @@ impl LoadEntry {
 // A late rank can move the sample time back. Keep publication order across monitor changes.
 fn next_publication() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    NEXT.fetch_add(1, AtomicOrdering::Relaxed)
 }
 
 /// A worker's latest publication: its sample, or the publication number of an empty answer that
@@ -266,17 +326,45 @@ pub struct LoadSample<'a> {
     pub starting: bool,
 }
 
-/// Exact per-model active-KV totals maintained O(1) as decode reports publish or retire.
+/// Active-KV totals summed over scored decode reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DecodeModelTotals {
     clean_active_tokens: u128,
     clean_requests: u64,
     all_active_tokens: u128,
     all_requests: u64,
-    workers: u32,
 }
 
 impl DecodeModelTotals {
+    fn from_contrib(c: DecodeContribution) -> Self {
+        Self {
+            clean_active_tokens: if c.clean {
+                u128::from(c.active_tokens)
+            } else {
+                0
+            },
+            clean_requests: if c.clean { c.reported_requests } else { 0 },
+            all_active_tokens: u128::from(c.active_tokens),
+            all_requests: c.effective_requests,
+        }
+    }
+
+    fn add_contrib(&mut self, c: DecodeContribution) {
+        if c.clean {
+            self.clean_active_tokens += u128::from(c.active_tokens);
+            self.clean_requests += c.reported_requests;
+        }
+        self.all_active_tokens += u128::from(c.active_tokens);
+        self.all_requests += c.effective_requests;
+    }
+
+    fn add_assign(&mut self, other: Self) {
+        self.clean_active_tokens += other.clean_active_tokens;
+        self.clean_requests += other.clean_requests;
+        self.all_active_tokens += other.all_active_tokens;
+        self.all_requests += other.all_requests;
+    }
+
     /// Prefers clean workers (`local_at_sample <= reported`) so pre-enqueue transfers cannot skew
     /// the mean; falls back to `reported.max(local_at_sample)` across all reporting decode workers.
     fn mean_active_tokens(&self) -> u32 {
@@ -292,6 +380,282 @@ impl DecodeModelTotals {
     }
 }
 
+#[inline]
+fn mean_priority(key: DecodeMeanKey) -> u64 {
+    let mut hash = FxBuildHasher.hash_one((key.slot.get(), key.sampled_at));
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^ (hash >> 33)
+}
+
+#[derive(Clone)]
+struct DecodeMeanNode {
+    key: DecodeMeanKey,
+    priority: u64,
+    contrib: DecodeContribution,
+    subtree: DecodeModelTotals,
+    min_sampled_at: Instant,
+    max_sampled_at: Instant,
+    left: Option<Arc<Self>>,
+    right: Option<Arc<Self>>,
+}
+
+impl DecodeMeanNode {
+    fn leaf(key: DecodeMeanKey, priority: u64, contrib: DecodeContribution) -> Self {
+        Self {
+            key,
+            priority,
+            contrib,
+            subtree: DecodeModelTotals::from_contrib(contrib),
+            min_sampled_at: key.sampled_at,
+            max_sampled_at: key.sampled_at,
+            left: None,
+            right: None,
+        }
+    }
+
+    fn recompute(&mut self) {
+        let mut subtree = DecodeModelTotals::from_contrib(self.contrib);
+        let mut min_sampled_at = self.key.sampled_at;
+        let mut max_sampled_at = self.key.sampled_at;
+        if let Some(left) = &self.left {
+            subtree.add_assign(left.subtree);
+            min_sampled_at = left.min_sampled_at;
+        }
+        if let Some(right) = &self.right {
+            subtree.add_assign(right.subtree);
+            max_sampled_at = right.max_sampled_at;
+        }
+        self.subtree = subtree;
+        self.min_sampled_at = min_sampled_at;
+        self.max_sampled_at = max_sampled_at;
+    }
+}
+
+fn rotate_right(root: &mut Arc<DecodeMeanNode>) {
+    let Some(mut left_arc) = Arc::make_mut(root).left.take() else {
+        return;
+    };
+    let left_right = Arc::make_mut(&mut left_arc).right.take();
+    {
+        let old_root = Arc::make_mut(root);
+        old_root.left = left_right;
+        old_root.recompute();
+    }
+    let old_root_arc = std::mem::replace(root, left_arc);
+    let new_root = Arc::make_mut(root);
+    new_root.right = Some(old_root_arc);
+    new_root.recompute();
+}
+
+fn rotate_left(root: &mut Arc<DecodeMeanNode>) {
+    let Some(mut right_arc) = Arc::make_mut(root).right.take() else {
+        return;
+    };
+    let right_left = Arc::make_mut(&mut right_arc).left.take();
+    {
+        let old_root = Arc::make_mut(root);
+        old_root.right = right_left;
+        old_root.recompute();
+    }
+    let old_root_arc = std::mem::replace(root, right_arc);
+    let new_root = Arc::make_mut(root);
+    new_root.left = Some(old_root_arc);
+    new_root.recompute();
+}
+
+fn insert_mean_node(
+    slot: &mut Option<Arc<DecodeMeanNode>>,
+    key: DecodeMeanKey,
+    priority: u64,
+    contrib: DecodeContribution,
+) {
+    let Some(node_arc) = slot else {
+        *slot = Some(Arc::new(DecodeMeanNode::leaf(key, priority, contrib)));
+        return;
+    };
+    let node = Arc::make_mut(node_arc);
+    match key.cmp(&node.key) {
+        Ordering::Less => {
+            insert_mean_node(&mut node.left, key, priority, contrib);
+            if node
+                .left
+                .as_ref()
+                .is_some_and(|left| left.priority > node.priority)
+            {
+                rotate_right(node_arc);
+            } else {
+                node.recompute();
+            }
+        }
+        Ordering::Greater => {
+            insert_mean_node(&mut node.right, key, priority, contrib);
+            if node
+                .right
+                .as_ref()
+                .is_some_and(|right| right.priority > node.priority)
+            {
+                rotate_left(node_arc);
+            } else {
+                node.recompute();
+            }
+        }
+        Ordering::Equal => {
+            node.contrib = contrib;
+            node.recompute();
+        }
+    }
+}
+
+fn merge_mean_nodes(
+    left: Option<Arc<DecodeMeanNode>>,
+    right: Option<Arc<DecodeMeanNode>>,
+) -> Option<Arc<DecodeMeanNode>> {
+    match (left, right) {
+        (None, right) => right,
+        (left, None) => left,
+        (Some(mut left), Some(mut right)) => {
+            if left.priority >= right.priority {
+                let node = Arc::make_mut(&mut left);
+                let left_right = node.right.take();
+                node.right = merge_mean_nodes(left_right, Some(right));
+                node.recompute();
+                Some(left)
+            } else {
+                let node = Arc::make_mut(&mut right);
+                let right_left = node.left.take();
+                node.left = merge_mean_nodes(Some(left), right_left);
+                node.recompute();
+                Some(right)
+            }
+        }
+    }
+}
+
+fn remove_mean_node(slot: &mut Option<Arc<DecodeMeanNode>>, key: DecodeMeanKey) {
+    let Some(node_arc) = slot else {
+        return;
+    };
+    match key.cmp(&node_arc.key) {
+        Ordering::Less => {
+            if node_arc.left.is_none() {
+                return;
+            }
+            let node = Arc::make_mut(node_arc);
+            remove_mean_node(&mut node.left, key);
+            node.recompute();
+        }
+        Ordering::Greater => {
+            if node_arc.right.is_none() {
+                return;
+            }
+            let node = Arc::make_mut(node_arc);
+            remove_mean_node(&mut node.right, key);
+            node.recompute();
+        }
+        Ordering::Equal => {
+            if let Some(old) = slot.take() {
+                let (left, right) = match Arc::try_unwrap(old) {
+                    Ok(node) => (node.left, node.right),
+                    Err(shared) => (shared.left.clone(), shared.right.clone()),
+                };
+                *slot = merge_mean_nodes(left, right);
+            }
+        }
+    }
+}
+
+/// Persistent time-ordered treap of decode KV contributions: O(1) when all reports are fresh,
+/// O(log N) with zero allocations under a report-age cutoff.
+#[derive(Clone, Default)]
+struct DecodeModelBucket {
+    root: Option<Arc<DecodeMeanNode>>,
+}
+
+impl DecodeModelBucket {
+    fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    fn insert(&mut self, key: DecodeMeanKey, contrib: DecodeContribution) {
+        insert_mean_node(&mut self.root, key, mean_priority(key), contrib);
+    }
+
+    fn remove(&mut self, key: DecodeMeanKey) {
+        remove_mean_node(&mut self.root, key);
+    }
+
+    fn totals_since(&self, min_sampled_at: Option<Instant>) -> DecodeModelTotals {
+        let Some(root) = &self.root else {
+            return DecodeModelTotals::default();
+        };
+        let Some(cutoff) = min_sampled_at else {
+            return root.subtree;
+        };
+        if root.min_sampled_at >= cutoff {
+            return root.subtree;
+        }
+        if root.max_sampled_at < cutoff {
+            return DecodeModelTotals::default();
+        }
+        let mut acc = DecodeModelTotals::default();
+        let mut current = Some(root.as_ref());
+        while let Some(node) = current {
+            if node.max_sampled_at < cutoff {
+                break;
+            }
+            if node.min_sampled_at >= cutoff {
+                acc.add_assign(node.subtree);
+                break;
+            }
+            if node.key.sampled_at >= cutoff {
+                acc.add_contrib(node.contrib);
+                if let Some(right) = &node.right {
+                    acc.add_assign(right.subtree);
+                }
+                current = node.left.as_deref();
+            } else {
+                current = node.right.as_deref();
+            }
+        }
+        acc
+    }
+}
+
+fn insert_model_bucket(
+    by_model: &mut PersistentMap<DecodeModelBucket>,
+    model: &str,
+    key: DecodeMeanKey,
+    contrib: DecodeContribution,
+) -> Arc<str> {
+    if let Some(bucket) = by_model.get_mut(model) {
+        bucket.insert(key, contrib);
+        return by_model.key(model).unwrap_or_else(|| Arc::from(model));
+    }
+    let mut bucket = DecodeModelBucket::default();
+    bucket.insert(key, contrib);
+    by_model.upsert(model, bucket, |_| {});
+    by_model.key(model).unwrap_or_else(|| Arc::from(model))
+}
+
+fn remove_model_bucket(
+    by_model: &mut PersistentMap<DecodeModelBucket>,
+    model: &str,
+    key: DecodeMeanKey,
+) {
+    let empty = if let Some(bucket) = by_model.get_mut(model) {
+        bucket.remove(key);
+        bucket.is_empty()
+    } else {
+        false
+    };
+    if empty {
+        by_model.remove(model);
+    }
+}
+
 /// Vacant positions link to the next vacant position (zero ends the list).
 #[derive(Clone, Default)]
 struct DecodeCounts {
@@ -299,7 +663,8 @@ struct DecodeCounts {
     used: u32,
     free: Option<NonZeroU32>,
     unmeasured: usize,
-    by_model: Arc<BTreeMap<Arc<str>, DecodeModelTotals>>,
+    fleet: DecodeModelBucket,
+    by_model: PersistentMap<DecodeModelBucket>,
 }
 
 impl DecodeCounts {
@@ -324,64 +689,43 @@ impl DecodeCounts {
         Some(slot)
     }
 
-    /// Records one measured decode worker's active-KV contribution in its model bucket.
     fn add_mean(
         &mut self,
-        model: &str,
-        active_tokens: u32,
-        reported_requests: u64,
-        effective_requests: u64,
-        clean: bool,
+        worker: &dyn Worker,
+        key: DecodeMeanKey,
+        contrib: DecodeContribution,
     ) -> DecodeMeanSample {
-        let by_model = Arc::make_mut(&mut self.by_model);
-        let key = if let Some((existing, _)) = by_model.get_key_value(model) {
-            Arc::clone(existing)
-        } else {
-            Arc::from(model)
+        self.fleet.insert(key, contrib);
+        let mut models = DecodeMeanModels::None;
+        let mut saw_card = false;
+        let mut record = |model_id: &str| {
+            if model_id.is_empty() || model_id == UNKNOWN_MODEL_ID || models.contains(model_id) {
+                return;
+            }
+            let key_arc = insert_model_bucket(&mut self.by_model, model_id, key, contrib);
+            models.push(key_arc);
         };
-        let totals = by_model.entry(Arc::clone(&key)).or_default();
-        if clean {
-            totals.clean_active_tokens += u128::from(active_tokens);
-            totals.clean_requests += reported_requests;
+        worker.any_model(&mut |card| {
+            saw_card = true;
+            record(&card.id);
+            false
+        });
+        if !saw_card {
+            record(worker.model_id());
         }
-        totals.all_active_tokens += u128::from(active_tokens);
-        totals.all_requests += effective_requests;
-        totals.workers += 1;
         DecodeMeanSample {
-            model: key,
-            active_tokens,
-            reported_requests,
-            effective_requests,
-            clean,
+            key,
+            #[cfg(test)]
+            contrib,
+            models,
         }
     }
 
-    /// Removes one contribution from its model bucket and prunes empty buckets.
     fn subtract_mean(&mut self, sample: &DecodeMeanSample) {
-        let by_model = Arc::make_mut(&mut self.by_model);
-        let prune = if let Some(totals) = by_model.get_mut(&sample.model) {
-            if sample.clean {
-                totals.clean_active_tokens = totals
-                    .clean_active_tokens
-                    .saturating_sub(u128::from(sample.active_tokens));
-                totals.clean_requests = totals
-                    .clean_requests
-                    .saturating_sub(sample.reported_requests);
-            }
-            totals.all_active_tokens = totals
-                .all_active_tokens
-                .saturating_sub(u128::from(sample.active_tokens));
-            totals.all_requests = totals
-                .all_requests
-                .saturating_sub(sample.effective_requests);
-            totals.workers = totals.workers.saturating_sub(1);
-            totals.workers == 0
-        } else {
-            false
-        };
-        if prune {
-            by_model.remove(&sample.model);
-        }
+        self.fleet.remove(sample.key);
+        sample.models.for_each(|model| {
+            remove_model_bucket(&mut self.by_model, model, sample.key);
+        });
     }
 
     /// Retires a sample's mean contribution when it leaves scored state before eviction.
@@ -389,6 +733,27 @@ impl DecodeCounts {
         if let Some(mean) = sample.decode_mean.take() {
             self.subtract_mean(&mean);
         }
+    }
+
+    #[cfg(test)]
+    fn rekey_mean(&mut self, sample: &mut Reading) {
+        let Some(mean) = sample.decode_mean.as_mut() else {
+            return;
+        };
+        let old_key = mean.key;
+        let new_key = DecodeMeanKey {
+            sampled_at: sample.sampled_at,
+            slot: old_key.slot,
+        };
+        self.fleet.remove(old_key);
+        self.fleet.insert(new_key, mean.contrib);
+        mean.models.for_each(|model| {
+            if let Some(bucket) = self.by_model.get_mut(model) {
+                bucket.remove(old_key);
+                bucket.insert(new_key, mean.contrib);
+            }
+        });
+        mean.key = new_key;
     }
 
     /// Every replacement and eviction retires the old sample's position.
@@ -412,7 +777,7 @@ const MAX_CHANGED_KEYS: usize = 1024;
 
 fn next_stream_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    NEXT.fetch_add(1, AtomicOrdering::Relaxed)
 }
 
 /// Position of a [`LoadSnapshot`] in its publisher's stream, passed to
@@ -598,14 +963,18 @@ impl LoadSnapshot {
         self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
     }
 
-    /// Pool-wide mean active KV tokens per decode request for `model` (falling back to
-    /// `fallback_model` when `model` is an alias or wildcard), or `0` when none is active.
-    pub fn decode_active_kv_mean(&self, model: &str, fallback_model: Option<&str>) -> u32 {
-        self.counts
-            .by_model
-            .get(model)
-            .or_else(|| fallback_model.and_then(|m| self.counts.by_model.get(m)))
-            .map_or(0, DecodeModelTotals::mean_active_tokens)
+    /// Pool-wide mean active KV tokens per decode request for `model` (or across the whole decode
+    /// fleet for wildcard placement), considering only reports sampled at or after `min_sampled_at`.
+    pub fn decode_active_kv_mean(&self, model: &str, min_sampled_at: Option<Instant>) -> u32 {
+        let bucket = if model.is_empty() || model == UNKNOWN_MODEL_ID {
+            &self.counts.fleet
+        } else {
+            let Some(bucket) = self.counts.by_model.get(model) else {
+                return 0;
+            };
+            bucket
+        };
+        bucket.totals_since(min_sampled_at).mean_active_tokens()
     }
 
     /// `worker`'s live or retained report for scoring, with its sample instant and its one-based
@@ -889,15 +1258,20 @@ impl TestFeed {
             .collect();
         let published_at = Instant::now();
         let publication = next_publication();
+        let mut counts = DecodeCounts::default();
         let entries = loads
             .iter()
             .map(|(url, load)| {
                 let sampled_at = load.sampled_at.unwrap_or(published_at);
                 let mut sample =
                     Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
-                sample.local_at_sample = by_url
-                    .get(url.as_str())
-                    .and_then(|w| reconcile_local_at_sample(w, load, sampled_at));
+                if let Some(worker) = by_url.get(url.as_str()) {
+                    sample.local_at_sample = reconcile_local_at_sample(worker, load, sampled_at);
+                    sample.measure_decode(worker.as_ref(), &mut counts);
+                } else {
+                    sample.unmeasured_decode = true;
+                    counts.unmeasured += 1;
+                }
                 let entry = LoadEntry {
                     source: LoadSnapshot::no_source(),
                     publication,
@@ -908,6 +1282,7 @@ impl TestFeed {
             .collect();
         self.0.send_replace(Arc::new(LoadSnapshot {
             entries,
+            counts,
             ..LoadSnapshot::default()
         }));
     }
@@ -1212,6 +1587,9 @@ impl<G: Generation> LoadState<G> {
                     let was_scored = entry.is_scored();
                     if entry.sample.as_mut().is_some_and(|s| s.retain(None)) {
                         if was_scored && !entry.is_scored() {
+                            if let Some(sample) = entry.sample.as_mut() {
+                                snapshot.counts.retire_mean(sample);
+                            }
                             touched.push(Arc::clone(key));
                         }
                         changed.record(Arc::clone(key));
@@ -1261,13 +1639,14 @@ impl<G: Generation> LoadState<G> {
                 return;
             };
             sample.sampled_at -= by;
+            snapshot.counts.rekey_mean(sample);
             changed.record(key);
         });
     }
 
     #[cfg(test)]
     pub(crate) fn publish_count(&self) -> u64 {
-        self.publishes.load(Ordering::Relaxed)
+        self.publishes.load(AtomicOrdering::Relaxed)
     }
 
     /// Publishers serialize on the watch channel's internal lock; a snapshot no reader holds is
@@ -1295,7 +1674,7 @@ impl<G: Generation> LoadState<G> {
                 }
             };
             if changed {
-                self.publishes.fetch_add(1, Ordering::Relaxed);
+                self.publishes.fetch_add(1, AtomicOrdering::Relaxed);
             }
             changed
         });
@@ -2018,18 +2397,29 @@ mod tests {
 
     #[test]
     fn decode_active_kv_mean_prefers_clean_workers_isolates_models_and_prunes_on_eviction() {
+        use std::time::Duration;
+
+        use crate::{model_card::ModelCard, test_support::BasicWorkerBuilder};
+
         let (registry, state) = setup();
-        let make_decode = |url: &str, model: &str| -> Arc<dyn Worker> {
-            let w =
-                crate::test_support::worker_with_model_aliases(url, model, &[], WorkerType::Decode);
+        let make_decode = |url: &str, models: &[&str]| -> Arc<dyn Worker> {
+            let cards: Vec<ModelCard> = models.iter().map(|m| ModelCard::new(*m)).collect();
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .models(cards)
+                    .worker_type(WorkerType::Decode)
+                    .health_config(no_health_check())
+                    .build(),
+            );
             w.set_status(WorkerStatus::Ready);
             registry.register(Arc::clone(&w)).expect("registered");
             w
         };
-        let report = |running: i32, active: f64| {
+        let report_at = |running: i32, active: f64, at: Instant| {
             Arc::new(WorkerLoadResponse {
                 dp_rank_count: 1,
                 dp_rank_count_unverified: false,
+                sampled_at: Some(at),
                 loads: vec![SchedulerLoadSnapshot {
                     num_running_reqs: running,
                     max_total_num_tokens: 1_000_000,
@@ -2041,9 +2431,10 @@ mod tests {
             })
         };
 
-        let d0 = make_decode("grpc://d0:50051", "long-model");
-        let d1 = make_decode("grpc://d1:50051", "long-model");
-        let short_w = make_decode("grpc://s0:50051", "short-model");
+        let now = Instant::now();
+        let d0 = make_decode("grpc://d0:50051", &["long-model"]);
+        let d1 = make_decode("grpc://d1:50051", &["long-model"]);
+        let short_w = make_decode("grpc://s0:50051", &["short-model"]);
         // d0 holds 1 running + 3 allocated transfers (4 in flight, 600k active); d1 is clean.
         for _ in 0..4 {
             d0.increment_load();
@@ -2051,9 +2442,18 @@ mod tests {
         }
         short_w.increment_load();
         state.publish(vec![
-            (Arc::clone(&d0), LoadOutcome::report(report(1, 0.60))),
-            (Arc::clone(&d1), LoadOutcome::report(report(4, 0.60))),
-            (Arc::clone(&short_w), LoadOutcome::report(report(1, 0.002))),
+            (
+                Arc::clone(&d0),
+                LoadOutcome::report(report_at(1, 0.60, now)),
+            ),
+            (
+                Arc::clone(&d1),
+                LoadOutcome::report(report_at(4, 0.60, now)),
+            ),
+            (
+                Arc::clone(&short_w),
+                LoadOutcome::report(report_at(1, 0.002, now)),
+            ),
         ]);
         let snap = state.snapshot();
         assert_eq!(
@@ -2067,16 +2467,16 @@ mod tests {
             "other model pool stays isolated from long-model"
         );
         assert_eq!(
-            snap.decode_active_kv_mean("alias", Some("long-model")),
-            150_000,
-            "fallback_model resolves alias requests to the pool's primary model"
+            snap.decode_active_kv_mean(UNKNOWN_MODEL_ID, None),
+            120_400,
+            "fleet-wide wildcard mean sums clean decoders once across all models (602k / 5)"
         );
 
         // When no worker is clean, fallback divides by reported.max(local_at_sample) = 4 + 3 = 7.
         d1.decrement_load();
         state.publish(vec![(
             Arc::clone(&d1),
-            LoadOutcome::report(report(2, 0.45)),
+            LoadOutcome::report(report_at(2, 0.45, now)),
         )]);
         assert_eq!(
             state.snapshot().decode_active_kv_mean("long-model", None),
@@ -2088,10 +2488,174 @@ mod tests {
         state.publish(vec![(Arc::clone(&d0), Empty), (Arc::clone(&d1), Empty)]);
         let after_evict = state.snapshot();
         assert_eq!(after_evict.decode_active_kv_mean("long-model", None), 0);
-        assert!(!after_evict.counts.by_model.contains_key("long-model"));
+        assert!(after_evict.counts.by_model.get("long-model").is_none());
         assert_eq!(
             after_evict.decode_active_kv_mean("short-model", None),
             2_000
+        );
+
+        // Multi-model decoder (A + B) contributes to both A and B alongside a drained B-only peer.
+        let ab = make_decode("grpc://ab:50051", &["model-a", "model-b", "model-a"]);
+        let b_only = make_decode("grpc://b0:50051", &["model-b"]);
+        for _ in 0..4 {
+            ab.increment_load();
+        }
+        state.publish(vec![
+            (
+                Arc::clone(&ab),
+                LoadOutcome::report(report_at(4, 0.60, now)),
+            ),
+            (
+                Arc::clone(&b_only),
+                LoadOutcome::report(report_at(0, 0.0, now)),
+            ),
+        ]);
+        let multi = state.snapshot();
+        assert_eq!(multi.decode_active_kv_mean("model-a", None), 150_000);
+        assert_eq!(multi.decode_active_kv_mean("model-b", None), 150_000);
+
+        // Cutoff excludes expired samples (100k/100) while keeping fresh samples (600k/4).
+        let stale = make_decode("grpc://stale:50051", &["model-b"]);
+        for _ in 0..100 {
+            stale.increment_load();
+        }
+        state.publish(vec![(
+            Arc::clone(&stale),
+            LoadOutcome::report(report_at(100, 0.10, now)),
+        )]);
+        state.backdate_sample_for_test(stale.url(), Duration::from_secs(10));
+        let aged = state.snapshot();
+        assert_eq!(
+            aged.decode_active_kv_mean("model-b", Some(now - Duration::from_secs(5))),
+            150_000,
+            "expired peer is excluded under report-age cutoff"
+        );
+        assert_eq!(
+            aged.decode_active_kv_mean("model-b", Some(now + Duration::from_secs(1))),
+            0,
+            "cutoff newer than every report returns 0"
+        );
+
+        // Pre-retired reports and recover() demotions to AdmissionOnly leave no mean behind.
+        state.recover(vec![]);
+        let recovered = state.snapshot();
+        assert_eq!(recovered.decode_active_kv_mean("model-a", None), 0);
+        assert_eq!(recovered.decode_active_kv_mean("model-b", None), 0);
+        assert_eq!(recovered.decode_active_kv_mean(UNKNOWN_MODEL_ID, None), 0);
+        assert!(recovered.counts.by_model.is_empty());
+
+        state.publish(vec![(
+            Arc::clone(&stale),
+            LoadOutcome::report(report_at(0, 0.10, now)).retired(),
+        )]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("model-b", None),
+            0,
+            "pre-retired AdmissionOnly report does not enter decode mean"
+        );
+        assert_eq!(
+            state
+                .snapshot()
+                .decode_active_kv_mean(UNKNOWN_MODEL_ID, None),
+            0,
+            "pre-retired AdmissionOnly report does not enter fleet mean"
+        );
+
+        // Failed poll on an old busy sample demotes it to AdmissionOnly and retires its mean.
+        state.publish(vec![(
+            Arc::clone(&ab),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        let held_before_fail = state.snapshot();
+        assert_eq!(
+            held_before_fail.decode_active_kv_mean("model-a", None),
+            150_000
+        );
+        state.backdate_sample_for_test(ab.url(), Duration::from_secs(60));
+        state.publish(vec![(Arc::clone(&ab), Failed)]);
+        assert_eq!(state.snapshot().decode_active_kv_mean("model-a", None), 0);
+        assert_eq!(state.snapshot().decode_active_kv_mean("model-b", None), 0);
+        assert_eq!(
+            held_before_fail.decode_active_kv_mean("model-a", None),
+            150_000,
+            "held older snapshot stays isolated across subsequent publishes and retirements"
+        );
+
+        // Runtime set_models override on a wildcard worker indexes under the discovered model.
+        let discovered: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://disc:50051")
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        discovered.set_models(vec![ModelCard::new("discovered-model")]);
+        discovered.set_status(WorkerStatus::Ready);
+        registry
+            .register(Arc::clone(&discovered))
+            .expect("registered");
+        for _ in 0..4 {
+            discovered.increment_load();
+        }
+        state.publish(vec![(
+            Arc::clone(&discovered),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        assert_eq!(
+            state
+                .snapshot()
+                .decode_active_kv_mean("discovered-model", None),
+            150_000,
+            "set_models override is indexed in the decode mean bucket"
+        );
+
+        // Multi-node treap totals_since matches brute force across duplicate and distinct times.
+        let mut bucket = DecodeModelBucket::default();
+        let mut entries = Vec::new();
+        for i in 1u32..=64 {
+            let at = now - Duration::from_millis(u64::from((i * 17) % 13) * 100);
+            let contrib = DecodeContribution {
+                active_tokens: i * 1_000,
+                reported_requests: u64::from((i % 5) + 1),
+                effective_requests: u64::from((i % 5) + 2),
+                clean: i % 3 != 0,
+            };
+            let key = DecodeMeanKey {
+                sampled_at: at,
+                slot: NonZeroU32::new(i).unwrap(),
+            };
+            bucket.insert(key, contrib);
+            entries.push((at, contrib));
+        }
+        let cloned = bucket.clone();
+        for ms in [0u64, 100, 500, 1_200, 1_300] {
+            let cutoff = now - Duration::from_millis(ms);
+            for delta in [Duration::ZERO, Duration::from_nanos(1)] {
+                let probe = cutoff + delta;
+                let mut expected = DecodeModelTotals::default();
+                for &(at, contrib) in &entries {
+                    if at >= probe {
+                        expected.add_contrib(contrib);
+                    }
+                }
+                assert_eq!(bucket.totals_since(Some(probe)), expected);
+            }
+        }
+        for i in (1u32..=64).step_by(2) {
+            bucket.remove(DecodeMeanKey {
+                sampled_at: entries[(i - 1) as usize].0,
+                slot: NonZeroU32::new(i).unwrap(),
+            });
+        }
+        assert_eq!(
+            cloned.totals_since(None).mean_active_tokens(),
+            {
+                let mut expected = DecodeModelTotals::default();
+                for &(_, contrib) in &entries {
+                    expected.add_contrib(contrib);
+                }
+                expected.mean_active_tokens()
+            },
+            "cloned treap stays untouched after removals in the newer copy"
         );
     }
 

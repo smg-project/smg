@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
     load::state::{LoadReceiver, LoadSnapshot},
+    UNKNOWN_MODEL_ID,
 };
 use tracing::debug;
 
@@ -426,6 +427,7 @@ impl LeastLoadPolicy {
         } = *inputs;
         match candidate.report {
             Some(report) => {
+                let base_reported = report.queued_tokens + report.running_estimated_tokens;
                 let reported_work = report.queued_tokens + report.running_tokens(use_kv);
                 let unaccounted = Self::unaccounted_requests(
                     worker,
@@ -437,9 +439,9 @@ impl LeastLoadPolicy {
                     0.0
                 } else if use_kv && worker.worker_type() == &WorkerType::Decode {
                     let active = f64::from(report.decode_kv_tokens.unwrap_or_default());
-                    let excess_kv = (active
-                        - report.reported_requests as f64 * decode_unaccounted_tokens)
-                        .max(0.0);
+                    let explained_kv = base_reported
+                        .max(report.reported_requests as f64 * decode_unaccounted_tokens);
+                    let excess_kv = (active - explained_kv).max(0.0);
                     (unaccounted as f64 * decode_unaccounted_tokens - excess_kv)
                         .max(unaccounted as f64 * mean)
                 } else {
@@ -514,8 +516,6 @@ impl LeastLoadPolicy {
         self.score_inputs_with_snapshot(workers, candidates, snapshot.as_deref())
     }
 
-    /// Reads the worker-owned decode active-KV mean in O(1) when the snapshot carries measured
-    /// decode counts, falling back to the same clean-first average for synthetic test snapshots.
     fn score_inputs_with_snapshot(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -525,10 +525,7 @@ impl LeastLoadPolicy {
         let (mut tp_sum, mut tp_count) = (0.0, 0u32);
         let mut reporting = 0;
         let mut use_kv = true;
-        let mut decode_model = None;
-        let (mut clean_kv, mut clean_reqs) = (0u128, 0u64);
-        let (mut all_kv, mut all_reqs) = (0u128, 0u64);
-        let has_snapshot_counts = snapshot.is_some_and(|s| !s.decode_pages().is_empty());
+        let mut decode_model: Option<&str> = None;
         for candidate in candidates {
             let Some(report) = candidate.report else {
                 continue;
@@ -536,25 +533,13 @@ impl LeastLoadPolicy {
             reporting += 1;
             use_kv &= report.decode_kv_tokens.is_some();
             let worker = &workers[candidate.idx];
-            if worker.worker_type() == &WorkerType::Decode {
-                if let Some(tokens) = report.decode_kv_tokens {
-                    if decode_model.is_none() {
-                        decode_model = Some(worker.model_id());
-                    }
-                    if !has_snapshot_counts {
-                        let reported = report.reported_requests;
-                        let local = worker.load() as u64;
-                        let effective = reported.max(local);
-                        if effective > 0 {
-                            if reported > 0 && local <= reported {
-                                clean_kv += u128::from(tokens);
-                                clean_reqs = clean_reqs.saturating_add(reported);
-                            }
-                            all_kv += u128::from(tokens);
-                            all_reqs = all_reqs.saturating_add(effective);
-                        }
-                    }
-                }
+            if worker.worker_type() == &WorkerType::Decode && report.decode_kv_tokens.is_some() {
+                let model = worker.model_id();
+                decode_model = match decode_model {
+                    None => Some(model),
+                    Some(prev) if prev == model => Some(prev),
+                    Some(_) => Some(UNKNOWN_MODEL_ID),
+                };
             }
             if let Some(rate) = report.live_rate {
                 tp_sum += rate;
@@ -562,24 +547,12 @@ impl LeastLoadPolicy {
             }
         }
         let mean_prefill = f64::from(self.mean_prefill_tokens);
-        let pool_mean = if !use_kv {
-            0
-        } else if has_snapshot_counts {
+        let pool_mean = if use_kv {
             decode_model.map_or(0, |model| {
                 snapshot.map_or(0, |s| s.decode_active_kv_mean(model, None))
             })
         } else {
-            let (tokens, reqs) = if clean_reqs > 0 {
-                (clean_kv, clean_reqs)
-            } else {
-                (all_kv, all_reqs)
-            };
-            if reqs > 0 {
-                let reqs = u128::from(reqs);
-                u32::try_from((tokens + reqs / 2) / reqs).unwrap_or(u32::MAX)
-            } else {
-                0
-            }
+            0
         };
         let decode_unaccounted_tokens = f64::from(pool_mean).max(mean_prefill);
         let nominal_throughput = if tp_count > 0 && tp_sum.is_finite() {
@@ -1815,16 +1788,19 @@ mod tests {
         for _ in 0..4 {
             workers[1].increment_load();
         }
-        feed.publish(&HashMap::from([
-            (
-                workers[0].url().to_owned(),
-                decode_load(3, 0.45, 1_000_000, true),
-            ),
-            (
-                workers[1].url().to_owned(),
-                decode_load(4, 0.60, 1_000_000, true),
-            ),
-        ]));
+        feed.publish_with_workers(
+            &workers,
+            &HashMap::from([
+                (
+                    workers[0].url().to_owned(),
+                    decode_load(3, 0.45, 1_000_000, true),
+                ),
+                (
+                    workers[1].url().to_owned(),
+                    decode_load(4, 0.60, 1_000_000, true),
+                ),
+            ]),
+        );
         let rows = policy.resolve_for_test(&workers, &[0, 1]);
         let inputs = policy.score_inputs(&workers, &rows);
         assert!(inputs.use_kv, "verified decode reports enable active kv");
@@ -1840,7 +1816,7 @@ mod tests {
             "600k peer beats 450k reported plus 300k unaccounted"
         );
 
-        // Pre-enqueue transfer already in active KV: d0 has 2 running + 1 allocated transfer (450k, 3 in flight).
+        // Pre-enqueue transfer already in active KV: t0 has 2 running + 1 allocated transfer (450k, 3 in flight).
         let transfer = ["http://t0:1", "http://t1:2"].map(|url| worker_of(url, WorkerType::Decode));
         for _ in 0..3 {
             transfer[0].increment_load();
@@ -1848,16 +1824,19 @@ mod tests {
         for _ in 0..4 {
             transfer[1].increment_load();
         }
-        feed.publish(&HashMap::from([
-            (
-                transfer[0].url().to_owned(),
-                decode_load(2, 0.45, 1_000_000, true),
-            ),
-            (
-                transfer[1].url().to_owned(),
-                decode_load(4, 0.60, 1_000_000, true),
-            ),
-        ]));
+        feed.publish_with_workers(
+            &transfer,
+            &HashMap::from([
+                (
+                    transfer[0].url().to_owned(),
+                    decode_load(2, 0.45, 1_000_000, true),
+                ),
+                (
+                    transfer[1].url().to_owned(),
+                    decode_load(4, 0.60, 1_000_000, true),
+                ),
+            ]),
+        );
         let rows = policy.resolve_for_test(&transfer, &[0, 1]);
         let inputs = policy.score_inputs(&transfer, &rows);
         assert_eq!(
@@ -1874,6 +1853,47 @@ mod tests {
             Some(0),
             "worker holding 450k active beats peer holding 600k"
         );
+
+        // Known waiting queue tokens must not be discounted as pre-enqueue transfer excess.
+        let waiting = ["http://w0:1", "http://w1:2"].map(|url| worker_of(url, WorkerType::Decode));
+        for _ in 0..2 {
+            waiting[0].increment_load();
+        }
+        waiting[1].increment_load();
+        let make_waiter = |active: f64| WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: false,
+            loads: vec![SchedulerLoadSnapshot {
+                num_running_reqs: 0,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 35_000,
+                max_total_num_tokens: 1_000_000,
+                token_usage: 0.9,
+                active_token_usage: Some(active),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let score_at = |active: f64| {
+            feed.publish_with_workers(
+                &waiting,
+                &HashMap::from([
+                    (waiting[0].url().to_owned(), make_waiter(active)),
+                    (
+                        waiting[1].url().to_owned(),
+                        decode_load(1, 0.01, 1_000_000, true),
+                    ),
+                ]),
+            );
+            let rows = policy.resolve_for_test(&waiting, &[0, 1]);
+            let inputs = policy.score_inputs(&waiting, &rows);
+            assert_eq!(inputs.decode_unaccounted_tokens, 10_000.0);
+            policy.score(&waiting[0], &rows[0], &inputs)
+        };
+        assert_eq!(score_at(0.0), 45_000.0 / 2000.0);
+        assert_eq!(score_at(0.035), 45_000.0 / 2000.0);
+        assert_eq!(score_at(0.040), 45_000.0 / 2000.0);
+        assert_eq!(score_at(0.060), 61_024.0 / 2000.0);
     }
 
     #[test]
@@ -1888,16 +1908,19 @@ mod tests {
         for _ in 0..4 {
             drained[1].increment_load();
         }
-        feed.publish(&HashMap::from([
-            (
-                drained[0].url().to_owned(),
-                decode_load(0, 0.0, 1_000_000, true),
-            ),
-            (
-                drained[1].url().to_owned(),
-                decode_load(4, 0.60, 1_000_000, true),
-            ),
-        ]));
+        feed.publish_with_workers(
+            &drained,
+            &HashMap::from([
+                (
+                    drained[0].url().to_owned(),
+                    decode_load(0, 0.0, 1_000_000, true),
+                ),
+                (
+                    drained[1].url().to_owned(),
+                    decode_load(4, 0.60, 1_000_000, true),
+                ),
+            ]),
+        );
         assert_eq!(
             policy.select_worker(&drained, &SelectWorkerInfo::default()),
             Some(1),
@@ -1909,16 +1932,19 @@ mod tests {
             cold[0].increment_load();
         }
         cold[1].increment_load();
-        feed.publish(&HashMap::from([
-            (
-                cold[0].url().to_owned(),
-                decode_load(0, 0.0, 1_000_000, true),
-            ),
-            (
-                cold[1].url().to_owned(),
-                decode_load(0, 0.0, 1_000_000, true),
-            ),
-        ]));
+        feed.publish_with_workers(
+            &cold,
+            &HashMap::from([
+                (
+                    cold[0].url().to_owned(),
+                    decode_load(0, 0.0, 1_000_000, true),
+                ),
+                (
+                    cold[1].url().to_owned(),
+                    decode_load(0, 0.0, 1_000_000, true),
+                ),
+            ]),
+        );
         let rows = policy.resolve_for_test(&cold, &[0, 1]);
         let inputs = policy.score_inputs(&cold, &rows);
         assert_eq!(inputs.decode_unaccounted_tokens, 1024.0);
@@ -1931,16 +1957,19 @@ mod tests {
         for _ in 0..5 {
             short[1].increment_load();
         }
-        feed.publish(&HashMap::from([
-            (
-                short[0].url().to_owned(),
-                decode_load(4, 0.08, 10_000, true),
-            ),
-            (
-                short[1].url().to_owned(),
-                decode_load(5, 0.10, 10_000, true),
-            ),
-        ]));
+        feed.publish_with_workers(
+            &short,
+            &HashMap::from([
+                (
+                    short[0].url().to_owned(),
+                    decode_load(4, 0.08, 10_000, true),
+                ),
+                (
+                    short[1].url().to_owned(),
+                    decode_load(5, 0.10, 10_000, true),
+                ),
+            ]),
+        );
         let rows = policy.resolve_for_test(&short, &[0, 1]);
         let inputs = policy.score_inputs(&short, &rows);
         assert_eq!(inputs.decode_unaccounted_tokens, 1024.0);
@@ -1953,16 +1982,19 @@ mod tests {
         for _ in 0..4 {
             fallback[1].increment_load();
         }
-        feed.publish(&HashMap::from([
-            (
-                fallback[0].url().to_owned(),
-                decode_load(3, 0.45, 1_000_000, true),
-            ),
-            (
-                fallback[1].url().to_owned(),
-                decode_load(4, 0.60, 1_000_000, false),
-            ),
-        ]));
+        feed.publish_with_workers(
+            &fallback,
+            &HashMap::from([
+                (
+                    fallback[0].url().to_owned(),
+                    decode_load(3, 0.45, 1_000_000, true),
+                ),
+                (
+                    fallback[1].url().to_owned(),
+                    decode_load(4, 0.60, 1_000_000, false),
+                ),
+            ]),
+        );
         let rows = policy.resolve_for_test(&fallback, &[0, 1]);
         let inputs = policy.score_inputs(&fallback, &rows);
         assert!(!inputs.use_kv, "unverified peer disables active kv");
@@ -1979,16 +2011,19 @@ mod tests {
             for _ in 0..4 {
                 workers[1].increment_load();
             }
-            feed.publish(&HashMap::from([
-                (
-                    workers[0].url().to_owned(),
-                    decode_load(3, 0.45, 1_000_000, true),
-                ),
-                (
-                    workers[1].url().to_owned(),
-                    decode_load(4, 0.60, 1_000_000, true),
-                ),
-            ]));
+            feed.publish_with_workers(
+                &workers,
+                &HashMap::from([
+                    (
+                        workers[0].url().to_owned(),
+                        decode_load(3, 0.45, 1_000_000, true),
+                    ),
+                    (
+                        workers[1].url().to_owned(),
+                        decode_load(4, 0.60, 1_000_000, true),
+                    ),
+                ]),
+            );
             let rows = policy.resolve_for_test(&workers, &[0, 1]);
             let inputs = policy.score_inputs(&workers, &rows);
             assert_eq!(inputs.decode_unaccounted_tokens, 1024.0);

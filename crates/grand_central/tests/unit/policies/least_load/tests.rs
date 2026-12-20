@@ -146,13 +146,13 @@ fn decode_prices_active_kv_after_credit_release() {
         );
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
         assert!(live
-            .decode_kv(rr.engine(), workers.len(), "model", None)
+            .decode_kv(rr.engine(), workers.len(), "model")
             .is_none());
         let mut rows = Vec::new();
         for contended in [true, false] {
             let _claim = contended.then(|| records.hold_conversion());
             let (pool, _) = records.write(&workers, &live, &mut rows);
-            let view = live.decode_kv(spec.engine(), workers.len(), "model", None);
+            let view = live.decode_kv(spec.engine(), workers.len(), "model");
             let facts = RequestFacts {
                 decode_kv: view.as_ref(),
                 ..Default::default()
@@ -348,6 +348,187 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
         [0.0, 1.0],
         "score_front uses snapshot mean_active_tokens in O(asked) without scanning kept"
     );
+
+    // Waiting-queue work must never decrease as active KV rises across queued + transfer tokens.
+    let mut waiter = candidate(0, 2);
+    waiter.role = Role::Decode;
+    waiter.decode_slot = std::num::NonZeroU32::new(1);
+    let mut load = report(0, 35_000);
+    load.queued = 1;
+    waiter.load = Some(load);
+    waiter.load_sampled_at_micros = 1_000;
+    let owed_at = |active_tokens: u32| {
+        let mut active_page = [0u32; DECODE_PAGE];
+        active_page[0] = active_tokens;
+        let waiter_view = DecodeKv {
+            pages: &[Arc::new(active_page)],
+            covered: true,
+            mean_active_tokens: 10_000,
+        };
+        let waiter_facts = RequestFacts {
+            decode_kv: Some(&waiter_view),
+            ..Default::default()
+        };
+        ll.owed_row(
+            waiter.load.as_ref().unwrap(),
+            waiter_facts.in_flight(&waiter),
+            SentCredit::default(),
+            1024.0,
+            LeastLoad::decode_tokens(&waiter, waiter_facts.decode_kv),
+        )
+    };
+    assert_eq!(owed_at(0), 45_000.0);
+    assert_eq!(owed_at(35_000), 45_000.0);
+    assert_eq!(owed_at(40_000), 45_000.0);
+    assert_eq!(owed_at(60_000), 61_024.0);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn decode_kv_respects_report_age_cutoff_and_wildcard_fleet_aggregate() {
+    use std::time::{Duration, Instant};
+
+    use smg_worker::{
+        load::state::{one_rank_load, LoadSnapshot},
+        test_support::worker_with_model_aliases,
+        worker::WorkerType,
+        UNKNOWN_MODEL_ID,
+    };
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            records::{DecisionClock, Live, PoolRecords},
+            view::LoadReportCutoff,
+        },
+    };
+
+    let mut aged_spec = PolicySpec::preset("least_load").unwrap();
+    aged_spec.view.max_report_age_ms = Some(5_000);
+    let aged = AppliedSpec::validate(&aged_spec).unwrap();
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let expired_at = now - Duration::from_secs(10);
+
+    let make_load = |running: i32, active: f64, at: Instant| {
+        let mut load = one_rank_load(0, 0.9, 0.0);
+        load.sampled_at = Some(at);
+        load.loads[0].num_running_reqs = running;
+        load.loads[0].active_token_usage = Some(active);
+        load.loads[0].max_total_num_tokens = 1_000_000;
+        load
+    };
+
+    let w_unclean = worker_with_model_aliases("http://d0:1", "model-a", &[], WorkerType::Decode);
+    let w_clean = worker_with_model_aliases("http://d1:2", "model-a", &[], WorkerType::Decode);
+    let w_expired = worker_with_model_aliases("http://d2:3", "model-a", &[], WorkerType::Decode);
+    for _ in 0..5 {
+        w_unclean.increment_load();
+    }
+    for _ in 0..4 {
+        w_clean.increment_load();
+    }
+    for _ in 0..100 {
+        w_expired.increment_load();
+    }
+    let with_expired = [
+        Arc::clone(&w_unclean),
+        Arc::clone(&w_clean),
+        Arc::clone(&w_expired),
+    ];
+    let without_expired = [Arc::clone(&w_unclean), Arc::clone(&w_clean)];
+
+    let loads_with_expired = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (w_unclean.url().to_owned(), make_load(3, 0.45, now)),
+            (w_clean.url().to_owned(), make_load(4, 0.60, now)),
+            (w_expired.url().to_owned(), make_load(100, 0.10, expired_at)),
+        ],
+        |url| with_expired.iter().find(|w| w.url() == url).cloned(),
+    );
+    let loads_absent = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (w_unclean.url().to_owned(), make_load(3, 0.45, now)),
+            (w_clean.url().to_owned(), make_load(4, 0.60, now)),
+        ],
+        |url| without_expired.iter().find(|w| w.url() == url).cloned(),
+    );
+
+    let live_expired = Live::at(aged.engine(), &clock, now, Some(&loads_with_expired), None);
+    let live_absent = Live::at(aged.engine(), &clock, now, Some(&loads_absent), None);
+    let view_expired = live_expired
+        .decode_kv(aged.engine(), with_expired.len(), "model-a")
+        .unwrap();
+    let view_absent = live_absent
+        .decode_kv(aged.engine(), without_expired.len(), "model-a")
+        .unwrap();
+    assert_eq!(
+        view_expired.mean_active_tokens, 150_000,
+        "expired 100k/100 report is excluded under view.max_report_age_ms"
+    );
+    assert_eq!(
+        view_expired.mean_active_tokens, view_absent.mean_active_tokens,
+        "expired peer produces the exact same mean as an absent peer"
+    );
+
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let records = PoolRecords::new(&with_expired, &aged, &clock);
+    let mut rows = Vec::new();
+    let (pool, _) = records.write(&with_expired, &live_expired, &mut rows);
+    let cutoff = LoadReportCutoff::new(clock.micros(now), 5_000);
+    let facts = RequestFacts {
+        now_micros: clock.micros(now),
+        decode_kv: Some(&view_expired),
+        ..Default::default()
+    };
+    let mut scores = [0.0f32; 2];
+    ll.score_with(&facts, pool, &[0, 1], &mut scores, |row| cutoff.load(row));
+    assert_eq!(
+        scores,
+        [0.0, 1.0],
+        "with expired peer excluded, 600k peer beats 450k reported plus 2 unaccounted (300k)"
+    );
+
+    // Wildcard global pool: idle model-a worker first must still read model-b's 150k fleet mean.
+    let idle_a = worker_with_model_aliases("http://wa:1", "model-a", &[], WorkerType::Decode);
+    let busy_b = worker_with_model_aliases("http://wb:2", "model-b", &[], WorkerType::Decode);
+    for _ in 0..4 {
+        busy_b.increment_load();
+    }
+    let mixed = [Arc::clone(&idle_a), Arc::clone(&busy_b)];
+    let mixed_loads = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (idle_a.url().to_owned(), make_load(0, 0.0, now)),
+            (busy_b.url().to_owned(), make_load(4, 0.60, now)),
+        ],
+        |url| mixed.iter().find(|w| w.url() == url).cloned(),
+    );
+    let unaged = AppliedSpec::validate(&PolicySpec::preset("least_load").unwrap()).unwrap();
+    let live_mixed = Live::at(unaged.engine(), &clock, now, Some(&mixed_loads), None);
+    let wildcard_view = live_mixed
+        .decode_kv(unaged.engine(), mixed.len(), UNKNOWN_MODEL_ID)
+        .unwrap();
+    assert_eq!(
+        wildcard_view.mean_active_tokens, 150_000,
+        "wildcard placement uses the fleet-wide aggregate instead of the first decoder's model"
+    );
+
+    // DecisionClock::cutoff_instant agrees with LoadReportCutoff across sub-microsecond edges.
+    let now_micros = clock.micros(now);
+    let cutoff = LoadReportCutoff::new(now_micros, 5_000);
+    let cutoff_at = clock.cutoff_instant(now_micros, 5_000).unwrap();
+    for probe in [
+        cutoff_at - Duration::from_nanos(1),
+        cutoff_at,
+        cutoff_at + Duration::from_nanos(999),
+        now - Duration::from_secs(4_000),
+    ] {
+        let mut row = candidate(0, 0);
+        row.load = Some(report(1, 0));
+        row.load_sampled_at_micros = clock.micros(probe);
+        assert_eq!(cutoff.load(&row).is_some(), probe >= cutoff_at);
+    }
+    assert!(clock.cutoff_instant(1_000, 5_000).is_none());
 }
 
 #[test]
