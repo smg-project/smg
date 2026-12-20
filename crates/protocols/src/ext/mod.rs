@@ -37,6 +37,7 @@ pub trait ProviderExt: Default + PartialEq {
 /// whether a populated extension was dropped, so the caller can report it
 /// once per request: a model id that profile selection did not recognise is
 /// the usual cause, and a field that vanishes silently is hard to diagnose.
+#[inline]
 pub fn retain_if<E: ProviderExt>(ext: &mut E, active: ProviderProfile) -> bool {
     if E::PROFILE == active || ext.is_empty() {
         return false;

@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
-use validator::Validate;
+use validator::{Validate, ValidateArgs, ValidateRange, ValidationErrors};
 
 use super::{
     common::{
@@ -389,11 +389,9 @@ impl MessageContent {
 /// and the sampling, tool, response-format and streaming parameters, validated
 /// together before dispatch.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, Default, Validate, schemars::JsonSchema)]
-#[validate(schema(function = "validate_chat_cross_parameters"))]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, schemars::JsonSchema)]
 pub struct ChatCompletionRequest {
     /// A list of messages comprising the conversation so far
-    #[validate(custom(function = "validate_messages"))]
     #[serde(deserialize_with = "crate::kind_read::list")]
     pub messages: Vec<ChatMessage>,
 
@@ -401,7 +399,6 @@ pub struct ChatCompletionRequest {
     pub model: String,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on their existing frequency in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
     pub frequency_penalty: Option<f32>,
 
     /// Deprecated: Replaced by tool_choice
@@ -414,7 +411,6 @@ pub struct ChatCompletionRequest {
 
     /// Modify the likelihood of specified tokens appearing in the completion:
     /// token id to a bias in -100..=100, applied by the engine's sampler
-    #[validate(custom(function = "validate_logit_bias"))]
     #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub logit_bias: Option<HashMap<String, f32>>,
 
@@ -424,11 +420,9 @@ pub struct ChatCompletionRequest {
 
     /// Deprecated: Replaced by max_completion_tokens
     #[deprecated(note = "Use max_completion_tokens instead")]
-    #[validate(range(min = 1))]
     pub max_tokens: Option<u32>,
 
     /// An upper bound for the number of tokens that can be generated for a completion
-    #[validate(range(min = 1))]
     pub max_completion_tokens: Option<u32>,
 
     /// Developer-defined tags and values used for filtering completions in the dashboard
@@ -442,14 +436,12 @@ pub struct ChatCompletionRequest {
     pub return_audio: Option<bool>,
 
     /// How many chat completion choices to generate for each input message (1 to 128)
-    #[validate(range(min = 1, max = 128))]
     pub n: Option<u32>,
 
     /// Whether to enable parallel function calling during tool use
     pub parallel_tool_calls: Option<bool>,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on whether they appear in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
     pub presence_penalty: Option<f32>,
 
     /// Cache key for prompts (beta feature)
@@ -481,7 +473,6 @@ pub struct ChatCompletionRequest {
     pub service_tier: Option<String>,
 
     /// Up to 4 sequences where the API will stop generating further tokens
-    #[validate(custom(function = "validate_stop"))]
     pub stop: Option<StringOrArray>,
 
     /// If set, partial message deltas will be sent
@@ -492,7 +483,6 @@ pub struct ChatCompletionRequest {
     pub stream_options: Option<StreamOptions>,
 
     /// What sampling temperature to use, between 0 and 2
-    #[validate(range(min = 0.0, max = 2.0))]
     pub temperature: Option<f32>,
 
     /// Controls which (if any) tool is called by the model
@@ -505,15 +495,12 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Arc<[Tool]>>,
 
     /// An integer between 0 and 20 specifying the number of most likely tokens to return
-    #[validate(range(min = 0, max = 20))]
     pub top_logprobs: Option<u32>,
 
     /// An alternative to sampling with temperature
-    #[validate(custom(function = "validate_top_p_value"))]
     pub top_p: Option<f32>,
 
     /// How verbose the answer should be: `low`, `medium` or `high`
-    #[validate(custom(function = "validate_verbosity"))]
     pub verbosity: Option<String>,
 
     // =============================================================================
@@ -523,19 +510,15 @@ pub struct ChatCompletionRequest {
     // control model generation behavior in engine-specific ways.
     // =============================================================================
     /// Top-k sampling parameter (-1 to disable)
-    #[validate(custom(function = "validate_top_k_value"))]
     pub top_k: Option<i32>,
 
     /// Min-p nucleus sampling parameter
-    #[validate(range(min = 0.0, max = 1.0))]
     pub min_p: Option<f32>,
 
     /// Minimum number of tokens to generate
-    #[validate(range(min = 0))]
     pub min_tokens: Option<u32>,
 
     /// Repetition penalty for reducing repetitive text
-    #[validate(range(min = 0.0, max = 2.0))]
     pub repetition_penalty: Option<f32>,
 
     /// Regex constraint for output generation
@@ -870,8 +853,10 @@ fn validate_verbosity(verbosity: &str) -> Result<(), validator::ValidationError>
 /// Schema-level validation for cross-field dependencies. Each rule names the
 /// field it is about (`invalid_at`), which the error envelope reports as
 /// `param`; the provider profiles' rules keep their own form.
+#[inline]
 fn validate_chat_cross_parameters(
     req: &ChatCompletionRequest,
+    provider: ProviderProfile,
 ) -> Result<(), validator::ValidationError> {
     // 1. Validate logprobs dependency
     if req.top_logprobs.is_some() && !req.logprobs {
@@ -965,11 +950,8 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // The provider profile, derived once here for the tool-choice rule (8)
-    // and the contract rules (11).
-    let provider = ProviderProfile::for_model(&req.model);
-
-    // 8. A tool_choice against the tools the model will see
+    // 8. A tool_choice against the tools the model will see (using the profile
+    //    passed in by the caller for both this rule and the contract rules (11))
     if let Some(tool_choice) = &req.tool_choice {
         validate_tool_choice(req, provider, tool_choice)?;
     }
@@ -1261,6 +1243,167 @@ impl ChatCompletionRequest {
 // Normalizable Implementation
 // ============================================================================
 
+#[cold]
+#[inline(never)]
+fn add_range_error<T: Serialize>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    val: T,
+    min: Option<T>,
+    max: Option<T>,
+) {
+    let mut err = validator::ValidationError::new("range");
+    if let Some(min) = min {
+        err.add_param(Cow::from("min"), &min);
+    }
+    if let Some(max) = max {
+        err.add_param(Cow::from("max"), &max);
+    }
+    err.add_param(Cow::from("value"), &val);
+    errors
+        .get_or_insert_with(ValidationErrors::new)
+        .add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+fn add_custom_error<T: Serialize + ?Sized>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: &T,
+    mut err: validator::ValidationError,
+) {
+    err.add_param(Cow::from("value"), &value);
+    errors
+        .get_or_insert_with(ValidationErrors::new)
+        .add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+fn schema_error(err: validator::ValidationError) -> ValidationErrors {
+    let mut errors = ValidationErrors::new();
+    errors.add("__all__", err);
+    errors
+}
+
+#[inline]
+fn check_range<T: ValidateRange<T> + Copy + Serialize>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: Option<T>,
+    min: Option<T>,
+    max: Option<T>,
+) {
+    if let Some(val) = value {
+        if !val.validate_range(min, max, None, None) {
+            add_range_error(errors, field, val, min, max);
+        }
+    }
+}
+
+#[inline]
+fn check_custom<T: Serialize + ?Sized>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: &T,
+    check: fn(&T) -> Result<(), validator::ValidationError>,
+) {
+    if let Err(err) = check(value) {
+        add_custom_error(errors, field, value, err);
+    }
+}
+
+#[inline]
+fn check_custom_copy<T: Copy + Serialize>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: Option<T>,
+    check: fn(T) -> Result<(), validator::ValidationError>,
+) {
+    if let Some(val) = value {
+        if let Err(err) = check(val) {
+            add_custom_error(errors, field, &val, err);
+        }
+    }
+}
+
+impl ChatCompletionRequest {
+    #[inline]
+    fn validate_fields(&self, e: &mut Option<ValidationErrors>) {
+        if self.messages.is_empty() {
+            check_custom(e, "messages", self.messages.as_slice(), validate_messages);
+        }
+        check_range(
+            e,
+            "frequency_penalty",
+            self.frequency_penalty,
+            Some(-2.0),
+            Some(2.0),
+        );
+        if let Some(bias) = &self.logit_bias {
+            check_custom(e, "logit_bias", bias, validate_logit_bias);
+        }
+        #[expect(deprecated, reason = "validating the deprecated max_tokens field")]
+        check_range(e, "max_tokens", self.max_tokens, Some(1), None);
+        check_range(
+            e,
+            "max_completion_tokens",
+            self.max_completion_tokens,
+            Some(1),
+            None,
+        );
+        check_range(e, "n", self.n, Some(1), Some(128));
+        check_range(
+            e,
+            "presence_penalty",
+            self.presence_penalty,
+            Some(-2.0),
+            Some(2.0),
+        );
+        if let Some(stop) = &self.stop {
+            check_custom(e, "stop", stop, validate_stop);
+        }
+        check_range(e, "temperature", self.temperature, Some(0.0), Some(2.0));
+        check_range(e, "top_logprobs", self.top_logprobs, Some(0), Some(20));
+        check_custom_copy(e, "top_p", self.top_p, validate_top_p_value);
+        if let Some(v) = &self.verbosity {
+            check_custom(e, "verbosity", v.as_str(), validate_verbosity);
+        }
+        check_custom_copy(e, "top_k", self.top_k, validate_top_k_value);
+        check_range(e, "min_p", self.min_p, Some(0.0), Some(1.0));
+        check_range(e, "min_tokens", self.min_tokens, Some(0), None);
+        check_range(
+            e,
+            "repetition_penalty",
+            self.repetition_penalty,
+            Some(0.0),
+            Some(2.0),
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    #[inline]
+    fn validate_with_profile(&self, provider: ProviderProfile) -> Result<(), ValidationErrors> {
+        let mut errors = None;
+        self.validate_fields(&mut errors);
+        if let Some(errors) = errors {
+            return Err(errors);
+        }
+        validate_chat_cross_parameters(self, provider).map_err(schema_error)
+    }
+
+    /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:
+    /// `normalize_with_profile` never mutates `self.model`.
+    #[cfg(feature = "axum")]
+    #[inline]
+    pub(crate) fn normalize_and_validate(&mut self) -> Result<(), ValidationErrors> {
+        let provider = ProviderProfile::for_model(&self.model);
+        self.normalize_with_profile(provider);
+        self.validate_with_profile(provider)
+    }
+}
+
 impl Normalizable for ChatCompletionRequest {
     /// Normalize the request:
     /// 1. Migrate the deprecated `functions` to `tools` and `function_call` to
@@ -1277,6 +1420,14 @@ impl Normalizable for ChatCompletionRequest {
     /// its upstream with the cap under the name the client wrote, and the
     /// router reads the number through [`Self::output_token_cap`].
     fn normalize(&mut self) {
+        self.normalize_with_profile(ProviderProfile::for_model(&self.model));
+    }
+}
+
+impl ChatCompletionRequest {
+    /// Shared normalization body using a pre-resolved [`ProviderProfile`].
+    #[inline]
+    fn normalize_with_profile(&mut self, provider: ProviderProfile) {
         // Migrate deprecated functions → tools
         #[expect(
             deprecated,
@@ -1314,7 +1465,7 @@ impl Normalizable for ChatCompletionRequest {
             self.function_call = None; // Clear deprecated field
         }
 
-        ProviderProfile::for_model(&self.model).normalize_chat(self);
+        provider.normalize_chat(self);
 
         // Apply tool_choice defaults
         if self.tool_choice.is_none() {
@@ -1328,6 +1479,26 @@ impl Normalizable for ChatCompletionRequest {
             }
             // If tools is None, leave tool_choice as None (don't set it)
         }
+    }
+}
+
+impl Validate for ChatCompletionRequest {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let mut errors = None;
+        self.validate_fields(&mut errors);
+        if let Some(errors) = errors {
+            return Err(errors);
+        }
+        let provider = ProviderProfile::for_model(&self.model);
+        validate_chat_cross_parameters(self, provider).map_err(schema_error)
+    }
+}
+
+impl<'v_a> ValidateArgs<'v_a> for ChatCompletionRequest {
+    type Args = ();
+
+    fn validate_with_args(&self, (): Self::Args) -> Result<(), ValidationErrors> {
+        self.validate()
     }
 }
 
