@@ -95,3 +95,37 @@ fn gc_tombstones_reclaims_lock_orphaned_after_concurrent_cleanup() {
         "GC orphaned key_locks entry instead of deferring tombstone purge"
     );
 }
+
+#[test]
+fn gc_tombstones_defers_purge_when_writer_arrives_before_metadata_removal() {
+    let engine = Arc::new(new_engine());
+    for _ in 0..16 {
+        engine.put_local("k", b"v".to_vec());
+        assert_eq!(engine.delete_local("k"), Some(b"v".to_vec()));
+
+        // Seed a count-1 entry so the test observes GC finish `key_locks.remove_if`.
+        drop(engine.key_lock_for("k"));
+        assert!(engine.key_locks.contains_key("k"));
+
+        let meta_read = engine.metadata.get("k").expect("tombstone present");
+        let gc_engine = Arc::clone(&engine);
+        let gc = std::thread::spawn(move || gc_engine.gc_tombstones(Duration::ZERO));
+
+        while engine.key_locks.contains_key("k") {
+            std::thread::yield_now();
+        }
+        std::thread::yield_now();
+
+        drop(engine.key_lock_for("k"));
+        drop(meta_read);
+
+        let first_gc = gc.join().expect("gc thread panicked");
+        let second_gc = engine.gc_tombstones(Duration::ZERO);
+
+        assert_eq!(
+            (first_gc, second_gc, engine.key_locks.contains_key("k")),
+            (0, 1, false),
+            "GC purged tombstone after key_locks was recreated before metadata.remove_if"
+        );
+    }
+}

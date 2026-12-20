@@ -377,15 +377,13 @@ impl NamespaceCrdtEngine for LwwEngine {
             if !self.key_is_tombstoned_or_unknown(&key) {
                 continue;
             }
-            // GC holds no clone so count 1 means map-only; defer purge if the lock stays held.
+            // GC holds no clone so count 1 means map-only; keep tombstone while key_locks holds it.
             self.key_locks.remove_if(&key, |_, lock| {
                 Arc::strong_count(lock) <= 1 && lock.try_lock().is_some()
             });
-            if self.key_locks.contains_key(&key) {
-                continue;
-            }
             let was_removed = self.metadata.remove_if(&key, |_, versions| {
                 !self.store.contains_key(&key)
+                    && !self.key_locks.contains_key(&key)
                     && versions
                         .iter()
                         .max_by_key(|v| v.version_key())
