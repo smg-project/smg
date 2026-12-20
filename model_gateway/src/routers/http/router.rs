@@ -1042,17 +1042,14 @@ impl Router {
 
     fn carried_handback<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Carried> {
         let carried = attempt.caller?.extension::<HandedBack>()?;
-        let (outcome, preemptible) = {
-            let mut state = carried.state.lock();
-            (state.outcome.take(), state.preemptible.take())
-        };
+        let (outcome, preemptible) = carried.take_all();
         let outcome = outcome?;
         let mut answer = if carried.model.as_ref() == served {
             match outcome {
                 HandedBackOutcome::Placed(placed) => {
                     if let Some(wait) = preemptible.as_ref() {
                         let mut noop = Context::from_waker(std::task::Waker::noop());
-                        if let Poll::Ready(answer) = placement::poll_preemptible(wait, &mut noop) {
+                        if let Some(answer) = placement::poll_preemptible(wait, &mut noop) {
                             drop((placed, preemptible));
                             return Some(Carried::Answer(answer));
                         }
@@ -1068,10 +1065,10 @@ impl Router {
                         drop((placed, preemptible));
                         return Some(Carried::Reselect);
                     }
-                    if let Some(wait) = preemptible {
-                        if let Err(wait) = placement::restore_preemptible(wait) {
-                            carried.state.lock().preemptible = Some(wait);
-                        }
+                    if let Some(wait) =
+                        preemptible.and_then(|w| placement::restore_preemptible(w).err())
+                    {
+                        carried.state.lock().preemptible = Some(wait);
                     }
                     return Some(Carried::Placed(placed));
                 }
@@ -2692,62 +2689,62 @@ struct HandedBack {
 }
 
 impl HandedBack {
-    fn carry(
-        req: &mut Request<Body>,
-        model: &str,
-        outcome: HandedBackOutcome,
-        preemptible: Option<placement::Preemptible>,
-    ) {
+    fn carry(req: &mut Request<Body>, model: &str, outcome: HandedBackOutcome) {
+        let wait = matches!(outcome, HandedBackOutcome::Placed(_))
+            .then(placement::take_preemptible)
+            .flatten();
         if let Some(caller) = req.extensions_mut().get_mut::<TenantRequestMeta>() {
-            let state = Arc::new(parking_lot::Mutex::new(HandedBackState {
+            let state = HandedBackState {
                 outcome: Some(outcome),
-                preemptible,
-            }));
+                preemptible: wait,
+            };
             caller.insert_extension(Self {
                 model: model.into(),
-                state,
+                state: Arc::new(parking_lot::Mutex::new(state)),
             });
         }
     }
 
     fn carry_placed(req: &mut Request<Body>, model: &str, placed: placement::Placed) {
-        Self::carry(
-            req,
-            model,
-            HandedBackOutcome::Placed(placed),
-            placement::take_preemptible(),
-        );
+        Self::carry(req, model, HandedBackOutcome::Placed(placed));
     }
 
     fn carry_refusal(req: &mut Request<Body>, model: &str, refusal: SelectionRefusal) {
-        Self::carry(req, model, HandedBackOutcome::Refusal(refusal), None);
+        Self::carry(req, model, HandedBackOutcome::Refusal(refusal));
     }
 
     fn state_of(req: &Request<Body>) -> Option<Arc<parking_lot::Mutex<HandedBackState>>> {
-        req.extensions()
-            .get::<TenantRequestMeta>()
-            .and_then(|caller| caller.extension::<Self>())
-            .map(|carried| Arc::clone(&carried.state))
+        let caller = req.extensions().get::<TenantRequestMeta>()?;
+        Some(Arc::clone(&caller.extension::<Self>()?.state))
     }
 
-    fn release(caller: &TenantRequestMeta) {
-        if let Some(carried) = caller.extension::<Self>() {
-            let taken = {
-                let mut state = carried.state.lock();
-                (state.outcome.take(), state.preemptible.take())
-            };
-            drop(taken);
-        }
+    fn take_all(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
+        let mut state = self.state.lock();
+        (state.outcome.take(), state.preemptible.take())
     }
 }
 
-pub(crate) fn release_handback_if_not_http(
+pub(crate) fn take_handback(
+    registry: &WorkerRegistry,
     router: Option<&dyn RouterTrait>,
     caller: &TenantRequestMeta,
-) {
-    if router.is_none_or(|router| router.as_any().downcast_ref::<Router>().is_none()) {
-        HandedBack::release(caller);
+    model_id: &str,
+) -> Option<Response> {
+    if router.is_some_and(|r| r.as_any().downcast_ref::<Router>().is_some()) {
+        return None;
     }
+    let carried = caller.extension::<HandedBack>()?;
+    let (outcome, wait) = carried.take_all();
+    drop(wait);
+    let canonical = registry.resolve_model_alias(model_id);
+    if carried.model.as_ref() == canonical.as_deref().unwrap_or(model_id) {
+        if let Some(HandedBackOutcome::Refusal(SelectionRefusal::Ready(mut answer))) = outcome {
+            mark_non_retryable(&mut answer);
+            return Some(answer);
+        }
+    }
+    drop(outcome);
+    None
 }
 
 #[derive(Clone)]
@@ -3547,10 +3544,7 @@ async fn watch_handed_back<W: Future<Output = Response>>(
         let wait = state.lock().preemptible.take();
         let put_out = wait
             .as_ref()
-            .and_then(|wait| match placement::poll_preemptible(wait, cx) {
-                Poll::Ready(answer) => Some(answer),
-                Poll::Pending => None,
-            });
+            .and_then(|w| placement::poll_preemptible(w, cx));
         match (put_out, polled) {
             (Some(answer), Poll::Pending) => {
                 let mut guard = state.lock();
@@ -3576,12 +3570,9 @@ async fn watch_handed_back<W: Future<Output = Response>>(
             }
             (None, Poll::Ready(mut response)) => {
                 let outcome = state.lock().outcome.take();
-                if outcome.is_none() {
-                    if let Some(wait) = wait {
-                        placement::attach_preemptible(&mut response, wait);
-                    }
-                } else {
-                    drop((outcome, wait));
+                match (outcome, wait) {
+                    (None, Some(wait)) => placement::attach_preemptible(&mut response, wait),
+                    other => drop(other),
                 }
                 Poll::Ready(response)
             }

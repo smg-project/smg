@@ -889,8 +889,13 @@ impl Gateway {
         }
     }
 
-    fn release_http_handback(router: &dyn RouterTrait, tenant_meta: &TenantRequestMeta) {
-        super::http::router::release_handback_if_not_http(Some(router), tenant_meta);
+    fn handback(
+        &self,
+        r: Option<&dyn RouterTrait>,
+        m: &TenantRequestMeta,
+        id: &str,
+    ) -> Option<Response> {
+        super::http::router::take_handback(&self.worker_registry, r, m, id)
     }
 }
 
@@ -986,7 +991,9 @@ impl RouterTrait for Gateway {
         );
         match router {
             Ok(router) => {
-                Self::release_http_handback(router.as_ref(), tenant_meta);
+                if let Some(r) = self.handback(Some(&*router), tenant_meta, model_id) {
+                    return r;
+                }
                 router
                     .route_generate(headers, tenant_meta, body, model_id)
                     .await
@@ -1024,7 +1031,9 @@ impl RouterTrait for Gateway {
             lora_model.is_some(),
         ) {
             Ok(router) => {
-                Self::release_http_handback(router.as_ref(), tenant_meta);
+                if let Some(r) = self.handback(Some(&*router), tenant_meta, model_id) {
+                    return r;
+                }
                 router
                     .route_chat(headers, tenant_meta, body, model_id)
                     .await
@@ -1059,7 +1068,9 @@ impl RouterTrait for Gateway {
             lora_model.is_some(),
         ) {
             Ok(router) => {
-                Self::release_http_handback(router.as_ref(), tenant_meta);
+                if let Some(r) = self.handback(Some(&*router), tenant_meta, model_id) {
+                    return r;
+                }
                 router
                     .route_completion(headers, tenant_meta, body, model_id)
                     .await
@@ -1078,14 +1089,18 @@ impl RouterTrait for Gateway {
         // A thread turn runs as its own boxed future: its locals would otherwise size every plain
         // request's task.
         if body.thread.is_some() {
-            super::http::router::release_handback_if_not_http(None, tenant_meta);
+            if let Some(r) = self.handback(None, tenant_meta, model_id) {
+                return r;
+            }
             return Box::pin(self.route_messages_thread(headers, tenant_meta, body, model_id))
                 .await;
         }
         if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
             return match self.select_router_in_pool(scope, Some(model_id)) {
                 Ok(router) => {
-                    Self::release_http_handback(router.as_ref(), tenant_meta);
+                    if let Some(r) = self.handback(Some(&*router), tenant_meta, model_id) {
+                        return r;
+                    }
                     router
                         .route_messages(headers, tenant_meta, body, model_id)
                         .await
@@ -1095,7 +1110,9 @@ impl RouterTrait for Gateway {
         }
         match self.select_messages_router(body.max_tokens, model_id) {
             Some(router) => {
-                Self::release_http_handback(router.as_ref(), tenant_meta);
+                if let Some(r) = self.handback(Some(&*router), tenant_meta, model_id) {
+                    return r;
+                }
                 router
                     .route_messages(headers, tenant_meta, body, model_id)
                     .await
@@ -1254,7 +1271,9 @@ impl RouterTrait for Gateway {
         if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
             return match self.select_router_in_pool(scope, Some(model_id)) {
                 Ok(router) => {
-                    Self::release_http_handback(router.as_ref(), tenant_meta);
+                    if let Some(r) = self.handback(Some(&*router), tenant_meta, model_id) {
+                        return r;
+                    }
                     router
                         .route_embeddings(headers, tenant_meta, body, model_id)
                         .await
@@ -1263,7 +1282,9 @@ impl RouterTrait for Gateway {
             };
         }
         self.dispatch(Some(model_id), no_router, |router| async move {
-            Self::release_http_handback(router.as_ref(), tenant_meta);
+            if let Some(r) = self.handback(Some(&*router), tenant_meta, model_id) {
+                return r;
+            }
             router
                 .route_embeddings(headers, tenant_meta, body, model_id)
                 .await
@@ -1281,7 +1302,9 @@ impl RouterTrait for Gateway {
         if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
             return match self.select_router_in_pool(scope, Some(model_id)) {
                 Ok(router) => {
-                    Self::release_http_handback(router.as_ref(), tenant_meta);
+                    if let Some(r) = self.handback(Some(&*router), tenant_meta, model_id) {
+                        return r;
+                    }
                     router
                         .route_classify(headers, tenant_meta, body, model_id)
                         .await
@@ -1290,7 +1313,9 @@ impl RouterTrait for Gateway {
             };
         }
         self.dispatch(Some(model_id), no_router, |router| async move {
-            Self::release_http_handback(router.as_ref(), tenant_meta);
+            if let Some(r) = self.handback(Some(&*router), tenant_meta, model_id) {
+                return r;
+            }
             router
                 .route_classify(headers, tenant_meta, body, model_id)
                 .await

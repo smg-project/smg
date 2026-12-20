@@ -1782,10 +1782,7 @@ pub(crate) fn restore_preemptible(wait: Preemptible) -> Result<(), Preemptible> 
         closed.set(true);
         kept.set(slot.take());
     });
-    match slot {
-        None => Ok(()),
-        Some(wait) => Err(wait),
-    }
+    slot.map_or(Ok(()), Err)
 }
 
 pub(crate) fn attach_preemptible(answer: &mut Response, wait: Preemptible) {
@@ -1795,10 +1792,11 @@ pub(crate) fn attach_preemptible(answer: &mut Response, wait: Preemptible) {
 pub(crate) fn poll_preemptible(
     wait: &Preemptible,
     cx: &mut std::task::Context<'_>,
-) -> std::task::Poll<Response> {
-    std::pin::pin!(wait.preempted())
-        .poll(cx)
-        .map(preemption_answer)
+) -> Option<Response> {
+    match std::pin::pin!(wait.preempted()).poll(cx) {
+        std::task::Poll::Ready(put_out) => Some(preemption_answer(put_out)),
+        std::task::Poll::Pending => None,
+    }
 }
 
 /// Called ahead of work no later ask takes back. `false` where an arrival put the request out
