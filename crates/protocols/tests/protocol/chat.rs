@@ -708,3 +708,227 @@ async fn chat_tool_call_arguments_and_tool_choice_preserve_validated_json_envelo
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(err["error"]["code"], "tool_choice_requires_tools");
 }
+
+#[test]
+fn chat_response_and_stream_direct_serialize_matches_wire_layout_and_roundtrips() {
+    use openai_protocol::{
+        chat::{
+            ChatChoice, ChatCompletionMessage, ChatCompletionResponse,
+            ChatCompletionStreamResponse, ChatMessageDelta, ChatStreamChoice,
+        },
+        common::{
+            ChatLogProbs, ChatLogProbsContent, FunctionCallDelta, FunctionCallResponse, ToolCall,
+            ToolCallDelta, TopLogProb, Usage,
+        },
+    };
+
+    let usage: Usage = serde_json::from_value(json!({
+        "prompt_tokens": 18,
+        "completion_tokens": 9,
+        "total_tokens": 27,
+        "prompt_tokens_details": {"cached_tokens": 0, "audio_tokens": 0},
+        "completion_tokens_details": {
+            "reasoning_tokens": 4,
+            "audio_tokens": 0,
+            "accepted_prediction_tokens": 0,
+            "rejected_prediction_tokens": 0
+        }
+    }))
+    .unwrap();
+    let logprobs = ChatLogProbs::Detailed {
+        content: Some(vec![ChatLogProbsContent {
+            token: "Hello".into(),
+            logprob: -0.25,
+            bytes: Some(vec![72, 101]),
+            top_logprobs: vec![TopLogProb {
+                token: "Hi".into(),
+                logprob: -1.5,
+                bytes: None,
+            }],
+        }]),
+        refusal: None,
+    };
+    let tool_calls = vec![ToolCall {
+        id: "call_1".into(),
+        tool_type: "function".into(),
+        function: FunctionCallResponse {
+            name: "weather".into(),
+            arguments: Some(r#"{"city":"Boston"}"#.into()),
+        },
+    }];
+    let tool_deltas = vec![ToolCallDelta {
+        index: 0,
+        id: Some("call_1".into()),
+        tool_type: Some("function".into()),
+        function: Some(FunctionCallDelta {
+            name: Some("weather".into()),
+            arguments: Some(r#"{"city":"Boston"}"#.into()),
+        }),
+    }];
+
+    // Minimal response: exact key order, null nullable fields, empty annotations, skipped None optionals.
+    let minimal = ChatCompletionResponse {
+        id: "chatcmpl-1".into(),
+        object: "chat.completion".into(),
+        created: 1_700_000_000,
+        model: "m".into(),
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ChatCompletionMessage {
+                role: "assistant".into(),
+                content: Some("Hello!".into()),
+                refusal: None,
+                annotations: vec![],
+                tool_calls: None,
+                reasoning_content: None,
+            },
+            logprobs: None,
+            finish_reason: Some("stop".into()),
+            matched_stop: None,
+            hidden_states: None,
+        }],
+        usage: None,
+        system_fingerprint: None,
+        service_tier: "default".into(),
+        prompt_text: None,
+    };
+    let min_json = serde_json::to_string(&minimal).unwrap();
+    assert_eq!(
+        min_json,
+        r#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Hello!","refusal":null,"annotations":[],"reasoning_content":null},"logprobs":null,"finish_reason":"stop"}],"service_tier":"default"}"#
+    );
+    assert_eq!(min_json.as_bytes(), serde_json::to_vec(&minimal).unwrap());
+    assert_eq!(
+        serde_json::to_value(&minimal).unwrap(),
+        serde_json::from_str::<Value>(&min_json).unwrap()
+    );
+
+    // Populated response with null content and every other optional field set + round-trip.
+    let mut populated = ChatCompletionResponse {
+        id: "chatcmpl-2".into(),
+        object: "chat.completion".into(),
+        created: 1_700_000_001,
+        model: "m".into(),
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ChatCompletionMessage {
+                role: "assistant".into(),
+                content: None,
+                refusal: Some("no".into()),
+                annotations: vec![json!({"k": "v"})],
+                tool_calls: Some(tool_calls),
+                reasoning_content: Some("think".into()),
+            },
+            logprobs: Some(logprobs.clone()),
+            finish_reason: Some("tool_calls".into()),
+            matched_stop: Some(json!("</s>")),
+            hidden_states: Some(vec![0.5, -0.25]),
+        }],
+        usage: Some(usage.clone()),
+        system_fingerprint: Some("fp_1".into()),
+        service_tier: "default".into(),
+        prompt_text: Some("<|user|>hi".into()),
+    };
+    let pop_json = serde_json::to_string(&populated).unwrap();
+    assert_eq!(pop_json.as_bytes(), serde_json::to_vec(&populated).unwrap());
+    let pop_rt: ChatCompletionResponse = serde_json::from_str(&pop_json).unwrap();
+    assert_eq!(serde_json::to_string(&pop_rt).unwrap(), pop_json);
+    assert_eq!(
+        serde_json::to_value(&populated).unwrap(),
+        serde_json::from_str::<Value>(&pop_json).unwrap()
+    );
+
+    populated.choices[0].message.content = Some("Full text".into());
+    let pop_all_json = serde_json::to_string(&populated).unwrap();
+    assert!(pop_all_json.contains(r#""content":"Full text""#));
+    let pop_all_rt: ChatCompletionResponse = serde_json::from_str(&pop_all_json).unwrap();
+    assert_eq!(serde_json::to_string(&pop_all_rt).unwrap(), pop_all_json);
+
+    // Stream chunks: empty choices + usage, minimal delta, and fully populated delta.
+    let final_chunk = ChatCompletionStreamResponse {
+        id: "chatcmpl-s0".into(),
+        object: "chat.completion.chunk".into(),
+        created: 1_700_000_000,
+        model: "m".into(),
+        system_fingerprint: Some("fp_1".into()),
+        prompt_text: Some("p".into()),
+        choices: vec![],
+        usage: Some(usage),
+    };
+    let fc_json = serde_json::to_string(&final_chunk).unwrap();
+    let fc_rt: ChatCompletionStreamResponse = serde_json::from_str(&fc_json).unwrap();
+    assert_eq!(serde_json::to_string(&fc_rt).unwrap(), fc_json);
+
+    let minimal_chunk = ChatCompletionStreamResponse {
+        id: "chatcmpl-smin".into(),
+        object: "chat.completion.chunk".into(),
+        created: 1_700_000_000,
+        model: "m".into(),
+        system_fingerprint: None,
+        prompt_text: None,
+        choices: vec![ChatStreamChoice {
+            index: 0,
+            delta: ChatMessageDelta {
+                role: None,
+                content: None,
+                tool_calls: None,
+                reasoning_content: None,
+            },
+            logprobs: None,
+            finish_reason: None,
+            matched_stop: None,
+        }],
+        usage: None,
+    };
+    let min_chunk_json = serde_json::to_string(&minimal_chunk).unwrap();
+    assert_eq!(
+        min_chunk_json,
+        r#"{"id":"chatcmpl-smin","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":null}]}"#
+    );
+    assert_eq!(
+        min_chunk_json.as_bytes(),
+        serde_json::to_vec(&minimal_chunk).unwrap()
+    );
+    let min_chunk_rt: ChatCompletionStreamResponse = serde_json::from_str(&min_chunk_json).unwrap();
+    assert_eq!(
+        serde_json::to_string(&min_chunk_rt).unwrap(),
+        min_chunk_json
+    );
+    assert_eq!(
+        serde_json::to_value(&minimal_chunk).unwrap(),
+        serde_json::from_str::<Value>(&min_chunk_json).unwrap()
+    );
+
+    let full_chunk = ChatCompletionStreamResponse {
+        id: "chatcmpl-s1".into(),
+        object: "chat.completion.chunk".into(),
+        created: 1_700_000_000,
+        model: "m".into(),
+        system_fingerprint: None,
+        prompt_text: None,
+        choices: vec![ChatStreamChoice {
+            index: 0,
+            delta: ChatMessageDelta {
+                role: Some("assistant".into()),
+                content: Some("Hello".into()),
+                tool_calls: Some(tool_deltas),
+                reasoning_content: Some("step".into()),
+            },
+            logprobs: Some(logprobs),
+            finish_reason: Some("stop".into()),
+            matched_stop: Some(json!(2)),
+        }],
+        usage: None,
+    };
+    let chunk_json = serde_json::to_string(&full_chunk).unwrap();
+    assert_eq!(
+        chunk_json.as_bytes(),
+        serde_json::to_vec(&full_chunk).unwrap()
+    );
+    let chunk_rt: ChatCompletionStreamResponse = serde_json::from_str(&chunk_json).unwrap();
+    assert_eq!(serde_json::to_string(&chunk_rt).unwrap(), chunk_json);
+    assert_eq!(
+        serde_json::to_value(&full_chunk).unwrap(),
+        serde_json::from_str::<Value>(&chunk_json).unwrap()
+    );
+}
