@@ -7387,9 +7387,12 @@ mod tests {
             if reset_pass == Some(pass) {
                 st.reset();
             }
+            let running_before: Vec<String> =
+                st.running.iter().map(|r| r.request_id.clone()).collect();
             let preempts_before = st.preemptions;
             let step = st.step(p);
-            if !step.cleared && st.preemptions > preempts_before {
+            let pressure_preempted = !step.cleared && st.preemptions > preempts_before;
+            if pressure_preempted {
                 cov |= COV_PREEMPT;
             }
             for (tx, ev) in step.sends {
@@ -7405,7 +7408,11 @@ mod tests {
                         t.id
                     );
                     // A running request preempted in the prefill_first decode loop leaves waiting on the next pass.
-                    if !p.prefill_first || t.drop_at.is_some_and(|at| pass > at) {
+                    let requeued_victim = p.prefill_first
+                        && pressure_preempted
+                        && t.drop_at == Some(pass)
+                        && running_before.iter().any(|id| id == &t.id);
+                    if !requeued_victim {
                         assert!(
                             !st.waiting.iter().any(|w| w.req.request_id == t.id),
                             "{ctx}: dropped {} remained in waiting",
@@ -7525,6 +7532,11 @@ mod tests {
             "{end}: blocks still referenced at idle"
         );
         assert!(st.held_ids.is_empty(), "{end}: held_ids non-empty at idle");
+        assert_eq!(
+            st.snapshot(p).num_resident_tokens,
+            Some(0),
+            "{end}: resident tokens non-zero at idle"
+        );
         let outcomes = reqs
             .into_iter()
             .map(|t| {
@@ -7691,18 +7703,18 @@ mod tests {
             ("hybrid_bs16", hybrid(16, 64, 20, 8), (36, 12, 600)),
             ("window_only", win_only, (12, 8, 600)),
         ];
-        let mut cov = 0u8;
+        let want = COV_REMOVED | COV_CACHED;
         for (name, p, shape) in &configs {
+            let mut cov = 0u8;
             for seed in 0..200u64 {
                 cov |= run_prop(name, seed, p, *shape).1;
             }
+            assert_eq!(
+                cov & want,
+                want,
+                "{name}: multi-group coverage {cov:#b} missing {want:#b}"
+            );
         }
-        let want = COV_REMOVED | COV_CACHED;
-        assert_eq!(
-            cov & want,
-            want,
-            "multi-group coverage {cov:#b} missing {want:#b}"
-        );
     }
 
     #[test]
