@@ -390,14 +390,16 @@ impl SseStream {
         }
         self.flush()?;
         ensure!(self.saw_done, "SSE stream truncated before [DONE]");
-        let first = self
-            .first_token
-            .or_else(|| {
-                self.completion_tokens
-                    .filter(|&c| c > 0)
-                    .and(self.finish_signal)
-            })
-            .ok_or_else(|| anyhow!("stream produced no tokens"))?;
+        let first = match (self.first_token, self.completion_tokens) {
+            (Some(t), _) => t,
+            (None, Some(1)) => self
+                .finish_signal
+                .ok_or_else(|| anyhow!("stream produced no tokens"))?,
+            (None, Some(n)) if n > 1 => bail!(
+                "no visible token in {n} completion tokens, so the first token cannot be timed; rerun with --answer-tokens 1"
+            ),
+            _ => bail!("stream produced no tokens"),
+        };
         Ok((self.usage, (first - started).as_secs_f64() * 1000.0))
     }
 }
@@ -753,6 +755,28 @@ mod tests {
             "\n",
         ])
         .is_err());
+        for (reason, count) in [("stop", 2), ("length", 8)] {
+            let err = feed(&[
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n",
+                "\n",
+                &format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"\"}},\"finish_reason\":\"{reason}\"}}]}}\n"
+                ),
+                "\n",
+                &format!(
+                    "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":{count}}}}}\n"
+                ),
+                "\n",
+                "data: [DONE]\n",
+                "\n",
+            ])
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("--answer-tokens 1")
+                    && err.to_string().contains(&count.to_string()),
+                "{err:#}"
+            );
+        }
 
         for reason in ["error", "abort"] {
             assert!(feed(&[
@@ -1104,7 +1128,7 @@ mod tests {
     #[tokio::test]
     async fn one_token_first_token_delay_appears_only_when_answer_tokens_is_one() {
         const ONE_TOKEN_DELAY: Duration = Duration::from_millis(300);
-        const LATER_TOKENS_DELAY: Duration = Duration::from_millis(25);
+        const LATER_TOKENS_DELAY: Duration = ONE_TOKEN_DELAY;
 
         let (fit_default, fit_one) = run_with_sse_stub(
             |body| {
