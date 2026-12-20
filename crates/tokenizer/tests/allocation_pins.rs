@@ -1008,7 +1008,8 @@ fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
 }
 
 /// Owned Tiktoken rendering wraps parts in place and stores two-field slots inline without reading
-/// unused fields. Today: 472 calls against 351 on parts and 92 against 71 on string format.
+/// unused fields. Today: 472 borrowed against 351 owned/unmarked `_and_controls` on parts, and 92
+/// against 71 on string format.
 #[test]
 fn tiktoken_owned_parts_render_skips_message_clone() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1646,6 +1647,33 @@ fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
         "spanned 17-field render must emit control token 301 for template open and trusted span"
     );
 
+    let prefixed_out = tok
+        .apply_chat_template_with_encoding_and_controls(
+            make_msg(17, "hi[INST:x]there"),
+            ChatTemplateParams::default(),
+            Some("[INST:x]raw"),
+            &spans,
+        )
+        .expect("spanned 17 with prefix");
+    assert!(
+        prefixed_out.text.ends_with("[/INST:x][INST:x]raw"),
+        "assistant prefix must append verbatim: {}",
+        prefixed_out.text
+    );
+    let prefixed_ids = match prefixed_out.encoding {
+        PromptEncoding::Deferred(job) => job
+            .run()
+            .expect("run prefixed spanned encode")
+            .token_ids()
+            .to_vec(),
+        PromptEncoding::FromText => panic!("spanned render with prefix must be deferred"),
+    };
+    assert_eq!(
+        prefixed_ids.iter().filter(|&&id| id == 301).count(),
+        2,
+        "assistant prefix look-alike must stay text; only template open and trusted span emit 301"
+    );
+
     let ctrl_clean_16_msg = make_msg(16, "hithere");
     let (ctrl_clean_16_out, ctrl_clean_16) = allocations_during(|| {
         tok.apply_chat_template_with_encoding_and_controls(
@@ -1671,7 +1699,21 @@ fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
         ctrl_clean_17, ctrl_clean_16,
         "clean 17-field marked Tiktoken _and_controls message must stay lazy ({ctrl_clean_17} vs {ctrl_clean_16})"
     );
+}
 
+/// Reusing a warmed `PreparedTools` on an unmarked owned Tiktoken wide-message render skips tool
+/// re-serialization. Today: 64 calls fresh against 46 calls reused.
+#[test]
+fn tiktoken_owned_reused_prepared_tools_skips_re_serialization() {
+    let make_msg = |n: usize, content: &str| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert("content".to_string(), serde_json::json!(content));
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
     let tpl_tools = "{% if tools %}{{ tools|tojson }}{% endif %}{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}";
     let dir_tools = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir_tools.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
@@ -1728,14 +1770,16 @@ fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
             .expect("reused prepared tools")
     });
     assert_eq!(out_reused.text, out_fresh.text);
-    assert!(
-        calls_reused < calls_fresh,
-        "reused PreparedTools must allocate fewer calls than fresh ({calls_reused} vs {calls_fresh})"
+    assert_eq!(
+        (calls_fresh, calls_reused),
+        (64, 46),
+        "fresh vs reused PreparedTools allocation calls on owned 17-field Tiktoken render"
     );
 }
 
-/// A tekken-loaded Kimi K2.5 tokenizer marks its template yet keeps wide messages on the hashed
-/// road after mark stripping. Today: 99 calls at load and 99 after `set_chat_template`.
+/// A tekken-loaded Kimi K2.5 tokenizer marks its template, keeps 16-field mark-stripped renders
+/// lazy (`65/66/65`), and keeps 17-field renders hashed (`99` on `_owned` and `_and_controls`,
+/// at load and after `set_chat_template`).
 #[test]
 fn marked_tekken_kimi_k25_wide_message_stays_hashed_after_mark_stripping() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};

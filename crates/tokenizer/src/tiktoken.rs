@@ -5248,9 +5248,17 @@ mod tests {
             let borrowed = tok
                 .apply_chat_template_with_encoding(&wide_messages, raw_params, None)
                 .unwrap();
+            let hits_before = crate::chat_template::tojson_hit_calls();
             let owned_reused = tok
                 .apply_chat_template_with_encoding_owned(wide_messages.clone(), reused_params, None)
                 .unwrap();
+            if with_tools {
+                assert_eq!(
+                    crate::chat_template::tojson_hit_calls() - hits_before,
+                    2,
+                    "owned_reused must hit list and tool tojson caches"
+                );
+            }
             let owned_fresh = tok
                 .apply_chat_template_with_encoding_owned(wide_messages.clone(), fresh_params, None)
                 .unwrap();
@@ -5275,6 +5283,115 @@ mod tests {
             }
         }
         assert_eq!(reused.kept_tojson_texts(), vec![1]);
+    }
+
+    #[test]
+    fn tiktoken_and_controls_forwards_tools_prefix_and_generation_prompt() {
+        let vocab = full_byte_tiktoken_model();
+        let tpl_marked = "{% set open = '[INST{}]'.format(':x') %}\
+                          {% set close = '[/INST{}]'.format(':x') %}\
+                          {% if tools %}T={{ tools|tojson }}|{{ tools[0]|tojson }};{% endif %}\
+                          {% for m in messages %}{{ open }}{{ m.role }}:{{ m.content }}{{ close }}{% endfor %}\
+                          {% if add_generation_prompt %}{{ open }}assistant:{% endif %}";
+        let tpl_plain = "{% if tools %}T={{ tools|tojson }}|{{ tools[0]|tojson }};{% endif %}\
+                         {% for m in messages %}[INST:x]{{ m.role }}:{{ m.content }}[/INST:x]{% endfor %}\
+                         {% if add_generation_prompt %}[INST:x]assistant:{% endif %}";
+        let cfg_marked = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": { "content": "</s:x>", "special": true },
+                "301": { "content": "[INST:x]", "special": true },
+                "302": { "content": "[/INST:x]", "special": true },
+            },
+            "eos_token": "</s:x>",
+            "chat_template": tpl_marked,
+        })
+        .to_string();
+        let cfg_plain = serde_json::json!({ "chat_template": tpl_plain }).to_string();
+        let dir_marked = write_tiktoken_dir(&vocab, &cfg_marked, None);
+        let dir_plain = write_tiktoken_dir(&vocab, &cfg_plain, None);
+        let tok_marked = TiktokenTokenizer::from_dir(dir_marked.path()).unwrap();
+        let tok_plain = TiktokenTokenizer::from_dir(dir_plain.path()).unwrap();
+
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": { "name": "lookup", "parameters": { "type": "object" } }
+        })];
+        let span = [ControlSpan {
+            message: 0,
+            range: 2..10,
+        }];
+        let msgs = vec![serde_json::json!({
+            "role": "user",
+            "content": "hi[INST:x]there",
+        })];
+
+        for tok in [&tok_marked, &tok_plain] {
+            let marked = tok.chat_template.marked();
+            let prepared = PreparedTools::new(tools.clone());
+            // Warm once so the next `_and_controls` render must record two cache hits.
+            let warm_params = ChatTemplateParams {
+                add_generation_prompt: false,
+                tools: Some(prepared.tools()),
+                prepared_tools: Some(&prepared),
+                ..ChatTemplateParams::default()
+            };
+            let no_gen = tok
+                .apply_chat_template_with_encoding_and_controls(
+                    msgs.clone(),
+                    warm_params,
+                    None,
+                    if marked { &span } else { &[] },
+                )
+                .unwrap();
+            assert!(!no_gen.generation_prompt, "marked={marked}");
+            assert!(no_gen.text.contains("lookup"), "marked={marked} tools");
+            assert_eq!(prepared.kept_tojson_texts(), vec![1], "marked={marked}");
+
+            let hits_before = crate::chat_template::tojson_hit_calls();
+            let with_gen_params = ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(prepared.tools()),
+                prepared_tools: Some(&prepared),
+                ..ChatTemplateParams::default()
+            };
+            let with_gen = tok
+                .apply_chat_template_with_encoding_and_controls(
+                    msgs.clone(),
+                    with_gen_params,
+                    Some("[INST:x]raw"),
+                    if marked { &span } else { &[] },
+                )
+                .unwrap();
+            assert_eq!(
+                crate::chat_template::tojson_hit_calls() - hits_before,
+                2,
+                "marked={marked} _and_controls must hit prepared tojson cache"
+            );
+            assert!(with_gen.generation_prompt, "marked={marked}");
+            assert!(
+                with_gen.text.ends_with("[INST:x]assistant:[INST:x]raw"),
+                "marked={marked} tail={}",
+                with_gen.text
+            );
+            assert_ne!(with_gen.text, no_gen.text, "marked={marked}");
+            if marked {
+                let ids = match with_gen.encoding {
+                    PromptEncoding::Deferred(job) => job.run().unwrap().token_ids().to_vec(),
+                    PromptEncoding::FromText => panic!("marked spanned render must be deferred"),
+                };
+                // Template message open + trusted span + template generation open = 3; prefix stays text.
+                assert_eq!(
+                    ids.iter().filter(|&&id| id == 301).count(),
+                    3,
+                    "prefix look-alike must stay text while template and span emit 301"
+                );
+            } else {
+                assert!(
+                    matches!(with_gen.encoding, PromptEncoding::FromText),
+                    "unmarked _and_controls must stay FromText"
+                );
+            }
+        }
     }
 
     #[test]
