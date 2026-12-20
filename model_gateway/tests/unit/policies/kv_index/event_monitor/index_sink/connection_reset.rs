@@ -298,14 +298,7 @@ impl KvEventHost for TestHost {
     ) -> Option<KvEventFeed<NotifyingRow>> {
         let row = self
             .sink
-            .open(
-                ticket,
-                model,
-                worker.base_url(),
-                worker.url(),
-                worker.dp_rank(),
-                false,
-            )
+            .open(ticket, model, worker.url(), worker.dp_rank(), None)
             .ok()?;
         let id = row.id;
         *self.row_id.lock() = Some(id);

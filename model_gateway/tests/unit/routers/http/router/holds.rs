@@ -161,11 +161,10 @@ async fn a_held_chat_passes_at_the_end_of_the_chat_ahead(streamed: bool) {
         );
         let_go.notify_one();
         until("the held chat at its worker", || at_worker() == 2).await;
-        assert_eq!(
-            line(&router),
-            [(1.0, 1.0)],
-            "the first chat's send left the load limit at its end"
-        );
+        until("the first chat's send left the load limit", || {
+            line(&router) == [(1.0, 1.0)]
+        })
+        .await;
         let_go.notify_one();
     };
     tokio::join!(ahead, behind, steps);
@@ -703,7 +702,7 @@ async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool, 
         let_go.notify_one();
         until("the held chat at its worker", || at_worker() == 3).await;
         let after = reads(second + third);
-        assert_eq!(line(&router), after, "the first chat's tokens fell");
+        until("the first chat's tokens fell", || line(&router) == after).await;
         let_go.notify_one();
         let_go.notify_one();
     };
@@ -861,11 +860,11 @@ mod under_controller {
                 assert_eq!(booked(&served, row), 1, "a ticket books no worker");
                 let_go.notify_one();
                 until("the held chat at its worker", || at_worker() == 2).await;
-                assert_eq!(
-                    page.line_and_held().await,
-                    (vec![1.0], vec![0.0]),
-                    "the first chat's send left the load limit at its end"
-                );
+                page.until_reads(
+                    "the first chat's send left the load limit at its end",
+                    (1.0, 0.0),
+                )
+                .await;
                 let_go.notify_one();
             };
             tokio::join!(ahead, behind, steps);

@@ -1743,3 +1743,142 @@ fn a_close_is_said_under_an_admission_and_is_silent_with_none() {
     let engine = hosted(&stock("round_robin"));
     assert_eq!(logged(|| engine.close_admission()), "");
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use smg_worker::identity::basic::RequestCompletionSink;
+
+    #[derive(Debug)]
+    struct DropsLoudly {
+        armed: Arc<AtomicBool>,
+        fired: Arc<AtomicBool>,
+    }
+
+    impl RequestCompletionSink for DropsLoudly {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+
+    impl Drop for DropsLoudly {
+        fn drop(&mut self) {
+            if self.armed.load(SeqCst) {
+                self.fired.store(true, SeqCst);
+                panic!("worker drop");
+            }
+        }
+    }
+
+    let arm = |w: &Arc<dyn Worker>| {
+        let armed = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicBool::new(false));
+        w.set_completion_sink(Some(Arc::new(DropsLoudly {
+            armed: Arc::clone(&armed),
+            fired: Arc::clone(&fired),
+        })));
+        (armed, fired)
+    };
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    // Join path: a new list rebinds a panicking worker while a fresher report clears an overload mark -> reopened=true.
+    {
+        use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+        let queued_limits = json!({
+            "single": [{
+                "limit": 5,
+                "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+            }],
+        });
+        let engine = hosted(&holding(stock("round_robin"), 1, queued_limits, 8));
+        let spare = ready_worker("http://wake-join-spare:8000", MODEL);
+        let outgoing = ready_worker("http://wake-join-drop:8000", MODEL);
+        outgoing.set_status(WorkerStatus::NotReady);
+        let (armed, fired) = arm(&outgoing);
+
+        let snap = |queued: i32| {
+            LoadSnapshot::from_loads_for_test(vec![(
+                spare.url().to_owned(),
+                one_rank_load_reqs_only(queued, 0.0, 0.0),
+            )])
+        };
+        engine.admitted_loads(&snap(6), Instant::now());
+
+        let list1 = PublishedList::new(Arc::from([Arc::clone(&spare), Arc::clone(&outgoing)]));
+        let req1 = request(-100, 0, None, WorkerLists::Single(list1.lent()));
+        let Err(Unplaced::Held(ticket)) = engine.place(&req1) else {
+            panic!(
+                "request must wait while spare is overloaded (queued=6) and outgoing is not ready"
+            );
+        };
+
+        drop(list1);
+        assert_eq!(Arc::strong_count(&outgoing), 2);
+        drop(outgoing);
+        armed.store(true, SeqCst);
+
+        // Pass a fresher snapshot (queued=0) with the joining request so `restated` clears spare's overload mark.
+        let replacement = ready_worker("http://wake-join-drop:8000", MODEL);
+        let list2 = PublishedList::new(Arc::from([Arc::clone(&spare), replacement]));
+        let mut req2 = stated();
+        req2.facts.priority = -100;
+        let mut ask2 = Asks::of(req2, Some(&list2));
+        ask2.loads = Some(snap(0));
+        assert!(
+            matches!(
+                engine.decide_at(&ask2, Instant::now),
+                Err(DecisionRefused::Faulted)
+            ),
+            "deferred drop panic still reaches the engine's catch"
+        );
+        armed.store(false, SeqCst);
+        assert!(fired.load(SeqCst));
+
+        tokio::select! {
+            biased;
+            turn = engine.turn(ticket) => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => panic!("join drop panic lost the ticket wake"),
+        }
+    }
+
+    // Sweep path: upkeep restores a standing ready worker and drops the not-ready panicking one.
+    {
+        let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+        let busy = ready_worker("http://wake-sweep-busy:8000", MODEL);
+        let standing = ready_worker("http://wake-sweep-drop:8000", MODEL);
+        let outgoing = ready_worker("http://wake-sweep-drop:8000", MODEL);
+        outgoing.set_status(WorkerStatus::NotReady);
+        let (armed, fired) = arm(&outgoing);
+
+        let list_standing =
+            PublishedList::new(Arc::from([Arc::clone(&busy), Arc::clone(&standing)]));
+        let seed = request(-100, 0, None, WorkerLists::Single(list_standing.lent()));
+        drop(engine.place(&seed).expect("seed standing list"));
+
+        let list_out = PublishedList::new(Arc::from([Arc::clone(&busy), Arc::clone(&outgoing)]));
+        let req = request(-100, 0, None, WorkerLists::Single(list_out.lent()));
+        let _placed = engine.place(&req).expect("busy has room");
+        let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+            panic!("second request must wait while busy is full and outgoing is not ready");
+        };
+
+        drop(list_out);
+        assert_eq!(Arc::strong_count(&outgoing), 2);
+        drop(outgoing);
+        armed.store(true, SeqCst);
+
+        engine.upkeep(Instant::now() + std::time::Duration::from_secs(1));
+        armed.store(false, SeqCst);
+        assert!(fired.load(SeqCst));
+        assert_eq!(engine.upkeep_faults(), 1);
+
+        tokio::select! {
+            biased;
+            turn = engine.turn(ticket) => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => panic!("sweep drop panic skipped tickets.sweep wake"),
+        }
+        drop(list_standing);
+    }
+}

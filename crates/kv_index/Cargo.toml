@@ -66,5 +66,9 @@ harness = false
 name = "read_tail"
 harness = false
 
+[[bench]]
+name = "applies"
+harness = false
+
 [lints]
 workspace = true

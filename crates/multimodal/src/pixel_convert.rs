@@ -2,13 +2,15 @@
 //! formula writes only after it reproduces them for all 768 bytes.
 #![cfg_attr(target_arch = "aarch64", allow(unsafe_code))]
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use formula::Bf16Formula;
 #[cfg(all(
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
 ))]
 pub(crate) use formula::F16Formula;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use formula::{Bf16Formula, F32Formula};
+pub(crate) use formula::F32Formula;
 
 #[cfg(target_arch = "x86_64")]
 use self::avx2 as vector;
@@ -482,6 +484,36 @@ impl StripWriter for F16Formula {
     }
 }
 
+impl StripWriter for F32Formula {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        4
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        self.write(dst, src, channel);
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _ = (dst, src, channel);
+            match *self {}
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum F32Formula {}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+impl F32Formula {
+    #[inline]
+    pub(crate) fn for_table(_: &PixelNorm, _: &[[f32; 256]; 3]) -> Option<Self> {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct F16FormulaVerdict(Option<F16Formula>);
 
@@ -516,8 +548,20 @@ impl F16Formula {
         None
     }
 
+    #[inline]
+    pub(crate) fn reproducing(_: &PixelNorm, _: &[[[u8; 2]; 256]; 3]) -> Option<Self> {
+        #[cfg(test)]
+        tests::f16_formula_probe::record_for_norm();
+        None
+    }
+
     #[inline(always)]
     pub(crate) fn write_run(self, _: &mut [u8], _: &[u8], _: usize) {
+        match self {}
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_patches(self, _: &mut [u8], _: &[u8], _: &PatchGrid, _: [[u8; 2]; 3]) {
         match self {}
     }
 }
@@ -1186,6 +1230,17 @@ mod formula {
             })?
         }
 
+        /// Returns a validated `float16` formula when every byte matches `levels`.
+        #[inline(never)]
+        pub(crate) fn reproducing(norm: &PixelNorm, levels: &[[[u8; 2]; 256]; 3]) -> Option<Self> {
+            #[cfg(test)]
+            super::tests::f16_formula_probe::record_for_norm();
+            vector::detected_f16c().then(|| {
+                let tables = levels.map(|ch| ch.map(u16::from_le_bytes));
+                Self::check(norm, &tables, true)
+            })?
+        }
+
         pub(super) fn check(
             norm: &PixelNorm,
             tables: &[[u16; 256]; 3],
@@ -1213,10 +1268,24 @@ mod formula {
             super::tests::f16_formula_probe::record();
             vector::write_f16_affine(dst, src, self.slope[channel], self.intercept[channel]);
         }
+
+        /// Writes `layout`'s patches from interleaved RGB `rgb` as `float16` bytes.
+        #[inline(always)]
+        pub(crate) fn write_patches(
+            self,
+            dst: &mut [u8],
+            rgb: &[u8],
+            layout: &PatchGrid,
+            pad: [[u8; 2]; 3],
+        ) {
+            #[cfg(test)]
+            super::tests::f16_formula_probe::record();
+            vector::write_f16_patches_affine(dst, rgb, layout, pad, (self.slope, self.intercept));
+        }
     }
 
     /// `(byte * scale - offset) / divisor` in `f32` on the vector unit.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub(crate) struct F32Formula {
         scale: f32,
         offset: [f32; 3],
@@ -1224,6 +1293,21 @@ mod formula {
     }
 
     impl F32Formula {
+        /// Verifies all 768 table words after finite and non-zero-divisor checks;
+        /// deliberately x86-64-only (not measured on NEON).
+        pub(crate) fn for_table(norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<Self> {
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (norm, table);
+            #[cfg(target_arch = "x86_64")]
+            if norm.scale.is_finite()
+                && norm.offset.iter().all(|v| v.is_finite())
+                && norm.divisor.iter().all(|&d| d.is_finite() && d != 0.0)
+            {
+                return Self::reproducing(norm, &table.map(|c| c.map(f32::to_bits)));
+            }
+            None
+        }
+
         pub(crate) fn reproducing(norm: &PixelNorm, tables: &[[u32; 256]; 3]) -> Option<Self> {
             if !vector::detected() {
                 return None;
@@ -2130,6 +2214,124 @@ mod avx2 {
         for (out, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
             *out = super::f32_to_f16_bits(f32::from(v) * slope + intercept).to_le_bytes();
         }
+    }
+
+    /// Sixteen interleaved RGB pixels gathered and converted to three 32-byte `float16` runs.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    macro_rules! f16_patch_words {
+        ($pixels:expr, $masks:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+            [0, 1, 2].map(|ch| {
+                let bytes = gathered($pixels, $masks[ch]);
+                f16_words!(bytes, $slope[ch], $intercept[ch], $mul_add)
+            })
+        }};
+    }
+
+    /// Walks `layout`'s rows converting interleaved RGB pixels to `float16` patch words.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    macro_rules! write_f16_patches_body {
+        (
+            $dst:expr,
+            $rgb:expr,
+            $layout:expr,
+            $pad:expr,
+            $slope:expr,
+            $intercept:expr,
+            $mul_add:ident
+        ) => {{
+            let masks: [[__m128i; 3]; 3] = bytemuck::must_cast(GATHER);
+            let slope = $slope.map(|v| _mm256_set1_ps(v));
+            let intercept = $intercept.map(|v| _mm256_set1_ps(v));
+            $layout.rows($dst, $rgb, $pad, |cells, pixels| 'done: {
+                let [red, green, blue]: [&mut [u8]; 3] = cells;
+                let (red_steps, red_tail) = red.as_chunks_mut::<32>();
+                let (green_steps, green_tail) = green.as_chunks_mut::<32>();
+                let (blue_steps, blue_tail) = blue.as_chunks_mut::<32>();
+                let mut rest = pixels;
+                for ((r, g), b) in red_steps.iter_mut().zip(green_steps).zip(blue_steps) {
+                    let Some((window, after)) = rest.split_first_chunk::<48>() else {
+                        break 'done;
+                    };
+                    [*r, *g, *b] = f16_patch_words!(*window, masks, slope, intercept, $mul_add);
+                    rest = after;
+                }
+                if red_tail.is_empty() {
+                    break 'done;
+                }
+                let window = match rest.first_chunk::<48>() {
+                    Some(window) => *window,
+                    None => load_head::<48>(rest),
+                };
+                let [r, g, b] = f16_patch_words!(window, masks, slope, intercept, $mul_add);
+                store_head(red_tail, &r);
+                store_head(green_tail, &g);
+                store_head(blue_tail, &b);
+            });
+        }};
+    }
+
+    /// Writes `layout`'s patches from interleaved RGB `rgb` via AVX2+F16C affine math.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[cfg_attr(
+        not(target_feature = "fma"),
+        multiversion(targets("x86_64+avx2+fma+f16c", "x86_64+avx2+f16c"))
+    )]
+    #[cfg_attr(target_feature = "fma", multiversion(targets("x86_64+avx2+fma+f16c")))]
+    pub(super) fn write_f16_patches_affine(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        affine: ([f32; 3], [f32; 3]),
+    ) {
+        multiversion::target::match_target! {
+            "x86_64+avx2+fma+f16c" => write_f16_patches_fma_f16c(dst, rgb, layout, pad, affine),
+            "x86_64+avx2+f16c" => write_f16_patches_avx2_f16c(dst, rgb, layout, pad, affine),
+            _ => write_f16_patches_scalar(dst, rgb, layout, pad, affine),
+        }
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn write_f16_patches_fma_f16c(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        (slope, intercept): ([f32; 3], [f32; 3]),
+    ) {
+        write_f16_patches_body!(dst, rgb, layout, pad, slope, intercept, fma_op);
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[target_feature(enable = "avx2,f16c")]
+    fn write_f16_patches_avx2_f16c(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        (slope, intercept): ([f32; 3], [f32; 3]),
+    ) {
+        write_f16_patches_body!(dst, rgb, layout, pad, slope, intercept, mul_add_op);
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    fn write_f16_patches_scalar(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        (slope, intercept): ([f32; 3], [f32; 3]),
+    ) {
+        layout.rows(dst, rgb, pad, |cells, pixels| {
+            let pixels = pixels.as_chunks::<3>().0;
+            for (ch, cells) in cells.into_iter().enumerate() {
+                for (out, px) in cells.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                    let v = f32::from(px[ch]) * slope[ch] + intercept[ch];
+                    *out = super::f32_to_f16_bits(v).to_le_bytes();
+                }
+            }
+        });
     }
 
     #[cfg(all(test, not(all(target_feature = "avx2", target_feature = "f16c"))))]
@@ -4757,8 +4959,9 @@ mod tests {
             vision::{
                 preprocessor_config::PreProcessorConfig,
                 processors::{
-                    Gemma4Processor, Glm53FlashProcessor, MiniMaxM3VisionProcessor,
-                    Qwen2VLProcessor, Qwen3OmniVisionProcessor, Qwen3VLProcessor,
+                    Gemma4Processor, Glm53FlashProcessor, KimiK25Processor, KimiK3Processor,
+                    MiniMaxM3VisionProcessor, Qwen2VLProcessor, Qwen3OmniVisionProcessor,
+                    Qwen3VLProcessor,
                 },
             },
             VisionPreProcessor,
@@ -4896,9 +5099,21 @@ mod tests {
         let glm_fb = check_ctor("glm_fb", 1, || {
             Glm53FlashProcessor::from_config_for(&fb_cfg, crate::Modality::Image).unwrap()
         });
+        let k25_new = check_ctor("k25_new", 1, KimiK25Processor::new);
+        let k25_def = check_ctor("k25_def", 1, KimiK25Processor::default);
+        let k25_cfg = check_ctor("k25_cfg", 1, || {
+            KimiK25Processor::from_preprocessor_config(&min_cfg)
+        });
+        let k3_new = check_ctor("k3_new", 1, KimiK3Processor::new);
+        let k3_def = check_ctor("k3_def", 1, KimiK3Processor::default);
+        let k3_cfg = check_ctor("k3_cfg", 1, || {
+            KimiK3Processor::from_preprocessor_config(&min_cfg)
+        });
         let q3_clone = check_ctor("q3_clone", 0, || q3_cfg.clone());
         let g4_clone = check_ctor("g4_clone", 0, || g4_new.clone());
         let glm_clone = check_ctor("glm_clone", 0, || glm_cfg.clone());
+        let k25_clone = check_ctor("k25_clone", 0, || k25_cfg.clone());
+        let k3_clone = check_ctor("k3_clone", 0, || k3_cfg.clone());
         let _ = (
             &q2_fb,
             &q3_for,
@@ -4908,6 +5123,8 @@ mod tests {
             &m3_new,
             &m3_cfg,
             &m3_fb,
+            &k25_def,
+            &k3_def,
         );
 
         #[cfg(all(
@@ -4945,7 +5162,7 @@ mod tests {
                 .write_as(EncoderDtype::Float16);
             assert_eq!(got, want, "{name} f16 bytes");
         }
-        let procs: [(&str, &dyn VisionPreProcessor, bool); 16] = [
+        let procs: [(&str, &dyn VisionPreProcessor, bool); 22] = [
             ("q2_new", &q2_new, expect_f16),
             ("q2_def", &q2_def, expect_f16),
             ("q2_cfg", &q2_cfg, expect_f16),
@@ -4962,6 +5179,12 @@ mod tests {
             ("glm_cfg", &glm_cfg, expect_f16),
             ("glm_clone", &glm_clone, expect_f16),
             ("glm_fb", &glm_fb, false),
+            ("k25_new", &k25_new, expect_f16),
+            ("k25_cfg", &k25_cfg, expect_f16),
+            ("k25_clone", &k25_clone, expect_f16),
+            ("k3_new", &k3_new, expect_f16),
+            ("k3_cfg", &k3_cfg, expect_f16),
+            ("k3_clone", &k3_clone, expect_f16),
         ];
 
         for (name, proc, expect_formula) in procs {

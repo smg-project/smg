@@ -68,9 +68,10 @@ use crate::{
                     stream_startup_channel,
                     streaming::{
                         attach_mcp_server_label, with_issued_session, ChatChunkParts,
-                        ResponseStreamEventEmitter, StreamStartupSender, ToolCallParts,
+                        ResponseStreamEventEmitter, ToolCallParts,
                     },
-                    writes_record, BackgroundStream, ResponsesContext,
+                    writes_record, BackgroundStream, LoadedHistory, ResponsesContext,
+                    StreamStartupSender,
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
@@ -83,6 +84,7 @@ use crate::{
 pub(super) async fn convert_chat_stream_to_responses_stream(
     ctx: &ResponsesContext,
     chat_request: Arc<ChatCompletionRequest>,
+    message_index_map: Arc<Vec<Option<usize>>>,
     effective_tools: Option<Vec<ResponseTool>>,
     params: ResponsesCallContext,
     original_request: &Arc<ResponsesRequest>,
@@ -97,13 +99,12 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         .pipeline
         .execute_chat(
             chat_request,
+            Some(message_index_map),
             params.headers,
             params.model_id,
             ctx.components.clone(),
             Some(iteration_charge(&params.tenant_request_meta)),
             Some(reservation.clone()),
-            None,
-            // Check status before forwarding, so no startup barrier is needed.
             None,
         )
         .await;
@@ -579,7 +580,7 @@ async fn process_and_transform_sse_stream(
 /// restrictions. Stream each turn while collecting calls for the loop.
 pub(super) async fn execute_tool_loop_streaming(
     ctx: &ResponsesContext,
-    current_request: ResponsesRequest,
+    loaded: LoadedHistory,
     original_request: &Arc<ResponsesRequest>,
     params: ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
@@ -594,27 +595,36 @@ pub(super) async fn execute_tool_loop_streaming(
 
     let ctx_clone = ctx.clone();
     let original_request_clone = Arc::clone(original_request);
+    let is_background = background.is_some();
+    debug_assert_eq!(original_request.background.unwrap_or(false), is_background);
     let tx = match &background {
         Some(_) => BackgroundStream::detach(tx),
         None => tx,
     };
 
+    let mut startup = Some(startup_tx);
     let tool_loop = async move {
         match execute_tool_loop_streaming_internal(
             &ctx_clone,
-            current_request,
+            loaded,
             &original_request_clone,
             params,
             mcp_servers,
             tx.clone(),
-            Some(startup_tx),
+            &mut startup,
+            is_background,
             entered,
         )
         .await
         {
             Ok(()) => Ok(()),
-            Err(e) => {
+            Err(LoopError::PreStartup(error)) => Err(error),
+            Err(LoopError::ToolLoop(e)) => {
                 warn!("Streaming tool loop error: {}", e);
+                if let Some(startup) = startup.take() {
+                    let response = error::internal_error("tool_loop_error", e);
+                    return Err(reject_before_start(startup, response, is_background).await);
+                }
                 utils::send_error_sse(&tx, &e, "tool_loop_error").await;
                 Err(json!({ "code": "tool_loop_error", "message": e }))
             }
@@ -636,6 +646,53 @@ pub(super) async fn execute_tool_loop_streaming(
     }
 
     await_stream_startup(startup_rx, rx).await
+}
+
+enum LoopError {
+    PreStartup(Value),
+    ToolLoop(String),
+}
+
+impl From<String> for LoopError {
+    fn from(message: String) -> Self {
+        Self::ToolLoop(message)
+    }
+}
+
+async fn reject_before_start(
+    startup: StreamStartupSender,
+    response: Response,
+    is_background: bool,
+) -> Value {
+    if !is_background {
+        let _ = startup.send(Err(response));
+        return Value::Null;
+    }
+    let (error, response) = background::split_error(response).await;
+    let _ = startup.send(Err(response));
+    error
+}
+
+async fn emit_stream_preamble(
+    emitter: &mut ResponseStreamEventEmitter,
+    session: &McpToolSession<'_>,
+    background: bool,
+    tx: &SseSender,
+) -> Result<(), String> {
+    emitter.send_created(tx).await?;
+    if background {
+        let event = emitter.emit_queued();
+        emitter.send_event(&event, tx).await?;
+    }
+    emitter.send_in_progress(tx).await?;
+    for binding in session.mcp_servers() {
+        let tools_for_server = session.list_tools_for_binding(binding);
+        let list_error = binding.list_error.as_deref();
+        emitter
+            .emit_mcp_list_tools_sequence(&binding.label, &tools_for_server, list_error, tx)
+            .await?;
+    }
+    Ok(())
 }
 
 struct CallSite<'a> {
@@ -809,14 +866,19 @@ impl Turns {
 )]
 async fn execute_tool_loop_streaming_internal(
     ctx: &ResponsesContext,
-    mut current_request: ResponsesRequest,
+    loaded: LoadedHistory,
     original_request: &Arc<ResponsesRequest>,
     params: ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
     tx: SseSender,
-    mut startup: Option<StreamStartupSender>,
+    startup: &mut Option<StreamStartupSender>,
+    is_background: bool,
     entered: Option<RequestStarted>,
-) -> Result<(), String> {
+) -> Result<(), LoopError> {
+    let LoadedHistory {
+        request: mut current_request,
+        input_item_indices,
+    } = loaded;
     let mut state = ToolLoopState::default();
     let max_tool_calls = original_request.max_tool_calls.map(|n| n as usize);
 
@@ -840,20 +902,13 @@ async fn execute_tool_loop_streaming_internal(
     emitter.set_original_request(Arc::clone(original_request));
     emitter.set_effective_tools(current_request.tools.clone());
 
-    emitter.send_created(&tx).await?;
-    if original_request.background.unwrap_or(false) {
-        let event = emitter.emit_queued();
-        emitter.send_event(&event, &tx).await?;
-    }
-    emitter.send_in_progress(&tx).await?;
-
     let mcp_chat_tools = convert_mcp_tools_to_chat_tools(&session);
     trace!(
         "Streaming: Converted {} MCP tools to chat format",
         mcp_chat_tools.len()
     );
 
-    let mut mcp_list_tools_emitted = false;
+    let mut stream_opened = false;
 
     let mut turn_entered = entered;
 
@@ -862,40 +917,33 @@ async fn execute_tool_loop_streaming_internal(
     let turns = 'turns: loop {
         trace!("Streaming MCP tool loop iteration {}", state.iteration);
 
-        if !mcp_list_tools_emitted {
-            for binding in session.mcp_servers() {
-                let tools_for_server = session.list_tools_for_binding(binding);
-                let list_error = binding.list_error.as_deref();
-
-                if let Err(message) = emitter
-                    .emit_mcp_list_tools_sequence(
-                        &binding.label,
-                        &tools_for_server,
-                        list_error,
-                        &tx,
-                    )
-                    .await
-                {
-                    break 'turns Turns::left_or(&tx, message)?;
-                }
+        if !is_background
+            && (tx.is_closed() || startup.as_ref().is_some_and(StreamStartupSender::is_closed))
+        {
+            if startup.is_some() {
+                return Ok(());
             }
-            mcp_list_tools_emitted = true;
+            break 'turns Turns::ClientLeft { between: true };
         }
 
-        let mut chat_request = match conversions::responses_to_chat_in_tool_loop(
+        let converted = conversions::responses_to_chat_in_tool_loop_mapped(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
-        ) {
-            Ok(request) => request,
+            &input_item_indices,
+        );
+        let (mut chat_request, input_indices) = match converted {
+            Ok(converted) => converted,
             Err(e) => {
                 let message = e.to_string();
-                if startup.is_some() {
-                    let response = error::bad_request(e.code(), message.clone());
-                    let _ = signal_stream_startup(&mut startup, Err(response));
-                    return Ok(());
+                if let Some(startup) = startup.take() {
+                    let response = error::bad_request(e.code(), message);
+                    return Err(LoopError::PreStartup(
+                        reject_before_start(startup, response, is_background).await,
+                    ));
                 }
-                return Err(message);
+                warn!("Streaming tool loop conversion error: {}", message);
+                break Turns::Failed(json!({ "code": e.code(), "message": message }));
             }
         };
 
@@ -905,11 +953,12 @@ async fn execute_tool_loop_streaming_internal(
         state.iteration += 1;
         Metrics::record_mcp_tool_iteration(&current_request.model);
 
-        let startup_pending = startup.is_some();
         let reservation = Arc::new(RateLimitCell::new());
         let chat_request = Arc::new(chat_request);
+        let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat(
             Arc::clone(&chat_request),
+            Some(Arc::clone(&input_indices)),
             params.headers.clone(),
             params.model_id.clone(),
             ctx.components.clone(),
@@ -917,7 +966,6 @@ async fn execute_tool_loop_streaming_internal(
             Some(reservation.clone()),
             // Tool-loop iterations are not retried.
             None,
-            startup.take(),
         );
         let response = match turn_entered {
             Some(entered) => entered.scope(generation).await,
@@ -926,8 +974,10 @@ async fn execute_tool_loop_streaming_internal(
 
         if !response.status().is_success() {
             reservation.close_unsettled().await;
-            if startup_pending {
-                return Ok(());
+            if let Some(startup) = startup.take() {
+                return Err(LoopError::PreStartup(
+                    reject_before_start(startup, response, is_background).await,
+                ));
             }
             if response.extensions().get::<ReportedRefusal>().is_some() {
                 debug!(
@@ -941,6 +991,20 @@ async fn execute_tool_loop_streaming_internal(
                 );
             }
             break Turns::Failed(background::error_object(response).await);
+        }
+
+        if startup.is_some() {
+            let issued = response.extensions().get::<IssuedHeader>().cloned();
+            let _ = signal_stream_startup(startup, Ok(issued));
+        }
+
+        if !stream_opened {
+            if let Err(message) =
+                emit_stream_preamble(&mut emitter, &session, is_background, &tx).await
+            {
+                break 'turns Turns::left_or(&tx, message)?;
+            }
+            stream_opened = true;
         }
 
         // Until this generation reports a finish, never reuse the previous turn's finish reason.
@@ -958,7 +1022,7 @@ async fn execute_tool_loop_streaming_internal(
                 }
                 Err(error) => break Turns::Failed(error),
             };
-        folded.take_back(chat_request);
+        folded.take_back(chat_request, input_indices);
         state.record_usage(accumulated_response.usage.as_ref());
         if accumulated_response
             .choices
@@ -1047,7 +1111,8 @@ async fn execute_tool_loop_streaming_internal(
                 ctx.request_context.clone(),
                 &tx,
             )
-            .await;
+            .await
+            .map_err(LoopError::from);
         }
     };
     let terminal_usage = state.usage.as_ref().map(|usage| json!(usage));

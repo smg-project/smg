@@ -245,14 +245,10 @@ impl GrpcRouter {
         response
     }
 
-    /// The chat request as the pipeline takes it: validated, its `model`
-    /// field canonical, in the `Arc` the request context holds. Done before
-    /// the async hops of [`Self::route_chat_impl`], so that only the handle
-    /// travels through their state machines, not a copy of the 1 KiB request
-    /// per hop.
+    /// Resolve the route once. Keep the requested name until the chat context selects its wire.
     fn chat_request_for_pipeline(
         &self,
-        mut body: Arc<ChatCompletionRequest>,
+        body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Result<(Arc<ChatCompletionRequest>, String), Response> {
         if let Err(response) = super::validate_text_only_output(&body) {
@@ -261,18 +257,7 @@ impl GrpcRouter {
 
         debug!("Processing chat completion request for model: {}", model_id);
 
-        // Canonicalize once, up front, so every dispatch attempt (and the
-        // reservation) targets the same model -- see
-        // `resolve_canonical_model_id`'s doc comment. The body's own `model`
-        // field is rewritten to match: by this point `model_id_cloned` is
-        // already canonical, so `RequestContext::new`'s own alias resolve
-        // would no-op and otherwise leave the alias sitting in the body for
-        // response metadata and parser selection to read.
-        let model_id_cloned = self.resolve_canonical_model_id(model_id);
-        if body.model != model_id_cloned {
-            Arc::make_mut(&mut body).model.clone_from(&model_id_cloned);
-        }
-        Ok((body, model_id_cloned))
+        Ok((body, self.resolve_canonical_model_id(model_id)))
     }
 
     async fn route_chat_impl(
@@ -291,13 +276,13 @@ impl GrpcRouter {
                 pipeline
                     .execute_chat(
                         body,
+                        None,
                         headers.cloned(),
                         model_id,
                         self.shared_components.clone(),
                         Some(tenant_meta.clone()),
                         Some(rate_limit_cell),
                         Some(&retry_config),
-                        None,
                     )
                     .await
             },

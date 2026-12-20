@@ -8569,6 +8569,43 @@ mod native_loads_tests {
     }
 
     #[tokio::test]
+    async fn pushed_pinned_dp_decode_ranks_publish_decode_slots() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        let grpc = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+        };
+        let decode_ranks: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|rank| {
+                reg_worker(&reg, "grpc://verified-pinned-decode.invalid:50051", |b| {
+                    grpc(b).worker_type(WorkerType::Decode).dp_config(rank, 4)
+                })
+            })
+            .collect();
+        let active_usages = [0.65, 0.03, 0.25, 0.0];
+        for (rank, (worker, &active)) in decode_ranks.iter().zip(&active_usages).enumerate() {
+            let record = crate::common_proto::EngineLoad {
+                running_requests: if active > 0.0 { 3 } else { 0 },
+                max_total_num_tokens: Some(128_000),
+                token_usage: 0.9,
+                active_token_usage: Some(active),
+                dp_rank_count: Some(4),
+                ..Default::default()
+            };
+            mon.apply_pushed_load(worker, rank as i32, &record, at);
+        }
+        mon.flush_pushed();
+        let snapshot = mon.load_state.snapshot();
+        assert!(snapshot.all_decodes_measured());
+        for (worker, expected) in decode_ranks.iter().zip([83_200, 3_840, 32_000, 0]) {
+            let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
+            let idx = (slot.expect("pushed pinned decode rank measured").get() - 1) as usize;
+            assert_eq!(snapshot.decode_pages()[idx / 256][idx % 256], expected);
+        }
+    }
+
+    #[tokio::test]
     async fn incomplete_placeholder_unstated_and_mixed_pushed_sets_stay_unverified() {
         let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
         let at = Instant::now();

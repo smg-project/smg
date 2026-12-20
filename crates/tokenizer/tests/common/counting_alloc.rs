@@ -15,21 +15,28 @@ pub static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static CALLS: Cell<usize> = const { Cell::new(0) };
+    static BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn calls() -> usize {
     CALLS.with(Cell::get)
 }
 
-fn count_call() {
-    CALLS.with(|calls| calls.set(calls.get() + 1));
+/// Bytes requested by the calling thread so far (matching `ALLOCATED` per thread).
+pub fn bytes() -> usize {
+    BYTES.with(Cell::get)
+}
+
+fn count_call(n: usize) {
+    CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
+    BYTES.with(|b| b.set(b.get().wrapping_add(n)));
 }
 
 pub struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_call();
+        count_call(layout.size());
         ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
         LIVE.fetch_add(layout.size(), Ordering::Relaxed);
         // SAFETY: the same layout contract as the caller's, forwarded to the system allocator.
@@ -43,8 +50,9 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count_call();
-        ALLOCATED.fetch_add(new_size.saturating_sub(layout.size()), Ordering::Relaxed);
+        let delta = new_size.saturating_sub(layout.size());
+        count_call(delta);
+        ALLOCATED.fetch_add(delta, Ordering::Relaxed);
         if new_size >= layout.size() {
             LIVE.fetch_add(new_size - layout.size(), Ordering::Relaxed);
         } else {
