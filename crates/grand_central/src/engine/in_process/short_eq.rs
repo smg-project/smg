@@ -2,7 +2,10 @@
 
 #[inline(always)]
 fn ends_eq<const N: usize>(a: &[u8], b: &[u8]) -> bool {
-    debug_assert!(a.len() >= N && b.len() >= N);
+    debug_assert!(
+        a.len() >= N && b.len() >= N,
+        "both slices are at least a chunk long"
+    );
     a.first_chunk::<N>() == b.first_chunk::<N>() && a.last_chunk::<N>() == b.last_chunk::<N>()
 }
 
@@ -16,13 +19,19 @@ fn chunk16_xor(a: Option<&[u8; 16]>, b: Option<&[u8; 16]>) -> u128 {
 
 #[inline(always)]
 fn ends16_xor(a: &[u8], b: &[u8]) -> u128 {
-    debug_assert!(a.len() >= 16 && b.len() >= 16);
+    debug_assert!(
+        a.len() >= 16 && b.len() >= 16,
+        "both slices are at least a chunk long"
+    );
     chunk16_xor(a.first_chunk(), b.first_chunk()) | chunk16_xor(a.last_chunk(), b.last_chunk())
 }
 
 #[inline(always)]
 fn ends32_eq(a: &[u8], b: &[u8]) -> bool {
-    debug_assert!(a.len() >= 32 && b.len() >= 32);
+    debug_assert!(
+        a.len() >= 32 && b.len() >= 32,
+        "both slices are at least a chunk long"
+    );
     let head = a.first_chunk::<32>().zip(b.first_chunk::<32>());
     let tail = a.last_chunk::<32>().zip(b.last_chunk::<32>());
     matches!((head, tail), (Some((a0, b0)), Some((a1, b1))) if (ends16_xor(a0, b0) | ends16_xor(a1, b1)) == 0)

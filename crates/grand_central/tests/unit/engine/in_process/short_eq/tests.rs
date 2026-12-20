@@ -92,9 +92,30 @@ fn utf8_and_case_sensitivity() {
     }
 }
 
+#[test]
+fn matching_bit_flips_across_chunks_do_not_cancel() {
+    let a32 = [b'a'; 32];
+    let mut b32 = a32;
+    b32[0] ^= 0x01;
+    b32[16] ^= 0x01;
+    assert!(!bytes_eq(&a32, &b32));
+    assert!(!bytes_eq(&b32, &a32));
+    assert!(!outlined_bytes(&a32, &b32));
+    assert!(!outlined_bytes(&b32, &a32));
+
+    let a64 = [b'a'; 64];
+    let mut b64 = a64;
+    b64[0] ^= 0x01;
+    b64[32] ^= 0x01;
+    assert!(!bytes_eq(&a64, &b64));
+    assert!(!bytes_eq(&b64, &a64));
+    assert!(!outlined_bytes(&a64, &b64));
+    assert!(!outlined_bytes(&b64, &a64));
+}
+
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "a.len() >= N && b.len() >= N")]
+#[should_panic(expected = "both slices are at least a chunk long")]
 fn ends_eq_rejects_short_slices() {
     let _ = ends_eq::<8>(b"a", b"b");
 }
