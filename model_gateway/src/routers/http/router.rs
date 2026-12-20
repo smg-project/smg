@@ -1072,6 +1072,10 @@ impl Router {
                     }
                     return Some(Carried::Placed(placed));
                 }
+                HandedBackOutcome::PutOut(answer) => {
+                    drop(preemptible);
+                    answer
+                }
                 HandedBackOutcome::Refusal(refusal) => {
                     drop(preemptible);
                     self.selection_answer(STREAMED_SITE, served, refusal)
@@ -2668,6 +2672,7 @@ enum SelectionRefusal {
 
 enum HandedBackOutcome {
     Placed(placement::Placed),
+    PutOut(Response),
     Refusal(SelectionRefusal),
 }
 
@@ -2735,16 +2740,24 @@ pub(crate) fn take_handback(
     }
     let carried = caller.extension::<HandedBack>()?;
     let (outcome, wait) = carried.take_all();
-    drop(wait);
     let canonical = registry.resolve_model_alias(model_id);
-    if carried.model.as_ref() == canonical.as_deref().unwrap_or(model_id) {
-        if let Some(HandedBackOutcome::Refusal(SelectionRefusal::Ready(mut answer))) = outcome {
-            mark_non_retryable(&mut answer);
-            return Some(answer);
+    let same_model = carried.model.as_ref() == canonical.as_deref().unwrap_or(model_id);
+    let answer = match (same_model, outcome) {
+        (true, Some(HandedBackOutcome::PutOut(answer))) => Some(answer),
+        (true, Some(HandedBackOutcome::Placed(_))) => {
+            wait.as_ref().filter(|wait| !wait.commit()).map(|wait| {
+                let mut noop = Context::from_waker(std::task::Waker::noop());
+                placement::poll_preemptible(wait, &mut noop)
+                    .unwrap_or_else(|| placement::preempted(Some(std::num::NonZeroU16::MIN)))
+            })
         }
-    }
-    drop(outcome);
-    None
+        _ => None,
+    };
+    drop(wait);
+    answer.map(|mut answer| {
+        mark_non_retryable(&mut answer);
+        answer
+    })
 }
 
 #[derive(Clone)]
@@ -3549,9 +3562,7 @@ async fn watch_handed_back<W: Future<Output = Response>>(
             (Some(answer), Poll::Pending) => {
                 let mut guard = state.lock();
                 if matches!(guard.outcome, Some(HandedBackOutcome::Placed(_))) {
-                    let old = guard
-                        .outcome
-                        .replace(HandedBackOutcome::Refusal(SelectionRefusal::Ready(answer)));
+                    let old = guard.outcome.replace(HandedBackOutcome::PutOut(answer));
                     drop(guard);
                     drop((old, wait));
                     Poll::Pending
