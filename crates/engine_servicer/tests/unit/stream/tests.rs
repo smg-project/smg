@@ -15,16 +15,19 @@ use crate::{
     requests::RequestRegistry,
 };
 
-fn request_metrics() -> Arc<RequestMetrics> {
-    let identity = Identity {
+fn identity() -> Identity {
+    Identity {
         model: "served".to_string(),
         wire: "test",
         ranks: 1,
         max_model_len: 100,
         matches_string_stops: true,
         processes_media: false,
-    };
-    ServicerMetrics::new(&identity, false)
+    }
+}
+
+fn request_metrics() -> Arc<RequestMetrics> {
+    ServicerMetrics::new(&identity(), false)
         .expect("metrics without a listener")
         .request(Instant::now(), None, 0, None, 1)
 }
@@ -106,7 +109,10 @@ impl Choice for Scripted {
     }
 }
 
-fn request(choices: Vec<Scripted>) -> (Arc<RequestRegistry>, RequestStream<Scripted>) {
+fn request_with(
+    choices: Vec<Scripted>,
+    metrics: Arc<RequestMetrics>,
+) -> (Arc<RequestRegistry>, RequestStream<Scripted>) {
     let registry = Arc::new(RequestRegistry::default());
     let (registration, cancel) = registry.register("r1").expect("a fresh id");
     let mut all = Choices::new();
@@ -115,8 +121,12 @@ fn request(choices: Vec<Scripted>) -> (Arc<RequestRegistry>, RequestStream<Scrip
     }
     (
         registry,
-        RequestStream::new(all, cancel, registration, request_metrics()),
+        RequestStream::new(all, cancel, registration, metrics),
     )
+}
+
+fn request(choices: Vec<Scripted>) -> (Arc<RequestRegistry>, RequestStream<Scripted>) {
+    request_with(choices, request_metrics())
 }
 
 #[test]
@@ -273,7 +283,7 @@ async fn a_shutdown_with_nothing_open_ends_the_stream_without_a_status() {
 }
 
 #[tokio::test]
-async fn abort_and_shutdown_yield_valid_terminals_before_a_terminal_error() {
+async fn an_abort_yields_valid_terminals_before_a_terminal_error() {
     let (registry, mut stream) = request(vec![
         Scripted::parked(&[], "length"),
         Scripted::parked_err(&[], Status::internal("bad handle")),
@@ -294,31 +304,28 @@ async fn abort_and_shutdown_yield_valid_terminals_before_a_terminal_error() {
     assert_eq!(status.code(), Code::Internal);
     assert_eq!(status.message(), "bad handle");
     assert!(stream.next().await.is_none());
+}
 
-    let servicer_metrics = ServicerMetrics::new(
-        &Identity {
-            model: "served".to_string(),
-            wire: "test",
-            ranks: 1,
-            max_model_len: 100,
-            matches_string_stops: true,
-            processes_media: false,
-        },
-        true,
-    )
-    .expect("metrics recorder");
-    let registry = Arc::new(RequestRegistry::default());
-    let (registration, cancel) = registry.register("r1").expect("a fresh id");
-    let mut all = Choices::new();
-    all.push(Scripted::parked_err(&[], Status::internal("bad handle")));
-    all.push(Scripted::open(&[]));
-    let mut stream = RequestStream::new(
-        all,
-        cancel,
-        registration,
-        servicer_metrics.request(Instant::now(), Some(0), 0, None, 2),
+#[tokio::test]
+async fn a_shutdown_yields_valid_terminals_before_a_failing_held_terminal_and_counts_an_open_sibling_as_cut(
+) {
+    let servicer_metrics = ServicerMetrics::new(&identity(), true).expect("metrics recorder");
+    let (registry, mut stream) = request_with(
+        vec![
+            Scripted::parked(&[], "length"),
+            Scripted::parked_err(&[], Status::internal("bad handle")),
+            Scripted::parked(&[], "stop"),
+            Scripted::open(&[]),
+        ],
+        servicer_metrics.request(Instant::now(), Some(0), 0, None, 4),
     );
     registry.cancel_all().unwrap();
+    let mut done = [
+        stream.next().await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
+    ];
+    done.sort_unstable();
+    assert_eq!(done, ["length", "stop"]);
     let status = stream
         .next()
         .await
