@@ -377,11 +377,13 @@ impl NamespaceCrdtEngine for LwwEngine {
             if !self.key_is_tombstoned_or_unknown(&key) {
                 continue;
             }
+            // GC holds no clone so count 1 means map-only; keep tombstone while key_locks holds it.
             self.key_locks.remove_if(&key, |_, lock| {
-                Arc::strong_count(lock) <= 2 && lock.try_lock().is_some()
+                Arc::strong_count(lock) <= 1 && lock.try_lock().is_some()
             });
             let was_removed = self.metadata.remove_if(&key, |_, versions| {
                 !self.store.contains_key(&key)
+                    && !self.key_locks.contains_key(&key)
                     && versions
                         .iter()
                         .max_by_key(|v| v.version_key())
@@ -407,3 +409,7 @@ impl NamespaceCrdtEngine for LwwEngine {
         removed
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/crdt_kv/engine/lww/tests.rs"]
+mod tests;
