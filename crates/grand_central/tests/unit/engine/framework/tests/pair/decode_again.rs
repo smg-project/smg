@@ -1229,6 +1229,7 @@ fn a_panic_during_delegated_decode_placement_restores_scratch_and_clears_partner
     let pools = PairPools::of(&prefills, &decodes);
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
     let mut scratch = Scratch::new();
+    scratch.turnless([true, false]);
     let facts_panic = RequestFacts {
         session_key: Identity::plain("p0"),
         ..request(7)
@@ -1237,9 +1238,19 @@ fn a_panic_during_delegated_decode_placement_restores_scratch_and_clears_partner
         engine.decide_pair(&facts_panic, &pool, pools, &cx, &cx, &mut scratch)
     }));
     assert!(caught.is_err());
+    assert_eq!(
+        (scratch.single.turnless, scratch.decode.turnless),
+        (true, false),
+        "buffers restored on unwind"
+    );
+    assert_eq!(
+        (scratch.single.partners, scratch.decode.partners),
+        (0, 0),
+        "partner markers cleared on unwind"
+    );
 
     armed.store(false, Ordering::Relaxed);
-    scratch.set_decode_turn(None);
+    scratch.turnless([false, false]);
     let missed = [prefills[1].id];
     let again = Constraints {
         excluded: &missed,

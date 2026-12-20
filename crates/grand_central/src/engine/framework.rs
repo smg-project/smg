@@ -10180,11 +10180,11 @@ impl Engine {
         cx: &Constraints<'_>,
         buf: &mut Buffers,
     ) -> Option<Decision> {
+        let (at, candidates) = (usize::from(index), set.candidates);
         #[cfg(feature = "in-process")]
-        if buf.turnless {
+        if buf.turnless && self.set_turns[at] {
             return None;
         }
-        let (at, candidates) = (usize::from(index), set.candidates);
         let sized = candidates.len() >= DRAW_FROM || pool.word.is_some();
         if !(set.plain() && sized && self.marks[at].turns() && !places::stated(cx)) {
             return None;
@@ -10244,7 +10244,9 @@ impl Engine {
         let picker: &dyn Picker = match assignment {
             Assignment::Delegate => {
                 #[cfg(feature = "in-process")]
-                if !buf.turnless && buf.partners != 0 && !cx.excluded.is_empty() {
+                let turnless = buf.turnless && self.set_turns[usize::from(index)];
+                #[cfg(feature = "in-process")]
+                if !turnless && buf.partners != 0 && !cx.excluded.is_empty() {
                     let p = self.planned_at(index);
                     if let Some(pick) = pair::kept_decode(index, p, cx, buf.partners)
                         .and_then(|at| buf.keep_place(p, facts, candidates, at, LiftedVeto::None))
@@ -10262,7 +10264,7 @@ impl Engine {
                 }
                 let p = self.planned_at(index);
                 #[cfg(feature = "in-process")]
-                if buf.turnless {
+                if turnless {
                     score_and_pick::<true>(p, facts, candidates, buf, &mut targets);
                 } else {
                     score_and_pick::<false>(p, facts, candidates, buf, &mut targets);
