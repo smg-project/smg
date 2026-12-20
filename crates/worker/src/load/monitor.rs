@@ -2744,6 +2744,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         match (source, connection_mode) {
             (Some(source), _) => {
+                note_poll_result(&members, &Err::<(), _>(FetchFailure::Unsupported));
                 let answer = Self::fetch_source_load(&members[0], source.as_ref()).await;
                 counts.fetched(over_http, &answer);
                 match answer {
@@ -2755,6 +2756,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 if let [worker] = members.as_slice() {
                     let answer =
                         Self::fetch_http_load(worker, Some(native_loads_memo), started).await;
+                    note_poll_result(&members, &answer);
                     counts.fetched(over_http, &answer);
                     reports.push(answer.ok());
                 } else {
@@ -2763,6 +2765,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     {
                         Ok((path, load)) => {
                             counts.fetched(over_http, &Ok(()));
+                            note_poll_result(&members, &Ok(()));
                             for member in &members {
                                 liveness::on_contact(member);
                             }
@@ -2777,6 +2780,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         }
                         Err(native) => {
                             let ended = native.unwrap_or(FetchFailure::Unsupported);
+                            note_poll_result(&members, &Err::<(), _>(ended));
                             counts.fetched::<()>(over_http, &Err(ended));
                             reports.resize(members.len(), None);
                         }
@@ -2785,6 +2789,7 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             (None, ConnectionMode::Grpc | ConnectionMode::Zmq) => {
                 let answer = Self::fetch_backend_load(&members).await;
+                note_poll_result(&members, &answer);
                 counts.fetched(over_http, &answer);
                 match answer {
                     Ok(load) => Self::scope_to_members(&mut reports, &members, load),
@@ -3315,6 +3320,17 @@ async fn poll_group_once<G: Generation>(
     .await;
 }
 
+fn note_poll_result<T>(workers: &[Arc<dyn Worker>], res: &Result<T, FetchFailure>) {
+    let polled = match res {
+        Ok(_) => true,
+        Err(FetchFailure::Unsupported | FetchFailure::Client) => false,
+        Err(_) => return,
+    };
+    for s in workers.iter().filter_map(|w| w.runtime_state()) {
+        s.set_polled_loads(polled);
+    }
+}
+
 async fn poll_group<G: Generation>(
     monitor: &Arc<WorkerMonitor<G>>,
     group_key: &WorkerGroupKey,
@@ -3338,7 +3354,13 @@ async fn poll_group<G: Generation>(
             )
             .into_iter()
             .filter(|w| {
-                monitor.load_state.is_current_incarnation(w) && monitor.sink.polls(w.as_ref())
+                monitor.load_state.is_current_incarnation(w)
+                    && (monitor.sink.polls(w.as_ref()) || {
+                        if let Some(s) = w.runtime_state() {
+                            s.set_polled_loads(false);
+                        }
+                        false
+                    })
             })
             .collect()
     };
@@ -3350,6 +3372,7 @@ async fn poll_group<G: Generation>(
     } else if monitor.loads_wanted(&workers) {
         true
     } else {
+        note_poll_result(&workers, &Err::<(), _>(FetchFailure::Unsupported));
         debug!("Load monitoring disabled and nothing needs the data, skipping load fetch for group {group_key}");
         false
     };
@@ -9117,6 +9140,263 @@ mod native_loads_tests {
             worker.stall_reason(),
             None,
             "direct /metrics scrape must count as contact"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_polled_grpc_worker_holds_request_veto_until_contact_and_reenters_when_unmonitored(
+    ) {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::{
+            common_proto::KvEventBatch,
+            connection::engine::{AdminAnswer, HealthAnswer, LoadRecordStream},
+            worker::ProfileOptions,
+        };
+
+        #[derive(Debug)]
+        struct ToggleBackend {
+            unsupported: Arc<AtomicBool>,
+        }
+
+        fn unscripted<T>() -> Result<T, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for ToggleBackend {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+                if self.unsupported.load(Ordering::SeqCst) {
+                    return Err(tonic::Status::unimplemented("no GetLoads"));
+                }
+                Ok(host_answer(1))
+            }
+            async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn start_profile(
+                &self,
+                _options: &ProfileOptions,
+            ) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+                unscripted()
+            }
+        }
+
+        #[derive(Debug)]
+        struct ToggleConnector(Arc<ToggleBackend>);
+
+        #[async_trait::async_trait]
+        impl EngineConnector for ToggleConnector {
+            async fn connect_grpc(
+                &self,
+                _base_url: &str,
+                _runtime: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Ok(Arc::clone(&self.0) as Arc<dyn EngineConnection>)
+            }
+            async fn connect_zmq(
+                &self,
+                _link: ZmqLink,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("gRPC only".to_string())
+            }
+            async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let unsupported = Arc::new(AtomicBool::new(false));
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://polled-vllm.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("a"))
+                .engine_connector(Arc::new(ToggleConnector(Arc::new(ToggleBackend {
+                    unsupported: Arc::clone(&unsupported),
+                }))))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let memo = DashMap::new();
+        let counts = PollCounts::default();
+
+        let _ = WorkerMonitor::fetch_engine_loads(
+            vec![Arc::clone(&w)],
+            ConnectionMode::Grpc,
+            &memo,
+            &counts,
+        )
+        .await;
+        liveness::on_transport_failure(&w, "grpc request");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "health-disabled gRPC worker with active GetLoads polling must not time-expire before contact"
+        );
+        assert!(w.routing_state().stalled);
+
+        let _ = WorkerMonitor::fetch_engine_loads(
+            vec![Arc::clone(&w)],
+            ConnectionMode::Grpc,
+            &memo,
+            &counts,
+        )
+        .await;
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "next successful GetLoads poll must clear the veto"
+        );
+
+        unsupported.store(true, Ordering::SeqCst);
+        let _ = WorkerMonitor::fetch_engine_loads(
+            vec![Arc::clone(&w)],
+            ConnectionMode::Grpc,
+            &memo,
+            &counts,
+        )
+        .await;
+        liveness::on_transport_failure(&w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "gRPC worker whose GetLoads returns Unimplemented must re-enter after stall bound"
+        );
+
+        unsupported.store(false, Ordering::SeqCst);
+        let _ = WorkerMonitor::fetch_engine_loads(
+            vec![Arc::clone(&w)],
+            ConnectionMode::Grpc,
+            &memo,
+            &counts,
+        )
+        .await;
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, true);
+        registry.register(Arc::clone(&w)).unwrap();
+        let key = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        poll_group_once(&monitor, &key, Duration::from_secs(1), Instant::now()).await;
+        liveness::on_transport_failure(&w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "gRPC worker whose group polling is skipped (!loads_wanted) must re-enter after stall bound"
+        );
+
+        let _ = WorkerMonitor::fetch_engine_loads(
+            vec![Arc::clone(&w)],
+            ConnectionMode::Grpc,
+            &memo,
+            &counts,
+        )
+        .await;
+        let sink_off_registry = Arc::new(WorkerRegistry::new());
+        let sink_off_monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&sink_off_registry),
+            Arc::new(LeavesOut(w.url().to_string())),
+            1,
+            false,
+            false,
+        ));
+        sink_off_registry.register(Arc::clone(&w)).unwrap();
+        poll_group_once(
+            &sink_off_monitor,
+            &key,
+            Duration::from_secs(1),
+            Instant::now(),
+        )
+        .await;
+        liveness::on_transport_failure(&w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "gRPC worker excluded by sink.polls must re-enter after stall bound"
+        );
+
+        let _ = WorkerMonitor::fetch_engine_loads(
+            vec![Arc::clone(&w)],
+            ConnectionMode::Grpc,
+            &memo,
+            &counts,
+        )
+        .await;
+        monitor.stop().await;
+        liveness::on_transport_failure(&w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "stopped WorkerMonitor must clear polled_loads so bounded re-entry applies"
         );
     }
 }

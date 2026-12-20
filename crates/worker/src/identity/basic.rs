@@ -1341,12 +1341,11 @@ impl BasicWorker {
     }
 
     fn veto_state(&self, rt: &WorkerRuntime) -> (bool, bool) {
-        let (overloaded, stall) = rt.veto_snapshot();
+        let (mut overloaded, mut stall) = rt.veto_snapshot();
         if stall == StallReason::Unreachable as u8
             && self.expire_unreachable(rt, liveness::reentry_bound(None))
         {
-            let (overloaded, stall) = rt.veto_snapshot();
-            return (overloaded, stall != 0);
+            (overloaded, stall) = rt.veto_snapshot();
         }
         (overloaded, stall != 0)
     }
@@ -1354,14 +1353,23 @@ impl BasicWorker {
     #[cold]
     #[inline(never)]
     fn routing_state_slow(&self, rt: &WorkerRuntime) -> RoutingState {
-        let (overloaded, stalled) = self.veto_state(rt);
-        RoutingState {
-            healthy: rt.status() == WorkerStatus::Ready,
-            can_execute: self.breaker_allows(rt),
-            load: rt.load(),
-            processed: rt.processed_requests(),
-            overloaded,
-            stalled,
+        use crate::runtime::published_word;
+        loop {
+            let word = published_word();
+            let healthy = rt.status() == WorkerStatus::Ready;
+            let can_execute = self.breaker_allows(rt);
+            let (overloaded, stalled) = self.veto_state(rt);
+            if !healthy || !can_execute || overloaded || stalled || published_word() == word {
+                return RoutingState {
+                    healthy,
+                    can_execute,
+                    load: rt.load(),
+                    processed: rt.processed_requests(),
+                    overloaded,
+                    stalled,
+                };
+            }
+            std::hint::spin_loop();
         }
     }
 
@@ -1859,9 +1867,7 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false);
         }
-        rt.status() == WorkerStatus::Ready
-            && self.veto_state(&rt) == (false, false)
-            && self.breaker_allows(&rt)
+        !rt.veto_snapshot().0 && self.routing_state_slow(&rt).eligible()
     }
 
     fn is_healthy_and_eligible(&self) -> bool {

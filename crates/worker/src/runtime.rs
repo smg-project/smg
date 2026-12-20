@@ -637,8 +637,11 @@ impl LoadTimeline {
 const STALL_MASK: u64 = 0b11;
 const REQUEST_ONLY_BIT: u64 = 1 << 2;
 const OVERLOADED_BIT: u64 = 1 << 3;
-const FAILED_MS_SHIFT: u32 = 4;
+const ENGINE_STALLED_BIT: u64 = 1 << 4;
+const POLLED_LOADS_BIT: u64 = 1 << 5;
+const FAILED_MS_SHIFT: u32 = 6;
 const FLAGS_MASK: u64 = (1 << FAILED_MS_SHIFT) - 1;
+const KEEP_FLAGS: u64 = OVERLOADED_BIT | ENGINE_STALLED_BIT | POLLED_LOADS_BIT;
 
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
@@ -661,9 +664,8 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
-    /// Packed routing vetoes so overload and stall are read in one atomic snapshot: stall reason
-    /// (bits 0..2), request-only veto flag (bit 2), overload flag (bit 3), and failure timestamp
-    /// in `now_ms()` milliseconds (bits 4..64).
+    /// Packed liveness/veto flags: stall reason (0..2), request-only (2), overload (3),
+    /// engine-stalled (4), polled-loads (5), and failure timestamp in `now_ms()` ms (6..64).
     liveness_word: AtomicU64,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
@@ -681,7 +683,6 @@ pub struct WorkerRuntime {
     last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     pushed_loads: AtomicBool,
-    engine_stalled: AtomicBool,
     last_load_sample: AtomicUsize,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
@@ -1030,7 +1031,6 @@ impl WorkerRuntime {
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
             pushed_loads: AtomicBool::new(false),
-            engine_stalled: AtomicBool::new(false),
             last_load_sample: AtomicUsize::new(0),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1090,7 +1090,7 @@ impl WorkerRuntime {
 
     pub fn note_transport_failure(&self) {
         let now = super::health::liveness::now_ms().max(1);
-        let keep = STALL_MASK | OVERLOADED_BIT;
+        let keep = FLAGS_MASK & !REQUEST_ONLY_BIT;
         let _ = self.update_liveness(|old| Some((old & keep) | (now << FAILED_MS_SHIFT)));
     }
 
@@ -1106,24 +1106,20 @@ impl WorkerRuntime {
                 let mon = ((old & STALL_MASK) == u || (old >> FAILED_MS_SHIFT) != 0)
                     && old & REQUEST_ONLY_BIT == 0;
                 let req = if mon { 0 } else { REQUEST_ONLY_BIT };
-                Some((old & OVERLOADED_BIT) | u | req | (now << FAILED_MS_SHIFT))
+                let keep = old & (OVERLOADED_BIT | POLLED_LOADS_BIT);
+                Some(keep | u | req | (now << FAILED_MS_SHIFT))
             })
             .unwrap_or(0);
         let stall = StallReason::from_u8((prev & STALL_MASK) as u8);
         (stall != Some(StallReason::Unreachable)).then_some(stall)
     }
 
-    pub(crate) fn clear_stall_for_contact(
-        &self,
-        only_unreach: bool,
-    ) -> Option<(StallReason, bool)> {
+    pub(crate) fn clear_stall_for_contact(&self, unreach: bool) -> Option<(StallReason, bool)> {
         let prev = self
             .update_liveness(|old| {
-                if (old >> FAILED_MS_SHIFT) != 0 {
-                    return None;
-                }
                 let s = StallReason::from_u8((old & STALL_MASK) as u8)?;
-                (!only_unreach || s == StallReason::Unreachable).then_some(old & OVERLOADED_BIT)
+                ((old >> FAILED_MS_SHIFT) == 0 && (!unreach || s == StallReason::Unreachable))
+                    .then_some(old & KEEP_FLAGS)
             })
             .ok()?;
         let s = StallReason::from_u8((prev & STALL_MASK) as u8)?;
@@ -1133,11 +1129,11 @@ impl WorkerRuntime {
     pub(crate) fn try_expire_request_veto(&self, bound: Duration) -> bool {
         self.update_liveness(|w| {
             let stamp = w >> FAILED_MS_SHIFT;
-            ((w & (STALL_MASK | REQUEST_ONLY_BIT))
+            ((w & (STALL_MASK | REQUEST_ONLY_BIT | POLLED_LOADS_BIT))
                 == (StallReason::Unreachable as u64 | REQUEST_ONLY_BIT)
                 && stamp != 0
                 && Self::age_of(stamp) >= bound)
-                .then_some(w & OVERLOADED_BIT)
+                .then_some(w & KEEP_FLAGS)
         })
         .is_ok()
     }
@@ -1156,8 +1152,10 @@ impl WorkerRuntime {
     /// Set or clear the veto; `true` when it changed.
     pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
         let next = reason.map_or(0, |reason| reason as u64);
+        let unreach = u64::from(reason == Some(StallReason::Unreachable)) * ENGINE_STALLED_BIT;
+        let clear = STALL_MASK | REQUEST_ONLY_BIT | unreach;
         let prev = self
-            .update_liveness(|old| Some((old & !(STALL_MASK | REQUEST_ONLY_BIT)) | next))
+            .update_liveness(|old| Some((old & !clear) | next))
             .unwrap_or(0);
         (prev & STALL_MASK) != next
     }
@@ -1395,6 +1393,7 @@ impl WorkerRuntime {
     /// record ([`Self::note_load_record`]).
     pub(crate) fn forget_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
+        self.set_polled_loads(false);
     }
 
     pub fn pushes_load_records(&self) -> bool {
@@ -1444,11 +1443,11 @@ impl WorkerRuntime {
     }
 
     pub fn note_engine_stall(&self, stalled: bool) {
-        self.engine_stalled.store(stalled, Ordering::Relaxed);
+        self.set_liveness_flag(ENGINE_STALLED_BIT, stalled);
     }
 
     pub fn engine_stalled(&self) -> bool {
-        self.engine_stalled.load(Ordering::Relaxed)
+        self.liveness_word.load(Ordering::Acquire) & ENGINE_STALLED_BIT != 0
     }
 
     /// Time without a token or completion, counted from the later of the last one and the start of
@@ -1987,15 +1986,22 @@ impl WorkerRuntime {
         self.liveness_word.load(Ordering::Acquire) & OVERLOADED_BIT != 0
     }
 
+    fn set_liveness_flag(&self, bit: u64, on: bool) -> bool {
+        let prev = if on {
+            self.liveness_word.fetch_or(bit, Ordering::AcqRel)
+        } else {
+            self.liveness_word.fetch_and(!bit, Ordering::AcqRel)
+        };
+        (prev & bit != 0) != on
+    }
+
+    pub(crate) fn set_polled_loads(&self, polled: bool) {
+        self.set_liveness_flag(POLLED_LOADS_BIT, polled);
+    }
+
     /// Returns `true` when the flag transitioned.
     pub fn set_overloaded(&self, overloaded: bool) -> bool {
-        let w = &self.liveness_word;
-        let prev = if overloaded {
-            w.fetch_or(OVERLOADED_BIT, Ordering::AcqRel)
-        } else {
-            w.fetch_and(!OVERLOADED_BIT, Ordering::AcqRel)
-        };
-        (prev & OVERLOADED_BIT != 0) != overloaded
+        self.set_liveness_flag(OVERLOADED_BIT, overloaded)
     }
 }
 
