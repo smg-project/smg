@@ -798,18 +798,23 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Fitted<T> {
 /// every variant with named fields and a comma after its last field), derives
 /// its `Deserialize` (the enum's derive list leaves it out, so no other reader
 /// of the enum can stand beside serde's) and writes its [`ByKind`]: the kinds
-/// as serde's own variant identifier reads them, and for each variant a struct
-/// of its fields with their serde attributes, read by serde's own derive, so
-/// every field rule stays serde's. An attribute of a field that is not serde's
-/// is left out of that struct; a field written `Option<Vec<T>>` with no serde
-/// attribute is read by [`fitted`]. What the kinds and the fields would not
-/// read as the derive of the enum does is refused at compile time: the enum
-/// and its variants may carry the attributes of `@known` alone (on a variant a
-/// doc comment and `#[serde(rename = "...")]`); an attribute of a field may
-/// neither stand behind `cfg_attr` nor come from another macro as a fragment,
-/// since either could hide a serde attribute; and a field may not stand
-/// behind `cfg`, which that struct would leave out. In a field's type the
-/// enum goes by its name: `Self` there would mean that struct.
+/// as serde's own variant identifier reads them, and for each variant without
+/// `#[kind_read(via = <fn>)]` a `__ByKindFields` struct of its fields with
+/// their serde attributes, read by serde's own derive, so every field rule
+/// stays serde's. On those generated variants an attribute of a field that is
+/// not serde's is left out of `__ByKindFields`; a field written
+/// `Option<Vec<T>>` with no serde attribute is read by [`fitted`]; an attribute
+/// of a field may neither stand behind `cfg_attr` nor come from another macro
+/// as a fragment, since either could hide a serde attribute; a field may not
+/// stand behind `cfg`, which `__ByKindFields` would leave out; and in a field's
+/// type the enum goes by its name, since `Self` there would mean
+/// `__ByKindFields`. A variant carrying at most one `#[kind_read(via = <fn>)]`
+/// skips `__ByKindFields` and dispatches [`ByKind::of_kind`] directly to
+/// `<fn>(rest)`, leaving field parity with the enum's derived `Deserialize`,
+/// any [`fitted`] wrapping, and field-attribute checks to `<fn>`. The enum and
+/// every variant may carry only the attributes of `@known` (plus that optional
+/// `#[kind_read(via = <fn>)]` on a variant, stripped before emitting the enum
+/// and checking `@known`).
 macro_rules! by_kind {
     (@key #[serde(tag = $key:literal)] $($more:tt)*) => { $key };
     (@key #[$($other:tt)*] $($more:tt)*) => { $crate::kind_read::by_kind!(@key $($more)*) };
@@ -850,28 +855,89 @@ macro_rules! by_kind {
         let fields = <__ByKindFields as serde::Deserialize>::deserialize($rest)?;
         Ok($name::$variant { $($names: fields.$names),* })
     }};
-    (
-        $(#[$($emeta:tt)*])*
-        $vis:vis enum $name:ident {
-            $( $(#[$($vmeta:tt)*])* $variant:ident { $($body:tt)* } ),* $(,)?
-        }
+    (@v $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+    ) => {
+        $crate::kind_read::by_kind!(@emit $emeta $vis $name [$($ev)*] [$($kv)*] [$($vcheck)*] [$($arms)*]);
+    };
+    (@v $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+        $(#[$($vmeta:tt)*])* $variant:ident { $($body:tt)* } $(, $($more:tt)*)?
+    ) => {
+        $crate::kind_read::by_kind!(@vm $emeta $vis $name
+            [$($ev)*] [$($kv)*] [$($vcheck)*] [$($arms)*]
+            $variant { $($body)* } [] [] [$(#[$($vmeta)*])*] [$($($more)*)?]
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        $ev:tt $kv:tt $vcheck:tt $arms:tt
+        $variant:ident $body:tt [$($kept:tt)*] []
+        [#[kind_read(via = $reader:path)] $($rest:tt)*] $more:tt
+    ) => {
+        $crate::kind_read::by_kind!(@vm $emeta $vis $name
+            $ev $kv $vcheck $arms
+            $variant $body [$($kept)*] [$reader] [$($rest)*] $more
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        $ev:tt $kv:tt $vcheck:tt $arms:tt
+        $variant:ident $body:tt [$($kept:tt)*] $via:tt
+        [#[$($attr:tt)*] $($rest:tt)*] $more:tt
+    ) => {
+        $crate::kind_read::by_kind!(@vm $emeta $vis $name
+            $ev $kv $vcheck $arms
+            $variant $body [$($kept)* #[$($attr)*]] $via [$($rest)*] $more
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+        $variant:ident { $($body:tt)* } [$($kept:tt)*] [$reader:path] [] [$($more:tt)*]
+    ) => {
+        $crate::kind_read::by_kind!(@v $emeta $vis $name
+            [$($ev)* $($kept)* $variant { $($body)* },]
+            [$($kv)* $($kept)* $variant,]
+            [$($vcheck)* $($kept)*]
+            [$($arms)* (via $variant $reader)]
+            $($more)*
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+        $variant:ident { $($body:tt)* } [$($kept:tt)*] [] [] [$($more:tt)*]
+    ) => {
+        $crate::kind_read::by_kind!(@v $emeta $vis $name
+            [$($ev)* $($kept)* $variant { $($body)* },]
+            [$($kv)* $($kept)* $variant,]
+            [$($vcheck)* $($kept)*]
+            [$($arms)* (gen $variant { $($body)* })]
+            $($more)*
+        );
+    };
+    (@arm $name:ident $rest:ident (via $variant:ident $reader:path)) => {
+        $reader($rest)
+    };
+    (@arm $name:ident $rest:ident (gen $variant:ident { $($body:tt)* })) => {
+        $crate::kind_read::by_kind!(@f ($name $variant $rest) [] [] [] $($body)*)
+    };
+    (@emit [$(#[$($emeta:tt)*])*] $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$(($kind:ident $av:ident $($adata:tt)*))*]
     ) => {
         #[derive(serde::Deserialize)]
         $(#[$($emeta)*])*
         $vis enum $name {
-            $( $(#[$($vmeta)*])* $variant { $($body)* } ),*
+            $($ev)*
         }
 
         const _: () = {
             $crate::kind_read::by_kind!(@known $(#[$($emeta)*])*);
-            $( $crate::kind_read::by_kind!(@known $(#[$($vmeta)*])*); )*
+            $crate::kind_read::by_kind!(@known $($vcheck)*);
 
             // A field's type is named again inside `of_kind`, where these items
             // are in scope too: they carry names no type of a caller has.
             #[derive(serde::Deserialize)]
             #[serde(variant_identifier)]
             pub(crate) enum __ByKindKind {
-                $( $(#[$($vmeta)*])* $variant ),*
+                $($kv)*
             }
 
             impl $crate::kind_read::ByKind for $name {
@@ -884,11 +950,19 @@ macro_rules! by_kind {
                     rest: __D,
                 ) -> ::std::result::Result<Self, __D::Error> {
                     match kind {
-                        $( __ByKindKind::$variant => $crate::kind_read::by_kind!(@f ($name $variant rest) [] [] [] $($body)*), )*
+                        $( __ByKindKind::$av => $crate::kind_read::by_kind!(@arm $name rest ($kind $av $($adata)*)), )*
                     }
                 }
             }
         };
+    };
+    (
+        $(#[$($emeta:tt)*])*
+        $vis:vis enum $name:ident {
+            $($variants:tt)*
+        }
+    ) => {
+        $crate::kind_read::by_kind!(@v [$(#[$($emeta)*])*] $vis $name [] [] [] [] $($variants)*);
     };
 }
 pub(crate) use by_kind;
@@ -948,6 +1022,22 @@ mod tests {
             r#"["tool","result","c1"]"#,
             r#"["function","text","f"]"#,
             r#"["root","r","n"]"#,
+            r#"{"role":"system","content":"x","tools":[{"type":"function","function":{"name":"f"}}],"zz":1}"#,
+            r#"{"tools":[{"type":"function","function":{"name":"f"}}],"role":"system","content":"x"}"#,
+            r#"{"role":"system","content":"x","tools":null}"#,
+            r#"{"role":"user","content":"x","tools":null,"zz":1}"#,
+            r#"{"role":"developer","content":"rules","tools":[{"type":"function","function":{"name":"f"}}]}"#,
+            r#"{"tools":7,"role":"developer","content":"rules"}"#,
+            r#"{"role":"developer","content":"rules","tools":null}"#,
+            r#"{"role":"assistant","reasoning_content":"why"}"#,
+            r#"{"role":"assistant","reasoning":"why"}"#,
+            r#"{"role":"assistant","reasoning_content":"","reasoning":"why"}"#,
+            r#"{"role":"assistant","reasoning_content":"why","reasoning":""}"#,
+            r#"{"role":"assistant","reasoning_content":null,"reasoning":"why"}"#,
+            r#"{"role":"assistant","reasoning_content":"why","reasoning":null}"#,
+            r#"{"role":"assistant","reasoning_content":"","reasoning":""}"#,
+            r#"{"role":"assistant","reasoning_content":null,"reasoning":null,"tools":null}"#,
+            r#"{"reasoning_content":"why","tools":{"k":1},"zz":2,"role":"assistant","content":"a"}"#,
         ];
         let bad = [
             r#"{"role":"nobody","content":"x"}"#,
@@ -995,6 +1085,22 @@ mod tests {
             r#"{"role":"assistant","tool_calls":[],"tool_calls":[]}"#,
             r#"{"tool_calls":5,"role":"assistant"}"#,
             r#"{"tool_calls":[7],"role":"assistant"}"#,
+            r#"{"role":"system","content":"x","tools":1,"tools":2}"#,
+            r#"{"role":"user","content":"x","tools":1,"tools":2}"#,
+            r#"{"role":"user","content":"x","tools":null,"tools":1}"#,
+            r#"{"role":"developer","content":"x","tools":1,"tools":2}"#,
+            r#"{"role":"assistant","tools":1,"tools":2}"#,
+            r#"{"role":"assistant","reasoning_content":"a","reasoning_content":"a"}"#,
+            r#"{"role":"assistant","reasoning_content":null,"reasoning_content":"a"}"#,
+            r#"{"role":"assistant","reasoning":"a","reasoning":"a"}"#,
+            r#"{"role":"assistant","reasoning_content":5}"#,
+            r#"{"role":"assistant","reasoning":5}"#,
+            r#"{"role":"user","content":"x","zz":"\udc00"}"#,
+            r#"{"role":"system","content":"x","zz":"\udc00"}"#,
+            r#"{"role":"assistant","content":"x","zz":"\udc00"}"#,
+            r#"["system","x"]"#,
+            r#"["assistant","x"]"#,
+            r#"["developer","x"]"#,
         ];
         let read = |message: &str, direct_road: bool| {
             let body = format!(
