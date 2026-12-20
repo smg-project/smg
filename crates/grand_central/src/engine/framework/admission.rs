@@ -1563,6 +1563,8 @@ fn object(worker: &Arc<dyn Worker>) -> *const () {
 #[derive(Debug)]
 struct Held {
     worker: Arc<dyn Worker>,
+    /// Address this binding is filed under in `Kept::by_url`.
+    filed: Box<str>,
     role: Role,
     /// How many ranks the object stands for, from its first.
     ranks: u16,
@@ -1579,9 +1581,11 @@ struct Held {
 
 impl Held {
     fn of(worker: &Arc<dyn Worker>) -> Self {
+        let filed = worker.url();
         let spec = &worker.metadata().spec;
         Self {
             worker: Arc::clone(worker),
+            filed: Box::from(filed),
             role: stated_role(spec),
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             report: None,
@@ -1806,8 +1810,8 @@ impl Held {
     }
 
     /// Keep pool memberships but discard the previous registration's report.
-    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key, wake: Option<&InFlightWake>) {
-        let old = std::mem::replace(self, Self::of(worker));
+    fn stand_as(&mut self, incoming: Self, key: Key, wake: Option<&InFlightWake>) {
+        let old = std::mem::replace(self, incoming);
         for member in old.of {
             member.since.gone();
             self.join(&member.load_limits, member.pool, key, wake);
@@ -1956,6 +1960,7 @@ struct Kept {
     last_cursor: LoadCursor,
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
+    /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: BTreeSet<(u64, Key)>,
     share_changed: bool,
@@ -2013,12 +2018,13 @@ fn rebind_held(
     expiries: &mut BTreeSet<(u64, Key)>,
 ) {
     let old_valid = held.valid_through;
-    let new_url = worker.url();
-    if held.worker.url() != new_url {
-        unindex_url(by_url, held.worker.url(), key);
-        index_url(by_url, new_url, key);
+    // Build incoming before touching the index so a panicking read leaves both unchanged.
+    let incoming = Held::of(worker);
+    if held.filed != incoming.filed {
+        unindex_url(by_url, &held.filed, key);
+        index_url(by_url, &incoming.filed, key);
     }
-    held.stand_as(worker, key, wake);
+    held.stand_as(incoming, key, wake);
     held.valid_through = 0;
     update_expiry(expiries, key, old_valid, 0);
 }
@@ -2588,8 +2594,9 @@ impl Admitted {
                     held
                 }
                 Entry::Vacant(entry) => {
-                    index_url(by_url, worker.url(), key);
-                    entry.insert(Held::of(worker))
+                    let incoming = Held::of(worker);
+                    index_url(by_url, &incoming.filed, key);
+                    entry.insert(incoming)
                 }
             };
             held.join(load_limits, pool, key, wake);
@@ -2844,12 +2851,15 @@ impl Admitted {
                     member.since.gone();
                 }
             }
-            workers.retain(|_, held| held.in_a_pool());
+            workers.retain(|&key, held| {
+                if held.in_a_pool() {
+                    return true;
+                }
+                // Unlink before the map drops the binding so a panicking drop keeps both in step.
+                unindex_url(by_url, &held.filed, key);
+                false
+            });
             if is_sweep {
-                by_url.retain(|url, keys| {
-                    keys.retain(|key| workers.get(key).is_some_and(|h| h.worker.url() == &**url));
-                    !keys.is_empty()
-                });
                 expiries
                     .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
             }

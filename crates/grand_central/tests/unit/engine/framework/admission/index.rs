@@ -1,0 +1,593 @@
+//! The address index (`Kept::by_url`) kept in lockstep with `Kept::workers` by each binding's
+//! filed address, without asking held or outgoing workers their URL.
+
+use std::{
+    io::Write as _,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{
+            AtomicBool, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use smg_worker::{
+    identity::basic::{RequestCompletionSink, Worker},
+    load::state::LoadSnapshot,
+    test_support::{counting_url_reads, ready_worker, WorkerMonitor, WorkerRegistry},
+};
+
+use super::{
+    load_limit, worker_id, Admitted, DecisionClock, IncrementalSink, LoadLimits, QueuedSample,
+    Role, WorkerId, WorkerVerdict, COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
+};
+
+/// Every bound key is filed once under its registration's address, no other key is filed, and no
+/// bucket is empty.
+pub(super) fn index_matches_bindings(admitted: &Admitted) -> bool {
+    let kept = admitted.kept.lock();
+    let mut indexed = 0usize;
+    for (url, keys) in &kept.by_url {
+        if keys.is_empty() {
+            return false;
+        }
+        for key in keys {
+            if kept
+                .workers
+                .get(key)
+                .is_none_or(|h| h.filed != *url || h.worker.url() != &**url)
+            {
+                return false;
+            }
+            indexed += 1;
+        }
+    }
+    indexed == kept.workers.len()
+}
+
+struct Fixture {
+    admitted: Admitted,
+    plain: Arc<LoadLimits>,
+    other: Arc<LoadLimits>,
+    clock: DecisionClock,
+    now: Instant,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+        let mut admitted = Admitted::new(2, max_age);
+        for (at, name) in ["plain", "other"].into_iter().enumerate() {
+            let rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+            admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [at]);
+        }
+        let plain = admitted.load_limits(0, MODEL).expect("plain admission");
+        let other = admitted.load_limits(1, "model-b").expect("other admission");
+        Self {
+            admitted,
+            plain,
+            other,
+            clock: DecisionClock::new(),
+            now: Instant::now(),
+        }
+    }
+
+    fn staffed(
+        &self,
+        limits: &Arc<LoadLimits>,
+        id: WorkerId,
+        worker: &Arc<dyn Worker>,
+    ) -> Arc<[Arc<dyn Worker>]> {
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(worker)]);
+        self.admitted
+            .staffed(limits, 0, (&list, &[id], None), None, &self.clock, self.now);
+        list
+    }
+
+    fn empty_join(&self) {
+        let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+        self.admitted.staffed(
+            &self.other,
+            0,
+            (&empty, &[], None),
+            None,
+            &self.clock,
+            self.now,
+        );
+    }
+}
+
+#[derive(Debug)]
+struct DropsLoudly {
+    armed: Arc<AtomicBool>,
+    fired: Arc<AtomicBool>,
+}
+
+impl RequestCompletionSink for DropsLoudly {
+    fn request_completed(&self, _worker: &dyn Worker) {}
+}
+
+impl Drop for DropsLoudly {
+    fn drop(&mut self) {
+        if self.armed.load(SeqCst) {
+            self.fired.store(true, SeqCst);
+            panic!("worker drop");
+        }
+    }
+}
+
+fn arm_drop_panic(worker: &Arc<dyn Worker>) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let fired = Arc::new(AtomicBool::new(false));
+    let sink: Arc<dyn RequestCompletionSink> = Arc::new(DropsLoudly {
+        armed: Arc::clone(&armed),
+        fired: Arc::clone(&fired),
+    });
+    worker.set_completion_sink(Some(sink));
+    (armed, fired)
+}
+
+#[test]
+fn a_sweep_asks_no_held_worker_its_url() {
+    let f = Fixture::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let worker = counting_url_reads(
+        ready_worker("http://worker-swept:8000", MODEL),
+        Arc::clone(&reads),
+    );
+    let _list = f.staffed(&f.plain, worker_id(&*worker), &worker);
+    let asked = reads.load(Relaxed);
+
+    f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(
+        reads.load(Relaxed) - asked,
+        0,
+        "a sweep must ask no held worker its URL: the index holds it"
+    );
+    assert!(index_matches_bindings(&f.admitted));
+}
+
+#[test]
+fn a_rebind_asks_the_outgoing_registration_nothing() {
+    let url = "http://worker-outgoing:8000";
+    for via_sweep in [false, true] {
+        for left in [url, "http://worker-outgoing-elsewhere:8000"] {
+            let f = Fixture::new();
+            let standing = ready_worker(url, MODEL);
+            let id = worker_id(&*standing);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let outgoing = counting_url_reads(ready_worker(left, MODEL), Arc::clone(&reads));
+
+            let _keep = if via_sweep {
+                let keep = f.staffed(&f.plain, id, &standing);
+                drop(f.staffed(&f.plain, id, &outgoing));
+                let asked = reads.load(Relaxed);
+                f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+                assert_eq!(
+                    reads.load(Relaxed) - asked,
+                    0,
+                    "sweep {left}: a replaced registration must not be asked its URL"
+                );
+                keep
+            } else {
+                let _old = f.staffed(&f.plain, id, &outgoing);
+                let asked = reads.load(Relaxed);
+                let keep = f.staffed(&f.plain, id, &standing);
+                assert_eq!(
+                    reads.load(Relaxed) - asked,
+                    0,
+                    "join {left}: a replaced registration must not be asked its URL"
+                );
+                keep
+            };
+
+            let kept = f.admitted.kept.lock();
+            let held = kept.workers.get(&(id, 0)).expect("held survives");
+            assert!(held.holds(&standing));
+            let indexed: Vec<&str> = kept.by_url.keys().map(|u| &**u).collect();
+            assert_eq!(indexed, [url]);
+            drop(kept);
+            assert!(index_matches_bindings(&f.admitted));
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_key_that_returns_at_another_address_leaves_no_entry_at_the_old_one() {
+    const MOVES: usize = 3;
+    let registry = Arc::new(WorkerRegistry::new());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<Arc<dyn Worker>> = (0..=MOVES)
+        .map(|at| {
+            let worker = counting_url_reads(
+                ready_worker(&format!("http://moves-{at}:8000"), MODEL),
+                Arc::clone(&reads),
+            );
+            assert!(registry.register(Arc::clone(&worker)).is_some());
+            worker
+        })
+        .collect();
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let f = Fixture::new();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), f.now);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    // One program-stated id moves across four addresses without a sweep between.
+    let ids = [worker_id(&*workers[0])];
+    let mut list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[0])]);
+    f.admitted
+        .staffed(&f.plain, 0, (&list, &ids, None), Some(&s0), &f.clock, f.now);
+    for worker in &workers[1..] {
+        drop(list);
+        f.empty_join();
+        list = Arc::from([Arc::clone(worker)]);
+        f.admitted
+            .staffed(&f.plain, 0, (&list, &ids, None), Some(&s0), &f.clock, f.now);
+    }
+    f.admitted.reported(&s0, &f.clock, f.now);
+
+    let mut seen = Vec::new();
+    for round in 1..=2 {
+        let at = f.now + Duration::from_millis(10 * round);
+        for worker in &workers[..MOVES] {
+            monitor.apply_pushed_load(worker, 0, &QueuedSample(2), at);
+        }
+        monitor.flush_pushed_for_test();
+        reads.store(0, Relaxed);
+        f.admitted.reported(&monitor.load_snapshot(), &f.clock, at);
+        seen.push((f.admitted.kept.lock().by_url.len(), reads.load(Relaxed)));
+        f.admitted.swept(&f.clock, at);
+    }
+    assert_eq!(
+        seen,
+        [(1, 0), (1, 0)],
+        "(index entries, worker reads on old-address publications), before and after a sweep"
+    );
+
+    let at = f.now + Duration::from_millis(30);
+    monitor.apply_pushed_load(&workers[MOVES], 0, &QueuedSample(6), at);
+    monitor.flush_pushed_for_test();
+    f.admitted.reported(&monitor.load_snapshot(), &f.clock, at);
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.plain, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true),
+        "publication for the current address must reach the bound key"
+    );
+    assert!(index_matches_bindings(&f.admitted));
+
+    drop(list);
+    f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    let kept = f.admitted.kept.lock();
+    assert!(kept.workers.is_empty() && kept.by_url.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_join_that_moves_every_key_updates_only_moved_keys_and_routes_publications() {
+    const COUNT: usize = 32;
+    let registry = Arc::new(WorkerRegistry::new());
+    let outgoing_reads = Arc::new(AtomicUsize::new(0));
+    let neighbor_reads = Arc::new(AtomicUsize::new(0));
+    let incoming_reads = Arc::new(AtomicUsize::new(0));
+
+    let ids: Vec<WorkerId> = (0..COUNT).map(|at| WorkerId(at as u64 + 1)).collect();
+    let old_workers: Arc<[Arc<dyn Worker>]> = (0..COUNT)
+        .map(|at| {
+            let w = counting_url_reads(
+                ready_worker(&format!("http://move-old-{at}:8000"), MODEL),
+                Arc::clone(&outgoing_reads),
+            );
+            assert!(registry.register(Arc::clone(&w)).is_some());
+            w
+        })
+        .collect();
+    let new_workers: Arc<[Arc<dyn Worker>]> = (0..COUNT)
+        .map(|at| {
+            let w = counting_url_reads(
+                ready_worker(&format!("http://move-new-{at}:8000"), MODEL),
+                Arc::clone(&incoming_reads),
+            );
+            assert!(registry.register(Arc::clone(&w)).is_some());
+            w
+        })
+        .collect();
+    // Neighbor shares old_workers[0]'s object and address under its own key; bystander sits elsewhere.
+    let neighbor_id = WorkerId(1000);
+    let neighbor = Arc::clone(&old_workers[0]);
+    let bystander_id = WorkerId(1001);
+    let bystander = counting_url_reads(
+        ready_worker("http://move-stay:8000", MODEL),
+        Arc::clone(&neighbor_reads),
+    );
+    assert!(registry.register(Arc::clone(&bystander)).is_some());
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let f = Fixture::new();
+    for worker in old_workers.iter().chain(new_workers.iter()) {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), f.now);
+    }
+    monitor.apply_pushed_load(&bystander, 0, &QueuedSample(1), f.now);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    f.admitted.staffed(
+        &f.plain,
+        0,
+        (&old_workers, &ids, None),
+        None,
+        &f.clock,
+        f.now,
+    );
+    let _neighbor_list = f.staffed(&f.other, neighbor_id, &neighbor);
+    let _bystander_list = f.staffed(&f.other, bystander_id, &bystander);
+
+    outgoing_reads.store(0, Relaxed);
+    neighbor_reads.store(0, Relaxed);
+    incoming_reads.store(0, Relaxed);
+    f.admitted.staffed(
+        &f.plain,
+        0,
+        (&new_workers, &ids, None),
+        None,
+        &f.clock,
+        f.now,
+    );
+
+    assert_eq!(
+        outgoing_reads.load(Relaxed),
+        0,
+        "moving keys must not read outgoing workers' URLs"
+    );
+    assert_eq!(
+        neighbor_reads.load(Relaxed),
+        0,
+        "moving keys must not read unrelated workers' URLs"
+    );
+    assert_eq!(
+        incoming_reads.load(Relaxed),
+        COUNT,
+        "each moved key reads its incoming worker's URL once"
+    );
+
+    {
+        let kept = f.admitted.kept.lock();
+        let bucket = |url: &str| {
+            kept.by_url
+                .get(url)
+                .map(|keys| Vec::from_iter(keys.iter().copied()))
+        };
+        assert_eq!(
+            bucket("http://move-old-0:8000"),
+            Some(vec![(neighbor_id, 0)])
+        );
+        for at in 1..COUNT {
+            assert_eq!(bucket(&format!("http://move-old-{at}:8000")), None);
+        }
+        for (at, &id) in ids.iter().enumerate() {
+            assert_eq!(
+                bucket(&format!("http://move-new-{at}:8000")),
+                Some(vec![(id, 0)])
+            );
+        }
+        assert_eq!(
+            bucket("http://move-stay:8000"),
+            Some(vec![(bystander_id, 0)])
+        );
+    }
+    assert!(index_matches_bindings(&f.admitted));
+
+    // Seed baseline reports so incremental publications route solely through `by_url`.
+    f.admitted.reported(&s0, &f.clock, f.now);
+    let t1 = f.now + Duration::from_millis(10);
+    monitor.apply_pushed_load(&old_workers[0], 0, &QueuedSample(6), t1);
+    monitor.apply_pushed_load(&old_workers[1], 0, &QueuedSample(6), t1);
+    monitor.flush_pushed_for_test();
+    outgoing_reads.store(0, Relaxed);
+    f.admitted.reported(&monitor.load_snapshot(), &f.clock, t1);
+    assert_eq!(
+        outgoing_reads.load(Relaxed),
+        1,
+        "only the surviving neighbor at old-0 reads the snapshot; old-1 visits nothing"
+    );
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.other, Some(-100))
+            .overloaded(Role::Single, (neighbor_id, 0)),
+        Some(true)
+    );
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.plain, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(false)
+    );
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.plain, Some(-100))
+            .overloaded(Role::Single, (ids[1], 0)),
+        Some(false)
+    );
+
+    let t2 = f.now + Duration::from_millis(20);
+    monitor.apply_pushed_load(&new_workers[0], 0, &QueuedSample(6), t2);
+    monitor.flush_pushed_for_test();
+    f.admitted.reported(&monitor.load_snapshot(), &f.clock, t2);
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.plain, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true)
+    );
+}
+
+#[test]
+fn a_drop_panic_in_a_retirement_leaves_the_index_matching_bindings() {
+    for via_sweep in [false, true] {
+        for with_neighbor in [false, true] {
+            let f = Fixture::new();
+            let shared_url = "http://retire-drop:8000";
+            let retiring = ready_worker(shared_url, MODEL);
+            let id = worker_id(&*retiring);
+            let (armed, fired) = arm_drop_panic(&retiring);
+
+            let neighbor_id = WorkerId(9001);
+            let _neighbor = with_neighbor.then(|| {
+                let neighbor = ready_worker(shared_url, MODEL);
+                f.staffed(&f.other, neighbor_id, &neighbor)
+            });
+
+            drop(f.staffed(&f.plain, id, &retiring));
+            drop(retiring);
+            armed.store(true, SeqCst);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if via_sweep {
+                    f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+                } else {
+                    f.empty_join();
+                }
+            }));
+            armed.store(false, SeqCst);
+
+            assert!(fired.load(SeqCst), "the retiring worker's drop must run");
+            assert!(result.is_err(), "the drop panic unwinds in step 1");
+            assert!(
+                index_matches_bindings(&f.admitted),
+                "via_sweep={via_sweep} with_neighbor={with_neighbor}: index must match bindings after drop panic"
+            );
+            let kept = f.admitted.kept.lock();
+            assert!(!kept.workers.contains_key(&(id, 0)));
+            if with_neighbor {
+                let keys = kept.by_url.get(shared_url).expect("neighbor bucket stays");
+                assert_eq!(Vec::from_iter(keys.iter().copied()), vec![(neighbor_id, 0)]);
+            } else {
+                assert!(!kept.by_url.contains_key(shared_url));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drop_panic_in_a_move_leaves_the_key_filed_where_it_is_bound() {
+    let old_url = "http://drop-move-a:8000";
+    let new_url = "http://drop-move-b:8000";
+    for via_sweep in [false, true] {
+        let f = Fixture::new();
+        let incoming = ready_worker(new_url, MODEL);
+        let outgoing = ready_worker(old_url, MODEL);
+        let id = worker_id(&*outgoing);
+        let (armed, fired) = arm_drop_panic(&outgoing);
+
+        let neighbor_id = WorkerId(9002);
+        let neighbor = ready_worker(old_url, MODEL);
+        let _neighbor = f.staffed(&f.other, neighbor_id, &neighbor);
+
+        let _standing = if via_sweep {
+            let standing = f.staffed(&f.plain, id, &incoming);
+            drop(f.staffed(&f.plain, id, &outgoing));
+            drop(outgoing);
+            armed.store(true, SeqCst);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+            }));
+            armed.store(false, SeqCst);
+            assert!(result.is_err());
+            standing
+        } else {
+            drop(f.staffed(&f.plain, id, &outgoing));
+            drop(outgoing);
+            armed.store(true, SeqCst);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let _ = f.staffed(&f.plain, id, &incoming);
+            }));
+            armed.store(false, SeqCst);
+            assert!(result.is_err());
+            Arc::from([Arc::clone(&incoming)])
+        };
+
+        assert!(fired.load(SeqCst), "the outgoing worker's drop must run");
+        let kept = f.admitted.kept.lock();
+        let held = kept.workers.get(&(id, 0)).expect("held survives");
+        assert!(held.holds(&incoming));
+        assert_eq!(
+            kept.by_url
+                .get(old_url)
+                .map(|keys| Vec::from_iter(keys.iter().copied())),
+            Some(vec![(neighbor_id, 0)])
+        );
+        assert_eq!(
+            kept.by_url
+                .get(new_url)
+                .map(|keys| Vec::from_iter(keys.iter().copied())),
+            Some(vec![(id, 0)])
+        );
+        drop(kept);
+        assert!(index_matches_bindings(&f.admitted));
+    }
+}
+
+#[test]
+#[ignore = "a measurement for the Numbers table, run by name"]
+fn cost_of_moving_keys_in_one_join() {
+    let mut out = std::io::stdout();
+    for count in [256_usize, 512, 1024, 2048] {
+        let mut took = Vec::new();
+        for moves in [false, true] {
+            let f = Fixture::new();
+            let ids: Vec<WorkerId> = (0..count).map(|at| WorkerId(at as u64 + 1)).collect();
+            let list_of = |host: &str| -> Arc<[Arc<dyn Worker>]> {
+                (0..count)
+                    .map(|at| ready_worker(&format!("http://{host}-{at}:8000"), MODEL))
+                    .collect()
+            };
+            let loads = LoadSnapshot::from_loads_for_test(Default::default());
+            let first = list_of("first");
+            f.admitted.staffed(
+                &f.plain,
+                0,
+                (&first, &ids, None),
+                Some(&loads),
+                &f.clock,
+                f.now,
+            );
+            let second = list_of(if moves { "second" } else { "first" });
+            let start = Instant::now();
+            f.admitted.staffed(
+                &f.plain,
+                0,
+                (&second, &ids, None),
+                Some(&loads),
+                &f.clock,
+                f.now,
+            );
+            took.push(start.elapsed());
+            drop((first, second));
+        }
+        writeln!(
+            out,
+            "MOVE-COST | {count} keys | same {:?} | moved {:?} | ratio {:.1}",
+            took[0],
+            took[1],
+            took[1].as_secs_f64() / took[0].as_secs_f64()
+        )
+        .expect("stdout");
+    }
+}

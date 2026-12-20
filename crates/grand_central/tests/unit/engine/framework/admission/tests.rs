@@ -45,6 +45,7 @@ use crate::{
 mod charged;
 mod drift;
 mod follows;
+mod index;
 mod interleaved;
 mod limited;
 mod load_gates;
@@ -2594,7 +2595,7 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
+async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_sweep() {
     use std::sync::atomic::AtomicUsize;
 
     const EXISTING: usize = 16;
@@ -2661,9 +2662,15 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
         empty_reads, 0,
         "joining an empty list after a pool drops must not read departing workers' URLs"
     );
+    assert_eq!(
+        admitted.kept.lock().by_url.len(),
+        0,
+        "the join's pass must drop the index entries of the keys it retires"
+    );
+    assert!(index::index_matches_bindings(&admitted));
 
-    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune departed entries
-    // and the old deadline while keeping worker 0's current binding and deadline.
+    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune the old
+    // deadline while keeping worker 0's current binding and deadline.
     let t1 = t0 + Duration::from_secs(1);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t1);
     monitor.flush_pushed_for_test();
@@ -2682,13 +2689,14 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     admitted.swept(&clock, t2);
     {
         let kept = admitted.kept.lock();
-        assert_eq!(kept.by_url.len(), 1, "sweep must prune departed URLs");
+        assert_eq!(kept.by_url.len(), 1, "only the rejoined worker is indexed");
         assert_eq!(
             kept.expiries.len(),
             1,
             "sweep must prune departed and superseded deadlines"
         );
     }
+    assert!(index::index_matches_bindings(&admitted));
 
     let restates_0 = admitted
         .member_of(&lim_a, 0, (ids_a[0], 0))
