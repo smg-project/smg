@@ -548,6 +548,17 @@ fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
     }
 }
 
+fn engine_identity(worker: &dyn Worker) -> TokenizerWorkerKey {
+    let dial_auth = EngineDial::for_worker(worker)
+        .map(|dial| dial.shared_api_key().cloned())
+        .map_err(|_| ());
+    TokenizerWorkerKey {
+        base_url: worker.base_url().to_owned(),
+        runtime: worker.metadata().spec.runtime_type,
+        dial_auth,
+    }
+}
+
 const LOAD_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 const FALLBACK_PUBLISH_MARGIN: Duration = Duration::from_secs(5);
 
@@ -594,23 +605,52 @@ async fn supplier_chat_template(
     worker_chat_template(app_context, card, imported).await
 }
 
-fn defer_bundle(tokenizer: &dyn Tokenizer, job_names_template: bool) -> bool {
+fn defer_bundle(tokenizer: &dyn Tokenizer, job_names_template: bool) -> Option<String> {
     use llm_tokenizer::chat_template::{ChatTemplateParams, TemplateFailure};
 
-    let Err(err) = tokenizer.apply_chat_template(&[], ChatTemplateParams::default()) else {
-        return false;
+    let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        ..Default::default()
     };
-    TemplateFailure::is(&err)
-        || (job_names_template && {
-            let msg = err.to_string();
-            msg.starts_with("The model has no chat template")
-                || msg.starts_with("Chat template not supported")
-        })
+    let Err(err) = tokenizer.apply_chat_template(&messages, params) else {
+        return None;
+    };
+    let msg = err.to_string();
+    let defer = TemplateFailure::is(&err)
+        || (job_names_template
+            && (msg.starts_with("The model has no chat template")
+                || msg.starts_with("Chat template not supported")));
+    defer.then_some(msg)
 }
+
+async fn validate_job_template(path: &str) -> Result<(), String> {
+    let owned = path.to_owned();
+    on_the_pool(move || {
+        load_chat_template_from_file(&owned)?
+            .map(ChatTemplateProcessor::new)
+            .transpose()?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|e| format!("chat template '{path}': {e}"))
+}
+
+async fn with_deadline<T>(
+    limit: Option<tokio::time::Instant>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match limit {
+        Some(deadline) => tokio::time::timeout_at(deadline, fut).await.ok(),
+        None => Some(fut.await),
+    }
+}
+
+type CacheEntry = (bool, Option<Arc<StreamBundle>>);
 
 struct BundleCache {
     remaining: std::collections::HashMap<TokenizerWorkerKey, usize>,
-    entries: std::collections::HashMap<TokenizerWorkerKey, Option<Arc<StreamBundle>>>,
+    entries: std::collections::HashMap<TokenizerWorkerKey, CacheEntry>,
     engines_tried: usize,
 }
 
@@ -620,7 +660,7 @@ impl BundleCache {
             Default::default();
         for (worker, _) in workers {
             *remaining
-                .entry(tokenizer_worker_key(worker.as_ref()))
+                .entry(engine_identity(worker.as_ref()))
                 .or_insert(0) += 1;
         }
         Self {
@@ -630,23 +670,30 @@ impl BundleCache {
         }
     }
 
-    fn take(&mut self, key: &TokenizerWorkerKey) -> (Option<Option<Arc<StreamBundle>>>, bool) {
+    fn take(
+        &mut self,
+        key: &TokenizerWorkerKey,
+        tls: bool,
+    ) -> (Option<Option<Arc<StreamBundle>>>, bool) {
         let keep = self.remaining.get_mut(key).is_some_and(|n| {
             *n = n.saturating_sub(1);
             *n > 0
         });
-        let hit = if keep {
+        let entry = if keep {
             self.entries.get(key).cloned()
         } else {
             self.entries.remove(key)
         };
-        (hit, keep)
+        (
+            entry.and_then(|(cached_tls, b)| (cached_tls == tls).then_some(b)),
+            keep,
+        )
     }
 
-    fn record(&mut self, key: TokenizerWorkerKey, bundle: Option<Arc<StreamBundle>>, keep: bool) {
+    fn record(&mut self, key: TokenizerWorkerKey, entry: CacheEntry, keep: bool) {
         self.engines_tried += 1;
         if keep {
-            self.entries.insert(key, bundle);
+            self.entries.insert(key, entry);
         }
     }
 
@@ -656,7 +703,8 @@ impl BundleCache {
         key: &TokenizerWorkerKey,
         deadline: Option<tokio::time::Instant>,
     ) -> Option<Result<Arc<StreamBundle>, Option<String>>> {
-        match self.take(key) {
+        let tls = is_tls_policy_current(worker);
+        match self.take(key, tls) {
             (Some(Some(cached)), _) => Some(Ok(cached)),
             (Some(None), _) => Some(Err(None)),
             (None, keep) => {
@@ -666,14 +714,10 @@ impl BundleCache {
                     worker.redacted_url(),
                     runtime
                 );
-                let fetched = match deadline {
-                    Some(limit) => tokio::time::timeout_at(limit, fetch_bundle(worker))
-                        .await
-                        .ok()?,
-                    None => fetch_bundle(worker).await,
-                }
-                .map(Arc::new);
-                self.record(key.clone(), fetched.as_ref().ok().cloned(), keep);
+                let fetched = with_deadline(deadline, fetch_bundle(worker))
+                    .await?
+                    .map(Arc::new);
+                self.record(key.clone(), (tls, fetched.as_ref().ok().cloned()), keep);
                 Some(fetched.map_err(Some))
             }
         }
@@ -709,6 +753,24 @@ fn supplier_candidates(
         .collect()
 }
 
+fn warn_deferred_fallback(
+    model_id: &str,
+    reason: &str,
+    first_failure: Option<&str>,
+    untried: usize,
+) {
+    let failure = first_failure.unwrap_or("none");
+    let stopped = if untried > 0 {
+        format!("; search stopped at the step deadline with {untried} candidate(s) unfinished")
+    } else {
+        String::new()
+    };
+    warn!(
+        "Tokenizer for model '{model_id}' registered with no chat template that renders \
+         ({reason}){stopped} (first failure: {failure})"
+    );
+}
+
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -719,15 +781,7 @@ async fn fetch_tokenizer_from_worker(
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let trust_remote_code = app_context.router_config.trust_remote_code;
     if let Some(path) = chat_template_path.filter(|_| for_worker && trust_remote_code) {
-        let owned = path.to_owned();
-        on_the_pool(move || {
-            load_chat_template_from_file(&owned)?
-                .map(ChatTemplateProcessor::new)
-                .transpose()?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .map_err(|e| format!("chat template '{path}': {e}"))?;
+        validate_job_template(path).await?;
     }
     let workers = supplier_candidates(app_context, model_id, for_worker);
 
@@ -754,15 +808,18 @@ async fn fetch_tokenizer_from_worker(
     let fallback_deadline = deadline
         .checked_sub(FALLBACK_PUBLISH_MARGIN)
         .unwrap_or(deadline);
-    let mut encoding_only = None;
+    let total_candidates = workers.len();
+    let mut deferred = None;
+    let mut deadline_untried = 0usize;
 
-    for (worker, imported) in workers {
-        if encoding_only.is_some() && tokio::time::Instant::now() >= fallback_deadline {
+    for (idx, (worker, imported)) in workers.into_iter().enumerate() {
+        if deferred.is_some() && tokio::time::Instant::now() >= fallback_deadline {
+            deadline_untried = total_candidates - idx;
             break;
         }
         let runtime = worker.metadata().spec.runtime_type;
-        let key = tokenizer_worker_key(worker.as_ref());
-        let limit = encoding_only.is_some().then_some(fallback_deadline);
+        let key = engine_identity(worker.as_ref());
+        let limit = deferred.is_some().then_some(fallback_deadline);
         let bundle = match bundles.fetch_for(worker.as_ref(), &key, limit).await {
             Some(Ok(bundle)) => bundle,
             Some(Err(failure)) => {
@@ -771,7 +828,10 @@ async fn fetch_tokenizer_from_worker(
                 }
                 continue;
             }
-            None => break,
+            None => {
+                deadline_untried = total_candidates - idx;
+                break;
+            }
         };
 
         let own;
@@ -785,27 +845,45 @@ async fn fetch_tokenizer_from_worker(
             chat_template_path
         };
 
-        match install_bundle(app_context, bundle, effective).await {
-            Ok((tok, mm)) if !for_worker || !defer_bundle(tok.as_ref(), job_names_template) => {
-                register_mm_config(app_context, tokenizer_id, model_id, mm);
-                return Ok(tok);
-            }
-            Ok(loaded) => {
-                encoding_only.get_or_insert(loaded);
+        let Some(installed) =
+            with_deadline(limit, install_bundle(app_context, bundle, effective)).await
+        else {
+            deadline_untried = total_candidates - idx;
+            break;
+        };
+        let tpl = effective.unwrap_or("none");
+        match installed {
+            Ok((tok, mm)) => {
+                if let Some(reason) = for_worker
+                    .then(|| defer_bundle(tok.as_ref(), job_names_template))
+                    .flatten()
+                {
+                    deferred.get_or_insert_with(|| {
+                        let desc = format!(
+                            "worker {} (chat template: {tpl}): {reason}",
+                            worker.redacted_url()
+                        );
+                        (tok, mm, desc)
+                    });
+                } else {
+                    register_mm_config(app_context, tokenizer_id, model_id, mm);
+                    return Ok(tok);
+                }
             }
             Err((e, template_err)) => {
-                let tpl = effective.unwrap_or("none");
                 let failure = format!(
                     "worker {} (runtime: {runtime}, chat template: {tpl}) {e}",
                     worker.redacted_url()
                 );
-                if for_worker
-                    && trust_remote_code
-                    && template_err
-                    && job_names_template
-                    && effective == chat_template_path
-                {
-                    return Err(failure);
+                if let Some(path) = chat_template_path.filter(|_| {
+                    for_worker
+                        && trust_remote_code
+                        && template_err
+                        && effective == chat_template_path
+                }) {
+                    if validate_job_template(path).await.is_err() {
+                        return Err(failure);
+                    }
                 }
                 if !load_warned {
                     load_warned = true;
@@ -816,10 +894,12 @@ async fn fetch_tokenizer_from_worker(
         };
     }
 
-    if let Some((tok, mm)) = encoding_only {
-        let failure = first_failure.as_deref().unwrap_or("none");
-        warn!(
-            "Tokenizer for model '{model_id}' registered with no chat template: no worker's bundle renders one (first failure: {failure})"
+    if let Some((tok, mm, reason)) = deferred {
+        warn_deferred_fallback(
+            model_id,
+            &reason,
+            first_failure.as_deref(),
+            deadline_untried,
         );
         register_mm_config(app_context, tokenizer_id, model_id, mm);
         return Ok(tok);

@@ -1274,31 +1274,44 @@ async fn a_workers_load_defers_an_encoding_only_peer_when_the_job_names_a_templa
     assert!(fallback.tokenizer.token_to_id("hello").is_some());
     assert_eq!(peer_calls.load(Ordering::SeqCst), 1);
     assert_eq!(other_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+    assert_eq!(warnings.lock().unwrap().len(), 1);
 }
 
-fn registration_warnings_on_this_thread() -> (Arc<AtomicUsize>, TestSubscriber) {
+fn registration_warnings_on_this_thread() -> (Arc<std::sync::Mutex<Vec<String>>>, TestSubscriber) {
+    use tracing::field::{Field, Visit};
     use tracing_subscriber::layer::{Context, Layer};
 
-    struct RegWarnings(Arc<AtomicUsize>);
+    struct Msg(String);
+    impl Visit for Msg {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+    struct RegWarnings(Arc<std::sync::Mutex<Vec<String>>>);
     impl<S: tracing::Subscriber> Layer<S> for RegWarnings {
         fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
             let meta = event.metadata();
             if *meta.level() == tracing::Level::WARN
                 && meta.target().ends_with("tokenizer_registration")
             {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut msg = Msg(String::new());
+                event.record(&mut msg);
+                self.0.lock().unwrap().push(msg.0);
             }
         }
     }
 
-    let warnings = Arc::new(AtomicUsize::new(0));
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sub = test_subscriber(RegWarnings(Arc::clone(&warnings)));
     (warnings, sub)
 }
 
 #[tokio::test]
 async fn a_workers_load_defers_a_template_failure_and_keeps_an_input_refusal() {
+    use llm_tokenizer::chat_template::ChatTemplateParams;
+
     let dir = tempfile::tempdir().unwrap();
     let broken_include = dir.path().join("include.jinja");
     std::fs::write(&broken_include, "{% include 'missing.jinja' %}").unwrap();
@@ -1321,10 +1334,31 @@ async fn a_workers_load_defers_a_template_failure_and_keeps_an_input_refusal() {
         assert_eq!(own_calls.load(Ordering::SeqCst), 1);
     }
 
+    let empty_only_fail = dir.path().join("empty_only_fail.jinja");
+    std::fs::write(
+        &empty_only_fail,
+        "{% if not messages %}{% include 'missing.jinja' %}{% else %}{{ messages[0].content }}{% endif %}",
+    )
+    .unwrap();
+    let empty_only_fail = empty_only_fail.to_str().unwrap().to_owned();
+    let (working, working_calls) =
+        supplier(Some(encoding_only_bundle()), Some(&empty_only_fail)).await;
+    let (plain, plain_calls) = supplier(Some(encoding_only_bundle()), None).await;
+    plain.set_status(WorkerStatus::Pending);
+    let workers = WorkerRegistry::new();
+    workers.register(plain).unwrap();
+    workers.register(working).unwrap();
+
+    let entry = registered(&app_context(workers), worker_job(None)).await;
+
+    assert_eq!(rendered(&entry), "hi");
+    assert_eq!(working_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(plain_calls.load(Ordering::SeqCst), 0);
+
     let refusal = dir.path().join("refusal.jinja");
     std::fs::write(
         &refusal,
-        "{% if not messages %}{{ raise_exception('need a message') }}{% else %}refuses_empty{% endif %}",
+        "{% if messages[0].role != 'system' %}{{ raise_exception('need system') }}{% else %}refuses_user{% endif %}",
     )
     .unwrap();
     let refusal = refusal.to_str().unwrap().to_owned();
@@ -1337,9 +1371,27 @@ async fn a_workers_load_defers_a_template_failure_and_keeps_an_input_refusal() {
 
     let entry = registered(&app_context(workers), worker_job(Some(&refusal))).await;
 
-    assert_eq!(rendered(&entry), "refuses_empty");
+    let system_msg = [serde_json::json!({"role": "system", "content": "hi"})];
+    assert_eq!(
+        entry
+            .tokenizer
+            .apply_chat_template(&system_msg, ChatTemplateParams::default())
+            .unwrap(),
+        "refuses_user"
+    );
     assert_eq!(peer_calls.load(Ordering::SeqCst), 1);
     assert_eq!(next_calls.load(Ordering::SeqCst), 0);
+
+    let (only_broken, _) = supplier(Some(encoding_only_bundle()), Some(&broken_include)).await;
+    let workers = WorkerRegistry::new();
+    workers.register(only_broken).unwrap();
+    let (warnings, _sub) = registration_warnings_on_this_thread();
+
+    let _entry = registered(&app_context(workers), worker_job(None)).await;
+
+    let joined = warnings.lock().unwrap().join("\n");
+    assert!(joined.contains("template not found"), "{joined}");
+    assert!(joined.contains(&broken_include), "{joined}");
 }
 
 #[test]
@@ -1438,38 +1490,42 @@ fn bundle_cache_releases_each_archive_after_its_engines_last_supplier() {
     ];
     let mut cache = BundleCache::for_workers(&workers);
 
-    let single_key = tokenizer_worker_key(single.as_ref());
-    let (hit, keep_more) = cache.take(&single_key);
+    let single_key = engine_identity(single.as_ref());
+    let (hit, keep_more) = cache.take(&single_key, true);
     assert!(hit.is_none() && !keep_more);
     let single_bundle = encoding_only_bundle();
-    cache.record(single_key, Some(Arc::clone(&single_bundle)), keep_more);
+    cache.record(
+        single_key,
+        (true, Some(Arc::clone(&single_bundle))),
+        keep_more,
+    );
     assert!(cache.entries.is_empty());
     assert_eq!(Arc::strong_count(&single_bundle), 1);
 
-    let shared_key = tokenizer_worker_key(shared_rank.as_ref());
-    let (hit, keep_more) = cache.take(&shared_key);
+    let shared_key = engine_identity(shared_rank.as_ref());
+    let (hit, keep_more) = cache.take(&shared_key, true);
     assert!(hit.is_none() && keep_more);
     let shared_bundle = encoding_only_bundle();
     cache.record(
         shared_key.clone(),
-        Some(Arc::clone(&shared_bundle)),
+        (true, Some(Arc::clone(&shared_bundle))),
         keep_more,
     );
     assert_eq!(cache.entries.len(), 1);
     drop(shared_bundle);
 
-    let (hit, keep_more) = cache.take(&shared_key);
+    let (hit, keep_more) = cache.take(&shared_key, true);
     assert!(!keep_more);
     let reused = hit.unwrap().unwrap();
     assert!(cache.entries.is_empty());
     assert_eq!(Arc::strong_count(&reused), 1);
 
-    let fail_key = tokenizer_worker_key(failing_a.as_ref());
-    let (hit, keep_more) = cache.take(&fail_key);
+    let fail_key = engine_identity(failing_a.as_ref());
+    let (hit, keep_more) = cache.take(&fail_key, true);
     assert!(hit.is_none() && keep_more);
-    cache.record(fail_key.clone(), None, keep_more);
+    cache.record(fail_key.clone(), (true, None), keep_more);
     assert_eq!(cache.entries.len(), 1);
-    let (hit, keep_more) = cache.take(&fail_key);
+    let (hit, keep_more) = cache.take(&fail_key, true);
     assert!(!keep_more && matches!(hit, Some(None)));
     assert!(cache.entries.is_empty());
     assert_eq!(cache.engines_tried, 3);
@@ -1508,7 +1564,9 @@ async fn an_encoding_only_fallback_publishes_before_the_step_timeout_behind_sile
         workers.register(Arc::new(worker)).unwrap();
     }
     let app_context = app_context(workers);
+    let (warnings, _sub) = registration_warnings_on_this_thread();
     let step_timeout = Duration::from_secs(300);
+    let started = tokio::time::Instant::now();
     let load = tokio::time::timeout(
         step_timeout,
         registered(&app_context, worker_job(Some(&valid))),
@@ -1538,13 +1596,170 @@ async fn an_encoding_only_fallback_publishes_before_the_step_timeout_behind_sile
             }
         }
     }
+    let elapsed = started.elapsed();
     for server in servers {
         server.abort();
     }
     let entry = finished
         .expect("load completes within 12 peers")
         .expect("fallback published before the 300 s step timeout");
+    assert!(
+        elapsed < step_timeout,
+        "published at {elapsed:?}, expected before {step_timeout:?}"
+    );
     assert!(entry.tokenizer.token_to_id("hello").is_some());
+    let joined = warnings.lock().unwrap().join("\n");
+    assert!(joined.contains("step deadline"), "{joined}");
+    assert!(joined.contains("unfinished"), "{joined}");
+}
+
+#[tokio::test]
+async fn a_tls_policy_recovery_mid_fetch_still_deduplicates_engine_rpcs() {
+    use std::collections::HashMap;
+
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid = template(&dir, "valid");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (lead_addr, lead_server) = serve(CountingTokenizerEngine {
+        calls: Arc::default(),
+        bundle: None,
+        expected_api_key: None,
+        never_answers: None,
+        pause: Some((Arc::clone(&entered), Arc::clone(&release))),
+    })
+    .await;
+    let lead = BasicWorkerBuilder::new(format!("grpc://{lead_addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+
+    let engine_calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_tokenizer_engine(
+        Arc::clone(&engine_calls),
+        Some(bundle_rendering("built_in")),
+        None,
+    )
+    .await;
+    let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "tok").unwrap();
+    let rank0 = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(0, 2)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m").with_chat_template("/no/such/owners.jinja"))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&tls_registry),
+            pool.clone(),
+        ))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let plain = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m").with_chat_template(&valid))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&tls_registry),
+            pool.clone(),
+        ))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Pending)
+        .build();
+
+    let workers = WorkerRegistry::new();
+    workers.register(Arc::new(lead)).unwrap();
+    workers.register(Arc::new(rank0)).unwrap();
+    workers.register(Arc::new(plain)).unwrap();
+    let app_context = app_context(workers);
+
+    let load = registered(&app_context, worker_job(Some(&valid)));
+    tokio::pin!(load);
+    tokio::select! {
+        () = entered.notified() => {}
+        entry = &mut load => panic!("load finished before lead paused: {}", entry.id),
+    }
+
+    tls_registry.replace_snapshot(HashMap::new(), HashSet::from([pool]));
+    release.notify_one();
+
+    let entry = load.await;
+    lead_server.abort();
+    server.abort();
+    assert_eq!(rendered(&entry), "valid");
+    assert_eq!(engine_calls.load(Ordering::SeqCst), 1);
+}
+
+fn tekken_bundle_breaking_jinja_marking() -> Arc<StreamBundle> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let vocab: Vec<serde_json::Value> = (0u8..=255)
+        .enumerate()
+        .map(|(rank, byte)| {
+            serde_json::json!({
+                "rank": rank,
+                "token_bytes": STANDARD.encode([byte]),
+                "token_str": String::from_utf8(vec![byte]).ok(),
+            })
+        })
+        .collect();
+    let specials = [
+        (0, "<unk>"),
+        (1, "<s>"),
+        (2, "</s>"),
+        (3, "[INST]"),
+        (4, "[/INST]"),
+        (5, "%}"),
+    ];
+    let special_tokens: Vec<serde_json::Value> = specials
+        .iter()
+        .map(|(rank, s)| serde_json::json!({"rank": rank, "token_str": s, "is_control": true}))
+        .collect();
+    let tekken = serde_json::json!({
+        "config": {
+            "pattern": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|\p{N}| ?[^\s\p{L}\p{N}]+|\s+",
+            "num_vocab_tokens": vocab.len(),
+            "default_vocab_size": 262,
+            "default_num_special_tokens": 6,
+            "version": "v13",
+        },
+        "vocab": vocab,
+        "special_tokens": special_tokens,
+    })
+    .to_string();
+    Arc::new(bundle_of([("tekken.json", tekken)]))
+}
+
+#[tokio::test]
+async fn under_remote_code_a_tekken_marking_failure_falls_over_to_a_compatible_supplier() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared.jinja");
+    std::fs::write(&shared, "{% if true %}hello{% endif %}").unwrap();
+    let shared = shared.to_str().unwrap().to_owned();
+
+    let tekken_bundle = tekken_bundle_breaking_jinja_marking();
+    assert!(load_tokenizer_from_bundle(&tekken_bundle, None, true).is_ok());
+
+    let (tekken, tekken_calls) = supplier(Some(tekken_bundle), Some(&shared)).await;
+    let (hf, hf_calls) = supplier(Some(encoding_only_bundle()), Some(&shared)).await;
+    let app_context = under_remote_code([tekken, hf]);
+
+    let entry = registered(&app_context, worker_job(Some(&shared))).await;
+
+    assert_eq!(rendered(&entry), "hello");
+    assert_eq!(tekken_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(hf_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
