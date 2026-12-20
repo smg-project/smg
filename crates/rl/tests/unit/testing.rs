@@ -154,12 +154,18 @@ async fn handle(State(st): State<EngineState>, req: Request) -> Response {
 
 #[derive(Debug)]
 pub struct FakeCalls {
-    answer: Result<Vec<RankReply>, CallFailure>,
+    answer: Result<Vec<(Option<usize>, RankReply)>, CallFailure>,
     seen: Mutex<Vec<(String, Option<serde_json::Value>, std::time::Duration)>>,
 }
 
 impl FakeCalls {
     pub fn answering(answer: Result<Vec<RankReply>, CallFailure>) -> Arc<Self> {
+        Self::answering_ranked(answer.map(|r| r.into_iter().map(|reply| (None, reply)).collect()))
+    }
+
+    pub fn answering_ranked(
+        answer: Result<Vec<(Option<usize>, RankReply)>, CallFailure>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             answer,
             seen: Mutex::new(Vec::new()),
@@ -189,6 +195,20 @@ impl RlControlCalls for FakeCalls {
         body: Option<serde_json::Value>,
         timeout: std::time::Duration,
     ) -> Result<Vec<RankReply>, CallFailure> {
+        Ok(self
+            .call_ranked(method, body, timeout)
+            .await?
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect())
+    }
+
+    async fn call_ranked(
+        &self,
+        method: &str,
+        body: Option<serde_json::Value>,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<(Option<usize>, RankReply)>, CallFailure> {
         self.seen
             .lock()
             .expect("seen")
@@ -213,11 +233,19 @@ pub fn zmq_worker(id: &str, calls: Arc<FakeCalls>) -> RlWorkerInfo {
 #[derive(Default)]
 pub struct FakeCacheClear {
     cleared: Mutex<Vec<Vec<String>>>,
+    error: Option<String>,
 }
 
 impl FakeCacheClear {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn failing(message: &str) -> Arc<Self> {
+        Arc::new(Self {
+            cleared: Mutex::new(Vec::new()),
+            error: Some(message.to_string()),
+        })
     }
 
     pub fn flattened(&self) -> Vec<String> {
@@ -243,7 +271,11 @@ impl FakeCacheClear {
 
 #[async_trait::async_trait]
 impl crate::state::RlCacheClear for FakeCacheClear {
-    async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) {
+    async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) -> Result<(), String> {
         self.cleared.lock().expect("cleared").push(worker_urls);
+        match &self.error {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
     }
 }

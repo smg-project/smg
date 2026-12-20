@@ -14,7 +14,7 @@ use smg_rl::{
 use smg_worker::{
     connection::http_client::{LazyHttpClient, WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
     identity::basic::{is_tls_policy_current, try_http_client, Worker},
-    registry::WorkerId,
+    registry::{RoutingPool, WorkerId},
 };
 use tracing::{error, warn};
 
@@ -189,6 +189,16 @@ impl RlControlCalls for EngineConnectionControl {
         body: Option<serde_json::Value>,
         timeout: Duration,
     ) -> Result<Vec<RankReply>, CallFailure> {
+        let replies = self.call_ranked(method, body, timeout).await?;
+        Ok(replies.into_iter().map(|(_, r)| r).collect())
+    }
+
+    async fn call_ranked(
+        &self,
+        method: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<Vec<(Option<usize>, RankReply)>, CallFailure> {
         let client = get_backend_client(self.worker.as_ref())
             .await
             .map_err(|e| CallFailure::Failed(format!("the engine is not connected: {e}")))?
@@ -200,10 +210,15 @@ impl RlControlCalls for EngineConnectionControl {
                 "the worker is not a direct-ZMQ worker".to_string(),
             ));
         };
-        match client.rl_control_call(method, body, timeout).await {
+        let res = client
+            .rl_control_call_with_ranks(method, body, timeout)
+            .await;
+        match res {
             Ok(replies) => Ok(replies
                 .into_iter()
-                .map(|(success, message)| RankReply { success, message })
+                .map(|(rank, success, message)| {
+                    (usize::try_from(rank).ok(), RankReply { success, message })
+                })
                 .collect()),
             Err(status) if status.code() == tonic::Code::DeadlineExceeded => {
                 Err(CallFailure::Timeout)
@@ -229,59 +244,34 @@ impl RlWorkerView for RegistryRlView {
         let worker = self.registry.get(&WorkerId::from_string(id.to_string()))?;
         self.info(&worker)
     }
+
+    fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+        use RoutingPool as P;
+        const POOLS: [RoutingPool; 7] = [
+            P::HttpRegular,
+            P::GrpcPipelineRegular,
+            P::GrpcPrefill,
+            P::GrpcDecode,
+            P::GrpcEncode,
+            P::HttpPrefill,
+            P::HttpDecode,
+        ];
+        let snapshot = self.registry.global_generation();
+        let routing = snapshot.routing();
+        POOLS
+            .into_iter()
+            .flat_map(|pool| routing.ranks_at(pool, base_url))
+            .filter(|w| w.is_dp_aware())
+            .map(|w| w.url().to_string())
+            .collect()
+    }
 }
 
 /// The RL state over the workers of `registry`, or `None` when `config.rl.enabled` is false.
 pub fn build_rl_state(
     registry: &Arc<WorkerRegistry>,
     client_cache: &Arc<WorkerHttpClientCache>,
-    config: &RouterConfig,
-) -> Option<Arc<RlState>> {
-    build_rl_state_inner(registry, client_cache, None, config)
-}
-
-pub fn build_rl_state_with_policies(
-    registry: &Arc<WorkerRegistry>,
-    client_cache: &Arc<WorkerHttpClientCache>,
     policy_registry: &Arc<PolicyRegistry>,
-    config: &RouterConfig,
-) -> Option<Arc<RlState>> {
-    build_rl_state_inner(registry, client_cache, Some(policy_registry), config)
-}
-
-pub fn policy_cache_clear(policy_registry: Arc<PolicyRegistry>) -> Arc<dyn RlCacheClear> {
-    Arc::new(PolicyCacheClear { policy_registry })
-}
-
-struct PolicyCacheClear {
-    policy_registry: Arc<PolicyRegistry>,
-}
-
-#[async_trait]
-impl RlCacheClear for PolicyCacheClear {
-    async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) {
-        if worker_urls.is_empty() {
-            return;
-        }
-        let policies = Arc::clone(&self.policy_registry);
-        let worker_count = worker_urls.len();
-        if let Err(error) =
-            tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&worker_urls))
-                .await
-        {
-            error!(
-                %error,
-                worker_count,
-                "Failed to clear policy caches after RL cache flush"
-            );
-        }
-    }
-}
-
-fn build_rl_state_inner(
-    registry: &Arc<WorkerRegistry>,
-    client_cache: &Arc<WorkerHttpClientCache>,
-    policy_registry: Option<&Arc<PolicyRegistry>>,
     config: &RouterConfig,
 ) -> Option<Arc<RlState>> {
     if !config.rl.enabled {
@@ -291,11 +281,33 @@ fn build_rl_state_inner(
         Arc::clone(registry),
         Arc::clone(client_cache),
     ));
-    let mut state = RlState::new(view, config.rl.clone());
-    if let Some(policies) = policy_registry {
-        state = state.with_cache_clear(policy_cache_clear(Arc::clone(policies)));
-    }
+    let state = RlState::new(view, config.rl.clone())
+        .with_cache_clear(Arc::new(PolicyCacheClear(Arc::clone(policy_registry))));
     Some(Arc::new(state))
+}
+
+struct PolicyCacheClear(Arc<PolicyRegistry>);
+
+async fn finish_cache_clear(
+    worker_count: usize,
+    handle: tokio::task::JoinHandle<()>,
+) -> Result<(), String> {
+    handle.await.map_err(|error| {
+        error!(%error, worker_count, "Failed to clear policy caches after RL cache flush");
+        error.to_string()
+    })
+}
+
+#[async_trait]
+impl RlCacheClear for PolicyCacheClear {
+    async fn clear_cache_for_workers(&self, urls: Vec<String>) -> Result<(), String> {
+        let policies = Arc::clone(&self.0);
+        finish_cache_clear(
+            urls.len(),
+            tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&urls)),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

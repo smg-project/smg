@@ -18,14 +18,14 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::{
-    calls::{route_answer, CallFailure, RlControlCalls},
+    calls::{route_answer, CallFailure, RankReply, RlControlCalls},
     discovery::{enum_str, merged_labels},
     error::RlError,
     metrics::{op_label, record_control_call},
     path::{passthrough_query, validate_engine_path},
     selector::Selector,
     state::RlState,
-    view::{RlWorkerInfo, RlWorkerView},
+    view::RlWorkerInfo,
 };
 
 /// Largest response body kept in the envelope (bytes).
@@ -116,15 +116,12 @@ pub(crate) fn parse_body(
 
 #[derive(Deserialize)]
 struct FlushCacheField {
-    #[serde(default, deserialize_with = "deserialize_present_value")]
+    #[serde(default, deserialize_with = "present_value")]
     flush_cache: Option<Value>,
 }
 
-fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Value::deserialize(deserializer).map(Some)
+fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 /// Engine `update_weights_*` refit routes flush KV caches by default unless `"flush_cache": false`.
@@ -136,50 +133,43 @@ fn request_flushes_cache(req: &ProxyRequest) -> bool {
     if req.method != Method::POST || !path.starts_with("update_weights_") || path.contains('/') {
         return false;
     }
-    let Ok(FlushCacheField { flush_cache }) = serde_json::from_slice::<FlushCacheField>(&req.body)
-    else {
-        return false;
-    };
-    match flush_cache {
-        Some(Value::Bool(v)) => v,
-        None => true,
-        Some(_) => false,
-    }
+    req.body.is_empty()
+        || serde_json::from_slice::<FlushCacheField>(&req.body)
+            .is_ok_and(|f| f.flush_cache.is_none_or(|v| v == Value::Bool(true)))
 }
 
-fn flush_succeeded(outcome: &RlCallOutcome) -> bool {
-    outcome.is_success() && outcome.body.get("success") != Some(&Value::Bool(false))
-}
-
-fn flushed_worker_urls(view: &dyn RlWorkerView, worker: &RlWorkerInfo) -> Vec<String> {
-    if !worker.is_dp_aware {
-        return vec![worker.url.clone()];
-    }
-    let mut urls: Vec<String> = view
-        .list()
-        .into_iter()
-        .filter(|other| other.is_dp_aware && other.base_url == worker.base_url)
-        .map(|other| other.url)
-        .collect();
-    if !urls.iter().any(|u| u == &worker.url) {
-        urls.push(worker.url.clone());
-    }
-    urls.sort();
-    urls.dedup();
-    urls
-}
-
-async fn maybe_clear_cache(
+async fn clear_cache(
     state: &RlState,
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
-    outcome: &RlCallOutcome,
-) {
-    if state.cache_clear.is_none() || !flush_succeeded(outcome) || !request_flushes_cache(req) {
-        return;
+    ok_ranks: Option<&[usize]>,
+) -> Option<String> {
+    let hook = state.cache_clear.as_ref()?;
+    if !request_flushes_cache(req) {
+        return None;
     }
-    let urls = flushed_worker_urls(state.view.as_ref(), worker);
-    state.clear_cache_for_workers(urls).await;
+    let urls = if worker.is_dp_aware {
+        let mut urls = state.view.dp_rank_urls(&worker.base_url);
+        if !urls.iter().any(|u| u == &worker.url) {
+            urls.push(worker.url.clone());
+        }
+        if let Some(ranks) = ok_ranks {
+            urls.retain(|u| {
+                u.rsplit_once('@')
+                    .and_then(|(_, r)| r.parse::<usize>().ok())
+                    .is_some_and(|r| ranks.contains(&r))
+            });
+        }
+        urls.sort();
+        urls.dedup();
+        urls
+    } else {
+        vec![worker.url.clone()]
+    };
+    if urls.is_empty() {
+        return None;
+    }
+    hook.clear_cache_for_workers(urls).await.err()
 }
 
 fn no_control_endpoint(worker: &RlWorkerInfo, message: &str) -> RlError {
@@ -213,7 +203,9 @@ pub async fn call_worker(
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
 ) -> Result<RlCallOutcome, RlError> {
-    call_worker_matching(state, worker, req, None).await
+    call_worker_matching(state, worker, req, None)
+        .await
+        .map(|(outcome, _)| outcome)
 }
 
 /// The selector is re-evaluated against the live worker at slot admission, so selector-dependent
@@ -223,7 +215,7 @@ pub(crate) async fn call_worker_matching(
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
     selector: Option<&Selector>,
-) -> Result<RlCallOutcome, RlError> {
+) -> Result<(RlCallOutcome, Option<String>), RlError> {
     // Re-read the worker at concurrency-slot admission so queued fan-out calls never use a stale
     // TLS policy or a worker whose endpoint, labels or selector match changed.
     let live = state.view.get(&worker.id).ok_or_else(|| {
@@ -249,9 +241,7 @@ pub(crate) async fn call_worker_matching(
     let worker = &live;
     let Some(control_url) = worker.control_url.as_deref() else {
         if let Some(calls) = &worker.control_calls {
-            let outcome = call_over_engine_connection(state, worker, calls.as_ref(), req).await?;
-            maybe_clear_cache(state, worker, req, &outcome).await;
-            return Ok(outcome);
+            return call_over_engine_connection(state, worker, calls.as_ref(), req).await;
         }
         return Err(no_control_endpoint(
             worker,
@@ -370,8 +360,13 @@ pub(crate) async fn call_worker_matching(
         method = %req.method, path = %req.path, status,
         latency_ms = outcome.latency_ms, "rl.proxy"
     );
-    maybe_clear_cache(state, worker, req, &outcome).await;
-    Ok(outcome)
+    let cleanup_error =
+        if outcome.is_success() && outcome.body.get("success") != Some(&Value::Bool(false)) {
+            clear_cache(state, worker, req, None).await
+        } else {
+            None
+        };
+    Ok((outcome, cleanup_error))
 }
 
 async fn call_over_engine_connection(
@@ -379,7 +374,7 @@ async fn call_over_engine_connection(
     worker: &RlWorkerInfo,
     calls: &dyn RlControlCalls,
     req: &ProxyRequest,
-) -> Result<RlCallOutcome, RlError> {
+) -> Result<(RlCallOutcome, Option<String>), RlError> {
     if req.method != Method::POST || req.path.contains('/') {
         return Err(no_control_endpoint(
             worker,
@@ -409,7 +404,7 @@ async fn call_over_engine_connection(
     let op = op_label(&req.path);
     let timeout = Duration::from_secs(state.config.control_timeout_secs);
     let started = Instant::now();
-    let replies = calls.call(&req.path, body, timeout).await;
+    let replies = calls.call_ranked(&req.path, body, timeout).await;
     let elapsed = started.elapsed();
     let replies = match replies {
         Ok(replies) => replies,
@@ -436,7 +431,19 @@ async fn call_over_engine_connection(
             ));
         }
     };
-    let (status, body) = route_answer(&replies);
+    let cleanup_error = if replies.iter().any(|(_, r)| r.success) {
+        let partial = worker.is_dp_aware && !replies.iter().all(|(_, r)| r.success);
+        let ok: Vec<usize> = replies
+            .iter()
+            .filter_map(|(r, rep)| rep.success.then_some(*r).flatten())
+            .collect();
+        clear_cache(state, worker, req, partial.then_some(ok.as_slice())).await
+    } else {
+        None
+    };
+    let ranks = replies.len();
+    let plain: Vec<RankReply> = replies.into_iter().map(|(_, r)| r).collect();
+    let (status, body) = route_answer(&plain);
     let outcome = RlCallOutcome {
         worker_id: worker.id.clone(),
         url: worker.url.clone(),
@@ -457,10 +464,10 @@ async fn call_over_engine_connection(
     info!(
         target: "smg_rl",
         worker_id = %worker.id, url = %worker.url, transport = "engine_connection",
-        path = %req.path, status, ranks = replies.len(),
+        path = %req.path, status, ranks,
         latency_ms = outcome.latency_ms, "rl.proxy"
     );
-    Ok(outcome)
+    Ok((outcome, cleanup_error))
 }
 
 pub(crate) async fn proxy_handler(
@@ -479,10 +486,19 @@ pub(crate) async fn proxy_handler(
     let Some(worker) = state.view.get(&id) else {
         return RlError::WorkerNotFound(id).into_response();
     };
-    match call_worker(&state, &worker, &req).await {
-        Ok(outcome) => {
+    match call_worker_matching(&state, &worker, &req, None).await {
+        Ok((outcome, None)) => {
             let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::BAD_GATEWAY);
             (status, Json(outcome)).into_response()
+        }
+        Ok((outcome, Some(cleanup_error))) => {
+            let body = serde_json::json!({
+                "error": "cache_cleanup_failed",
+                "message": format!("gateway cache cleanup failed: {cleanup_error}"),
+                "cache_cleanup_error": cleanup_error,
+                "outcome": outcome,
+            });
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
         }
         Err(e) => e.into_response(),
     }

@@ -704,8 +704,15 @@ async fn update_weights_clears_cache_according_to_flush_cache_payload() {
             Method::POST,
             "update_weights_from_disk",
             "",
+            true,
+            "disk empty body uses default flush_cache=true",
+        ),
+        (
+            Method::POST,
+            "update_weights_from_disk",
+            "{not json",
             false,
-            "disk empty body",
+            "disk malformed json body",
         ),
         (
             Method::GET,
@@ -850,4 +857,82 @@ async fn dp_aware_single_worker_flush_clears_sibling_ranks_without_touching_non_
         hook.take_flattened(),
         vec![format!("{}@0", engine.url), format!("{}@1", engine.url)]
     );
+}
+
+#[tokio::test]
+async fn partial_engine_connection_flush_clears_only_succeeded_dp_ranks() {
+    use crate::testing::FakeCacheClear;
+
+    let partial = FakeCalls::answering_ranked(Ok(vec![
+        (
+            Some(0),
+            RankReply {
+                success: true,
+                message: String::new(),
+            },
+        ),
+        (
+            Some(1),
+            RankReply {
+                success: false,
+                message: "rank 1 busy".to_string(),
+            },
+        ),
+    ]));
+    let mut r0 = zmq_worker("dp0", partial.clone());
+    r0.url = "ipc:///tmp/smg-zmq/dp@0".to_string();
+    r0.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
+    r0.is_dp_aware = true;
+    let mut r1 = zmq_worker("dp1", partial);
+    r1.url = "ipc:///tmp/smg-zmq/dp@1".to_string();
+    r1.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
+    r1.is_dp_aware = true;
+
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(vec![r0, r1], 5, Arc::clone(&hook)));
+
+    let resp = app
+        .oneshot(
+            Request::post("/workers/dp0/engine/flush_cache")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        hook.take_flattened(),
+        vec!["ipc:///tmp/smg-zmq/dp@0".to_string()],
+        "succeeded DP rank 0 must be cleared even when rank 1 fails"
+    );
+}
+
+#[tokio::test]
+async fn proxy_surfaces_cache_cleanup_failure_preserving_engine_outcome() {
+    use crate::testing::FakeCacheClear;
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let hook = FakeCacheClear::failing("simulated cleanup panic");
+    let app = router::<()>(state_with_cache_clear(
+        vec![worker("w1", &ok.url, RuntimeType::Sglang)],
+        5,
+        hook,
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::post("/workers/w1/engine/flush_cache")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_body(resp).await;
+    assert_eq!(body["error"], "cache_cleanup_failed");
+    assert_eq!(body["cache_cleanup_error"], "simulated cleanup panic");
+    assert_eq!(body["outcome"]["worker_id"], "w1");
+    assert_eq!(body["outcome"]["status"], 200);
+    assert_eq!(body["outcome"]["body"]["success"], true);
 }

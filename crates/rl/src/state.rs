@@ -6,7 +6,7 @@ use crate::{config::RlConfig, view::RlWorkerView};
 
 #[async_trait]
 pub trait RlCacheClear: Send + Sync {
-    async fn clear_cache_for_workers(&self, worker_urls: Vec<String>);
+    async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) -> Result<(), String>;
 }
 
 pub struct RlState {
@@ -29,14 +29,5 @@ impl RlState {
     pub fn with_cache_clear(mut self, hook: Arc<dyn RlCacheClear>) -> Self {
         self.cache_clear = Some(hook);
         self
-    }
-
-    pub(crate) async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) {
-        if worker_urls.is_empty() {
-            return;
-        }
-        if let Some(hook) = &self.cache_clear {
-            hook.clear_cache_for_workers(worker_urls).await;
-        }
     }
 }

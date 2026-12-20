@@ -384,3 +384,114 @@ async fn fanout_flush_cache_clears_all_collapsed_dp_ranks() {
         ]
     );
 }
+
+#[tokio::test]
+async fn fanout_dp_flush_does_not_rescan_worker_list_per_group() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::testing::FakeCacheClear;
+
+    struct CountingView {
+        workers: Vec<RlWorkerInfo>,
+        list_calls: Arc<AtomicUsize>,
+        dp_rank_calls: Arc<AtomicUsize>,
+    }
+
+    impl RlWorkerView for CountingView {
+        fn list(&self) -> Vec<RlWorkerInfo> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            self.workers.clone()
+        }
+
+        fn get(&self, id: &str) -> Option<RlWorkerInfo> {
+            self.workers.iter().find(|w| w.id == id).cloned()
+        }
+
+        fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+            self.dp_rank_calls.fetch_add(1, Ordering::SeqCst);
+            self.workers
+                .iter()
+                .filter(|w| w.is_dp_aware && w.base_url == base_url)
+                .map(|w| w.url.clone())
+                .collect()
+        }
+    }
+
+    let e0 = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let e1 = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let e2 = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let dp_rank_calls = Arc::new(AtomicUsize::new(0));
+    let hook = FakeCacheClear::new();
+    let view = Arc::new(CountingView {
+        workers: vec![
+            worker("g0r0", &format!("{}@0", e0.url), RuntimeType::Sglang),
+            worker("g0r1", &format!("{}@1", e0.url), RuntimeType::Sglang),
+            worker("g1r0", &format!("{}@0", e1.url), RuntimeType::Sglang),
+            worker("g1r1", &format!("{}@1", e1.url), RuntimeType::Sglang),
+            worker("g2r0", &format!("{}@0", e2.url), RuntimeType::Sglang),
+            worker("g2r1", &format!("{}@1", e2.url), RuntimeType::Sglang),
+        ],
+        list_calls: Arc::clone(&list_calls),
+        dp_rank_calls: Arc::clone(&dp_rank_calls),
+    });
+    let cfg = RlConfig {
+        enabled: true,
+        control_timeout_secs: 5,
+        fanout_concurrency: 8,
+    };
+    let app = router::<()>(Arc::new(
+        RlState::new(view, cfg).with_cache_clear(Arc::clone(&hook) as Arc<dyn crate::RlCacheClear>),
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dsglang")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        list_calls.load(Ordering::SeqCst),
+        1,
+        "fan-out must not call view.list() again per flushed DP group"
+    );
+    assert_eq!(dp_rank_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(hook.flattened().len(), 6);
+}
+
+#[tokio::test]
+async fn fanout_surfaces_cache_cleanup_failure_preserving_engine_outcome() {
+    use crate::testing::FakeCacheClear;
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let hook = FakeCacheClear::failing("simulated cleanup panic");
+    let app = router::<()>(state_with_cache_clear(
+        vec![worker("w1", &ok.url, RuntimeType::Sglang)],
+        hook,
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dsglang")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+    let body = json_body(resp).await;
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["succeeded"], 0);
+    assert_eq!(body["results"]["w1"]["status"], 200);
+    assert_eq!(body["results"]["w1"]["body"]["success"], true);
+    assert_eq!(body["failed"][0]["worker_id"], "w1");
+    assert_eq!(body["failed"][0]["error"], "cache_cleanup_failed");
+    assert_eq!(body["failed"][0]["status"], 200);
+    assert!(body["failed"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("simulated cleanup panic"));
+}

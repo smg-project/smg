@@ -1581,3 +1581,43 @@ async fn rl_flush_cache_clears_all_dp_ranks_sharing_base_url() {
         "other DP engine must retain cache"
     );
 }
+
+#[test]
+fn registry_rl_view_dp_rank_urls_uses_snapshot_and_excludes_non_dp_entries() {
+    let view = view_over(vec![
+        rl_sglang_worker("http://dp-engine:30000", Some((0, 2))),
+        rl_sglang_worker("http://dp-engine:30000", Some((1, 2))),
+        rl_sglang_worker("http://dp-engine:30000", None),
+        rl_sglang_worker("http://other-dp:30000", Some((0, 2))),
+        grpc_worker("grpc://unrelated:50051"),
+    ]);
+
+    let mut urls = view.dp_rank_urls("http://dp-engine:30000");
+    urls.sort();
+    assert_eq!(
+        urls,
+        vec![
+            "http://dp-engine:30000@0".to_string(),
+            "http://dp-engine:30000@1".to_string(),
+        ]
+    );
+    assert!(
+        view.control_clients
+            .lock()
+            .expect("control_clients")
+            .is_empty(),
+        "dp_rank_urls must read RoutingSnapshot directly without building control clients"
+    );
+}
+
+#[tokio::test]
+async fn policy_cache_clear_reports_spawn_blocking_panic_as_error() {
+    let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
+    let err = finish_cache_clear(1, panicked)
+        .await
+        .expect_err("panicking cleanup must return Err");
+    assert!(
+        err.contains("simulated cleanup panic"),
+        "expected panic detail in cleanup error, got {err}"
+    );
+}
