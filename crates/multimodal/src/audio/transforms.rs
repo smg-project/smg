@@ -1264,11 +1264,17 @@ fn i128_to_f64_exact(x: i128) -> f64 {
 thread_local! {
     /// Entries of the active AVX2 limb road (`_avx2` default, `_portable` under static `+avx2`).
     static EXACT_LIMBS_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Entries of the 4-lane (`4x2`) AVX2 limb road on this thread.
-    static EXACT_LIMBS_FOUR_LANE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Fast (`|x| >= 2^66`) AVX2 `i128 -> f64` entries on this thread.
+    /// Stride-1 8-output AVX2 loop iterations on this thread.
+    static EXACT_LIMBS_STRIDE1_8_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Stride-1 4-output AVX2 tail iterations on this thread.
+    static EXACT_LIMBS_STRIDE1_4_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// General-stride 4-output AVX2 loop iterations on this thread.
+    static EXACT_LIMBS_GENERAL_4_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 1..=3 block remainder epilogue calls on this thread.
+    static EXACT_LIMBS_REM_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Fast (`hi >= 4 || hi <= -5`, i.e. `x >= 2^66 || x < -2^66`) AVX2 `i128 -> f64` entries.
     static EXACT_LIMBS_FAST_F64_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Cold (`|x| < 2^66`) `i128 -> f64` fallback entries on this thread.
+    /// Cold (`hi in -4..=3`, i.e. `-2^66 <= x < 2^66`) `i128 -> f64` fallback entries.
     static EXACT_LIMBS_COLD_F64_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1281,7 +1287,7 @@ fn recombine_4_limbs([p00, p01, p10, p11]: [i64; 4]) -> i128 {
         + (i128::from(p11) << (EXACT_TAP_BITS + EXACT_SAMPLE_BITS))
 }
 
-/// Accumulates 4 packed samples (one output per 64-bit lane) with broadcast tap `(vc0, vc1)`.
+/// Accumulates 4 packed samples into `[p00, p01, p10, p11]` with tap `(vc0, vc1)`.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -1295,7 +1301,7 @@ fn acc_limbs_4x2(acc: &mut [__m256i; 4], vc0: __m256i, vc1: __m256i, vs0: __m256
     acc[3] = _mm256_add_epi64(acc[3], _mm256_mul_epi32(vc1, vs1));
 }
 
-/// Cold exact `i128` -> `f64` fallback for lanes with `|x| < 2^66` (`hi in -4..=3`).
+/// Cold exact `i128` -> `f64` fallback for lanes with `hi in -4..=3` (`-2^66 <= x < 2^66`).
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[cold]
 #[inline(never)]
@@ -1315,6 +1321,7 @@ fn recombine_limbs_4_vec_avx2(acc: [__m256i; 4]) -> (__m256i, __m256i) {
         _mm256_set1_epi64x as s1, _mm256_slli_epi64 as shl, _mm256_srli_epi64 as shr,
         _mm256_sub_epi64 as sub64, _mm256_xor_si256 as xor,
     };
+    const _: () = assert!(EXACT_TAP_BITS == 31 && EXACT_SAMPLE_BITS == 20);
     const BIAS_HI: i64 = 1_i64 + (1_i64 << 19) + (1_i64 << 30) + (1_i64 << 50);
     let (sign, m31, m20, m13) = (s1(i64::MIN), s1(0x7fff_ffff), s1(0x000f_ffff), s1(0x1fff));
     let (u00, u01) = (xor(acc[0], sign), xor(acc[1], sign));
@@ -1345,9 +1352,10 @@ fn recombine_limbs_4_vec_avx2(acc: [__m256i; 4]) -> (__m256i, __m256i) {
     )
 }
 
-/// Converts 4 recombined limb outputs (`p00..p11`) into 4 exact `f64`s (`x as f64`).
-/// When every lane has `|x| >= 2^66` (`hi >= 4 || hi <= -5`), bit-12 sticky collapse makes
-/// `hi * 2^64 + lo_sticky52 * 2^12` bit-exact via one `vaddpd`.
+/// Converts 4 recombined limb outputs (`p00..p11`, so `|hi| <= 2^50 < 2^51` keeps `hi_v + mh`
+/// in `[2^116, 2^117)`) into 4 exact `f64`s (`x as f64`). When every lane has `hi >= 4 || hi <= -5`
+/// (`x >= 2^66 || x < -2^66`), bit-12 sticky collapse makes `hi * 2^64 + lo_sticky52 * 2^12`
+/// bit-exact via one `vaddpd`.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -1384,7 +1392,6 @@ fn limbs_to_f64x4_avx2(p00: __m256i, p01: __m256i, p10: __m256i, p11: __m256i) -
     }
 }
 
-/// Scales 4 exact limb outputs in AVX2 (`(x as f64 * output_scale) as f32`).
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
@@ -1400,20 +1407,6 @@ fn limbs_to_f32x4_avx2(
         limbs_to_f64x4_avx2(p00, p01, p10, p11),
         _mm256_set1_pd(output_scale),
     )))
-}
-
-/// Accumulates 4 taps of one output into `[p00, p01, p10, p11]` lanes (`2x2` horizontal layout).
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-#[inline]
-fn acc_limbs_2x2(acc: &mut [__m256i; 4], vc0: __m256i, vc1: __m256i, q: &[i64; 4]) {
-    use std::arch::x86_64::{_mm256_add_epi64, _mm256_mul_epi32, _mm256_shuffle_epi32};
-    let vs0: __m256i = bytemuck::must_cast(*q);
-    let vs1 = _mm256_shuffle_epi32::<0xf5>(vs0);
-    acc[0] = _mm256_add_epi64(acc[0], _mm256_mul_epi32(vc0, vs0));
-    acc[1] = _mm256_add_epi64(acc[1], _mm256_mul_epi32(vc0, vs1));
-    acc[2] = _mm256_add_epi64(acc[2], _mm256_mul_epi32(vc1, vs0));
-    acc[3] = _mm256_add_epi64(acc[3], _mm256_mul_epi32(vc1, vs1));
 }
 
 /// Horizontally sums one output's `[p00, p01, p10, p11]` 4-tap vectors into `[p00, p01, p10, p11]`.
@@ -1459,8 +1452,8 @@ fn dot_pair_4tap_avx2(tc: &[[i64; 4]], s0: &[[i64; 4]], s1: &[[i64; 4]]) -> (__m
     for ((k, q0), q1) in tc.iter().zip(s0).zip(s1) {
         let vc0: __m256i = bytemuck::must_cast(*k);
         let vc1 = _mm256_shuffle_epi32::<0xf5>(vc0);
-        acc_limbs_2x2(&mut a, vc0, vc1, q0);
-        acc_limbs_2x2(&mut p, vc0, vc1, q1);
+        acc_limbs_4x2(&mut a, vc0, vc1, bytemuck::must_cast(*q0));
+        acc_limbs_4x2(&mut p, vc0, vc1, bytemuck::must_cast(*q1));
     }
     (hsum_one_output(a), hsum_one_output(p))
 }
@@ -1473,7 +1466,12 @@ fn dot_one_4tap_avx2(tc: &[[i64; 4]], s0: &[[i64; 4]]) -> __m256i {
     let mut a = [_mm256_setzero_si256(); 4];
     for (k, q0) in tc.iter().zip(s0) {
         let vc0: __m256i = bytemuck::must_cast(*k);
-        acc_limbs_2x2(&mut a, vc0, _mm256_shuffle_epi32::<0xf5>(vc0), q0);
+        acc_limbs_4x2(
+            &mut a,
+            vc0,
+            _mm256_shuffle_epi32::<0xf5>(vc0),
+            bytemuck::must_cast(*q0),
+        );
     }
     hsum_one_output(a)
 }
@@ -1491,7 +1489,6 @@ fn store_strided_4(out: &mut [f32], out_idx: usize, new_freq: usize, vals: [f32;
     }
 }
 
-/// Stride-1 (`orig_freq == 1`) 8-output / 4-output 4-lane AVX2 limb phase loop.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
@@ -1510,7 +1507,7 @@ fn convolve_exact_phase_stride1_avx2(
     let (mut b, mut out_idx) = (0_usize, phase_idx);
     while b + 8 <= phase_blocks {
         #[cfg(test)]
-        EXACT_LIMBS_FOUR_LANE_ENTRIES.with(|c| c.set(c.get() + 1));
+        EXACT_LIMBS_STRIDE1_8_ENTRIES.with(|c| c.set(c.get() + 1));
         let (mut a, mut p) = ([_mm256_setzero_si256(); 4], [_mm256_setzero_si256(); 4]);
         let (qa, qb) = (&q_phase[b..b + len + 3], &q_phase[b + 4..b + len + 7]);
         for ((&[c0, c1], wa), wb) in tap_pairs.iter().zip(qa.windows(4)).zip(qb.windows(4)) {
@@ -1543,9 +1540,9 @@ fn convolve_exact_phase_stride1_avx2(
         b += 8;
         out_idx += 8 * new_freq;
     }
-    while b + 4 <= phase_blocks {
+    if b + 4 <= phase_blocks {
         #[cfg(test)]
-        EXACT_LIMBS_FOUR_LANE_ENTRIES.with(|c| c.set(c.get() + 1));
+        EXACT_LIMBS_STRIDE1_4_ENTRIES.with(|c| c.set(c.get() + 1));
         let mut a = [_mm256_setzero_si256(); 4];
         for (&[c0, c1], wa) in tap_pairs.iter().zip(q_phase[b..b + len + 3].windows(4)) {
             acc_limbs_4x2(
@@ -1562,12 +1559,10 @@ fn convolve_exact_phase_stride1_avx2(
             limbs_to_f32x4_avx2(a[0], a[1], a[2], a[3], output_scale),
         );
         b += 4;
-        out_idx += 4 * new_freq;
     }
     b
 }
 
-/// General-stride 4-output AVX2 limb phase loop using zero-spill 4-tap inner pairs.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
@@ -1587,7 +1582,7 @@ fn convolve_exact_phase_general_avx2(
     let (mut b, mut base, mut out_idx) = (0_usize, 0_usize, phase_idx);
     while b + 4 <= phase_blocks {
         #[cfg(test)]
-        EXACT_LIMBS_FOUR_LANE_ENTRIES.with(|c| c.set(c.get() + 1));
+        EXACT_LIMBS_GENERAL_4_ENTRIES.with(|c| c.set(c.get() + 1));
         let s = |k: usize| {
             q_phase[base + k * orig_freq..base + k * orig_freq + len]
                 .as_chunks::<4>()
@@ -1665,6 +1660,8 @@ fn convolve_exact_strip_limbs_avx2(
 
         let rem = phase_blocks - b;
         if rem > 0 {
+            #[cfg(test)]
+            EXACT_LIMBS_REM_ENTRIES.with(|c| c.set(c.get() + 1));
             let base = b * orig_freq;
             let out_idx = phase_idx + b * new_freq;
             let (tc, _) = phase_taps.as_chunks::<4>();
@@ -2662,8 +2659,42 @@ mod tests {
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-        fn four_lane_entries() -> usize {
-            super::super::EXACT_LIMBS_FOUR_LANE_ENTRIES.with(std::cell::Cell::get)
+        fn road_counts() -> (usize, usize, usize, usize) {
+            (
+                super::super::EXACT_LIMBS_STRIDE1_8_ENTRIES.with(std::cell::Cell::get),
+                super::super::EXACT_LIMBS_STRIDE1_4_ENTRIES.with(std::cell::Cell::get),
+                super::super::EXACT_LIMBS_GENERAL_4_ENTRIES.with(std::cell::Cell::get),
+                super::super::EXACT_LIMBS_REM_ENTRIES.with(std::cell::Cell::get),
+            )
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        fn road_delta(
+            before: (usize, usize, usize, usize),
+            after: (usize, usize, usize, usize),
+        ) -> (usize, usize, usize, usize) {
+            (
+                after.0 - before.0,
+                after.1 - before.1,
+                after.2 - before.2,
+                after.3 - before.3,
+            )
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        fn expected_phase_roads(orig_freq: usize, blocks: usize) -> (usize, usize, usize, usize) {
+            if !exact_limbs_supported() {
+                (0, 0, 0, 0)
+            } else if orig_freq == 1 {
+                (
+                    blocks / 8,
+                    (blocks % 8) / 4,
+                    0,
+                    usize::from(!blocks.is_multiple_of(4)),
+                )
+            } else {
+                (0, 0, blocks / 4, usize::from(!blocks.is_multiple_of(4)))
+            }
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -2693,8 +2724,6 @@ mod tests {
             ];
             #[cfg(target_arch = "x86_64")]
             let before = limb_entries();
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-            let before_four = four_lane_entries();
             let output_scale = 2f64.powi(-102);
 
             for len in [
@@ -2783,7 +2812,7 @@ mod tests {
                             #[cfg(target_arch = "x86_64")]
                             let prev = limb_entries();
                             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-                            let prev_four = four_lane_entries();
+                            let prev_roads = road_counts();
                             convolve_exact_strip(
                                 &packed_q,
                                 &k_limbs,
@@ -2801,14 +2830,13 @@ mod tests {
                                 );
                             }
                             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-                            let after_four = four_lane_entries();
+                            let after_roads = road_counts();
                             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-                            if exact_limbs_supported() && blocks >= 4 {
-                                assert!(
-                                    after_four > prev_four,
-                                    "4-lane road missed {name} of={orig_freq} len={len} blocks={blocks}"
-                                );
-                            }
+                            assert_eq!(
+                                road_delta(prev_roads, after_roads),
+                                expected_phase_roads(orig_freq, blocks),
+                                "road delta {name} of={orig_freq} len={len} blocks={blocks}"
+                            );
                             let bits =
                                 |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                             assert_eq!(
@@ -2844,13 +2872,101 @@ mod tests {
                                     "portable {name} of={orig_freq} len={len} blocks={blocks}"
                                 );
                                 #[cfg(not(target_feature = "avx2"))]
-                                assert_eq!(four_lane_entries(), after_four);
+                                assert_eq!(
+                                    road_counts(),
+                                    after_roads,
+                                    "portable moved road counter {name} of={orig_freq} len={len} blocks={blocks}"
+                                );
                             }
                         }
                     }
                 }
             }
-            // Single maximal tap at edge indices (0, 1, 3, 4, 4095) into 4,096-tap kernel.
+            // Focused 4,095 & 4,096-tap bound checks on stride-1 8-output and general-stride loops.
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            for len in [4095_usize, MAX_RESAMPLE_KERNEL_LEN] {
+                for (orig_freq, blocks) in [(1_usize, 8_usize), (2, 4)] {
+                    for (name, c_val, s_val) in [
+                        ("max_pos_pos", c_hi, max_s),
+                        ("max_neg_pos", c_lo, max_s),
+                        ("max_neg_neg", c_lo, -max_s),
+                    ] {
+                        let span = PhaseSpan {
+                            tap_start: 0,
+                            window_offset: 0,
+                            tap_len: len as u16,
+                        };
+                        let mk = |u| {
+                            pack_exact_kernel_limbs(
+                                PolyphaseKernel {
+                                    key: (orig_freq, 1),
+                                    kernel_len: len,
+                                    taps: vec![c_val; len],
+                                    phases: vec![span],
+                                    limbs: false,
+                                },
+                                u,
+                            )
+                            .unwrap()
+                        };
+                        let k_scalar = mk(false);
+                        let k_limbs = mk(exact_limbs_supported());
+                        assert_eq!(
+                            k_limbs.limbs,
+                            exact_limbs_supported(),
+                            "bound {name} of={orig_freq} len={len} blocks={blocks}"
+                        );
+                        let q_len = (blocks - 1) * orig_freq + len;
+                        let mut raw_q = vec![s_val; q_len];
+                        #[cfg(target_arch = "x86_64")]
+                        let mut packed_q: Vec<i64> = if k_limbs.limbs {
+                            raw_q
+                                .iter()
+                                .map(|&v| super::super::pack_sample_limbs(v))
+                                .collect()
+                        } else {
+                            raw_q.clone()
+                        };
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let mut packed_q = raw_q.clone();
+                        raw_q.resize(q_len + 3, 0);
+                        packed_q.resize(q_len + 3, 0);
+                        let (mut out_s, mut out_l) = (vec![0.0_f32; blocks], vec![0.0_f32; blocks]);
+                        convolve_exact_strip(
+                            &raw_q,
+                            &k_scalar,
+                            orig_freq,
+                            1,
+                            blocks,
+                            output_scale,
+                            &mut out_s,
+                        );
+                        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                        let prev_r = road_counts();
+                        convolve_exact_strip(
+                            &packed_q,
+                            &k_limbs,
+                            orig_freq,
+                            1,
+                            blocks,
+                            output_scale,
+                            &mut out_l,
+                        );
+                        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                        assert_eq!(
+                            road_delta(prev_r, road_counts()),
+                            expected_phase_roads(orig_freq, blocks),
+                            "bound road {name} of={orig_freq} len={len} blocks={blocks}"
+                        );
+                        assert_eq!(
+                            bits(&out_l),
+                            bits(&out_s),
+                            "bound {name} of={orig_freq} len={len} blocks={blocks}"
+                        );
+                    }
+                }
+            }
+            // Single maximal tap at edge indices (0, 1, 3, 4, 4095) into 4,096-tap kernel (8 outputs).
             for hit in [0_usize, 1, 3, 4, MAX_RESAMPLE_KERNEL_LEN - 1] {
                 let mut taps = vec![0_i64; MAX_RESAMPLE_KERNEL_LEN];
                 taps[hit] = c_lo;
@@ -2872,7 +2988,8 @@ mod tests {
                     )
                     .unwrap()
                 };
-                let raw_q = vec![-max_s; MAX_RESAMPLE_KERNEL_LEN + 4];
+                let blocks = 8_usize;
+                let raw_q = vec![-max_s; MAX_RESAMPLE_KERNEL_LEN + blocks + 3];
                 #[cfg(target_arch = "x86_64")]
                 let packed_q: Vec<i64> = if exact_limbs_supported() {
                     raw_q
@@ -2884,21 +3001,28 @@ mod tests {
                 };
                 #[cfg(not(target_arch = "x86_64"))]
                 let packed_q = raw_q.clone();
-                let (mut a, mut b) = (vec![0.0_f32; 2], vec![0.0_f32; 2]);
-                convolve_exact_strip(&raw_q, &mk(false), 1, 1, 2, output_scale, &mut a);
+                let (mut a, mut b) = (vec![0.0_f32; blocks], vec![0.0_f32; blocks]);
+                convolve_exact_strip(&raw_q, &mk(false), 1, 1, blocks, output_scale, &mut a);
+                #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                let prev_r = road_counts();
                 convolve_exact_strip(
                     &packed_q,
                     &mk(exact_limbs_supported()),
                     1,
                     1,
-                    2,
+                    blocks,
                     output_scale,
                     &mut b,
                 );
-                assert_eq!(a[0].to_bits(), b[0].to_bits(), "single tap hit={hit}");
-                assert_eq!(a[1].to_bits(), b[1].to_bits(), "single tap hit={hit}");
+                #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                assert_eq!(
+                    road_delta(prev_r, road_counts()),
+                    expected_phase_roads(1, blocks),
+                    "single tap road hit={hit}"
+                );
+                assert_eq!(bits(&a), bits(&b), "single tap hit={hit}");
             }
-            // Out-of-range taps and tap_len > 4,096 stay unpacked and match scalar.
+            // Out-of-range taps and tap_len > 4,096 stay unpacked (no limb road entered) and match scalar.
             let bad_taps: &[i64] = &[
                 -(1_i64 << 62) + (1_i64 << 31) - 1,
                 -(1_i64 << 62),
@@ -2906,7 +3030,8 @@ mod tests {
                 i64::MIN,
                 i64::MAX,
             ];
-            let oob_q = vec![max_s; 8];
+            let oob_blocks = 8_usize;
+            let oob_q = vec![max_s; oob_blocks + 8];
             for &bad in bad_taps {
                 let mk_oob = |use_limbs| {
                     pack_exact_kernel_limbs(
@@ -2928,11 +3053,18 @@ mod tests {
                 let oob = mk_oob(true);
                 let ref_k = mk_oob(false);
                 assert!(!oob.limbs, "oob tap={bad}");
-                let (mut got, mut want) = (vec![0.0_f32; 2], vec![0.0_f32; 2]);
-                convolve_exact_strip(&oob_q, &oob, 1, 1, 2, output_scale, &mut got);
-                convolve_exact_strip(&oob_q, &ref_k, 1, 1, 2, output_scale, &mut want);
-                assert_eq!(got[0].to_bits(), want[0].to_bits(), "oob tap={bad}");
-                assert_eq!(got[1].to_bits(), want[1].to_bits(), "oob tap={bad}");
+                let (mut got, mut want) = (vec![0.0_f32; oob_blocks], vec![0.0_f32; oob_blocks]);
+                #[cfg(target_arch = "x86_64")]
+                let prev_l = limb_entries();
+                #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                let prev_r = road_counts();
+                convolve_exact_strip(&oob_q, &oob, 1, 1, oob_blocks, output_scale, &mut got);
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(limb_entries(), prev_l, "oob tap={bad} entered limbs");
+                #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                assert_eq!(road_counts(), prev_r, "oob tap={bad} entered 4-lane");
+                convolve_exact_strip(&oob_q, &ref_k, 1, 1, oob_blocks, output_scale, &mut want);
+                assert_eq!(bits(&got), bits(&want), "oob tap={bad}");
             }
             let over_len = 4_097_usize;
             let mk_over = |use_limbs| {
@@ -2940,7 +3072,7 @@ mod tests {
                     PolyphaseKernel {
                         key: (1, 1),
                         kernel_len: over_len,
-                        taps: vec![1_i64; over_len],
+                        taps: vec![c_hi; over_len],
                         phases: vec![PhaseSpan {
                             tap_start: 0,
                             window_offset: 0,
@@ -2955,24 +3087,41 @@ mod tests {
             let over_k = mk_over(true);
             let over_ref = mk_over(false);
             assert!(!over_k.limbs, "tap_len={over_len} must stay unpacked");
-            let over_q = vec![1_i64; over_len + 4];
-            let (mut got_over, mut want_over) = (vec![0.0_f32; 2], vec![0.0_f32; 2]);
-            convolve_exact_strip(&over_q, &over_k, 1, 1, 2, output_scale, &mut got_over);
-            convolve_exact_strip(&over_q, &over_ref, 1, 1, 2, output_scale, &mut want_over);
-            assert_eq!(got_over[0].to_bits(), want_over[0].to_bits());
-            assert_eq!(got_over[1].to_bits(), want_over[1].to_bits());
+            let over_q = vec![max_s; over_len + oob_blocks + 3];
+            let (mut got_over, mut want_over) =
+                (vec![0.0_f32; oob_blocks], vec![0.0_f32; oob_blocks]);
+            #[cfg(target_arch = "x86_64")]
+            let prev_l = limb_entries();
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            let prev_r = road_counts();
+            convolve_exact_strip(
+                &over_q,
+                &over_k,
+                1,
+                1,
+                oob_blocks,
+                output_scale,
+                &mut got_over,
+            );
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(limb_entries(), prev_l, "over_len entered limbs");
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            assert_eq!(road_counts(), prev_r, "over_len entered 4-lane");
+            convolve_exact_strip(
+                &over_q,
+                &over_ref,
+                1,
+                1,
+                oob_blocks,
+                output_scale,
+                &mut want_over,
+            );
+            assert_eq!(bits(&got_over), bits(&want_over), "over_len={over_len}");
             #[cfg(target_arch = "x86_64")]
             if exact_limbs_supported() {
                 assert!(
                     limb_entries() > before,
                     "AVX2 limb path was not entered on an AVX2 host"
-                );
-            }
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-            if exact_limbs_supported() {
-                assert!(
-                    four_lane_entries() > before_four,
-                    "AVX2 4-lane limb road was not entered on an AVX2 host"
                 );
             }
         }
@@ -3164,9 +3313,9 @@ mod tests {
                     };
                     let k_scalar = pack_exact_kernel_limbs(mk(), false).unwrap();
                     let k_limbs = pack_exact_kernel_limbs(mk(), true).unwrap();
-                    assert!(k_limbs.limbs);
-                    let mut raw_q = vec![s_val; q_len + 3];
-                    let mut packed_q: Vec<i64> = raw_q
+                    assert!(k_limbs.limbs, "{name} stride={orig_freq}");
+                    let raw_q = vec![s_val; q_len + 3];
+                    let packed_q: Vec<i64> = raw_q
                         .iter()
                         .map(|&v| super::super::pack_sample_limbs(v))
                         .collect();
@@ -3181,8 +3330,7 @@ mod tests {
                         output_scale,
                         &mut out_scalar,
                     );
-                    let (b4, bf, bc) =
-                        (four_lane_entries(), fast_f64_entries(), cold_f64_entries());
+                    let (br, bf, bc) = (road_counts(), fast_f64_entries(), cold_f64_entries());
                     convolve_exact_strip(
                         &packed_q,
                         &k_limbs,
@@ -3192,7 +3340,11 @@ mod tests {
                         output_scale,
                         &mut out_limbs,
                     );
-                    assert_eq!(four_lane_entries() - b4, 1, "{name} stride={orig_freq}");
+                    assert_eq!(
+                        road_delta(br, road_counts()),
+                        expected_phase_roads(orig_freq, blocks),
+                        "{name} stride={orig_freq}"
+                    );
                     if expect_fast {
                         assert_eq!(fast_f64_entries() - bf, 1, "{name} stride={orig_freq} fast");
                         assert_eq!(cold_f64_entries() - bc, 0, "{name} stride={orig_freq} cold");
@@ -3207,34 +3359,54 @@ mod tests {
                             "{name} stride={orig_freq} out[{i}]"
                         );
                     }
-                    // Also check mixed-lane vector: 3 lanes at +2^66 and lane 3 just below 2^66 -> cold.
-                    if name == "pos_2p66" {
-                        raw_q[3 * orig_freq] = (1_i64 << 33) - 1;
-                        packed_q[3 * orig_freq] =
-                            super::super::pack_sample_limbs(raw_q[3 * orig_freq]);
-                        convolve_exact_strip(
-                            &raw_q,
-                            &k_scalar,
-                            orig_freq,
-                            1,
-                            blocks,
-                            output_scale,
-                            &mut out_scalar,
-                        );
-                        let (bf2, bc2) = (fast_f64_entries(), cold_f64_entries());
-                        convolve_exact_strip(
-                            &packed_q,
-                            &k_limbs,
-                            orig_freq,
-                            1,
-                            blocks,
-                            output_scale,
-                            &mut out_limbs,
-                        );
-                        assert_eq!(fast_f64_entries() - bf2, 0, "mixed stride={orig_freq} fast");
-                        assert_eq!(cold_f64_entries() - bc2, 1, "mixed stride={orig_freq} cold");
-                        for i in 0..blocks {
-                            assert_eq!(out_limbs[i].to_bits(), out_scalar[i].to_bits());
+                    let mixed_cold_s = match name {
+                        "pos_2p66" => Some((1_i64 << 33) - 1),
+                        "neg_2p66_minus_1" => Some(1_i64 << 22),
+                        _ => None,
+                    };
+                    if let Some(cold_s) = mixed_cold_s {
+                        for cold_lane in 0..4_usize {
+                            let mut mix_raw = raw_q.clone();
+                            let mut mix_packed = packed_q.clone();
+                            mix_raw[cold_lane * orig_freq] = cold_s;
+                            mix_packed[cold_lane * orig_freq] =
+                                super::super::pack_sample_limbs(cold_s);
+                            convolve_exact_strip(
+                                &mix_raw,
+                                &k_scalar,
+                                orig_freq,
+                                1,
+                                blocks,
+                                output_scale,
+                                &mut out_scalar,
+                            );
+                            let (bf2, bc2) = (fast_f64_entries(), cold_f64_entries());
+                            convolve_exact_strip(
+                                &mix_packed,
+                                &k_limbs,
+                                orig_freq,
+                                1,
+                                blocks,
+                                output_scale,
+                                &mut out_limbs,
+                            );
+                            assert_eq!(
+                                fast_f64_entries() - bf2,
+                                0,
+                                "{name} mixed lane={cold_lane} stride={orig_freq} fast"
+                            );
+                            assert_eq!(
+                                cold_f64_entries() - bc2,
+                                1,
+                                "{name} mixed lane={cold_lane} stride={orig_freq} cold"
+                            );
+                            for i in 0..blocks {
+                                assert_eq!(
+                                    out_limbs[i].to_bits(),
+                                    out_scalar[i].to_bits(),
+                                    "{name} mixed lane={cold_lane} stride={orig_freq} out[{i}]"
+                                );
+                            }
                         }
                     }
                 }
@@ -3304,8 +3476,6 @@ mod tests {
                     .collect()
             };
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-            let before_four = four_lane_entries();
             for (src, dst) in [
                 (48_000, 24_000),
                 (44_100, 24_000),
@@ -3319,15 +3489,40 @@ mod tests {
                 (25_000, 24_000),
                 (37_800, 24_000),
             ] {
-                for len in [0_usize, 1, 2, 3, 5, 7, 17, 171, 384] {
+                #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                let orig = src / super::super::greatest_common_divisor(src, dst);
+                for len in [0_usize, 1, 2, 3, 5, 7, 17, 171, 384, 1_800] {
                     let input = mk_input(len);
                     #[cfg(target_arch = "x86_64")]
                     let prev = limb_entries();
+                    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                    let prev_r = road_counts();
                     let got = bandlimited_resample_exact(&input, src, dst).unwrap();
                     let want = super::exact_resample_scalar_ref(&input, src, dst);
                     assert_eq!(bits(&got), bits(&want), "{src}->{dst} len={len}");
                     if len == 0 {
                         continue;
+                    }
+                    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                    if exact_limbs_supported() {
+                        let (s8, s4, g4, rem) = road_delta(prev_r, road_counts());
+                        let total_blocks = len.div_ceil(orig);
+                        if total_blocks >= 4 && orig == 1 {
+                            assert!(
+                                s8 + s4 > 0 && g4 == 0,
+                                "expected stride1 on {src}->{dst} len={len}, got ({s8},{s4},{g4},{rem})"
+                            );
+                        } else if total_blocks >= 4 {
+                            assert!(
+                                g4 > 0 && s8 == 0 && s4 == 0,
+                                "expected general on {src}->{dst} len={len}, got ({s8},{s4},{g4},{rem})"
+                            );
+                        } else {
+                            assert!(
+                                s8 == 0 && s4 == 0 && g4 == 0 && rem > 0,
+                                "expected rem-only on {src}->{dst} len={len}, got ({s8},{s4},{g4},{rem})"
+                            );
+                        }
                     }
                     #[cfg(target_arch = "x86_64")]
                     if exact_limbs_supported() {
@@ -3356,13 +3551,13 @@ mod tests {
                     }
                 }
             }
-            for (src, dst) in [(48_000, 24_000), (16_000, 24_000)] {
+            for (src, dst) in [(8_000, 24_000), (48_000, 24_000), (16_000, 24_000)] {
                 for len in [32_767_usize, 32_768, 32_769] {
                     let input = mk_input(len);
                     #[cfg(target_arch = "x86_64")]
                     let prev = limb_entries();
                     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-                    let prev_four = four_lane_entries();
+                    let prev_r = road_counts();
                     let got = bandlimited_resample_exact(&input, src, dst).unwrap();
                     let want = super::exact_resample_scalar_ref(&input, src, dst);
                     assert_eq!(bits(&got), bits(&want), "{src}->{dst} len={len}");
@@ -3372,7 +3567,15 @@ mod tests {
                     }
                     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
                     if exact_limbs_supported() {
-                        assert!(four_lane_entries() > prev_four, "{src}->{dst} len={len}");
+                        let (s8, s4, g4, _) = road_delta(prev_r, road_counts());
+                        if src == 8_000 {
+                            assert!(s8 > 0 && g4 == 0, "strip stride1 {src}->{dst} len={len}");
+                        } else {
+                            assert!(
+                                g4 > 0 && s8 == 0 && s4 == 0,
+                                "strip general {src}->{dst} len={len}"
+                            );
+                        }
                     }
                 }
             }
@@ -3381,13 +3584,6 @@ mod tests {
                 assert!(
                     pos_vec_low && neg_vec_low && pos_tail_low && neg_tail_low,
                     "packing test must cover nonzero low limbs for both signs in vectors and tails"
-                );
-            }
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-            if exact_limbs_supported() {
-                assert!(
-                    four_lane_entries() > before_four,
-                    "AVX2 4-lane limb path was not taken"
                 );
             }
         }
