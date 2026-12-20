@@ -190,3 +190,37 @@ fn a_home_slot_does_not_follow_from_the_key_alone() {
         }
     }
 }
+
+/// Under each of a fixed set of map words, after inserts that grow the table and removals that
+/// shift it, `iter` gives back the keys that are left, each with its place, and `places` gives
+/// the same places in the same order.
+#[test]
+fn iter_gives_back_the_keys_and_places_their_places() {
+    for word in keyed::cases::words(16) {
+        let mut rng = Rng(word | 1);
+        let mut map = ChainBlockMap {
+            key_xor: word,
+            ..ChainBlockMap::default()
+        };
+        let mut model: FxHashMap<SequenceHash, BlockRef> = FxHashMap::default();
+        let keys: Vec<SequenceHash> = [0, 1, u64::MAX, word]
+            .into_iter()
+            .chain((0..600).map(|_| rng.next()))
+            .map(SequenceHash)
+            .collect();
+        for (index, &key) in keys.iter().enumerate() {
+            assert_eq!(
+                map.insert(key, at(index as u64)),
+                model.insert(key, at(index as u64))
+            );
+        }
+        for key in keys.iter().skip(1).step_by(3) {
+            assert_eq!(map.remove(*key), model.remove(key));
+        }
+        let seen: Vec<(SequenceHash, BlockRef)> = map.iter().collect();
+        assert_eq!(seen.len(), model.len());
+        let places: Vec<BlockRef> = seen.iter().map(|&(_, place)| place).collect();
+        assert_eq!(map.places().collect::<Vec<_>>(), places);
+        assert_eq!(seen.into_iter().collect::<FxHashMap<_, _>>(), model);
+    }
+}

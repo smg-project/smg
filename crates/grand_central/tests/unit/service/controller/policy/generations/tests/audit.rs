@@ -1,5 +1,3 @@
-//! A file audit adds an in-memory shadow. The audited profile serves no requests.
-
 use std::{
     cell::{Cell, RefCell},
     sync::Arc,
@@ -23,7 +21,6 @@ use crate::{
     store::MemoryStore,
 };
 
-/// A guard mismatch or a missing standing document gets the same response as with a spec store.
 #[test]
 fn an_audit_under_a_file_is_entered_beside_it_and_written_nowhere() {
     let (store, door) = generations();
@@ -74,20 +71,17 @@ fn an_audit_under_a_file_is_entered_beside_it_and_written_nowhere() {
     assert_eq!(standing(&store), (2, Some(digest)));
     assert_eq!(door.apply_counts(), applied(2, 1));
 
-    // Applying the file replaces the audit even if the file bytes are unchanged.
     assert_eq!(yaml(&door, LEAST_LOAD), Ok(ApplyOutcome::Generation(3)));
     assert_eq!(standing(&store), (3, Some(file)));
     assert!(!door.status().expect("a source").audit);
 }
 
-/// Check leadership before the guard and again under the store locks before publication.
 #[test]
 fn an_audit_under_a_file_is_entered_while_its_replica_leads() {
     thread_local! {
         static LEAD: RefCell<Option<Elector>> = const { RefCell::new(None) };
         static PASSES: Cell<u32> = const { Cell::new(0) };
     }
-    // Release during validation of the audit candidate, after the file's own pass.
     fn ending(
         document: &PolicySpec,
         digest: Digest,
@@ -136,7 +130,6 @@ fn an_audit_under_a_file_is_entered_while_its_replica_leads() {
     );
 }
 
-/// A spec store persists audits, so an unwritten audit would be a second source.
 #[test]
 fn a_door_with_a_spec_store_enters_no_audit_beside_it() {
     let (_dir, store, door) = stored();
@@ -155,11 +148,8 @@ fn a_door_with_a_spec_store_enters_no_audit_beside_it() {
     assert!(!door.status().expect("a source").audit);
 }
 
-/// In either arrival order, `source_stood` accepts the base with no number or a lower one.
 #[test]
 fn a_file_is_held_to_the_base_of_the_audit_its_replica_follows() {
-    // A file check rejects the base at the audit's number as changed. A higher number
-    // makes it newer, even with the same contents.
     let (_, leader) = generations();
     yaml(&leader, LEAST_LOAD).expect("the file's document");
     assert_eq!(leader.audit_now(RANDOM).map(|ran| ran.0), Ok(2));

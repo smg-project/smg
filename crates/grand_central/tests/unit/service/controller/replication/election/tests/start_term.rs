@@ -1,5 +1,3 @@
-//! The clock, stored terms and accepted gateway floors bound each new take.
-
 use std::{
     fs,
     sync::atomic::AtomicU64,
@@ -196,7 +194,6 @@ async fn a_lone_retake_retries_at_the_next_second_even_with_a_minute_between_ren
     assert!(lines.contains("next_term=41"), "{lines}");
 }
 
-/// A standby's start term bounds only its own takes.
 #[test]
 fn a_standby_that_starts_later_follows_the_holder_under_its_lower_term() -> Result<(), ElectError> {
     let now = Instant::now();
@@ -251,8 +248,6 @@ fn a_shared_take_reaches_the_clock_and_exceeds_the_record_and_floor() -> Result<
     Ok(())
 }
 
-/// Only an elector alone waits for its clock. A shared take leads as its
-/// record allows, also above its clock's second.
 #[test]
 fn only_an_elector_alone_waits_for_its_clock() -> Result<(), ElectError> {
     let settings = ElectionSettings::default();

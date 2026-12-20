@@ -582,7 +582,6 @@ pub enum Unreported {
     MissingAsZero,
 }
 
-// Use a string or a one-key map in both document formats.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum UnreportedEntry {
@@ -1145,8 +1144,6 @@ impl Serialize for FilterSpec {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Name(name) => serializer.serialize_str(name),
-            // One key, the stage's name, to its parameters, as a score
-            // entry is written.
             Self::Params(stage) => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 match stage {
@@ -1322,7 +1319,6 @@ impl<'de> Deserialize<'de> for RoomRule {
                 )
             }
 
-            // A null, in the words of a reader that hands the rule one.
             fn visit_unit<E: de::Error>(self) -> Result<RoomRule, E> {
                 let expected: &dyn de::Expected = &self;
                 Err(E::custom(format_args!(
@@ -1336,9 +1332,8 @@ impl<'de> Deserialize<'de> for RoomRule {
             }
         }
 
-        // Asked by what stands there: a reader places a refusal made in
-        // this read at the rule's own path, and one made behind an
-        // option's read at the entry's.
+        // `deserialize_any` so a refusal made here is placed at the rule's own path, and one behind
+        // an option's read at the entry's.
         deserializer.deserialize_any(RuleVisitor)
     }
 }
@@ -1358,10 +1353,7 @@ impl<'de> Deserialize<'de> for FilterSpec {
                 Ok(FilterSpec::Name(name.to_string()))
             }
 
-            // A built-in's key chooses its parameter struct, so the
-            // struct's own message names an unknown or mistyped parameter.
-            // What stands under any other name is kept as read: only the
-            // validator knows the names a catalog adds.
+            // Unknown names are kept as read: only the validator knows the names a catalog adds.
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FilterSpec, A::Error> {
                 let Some(name) = map.next_key::<String>()? else {
                     return Err(de::Error::custom("a filter entry names one filter"));
@@ -1394,8 +1386,7 @@ impl JsonSchema for FilterSpec {
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        // A name is open: a host adds names. The stock filters stand as
-        // the open string's examples, listed and not enforced.
+        // A host adds names, so the stock filters are examples only, not enforced.
         json_schema!({
             "description": "A filter: its bare name, a built-in mapped to its parameters, or the name of a filter the host adds mapped to its parameters.",
             "anyOf": [
@@ -1445,12 +1436,8 @@ impl JsonSchema for ScoreSpec {
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        // The schema cannot know a host's catalog, so a name is open in
-        // both forms: the validator refuses an unknown one by its path. The
-        // bare form stands for a stock scorer at its defaults, so one whose
-        // parameters have none is written in the parameter form only: the
-        // stock scorers that stand bare are the open string's examples,
-        // listed and not enforced, and the description names them too.
+        // The schema cannot know a host's catalog, so names are open; the validator refuses an
+        // unknown one by its path.
         let names: Vec<&str> = SCORERS
             .iter()
             .copied()
@@ -1626,9 +1613,6 @@ impl JsonSchema for PickSpec {
             .copied()
             .filter(|name| *name != "best-with-temperature")
             .collect();
-        // A name is open in both forms, as a scorer's is: the stock pickers
-        // a document names bare are the open string's examples, and the
-        // description names them too.
         let description = format!(
             "{} The stock pickers a document names bare: {}.",
             "A picker: its bare name, a built-in mapped to its parameters, or the name of a picker the host adds mapped to its parameters. `power-of-two` and `power-of-two-count-first` compare two workers drawn from those the filters left, `count-first` the fewest in flight among them: the built-in scorers score the workers compared and no other. Between two workers a normalized score is all or nothing, so several weighted scorers under a two-draw picker vote by weight where over the pool they would blend: name one scorer there, or the `best` picker over the pool.",

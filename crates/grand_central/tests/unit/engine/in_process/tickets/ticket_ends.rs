@@ -1,11 +1,5 @@
-//! Count each end once under the stated band in the current room. A missing room or a band
-//! dropped at the push sends the end to `Rooms::unheld`. The fixture logs even removed names,
-//! though only active admissions accrue counts. For a granted turn, the wait runs from issue
-//! to grant, even if the ticket ends later.
-
 use super::*;
 
-/// A turn granted by `wake` frees a slot under the waiting cap without counting an end.
 #[test]
 fn a_turn_counts_where_its_request_takes_it_up_and_as_abandoned_where_none_does() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -42,7 +36,6 @@ fn a_turn_counts_where_its_request_takes_it_up_and_as_abandoned_where_none_does(
     assert_eq!(ended(spec.pool()), both, "each ticket ended once");
 }
 
-/// Neither a late host call nor a late sweep extends the issued wait.
 #[test]
 fn a_longest_wait_counts_the_wait_the_ticket_was_issued() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -63,7 +56,6 @@ fn a_longest_wait_counts_the_wait_the_ticket_was_issued() {
     );
 }
 
-/// Returning a ticket under another model counts as a give-up on the ticket's own room.
 #[test]
 fn a_give_up_counts_as_the_clients_in_either_state() {
     let other = "model-b";
@@ -106,7 +98,6 @@ fn a_give_up_counts_as_the_clients_in_either_state() {
     assert!(ended(room).is_empty(), "the ticket was its own model's");
 }
 
-/// Closed tickets stay on file for their hosts to read.
 #[test]
 fn the_close_counts_each_ticket_it_ends_and_a_give_up_behind_it_counts_none() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -130,7 +121,6 @@ fn the_close_counts_each_ticket_it_ends_and_a_give_up_behind_it_counts_none() {
     );
 }
 
-/// Close counts a standing turn as closed but leaves it usable.
 #[test]
 fn the_close_counts_a_turn_that_stands_and_its_take_up_counts_none() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -171,7 +161,6 @@ fn the_close_counts_a_turn_that_stands_and_its_take_up_counts_none() {
     );
 }
 
-/// Count the two unheld tickets at the push because their requests can skip admission entirely.
 #[test]
 fn a_ticket_a_pushed_spec_holds_no_more_counts_as_a_turn_where_the_spec_is_applied() {
     let gone = "nightly";
@@ -219,7 +208,6 @@ fn a_ticket_a_pushed_spec_holds_no_more_counts_as_a_turn_where_the_spec_is_appli
     assert_eq!(by_name(&after).len(), 2);
 }
 
-/// Here a give-up or timeout under the new spec counts as such even before `Tickets::applied`.
 #[test]
 fn a_ticket_that_leaves_ahead_of_the_push_counts_its_end_under_its_name() {
     let before = Spec::of(0);
@@ -270,7 +258,6 @@ fn the_close_ahead_of_the_push_counts_a_ticket_under_its_name() {
     assert_eq!(by_name(&after), closed, "counted once, at the close");
 }
 
-/// The kept turn passes without a booking because its original load limits are gone.
 #[test]
 fn a_turn_that_stood_counts_at_the_push_where_the_later_spec_holds_it_no_more() {
     let before = Spec::of(0);

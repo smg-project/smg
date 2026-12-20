@@ -1,7 +1,3 @@
-//! The classic manual rows: a pool of workers, the requests and the routing
-//! keys a router holds on them, and a list of requests, keyed or not, under
-//! one of the policy's four assignments.
-
 use serde::Deserialize;
 use smg_grand_central::{
     document::{Assignment, PolicySpec},
@@ -15,20 +11,14 @@ use smg_grand_central::{
 
 use crate::{Outcome, Recorded, Replayed};
 
-/// The classic policy these rows record, as a sheet's head names it, and
-/// the preset that replays it.
 pub const POLICY: &str = "manual";
 
-/// One worker of a row: the requests the host holds on it and the routing
-/// keys that have a request in flight on it.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct WorkerState {
     in_flight: u32,
     keys: u16,
 }
 
-/// The role a request is placed under: the single-worker path, or one side
-/// of a prefill and decode pair.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Role {
@@ -40,24 +30,16 @@ enum Role {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: its routing key, if it carries one, and its role.
     Pick { key: Option<String>, role: Role },
-    /// A worker stops being routable.
     Down(usize),
-    /// The worker is routable again.
     Up(usize),
-    /// The requests the host holds on each worker, from here on.
     Loads(Vec<u32>),
-    /// The routing keys with a request in flight on each worker, from here
-    /// on.
     Keys(Vec<u16>),
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Row {
     name: String,
-    /// The assignment, in the spelling the gateway's configuration and this
-    /// crate's document share.
     assignment: Assignment,
     workers: Vec<WorkerState>,
     steps: Vec<Step>,
@@ -65,17 +47,12 @@ pub struct Row {
 }
 
 impl Row {
-    /// Whether a request of the row is placed on a side of a pair.
     fn pairs(&self) -> bool {
         self.steps
             .iter()
             .any(|step| matches!(step, Step::Pick { role, .. } if *role != Role::Single))
     }
 
-    /// The manual preset under the row's assignment. A row with a request
-    /// on a side of a pair binds the preset twice under the one rule: on
-    /// both sides of a pair for the prefill and the decode phase, and alone
-    /// for every other request.
     fn spec(&self) -> PolicySpec {
         let mut alone = PolicySpec::preset(POLICY).expect("the preset's form");
         let single = alone.bindings.first_mut().expect("the preset's binding");
@@ -97,23 +74,15 @@ impl Row {
     }
 }
 
-/// The engine of the row's assignment over the row's pool in its starting
-/// state, with the host's side of a dispatch: the lease carries the session
-/// and what the decision did with its key.
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
     scratch: Scratch,
-    /// The host's clock, microseconds: each request has its own instant.
     clock: u64,
-    /// A pair's request between its two steps: the pool as it stood at the
-    /// prefill step, with the request's key and seed.
     asked: Option<(Vec<Candidate>, Option<String>, u64)>,
 }
 
 impl Bed {
-    /// The bed, or the validator's words when this crate does not build the
-    /// row's form.
     fn new(row: &Row) -> Result<Self, String> {
         let engine = row.spec().validate().map_err(|err| err.to_string())?;
         let pool = row
@@ -140,9 +109,6 @@ impl Bed {
         })
     }
 
-    /// One request decided and dispatched, as a host commits it: the pins
-    /// move by the lease's session and verdict. The counts a host holds
-    /// move by the row's own steps, as they did under the recorder.
     fn pick(&mut self, key: Option<&str>, seed: u64) -> usize {
         self.clock += 1_000;
         let mut facts = RequestFacts::default();
@@ -170,11 +136,6 @@ impl Bed {
         target.position as usize
     }
 
-    /// One request of a pair, decided once and dispatched a side at a time,
-    /// as a host commits it: each side's pins move by that side's lease,
-    /// under the side's own session and verdict. The prefill side reads
-    /// `prefills`, the decode side the pool as it stands, and every prefill
-    /// pairs with every decode. It answers the worker of each side.
     fn pair(&mut self, prefills: &[Candidate], key: Option<&str>, seed: u64) -> [usize; 2] {
         self.clock += 1_000;
         let mut facts = RequestFacts::default();
@@ -240,11 +201,6 @@ impl Bed {
         [target.position as usize, pair.decode_position as usize]
     }
 
-    /// One step of the row; a request answers the worker it was placed on.
-    /// A pair's request is asked in two steps, its prefill role and then
-    /// its decode role. It is one decision here: the prefill step keeps
-    /// the pool as it stands, and the decode step decides the pair and
-    /// answers both workers.
     fn step(&mut self, step: &Step, seed: u64, picked: &mut Vec<usize>) {
         match step {
             Step::Pick { key, role } => match role {
@@ -280,9 +236,6 @@ impl Bed {
     }
 }
 
-/// The row run once from a fresh engine: the worker each request went to,
-/// or the validator's words. `draw` separates the seeds of a drawn row's
-/// runs; a sequence row is run `0`.
 fn run(row: &Row, draw: u64) -> Result<Vec<usize>, String> {
     let mut bed = Bed::new(row)?;
     let mut picked = Vec::new();
@@ -293,8 +246,6 @@ fn run(row: &Row, draw: u64) -> Result<Vec<usize>, String> {
     Ok(picked)
 }
 
-/// This crate's outcome for the row, in the shape of the recorded one, or
-/// its refusal of the row's form.
 fn replay(row: &Row) -> Replayed {
     match &row.outcome {
         Outcome::Sequence(_) => match run(row, 0) {
@@ -302,9 +253,8 @@ fn replay(row: &Row) -> Replayed {
             Err(why) => Replayed::Refused(why),
         },
         Outcome::Counts { draws, .. } => {
-            // Each draw runs the row from a fresh engine, as the recorder
-            // ran it from a fresh policy: a key claimed in one draw would
-            // decide the next. The row's last request is the one counted.
+            // Each draw runs the row from a fresh engine, as the recorder ran it from a fresh
+            // policy: a key claimed in one draw would decide the next.
             let mut counts = vec![0u32; row.workers.len()];
             for draw in 1..=u64::from(*draws) {
                 match run(row, draw) {

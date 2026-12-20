@@ -3,8 +3,6 @@ use messages::{InputMessage, Role, TextBlock};
 
 use super::*;
 
-/// `omit_thinking_text` empties the thinking blocks' text and touches
-/// nothing else: the blocks stay, with their signature, in their place.
 #[test]
 fn omit_thinking_text_keeps_the_blocks_and_drops_their_text() {
     let mut content = vec![
@@ -213,11 +211,6 @@ fn test_assistant_with_tool_use() {
     assert_eq!(tool_calls[0]["function"]["name"], "calculator");
 }
 
-/// The input of a tool use reaches a renderer that reads objects as the very
-/// object `process_tool_call_arguments` would parse back from its JSON text,
-/// floats at their limits included: the turns are the same values in the same
-/// order. An input that is not an object still goes as its text, which that
-/// step turns into the empty object.
 #[test]
 fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
     let tool_use = |id: &str, input: Value| {
@@ -263,11 +256,6 @@ fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
     );
 }
 
-/// An assistant turn without a text block (a tool-use-only turn) is
-/// handed to the template as the empty content the engine's chat utils
-/// hand it: `""` under the string format, `[]` under the OpenAI format,
-/// never null, which a template that tests or concatenates the content
-/// cannot take.
 #[test]
 fn an_assistant_turn_without_text_is_the_engines_empty_content_in_the_templates_format() {
     let messages = vec![InputMessage {
@@ -295,11 +283,6 @@ fn an_assistant_turn_without_text_is_the_engines_empty_content_in_the_templates_
     }
 }
 
-/// A tool-use-only assistant turn in the history renders through a
-/// template that tests, splits and prints every assistant message's
-/// content (a reasoning model's template strips the thought this way):
-/// the check is false on the empty content and nothing is printed for
-/// the turn, as the engine's own server renders it.
 #[test]
 fn a_tool_use_only_assistant_turn_renders_through_a_content_testing_template() {
     let mut tokenizer =
@@ -355,9 +338,6 @@ fn a_tool_use_only_assistant_turn_renders_through_a_content_testing_template() {
 
 #[test]
 fn test_user_media_order_follows_contract() {
-    // A template that takes parts gets them in the request's order under
-    // both media orders; a string template places the media as the order
-    // says.
     let messages = vec![InputMessage {
         role: Role::User,
         content: InputContent::Blocks(vec![
@@ -405,11 +385,6 @@ fn test_user_media_order_follows_contract() {
     assert_eq!(string(MediaPartOrder::Authored), "question\n<image>");
 }
 
-/// The early return in `resolve_media` (an empty plan: no registry is read
-/// for the order) serves this renderer too: a user turn of text and
-/// document blocks carries no media part, so both orders render it the
-/// same under both content formats, as the chat renderer's twin test pins
-/// for a content array without media.
 #[test]
 fn blocks_without_media_render_the_same_under_either_order() {
     let messages = vec![InputMessage {
@@ -445,8 +420,6 @@ fn blocks_without_media_render_the_same_under_either_order() {
     }
 }
 
-/// The Messages path renders a user turn's blocks where the request put
-/// them on a template that walks the parts, like the chat path.
 #[test]
 fn a_parts_template_renders_the_blocks_where_the_request_put_them() {
     let tokenizer = jinja(
@@ -535,7 +508,6 @@ fn test_user_with_tool_result_splits() {
         MediaPartOrder::MediaFirst,
     )
     .unwrap();
-    // Tool result becomes a "tool" role message, not a "user" message
     assert_eq!(result.len(), 1);
     assert_eq!(result[0]["role"], "tool");
     assert_eq!(result[0]["tool_call_id"], "tu_1");
@@ -544,7 +516,6 @@ fn test_user_with_tool_result_splits() {
 
 #[test]
 fn test_assistant_with_thinking() {
-    // Single thinking block
     let messages = vec![InputMessage {
         role: Role::Assistant,
         content: InputContent::Blocks(vec![
@@ -572,7 +543,6 @@ fn test_assistant_with_thinking() {
     assert_eq!(result[0]["content"], "The answer is 42.");
     assert_eq!(result[0]["reasoning_content"], "Let me reason...");
 
-    // Multiple thinking blocks are concatenated
     let messages = vec![InputMessage {
         role: Role::Assistant,
         content: InputContent::Blocks(vec![
@@ -630,7 +600,6 @@ fn tool_schemas_render_in_the_clients_order() {
     });
     let template = "{% for tool in tools %}{{ tool | tojson }}{% endfor %}";
     let processor = ChatTemplateProcessor::new(template.to_string()).unwrap();
-    // The tools of a fresh request, rendered as `process_messages` does.
     let render = || {
         let request: CreateMessageRequest = serde_json::from_value(body.clone()).unwrap();
         let tools: Vec<Value> = request
@@ -645,7 +614,6 @@ fn tool_schemas_render_in_the_clients_order() {
         processor.apply_chat_template(&[], params).unwrap()
     };
 
-    // The same request renders the same prompt, so its prefix stays cached.
     let prompt = render();
     assert_eq!(prompt, render());
     let tool: Value = serde_json::from_str(&prompt).unwrap();
@@ -704,9 +672,6 @@ fn test_tool_result_images_join_user_content_in_block_order() {
     )
     .unwrap();
 
-    // The image the result carries joins the user content of its run, ahead
-    // of its tool message, which keeps the result's text; the text that
-    // follows the result is a user message behind it.
     assert_eq!(
         result,
         [
@@ -717,8 +682,6 @@ fn test_tool_result_images_join_user_content_in_block_order() {
     );
 }
 
-/// A text block behind the tool results of a user turn renders behind
-/// their tool messages, in the order the request gives.
 #[test]
 fn text_behind_tool_results_renders_behind_them() {
     let messages: Vec<InputMessage> = serde_json::from_value(json!([{
@@ -747,8 +710,6 @@ fn text_behind_tool_results_renders_behind_them() {
     );
 }
 
-/// A text block ahead of the tool results stays the user message ahead of
-/// their tool messages.
 #[test]
 fn text_ahead_of_tool_results_stays_ahead_of_them() {
     let messages: Vec<InputMessage> = serde_json::from_value(json!([{
@@ -822,8 +783,6 @@ fn document(
     }]
 }
 
-/// A text-source document is prompt text with its title and context,
-/// kept in the order the request wrote it, for both content formats.
 #[test]
 fn text_document_renders_as_prompt_text_in_authored_order() {
     let messages = document(
@@ -859,8 +818,6 @@ fn text_document_renders_as_prompt_text_in_authored_order() {
     );
 }
 
-/// A content source given as a string renders as the document's text, as
-/// a text source does.
 #[test]
 fn a_content_document_given_as_a_string_renders_its_text() {
     let messages = document(
@@ -883,8 +840,6 @@ fn a_content_document_given_as_a_string_renders_its_text() {
     );
 }
 
-/// A content-source document joins its text blocks; one holding anything
-/// else is refused naming the block.
 #[test]
 fn content_document_joins_its_text_blocks() {
     let text = |t: &str| {
@@ -948,8 +903,6 @@ fn content_document_joins_its_text_blocks() {
     );
 }
 
-/// A PDF or URL document has no reader here: refused with a message
-/// naming the block, before any template sees it.
 #[test]
 fn pdf_and_url_documents_are_refused_naming_the_block() {
     for (source, needle) in [
@@ -979,9 +932,6 @@ fn pdf_and_url_documents_are_refused_naming_the_block() {
     }
 }
 
-/// An image or document whose source is a file of the public API's Files
-/// API, which no engine route can read, is refused naming the block that
-/// holds it: an image, an image inside a tool result, a document.
 #[test]
 fn a_file_image_or_document_is_refused_naming_the_block() {
     let file_image = || messages::ImageBlock {
@@ -1043,9 +993,6 @@ fn a_file_image_or_document_is_refused_naming_the_block() {
     }
 }
 
-/// count_tokens renders and encodes through the same path as a message
-/// request: with a renderer that encodes itself, the count is the length
-/// of the ids it hands back, not of a re-tokenization of its text.
 #[tokio::test]
 async fn count_input_tokens_reports_the_rendered_prompt_length() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(
@@ -1082,9 +1029,6 @@ async fn count_input_tokens_reports_the_rendered_prompt_length() {
     assert_eq!(counted, 5);
 }
 
-/// `tool_choice: {"type": "none"}` renders every tool, as on the chat
-/// path and as the engine's own server renders it (the choice reaches
-/// the template as a kwarg); `auto` renders them all too.
 #[test]
 fn tool_choice_none_renders_the_tools_as_auto_does() {
     let request = |tool_choice: Value| -> CountMessageTokensRequest {
@@ -1115,11 +1059,6 @@ fn tool_choice_none_renders_the_tools_as_auto_does() {
     );
 }
 
-/// Under `tool_choice: {"type": "none"}` a DeepSeek V4 or V4.1 prompt lists
-/// no tool, as DeepSeek's API renders it on its Anthropic endpoint (the
-/// request counts the prompt tokens of the same request without tools), while
-/// the list the constraint and the reader read keeps the tool. `auto` lists
-/// it, and so does every other model under `none`, DeepSeek V3.2 included.
 #[test]
 fn a_deepseek_prompt_lists_no_tool_under_none() {
     let request = |model: &str, tool_choice: Value| -> CountMessageTokensRequest {
@@ -1160,11 +1099,6 @@ fn a_deepseek_prompt_lists_no_tool_under_none() {
     }
 }
 
-/// The Messages path tells the template the request's tool choice as the
-/// chat path tells it, whatever the renderer: the chat value under the
-/// chat path's kwarg (`any` as `required`, a named tool as its function
-/// object, `none` as `none` with the tools narrowed away), and no kwargs
-/// when the request names no choice.
 #[test]
 fn the_messages_path_tells_the_template_the_tool_choice() {
     let tok = llm_tokenizer::MockTokenizer::new().with_json_chat_template();
@@ -1215,9 +1149,6 @@ fn the_messages_path_tells_the_template_the_tool_choice() {
     );
 }
 
-/// The K3 stand-in vocabulary of the kit test (`model_gateway/integration/tests/grpc/kimi_k3_tool_choice_none.rs`):
-/// byte-level ranks plus the K3 control tokens, under the config that
-/// selects the renderer, so the rendering reads back as text.
 fn k3_stand_in_dir() -> tempfile::TempDir {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let model: String = (0u32..256)
@@ -1243,10 +1174,6 @@ fn k3_stand_in_dir() -> tempfile::TempDir {
     dir
 }
 
-/// On the Messages path the K3 profile renders `tool_choice: {"type":
-/// "none"}` as its reference does and as the chat path renders it: the
-/// tool declaration before the conversation, the instruction not to call
-/// it after (the template learns the choice from the chat path's kwarg).
 #[test]
 fn k3_declares_the_tool_and_forbids_the_call_on_the_messages_path() {
     let dir = k3_stand_in_dir();
@@ -1291,10 +1218,6 @@ fn k3_declares_the_tool_and_forbids_the_call_on_the_messages_path() {
     );
 }
 
-/// An image block the string format has no placeholder to write for is
-/// refused, as the chat renderer refuses it, never dropped from a prompt
-/// whose media still travels. A caller without model metadata passes no
-/// placeholders, and its media parts are left out as before.
 #[test]
 fn an_image_block_with_no_placeholder_is_refused_not_dropped() {
     let messages: Vec<InputMessage> = serde_json::from_value(json!([{
@@ -1323,9 +1246,6 @@ fn an_image_block_with_no_placeholder_is_refused_not_dropped() {
     assert_eq!(render(None).unwrap()[0]["content"], "question");
 }
 
-/// With a string-format template an image is the placeholder the model's
-/// registry names; the count carries it, as the prompt `/v1/messages`
-/// sends carries it. (The mock vocabulary knows "token", "Hello", "world".)
 #[tokio::test]
 async fn count_input_tokens_counts_the_image_placeholder_the_template_writes() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(
@@ -1369,9 +1289,6 @@ async fn count_input_tokens_counts_the_image_placeholder_the_template_writes() {
     assert_eq!(with, 3, "the placeholder counts once");
 }
 
-/// A tokenizer whose encode fails is a gateway fault, told apart from a
-/// request that does not render, so the router can answer 500 and 400 as
-/// `/v1/messages` does.
 #[tokio::test]
 async fn count_input_tokens_tells_an_encode_failure_from_a_render_failure() {
     struct EncodeFails(llm_tokenizer::mock::MockTokenizer);
@@ -1435,7 +1352,6 @@ async fn count_input_tokens_tells_an_encode_failure_from_a_render_failure() {
     assert!(matches!(failure, CountError::Encode(_)), "{failure:?}");
 }
 
-/// A user turn, then `assistant` as the last message.
 fn ending_with(assistant: Value) -> CreateMessageRequest {
     serde_json::from_value(json!({
         "model": "m",
@@ -1459,9 +1375,6 @@ fn render(request: &CreateMessageRequest, tokenizer: &dyn Tokenizer) -> String {
     .text
 }
 
-/// A trailing assistant message with text is a prefill: a Jinja template
-/// continues it inside the turn it renders for it, header included,
-/// instead of closing it and opening a new turn.
 #[test]
 fn trailing_assistant_text_is_continued_inside_its_turn() {
     let mut tokenizer =
@@ -1486,8 +1399,6 @@ fn trailing_assistant_text_is_continued_inside_its_turn() {
     );
 }
 
-/// A renderer without native continuation gets the prefill appended
-/// after the generation prompt, as chat `continue_final_message` does.
 #[test]
 fn trailing_assistant_text_follows_the_generation_prompt_elsewhere() {
     let tokenizer = llm_tokenizer::MockTokenizer::new();
@@ -1495,8 +1406,6 @@ fn trailing_assistant_text_follows_the_generation_prompt_elsewhere() {
     assert_eq!(render(&request, &tokenizer), "user: Hello\nassistant: Sure");
 }
 
-/// A trailing assistant message without text (tool calls only) is not a
-/// prefill: it is rendered as a closed turn before a new one.
 #[test]
 fn trailing_tool_use_still_opens_a_new_turn() {
     let tokenizer = llm_tokenizer::MockTokenizer::new();
@@ -1509,9 +1418,6 @@ fn trailing_tool_use_still_opens_a_new_turn() {
     );
 }
 
-/// The coding agent's shape: its environment block after the first user
-/// turn and a note after every tool result, both `system`-role messages
-/// inside `messages[]`, beside a top-level system prompt.
 fn coding_agent_request() -> CreateMessageRequest {
     serde_json::from_value(json!({
         "model": "m",
@@ -1538,10 +1444,6 @@ fn coding_agent_request() -> CreateMessageRequest {
     .expect("the request")
 }
 
-/// A `system`-role message inside `messages[]` is forwarded in place
-/// unless the renderer writes no turn for a system message after the
-/// first: then every one past the leading run is a user turn at its
-/// position, and the leading run stays.
 #[test]
 fn system_messages_after_the_first_are_user_turns_for_a_leading_system_only_renderer() {
     let request = coding_agent_request();
@@ -1573,8 +1475,6 @@ fn system_messages_after_the_first_are_user_turns_for_a_leading_system_only_rend
     );
 }
 
-/// Without a top-level system prompt a leading `system` message is the
-/// system prompt, which every renderer writes: it stays where it is.
 #[test]
 fn a_leading_system_message_stays_the_system_prompt_for_every_renderer() {
     let request: CreateMessageRequest = serde_json::from_value(json!({
@@ -1598,10 +1498,6 @@ fn a_leading_system_message_stays_the_system_prompt_for_every_renderer() {
     );
 }
 
-/// With a top-level system prompt and a `system` message opening the
-/// array, both are the leading run: the system prompt, which stays as it
-/// is for every renderer; only the system messages past it become user
-/// turns for a leading-system-only renderer.
 #[test]
 fn a_top_level_system_and_a_leading_system_message_are_both_the_system_prompt() {
     let request: CreateMessageRequest = serde_json::from_value(json!({
@@ -1630,8 +1526,6 @@ fn a_top_level_system_and_a_leading_system_message_are_both_the_system_prompt() 
     );
 }
 
-/// A model directory the DeepSeek V4 renderer is chosen for, with a
-/// tokenizer that loads (the render never encodes).
 fn deepseek_v4_stand_in_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
@@ -1650,14 +1544,6 @@ fn deepseek_v4_stand_in_dir() -> tempfile::TempDir {
     dir
 }
 
-/// Through the DeepSeek V4 renderer the coding agent's notes are user
-/// turns the encoder merges into the turn before them behind a blank
-/// line: the prompt ends with the tool result, the note, the assistant
-/// header and the open thought, and the historical assistant turn has
-/// its header after the environment block (in place, the encoder glues
-/// a system message's text to the text before it with no separator and
-/// opens the same headers). The prompt is rendered before the parser is
-/// chosen, so every parser reads this one.
 #[test]
 fn the_deepseek_v4_renderer_gets_the_coding_agents_notes_as_user_turns() {
     let dir = deepseek_v4_stand_in_dir();
@@ -1680,9 +1566,6 @@ fn the_deepseek_v4_renderer_gets_the_coding_agents_notes_as_user_turns() {
     );
 }
 
-/// The DeepSeek V3.2 encoder takes a tool message only behind the assistant
-/// turn of its call: a user turn of a tool result and then a text renders,
-/// the result ahead of the text.
 #[test]
 fn the_deepseek_v32_renderer_takes_text_behind_a_tool_result() {
     let dir = deepseek_v4_stand_in_dir();
@@ -1713,8 +1596,6 @@ fn the_deepseek_v32_renderer_takes_text_behind_a_tool_result() {
     assert!(result < question, "{text:?}");
 }
 
-/// An assistant turn as Qwen3 renders one: reasoning before the text,
-/// tool calls after it.
 const REASONING_TEXT_CALLS: &str = r"
 {%- for m in messages -%}
 {{- '<|im_start|>' + m.role + '\n' -}}
@@ -1734,9 +1615,6 @@ fn jinja(template: &str) -> llm_tokenizer::TiktokenTokenizer {
     tokenizer
 }
 
-/// Text followed by a tool call is a closed turn: continuing after the
-/// text would drop the call, since transformers' `continue_final_message`
-/// cuts the prompt there.
 #[test]
 fn trailing_text_with_tool_use_is_a_closed_turn() {
     let request = ending_with(json!({"role": "assistant", "content": [
@@ -1750,8 +1628,6 @@ fn trailing_text_with_tool_use_is_a_closed_turn() {
     );
 }
 
-/// Thinking then text is continued after the text, its reasoning kept, as
-/// transformers continues it.
 #[test]
 fn trailing_thinking_and_text_is_continued_with_its_reasoning() {
     let request = ending_with(json!({"role": "assistant", "content": [
@@ -1764,9 +1640,6 @@ fn trailing_thinking_and_text_is_continued_with_its_reasoning() {
     );
 }
 
-/// Without native continuation only the text would follow the generation
-/// prompt, so a message that also has thinking or a tool call is a
-/// closed turn and keeps them.
 #[test]
 fn mixed_trailing_assistant_keeps_its_fields_elsewhere() {
     let tokenizer = llm_tokenizer::MockTokenizer::new().with_json_chat_template();
@@ -1795,8 +1668,6 @@ fn mixed_trailing_assistant_keeps_its_fields_elsewhere() {
     }
 }
 
-/// `output_config.effort` reads as a Chat `reasoning_effort` does, and
-/// reaches the chat template as the `reasoning_effort` kwarg.
 #[test]
 fn output_config_effort_is_rendered_as_the_reasoning_effort() {
     let request = |output_config: Value| -> CreateMessageRequest {
@@ -1841,11 +1712,6 @@ fn output_config_effort_is_rendered_as_the_reasoning_effort() {
     assert_eq!(rendered(json!({})), "user: Hello effort=unset");
 }
 
-/// The reasoning parser is armed from the effort the template renders: on
-/// a template that switches thinking through `reasoning_effort`, an
-/// `output_config.effort` that closes the think block leaves the parser
-/// unarmed, as the same effort does for a Chat request. Without a thinking
-/// block, "none" turns a toggle template's thinking off, as for Chat.
 #[test]
 fn output_config_effort_arms_the_reasoning_parser_as_rendered() {
     use crate::routers::grpc::utils::{
@@ -1929,12 +1795,6 @@ fn output_config_effort_arms_the_reasoning_parser_as_rendered() {
     assert_eq!(rendered("high"), "user: Hello thinking=unset");
 }
 
-/// A block of the public API's server tools is refused on the engine
-/// routes naming the block and its place, a server tool's result in the
-/// assistant turn, a container upload in the user turn and either in a
-/// `system` message of `messages[]` alike: the engine runs no server
-/// tool, and a silent drop would answer a turn whose input it threw
-/// away. A token count reads the same conversion.
 #[test]
 fn a_server_tool_block_is_refused_naming_the_block() {
     let convert = |messages: &[InputMessage]| {
@@ -1996,10 +1856,6 @@ fn a_server_tool_block_is_refused_naming_the_block() {
     );
 }
 
-/// A replayed MCP exchange (`mcp_tool_use`, `mcp_tool_result`) is refused
-/// on the engine routes naming the block and its place, in the assistant
-/// turn the public API puts it in and in a user turn alike: the engine
-/// runs no MCP loop, and a silent drop would answer without the call.
 #[test]
 fn a_replayed_mcp_exchange_is_refused_naming_the_block() {
     let convert = |messages: &[InputMessage]| {
@@ -2046,9 +1902,6 @@ fn a_replayed_mcp_exchange_is_refused_naming_the_block() {
     );
 }
 
-/// A local vocabulary with the actual V4.1 renderer, including the ASCII
-/// pieces in its effort prefix and thinking markers, and `encoder` as the
-/// checkpoint's `encoding/encoding.py`. No model is downloaded.
 fn v41_messages_stub(
     encoder: Option<&str>,
 ) -> (
@@ -2097,8 +1950,6 @@ fn thinking_messages_request(controls: Value) -> CreateMessageRequest {
     request
 }
 
-/// Exercise the public create renderer and the count request's own prompt
-/// view, comparing encoded token IDs as well as the reported count.
 async fn render_and_count_thinking_messages(
     request: &CreateMessageRequest,
     tokenizer: Arc<dyn Tokenizer>,
@@ -2273,8 +2124,6 @@ async fn messages_v41_defaults_effort_only_and_continuation_keep_their_modes() {
     }
 }
 
-/// Every V4.1 release, under either effort table, reads an explicit
-/// `thinking` before the effort, and so do the parser and the stop rule.
 #[tokio::test]
 async fn messages_v41_explicit_thinking_outranks_effort_on_every_release() {
     use crate::routers::grpc::utils::{
@@ -2392,8 +2241,6 @@ async fn messages_v41_closed_final_assistant_turn_does_not_arm() {
     }
 }
 
-/// Chat retains its renderer-native effort precedence; this repair belongs
-/// to the Messages adapter, not to the native V4.1 encoder or Chat policy.
 #[test]
 fn messages_thinking_repair_keeps_chat_v41_native_effort_precedence() {
     let (_dir, tokenizer) = v41_messages_stub(None);

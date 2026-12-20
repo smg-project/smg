@@ -1,5 +1,3 @@
-//! `power_of_two` offers both two-draw and whole-pool metrics.
-
 use crate::{
     document::spec::{PolicySpec, ProfileSpec, ResidentWorkParams, ScoreStage, SpecError},
     engine::{
@@ -26,23 +24,16 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
-/// The `power_of_two` preset's load metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PowerOfTwoMetric {
-    /// Default for `power_of_two`. Of two draws, prefer lower expected wait (`least-load`).
     ExpectedWait,
-    /// Of two draws, prefer fewer requests in flight, then lower expected wait.
     Requests,
-    /// Across all candidates, prefer fewer requests in flight, then lower expected wait.
     LeastRequests,
-    /// Least resident work across all candidates at `request_tokens` context tokens per request.
     ResidentTokens { request_tokens: u32 },
 }
 
 impl PolicySpec {
-    /// Bind the [`PowerOfTwoMetric`] form of `power_of_two` to every model and phase
-    /// under the `single` plan.
     pub fn power_of_two(metric: PowerOfTwoMetric) -> Result<Self, SpecError> {
         const NAME: &str = "power_of_two";
         let mut spec = Self::preset(NAME)?;
@@ -70,11 +61,7 @@ const SMALL_POOL_BOUND: u32 = 1;
 
 const _: () = assert!(SMALL_POOL_BOUND <= DRAW_BOUND);
 
-/// Return retries including lost ranks, or `None` for a full pass. Below [`DRAW_FROM`],
-/// the host asks for a draw only when it expects every row to pass. Drawing from a copy
-/// then preserves the tie stream on success without retries and on a single's fallback.
-/// After a refusal or lost rank on either side, a pair's fallback masks the seed
-/// (see [`Draw::new`]).
+/// Return retries including lost ranks, or `None` for a full pass.
 fn draw_two_kept(
     draw: &mut Draw,
     candidates: &[Candidate],
@@ -104,9 +91,6 @@ fn draw_two_kept(
     Some(refused - start + misses)
 }
 
-/// An exact hint uses the same ranks as [`two_below`] in the pass.
-/// A refused position spends the budget once, even if it disappears from the hint.
-/// An empty range or the rank miss bound switches the draw to live positions.
 #[inline(never)]
 fn draw_two_open(
     draw: &mut Draw,
@@ -147,7 +131,6 @@ fn draw_two_open(
                 let at = rank + usize::from(except.is_some_and(|first| first <= rank));
                 if seen.contains(&at) {
                     misses += 1;
-                    // A fresh uniform rank distributes repeats evenly over untried places.
                     let mut rank = draw.below(places - seen.len());
                     let (before, after) = seen.split_at(
                         except.map_or(seen.len(), |first| seen.partition_point(|&at| at < first)),
@@ -199,8 +182,6 @@ fn two_below(draw: &mut Draw, n: usize) -> (usize, usize) {
     (a, b)
 }
 
-/// Return the number to score. Move the seed's pair to the front unless there are at most
-/// two rows, in which case score all rows without drawing.
 fn draw_two(seed: u64, kept: &mut [u32]) -> usize {
     let n = kept.len();
     if n <= 2 {
@@ -214,9 +195,7 @@ fn draw_two(seed: u64, kept: &mut [u32]) -> usize {
     2
 }
 
-/// Rank the higher score first in a pair. Scores within the scorers' band of the higher score tie.
-/// Comparing against a running best can chain ties in traversal order. For larger sets,
-/// `draw_in_band` draws within the best score's band.
+/// Comparing against a running best can chain ties in traversal order.
 fn score_order(scores: &[f32], band: TieBand, a: usize, b: usize) -> std::cmp::Ordering {
     let order = scores[b].total_cmp(&scores[a]);
     let (high, low) = if order.is_gt() {
@@ -276,13 +255,6 @@ fn push_two(
     out.push(target_of(&candidates[kept[second] as usize]));
 }
 
-/// A row draw samples two distinct survivors uniformly when possible. When drawing two
-/// host-listed engines, compare their representative rows (see [`Picker::unit`]).
-/// Prefer the higher score, draw within the profile's tie band and keep the other as alternate.
-/// The profile needs at least one [`Scorer`](crate::engine::Scorer). When narrowed to a
-/// pair, scorers see only those two rows, so undrawn rows cannot affect built-in estimates.
-/// Normalizing over two rows gives each weighted scorer an all-or-nothing vote.
-/// For a blend, use one combined scorer here or the `best` picker over the pool.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct PowerOfTwo;
@@ -298,7 +270,6 @@ impl Picker for PowerOfTwo {
         false
     }
 
-    // The seed is the only request fact this picker needs.
     fn reads_request(&self) -> bool {
         false
     }
@@ -357,9 +328,6 @@ impl Picker for PowerOfTwo {
     }
 }
 
-/// Use [`PowerOfTwo`]'s draw and alternate rules with rows as the draw unit. Prefer fewer
-/// requests in flight, so a late count can change the pick. On equal counts, apply the
-/// same scoring, weighted votes and tie break as `PowerOfTwo`.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct PowerOfTwoCountFirst;

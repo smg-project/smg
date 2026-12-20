@@ -1,10 +1,3 @@
-//! Outputs that a plain port of the parser would take far longer on than
-//! transformers does. transformers rescans its buffer from the current
-//! position for every delimiter it commits, and backtracking can enter a
-//! state many times; the port remembers searches of an unchanged buffer and
-//! the states a search has been in. Each output here parses in well under a
-//! second; without that, each takes half a minute or more in a debug build.
-
 #![expect(clippy::unwrap_used, reason = "a test: a bad template should panic")]
 
 use std::time::{Duration, Instant};
@@ -25,7 +18,6 @@ fn assert_fast(template: &Value, output: &str) {
     assert!(took < Duration::from_secs(5), "took {took:?}");
 }
 
-/// The template of `transformers serve` for Qwen3.5.
 fn serve_qwen3_5() -> Value {
     json!({
         "defaults": {"role": "assistant"},
@@ -65,7 +57,6 @@ fn a_long_whitespace_run_in_one_feed_is_not_rescanned() {
 
 #[test]
 fn optional_groups_do_not_backtrack_exponentially() {
-    // Each group doubles the ways to fail.
     let template = json!({
         "start_anchor": "<s>",
         "fields": {"x": {"open_pattern": format!("{}!", r"(?:\w|\s)?".repeat(22)), "close": "</x>"}}
@@ -75,8 +66,6 @@ fn optional_groups_do_not_backtrack_exponentially() {
 
 #[test]
 fn a_long_list_of_literal_delimiters_loads_and_searches_fast() {
-    // A close list of 32,000 literals: loading checks them for duplicates
-    // and prefixes, and a search skips the starts none of them begins with.
     let literals: Vec<String> = (0..32_000).map(|k| format!("[{k}]")).collect();
     let template = json!({"start_anchor": "<s>", "fields": {"content": {"close": literals}}});
     let start = Instant::now();
@@ -94,8 +83,6 @@ fn a_long_list_of_literal_delimiters_loads_and_searches_fast() {
 
 #[test]
 fn many_delimited_strings_are_restored_in_one_pass() {
-    // A JSON region with 24,000 strings between `string_delims`, each cut out
-    // and put back.
     let template = json!({"start_anchor": "<s>", "fields": {
         "tool_calls": {"open": "<call>", "close": "</call>", "content": "json",
                        "content_args": {"unquoted_keys": true, "string_delims": [["<|\"|>", "<|\"|>"]]}},

@@ -24,7 +24,6 @@ pub(super) type Answer<G> = Result<
     (Option<DecisionUnavailable>, Option<Box<KeptAsk>>),
 >;
 
-// An encode answer is checked against the items stated again at placement.
 pub(super) fn remember(
     beside: &mut Option<proto::EncodePlaced>,
 ) -> impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread> + '_ {

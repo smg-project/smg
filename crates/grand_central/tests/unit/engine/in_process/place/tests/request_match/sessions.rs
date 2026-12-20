@@ -1,11 +1,6 @@
-//! The matched binding supplies the sessions rule. Pins are shared by key within a model
-//! and phase, even when two rules read the same value from different headers.
-
 use super::{super::binding_labels::six, *};
 use crate::tracking::TransportClass;
 
-/// For request matches, `StageRegistry::keying_by_binding` lets overlapping bindings
-/// name different keys. The stock registry requires those bindings to agree on one key.
 pub(super) fn keyed_by_binding(
     document: &PolicySpec,
     catalog: StageRegistry,
@@ -14,7 +9,6 @@ pub(super) fn keyed_by_binding(
     hosted(InProcess::new(spec.expect("the document validates")))
 }
 
-/// Round-robin makes unpinned requests visible because they change workers.
 pub(super) fn by_size(long: &str, short: &str, rules: &str) -> &'static InProcess {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
@@ -36,7 +30,6 @@ const BY_CHAT: &str = r#","sessions":"chat""#;
 const ONE_RULE: &str = r#"{"sticky":{"sticky_header":"x-talk"}}"#;
 const STICKY: &str = r#","sessions":"sticky""#;
 
-/// The placement's worker index and routing value, then the recorded binding index.
 pub(super) type Sent = (usize, Option<String>, Option<u32>);
 
 pub(super) struct Host {
@@ -47,7 +40,6 @@ pub(super) struct Host {
 }
 
 impl Host {
-    /// The requests of `engine` over a list of four workers.
     pub(super) fn of(engine: &'static InProcess) -> Self {
         Self::over(engine, pool(4))
     }
@@ -163,7 +155,6 @@ fn a_request_whose_binding_states_no_rule_carries_no_key() {
     }
 }
 
-/// Key lookup must read the tenant fingerprint the same way the decision does.
 #[test]
 fn a_tenant_stated_by_its_fingerprint_is_keyed_by_the_rule_of_its_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
@@ -193,7 +184,6 @@ fn a_tenant_stated_by_its_fingerprint_is_keyed_by_the_rule_of_its_binding() {
     assert_eq!(host.sent_by(acme, 1, &session), pinned);
 }
 
-/// A percentage canary keeps a key on one side while the share stays fixed.
 #[test]
 fn a_canary_beside_a_rule_and_a_match_draws_a_session_by_its_key() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -237,7 +227,6 @@ fn a_canary_beside_a_rule_and_a_match_draws_a_session_by_its_key() {
     );
 }
 
-/// A session pinned under an override keeps its worker when the next request names no profile.
 #[test]
 fn a_named_request_of_a_session_is_pinned_by_the_rule_of_its_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -279,7 +268,6 @@ fn a_named_request_of_a_session_is_pinned_by_the_rule_of_its_binding() {
     };
     let session = [("x-talk", "s-1")];
     assert_eq!(sent(&(), None), (0, None, "first"));
-    // Advance past worker zero so passthrough alone cannot explain a hit on the pin.
     let reached = (0..4).any(|_| sent(&(), Some("turns")).0 == 0);
     assert!(reached, "the rotation reaches the list's first worker");
     let pinned = sent(&session, Some("turns"));
@@ -299,7 +287,6 @@ fn a_named_request_of_a_session_is_pinned_by_the_rule_of_its_binding() {
     assert_eq!(unnamed, (pinned.0, Some("s-1".to_owned()), "first"));
 }
 
-/// Labels apply before pins. A second pin for gold workers preserves the first for short prompts.
 #[test]
 fn a_labelled_bindings_session_is_pinned_among_the_workers_that_carry_its_labels() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},

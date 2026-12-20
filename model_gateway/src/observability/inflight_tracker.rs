@@ -28,19 +28,16 @@ static INFLIGHT_AGE_HANDLE: LazyLock<GaugeHistogramHandle> =
 pub struct InFlightRequestTracker {
     instance_id: Uuid,
     requests: DashMap<u64, Instant>,
-    /// Middleware reads this at request start and end. `DashMap::len` and `is_empty`
-    /// would lock every shard.
+    /// `DashMap::len` and `is_empty` would lock every shard.
     count: AtomicUsize,
     next_id: AtomicU64,
     sampler: OnceLock<PeriodicTask>,
     draining: AtomicBool,
     drain_signal: CancellationToken,
     upgraded: AtomicUsize,
-    /// Signaled when requests drain to zero during shutdown.
     drain_complete: Notify,
     /// Set when shutdown abandons the drain. Never reset.
     gave_up: AtomicBool,
-    /// A handler stalled on an unresponsive worker may have no other wakeup.
     gave_up_notice: Arc<Notify>,
 }
 
@@ -79,7 +76,6 @@ impl InFlightRequestTracker {
         self.track_from(Instant::now())
     }
 
-    /// Count age from `started`, the request's arrival at the edge.
     pub fn track_from(self: &Arc<Self>, started: Instant) -> InFlightGuard {
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // Count first: a drain check must never see zero once admission began.
@@ -99,10 +95,8 @@ impl InFlightRequestTracker {
         self.len() == 0
     }
 
-    /// Track requests through response-body completion. To drain a worker, stop routing to it,
-    /// save the snapshot's IDs and poll until none remain. Ignore later arrivals for this drain.
-    /// Discard the snapshot if the instance ID changes.
-    /// Upgraded connections outlive the response and need protocol-specific draining.
+    /// Upgraded connections outlive the response and need protocol-specific draining; discard the
+    /// snapshot if the instance ID changes.
     pub fn snapshot(&self) -> InFlightSnapshot {
         InFlightSnapshot {
             instance_id: self.instance_id,
@@ -110,7 +104,6 @@ impl InFlightRequestTracker {
         }
     }
 
-    /// Begin graceful shutdown: mark as draining. Idempotent.
     pub fn begin_drain(&self) {
         // Pair with upgrade admission: either the upgrade sees drain, or
         // shutdown sees the upgrade registered before its drain check.
@@ -127,7 +120,6 @@ impl InFlightRequestTracker {
         self.drain_signal.cancelled().await;
     }
 
-    /// Keep shutdown pending through upgrade close frames, outside the request snapshot.
     pub(crate) fn track_upgrade(self: &Arc<Self>) -> UpgradeGuard {
         self.upgraded.fetch_add(1, Ordering::SeqCst);
         UpgradeGuard(self.clone())
@@ -145,7 +137,6 @@ impl InFlightRequestTracker {
         self.wait_until(timeout, || !self.shutdown_pending()).await
     }
 
-    /// Returns `true` when all requests drain, `false` on timeout.
     pub async fn wait_for_drain(&self, max_timeout: Duration) -> bool {
         self.wait_until(max_timeout, || self.is_empty()).await
     }
@@ -168,8 +159,6 @@ impl InFlightRequestTracker {
         .is_ok()
     }
 
-    /// Wake requests still waiting on handlers so `middleware::shutdown_notice` can respond
-    /// before listeners close connections. Idempotent.
     pub fn give_up_drain(&self) {
         self.gave_up.store(true, Ordering::Release);
         self.gave_up_notice.notify_waiters();
@@ -199,9 +188,6 @@ impl InFlightRequestTracker {
             .collect()
     }
 
-    /// Per-event count loads and gauge writes can interleave, leaving the gauge one too high
-    /// after two releases. Refresh it each sample so the error lasts at most one interval
-    /// even if the server goes idle.
     fn sample_and_record(&self) {
         let counts = self.compute_bucket_counts();
         INFLIGHT_AGE_HANDLE.set_counts(&counts);
@@ -209,7 +195,6 @@ impl InFlightRequestTracker {
     }
 }
 
-/// Opaque process-local identities, unrelated to client request IDs or content.
 #[derive(Serialize)]
 pub struct InFlightSnapshot {
     pub instance_id: Uuid,
