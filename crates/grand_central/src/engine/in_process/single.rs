@@ -236,8 +236,8 @@ impl PoolMembers {
             })
         })?;
         let place = u32::try_from(position).ok()?;
-        // The call asks the rule of the pick once more, and an in-order picker then walks the list
-        // behind the pick, so the pick stands only where each tried worker is ahead of it.
+        // The call asks the rule of the pick once more; where it refuses, an in-order picker walks
+        // the list behind the pick, so the pick stands only where each tried worker is ahead of it.
         if let (Some(records), Some(_)) = (listed, admits) {
             let ahead = |id: &WorkerId| records.place_of(*id).is_some_and(|at| at < place);
             if spec.engine().picks_in_order(profile.0) && !tried.iter().all(ahead) {
@@ -422,10 +422,14 @@ pub(super) trait WholeDecision {
 
     const KEYED_BEHIND: bool = false;
 
+    /// Set only where the form decides by [`records::decide`]: a retry run out of line is
+    /// decided by [`records::decide_retried`] in its place.
     const TURNS_RETRIES: bool = false;
 
     const BY_REQUEST: bool = false;
 
+    /// Set only where the form is the plain [`records::decide`]: a capped holders' lookup calls
+    /// [`records::decide_or_again`] in its place.
     const ASKS_AGAIN: bool = false;
 
     #[inline(always)]
@@ -1252,6 +1256,7 @@ pub(super) fn issued(
     }
 }
 
+/// A charged pick is leased whatever the spec hears of leases: the lease's end trues the limits up.
 pub(super) fn issued_kept(
     own: Loaded<'_, '_>,
     decision: Decision,

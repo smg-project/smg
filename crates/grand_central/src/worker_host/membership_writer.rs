@@ -25,6 +25,7 @@ use crate::{
     },
 };
 
+/// What a write of the membership writer made of the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MembershipWriteOutcome {
@@ -55,6 +56,7 @@ impl MembershipWriteRefused {
     pub(crate) const OUT_OF_SCOPE: &str = "the row's maker is outside the health removal scope";
 }
 
+/// Who asks to drain or remove a row.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum Remover<'a> {
@@ -70,9 +72,11 @@ pub enum Remover<'a> {
 pub enum Precondition {
     Absent,
     AtRevision(RowRevision),
+    /// An upsert: under `found_rows` it retires the engine's rows the call omits.
     Any,
 }
 
+/// A row's id in the store and the revision its asker read it at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RowRevision {
@@ -80,6 +84,8 @@ pub struct RowRevision {
     pub revision: u64,
 }
 
+/// The object a guarded write replaces, named by the write's verb: the object its asker read and
+/// built from.
 #[derive(Clone, Copy)]
 #[non_exhaustive]
 pub enum Over<'a> {
@@ -95,6 +101,7 @@ pub(crate) struct Stated<'a> {
     pub(crate) state: &'a dyn Fn(Option<&WorkerFacts>) -> WorkerFacts,
 }
 
+/// Writes, drains and removes worker rows for a host's registration and removal steps.
 pub trait MembershipWriter: Send + Sync + 'static {
     /// The callback runs in the door's turn and must leave writes to the door. Facts keyed other
     /// than `url` are refused, since the store writes by the facts' key.
@@ -116,6 +123,7 @@ pub trait MembershipWriter: Send + Sync + 'static {
         over: Option<Over<'_>>,
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>;
 
+    /// Register one built worker: [`found_rows`](Self::found_rows) with one row.
     fn found_built(
         &self,
         maker: &Registrant,
@@ -135,6 +143,7 @@ pub trait MembershipWriter: Send + Sync + 'static {
         seen: RowRevision,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused>;
 
+    /// Remove the row the asker saw under the registered URL.
     fn gone(
         &self,
         by: Remover<'_>,

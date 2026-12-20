@@ -18,7 +18,10 @@ use crate::plugins::shared::Shown;
 #[cfg(any(feature = "wasm", feature = "controller"))]
 use crate::plugins::shared::{BuildHold, Loaded};
 use crate::{
-    document::spec::{Needs, PluginFailure, PolicySpec, SpecError, SCORERS},
+    document::{
+        spec::{Needs, PluginFailure, PolicySpec, SpecError, SCORERS},
+        MapStructs,
+    },
     engine::{
         decision::KEPT,
         framework::{Filter, Picker, Scorer},
@@ -77,6 +80,7 @@ pub(crate) enum Found<T: ?Sized, F = Infallible> {
     Misnamed(&'static str),
 }
 
+/// The parameters and profile state available to a stage's factory.
 pub struct StageBuild<'a> {
     // No field holds the view's header list, so no factory reads it; the keep of a profile's
     // stages across a new header list rests on that (`AppliedSpec::keep_from`).
@@ -134,15 +138,21 @@ impl<'a> StageBuild<'a> {
 
 impl StageBuild<'_> {
     /// The validator removes a scorer's `weight` from the map. Put `#[serde(deny_unknown_fields)]`
-    /// on `T`, or a misspelled parameter is ignored.
+    /// on `T`, or a misspelled parameter is ignored. A struct in `T` reads from a map alone (lists
+    /// are refused; tuples still read lists). Types buffered through serde's `Content`
+    /// (`#[serde(untagged)]`, `flatten`, internally tagged enums) bypass this rule unless they
+    /// implement a map-only `Deserialize` visitor.
     pub fn params<T: DeserializeOwned>(&self) -> Result<T, StageError> {
-        serde_json::from_value(Value::Object(self.written.clone())).map_err(StageError::from)
+        T::deserialize(MapStructs(Value::Object(self.written.clone()))).map_err(StageError::from)
     }
 
+    /// The document's parameter map, with a scorer's `weight` removed and every map's keys in
+    /// canonical order, whatever order the document wrote them in.
     pub fn written(&self) -> &Map<String, Value> {
         self.written
     }
 
+    /// The profile's count of sends, under its `sent_ttl_ms` and its `sent_report_delay_ms`.
     pub fn dispatch_credit(&mut self) -> Arc<DispatchCredit> {
         profile_sent(self.sent, self.sent_settings)
     }
@@ -181,6 +191,7 @@ pub(crate) fn profile_sent(slot: &mut SentSlot, settings: SentSettings) -> Arc<D
     }))
 }
 
+/// Why a factory refuses what the document wrote.
 #[derive(Debug)]
 pub struct StageError(StageRefusal);
 
@@ -195,6 +206,7 @@ enum StageRefusal {
 }
 
 impl StageError {
+    /// Refuses `value` in `field`, with `reason` describing what it must be.
     pub fn bad(field: &str, value: impl fmt::Display, reason: &'static str) -> Self {
         Self(StageRefusal::Field {
             field: field.to_owned(),
@@ -203,6 +215,7 @@ impl StageError {
         })
     }
 
+    /// Refuses the stage's parameters in the factory's own words.
     pub fn other(reason: impl Into<String>) -> Self {
         Self(StageRefusal::Other(reason.into()))
     }
@@ -247,6 +260,7 @@ impl fmt::Display for StageError {
 
 impl std::error::Error for StageError {}
 
+/// What a stage is in a profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StageKind {
@@ -265,6 +279,7 @@ impl fmt::Display for StageKind {
     }
 }
 
+/// A registration the registry refuses.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StageRegistryError {
@@ -280,6 +295,8 @@ pub enum StageRegistryError {
     HeldByPlugin { name: &'static str },
 }
 
+/// The stages a build knows by name: [`Self::builtin`] is the stock set; a host adds its own and
+/// hands the registry to [`PolicySpec::validate_in`].
 pub struct StageRegistry {
     filters: Vec<(&'static str, FilterBuild)>,
     scorers: Vec<(&'static str, ScorerBuild)>,
@@ -316,6 +333,8 @@ type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
 /// A question the host does not write answers `None`, so one added later asks nothing of a host
 /// written before it.
 pub trait Callers: Send + Sync {
+    /// Why no request of this host can be of the tenant `id`, or `None` where the host does not
+    /// rule it out.
     fn tenant(&self, _id: &str) -> Option<&'static str> {
         None
     }
@@ -328,6 +347,8 @@ fn of<T: ?Sized + 'static, F>(build: fn() -> Box<T>) -> Build<T, F> {
 }
 
 impl StageRegistry {
+    /// The stock build's stages, in the order the spec lists them ([`crate::document::FILTERS`],
+    /// [`crate::document::SCORERS`], [`crate::document::PICKERS`]).
     pub fn builtin() -> Self {
         Self {
             filters: vec![
@@ -378,6 +399,8 @@ impl StageRegistry {
         }
     }
 
+    /// The host owes each request's tenant, for every plan: `PlaceRequest::tenant` or
+    /// `tenant_hash`, or `RequestFacts::tenant` where it makes the facts itself.
     #[must_use]
     pub fn stating_tenants(mut self) -> Self {
         self.states_tenants = true;
@@ -388,8 +411,8 @@ impl StageRegistry {
         self.states_tenants
     }
 
-    /// The host tells its engine the count of hosts deciding alone before its first request and at
-    /// each change; until the first count, a `share: auto` admission takes nothing.
+    /// The host tells its engine the count of hosts deciding alone (`InProcess::set_hosts`) before
+    /// its first request and at each change; until the first count, `share: auto` takes nothing.
     #[must_use]
     pub fn stating_hosts(mut self) -> Self {
         self.states_hosts = true;
@@ -401,6 +424,8 @@ impl StageRegistry {
         self.states_hosts
     }
 
+    /// Each request a ring places carries the host's ring and its place on it
+    /// (`PlaceRequest::ring`, or `RequestFacts::ring` where the host makes the facts itself).
     #[must_use]
     pub fn lending_rings(mut self) -> Self {
         self.lends_rings = true;
@@ -428,6 +453,8 @@ impl StageRegistry {
         self
     }
 
+    /// [`Self::judged_by`] for a host handed a catalog another may have judged: the catalog's judge
+    /// stays and is asked first, and `judge` only of a document that judge took.
     #[must_use]
     pub fn judged_also_by(
         mut self,
@@ -441,6 +468,7 @@ impl StageRegistry {
         self.judge.as_ref().map_or(Ok(()), |judge| judge(document))
     }
 
+    /// The registry of a host that says what a caller of its requests can be ([`Callers`]).
     #[must_use]
     pub fn resolving_callers(mut self, callers: impl Callers + 'static) -> Self {
         self.callers = Some(Box::new(callers));
@@ -456,6 +484,8 @@ impl StageRegistry {
         self
     }
 
+    /// The registry of a host whose request key is read by the sources of the binding the request's
+    /// facts resolve to, as the placing calls read it.
     #[must_use]
     pub fn keying_by_binding(mut self) -> Self {
         self.keys_by_binding = true;
@@ -479,6 +509,7 @@ impl StageRegistry {
         self.names_profiles
     }
 
+    /// The registry of a host that issues session ids.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn issuing_session_ids(mut self) -> Self {
@@ -490,6 +521,8 @@ impl StageRegistry {
         self.issues_session_ids
     }
 
+    /// The registry of a host that holds a labelled binding's requests to the workers carrying its
+    /// labels, deciding every request through the engine over worker lists (`InProcess`).
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn holding_labels(mut self) -> Self {
@@ -501,6 +534,8 @@ impl StageRegistry {
         self.holds_labels
     }
 
+    /// The catalog of a host that holds requests: it keeps a request an admission holds, with its
+    /// connection, until the request's turn, and asks the engine again with its ticket.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn holding_requests(mut self) -> Self {
@@ -512,6 +547,8 @@ impl StageRegistry {
         self.holds_requests
     }
 
+    /// The host lends each placing call an empty `PlaceRequest::refusal_block_kept`, answers a
+    /// refusal with its block's status and headers, and keeps the cell across a `Turn::Waited`.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn answering_refusal_blocks(mut self) -> Self {
@@ -538,6 +575,8 @@ impl StageRegistry {
         self
     }
 
+    /// The registry without [`Self::counting_worker_load`], whatever it was handed, as for the
+    /// standalone controller and a controller-backed gateway.
     #[cfg(any(feature = "in-process", feature = "controller"))]
     #[must_use]
     pub fn counting_no_worker_load(mut self) -> Self {
@@ -549,6 +588,7 @@ impl StageRegistry {
         self.counts_worker_load
     }
 
+    /// The catalog of a host that forwards decisions to a standalone controller.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn asking_controller(mut self) -> Self {
@@ -556,6 +596,8 @@ impl StageRegistry {
         self
     }
 
+    /// The registry without [`Self::asking_controller`], whatever it was handed, as for a local
+    /// gateway and the standalone controller.
     #[cfg(any(feature = "in-process", feature = "controller"))]
     #[must_use]
     pub fn asking_no_controller(mut self) -> Self {
@@ -568,6 +610,8 @@ impl StageRegistry {
         self.asks_controller
     }
 
+    /// The registry of a host that asks the engine only through `InProcess`'s placing calls and
+    /// what their answers hand on, never through a `RequestMaker` of its own.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn asking_by_placing_calls(self) -> Self {
@@ -627,6 +671,8 @@ impl StageRegistry {
         self.states_places_by_frames
     }
 
+    /// The registry of a host that asks a pair's decode, decided again, with what the pair's first
+    /// decision held.
     #[must_use]
     pub fn following_first_decisions(mut self) -> Self {
         self.follows_first_decisions = true;
@@ -648,6 +694,7 @@ impl StageRegistry {
         self.reads_share
     }
 
+    /// Adds a filter under `name`, named by a document as a built-in is.
     pub fn filter<F>(
         &mut self,
         name: &'static str,
@@ -676,6 +723,8 @@ impl StageRegistry {
         Ok(self.added())
     }
 
+    /// Adds a scorer under `name`; a document gives it a weight, `{ name: { weight } }`, or names
+    /// it bare at weight one.
     pub fn scorer<F>(
         &mut self,
         name: &'static str,
@@ -704,6 +753,7 @@ impl StageRegistry {
         Ok(self.added())
     }
 
+    /// Adds a picker under `name`; refused when a stage or a plugin holds the name.
     pub fn picker<F>(
         &mut self,
         name: &'static str,
@@ -732,6 +782,8 @@ impl StageRegistry {
         Ok(self.added())
     }
 
+    /// Adds a loaded plugin under the name it was loaded under; refused when a stage or a plugin
+    /// holds the name.
     #[cfg(any(feature = "wasm", feature = "controller"))]
     pub fn plugin<P: Loaded>(&mut self, plugin: &Arc<P>) -> Result<&mut Self, StageRegistryError> {
         let name = plugin.name();
@@ -752,18 +804,22 @@ impl StageRegistry {
         Ok(self.added())
     }
 
+    /// The filters' names: the built-ins in the spec's order, then the added ones in theirs.
     pub fn filters(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.filters.iter().map(|(name, _)| *name)
     }
 
+    /// The scorers' names, ordered as [`Self::filters`] is.
     pub fn scorers(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.scorers.iter().map(|(name, _)| *name)
     }
 
+    /// The pickers' names, ordered as [`Self::filters`] is.
     pub fn pickers(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.pickers.iter().map(|(name, _)| *name)
     }
 
+    /// The plugins' names, in the order the host handed them over.
     pub fn plugins(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.plugins.iter().map(|(name, _)| *name)
     }

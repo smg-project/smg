@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::Dialect;
 use crate::tagged::value::{json, kind_of};
 
+/// How a tagged value's text reads before it is typed: a template's `value_parser`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ValueParser {
     /// No parser: the text as it is.
@@ -28,6 +29,7 @@ pub enum ValueParser {
 }
 
 impl ValueParser {
+    /// How a member of JSON arguments reads: as plain JSON.
     pub fn json() -> Self {
         Self::Json {
             dialect: Dialect::default(),
@@ -37,18 +39,22 @@ impl ValueParser {
     }
 }
 
+/// A parameter's schema as the request's tool declares it: the property's own schema, and the
+/// tool's whole `parameters`, where a `$ref` in it points.
 #[derive(Clone, Copy, Debug)]
 pub struct Schema<'a> {
     pub root: &'a Value,
     pub property: &'a Value,
 }
 
+/// What a key written twice in one call means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Duplicates {
     Last,
     First,
 }
 
+/// How a table's shaped calls read their values.
 pub trait ValueRead: Send + Sync + fmt::Debug {
     /// `schema` is `None` when the request's tools declare no such parameter; the result is one
     /// JSON value.
@@ -65,6 +71,8 @@ pub trait ValueRead: Send + Sync + fmt::Debug {
     fn duplicates(&self) -> Duplicates;
 }
 
+/// The default reading of a shaped call's values: a declared string as written, a declared integer
+/// when it is one, else the JSON or Python literal the text spells, else the string.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Inferred;
 

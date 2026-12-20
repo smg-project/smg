@@ -167,6 +167,7 @@ impl Listings {
         taken
     }
 
+    /// Marks `lease`'s listing sent on `side`; call it ahead of recording the dispatch credit.
     pub(super) fn mark_sent(&self, lease: u64, side: Side) {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return;
@@ -447,6 +448,8 @@ impl Preemptible {
         self.may_send(List::first_byte)
     }
 
+    /// `false`: eviction won, so send no byte; `true` rules out any later eviction, even under
+    /// `always`.
     #[must_use]
     pub fn commit(&self) -> bool {
         self.may_send(List::commit)
@@ -463,8 +466,8 @@ impl Preemptible {
         }
     }
 
-    /// The host must take the ticket's turn while it still keeps this wait (a wait dropped first
-    /// gives the ticket up), then place the request again with it.
+    /// On [`Unplaced::Held`] the host must take the ticket's turn while it still keeps this wait
+    /// (a wait dropped first gives the ticket up), then place the request again with it.
     pub async fn preempted(&self) -> Unplaced {
         let put_out = poll_fn(|cx| match &self.held {
             Held::Listed { listed, .. } => listed.poll_put_out(cx),

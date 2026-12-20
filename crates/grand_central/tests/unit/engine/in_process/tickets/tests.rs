@@ -373,7 +373,7 @@ fn asked(band: i32, seed: u64) -> Asked<'static> {
         minted_under: LeaseId::OWN,
         holds: true,
         gateway: GatewayId::LOCAL,
-        held_blocks: 0,
+        held_tokens: 0,
     }
 }
 

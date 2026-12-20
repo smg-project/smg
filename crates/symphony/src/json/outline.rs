@@ -1,10 +1,11 @@
-//! The outline of a tool-call object as it arrives: where its name is and where its arguments are,
-//! as byte spans into the model's own text.
+//! The outline of a tool-call object as it arrives: its name, and where its arguments are as a byte
+//! span into the model's own text.
 
 use std::{borrow::Cow, ops::Range};
 
 use super::prefix::Prefix;
 
+/// What the object so far reveals about the call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outline {
     pub name: Option<String>,
@@ -23,8 +24,6 @@ impl Outline {
         self.close.is_some()
     }
 
-    /// The first member of each kind counts; the name and the arguments are at the places `keys`
-    /// gives where a shape names them, else at any of those keys.
     fn member_named(&self, key: &str, keys: Option<[u8; 2]>) -> Member {
         let (name, arguments) = match keys {
             Some([name, arguments]) => (
@@ -52,10 +51,12 @@ pub struct Span {
 }
 
 impl Span {
+    /// The value's bytes so far: up to its end when it is complete, else to the end of `text`.
     pub fn text<'a>(&self, text: &'a str) -> &'a str {
         &text[self.range(text)]
     }
 
+    /// The bytes of the value as a range, for callers that index the text themselves.
     pub fn range(&self, text: &str) -> Range<usize> {
         self.start..self.end.unwrap_or(text.len())
     }
@@ -206,6 +207,7 @@ impl Shape {
 }
 
 impl Scanner {
+    /// What the text so far reveals.
     pub fn found(&self) -> &Outline {
         &self.found
     }
@@ -230,6 +232,8 @@ impl Scanner {
         }
     }
 
+    /// The outline also stops where a member's value other than the arguments stops being a JSON
+    /// prefix (`true</f>`), at the byte that broke it or at the first letter of a word no literal.
     #[must_use]
     pub fn judging_values(mut self) -> Self {
         self.judging = true;
@@ -256,7 +260,8 @@ impl Scanner {
             .and_then(|judge| judge.feed(&text[at..at + c.len_utf8()]))
     }
 
-    /// `text` holds every byte fed so far, in order.
+    /// Read the bytes of `text` that came after the last call; `text` holds every byte fed so far,
+    /// in order.
     pub fn advance(&mut self, text: &str) {
         while self.at < text.len() {
             if matches!(self.stage, Stage::Done) {

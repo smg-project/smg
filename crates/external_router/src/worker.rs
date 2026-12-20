@@ -9,6 +9,7 @@ use crate::{ExternalRouterSpec, RetryConfig};
 /// Dropping it releases the load.
 pub type LoadHold = Box<dyn Any + Send + Sync>;
 
+/// One worker as an external router may use it.
 pub trait ExternalWorker: Send + Sync + Debug {
     fn url(&self) -> &str;
     /// The registered URL byte for byte when it has no userinfo, query or fragment, otherwise the
@@ -18,13 +19,17 @@ pub trait ExternalWorker: Send + Sync + Debug {
     fn model_id(&self) -> &str;
     fn is_healthy(&self) -> bool;
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType>;
+    /// Report the upstream status so health and circuit state follow it.
     fn record_outcome(&self, status_code: u16);
     fn http_client(&self) -> Arc<reqwest::Client>;
+    /// Count a long-lived session in the worker's load until the returned hold is dropped.
     #[must_use = "dropping the hold releases the worker's load at once"]
     fn hold_load(&self, headers: Option<&HeaderMap>) -> LoadHold;
+    /// Called as the request goes to the upstream's client, after every check the router makes.
     fn on_send(&self) {}
 }
 
+/// What a worker selection asks for.
 #[derive(Debug, Default)]
 pub struct SelectWorkerRequest<'a> {
     pub model_id: &'a str,
@@ -44,6 +49,7 @@ pub struct SelectWorkerRequest<'a> {
     pub require_realtime_capable: bool,
 }
 
+/// Counts of the registered workers and models, and how many workers are healthy.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorkerStats {
     pub total_workers: usize,
@@ -52,14 +58,18 @@ pub struct WorkerStats {
     pub unhealthy_workers: usize,
 }
 
+/// The gateway's worker registry as an external router may use it.
 #[async_trait]
 pub trait WorkerSource: Send + Sync + Debug {
+    /// Pick a worker for a request, or answer with the response that says why none fits.
     async fn select(
         &self,
         req: &SelectWorkerRequest<'_>,
     ) -> Result<Arc<dyn ExternalWorker>, Response>;
+    /// A retry policy a worker registered for the model, if any.
     fn retry_config(&self, model_id: &str) -> Option<RetryConfig>;
     fn stats(&self) -> WorkerStats;
+    /// Every worker that fronts a third-party provider.
     fn external_workers(&self) -> Vec<Arc<dyn ExternalWorker>>;
 }
 

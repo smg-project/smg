@@ -40,6 +40,8 @@ enum Incoming {
     Address(SocketAddr),
 }
 
+/// A gossip server built by [`GossipService::prepare`] and not yet serving: its TLS configuration,
+/// when the node has TLS material, is already built.
 pub struct PreparedGossipServer {
     router: Router,
     incoming: Incoming,
@@ -61,6 +63,8 @@ impl PreparedGossipServer {
     }
 }
 
+/// Server-side handler for the `Gossip` service: one per mesh node, built by
+/// `service.rs::MeshServer`.
 #[derive(Debug)]
 pub struct GossipService {
     state: ClusterState,
@@ -150,6 +154,8 @@ impl GossipService {
         Ok(server)
     }
 
+    /// Builds the server without serving it, on `listener` when given, else on the configured
+    /// listen address, which is bound only when it serves.
     pub async fn prepare(
         self,
         listener: Option<tokio::net::TcpListener>,

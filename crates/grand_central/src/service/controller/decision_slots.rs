@@ -466,11 +466,7 @@ impl Shared {
             let read = lists.of(request);
             let mut facts = request.facts(&read, 0, 0);
             if estimates {
-                let (held, block) = frame_decision::estimate_taken();
-                if held != 0 {
-                    facts.held_blocks = held;
-                    facts.block_size = block;
-                }
+                facts.held_tokens = frame_decision::estimate_taken();
             }
             let binding = match request.decode_of() {
                 Some(_) => engine.pair_position_of(&facts),
@@ -748,15 +744,15 @@ impl Deciding {
         let wire::Decided::Decision { lease, minted, .. } = answer else {
             return;
         };
+        let abandoned = ReleaseReason::Abandoned;
         // A ticket the answer minted goes too: no gateway heard its number.
         if let Some(ticket) = minted {
-            lifecycle::ticket_given_up(&self.reads.store, gateway, ticket);
+            lifecycle::ticket_given_up(&self.reads.store, gateway, ticket, abandoned);
         }
         let Some(leased) = lease else {
             return;
         };
         let hand = Hand::new(gateway);
-        let abandoned = ReleaseReason::Abandoned;
         leased.given_up(&self.reads.store, &hand, abandoned);
         // The decider is at work at that file, so the hand left the frame
         // to it: it takes the turn here.
@@ -1066,7 +1062,7 @@ impl Deciding {
             }
             // The gateway never hears the number of a ticket minted here.
             if let Some(ticket) = wire::minted(&decision, taken.request.ticket()) {
-                world.front().given_up_by(taken.gateway, ticket);
+                world.front().given_up_by(taken.gateway, ticket, ended);
             }
             Err(busy)
         };
@@ -1148,6 +1144,7 @@ fn made<T>(decided: Result<T, DecisionRefused>, caught: &mut bool) -> Result<T, 
     }
 }
 
+/// Whether `decision` is a shed under no stage's name ([`NO_STAGE`]).
 /// While the list is unproven such a shed does not leave, as the worker may still register: `Busy`
 /// with no reason and no cause counted.
 fn over_no_worker(decision: &Decision) -> bool {

@@ -27,6 +27,7 @@ const ARTIFACT: &str = concat!(
     "/../../examples/wasm/wasm-guest-policy/target/wasm32-unknown-unknown/release/wasm_guest_policy.component.wasm"
 );
 
+/// `.github/workflows/pr-test-rust.yml` sets this where it builds the example.
 const REQUIRE_POLICY_GUEST: &str = "SMG_REQUIRE_POLICY_GUEST";
 
 #[expect(

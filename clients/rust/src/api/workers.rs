@@ -28,12 +28,14 @@ impl Workers {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
+    /// Get details for a specific worker.
     pub async fn get(&self, worker_id: &str) -> Result<WorkerInfo, SmgError> {
         let resp = self.transport.get(&format!("/workers/{worker_id}")).await?;
         let body = resp.text().await.map_err(SmgError::Connection)?;
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
+    /// Update a worker's configuration.
     pub async fn update(
         &self,
         worker_id: &str,
@@ -47,6 +49,7 @@ impl Workers {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
+    /// Remove a worker.
     pub async fn delete(&self, worker_id: &str) -> Result<serde_json::Value, SmgError> {
         let resp = self
             .transport

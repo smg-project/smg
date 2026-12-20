@@ -44,6 +44,7 @@ impl SharedReservationHandle {
             .is_ok()
     }
 
+    /// Settle from final, authoritative usage.
     pub async fn settle_success(&self, usage: UsageSettlement) {
         if self.try_transition(ReservationState::Settled) {
             self.backend
@@ -52,6 +53,8 @@ impl SharedReservationHandle {
         }
     }
 
+    /// Close without settlement (success-with-no-usage, or terminal failure after admission) —
+    /// keeps the reserved-input debit.
     pub async fn close_reserved_only(&self) {
         if self.try_transition(ReservationState::Closed) {
             self.backend

@@ -203,6 +203,8 @@ impl<G: Generation> Objects<G> {
         self.row_status(store, row, revision, word, Write::Connect);
     }
 
+    /// The caller checks its own term: mark `row` draining in the store at `revision`, then its
+    /// object; returns whether the object moved to draining.
     pub fn drain_row(&self, store: &MemoryStore, row: WorkerId, revision: u64) -> bool {
         self.drain_row_under(store, row, revision, LeadWord::FREE)
     }

@@ -80,8 +80,9 @@ fn chosen<'a>(host: &Host, dials: &Runtime, request: &PlaceRequest<'a>) -> Place
     placement
 }
 
-/// A decode call on the decide stream can overtake dispatch on the session stream and be refused,
-/// so retry on a second pair. Once its decode is accepted, the controller has read both dispatches.
+/// Call after dispatching the measured prefill. A decode call on the decide stream can overtake
+/// dispatch on the session stream and be refused, so retry on a second pair; once its decode is
+/// accepted, the controller has read both pairs' prefill dispatches.
 fn ordered(host: &Host, dials: &Runtime, request: &PlaceRequest<'_>) {
     let mut pair = chosen(host, dials, request);
     pair.sent(Side::Prefill);

@@ -10,6 +10,7 @@ use crate::{
     ToolAnnotations,
 };
 
+/// Result of a policy evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PolicyDecision {
     #[default]
@@ -87,6 +88,7 @@ impl<'de> Deserialize<'de> for PolicyDecision {
     }
 }
 
+/// Trust level for an MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TrustLevel {
     Trusted,
@@ -116,6 +118,7 @@ pub struct ToolPolicy {
     pub decision: PolicyDecision,
 }
 
+/// Pattern for matching in policy rules.
 #[derive(Debug, Clone)]
 pub enum RulePattern {
     Server(Regex),
@@ -155,6 +158,7 @@ impl RuleCondition {
     }
 }
 
+/// A policy rule combining pattern, condition, and decision.
 #[derive(Debug, Clone)]
 pub struct PolicyRule {
     pub name: String,
@@ -192,6 +196,7 @@ impl PolicyRule {
     }
 }
 
+/// Policy-based approval handler for MCP tools.
 pub struct PolicyEngine {
     default_policy: PolicyDecision,
     server_policies: HashMap<String, ServerPolicy>,
@@ -239,6 +244,7 @@ impl PolicyEngine {
         self
     }
 
+    /// Decides whether a tool call may run and records the decision in the audit log.
     pub fn evaluate(
         &self,
         server_key: &str,
@@ -420,6 +426,7 @@ impl From<ServerPolicyConfig> for ServerPolicy {
 }
 
 impl PolicyEngine {
+    /// Builds an engine from the parsed policy section of the MCP configuration.
     pub fn from_yaml_config(config: &PolicyConfig, audit_log: Arc<AuditLog>) -> Self {
         let mut engine = Self {
             default_policy: config.default.clone().into(),

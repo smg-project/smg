@@ -486,7 +486,7 @@ async fn a_standby_reads_synced_at_the_frame_that_leaves_it_at_its_leaders_head(
 async fn a_head_stated_at_the_number_of_the_standbys_own_row_moves_no_sync() {
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
-    // A row of the store's own takes the next number after every place its log drew, so this
+    // A row of the store's own takes the next number after every place its log drew, and this
     // leader's places start above the standby's own.
     let drawn = standby.follower.log.head();
     let above = journaled_from(&LeasePlace::File("shared".into()), drawn.seq + 1);

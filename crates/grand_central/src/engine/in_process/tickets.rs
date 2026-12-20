@@ -29,7 +29,7 @@ use self::{
     tenant_fair::TenantFair,
 };
 use super::{document::InForce, put_out, unplaced::Turn, InProcess};
-#[cfg(feature = "follower")]
+#[cfg(any(feature = "follower", feature = "controller"))]
 use crate::tracking::lease::ReleaseReason;
 use crate::{
     document::spec::QueueOrder,
@@ -67,7 +67,8 @@ const _: () = assert!(TenantFair::EVERY_TURN == BandTerms::every_turn(QueueOrder
 
 pub(crate) trait Room {
     fn holds(&self, band: i32) -> bool;
-    /// A starved ticket takes neither test (`None`), even when a queue covers `i32::MAX`.
+    /// A starved ticket (`band` is `None`) skips the band's reserve and the fit-a-worker test,
+    /// even when a queue covers `i32::MAX`.
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
@@ -99,7 +100,7 @@ pub(crate) trait Room {
         &BandEntries::NONE
     }
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration);
-    /// Returns whether one was evicted; only under an entry that gives `band` that right.
+    /// Evicts only under an entry that gives `band` the right; returns whether one was evicted.
     fn put_out(&self, part: Part, pools: u8, band: i32) -> bool;
     fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
         if self.put_out(part, pools, band) {
@@ -344,7 +345,7 @@ pub(crate) struct Asked<'a> {
     pub minted_under: u64,
     pub holds: bool,
     pub gateway: GatewayId,
-    pub held_blocks: u16,
+    pub held_tokens: u32,
 }
 
 /// Under a controller's term the count starts at `base` and wraps in the lower half; terms start at
@@ -484,6 +485,18 @@ impl Waiter {
         self.wake.notify_one();
     }
 
+    #[cfg(feature = "follower")]
+    fn close(&self) -> bool {
+        let word = CLOSED | u32::from(self.hint()) << 8;
+        let waited = self
+            .end
+            .compare_exchange(0, word, Ordering::AcqRel, Ordering::Acquire);
+        if waited.is_ok() {
+            self.wake.notify_one();
+        }
+        waited.is_ok()
+    }
+
     fn take(&self) {
         self.taken.store(true, Ordering::Release);
     }
@@ -552,6 +565,7 @@ const NAMED_MOST: usize = 1_024;
 impl Turned {
     fn list(&self, place: Place) {
         self.tickets.lock().insert(place);
+        // A notification while no session waits keeps its permit.
         self.wake.notify_one();
     }
 
@@ -680,7 +694,8 @@ struct Ticket {
     counts: Counts,
     starved: bool,
     seek: Seek,
-    held_blocks: u16,
+    /// Index count ahead of the binding; [`Self::charged_cached`] is the limits' share in the decision.
+    held_tokens: u32,
     charged_cached: u32,
     waiter: Arc<Waiter>,
 }
@@ -752,7 +767,7 @@ impl Ticket {
             let carried = Carried {
                 seed,
                 waited: self.waited(until),
-                held_blocks: self.held_blocks,
+                held_tokens: self.held_tokens,
                 under: Some(self.under),
             };
             room.took_turn(self.part, self.pools, self.stated, carried);
@@ -805,8 +820,8 @@ impl Held {
 struct File {
     first: FirstPass,
     closed: bool,
-    /// Orders are woken only on the rooms of this spec, and a call lent an older spec takes no
-    /// granted ticket off the file.
+    /// The number of the spec in force: orders are woken only on its rooms, and a call lent an
+    /// older spec takes no granted ticket off the file.
     under: u64,
     issued: u64,
     /// The ticket counter's random start under a controller's term ([`Tickets::under`]), below
@@ -1179,7 +1194,8 @@ impl File {
         Self::deferred_from_order(&self.tickets, order, room, self.under, now)
     }
 
-    /// Every entry with such an order has a starvation threshold (the spec validator requires one).
+    /// Every entry whose order walks by arrival ([`BandEntries::walks`]) has a starvation
+    /// threshold (the spec validator requires one).
     #[cold]
     #[inline(never)]
     fn fits_ahead(
@@ -2020,20 +2036,20 @@ impl Tickets {
                 };
                 (admission, model)
             });
-            let (under, filed_under, charged_cached, held_blocks, starved) =
+            let (under, filed_under, charged_cached, held_tokens, starved) =
                 paid.take().map_or_else(
                     || {
                         let under = rooms.number();
                         let (gateway, stated) = (asked.gateway, asked.ticket);
                         let word = found::filed_under(gateway, stated, under, asked.minted_under);
-                        (under, word, 0, asked.held_blocks, false)
+                        (under, word, 0, asked.held_tokens, false)
                     },
                     |paid| {
                         (
                             paid.under,
                             paid.filed_under,
                             paid.cached,
-                            paid.held_blocks,
+                            paid.held_tokens,
                             paid.starved(),
                         )
                     },
@@ -2072,7 +2088,7 @@ impl Tickets {
                     counts: Counts::End,
                     starved,
                     seek: Seek::Idle,
-                    held_blocks,
+                    held_tokens,
                     charged_cached,
                     waiter,
                 },
@@ -2304,7 +2320,7 @@ impl Tickets {
             minted_under: PUT_BACK,
             holds: true,
             gateway: GatewayId::LOCAL,
-            held_blocks: back.carried.held_blocks,
+            held_tokens: back.carried.held_tokens,
         };
         let filed = self.admit(&asked, on, rooms, now);
         let (id, max_wait_micros) = match filed {
@@ -2520,8 +2536,9 @@ impl Tickets {
         self.turned_under(id, model, pools).is_some()
     }
 
-    /// After a spec change the end only charges use beyond the request's size and gives nothing
-    /// back: a limit may have started to count tokens since the charge.
+    /// The number of the spec that charged the request. After a spec change the end only charges
+    /// use beyond the request's size and gives nothing back: a limit may have started to count
+    /// tokens since the charge.
     pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
         self.turned_charged(id, model, pools)
             .map(|(under, _)| under)
@@ -2589,13 +2606,13 @@ impl Tickets {
         own
     }
 
-    pub(crate) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
+    pub(crate) fn held_tokens(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u32> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
-            return file.charged_here.held_blocks(id, gateway, model);
+            return file.charged_here.held_tokens(id, gateway, model);
         };
         let theirs = ticket.gateway == gateway && ticket.stands != Stands::Closed;
-        (theirs && *ticket.model == *model).then_some(ticket.held_blocks)
+        (theirs && *ticket.model == *model).then_some(ticket.held_tokens)
     }
 
     /// Returns `false` if lent a spec older than the spec in force so the caller can retry under
@@ -2618,14 +2635,17 @@ impl Tickets {
         true
     }
 
-    /// [`Self::give_up`] for the gateway `by`, under a controller: another gateway's ticket
-    /// stays. `false` if the call was lent an older spec: it removes nothing, and the caller
+    /// [`Self::give_up`] for the gateway `by`, under a controller, counted as `end`: another
+    /// gateway's ticket stays. A wait that ran out counts to this call, or to the ticket's
+    /// deadline where that came first; a ticket whose turn came counts as `end` too, its wait to
+    /// that turn. `false` if the call was lent an older spec: it removes nothing, and the caller
     /// asks once more under the spec in force.
     #[cfg(feature = "controller")]
     pub(crate) fn give_up_of(
         &self,
         by: GatewayId,
         id: u64,
+        end: TicketEnd,
         rooms: &impl Rooms,
         now: Instant,
     ) -> bool {
@@ -2637,13 +2657,17 @@ impl Tickets {
             let own = |ticket: &Ticket| ticket.gateway == by;
             if file.tickets.get(&id).is_some_and(own) {
                 file.leave(id).and_then(|(ticket, emptied)| {
-                    let deferred =
-                        file.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
+                    let until = if end == TicketEnd::Waited {
+                        ticket.waiter.deadline.min(now)
+                    } else {
+                        now
+                    };
+                    let deferred = file.left(&ticket, emptied, (end, until), rooms, now);
                     file.spare_waiters.keep(ticket.waiter);
                     deferred
                 })
             } else {
-                file.charged_here.release(id, by, rooms, now);
+                file.charged_here.release(id, by, end, rooms, now);
                 None
             }
         };
@@ -2782,7 +2806,8 @@ impl Tickets {
         first.then_some(ended)
     }
 
-    /// Between the store and the push no request of the spec files a ticket and no order is woken.
+    /// Held from a later spec's store to its push: meanwhile no request of that spec files a
+    /// ticket and no order is woken.
     pub(crate) fn pushing(&self) -> Pushing<'_> {
         Pushing(self.file.lock())
     }
@@ -3090,14 +3115,21 @@ impl InProcess {
         until_taken(|| self.tickets.give_up(id, &*self.in_force(), now));
     }
 
-    /// Gives up ticket `id` for `gateway`: its `Released` names it to a controller, or the
-    /// answer that minted it never left. Another gateway's ticket stays, and so does one no
-    /// longer on file. If a spec change lands between this call's read of the spec and the
-    /// file's lock, it asks once more under the spec in force.
+    /// Gives up ticket `id` for `gateway`, by `reason`: `Expired` counts `waited`, any other
+    /// counts `client`. Another gateway's ticket stays, and so does one no longer on file. If a
+    /// spec change lands between this call's read of the spec and the file's lock, it asks once
+    /// more under the spec in force.
     #[cfg(feature = "controller")]
-    pub(crate) fn given_up_by(&self, gateway: GatewayId, id: u64) {
+    pub(crate) fn given_up_by(&self, gateway: GatewayId, id: u64, reason: ReleaseReason) {
         let now = Instant::now();
-        once_more(|| self.tickets.give_up_of(gateway, id, &*self.in_force(), now));
+        let end = match reason {
+            ReleaseReason::Expired => TicketEnd::Waited,
+            _ => TicketEnd::Client,
+        };
+        once_more(|| {
+            self.tickets
+                .give_up_of(gateway, id, end, &*self.in_force(), now)
+        });
     }
 
     #[cfg(feature = "controller")]

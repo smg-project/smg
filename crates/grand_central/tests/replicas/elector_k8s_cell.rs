@@ -712,7 +712,7 @@ async fn a_refused_release(record: &mut replicas::Record) {
     let start = |id: &str| Replica::start(id, place, settings, 0).expect("the replica starts");
     let mut replicas = vec![start("replica-a"), start("replica-b")];
     // The first release starts after the signal. Its retry must wait a renew period from that
-    // start.
+    // start; a pause only delays it, so check this before any `bound!` that retries the case.
     let floor = |earlier: usize, signalled: Instant| {
         let releases = shared.lock().releases[earlier..].to_vec();
         if let Some(second) = releases.get(1) {

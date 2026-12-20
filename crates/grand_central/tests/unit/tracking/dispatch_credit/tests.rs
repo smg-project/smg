@@ -760,6 +760,7 @@ fn the_two_number_read_releases_the_sends_a_report_reflects() {
         requests: 1,
         tokens: 293,
     };
+    // The counts are read first, so they must release the sends without the full read.
     assert_eq!(sent.pass(&facts).counts(&a), later);
     assert_eq!(sent.read(&facts, &a), one(293));
 }

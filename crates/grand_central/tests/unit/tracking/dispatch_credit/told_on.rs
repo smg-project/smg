@@ -163,6 +163,7 @@ fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
     sent(1, &standing, 0, START);
     standing.copy_told(&copies[0], 2);
     copies[0].copy_told(&copies[1], 2);
+    // The same copy asked for again lays nothing.
     standing.copy_told(&copies[0], 2);
     let counts = [&standing, &copies[0], &copies[1]];
     let flying = |at: usize| {

@@ -103,6 +103,10 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("score-least-requests", Some("pick-best")),
             ("score-fewest-sessions", Some("pick-best")),
             ("score-session-affinity", Some("pick-best")),
+            (
+                "score-session-affinity-pinned",
+                Some("score-session-affinity"),
+            ),
             ("score-prefix-affinity", Some("pick-best")),
             ("score-kv-pressure", Some("pick-best")),
             ("score-warmup-slice", Some("pick-best")),
@@ -124,6 +128,8 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("tenants-1", Some("plain")),
             ("tenants-1000", Some("plain")),
             ("tenants-50000", Some("plain")),
+            ("listed-tenants-1024", Some("plain")),
+            ("named-tenants-1024", Some("listed-tenants-1024")),
             ("tenants-new", Some("tenants-1")),
             ("canary-half", Some("decide-at")),
             ("shadow-twin", Some("plain")),
@@ -235,6 +241,34 @@ fn sessions_ruled_cell_covers_ruled_sticky_pin_hits() {
             "20000",
             "--entry",
             "place_keyed_ruled",
+            "--upkeep-thread",
+            "0",
+        ]
+    );
+}
+
+#[test]
+fn score_session_affinity_pinned_cell_covers_keyed_armed_scoring() {
+    let table = Table::current().expect("the current table");
+    let cell = table
+        .cell("score-session-affinity-pinned")
+        .expect("the score-session-affinity-pinned cell");
+    assert_eq!(cell.set, CellSet::PullRequest);
+    assert_eq!(cell.control.as_deref(), Some("score-session-affinity"));
+    assert_eq!(cell.program, "in_process");
+    assert_eq!(
+        cell.line(64, 20_000),
+        [
+            "--cell",
+            "session_affinity_pinned",
+            "--workers",
+            "64",
+            "--callers",
+            "1",
+            "--decisions",
+            "20000",
+            "--entry",
+            "place_keyed",
             "--upkeep-thread",
             "0",
         ]

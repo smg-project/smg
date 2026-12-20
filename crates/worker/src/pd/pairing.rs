@@ -44,6 +44,7 @@ pub fn layout_labels() -> impl Iterator<Item = &'static str> {
     LAYOUT_FACTS.iter().map(|(_, label, _)| *label)
 }
 
+/// The component two descriptors disagree on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingMismatch {
     Runtime,
@@ -56,6 +57,7 @@ pub enum PairingMismatch {
 }
 
 impl PairingMismatch {
+    /// The component, for logs and the placement failure.
     pub fn describe(self) -> String {
         match self {
             Self::Runtime => "runtime".to_string(),
@@ -69,6 +71,7 @@ impl PairingMismatch {
     }
 }
 
+/// How a KV transport moves blocks between the workers of a pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvTransferProfile {
     P2p,
@@ -118,6 +121,7 @@ enum Unreported {
     NotAFact,
 }
 
+/// What one PD worker offers a rendezvous partner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdPairing {
     runtime: RuntimeType,
@@ -130,6 +134,7 @@ pub struct PdPairing {
 }
 
 impl PdPairing {
+    /// Derive the descriptor from a worker's spec and discovered labels.
     pub fn derive(spec: &WorkerSpec) -> Self {
         let labels = &spec.labels;
         let explicit = spec
@@ -152,30 +157,37 @@ impl PdPairing {
         }
     }
 
+    /// The operator-set protocol, when there is one.
     pub fn explicit(&self) -> Option<&str> {
         self.explicit.as_deref()
     }
 
+    /// The prepared-input contract the worker states, when it states one.
     pub fn prepared(&self) -> Option<&str> {
         self.prepared.as_deref()
     }
 
+    /// The KV transport, when known.
     pub fn transport(&self) -> Option<&str> {
         self.transport.as_deref()
     }
 
+    /// How the transport moves blocks between the workers, when the transport is known.
     pub fn profile(&self) -> Option<KvTransferProfile> {
         self.profile
     }
 
+    /// The engine version, when reported.
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
     }
 
+    /// The runtime the worker registered with.
     pub fn runtime(&self) -> RuntimeType {
         self.runtime
     }
 
+    /// The KV layout facts the worker reported, each under its label, in the facts' own order.
     pub fn kv_layout(&self) -> impl Iterator<Item = (&'static str, &str)> + '_ {
         LAYOUT_FACTS.iter().filter_map(|(short, label, _)| {
             self.kv_layout

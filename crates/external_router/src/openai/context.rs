@@ -56,6 +56,7 @@ impl ComponentRefs {
         }
     }
 
+    /// The MCP orchestrator, present only on the Responses path.
     pub fn mcp_orchestrator(&self) -> Option<&Arc<McpOrchestrator>> {
         self.responses().map(|r| &r.mcp_orchestrator)
     }

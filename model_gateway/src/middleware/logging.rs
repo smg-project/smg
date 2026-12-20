@@ -67,10 +67,13 @@ pub struct ProbeResponse;
 #[derive(Clone, Copy, Debug)]
 pub struct ReportedRefusal;
 
+/// The optional fields of the access-log record, as `access_log_fields` selected them: none by
+/// default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccessLogFields(u16);
 
 impl AccessLogFields {
+    /// No optional field.
     pub const NONE: Self = Self(0);
 
     #[must_use]
@@ -80,11 +83,13 @@ impl AccessLogFields {
             .fold(Self::NONE, |set, field| Self(set.0 | Self::bit(*field)))
     }
 
+    /// Every optional field.
     #[must_use]
     pub fn all() -> Self {
         Self::from_fields(&AccessLogField::ALL)
     }
 
+    /// Whether `field` is selected.
     #[must_use]
     pub fn contains(self, field: AccessLogField) -> bool {
         self.0 & Self::bit(field) != 0
@@ -103,6 +108,7 @@ pub struct AccessLogRecord {
 }
 
 impl AccessLogRecord {
+    /// Records the caller's tenant on the request's span when the tenant field is selected.
     pub fn tenant(&self, tenant: &str) {
         if self.fields.contains(AccessLogField::Tenant) {
             self.span.record("tenant", tenant);
@@ -303,6 +309,8 @@ fn record_trace_id(span: &Span) {
     }
 }
 
+/// Writes the request's trace context on the response: `traceparent`, plus `tracestate` when it is
+/// not empty.
 pub fn trace_context_on_response(mut response: Response) -> Response {
     let headers = response.headers_mut();
     inject_trace_context_http(headers);
@@ -319,6 +327,8 @@ pub fn trace_context_on_response(mut response: Response) -> Response {
 static TRACESTATE: HeaderName = HeaderName::from_static("tracestate");
 static PARSER: HeaderName = HeaderName::from_static("x-smg-parser");
 
+/// Returns a response mapper that strips `x-smg-parser` and, unless `enabled`, the routed worker's
+/// ID header.
 pub fn debug_headers(enabled: bool) -> fn(Response) -> Response {
     if enabled {
         |mut response| {
@@ -335,6 +345,8 @@ pub fn debug_headers(enabled: bool) -> fn(Response) -> Response {
     }
 }
 
+/// Records the request's ID and client-certificate identity on its span, counts it and logs its
+/// start.
 #[derive(Clone, Debug)]
 pub struct RequestLogger;
 
@@ -393,6 +405,7 @@ fn policy_refusal_code<B>(response: &Response<B>) -> Option<&str> {
         .then_some(code)
 }
 
+/// Records the response's status and latency on the request's span and logs the answer.
 #[derive(Clone, Debug, Default)]
 pub struct ResponseLogger;
 
@@ -470,10 +483,14 @@ impl OnFailure<ServerErrorsFailureClass> for StreamFailureLogger {
     }
 }
 
+/// Creates the request-span layer for HTTP logging, which records the optional access-log
+/// `fields`.
 pub fn create_logging_layer(fields: AccessLogFields) -> RequestTraceLayer {
     RequestTraceLayer { fields }
 }
 
+/// Runs every request under its `http_request` span from [`RequestSpan`], logging its start with
+/// [`RequestLogger`] and its answer with [`ResponseLogger`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RequestTraceLayer {
     fields: AccessLogFields,
@@ -490,6 +507,7 @@ impl<S> Layer<S> for RequestTraceLayer {
     }
 }
 
+/// Tower service of [`RequestTraceLayer`].
 #[derive(Clone, Debug)]
 pub struct RequestTraceService<S> {
     inner: S,
@@ -550,8 +568,12 @@ where
     }
 }
 
+/// The future of [`RequestTraceService`]: the route's future run under the request's span, with a
+/// [`RecordDuty`].
 pub type RequestTraceFuture<F> = DutyFuture<Instrumented<F>, RecordDuty>;
 
+/// What the request-span layer holds for one request until the route answers; it then logs the
+/// response and hands the span to the response body.
 pub struct RecordDuty {
     span: Span,
     start: Instant,

@@ -784,7 +784,8 @@ impl ReplicaMembershipWriter {
             .writer_call(call, &self.by, asker, || (self.leading)(), write)
     }
 
-    /// A host-local (ZMQ) row waits for its handshake instead of the connect signal.
+    /// A row the write registered or gave its URL's next life is sent the connect signal, checked
+    /// or not; a host-local (ZMQ) one waits for its handshake.
     fn lay_rows(
         &self,
         maker: &Registrant,

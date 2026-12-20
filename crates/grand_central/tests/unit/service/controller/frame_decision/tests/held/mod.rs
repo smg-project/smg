@@ -14,6 +14,7 @@ use crate::{
     store::LeaseRefused,
 };
 
+mod earlier;
 mod left;
 mod pair;
 mod put_out;
@@ -194,6 +195,48 @@ fn a_released_ticket_leaves_the_file_at_its_own_gateways_word() {
     release(GATEWAY, u64::MAX);
     let kept = asked(&bed, (3, GATEWAY), Some(anew), false);
     assert_eq!(ticket_of(&kept), anew, "nothing more was given up");
+}
+
+fn read_row(store: &MemoryStore, row: &str) -> String {
+    let mut page = String::new();
+    store.with_snapshot(|world| world.applied().render_series(&mut page));
+    let reads = |line: &str| Some(line.strip_prefix(row)?.strip_prefix(' ')?.to_owned());
+    let found = page.lines().find_map(reads);
+    found.unwrap_or_else(|| panic!("no row {row}: {page}"))
+}
+
+fn ended_as(store: &MemoryStore, end: &str) -> u64 {
+    let labels = format!(r#"{{admission="batch",band="-100",end="{end}"}}"#);
+    let row = format!("smg_policy_admission_tickets_total{labels}");
+    read_row(store, &row).parse().expect("a count")
+}
+
+/// Only `Expired` counts `waited`; an early expiry counts the time stood here.
+#[test]
+fn a_released_ticket_counts_as_waited_under_expired_and_as_client_under_any_other_reason() {
+    let bed = holding();
+    for id in 1..=2 {
+        asked(&bed, (id, GATEWAY), None, false);
+    }
+    let hand = open(&bed.0, GATEWAY);
+    let released = |reason: Reason| {
+        let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+        let frame = proto::Released {
+            what: Some(What::Ticket(ticket)),
+            reason: reason.into(),
+            side: proto::Side::Unspecified.into(),
+        };
+        lifecycle::released(&bed.0, &hand, &frame).expect("the frame reads");
+        (ended_as(&bed.0, "waited"), ended_as(&bed.0, "client"))
+    };
+    let began = Instant::now();
+    assert_eq!(released(Reason::Expired), (1, 0), "its wait ran out");
+    let waited = r#"smg_policy_admission_wait_seconds_sum{admission="batch"}"#;
+    let stood: f64 = read_row(&bed.0, waited).parse().expect("a sum");
+    let passed = began.elapsed().as_secs_f64();
+    assert!(stood <= passed, "{stood} s counted, {passed} s old");
+    assert_eq!(released(Reason::ClientGone), (1, 1), "its client left");
+    assert_eq!(released(Reason::Abandoned), (1, 2), "its wait was dropped");
 }
 
 /// Two files under the same term draw separate counts, so an unknown ticket joins at the back.

@@ -33,6 +33,8 @@ impl SignalCell {
         sampled_at_micros: 0,
     };
 
+    /// A cell of `value`, sampled at `sampled_at_micros`; `value` must be finite, since only
+    /// [`Self::NONE`] stands for no value.
     #[inline]
     #[must_use]
     pub const fn of(value: f64, sampled_at_micros: u64) -> Self {
@@ -47,6 +49,8 @@ impl SignalCell {
     }
 }
 
+/// The signal cells of one decision's rows: for each row in order, one cell per signal the spec
+/// declares.
 #[derive(Clone, Debug, Default)]
 pub struct SignalCells {
     cells: Vec<SignalCell>,
@@ -63,6 +67,8 @@ fn counted(signals: usize) -> u32 {
 }
 
 impl SignalCells {
+    /// Cells a host builds itself: `cells` holds `signals` cells per row, rows in order, and each
+    /// row's cells in the order of the spec's names.
     pub fn new(cells: Vec<SignalCell>, signals: usize) -> Self {
         Self {
             cells,
@@ -127,12 +133,17 @@ impl SignalCells {
     }
 }
 
+/// The named values one load report states: one cell per signal the spec declares, in the order of
+/// the spec's names, with [`SignalCell::NONE`] for a name the report does not state.
 #[derive(Clone, Copy, Debug)]
 pub struct ReportSignals<'a>(&'a [SignalCell]);
 
 impl<'a> ReportSignals<'a> {
+    /// No named value.
     pub const NONE: Self = Self(&[]);
 
+    /// The values in `cells`, as one row of [`SignalCells`] stands, in the order of
+    /// [`AppliedSpec::signal_columns`](crate::document::AppliedSpec::signal_columns).
     #[must_use]
     pub const fn new(cells: &'a [SignalCell]) -> Self {
         Self(cells)
@@ -151,6 +162,8 @@ impl PartialEq for ReportSignals<'_> {
 
 impl Eq for ReportSignals<'_> {}
 
+/// One declared signal, resolved: its column's number, unit, maximum age and how a report of
+/// several ranks makes one row's value.
 #[derive(Clone, Debug)]
 pub struct SignalColumn {
     name: Box<str>,
@@ -176,18 +189,23 @@ impl SignalColumn {
         self
     }
 
+    /// The signal's name, as the spec declares it.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// The unit the spec declares for the signal's values.
     pub fn unit(&self) -> &str {
         &self.unit
     }
 
+    /// How one row's value is made where its report holds several ranks, as declared.
     pub fn across_ranks(&self) -> AcrossRanks {
         self.across_ranks
     }
 
+    /// The signal's maximum age in microseconds, as the spec declares it (`max_age_ms`); `None`
+    /// where it declares none, so a value never ages out.
     #[must_use]
     pub fn max_age_micros(&self) -> Option<u64> {
         (self.max_age_micros != u64::MAX).then_some(self.max_age_micros)

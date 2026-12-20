@@ -1860,6 +1860,151 @@ async fn encoder_cache_producer_completion_carries_the_identity_and_the_cpu_hand
 }
 
 #[tokio::test]
+async fn encoder_cache_producer_checks_handles_on_parked_complete_for_abort_and_shutdown() {
+    let mut h = harness(ec_cpu_model_info("ec_producer"), None).await;
+    let payload: Vec<u8> = (0..8).flat_map(|v| (v as f32).to_le_bytes()).collect();
+    let encoder_request = |id: &str| {
+        let mut request = generate_request(id, true, Vec::new());
+        request.input = Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![0; 9],
+            },
+        ));
+        request.mm_inputs = Some(vllm::MultimodalInputs {
+            pixel_values: Some(vllm::TensorData {
+                shape: vec![2, 4],
+                dtype: "float32".to_string(),
+                payload: Some(vllm::tensor_data::Payload::Inline(payload.clone().into())),
+            }),
+            mm_placeholders: vec![
+                vllm::PlaceholderRange {
+                    offset: 1,
+                    length: 3,
+                },
+                vllm::PlaceholderRange {
+                    offset: 6,
+                    length: 3,
+                },
+            ],
+            mm_hashes: vec!["h0".to_string(), "h1".to_string()],
+            batched_keys: vec!["pixel_values".to_string()],
+            modality: common::Modality::Image as i32,
+            ..Default::default()
+        });
+        request.ec_transfer_params_json = Some("{}".to_string());
+        request
+    };
+    let handles = |short: bool| {
+        let mut handles = serde_json::json!({
+            "h0": {"peer_host": "10.0.0.2", "peer_port": 5700, "size_bytes": 64},
+            "h1": {"peer_host": "10.0.0.2", "peer_port": 5700, "size_bytes": 64},
+        });
+        if short {
+            handles["h1"] = serde_json::json!({"size_bytes": 64});
+        }
+        handles
+    };
+
+    for (id, shutdown, params, expect_err) in [
+        ("ec-abort-short", false, Some(handles(true)), true),
+        ("ec-shutdown-short", true, Some(handles(true)), true),
+        ("ec-abort-missing", false, None, true),
+        ("ec-shutdown-missing", true, None, true),
+        ("ec-abort-full", false, Some(handles(false)), false),
+        ("ec-shutdown-full", true, Some(handles(false)), false),
+    ] {
+        let mut stream = generate::generate(&h.server.state, encoder_request(id), None)
+            .await
+            .expect("encoder request admitted");
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, id);
+        let mut outputs = batch(id, vec![7], Some(EngineCoreFinishReason::Length), None);
+        if let EngineCoreOutputs::RequestBatch(batch) = &mut outputs {
+            batch.outputs[0].ec_transfer_params = params.map(Box::new);
+        }
+        h.engine_out.send_outputs(&outputs).await.unwrap();
+        assert_eq!(
+            chunk_tokens(stream.next().bounded().await.unwrap().unwrap()),
+            vec![7]
+        );
+        if shutdown {
+            h.server.state.shared.registry.cancel_all().unwrap();
+        } else {
+            assert_eq!(
+                h.server
+                    .state
+                    .shared
+                    .registry
+                    .abort(&[id.to_string()])
+                    .unwrap(),
+                1
+            );
+        }
+        let terminal = stream
+            .next()
+            .bounded()
+            .await
+            .expect("terminal response or status");
+        if expect_err {
+            let status = terminal.expect_err("incomplete handle must fail");
+            assert_eq!(status.code(), Code::Internal, "{id}");
+            assert!(
+                status
+                    .message()
+                    .contains("incomplete ECCPU transfer handle"),
+                "{id}: {}",
+                status.message()
+            );
+        } else {
+            let finished = complete(terminal.expect("valid handles succeed"));
+            assert_eq!(finished.finish_reason, "length", "{id}");
+            assert!(finished.media_identity.is_some(), "{id}");
+            let returned: serde_json::Value =
+                serde_json::from_str(finished.ec_transfer_params_json.as_deref().unwrap()).unwrap();
+            assert_eq!(returned["h1"]["peer_port"], 5700, "{id}");
+        }
+        assert!(stream.next().bounded().await.is_none(), "{id}");
+    }
+
+    let mut stream = generate::generate(&h.server.state, encoder_request("ec-abort-open"), None)
+        .await
+        .expect("open encoder request admitted");
+    assert_eq!(recv_add(&mut h.engine_in).await.request_id, "ec-abort-open");
+    h.engine_out
+        .send_outputs(&batch("ec-abort-open", vec![7], None, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        chunk_tokens(stream.next().bounded().await.unwrap().unwrap()),
+        vec![7]
+    );
+    assert_eq!(
+        h.server
+            .state
+            .shared
+            .registry
+            .abort(&["ec-abort-open".to_string()])
+            .unwrap(),
+        1
+    );
+    let aborted = complete(
+        stream
+            .next()
+            .bounded()
+            .await
+            .unwrap()
+            .expect("open abort yields abort completion"),
+    );
+    assert_eq!(aborted.finish_reason, "abort");
+    assert!(stream.next().bounded().await.is_none());
+    assert_eq!(
+        recv_abort(&mut h.engine_in).await,
+        vec!["ec-abort-open".to_string()]
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
 async fn string_stops_wait_for_min_tokens() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
     let mut h = harness(model_info(), Some(tokenizer)).await;
@@ -3747,7 +3892,9 @@ fn unhex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Written by vLLM 0.30.1rc1's own `MsgpackEncoder` for `emb-1`, so not to be regenerated here.
 const VLLM_EMBED_OUTPUT_INLINE: &str = "980091dc0012a5656d622d3190c0c093a7666c6f617433329103c70c030000803e0000c0bf0000404000c0c0c0c0c0c0c000c0c0c0c0c0cb415e4c4313f62b42c091a5656d622d31c0c0";
+/// `emb-2`'s 96 floats pass vLLM's 256-byte inline threshold, so they ride as aux frame 1.
 const VLLM_EMBED_OUTPUT_AUX_FRAME0: &str = "980091dc0012a5656d622d3290c0c093a7666c6f6174333291600100c0c0c0c0c0c0c000c0c0c0c0c0cb415e4c4313f6c03dc091a5656d622d32c0c0";
 
 #[tokio::test]
@@ -5332,6 +5479,9 @@ async fn a_shutdown_keeps_the_completion_of_a_choice_the_engine_had_finished() {
     assert!(!h.server.running());
 }
 
+/// Driven poll by poll with no transport, so the shutdown lands between the `Complete` and the
+/// poll that ends the stream; without the choice dropping its engine stream as the `Complete`
+/// goes out, this ends with a status.
 #[tokio::test]
 async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     let mut h = harness(model_info(), None).await;

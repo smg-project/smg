@@ -58,7 +58,7 @@ fn a_noted_veto_is_written_only_while_its_note_stands() {
     assert!(store.vetoed(g, w, first), "the later end is shown");
 
     // The row leaves and comes back under the same id, and its vetoes left with it. A write that
-    // says its note stands writes nothing.
+    // says its note stands writes nothing: the row registered again takes no end of the row before.
     let revision = store.row(w).expect("the row").revision;
     store.remove(w, revision).expect("removed");
     assert_eq!(ready(&store, "http://a:8000"), w, "the same id");

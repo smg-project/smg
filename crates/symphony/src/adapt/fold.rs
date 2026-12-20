@@ -9,8 +9,8 @@ thread_local! {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Folded {
-    /// Also the argument fragments of a call that never started, which cannot occur under the
-    /// `Event` contract and join the content so that no byte is lost.
+    /// Content and malformed text, and the argument fragments of a call that never started, which
+    /// cannot occur under the `Event` contract and join the content so that no byte is lost.
     pub content: String,
     pub reasoning: String,
     /// Whether the reasoning was over when the sequence ended: `ReasoningEnd` came, or content, a

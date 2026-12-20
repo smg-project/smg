@@ -64,6 +64,7 @@ pub(crate) struct GatewayPlan {
 }
 
 impl GatewayPlan {
+    /// The Gateway's status, listing `addresses` only when some listener is programmed.
     pub fn status(&self, addresses: &[GatewayStatusAddress]) -> GatewayStatus {
         let listeners = self
             .listeners
@@ -857,8 +858,8 @@ pub(crate) fn plan_gateway(
     }
 }
 
-/// `plans` are oldest first: a programmed listener claims its port; a later one conflicts if its
-/// protocol or TLS client validation differs or its hostname overlaps.
+/// `plans` are oldest first: a programmed listener claims its port; a later Gateway's listener on
+/// that port conflicts if its protocol or TLS client validation differs or its hostname overlaps.
 pub(crate) fn cross_gateway_conflicts(
     plans: &[&GatewayPlan],
 ) -> BTreeMap<ObjectKey, Vec<Conflict>> {

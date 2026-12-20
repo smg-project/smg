@@ -164,6 +164,8 @@ pub(super) fn calls(
     if separator.is_empty() {
         return Some(block);
     }
+    // A required call's tag is written at once, so the separator the model writes first must be
+    // admitted before it.
     Some(Grammar::Sequence(vec![
         Grammar::Optional(Box::new(Grammar::ConstString(separator.to_string()))),
         block,

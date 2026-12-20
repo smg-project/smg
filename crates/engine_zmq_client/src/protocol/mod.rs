@@ -17,10 +17,12 @@ pub mod tokenspeed;
 pub mod trtllm;
 pub mod vllm;
 
+/// Engine-neutral per-rank load signal.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EngineLoad {
     pub num_running: u64,
     pub num_waiting: u64,
+    /// A ratio: `1.0` is a full cache, not 100.
     pub kv_cache_usage: f64,
     pub active_kv_usage: Option<f64>,
     pub num_resident_tokens: Option<u64>,
@@ -29,33 +31,49 @@ pub struct EngineLoad {
     pub estimated_prefill_token_rate: Option<f64>,
 }
 
+/// A wave notice from a vLLM data-parallel group whose ranks step in lockstep: the group drained
+/// the numbered round of work (a *wave*) and parked, or a rank needs the group started on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveEvent {
     Complete(u64),
     Start(u64),
 }
 
+/// An engine's answer to a utility RPC (vLLM `call_utility`), matched to the waiting caller by
+/// `call_id`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UtilityReply {
     pub call_id: i64,
     pub outcome: std::result::Result<OpaqueValue, String>,
 }
 
+/// A single per-request output decoded from one engine tick.
 pub trait EngineOutput {
+    /// The request id this output belongs to (the registry routing key).
     fn request_id(&self) -> &str;
+    /// Whether this output is terminal for the request.
     fn finished(&self) -> bool;
     /// Whether this terminal output completed normally, as opposed to a client abort or
     /// validation/request error that freed blocks immediately without a KV handoff.
     fn completed_normally(&self) -> bool {
         self.finished()
     }
+    /// Whether this output carries generated tokens, which proves the engine finished receiving a
+    /// remote prompt; `false` from a protocol that does not tell.
     fn generated_tokens(&self) -> bool {
         false
     }
+    /// Whether a terminal output leaves KV blocks pinned in the engine past this output (for
+    /// example, vLLM disaggregated prefill handing off `kv_transfer_params` to a remote decode
+    /// worker).
     fn retains_kv_on_finish(&self) -> bool {
         false
     }
+    /// Replace the id with the request's own copy, shared by every output of the request: an output
+    /// waiting in its stream then keeps no view of the step frame it was decoded from.
     fn own_request_id(&mut self, id: FrameStr);
+    /// The id as this output holds it, shared by a reference count: the step's finished set keeps
+    /// it without a copy.
     fn request_id_shared(&self) -> FrameStr;
 }
 
@@ -71,6 +89,8 @@ pub(crate) fn finished_request_ids<O: EngineOutput>(outputs: &[O]) -> Vec<FrameS
     ids
 }
 
+/// One decoded engine tick: the per-request outputs plus the piggybacked load signal and any
+/// out-of-band finished ids.
 pub struct EngineBatch<O> {
     pub engine_index: u32,
     pub outputs: Vec<O>,
@@ -100,27 +120,42 @@ impl<O> Default for EngineBatch<O> {
     }
 }
 
+/// A per-engine wire protocol spoken over the shared ZMQ transport.
 pub trait EngineProtocol: Send + Sync + 'static {
+    /// The typed add-request the connector submits.
     type Request: Send + 'static;
+    /// The typed per-request output streamed back.
     type Output: EngineOutput + Send + 'static;
+    /// What this protocol reads off an engine's handshake to frame its requests and decode its
+    /// outputs (`()` for a protocol that needs none).
     type Layout: Clone + Default + PartialEq + std::fmt::Debug + Send + Sync + 'static;
 
+    /// The single-byte request-type frame prepended to an add-request.
     fn add_frame() -> Bytes;
+    /// The single-byte request-type frame prepended to an abort.
     fn abort_frame() -> Bytes;
 
+    /// The request's id (the registry routing key).
     fn request_id(request: &Self::Request) -> &str;
     /// Protocols with an immutable id reject reuse until the abort is reconciled.
     fn retry_id_mut(_request: &mut Self::Request) -> Option<&mut String> {
         None
     }
+    /// The prompt tokens of an add-request: what the engine has to prefill before the request's
+    /// first output.
     fn prompt_tokens(request: &Self::Request) -> u64;
     /// The connector counts silence only over requests the engine reports every step; a request
     /// reported at intervals is quiet while healthy.
     fn reported_every_step(request: &Self::Request) -> bool;
+    /// The data-parallel rank SMG pinned the request to; `None` lets the client pick the least
+    /// loaded rank.
     fn data_parallel_rank(request: &Self::Request) -> Option<u32>;
+    /// Whether `request` can leave KV blocks pinned in the engine past its terminal output, as a
+    /// disaggregated prefill that hands its KV to a remote decode worker does.
     fn retains_kv_on_finish(_request: &Self::Request) -> bool {
         false
     }
+    /// Whether cancelling a request can leave an asynchronous KV receive in flight.
     fn retains_kv_on_abort(_request: &Self::Request) -> bool {
         false
     }
@@ -129,15 +164,23 @@ pub trait EngineProtocol: Send + Sync + 'static {
     fn stats_count_finishing() -> bool {
         false
     }
+    /// How stale an engine's cached load snapshot can be: an idle snapshot does not settle a local
+    /// abort made within this window.
     fn load_stats_cache_window() -> Duration {
         Duration::ZERO
     }
+    /// Reject fields this client cannot represent on the wire.
     fn validate(request: &Self::Request) -> Result<()>;
+    /// Encode the add payload plus any aux tensor frames (empty on the text path) for an engine of
+    /// `layout`.
     fn encode_add(request: &Self::Request, layout: &Self::Layout) -> Result<(Vec<u8>, Vec<Bytes>)>;
+    /// Encode the abort payload for one request id.
     fn encode_abort(request_id: &str) -> Result<Vec<u8>>;
     /// No rank is excluded: a rank that skips the update keeps an older wave number, and an engine
     /// ignores any wave below its own; `Ok(None)` when the protocol has no waves.
     fn encode_start_wave(wave: u64) -> Result<Option<(Bytes, Vec<u8>)>>;
+    /// Encode a utility (control) call, `method(*args)` on one rank answered by a [`UtilityReply`]
+    /// under `call_id`, as `(request-type frame, payload)`.
     fn encode_utility(
         _call_id: i64,
         _method: &str,
@@ -145,11 +188,17 @@ pub trait EngineProtocol: Send + Sync + 'static {
     ) -> Result<Option<(Bytes, Vec<u8>)>> {
         Ok(None)
     }
+    /// Checks the field orders an engine declared at its handshake against those this protocol's
+    /// encoders fill, once before its first request; an error names the field that moved.
     fn check_layouts(_ready: &EngineCoreReadyResponse) -> Result<()> {
         Ok(())
     }
+    /// An engine's [`EngineProtocol::Layout`], read off its ready response; an optional output
+    /// column the engine does not declare stays unset.
     fn read_layout(_ready: &EngineCoreReadyResponse) -> Self::Layout {
         Self::Layout::default()
     }
+    /// Decode one output message (frame 0 plus ordered aux frames) into a batch, reading the
+    /// optional output columns where `layout` puts them.
     fn decode_batch(frames: &[Bytes], layout: &Self::Layout) -> Result<EngineBatch<Self::Output>>;
 }

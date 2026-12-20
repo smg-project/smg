@@ -43,6 +43,7 @@ fn bridge_ended_successfully(
     cancelled || !client_alive || (!upstream_timed_out && upstream_alive)
 }
 
+/// Error returned by [`WebRtcBridge::setup`].
 #[derive(Debug)]
 pub enum BridgeSetupError {
     /// Upstream returned a non-success HTTP status (e.g. 401, 400); carries the answer as read by
@@ -101,6 +102,8 @@ impl From<str0m::error::SdpError> for BridgeSetupError {
     }
 }
 
+/// Opaque handle returned by [`WebRtcBridge::setup`] that the caller can `tokio::spawn` to run the
+/// relay loop.
 pub struct WebRtcBridge {
     client_rtc: Rtc,
     client_socket: UdpSocket,
@@ -129,8 +132,8 @@ pub struct WebRtcBridge {
 }
 
 impl WebRtcBridge {
-    /// The caller should then register the call, spawn `bridge.run()`, and return the SDP answer to
-    /// the client.
+    /// Once this returns, the caller should register the call, spawn `bridge.run()`, and return the
+    /// SDP answer to the client.
     #[expect(
         clippy::too_many_arguments,
         reason = "setup requires all connection parameters"
@@ -161,6 +164,7 @@ impl WebRtcBridge {
         .await
     }
 
+    /// [`Self::setup`] that calls `on_send` just before it sends the offer upstream.
     #[expect(
         clippy::too_many_arguments,
         reason = "setup requires all connection parameters"
@@ -319,12 +323,14 @@ impl WebRtcBridge {
         ))
     }
 
+    /// Replace the bridge's cancel token with the registry's token so that hangup cancellation is
+    /// observed by the relay loop.
     pub fn set_cancel_token(&mut self, token: CancellationToken) {
         self.cancel_token = token;
     }
 
-    /// Returns `true` if the session ended normally, `false` if the upstream worker died while the
-    /// client was still connected.
+    /// Returns `true` if the session ended normally, `false` if the upstream died or went silent
+    /// while the client was still connected.
     pub async fn run(mut self, registry: Arc<RealtimeRegistry>) -> bool {
         registry.set_call_state(&self.call_id, ConnectionState::Connected);
 

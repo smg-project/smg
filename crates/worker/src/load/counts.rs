@@ -1,5 +1,5 @@
-//! Every count moves in a group's tick alone: no request, no decision and no pushed record adds to
-//! one.
+//! Every count moves in a group's tick alone: no request, no routing decision and no pushed record
+//! adds to one.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -16,6 +16,7 @@ pub(crate) enum FetchFailure {
     Client,
 }
 
+/// Fetches that brought no report, by reason.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FailureTotals {

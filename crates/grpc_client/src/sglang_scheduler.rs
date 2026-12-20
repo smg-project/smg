@@ -25,6 +25,7 @@ pub mod proto {
     tonic::include_proto!("sglang.grpc.scheduler");
 }
 
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, SglangSchedulerClient>;
 
@@ -32,6 +33,7 @@ pub type AbortOnDropStream =
 /// `GenerateResponse.prepared_input` and can exceed tonic's 4 MiB default limit.
 const GENERATE_MAX_DECODING_MESSAGE_SIZE: usize = 36 * 1024 * 1024;
 
+/// gRPC client for SGLang scheduler.
 #[derive(Clone)]
 pub struct SglangSchedulerClient {
     client: proto::sglang_scheduler_client::SglangSchedulerClient<Channel>,
@@ -39,6 +41,7 @@ pub struct SglangSchedulerClient {
     channel: Channel,
 }
 
+/// Optional request data used when building SGLang generation requests.
 #[derive(Default)]
 pub struct SglangGenerateRequestOptions {
     pub multimodal_inputs: Option<proto::MultimodalInputs>,
@@ -76,6 +79,8 @@ impl SglangSchedulerClient {
 
     crate::impl_embed!(proto);
 
+    /// Sends an SGLang `Encode` request over this client's channel, failing with `DeadlineExceeded`
+    /// once `timeout` passes.
     pub async fn encode_native(
         &self,
         request: crate::sglang_encoder_proto::EncodeRequest,
@@ -116,6 +121,7 @@ impl SglangSchedulerClient {
         Ok(())
     }
 
+    /// Get load metrics from the scheduler.
     pub async fn get_loads(
         &self,
         include: Vec<String>,
@@ -136,6 +142,7 @@ impl SglangSchedulerClient {
     crate::impl_subscribe_kv_events!();
     crate::impl_admin_ops!();
 
+    /// Build a single SGLang EmbedRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -156,6 +163,7 @@ impl SglangSchedulerClient {
         }
     }
 
+    /// Build a prefill-only next-token scoring request with explicit defaults.
     pub fn build_score_request(
         request_id: String,
         token_ids: Vec<u32>,
@@ -185,6 +193,7 @@ impl SglangSchedulerClient {
         }
     }
 
+    /// Build a single SGLang GenerateRequest from OpenAI ChatCompletionRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -206,6 +215,8 @@ impl SglangSchedulerClient {
         )
     }
 
+    /// [`Self::build_generate_request_from_chat`] without a receiver, for callers that hold no
+    /// client.
     pub fn build_generate_request_from_chat_parts(
         request_id: String,
         body: &ChatCompletionRequest,
@@ -242,6 +253,7 @@ impl SglangSchedulerClient {
         Ok(grpc_request)
     }
 
+    /// Build a basic GenerateRequest from the SGLang spec GenerateRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -256,6 +268,7 @@ impl SglangSchedulerClient {
         Self::build_plain_generate_request_parts(request_id, body, original_text, token_ids)
     }
 
+    /// [`Self::build_plain_generate_request`] without a receiver.
     pub fn build_plain_generate_request_parts(
         request_id: String,
         body: &GenerateRequest,
@@ -395,6 +408,7 @@ impl SglangSchedulerClient {
         }
     }
 
+    /// Build a GenerateRequest from CreateMessageRequest (Anthropic Messages API)
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -416,6 +430,7 @@ impl SglangSchedulerClient {
         )
     }
 
+    /// [`Self::build_generate_request_from_messages`] without a receiver.
     pub fn build_generate_request_from_messages_parts(
         request_id: String,
         body: &CreateMessageRequest,
@@ -494,6 +509,7 @@ impl SglangSchedulerClient {
         )
     }
 
+    /// [`Self::build_generate_request_from_completion`] without a receiver.
     pub fn build_generate_request_from_completion_parts(
         request_id: String,
         body: &CompletionRequest,
@@ -692,8 +708,8 @@ impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadRespon
 }
 
 impl SglangSchedulerClient {
-    /// The request becomes its frames before the future exists, so the boxed future holds the frame
-    /// list, not the request; the trace context is injected at the first poll.
+    /// The request becomes its frames before the future exists, so the future holds the frame list,
+    /// not the request; the trace context is injected at the first poll.
     pub fn generate_framed(
         &self,
         req: proto::GenerateRequest,
@@ -728,7 +744,7 @@ mod tests {
     use crate::channel::testing::refused_endpoint;
 
     /// The future of each generate call holds a request, inside jemalloc's 640-byte size class; a
-    /// field that needs more room goes in a box.
+    /// field that needs more room is boxed in `build.rs`.
     #[test]
     fn the_request_stays_in_the_640_byte_allocator_class() {
         let bytes = size_of::<proto::GenerateRequest>();

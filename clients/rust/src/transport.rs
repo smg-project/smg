@@ -120,8 +120,6 @@ impl Transport {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if RETRYABLE_STATUSES.contains(&status) && attempt < max_attempts - 1 {
-                        // Retry-After is parsed as seconds; HTTP-date values fall through to
-                        // backoff_delay.
                         let delay = resp
                             .headers()
                             .get("retry-after")

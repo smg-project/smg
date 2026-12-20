@@ -140,7 +140,7 @@ impl<'a> Made<'_, 'a> {
             let hashes = self.hashes_of_call(spec, placed);
             hashes.write_to(&mut facts);
             if spec.engine().matches_by_estimate() {
-                facts.held_blocks = self.held_blocks(spec, hashes);
+                facts.held_tokens = self.held_tokens(spec, hashes);
             }
         }
         let later = request.asks_decode_again()
@@ -252,8 +252,6 @@ impl RequestMaker for Made<'_, '_> {
         }
     }
 
-    // The lease and the flag are the decision document's: the engine may hold another document in
-    // force by now.
     fn prompt_chars(&self) -> u32 {
         let prompt = self.request.prompt;
         prompt_chars_of(prompt.tokens, prompt.text, self.sized)
@@ -326,6 +324,7 @@ impl<G> fmt::Debug for Asked<'_, G> {
 
 #[cfg(not(feature = "follower"))]
 impl<G: Generation> Asked<'_, G> {
+    /// Whether the controller's answer is its own refusal of the request.
     #[must_use]
     pub fn refused(&self) -> bool {
         match self.never {}
@@ -803,6 +802,8 @@ impl InProcess {
         self.close_tickets();
     }
 
+    /// Places `request` by the controller's answer its host holds for it, and by this engine where
+    /// it holds none: one placing call for a host that may run under a controller.
     #[inline]
     pub fn place_by<'a, G: Generation>(
         &'static self,
