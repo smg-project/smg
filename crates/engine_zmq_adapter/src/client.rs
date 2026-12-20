@@ -2092,10 +2092,7 @@ impl ZmqEngineClient {
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return Some(engine_index);
         };
-        (0..self.meta.tokenspeed.ranks.len()).find_map(|rank| {
-            let rank = u32::try_from(rank).ok()?;
-            (self.meta.tokenspeed.ranks.index_of(rank) == Some(engine_index)).then_some(rank)
-        })
+        self.meta.tokenspeed.ranks.rank_of_index(engine_index)
     }
 
     /// For a caller that holds the index of a connected engine; `None` until it has reported.

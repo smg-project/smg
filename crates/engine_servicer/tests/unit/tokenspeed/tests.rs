@@ -4283,3 +4283,51 @@ async fn tokenspeed_load_mask_uses_logical_dp_ranks_not_zmq_engine_indices() {
     assert_eq!(seen, [0, 1]);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn tokenspeed_mixed_opaque_peer_dispatches_pinned_and_room_requests_to_both_ranks() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 2;
+    cfg.model.data_parallel_size = 2;
+    let server = TokenSpeedServicerServer::start(cfg).expect("servicer starts");
+    let ready = |rank: u32| EngineCoreReadyResponse {
+        data_parallel_size: 2,
+        data_parallel_rank: rank,
+        ..default_ready_response()
+    };
+    let (indexed, opaque) = tokio::join!(
+        connect_to_frontend(&handshake, EngineId::from_engine_index(1), ready(1)),
+        connect_to_frontend(&handshake, EngineId::from(b"opaque-r0"), ready(0)),
+    );
+    let (mut rank1_in, _rank1_out) = indexed.expect("indexed rank 1").split();
+    let (mut rank0_in, _rank0_out) = opaque.expect("opaque rank 0").split();
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
+
+    let mut pin0 = generate_request("pin-0", false, Vec::new());
+    pin0.data_parallel_rank = Some(0);
+    let _s0 = client.generate(pin0).await.expect("pin rank 0");
+    assert_eq!(recv_add(&mut rank0_in).await.rid, "pin-0");
+
+    let mut pin1 = generate_request("pin-1", false, Vec::new());
+    pin1.data_parallel_rank = Some(1);
+    let _s1 = client.generate(pin1).await.expect("pin rank 1");
+    assert_eq!(recv_add(&mut rank1_in).await.rid, "pin-1");
+
+    let _even = client
+        .generate(disaggregated_request("room-4", 4))
+        .await
+        .expect("even room -> opaque rank 0");
+    assert_eq!(recv_add(&mut rank0_in).await.rid, "room-4");
+
+    let _odd = client
+        .generate(disaggregated_request("room-5", 5))
+        .await
+        .expect("odd room -> indexed rank 1");
+    assert_eq!(recv_add(&mut rank1_in).await.rid, "room-5");
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}

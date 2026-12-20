@@ -128,17 +128,15 @@ pub(super) async fn generate(
             state.mm_hasher.as_ref(),
         )
         .await?;
-    let (probe, loads, metrics) = match origin {
+    let first_pos = subs.iter().position(|sub| sub.index() == 0).unwrap_or(0);
+    let (first_rank, probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
-            let rank = subs
-                .iter()
-                .find(|sub| sub.index() == 0)
-                .or_else(|| subs.first())
-                .map_or(0, |sub| {
-                    state.shared.engine.rank_for_engine(sub.engine_id())
-                });
+            let rank = subs.get(first_pos).map_or(0, |sub| {
+                state.shared.engine.rank_for_engine(sub.engine_id())
+            });
             (
+                rank,
                 state.shared.loads.submit(Submission {
                     request_id: &request_id,
                     rank,
@@ -156,19 +154,23 @@ pub(super) async fn generate(
             )
         }
         RequestOrigin::HealthProbe => (
+            0,
             PrefillProbe::default(),
             None,
             state.shared.metrics.uncounted(),
         ),
     };
     let mut choices = Choices::new();
-    for sub in subs {
+    for (pos, sub) in subs.into_iter().enumerate() {
         let load = match origin {
-            RequestOrigin::Client => ChoiceLoad::new(
-                state.shared.engine.rank_for_engine(sub.engine_id()),
-                sub.index(),
-                probe,
-            ),
+            RequestOrigin::Client => {
+                let choice_rank = if pos == first_pos {
+                    first_rank
+                } else {
+                    state.shared.engine.rank_for_engine(sub.engine_id())
+                };
+                ChoiceLoad::new(choice_rank, sub.index(), probe)
+            }
             RequestOrigin::HealthProbe => ChoiceLoad::uncounted(),
         };
         choices.push(Plain::new(

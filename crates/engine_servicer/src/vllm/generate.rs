@@ -289,13 +289,10 @@ async fn submit(
             return Err(status);
         }
     };
-    let rank = subs
-        .iter()
-        .find(|sub| sub.index() == 0)
-        .or_else(|| subs.first())
-        .map_or(0, |sub| {
-            state.shared.engine.rank_for_engine(sub.engine_id())
-        });
+    let first_pos = subs.iter().position(|sub| sub.index() == 0).unwrap_or(0);
+    let rank = subs.get(first_pos).map_or(0, |sub| {
+        state.shared.engine.rank_for_engine(sub.engine_id())
+    });
     state
         .shared
         .loads
@@ -309,14 +306,15 @@ async fn submit(
         n,
     );
     let mut choices = Choices::new();
-    for sub in subs {
+    for (pos, sub) in subs.into_iter().enumerate() {
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
+        let choice_rank = if pos == first_pos {
+            rank
+        } else {
+            state.shared.engine.rank_for_engine(sub.engine_id())
+        };
         // The prefill sample comes from the engine's timing, so the probe stays unarmed.
-        let load = ChoiceLoad::new(
-            state.shared.engine.rank_for_engine(sub.engine_id()),
-            sub.index(),
-            PrefillProbe::default(),
-        );
+        let load = ChoiceLoad::new(choice_rank, sub.index(), PrefillProbe::default());
         choices.push(StopMatched::new(
             Plain::new(
                 Arc::clone(state),

@@ -209,3 +209,46 @@ async fn tokenspeed_mixed_opaque_peer_preserves_distinct_declared_ranks() {
         Some((vec![0, 1], Some(0b11)))
     );
 }
+
+#[tokio::test]
+async fn rank_for_engine_distinguishes_multiple_opaque_peers_and_indexed_ranks() {
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::handshake::EngineCoreReadyResponse,
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+    let ready = |rank: u32| EngineCoreReadyResponse {
+        data_parallel_size: 2,
+        data_parallel_rank: rank,
+        ..default_ready_response()
+    };
+    let opaque_a = EngineId::from(b"opaque-a");
+    let opaque_b = EngineId::from(b"opaque-b");
+    let (client, a, b) = tokio::join!(
+        ZmqEngineClient::connect(
+            &hs,
+            &inp,
+            &out,
+            2,
+            "test-model".into(),
+            EosTokenIds::default(),
+            RuntimeType::Vllm,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(&hs, opaque_a.clone(), ready(1)),
+        connect_to_frontend(&hs, opaque_b.clone(), ready(0)),
+    );
+    let _a = a.expect("opaque a");
+    let _b = b.expect("opaque b");
+    let link = EngineLink::default();
+    let _ = link.client.set(client.expect("connect"));
+    assert_eq!(link.rank_for_engine(&opaque_a), 1);
+    assert_eq!(link.rank_for_engine(&opaque_b), 0);
+    assert_eq!(link.rank_for_engine(&EngineId::from_engine_index(3)), 3);
+    assert_eq!(link.rank_for_engine(&EngineId::from(b"unknown")), 0);
+}

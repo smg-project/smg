@@ -123,6 +123,10 @@ impl EngineProtocol for TokenSpeedProtocol {
         request.data_parallel_rank
     }
 
+    fn target_engine_id(request: &Self::Request) -> Option<&crate::EngineId> {
+        request.target_engine_id.as_ref()
+    }
+
     fn stats_count_finishing() -> bool {
         true
     }

@@ -7359,7 +7359,7 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
         ),
     );
     let (mut eng1_in, _eng1_out) = eng1.expect("indexed rank 1").split();
-    let (mut eng2_in, _eng2_out) = eng2.expect("opaque rank 2").split();
+    let (mut eng2_in, mut eng2_out) = eng2.expect("opaque rank 2").split();
     wait_until(|| server.engine_ready()).await;
 
     async fn next_add(rx: &mut MockEngineInput) -> String {
@@ -7386,7 +7386,7 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
     if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = unpinned.input.as_mut() {
         tokenized.input_ids.push(42);
     }
-    let s2 = client
+    let mut s2 = client
         .generate(unpinned)
         .await
         .expect("unpinned opaque rank 2")
@@ -7404,6 +7404,41 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
         .map(|l| (l.dp_rank, l.num_waiting_uncached_tokens))
         .collect();
     assert_eq!(by_rank, vec![(1, 3), (2, 4)]);
+
+    // Stream tokens with prefill_stats on r2 to verify per-choice ChoiceLoad credits rank 2.
+    eng2_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "r2".into(),
+                new_token_ids: vec![10, 11],
+                prefill_stats: Some(PrefillStats {
+                    num_prompt_tokens: 4,
+                    num_cached_tokens: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            scheduler_stats: None,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        chunk_tokens(s2.message().bounded().await.unwrap().unwrap()),
+        vec![10, 11]
+    );
+    let after = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads after choice output")
+        .into_inner();
+    let r1 = after.loads.iter().find(|l| l.dp_rank == 1).unwrap();
+    let r2 = after.loads.iter().find(|l| l.dp_rank == 2).unwrap();
+    assert_eq!(r1.cache_hit_rate, 0.0);
+    assert_eq!(r1.gen_throughput, 0.0);
+    assert!((r2.cache_hit_rate - 0.5).abs() < 1e-9, "{r2:?}");
+    assert!(r2.gen_throughput > 0.0, "{r2:?}");
     drop(s1);
     drop(s2);
     server.stop(Duration::from_secs(5)).expect("clean stop");
