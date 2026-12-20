@@ -27,7 +27,7 @@ pub(crate) mod marks;
 pub mod mistral_v15;
 
 /// Owned or `'static` text payload of a [`PromptSegment`].
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SegmentText(Cow<'static, str>);
 
 impl SegmentText {
@@ -53,21 +53,7 @@ impl Deref for SegmentText {
 
 impl fmt::Display for SegmentText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl PartialEq for SegmentText {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl PartialEq<str> for SegmentText {
-    #[inline]
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
+        f.pad(&self.0)
     }
 }
 
@@ -78,31 +64,10 @@ impl PartialEq<&str> for SegmentText {
     }
 }
 
-impl PartialEq<String> for SegmentText {
-    #[inline]
-    fn eq(&self, other: &String) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
 impl From<String> for SegmentText {
     #[inline]
     fn from(s: String) -> Self {
         Self(Cow::Owned(s))
-    }
-}
-
-impl From<&str> for SegmentText {
-    #[inline]
-    fn from(s: &str) -> Self {
-        Self(Cow::Owned(s.to_owned()))
-    }
-}
-
-impl From<Cow<'static, str>> for SegmentText {
-    #[inline]
-    fn from(s: Cow<'static, str>) -> Self {
-        Self(s)
     }
 }
 
