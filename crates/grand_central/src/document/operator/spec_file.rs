@@ -1,23 +1,5 @@
-//! Controller startup and watches for policy spec files. Hosts running their own
-//! engine read the file themselves before starting a [`SpecFileWatch`].
-//!
-//! Follow symlinks, including mounted ConfigMap links. If the path check finds a
-//! non-regular file, reject it unopened. A mount can remove a version directory mid-read.
-//! Recheck the path before accepting a file's bytes or read error. If it moved,
-//! discard either result. Startup retries up to its attempt limit.
-//!
-//! Each watch look reads the file at most once. Pair the resolved identity with
-//! a digest to detect same-size edits within one timestamp tick. Before handing
-//! a change to the [`Door`], wait for matching looks at least a [`POLL`] apart,
-//! measured from the end of the previous look.
-//!
-//! Under a shared lease, followers also watch. [`Door::shown`] lets the controller order
-//! file changes against replicated generations without applying the file. See [`SpecFile`]
-//! for when a new leader must reconsider an unchanged file.
-//!
-//! With `fs-watch`, directory notices can wake a resting watch. `SLOW_LOOK` covers
-//! silent file systems, targets edited outside the directory and single-file mounts
-//! whose notices go to the source directory. Without a working watch, poll each second.
+//! A mount can remove a version directory mid-read: recheck the path before accepting a file's
+//! bytes or read error, and discard either result if it moved.
 
 #[cfg(feature = "fs-watch")]
 use std::{ffi::OsString, path::Component};
@@ -49,56 +31,37 @@ use crate::{
     store::StaleGeneration,
 };
 
-/// A watch may publish bytes only under the lead sampled before the read.
-/// This prevents overlapping looks on two replicas from applying one file
-/// under two generation numbers.
+/// A watch may publish bytes only under the lead sampled before the read, so overlapping looks on
+/// two replicas cannot apply one file under two generation numbers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Leading {
-    /// A replica alone under its lease or a host with its own engine always leads.
     Alone,
-    /// A replica under a shared lease, whose fence showed this term.
     #[cfg(feature = "controller")]
     Term(u64),
 }
 
-/// The controller's generation manager under its lease, or a host's [`HostDoor`].
 pub(crate) trait Door: Send + Sync {
     /// The current lead, or `None` for a follower.
     fn lead(&self) -> Option<Leading>;
 
-    /// Offer any deferred startup document when the first lead opens.
     fn deferred_now(&self);
 
-    /// The door's count of takes of its lead.
     fn takes(&self) -> u64;
 
-    /// Subscribe to [`Self::takes`], or return `None` for a door that never takes leadership.
     #[cfg(feature = "controller")]
     fn taken(&self) -> Option<watch::Receiver<u64>> {
         None
     }
 
-    /// Has the file's document stood on this replica since the source handed it over?
     fn source_stood(&self) -> bool;
 
-    /// A follower checks the document and can retain its digest and generation line.
-    /// It neither applies nor keeps the bytes. `None` reports a file that could not be read,
-    /// including on a leader. Followers leave rejection counts to a leader.
+    /// A follower neither applies nor keeps the bytes; `None` reports a file that could not be
+    /// read, including on a leader.
     fn shown(&self, document: Option<&[u8]>, format: Format);
 
-    /// Apply the controller's first document or defer it until the replica leads.
-    ///
-    /// # Errors
-    ///
-    /// The refusal of a document that does not run: it refuses the start.
     #[cfg(feature = "controller")]
     fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected>;
 
-    /// Applies `document`, read under `lead`.
-    ///
-    /// # Errors
-    ///
-    /// Why the document was not applied: the running generation stays.
     fn apply_under(
         &self,
         lead: Option<Leading>,
@@ -106,20 +69,16 @@ pub(crate) trait Door: Send + Sync {
         format: Format,
     ) -> Result<ApplyOutcome, SpecRejected>;
 
-    /// Tells a rejected state of the file: one event and one count.
     fn reject(&self, rejected: SpecRejected) -> SpecRejected;
 
-    /// Return `most` or a shorter delay if a deferred document's lead opens sooner.
     fn nap(&self, most: Duration) -> Duration;
 }
 
 pub(crate) const POLL: Duration = Duration::from_secs(1);
 
-/// At rest without a notice, use the discovery file provider's default period.
 #[cfg(any(test, feature = "fs-watch"))]
 pub(crate) const SLOW_LOOK: Duration = Duration::from_secs(30);
 
-/// Attempts before startup refuses a file that keeps moving.
 #[cfg(feature = "controller")]
 const START_READS: usize = 3;
 
@@ -128,7 +87,6 @@ const RESTLESS_LOOKS: u32 = 5;
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Seen {
     File(Identity),
-    /// Identity lookup failed. The error text distinguishes states.
     Unreadable(String),
 }
 
@@ -191,9 +149,8 @@ impl Identity {
     }
 }
 
-/// A regular file can be replaced before open. A pipe could block startup indefinitely
-/// waiting for a writer. A session leader without a controlling terminal could acquire
-/// one by opening a terminal device before we can check its type.
+/// A pipe could block startup waiting for a writer, and a session leader without a controlling
+/// terminal could acquire one by opening a terminal device.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open(path: &Path) -> io::Result<fs::File> {
     use rustix::fs::{Mode, OFlags};
@@ -203,20 +160,16 @@ fn open(path: &Path) -> io::Result<fs::File> {
     Ok(opened.into())
 }
 
-/// Other targets use a plain open after the path check finds a regular file.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn open(path: &Path) -> io::Result<fs::File> {
     fs::File::open(path)
 }
 
-/// `None` means the file moved. Check the opened descriptor against the path's identity
-/// before and after reading. Skip non-regular descriptors, since a pipe or terminal
-/// could block on a writer. Reject a known oversized file without opening it.
+/// `None` means the file moved.
 fn read(identity: &Identity) -> Option<Result<Vec<u8>, SpecRejected>> {
     read_with(identity, fs::File::metadata, read_to_bound)
 }
 
-/// Inject descriptor operations so tests can observe reads and fail metadata calls.
 fn read_with(
     identity: &Identity,
     mut metadata: impl FnMut(&fs::File) -> io::Result<fs::Metadata>,
@@ -258,9 +211,8 @@ fn read_with(
     (after == opened).then_some(document)
 }
 
-/// Read up to one extra byte so the door can reject an oversized stream of unknown
-/// length by size, even if its truncated prefix would parse. Growth that changes
-/// the file's identity invalidates the read.
+/// Read up to one extra byte so the door can reject an oversized stream by size, even if its
+/// truncated prefix would parse.
 fn read_to_bound(file: &fs::File, bytes: &mut Vec<u8>) -> io::Result<usize> {
     file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(bytes)
 }
@@ -274,13 +226,11 @@ enum Look {
     Same,
     Settling,
     Restless,
-    /// A follower showed the state to the door (see [`Door::shown`]).
     Shown,
     /// Leadership ended or changed terms during the look. Keep the state unread for retry.
     /// The number is the standing generation ([`ApplyOutcome::Waits`]).
     Waits(u64),
     Read(Result<ApplyOutcome, SpecRejected>),
-    /// The file stood but the read failed. Retry at the next look, even on a follower.
     Unread(SpecRejected),
 }
 
@@ -294,16 +244,11 @@ pub(crate) struct SpecFile {
     path: PathBuf,
     format: Format,
     door: Arc<dyn Door>,
-    /// Last state recorded at startup, by a leader or by a follower, paired with `read_digest`.
     read: Seen,
     read_digest: Option<[u8; 32]>,
-    /// Take count at startup or the last leader read.
     took: u64,
-    /// The lead of the last leader read.
     read_under: Option<Leading>,
-    /// A follower last showed this state and no leader has processed it since.
     shown: bool,
-    /// Pending identity or lookup error, with the digest if bytes were read.
     moved: Option<(Seen, Option<[u8; 32]>)>,
     unsettled: u32,
     /// Suppress a repeated read error on the same pending state under the same lead.
@@ -311,13 +256,8 @@ pub(crate) struct SpecFile {
 }
 
 impl SpecFile {
-    /// Hand the controller's file to [`Door::start_with`]. An unreadable, oversized,
-    /// persistently moving or invalid file prevents startup under either lease.
-    ///
-    /// A replica alone applies its first document at startup. Under a shared lease it
-    /// validates without applying and follows the leader's log. At the first take or when
-    /// that lead opens, [`Door::deferred_now`] can apply the startup bytes only if no
-    /// generation stands. The watch reconsiders the current file as described on [`Self`].
+    /// Under a shared lease startup validates without applying; [`Door::deferred_now`] applies the
+    /// startup bytes only if no generation stands.
     #[cfg(feature = "controller")]
     pub(crate) fn start(
         path: PathBuf,
@@ -394,7 +334,6 @@ impl SpecFile {
         )))
     }
 
-    /// The loop enforces the poll interval. Tests can supply consecutive looks without a clock.
     fn poll_looking(&mut self, mut look: impl FnMut(&Path) -> Seen) -> Look {
         self.poll_reading(&mut look, read)
     }
@@ -419,7 +358,6 @@ impl SpecFile {
             Seen::File(identity) => match read(identity) {
                 Some(document) => document,
                 None => {
-                    // Keep the pending state only if it belongs to this identity.
                     if self.moved.as_ref().is_none_or(|(seen, _)| *seen != now) {
                         self.moved = None;
                         self.unread = None;
@@ -482,7 +420,6 @@ impl SpecFile {
         self.unsettled = 0;
         self.unread = None;
         if lead.is_none() {
-            // A follower logs unreadable files at debug level and leaves rejection to a leader.
             if let Err(unread) = &document {
                 debug!(%unread, "policy spec file not read on a standby: its take tells it");
             }
@@ -510,8 +447,6 @@ impl SpecFile {
         Look::Read(outcome.map_err(|rejected| self.door.reject(rejected)))
     }
 
-    /// A short nap is for the deferred document alone. Return whether the loop may
-    /// rest if a directory watch was already in place.
     fn woken(&mut self, nap: Duration, look: impl FnMut(&Path) -> Seen) -> bool {
         if nap < POLL {
             self.door.deferred_now();
@@ -520,9 +455,7 @@ impl SpecFile {
         matches!(self.poll_looking(look), Look::Same | Look::Read(_))
     }
 
-    /// Report once at [`RESTLESS_LOOKS`] consecutive unsettled looks. Followers stop
-    /// incrementing one short of the threshold so only a leader can report it.
-    /// A settled look resets the count, even if reading the file failed.
+    /// Followers stop incrementing one short of [`RESTLESS_LOOKS`] so only a leader can report it.
     fn settling(&mut self, leads: bool) -> Look {
         if !leads {
             if self.unsettled < RESTLESS_LOOKS - 1 {
@@ -540,12 +473,7 @@ impl SpecFile {
         Look::Restless
     }
 
-    /// Watch until stopped. With `fs-watch`, only a door that leads alone uses directory
-    /// notices here. Other doors poll. Controllers use `run_with_role`.
-    ///
-    /// Run one blocking look at a time off the runtime workers. Stopping leaves an
-    /// in-flight look to finish on its own. Runtime shutdown waits for it. The controller
-    /// bounds that wait.
+    /// Stopping leaves an in-flight look to finish on its own; runtime shutdown waits for it.
     pub(crate) async fn run(self, stop: watch::Receiver<bool>) -> Result<(), JoinError> {
         #[cfg(feature = "fs-watch")]
         {
@@ -557,8 +485,6 @@ impl SpecFile {
         self.run_looking(stop, look).await
     }
 
-    /// Controller watch with directory notices when available, even under a shared lease.
-    /// `led` carries the term this replica leads or `None` (see [`WithRole`]).
     #[cfg(feature = "controller")]
     pub(crate) async fn run_with_role(
         self,
@@ -619,9 +545,8 @@ impl SpecFile {
                     return (self, look, notices, at_rest);
                 }
                 self.door.deferred_now();
-                // Clear notices before maintaining the watch so a loss during this step
-                // can wake the next. Look after installation to cover changes the watch
-                // could not see before it started.
+                // Clear notices before maintaining the watch so a loss during this step can wake
+                // the next; look after installation to cover changes before it started.
                 notices.clear();
                 let stands = notices.kept();
                 let at_rest = self.woken(nap, &mut look) && stands;
@@ -640,9 +565,7 @@ impl SpecFile {
     }
 }
 
-/// A resting loop waits for a notice or the slow look. Even after a notice, allow
-/// a full poll from the last look's end, including after a stall. A shorter
-/// [`Door::nap`] overrides rest and skips the look (see [`SpecFile::woken`]).
+/// Even after a notice, allow a full poll from the last look's end, including after a stall.
 async fn rest<N: Notices>(
     notices: &mut N,
     door: &dyn Door,
@@ -668,19 +591,13 @@ async fn rest<N: Notices>(
     }
 }
 
-/// Notices wake a look but supply no file state. With `()`, no watch stands
-/// and the loop never rests.
 trait Notices: Send + 'static {
-    /// Interval between looks at rest without a notice.
     const SLOW: Duration;
 
-    /// Try to start a missing or lost watch at each look. Return whether one stands.
     fn kept(&mut self) -> bool;
 
-    /// Waits for a notice, and lets its burst settle.
     fn noticed(&mut self) -> impl Future<Output = ()> + Send;
 
-    /// Drops the notices that came so far.
     fn clear(&mut self);
 }
 
@@ -698,17 +615,12 @@ impl Notices for () {
     fn clear(&mut self) {}
 }
 
-/// Under a shared lease, role changes can wake the loop alongside directory notices.
-/// A take wakes it only while the role channel shows a term. The elector stamps
-/// the fence before counting the take, so a look woken by the term may see the
-/// old count and need another wake. If the take precedes the term, a follower's
-/// look could stall on a mount and delay the deferred document. Wait for the
-/// opening term to wake the step that offers it.
+/// The elector stamps the fence before counting the take, so a look woken by the term may see the
+/// old count and need another wake.
 #[cfg(feature = "controller")]
 struct WithRole<N> {
     notices: N,
     led: watch::Receiver<Option<u64>>,
-    /// The term on the channel at the last look.
     seen: Option<u64>,
     taken: Option<watch::Receiver<u64>>,
 }
@@ -730,11 +642,8 @@ impl<N> WithRole<N> {
     }
 }
 
-/// A term on `led` signals an opening. Terms are sent only on change, so seeing
-/// the same term again can mean a late renewal closed the lead and a timely one
-/// reopened it between looks. Followers send `None` every step. It wakes a look
-/// only if the last look saw a term. If `led` reports closure, the controller has
-/// ended and this wait stays pending.
+/// Terms are sent only on change, so the same term again can mean a late renewal closed the lead
+/// and a timely one reopened it; on closure of `led` this wait stays pending.
 #[cfg(feature = "controller")]
 async fn turned(
     led: &mut watch::Receiver<Option<u64>>,
@@ -760,7 +669,6 @@ async fn turned(
     }
 }
 
-/// Stay pending if the door counts no takes or its channel reports closure.
 #[cfg(feature = "controller")]
 async fn counted(taken: Option<&mut watch::Receiver<u64>>) {
     let Some(taken) = taken else {
@@ -786,7 +694,6 @@ impl<N: Notices> Notices for WithRole<N> {
         }
     }
 
-    /// The next look reads both the lead and the take count itself.
     fn clear(&mut self) {
         self.notices.clear();
         self.seen = *self.led.borrow_and_update();
@@ -796,14 +703,11 @@ impl<N: Notices> Notices for WithRole<N> {
     }
 }
 
-/// Try to restart the directory watch when [`WatchedAt`] changes. Log the loss or
-/// first refused start once per outage and the recovery once.
 #[cfg(feature = "fs-watch")]
 struct DirectoryNotices {
     path: PathBuf,
     wake: mpsc::Sender<()>,
     woken: mpsc::Receiver<()>,
-    /// Dropping the handle ends the watch.
     watch: Option<(DirectoryWatch, WatchedAt)>,
     warned: bool,
 }
@@ -812,7 +716,6 @@ struct DirectoryNotices {
 #[cfg(feature = "fs-watch")]
 const LINK_HOPS: usize = 40;
 
-/// Watch the directory so renaming over the file and swapping a symlink can both wake a look.
 #[cfg(feature = "fs-watch")]
 #[derive(Debug, Eq, PartialEq)]
 struct WatchedAt {
@@ -866,11 +769,7 @@ impl WatchedAt {
         }
     }
 
-    /// Pass a canonical directory `own` and absolute `path`. Record names looked up
-    /// in `own` even through relative or absolute links, aliases or paths that leave
-    /// and re-enter it. After [`LINK_HOPS`] expansions, treat links as ordinary names.
     fn looked_up_in(own: &Path, path: &Path, names: &mut Vec<OsString>) {
-        // Stack the link target ahead of the remaining path so it resolves first.
         let mut ahead: Vec<Step> = Step::of(path).collect();
         let mut at = PathBuf::new();
         let mut hops = 0;
@@ -899,8 +798,6 @@ impl WatchedAt {
         }
     }
 
-    /// Even after following links, the walk may spell the directory differently
-    /// (e.g. a Windows path prefix). Try canonicalizing each time it differs from `own`.
     fn stands_in(at: &Path, own: &Path) -> bool {
         at == own || at.canonicalize().is_ok_and(|at| at == own)
     }
@@ -985,7 +882,6 @@ struct Hands {
     handed: bool,
 }
 
-/// A host has no lease or replicas and handles its own startup.
 struct HostDoor {
     engine: &'static InProcess,
     hands: parking_lot::Mutex<Hands>,
@@ -1023,7 +919,6 @@ impl Door for HostDoor {
         let mut document = format.read(&document)?;
         let mut hands = self.hands.lock();
         let first = !std::mem::replace(&mut hands.handed, true);
-        // Release the handle before applying so the engine can free the standing document.
         let (stood, standing) = {
             let standing = self.engine.spec();
             (standing.generation(), standing.digest())
@@ -1032,7 +927,6 @@ impl Door for HostDoor {
             return Ok(ApplyOutcome::Unchanged(stood));
         }
         document.generation = stood.saturating_add(1);
-        // Contain check panics as the controller does, so the watch can continue.
         let checked = super::document_manager::holding(|| {
             (hands.check)(document).map_err(SpecRejected::Refused)
         })?;
@@ -1045,7 +939,6 @@ impl Door for HostDoor {
         Ok(ApplyOutcome::Generation(generation))
     }
 
-    /// The engine already counts stale generations.
     fn reject(&self, rejected: SpecRejected) -> SpecRejected {
         if !matches!(rejected, SpecRejected::Stale(_)) {
             self.engine.spec_rejected();
@@ -1059,32 +952,12 @@ impl Door for HostDoor {
     }
 }
 
-/// Watches the policy spec file a host read at startup for its own engine.
-/// A link swap can change the file's identity immediately. Like an in-place edit,
-/// it must settle for one second before the watch delivers the whole document.
-///
-/// With `fs-watch`, directory notices wake the watch. An accepted edit typically takes
-/// effect about a second after writing. The watch also checks every 30 seconds.
-/// Without the feature or a working directory watch, it checks every second.
-/// Dropping this value stops the watch and lets an in-flight look finish on its own.
 #[must_use = "the watch ends where its value is dropped"]
 pub struct SpecFileWatch {
     _stop: watch::Sender<bool>,
 }
 
 impl SpecFileWatch {
-    /// Call inside a Tokio runtime. Its blocking threads run `check` and `put` serially.
-    /// [`Format::read`] uses the format named by `path`. If the first parsed document matches
-    /// the running digest, skip both callbacks. Edits since startup otherwise count as usual.
-    /// Use the host's startup check for `check`. It receives the engine's next generation
-    /// regardless of the file's number. Return the document and checked spec, `None` if the
-    /// host runs no document of its own, or a refusal message. `put` runs only for a changed
-    /// checked digest. As for pushes, apply the spec and return [`InProcess::apply`]'s result.
-    ///
-    /// Rejection leaves the running spec in force. The watch skips unchanged rejected states.
-    /// It warns and counts once per persistent rejection, including an unreachable path,
-    /// oversized or invalid file, check refusal or panic, or a file that never settles.
-    /// On a stable file it retries each poll and reports once while the same read error repeats.
     pub fn start(
         path: PathBuf,
         engine: &'static InProcess,
@@ -1125,7 +998,6 @@ impl SpecFileWatch {
 #[path = "../../../tests/unit/document/operator/spec_file/host.rs"]
 mod host;
 
-// Keep the test gate on its own line so the lints recognize the test module.
 #[cfg(test)]
 #[cfg(feature = "controller")]
 #[path = "../../../tests/unit/document/operator/spec_file/tests.rs"]
