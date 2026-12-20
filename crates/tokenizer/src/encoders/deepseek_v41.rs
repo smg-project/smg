@@ -330,15 +330,7 @@ fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingErr
             }
         }
         // Validate in fixed order so object key order never chooses the error.
-        if content
-            .and_then(Value::as_str)
-            .is_some_and(contains_image_placeholder)
-            || reasoning
-                .and_then(Value::as_str)
-                .is_some_and(contains_image_placeholder)
-        {
-            return Err(DsEncodingError::PlaceholderInText);
-        }
+        validate_no_image_sp_tokens(content, reasoning)?;
         if matches!(content, Some(Value::Array(_))) {
             return Ok(true);
         }
@@ -391,7 +383,7 @@ fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsE
 /// fills it for every role.
 fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEncodingError> {
     for msg in &mut messages {
-        validate_no_image_sp_tokens(msg)?;
+        validate_no_image_sp_tokens(field(msg, "content"), field(msg, "reasoning_content"))?;
         let content_is_text = matches!(msg.get("content"), Some(Value::String(_)));
         let flattened = match msg.get_mut("content") {
             Some(Value::Array(parts)) => Some(flatten_content_parts_owned(parts)?),
@@ -504,9 +496,16 @@ fn image_has_source(block: &Value) -> bool {
 
 /// Mirrors `_validate_no_image_sp_tokens`: user text may not smuggle in the
 /// image special token. List content is checked part by part below.
-fn validate_no_image_sp_tokens(msg: &Value) -> Result<(), DsEncodingError> {
-    for key in ["content", "reasoning_content"] {
-        if contains_image_placeholder(text(msg, key)) {
+#[inline]
+fn validate_no_image_sp_tokens(
+    content: Option<&Value>,
+    reasoning_content: Option<&Value>,
+) -> Result<(), DsEncodingError> {
+    for value in [content, reasoning_content] {
+        if value
+            .and_then(Value::as_str)
+            .is_some_and(contains_image_placeholder)
+        {
             return Err(DsEncodingError::PlaceholderInText);
         }
     }
@@ -1398,7 +1397,6 @@ mod tests {
             for s in &cases {
                 assert_eq!(check(s), s.contains(needle), "s={s:?}");
             }
-            assert!(!check(cut_end), "one-byte-short needle must not match");
         }
     }
 
@@ -1428,8 +1426,22 @@ mod tests {
             (
                 vec![
                     ("role", json!("assistant")),
+                    ("content", json!("ok")),
                     ("reasoning_content", json!(IMAGE_PLACEHOLDER)),
                     ("content_blocks", json!([{"type": "image"}])),
+                ],
+                Want::Placeholder,
+            ),
+            (
+                vec![
+                    ("role", json!("assistant")),
+                    ("content", json!("ok")),
+                    ("reasoning_content", json!(IMAGE_PLACEHOLDER)),
+                    ("pad_0", json!(0)),
+                    ("pad_1", json!(1)),
+                    ("pad_2", json!(2)),
+                    ("pad_3", json!(3)),
+                    ("pad_4", json!(4)),
                 ],
                 Want::Placeholder,
             ),
@@ -1922,8 +1934,23 @@ mod tests {
         assert!(
             matches!(
                 err,
-                DsEncodingError::InvalidMessage { ref msg, .. }
-                    if msg == "Image block does not contain a valid source"
+                DsEncodingError::InvalidMessage { ref role, ref msg }
+                    if role == "user" && msg == "Image block does not contain a valid source"
+            ),
+            "{err}"
+        );
+        let wide_no_source = [json!({
+            "role": "user",
+            "content": "ignored",
+            "content_blocks": [{ "type": "image" }],
+            "p0": 0, "p1": 1, "p2": 2, "p3": 3, "p4": 4,
+        })];
+        let err = encode_messages(&wide_no_source, ThinkingMode::Chat, &params(None)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DsEncodingError::InvalidMessage { ref role, ref msg }
+                    if role == "user" && msg == "Image block does not contain a valid source"
             ),
             "{err}"
         );

@@ -179,8 +179,9 @@ thread_local! {
     static SMALL_SCAN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Reads `key` from a JSON object, scanning linearly up to [`SMALL_OBJECT_MAX`] keys
-/// and falling back to `Map::get` on wider objects.
+/// A field of a JSON object, as `Value::get` reads it. `preserve_order` makes `Map`
+/// an `IndexMap`, whose `get` SipHashes the key; a scan is cheaper on the few-key
+/// objects messages are, so objects up to [`SMALL_OBJECT_MAX`] keys are scanned.
 #[inline]
 pub(super) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
     let obj = msg.as_object()?;
@@ -1321,8 +1322,74 @@ mod tests {
         });
         let truthy_rf =
             json!({"role": "system", "content": "", "response_format": {"type": "json"}});
+        let all_six = json!({
+            "role": "assistant",
+            "content": "hello",
+            "reasoning_content": "think",
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+            "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "NYC"}}}],
+            "response_format": {"type": "json_schema"},
+        });
         let non_obj = json!([1, 2]);
         let empty = json!({});
+
+        let padded = |m: &Value, extra: usize| {
+            let mut m = m.clone();
+            if let Some(obj) = m.as_object_mut() {
+                for i in 0..extra {
+                    obj.insert(format!("pad_{i}"), json!(i));
+                }
+            }
+            m
+        };
+        let assert_turn_matches_map_get = |msg: &Value, label: &str| {
+            let slice = [msg.clone()];
+            SMALL_SCAN_HITS.with(|c| c.set(0));
+            let turn = Turn::read(0, &slice).unwrap();
+            let total_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            SMALL_SCAN_HITS.with(|c| c.set(0));
+            let want_tools = msg
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|a| tools_from_openai_format(a))
+                .filter(|t| !t.is_empty());
+            let want_calls = msg
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .map(|a| tool_calls_from_openai_format(a))
+                .filter(|t| !t.is_empty());
+            let inner_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            let expect_scan = msg.as_object().is_some_and(|o| o.len() <= SMALL_OBJECT_MAX);
+            assert_eq!(
+                total_hits - inner_hits,
+                usize::from(expect_scan),
+                "{label} scan gate"
+            );
+            assert_eq!(
+                turn.role,
+                msg.get("role").and_then(Value::as_str).unwrap_or(""),
+                "{label} role"
+            );
+            assert_eq!(
+                turn.content,
+                msg.get("content").and_then(Value::as_str).unwrap_or(""),
+                "{label} content"
+            );
+            assert_eq!(
+                turn.reasoning_content,
+                msg.get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "{label} reasoning_content"
+            );
+            assert_eq!(
+                turn.response_format,
+                msg.get("response_format").filter(|v| truthy(v)),
+                "{label} response_format"
+            );
+            assert_eq!(turn.tools, want_tools, "{label} tools");
+            assert_eq!(turn.tool_calls, want_calls, "{label} tool_calls");
+        };
 
         for (i, msg) in [
             &dup,
@@ -1330,70 +1397,27 @@ mod tests {
             &case_space,
             &wrong_types,
             &truthy_rf,
+            &all_six,
             &non_obj,
             &empty,
         ]
         .into_iter()
         .enumerate()
         {
-            let slice = [msg.clone()];
-            let turn = Turn::read(0, &slice).unwrap();
-            assert_eq!(
-                turn.role,
-                msg.get("role").and_then(Value::as_str).unwrap_or(""),
-                "case {i}"
-            );
-            assert_eq!(
-                turn.content,
-                msg.get("content").and_then(Value::as_str).unwrap_or(""),
-                "case {i}"
-            );
-            assert_eq!(
-                turn.reasoning_content,
-                msg.get("reasoning_content")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                "case {i}"
-            );
-            assert_eq!(
-                turn.response_format,
-                msg.get("response_format").filter(|v| truthy(v)),
-                "case {i}"
-            );
-            assert_eq!(
-                turn.tools.is_some(),
-                msg.get("tools")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !tools_from_openai_format(a).is_empty()),
-                "case {i}"
-            );
-            assert_eq!(
-                turn.tool_calls.is_some(),
-                msg.get("tool_calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !tool_calls_from_openai_format(a).is_empty()),
-                "case {i}"
-            );
+            assert_turn_matches_map_get(msg, &format!("raw case {i}"));
+            let pad_one = padded(msg, SMALL_OBJECT_MAX + 1);
+            assert_turn_matches_map_get(&pad_one, &format!("padded+1 case {i}"));
+            let pad_many = padded(msg, SMALL_OBJECT_MAX + 10);
+            assert_turn_matches_map_get(&pad_many, &format!("padded+10 case {i}"));
         }
         assert_eq!(Turn::read(0, &[dup]).unwrap().role, "assistant");
         assert_eq!(Turn::read(0, &[esc]).unwrap().role, "user");
         assert_eq!(Turn::read(0, &[case_space]).unwrap().role, "");
 
-        for len in [6usize, 7] {
-            let mut map = serde_json::Map::with_capacity(len);
-            map.insert("role".to_string(), json!("user"));
-            for i in 1..len {
-                map.insert(format!("extra_{i}"), json!(i));
-            }
-            let msgs = [Value::Object(map)];
-            SMALL_SCAN_HITS.with(|c| c.set(0));
-            let turn = Turn::read(0, &msgs).unwrap();
-            assert_eq!(turn.role, "user");
-            assert_eq!(
-                SMALL_SCAN_HITS.with(|c| c.get()),
-                usize::from(len <= 6),
-                "Turn::read cap at len={len}"
-            );
+        for len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1, SMALL_OBJECT_MAX + 6] {
+            let msg = padded(&all_six, len - 6);
+            assert_eq!(msg.as_object().unwrap().len(), len);
+            assert_turn_matches_map_get(&msg, &format!("all_six len={len}"));
         }
     }
 
