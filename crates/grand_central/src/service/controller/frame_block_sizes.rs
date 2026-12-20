@@ -13,7 +13,8 @@ pub(super) const MAX_STATED_PER_MODEL: usize = 16;
 enum Handed {
     None,
     Pair(u64),
-    SuppressModel(u64),
+    ModelCapped(u64),
+    Rejected(u64),
 }
 
 #[derive(Default)]
@@ -32,9 +33,9 @@ impl Said {
 
     fn mark(&mut self, key: Arc<str>, stated: u32, handed: Handed) {
         let (rev, suppress_model) = match handed {
-            Handed::None => return,
             Handed::Pair(rev) => (rev, false),
-            Handed::SuppressModel(rev) => (rev, true),
+            Handed::ModelCapped(rev) => (rev, true),
+            Handed::None | Handed::Rejected(_) => return,
         };
         if let Some((k, s, c)) = self.map.get_mut(&*key) {
             if *k != rev {
@@ -121,14 +122,14 @@ impl SharedSaid {
                 seen.clear();
             }
             if *capped {
-                return Handed::SuppressModel(rev);
+                return Handed::ModelCapped(rev);
             }
             if seen.contains(&stated) {
                 return Handed::Pair(rev);
             }
             *capped = seen.len() >= MAX_STATED_PER_MODEL;
             if *capped {
-                (Handed::SuppressModel(rev), Some(MAX_STATED_PER_MODEL))
+                (Handed::ModelCapped(rev), Some(MAX_STATED_PER_MODEL))
             } else {
                 seen.push(stated);
                 (Handed::Pair(rev), None)
@@ -137,9 +138,9 @@ impl SharedSaid {
             said.map.insert(key, (rev, vec![stated], false));
             (Handed::Pair(rev), None)
         } else if !mem::replace(&mut said.capped, true) {
-            (Handed::SuppressModel(rev), Some(MAX_MODELS))
+            (Handed::Rejected(rev), Some(MAX_MODELS))
         } else {
-            return Handed::SuppressModel(rev);
+            return Handed::Rejected(rev);
         };
         drop(said);
         if let Some(cap) = cap {
@@ -156,26 +157,40 @@ struct Local {
     epoch: u32,
     known: FxHashMap<Arc<str>, (u32, u64)>,
     handed: Said,
+    rejected: FxHashMap<Arc<str>, u64>,
 }
 
 impl Local {
+    fn seen(&self, model: &str, stated: u32, rev: u64) -> bool {
+        self.handed.seen(model, stated, rev) || self.rejected.get(model) == Some(&rev)
+    }
+
     #[cold]
     fn refresh(&mut self, epoch: u32) {
         self.epoch = epoch;
         self.known.clear();
         self.handed = Said::default();
+        self.rejected.clear();
     }
 
     #[cold]
     fn report(&mut self, model: &str, stated: u32, key: Option<Arc<str>>, shared: &SharedSaid) {
         let handed = shared.warn_mismatch(model, stated, &self.tables);
-        if !matches!(handed, Handed::None) {
-            let key = key.unwrap_or_else(|| {
+        let key = || {
+            key.unwrap_or_else(|| {
                 self.known
                     .get_key_value(model)
                     .map_or_else(|| Arc::from(model), |(k, _)| Arc::clone(k))
-            });
-            self.handed.mark(key, stated, handed);
+            })
+        };
+        match handed {
+            Handed::None => {}
+            Handed::Rejected(rev) => {
+                if self.rejected.len() < MAX_MODELS {
+                    self.rejected.insert(key(), rev);
+                }
+            }
+            other => self.handed.mark(key(), stated, other),
         }
     }
 
@@ -187,7 +202,7 @@ impl Local {
         if self.known.len() < MAX_MODELS {
             self.known.insert(Arc::clone(&key), (rec, rev));
         }
-        if rec != 0 && stated != rec && !self.handed.seen(model, stated, rev) {
+        if rec != 0 && stated != rec && !self.seen(model, stated, rev) {
             self.report(model, stated, Some(key), shared);
         }
     }
@@ -202,6 +217,7 @@ impl FrameBlockSizes {
             tables,
             known: FxHashMap::default(),
             handed: Said::default(),
+            rejected: FxHashMap::default(),
         }))
     }
 
@@ -218,7 +234,7 @@ impl FrameBlockSizes {
             local.refresh(epoch);
         }
         if let Some(&(rec, rev)) = local.known.get(model) {
-            if rec != 0 && stated != rec && !local.handed.seen(model, stated, rev) {
+            if rec != 0 && stated != rec && !local.seen(model, stated, rev) {
                 local.report(model, stated, None, shared);
             }
             return;

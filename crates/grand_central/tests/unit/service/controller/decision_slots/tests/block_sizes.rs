@@ -585,6 +585,48 @@ fn a_paired_decision_checks_both_prefill_and_decode_primary_models() {
             && text.contains("recorded_block_size=256"),
         "{text}"
     );
+
+    serving(
+        &bed.store,
+        &bed.reads.objects,
+        "prefill-ps",
+        &["prefill-primary", "shared-secondary"],
+        Role::Prefill,
+        WireModes::HTTP,
+    );
+    serving(
+        &bed.store,
+        &bed.reads.objects,
+        "decode-ds",
+        &["decode-primary", "shared-secondary"],
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    block_size_of_record(&tables, "prefill-primary", Some(256));
+    block_size_of_record(&tables, "decode-primary", Some(128));
+
+    let mut shared_req = phased(
+        sized_frame("shared-secondary", 3, proto::HashKind::Token, 16),
+        proto::Phase::Prefill,
+    );
+    answer(&mut decider, &bed, shared_req.clone(), GATEWAY);
+    shared_req.request_id = vec![4];
+    answer(&mut decider, &bed, shared_req, GATEWAY);
+
+    let text = logs.text();
+    assert_eq!(text.matches(MISMATCH_LINE).count(), 3, "{text}");
+    assert_eq!(
+        text.matches("model=prefill-primary frame_block_size=16 recorded_block_size=256")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("model=decode-primary frame_block_size=16 recorded_block_size=128")
+            .count(),
+        1,
+        "{text}"
+    );
 }
 
 #[test]
@@ -687,4 +729,157 @@ fn a_candidate_removed_before_prune_cannot_occupy_the_freed_slot() {
         "{text}"
     );
     assert_eq!(text.matches(CAP_LINE).count(), 0, "{text}");
+}
+
+#[test]
+fn repeated_overflow_mismatch_stays_lock_free_when_local_cache_is_full() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    for index in 0..=MAX_MODELS {
+        block_size_of_record(&tables, &format!("m-{index}"), Some(256));
+    }
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    for index in 0..=MAX_MODELS {
+        let id = u8::try_from(index % 200 + 1).expect("fits in u8");
+        answer(
+            &mut decider,
+            &bed,
+            sized_frame(&format!("m-{index}"), id, proto::HashKind::Token, 16),
+            GATEWAY,
+        );
+    }
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), MAX_MODELS);
+    assert_eq!(logs.text().matches(CAP_LINE).count(), 1);
+
+    let overflow = format!("m-{MAX_MODELS}");
+    let shared = Arc::clone(&decider.shared);
+    let taken = bed.script.taken;
+    let held = shared.block_sizes.lock_for_test();
+    let (tx, rx) = std_mpsc::channel();
+    let completed = thread::scope(|scope| {
+        scope.spawn(|| {
+            let handed = decider.answer(
+                checked(sized_frame(&overflow, 220, proto::HashKind::Token, 16)),
+                GATEWAY,
+                taken,
+            );
+            assert!(matches!(handed, wire::Decided::Decision { .. }));
+            let _ = tx.send(());
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        completed
+    });
+    assert_eq!(
+        completed,
+        Ok(()),
+        "repeated overflow mismatch must stay lock-free when local handed map is full"
+    );
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame("m-0", 221, proto::HashKind::Token, 64),
+        GATEWAY,
+    );
+    let text = logs.text();
+    assert_eq!(
+        text.matches("model=m-0 frame_block_size=64 recorded_block_size=256")
+            .count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_decode_of_frame_checks_only_decode_primary_model_and_not_prefill() {
+    let doc = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" },
+            "ca": { "filter": ["healthy"], "score": ["prefix-affinity"], "pick": "best" }
+        },
+        "bindings": [
+            { "plan": "pd-pair", "profile": { "prefill": "rr", "decode": "ca" } },
+            { "profile": "ca" }
+        ]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(doc).expect("valid pd policy");
+    let digest = document.digest().expect("digest");
+    let spec = AppliedSpec::validate_digested(&document, digest, &StageRegistry::builtin(), &[])
+        .expect("validates");
+    let bed = bed(Some(spec), true, (1, 8), []);
+    serving(
+        &bed.store,
+        &bed.reads.objects,
+        "prefill-ab",
+        &["model-a", "model-b"],
+        Role::Prefill,
+        WireModes::HTTP,
+    );
+    serving(
+        &bed.store,
+        &bed.reads.objects,
+        "decode-b",
+        &["model-b"],
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, "model-a", Some(256));
+    block_size_of_record(&tables, "model-b", Some(16));
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    let mut prefill = phased(
+        sized_frame("model-b", 1, proto::HashKind::Token, 0),
+        proto::Phase::Prefill,
+    );
+    prefill.decode_later = true;
+    let issued = decider.answer(checked(prefill), GATEWAY, bed.script.taken);
+    let lease_id = match issued {
+        wire::Decided::Decision {
+            lease: Some(leased),
+            ..
+        } => leased.lease.id,
+        other => panic!("expected issued prefill lease, got {other:?}"),
+    };
+    let sent = Dispatch {
+        side: Side::Prefill,
+        ..Dispatch::default()
+    };
+    assert!(bed
+        .store
+        .dispatched(GATEWAY, lease_id, sent, bed.script.taken));
+
+    let mut decode = phased(
+        sized_frame("model-b", 2, proto::HashKind::Token, 16),
+        proto::Phase::Decode,
+    );
+    decode.decode_of = Some(lease_id.0);
+    answer(&mut decider, &bed, decode, GATEWAY);
+
+    let after_decode = logs.text();
+    assert_eq!(
+        after_decode.matches(MISMATCH_LINE).count(),
+        0,
+        "decode_of must not check prefill primary model: {after_decode}"
+    );
+
+    let genuine = phased(
+        sized_frame("model-a", 3, proto::HashKind::Token, 16),
+        proto::Phase::Prefill,
+    );
+    answer(&mut decider, &bed, genuine, GATEWAY);
+    let after_genuine = logs.text();
+    assert_eq!(
+        after_genuine
+            .matches("model=model-a frame_block_size=16 recorded_block_size=256")
+            .count(),
+        1,
+        "{after_genuine}"
+    );
 }

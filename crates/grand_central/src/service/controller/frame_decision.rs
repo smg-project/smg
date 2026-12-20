@@ -1258,8 +1258,7 @@ pub(crate) fn decide_decode(
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
-        let prefill = objects.lent(generation, Role::Prefill);
-        index_models.note(frame, lent.workers.first(), prefill.workers.first());
+        index_models.note(frame, lent.workers.first(), None);
         let records = front.members_of(lent).records(spec, front.clock());
         (generation, lent, records)
     });
