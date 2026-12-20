@@ -492,7 +492,7 @@ fn errors_keep_exact_variant_and_message_across_entries() {
 }
 
 #[test]
-fn owned_message_inline_preserves_order_unread_fields_and_parity() {
+fn owned_message_inline_preserves_order_and_parity() {
     use serde_json::json;
 
     let tpl = "{% for m in messages %}\
@@ -868,6 +868,7 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                     .apply_messages(Cow::Owned(messages.clone()), raw_params(), wide)
                     .unwrap()
                     .0;
+                let stores_before = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
                 let own_reused = state
                     .apply_messages(
                         Cow::Owned(messages.clone()),
@@ -876,6 +877,13 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                     )
                     .unwrap()
                     .0;
+                if !over_cap {
+                    assert_eq!(
+                        TOJSON_STORE_CALLS.with(std::cell::Cell::get),
+                        stores_before,
+                        "over={over_cap} width={width} wide={wide:?} own_reused must hit cache"
+                    );
+                }
                 let fresh_own = PreparedTools::new(raw_tools.clone());
                 assert_eq!(fresh_own.kept_tojson_texts(), vec![0]);
                 let own_fresh = state

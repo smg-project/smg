@@ -6659,10 +6659,25 @@ fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
             assert_eq!(walked_key.as_str(), Some(key.as_str()));
             let expected = Value::from_serialize(json);
             for value in [read.get_attr(key).unwrap(), walked_value] {
-                assert_eq!(value, expected, "{key}");
-                assert_eq!(value.kind(), expected.kind(), "{key}");
-                assert_eq!(value.is_safe(), expected.is_safe(), "{key}");
-                assert_eq!(value.to_string(), expected.to_string(), "{key}");
+                assert_eq!(value, expected, "len={} key={key}", fields.len());
+                assert_eq!(
+                    value.kind(),
+                    expected.kind(),
+                    "len={} key={key}",
+                    fields.len()
+                );
+                assert_eq!(
+                    value.is_safe(),
+                    expected.is_safe(),
+                    "len={} key={key}",
+                    fields.len()
+                );
+                assert_eq!(
+                    value.to_string(),
+                    expected.to_string(),
+                    "len={} key={key}",
+                    fields.len()
+                );
             }
         }
     }

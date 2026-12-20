@@ -1244,6 +1244,37 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
         tik_17 >= tik_16 + 15,
         "Tiktoken owned entry must convert 17-field message to hashed map ({tik_17} vs {tik_16})"
     );
+    let ctrl_msg_16 = make_msg(16, false);
+    let (ctrl_16_out, ctrl_16) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_and_controls(
+                ctrl_msg_16,
+                ChatTemplateParams::default(),
+                None,
+                &[],
+            )
+            .expect("tik ctrl 16")
+    });
+    let ctrl_msg_17 = make_msg(17, false);
+    let (ctrl_17_out, ctrl_17) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_and_controls(
+                ctrl_msg_17,
+                ChatTemplateParams::default(),
+                None,
+                &[],
+            )
+            .expect("tik ctrl 17")
+    });
+    assert_eq!(ctrl_16_out.text, ctrl_17_out.text);
+    assert_eq!(
+        ctrl_16, tik_3,
+        "unmarked Tiktoken _and_controls must stay lazy at 16 fields ({ctrl_16} vs {tik_3})"
+    );
+    assert!(
+        ctrl_17 >= ctrl_16 + 15,
+        "unmarked Tiktoken _and_controls must hash at 17 fields ({ctrl_17} vs {ctrl_16})"
+    );
 
     let dir_parts = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir_parts.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
@@ -1453,8 +1484,8 @@ fn tiktoken_role_rewritten_wide_message_stays_lazy() {
     );
 }
 
-/// Mark-stripped 17-field Tiktoken messages stay lazy while clean ones hash on the same marked
-/// template. Today: 69 calls on both mark-stripped owned and borrowed renders.
+/// Mark-stripped 17-field Tiktoken messages and marked `_and_controls` stay lazy while clean
+/// `_owned` ones hash on the same marked template. Today: 69 calls on mark-stripped renders.
 #[test]
 fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -1556,12 +1587,22 @@ fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
     }];
     let _ = tok
         .apply_chat_template_with_encoding_and_controls(
-            make_msg(16, "hi[INST:x]there"),
+            make_msg(17, "hi[INST:x]there"),
             ChatTemplateParams::default(),
             None,
             &spans,
         )
         .expect("warm spanned");
+    let spanned_3_msg = make_msg(3, "hi[INST:x]there");
+    let (spanned_3_out, spanned_3) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            spanned_3_msg,
+            ChatTemplateParams::default(),
+            None,
+            &spans,
+        )
+        .expect("spanned 3")
+    });
     let spanned_16_msg = make_msg(16, "hi[INST:x]there");
     let (spanned_16_out, spanned_16) = allocations_during(|| {
         tok.apply_chat_template_with_encoding_and_controls(
@@ -1582,10 +1623,27 @@ fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
         )
         .expect("spanned 17")
     });
+    assert_eq!(spanned_17_out.text, spanned_3_out.text);
     assert_eq!(spanned_17_out.text, spanned_16_out.text);
     assert_eq!(
-        spanned_17, spanned_16,
-        "spanned 17-field marked Tiktoken message must stay lazy ({spanned_17} vs {spanned_16})"
+        (spanned_3, spanned_16, spanned_17),
+        (22, 21, 21),
+        "spanned 3/16/17-field marked Tiktoken renders must stay lazy"
+    );
+    let spanned_ids = match spanned_17_out.encoding {
+        PromptEncoding::Deferred(job) => {
+            job.run().expect("run spanned encode").token_ids().to_vec()
+        }
+        PromptEncoding::FromText => tok
+            .encode(&spanned_17_out.text, false)
+            .expect("flat encode spanned")
+            .token_ids()
+            .to_vec(),
+    };
+    assert_eq!(
+        spanned_ids.iter().filter(|&&id| id == 301).count(),
+        2,
+        "spanned 17-field render must emit control token 301 for template open and trusted span"
     );
 
     let ctrl_clean_16_msg = make_msg(16, "hithere");
@@ -1794,6 +1852,73 @@ fn marked_tekken_kimi_k25_wide_message_stays_hashed_after_mark_stripping() {
         (bor_16, flat_16, ctrl_16),
         (65, 66, 65),
         "mark-stripped 16-field Kimi K2.5 borrowed, flat, and _and_controls renders must stay lazy"
+    );
+
+    let ctrl_17_msg = make_dirty(17);
+    let (ctrl_17_out, ctrl_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            ctrl_17_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("kimi ctrl dirty 17")
+    });
+    assert_eq!(ctrl_17_out.text, "<s>user:hithere</s>");
+    assert_eq!(
+        ctrl_17, 99,
+        "mark-stripped 17-field Kimi K2.5 _and_controls render must stay hashed ({ctrl_17})"
+    );
+
+    let make_clean = |n: usize| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert("content".to_string(), serde_json::json!("hithere"));
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+    let clean_16 = make_clean(16);
+    let (_, clean_bor_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding(&clean_16, ChatTemplateParams::default(), None)
+            .expect("kimi clean borrowed 16")
+    });
+    let clean_own_16_msg = clean_16.clone();
+    let (_, clean_own_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            clean_own_16_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("kimi clean owned 16")
+    });
+    let (_, clean_ctrl_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            clean_16,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("kimi clean ctrl 16")
+    });
+    let clean_ctrl_17_msg = make_clean(17);
+    let (_, clean_ctrl_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            clean_ctrl_17_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("kimi clean ctrl 17")
+    });
+    assert!(
+        clean_own_16 < clean_bor_16,
+        "clean 16-field Kimi K2.5 owned must stay lazy vs borrowed ({clean_own_16} vs {clean_bor_16})"
+    );
+    assert!(
+        clean_ctrl_17 >= clean_ctrl_16 + 15,
+        "clean 17-field Kimi K2.5 _and_controls must stay hashed ({clean_ctrl_17} vs {clean_ctrl_16})"
     );
 }
 
