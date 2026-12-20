@@ -939,6 +939,12 @@ mod tests {
             {"role": "assistant", "content": [tool_use("toolu_a")]},
             {"role": "user", "content": [tool_result("toolu_a")]}
         ]}));
+        accepted(json!({"messages": [
+            {"role": "system", "content": "You are terse."},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "system", "content": "stay brief"},
+            {"role": "user", "content": [tool_result("toolu_a")]}
+        ]}));
         let leading_system = rejection(json!({"messages": [
             {"role": "system", "content": "You are terse."},
             {"role": "assistant", "content": [tool_use("toolu_a")]},
