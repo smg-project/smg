@@ -807,17 +807,35 @@ fn two_drop_panics_in_one_pass_commit_and_unwind_without_aborting() {
 
 #[test]
 fn a_restate_panic_leaves_the_published_deadline_in_place() {
-    let f = Fixture::new();
+    use smg_worker::worker::NamedValue;
+
+    let mut admitted = Admitted::new(2);
+    let plain_rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+    let other_rule = super::expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("plain", (i32::MIN, -1), vec![plain_rule], COUNT_ONLY, [0]);
+    admitted.admit("other", (i32::MIN, -1), vec![other_rule], COUNT_ONLY, [1]);
+    let f = Fixture {
+        plain: admitted.load_limits(0, MODEL).expect("plain admission"),
+        other: admitted.load_limits(1, "model-b").expect("other admission"),
+        admitted,
+        clock: DecisionClock::new(),
+        now: Instant::now(),
+    };
     let incoming = ready_worker("http://restate-iso-b:8000", MODEL);
     let outgoing = ready_worker("http://restate-iso-a:8000", MODEL);
     outgoing.set_status(WorkerStatus::NotReady);
     let healthy = ready_worker("http://restate-iso-other:8000", "model-b");
     let id = worker_id(&*outgoing);
 
-    let loads = LoadSnapshot::from_loads_for_test(vec![(
-        healthy.url().to_owned(),
-        one_rank_load_reqs_only(1, 0.0, 0.0),
-    )]);
+    let mut report = one_rank_load_reqs_only(1, 0.0, 0.0);
+    report.sampled_at = Some(f.now);
+    report.loads[0].values = vec![NamedValue {
+        name: "held".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    }];
+    let loads = LoadSnapshot::from_loads_for_test(vec![(healthy.url().to_owned(), report)]);
     let healthy_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&healthy)]);
     f.admitted.staffed(
         &f.other,
