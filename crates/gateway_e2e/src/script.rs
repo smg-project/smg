@@ -1,7 +1,3 @@
-//! The traffic script of a cell, run step by step against its bed, and what
-//! the run saw: every answer, each worker's own count of the requests the
-//! gateway sent it, and the gateway's metrics page once the script has ended.
-
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -33,12 +29,9 @@ mod until;
 
 pub(crate) use self::send::{MODEL, ROUTED_WORKER};
 
-/// The route of a send that names none.
 pub(crate) const CHAT: &str = "/v1/chat/completions";
-/// The pause between two looks at a condition the script waits for.
 const POLL: Duration = Duration::from_millis(50);
 
-/// When each request of each open send ended, from the script's start.
 pub(super) type OpenEnded = Arc<Mutex<BTreeMap<String, Vec<Option<Duration>>>>>;
 /// Per-gateway signals that hold open tasks across `SIGKILL` (`1`) and discard them once reaped (`2`).
 pub(super) type GatewayOpen = BTreeMap<String, Vec<watch::Sender<u8>>>;
@@ -69,33 +62,23 @@ fn open_ended_ms<S: Serializer>(
     entries.serialize(serializer)
 }
 
-/// One answer to a request of the harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Answer {
-    /// The request's harness-assigned or explicit ID.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     /// The status, or 0 where no answer came: `body` then says why.
     pub status: u16,
-    /// The headers, by their names in small letters.
     pub headers: BTreeMap<String, String>,
-    /// The body.
     pub body: String,
-    /// The cell's name of the worker that served the request: the worker
-    /// the gateway names in the answer, or the worker a send went to itself.
     pub worker: Option<String>,
-    /// From the request's start to the end of the answer's body.
     pub took_ms: u64,
-    /// Monotonic offset from the script's start when the request left.
     #[serde(skip)]
     pub sent_at: Duration,
-    /// From the script's start to the end of the answer's body.
     #[serde(rename = "ended_ms", serialize_with = "duration_ms")]
     pub ended_at: Duration,
 }
 
 impl Answer {
-    /// The answer of a request that got none.
     fn none(why: String) -> Self {
         Self {
             body: why,
@@ -103,17 +86,14 @@ impl Answer {
         }
     }
 
-    /// Whether an answer came at all.
     pub fn came(&self) -> bool {
         self.status != 0
     }
 
-    /// The code in the body: `error.code` of an error's envelope.
     pub fn code(&self) -> Option<String> {
         error_code(&self.body)
     }
 
-    /// The answer in a few words, for a finding.
     pub fn in_short(&self) -> String {
         const WIDTH: usize = 160;
         let body: String = self.body.chars().take(WIDTH).collect();
@@ -125,83 +105,56 @@ impl Answer {
     }
 }
 
-/// The code in an error response body: `error.code` of the envelope.
 pub(crate) fn error_code(body: &str) -> Option<String> {
     let body: Value = serde_json::from_str(body).ok()?;
     body["error"]["code"].as_str().map(str::to_string)
 }
 
-/// Gateway metrics snapshots captured around an accepted `spec` step.
 #[derive(Debug, Clone)]
 pub struct SpecEdit {
-    /// Index of the accepted `Step::Spec` in `cell.script`.
     pub step_index: usize,
-    /// Gateway metrics scraped just before replacing the spec file.
     pub before_page: Vec<Sample>,
-    /// Monotonic offset from the script's start after `before_page` was scraped.
     pub before_at: Duration,
-    /// Gateway metrics scraped once the new spec took effect.
     pub after_page: Vec<Sample>,
-    /// Monotonic offset from the script's start before `after_page` was scraped.
     pub after_at: Duration,
 }
 
-/// What a cell's run saw.
 #[derive(Debug, Default, Serialize)]
 pub struct Seen {
-    /// The answers to each send whose answers are read, by the send's name,
-    /// in the order of its requests.
     pub answers: BTreeMap<String, Vec<Answer>>,
-    /// How many requests of the gateway each worker says it received, by
-    /// the worker's name. The harness's own requests to a worker are left
-    /// out.
     pub received: BTreeMap<String, u64>,
-    /// How many of the script's own requests each worker counted, by the
-    /// worker's name: `received` leaves these out.
     pub own: BTreeMap<String, u64>,
-    /// Script-own requests a worker counted before its last `replace`.
     #[serde(skip)]
     pub own_before_replace: BTreeMap<String, u64>,
-    /// Every request the script sent and every worker receipt indexed by request ID.
     #[serde(default)]
     pub receipts: Receipts,
-    /// Decision origin summary when under a controller or with `explain.sample`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<Trace>,
-    /// The first gateway's metrics page once the script has ended.
     #[serde(skip)]
     pub metrics: Vec<Sample>,
-    /// Every other program's metrics page once the script has ended, by name.
     #[serde(skip)]
     pub metrics_of: BTreeMap<String, Vec<Sample>>,
-    /// The gateways' names, in the cell's order.
     #[serde(skip)]
     pub gateways: Vec<String>,
-    /// When each `mark` step ran, from the script's start.
     #[serde(
         rename = "marks_ms",
         skip_serializing_if = "BTreeMap::is_empty",
         serialize_with = "marks_ms"
     )]
     pub marks: BTreeMap<String, Duration>,
-    /// When each request of each open send ended, from the script's start, or
-    /// `None` where it stood open until the script ended.
     #[serde(
         rename = "open_ended_ms",
         skip_serializing_if = "BTreeMap::is_empty",
         serialize_with = "open_ended_ms"
     )]
     pub open_ended: BTreeMap<String, Vec<Option<Duration>>>,
-    /// Elapsed monotonic time from the script's start through the metrics scrapes.
     #[serde(skip)]
     pub duration: Duration,
-    /// Snapshots captured around each accepted `spec` step, in script order.
     #[serde(skip)]
     pub spec_edits: Vec<SpecEdit>,
 }
 
 impl Seen {
-    /// The metrics page of `name`.
     pub fn page(&self, name: &str) -> Option<&[Sample]> {
         if self.gateways.first().map(String::as_str) == Some(name) {
             Some(&self.metrics)
@@ -211,16 +164,12 @@ impl Seen {
     }
 }
 
-/// Runs the cell's script against its bed, draining open requests on any exit.
 pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     let (seen, ran) = run_to_end(cell, bed, client).await;
     ran.map(|()| seen)
 }
 
-/// Runs the cell's script, always draining open requests and keeping what was seen.
 pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, Result<()>) {
-    // The requests that stay open, and how many requests the script sent
-    // each worker itself, each of them counted by that worker.
     let started = Instant::now();
     // Keep `gw_open` alive across `end_open` so normal runs never trip watcher signals early.
     let mut gw_open = GatewayOpen::new();
@@ -335,8 +284,6 @@ async fn run_steps<'a>(
     own: &mut BTreeMap<&'a str, u64>,
     seen: &mut Seen,
 ) -> Result<()> {
-    // The count of requests held before a held send, and the requests the
-    // send holds: the `until` behind it waits for that count to rise.
     let mut held: Option<(f64, u64)> = None;
     let id_headers = cell.request_id_headers();
     for (index, step) in cell.script.iter().enumerate() {
@@ -520,10 +467,7 @@ async fn finish_seen(
     Ok(())
 }
 
-/// The gateway's share of the requests a worker counted: all of them less
-/// the script's own, each of which the worker had counted when its step
-/// ended. A count below the script's own would hide requests of the
-/// gateway, so it fails the run.
+/// A count below the script's own would hide requests of the gateway, so it fails the run.
 fn gateways_share(worker: &str, all: u64, own: u64) -> Result<u64> {
     all.checked_sub(own).with_context(|| {
         format!(
@@ -532,10 +476,6 @@ fn gateways_share(worker: &str, all: u64, own: u64) -> Result<u64> {
     })
 }
 
-/// `text` with its placeholders filled: `${n}` with the request's number,
-/// where the text is a request's own, and `${<worker>}` with the address
-/// the gateway knows that worker by. A placeholder that names neither stays
-/// as written.
 pub fn fill(text: &str, number: Option<u32>, bed: &Bed) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -555,19 +495,13 @@ pub fn fill(text: &str, number: Option<u32>, bed: &Bed) -> String {
     out
 }
 
-/// The count of requests ever held, over every admission and band: it
-/// rises once for each request at its hold, and never falls.
 const EVER_HELD: &str = "smg_policy_admission_requests_total";
 
-/// What [`EVER_HELD`] reads on a page, with no sample read as none held.
 fn held_so_far(page: &[Sample]) -> f64 {
     let held = BTreeMap::from([("result".to_string(), "held".to_string())]);
     metrics::sum(page, EVER_HELD, &held).unwrap_or(0.0)
 }
 
-/// Drives `work` to its end while the open requests end beside it: one
-/// that failed ends the wait with its error, and one that ended well
-/// neither stops nor restarts `work`.
 async fn beside_open<T>(
     open: &mut JoinSet<Result<()>>,
     work: impl Future<Output = T>,
@@ -582,8 +516,6 @@ async fn beside_open<T>(
     }
 }
 
-/// The metrics page of `of`, or of the first gateway where none is named,
-/// read beside the open requests.
 async fn page_beside(
     open: &mut JoinSet<Result<()>>,
     client: &Client,

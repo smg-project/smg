@@ -1,31 +1,23 @@
-//! The backends of a rule and the weighted choice among them.
-
 use std::sync::Arc;
 
 use super::filter::RouteFilter;
 use crate::ObjectKey;
 
-/// The protocol a pool's endpoints speak (`spec.appProtocol`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AppProtocol {
-    /// HTTP/1.1, the default.
     #[default]
     Http,
-    /// HTTP/2 over cleartext (`kubernetes.io/h2c`).
     H2c,
 }
 
-/// A valid backend must be in the Route's namespace or permitted by a `ReferenceGrant`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendTarget {
-    /// A Kubernetes Service port.
     Service {
         namespace: String,
         name: String,
         port: u16,
         filters: Arc<[RouteFilter]>,
     },
-    /// An `InferencePool`, whose endpoints the gateway picks among itself.
     InferencePool {
         namespace: String,
         name: String,
@@ -35,7 +27,6 @@ pub enum BackendTarget {
 }
 
 impl BackendTarget {
-    /// The namespace and name of the backend.
     pub fn key(&self) -> ObjectKey {
         match self {
             Self::Service {
@@ -47,7 +38,6 @@ impl BackendTarget {
         }
     }
 
-    /// The filters applied only to requests sent to this backend.
     pub fn filters(&self) -> &[RouteFilter] {
         match self {
             Self::Service { filters, .. } | Self::InferencePool { filters, .. } => filters,
@@ -79,7 +69,6 @@ pub struct WeightedBackends {
 }
 
 impl WeightedBackends {
-    /// Supply backends in rule order. [`Self::backends()`] preserves that order.
     pub fn new(backends: Vec<WeightedBackend>) -> Self {
         let total = backends.iter().map(|b| u64::from(b.weight)).sum();
         Self { backends, total }

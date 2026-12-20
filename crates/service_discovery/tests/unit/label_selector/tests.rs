@@ -306,7 +306,6 @@ fn invalid_kubernetes_label_keys_and_values_are_rejected() {
         );
     }
 
-    // Boundary valid keys and values succeed, including empty label value and max lengths.
     let max_name = "a".repeat(63);
     let max_prefix = format!(
         "{}.{}.{}.{}",

@@ -87,7 +87,6 @@ pub use steps::{
     DRAIN_WORKERS_IN_STORE_STEP, REMOVE_WORKERS_FROM_STORE_STEP, WRITE_WORKERS_TO_STORE_STEP,
 };
 
-/// The provider name used by the host's own discovery source.
 pub const DISCOVERY: &str = "discovery";
 
 #[cfg(all(test, feature = "controller"))]

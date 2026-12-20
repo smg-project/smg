@@ -1,6 +1,3 @@
-//! The stage registry's cases of a scorer added in code: its factory, and
-//! the parameters a document writes under its name.
-
 use super::*;
 
 const PRICE_PATH: &str = "profiles.default.score[0].queue-price";
@@ -108,10 +105,6 @@ fn weight_is_absent_from_both_views_of_the_parameters() {
         .expect("the weight is outside the parameters");
 }
 
-/// A factory reads its parameters in one order whatever order the
-/// document wrote their keys in, at every depth: the order of the
-/// canonical bytes, which the digest reads. Two files that are one
-/// document by their digest hand a factory the same map.
 #[test]
 fn a_factory_reads_its_parameters_in_key_order() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));

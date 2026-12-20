@@ -1,7 +1,3 @@
-//! Rule "admitted work never passes a rate limit in any window": checked once
-//! per cell from the rate-limit counters over the script's span and from every
-//! sliding window of routed answers' monotonic `[sent_at, ended_at]` intervals.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
@@ -146,7 +142,6 @@ struct WindowExcess {
     window: Duration,
 }
 
-/// Maximum requests a policy token bucket can admit inside `window_secs`.
 pub(crate) fn max_admitted(rpm: u64, share: f64, burst_s: u64, window_secs: f64) -> u64 {
     let whole = (rpm as f64) * share * LIMIT_SLACK;
     let bucket = if burst_s >= 60 {
@@ -164,9 +159,6 @@ fn max_admitted_gateway(capacity: u64, rate_per_sec: u64, window_secs: f64) -> u
         .floor() as u64
 }
 
-/// Checks policy and gateway request rate limits for a loaded cell, using the
-/// startup spec for standalone request-ID restatement and per-edit intervals
-/// across any accepted `spec` steps.
 pub(crate) fn check_loaded(
     cell: &Loaded,
     seen: &Seen,
@@ -195,8 +187,6 @@ pub(crate) fn check_loaded(
     )
 }
 
-/// Checks policy and gateway request rate limits against the metrics page(s)
-/// and every sliding window of routed answers for a single spec.
 #[cfg(test)]
 pub(crate) fn check(
     cell: &Cell,
@@ -614,7 +604,6 @@ fn check_unchanged_run(
     run_end: usize,
     findings: &mut Vec<String>,
 ) {
-    // Check cross-edit counter deltas over every spanning sub-range of the unchanged run.
     for l in run_start..run_end {
         for r in (l + 1)..=run_end {
             let Some(passed) = passed_delta(intervals, limit, l, r) else {
@@ -741,8 +730,8 @@ fn check_pooled_windows(
 
 fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
     /// Matches the four kind amounts of `AdmissionRateLimit::amounts` in
-    /// `crates/grand_central/src/document/spec.rs`: stating any one makes
-    /// `Limit::with_kinds` set the `by_kind` that `Limit::succeed` compares.
+    /// `crates/grand_central/src/document/spec.rs`: stating any one makes `Limit::with_kinds` set
+    /// the `by_kind` that `Limit::succeed` compares.
     const KIND_FIELDS: [&str; 4] = [
         "output_tokens_per_minute",
         "uncached_tokens_per_minute",
@@ -971,8 +960,6 @@ fn check_policy_limit(
     }
 }
 
-/// The script's steps by who decides under them: first those under no controller, while the
-/// replica stood killed or frozen, then those under each process of the controller in turn.
 fn steps_by_process(cell: &Cell) -> Vec<Vec<usize>> {
     let (leader, mut by, mut under) = (cell.leader(), vec![Vec::new(); 2], 1);
     for (index, step) in cell.script.iter().enumerate() {
@@ -1386,8 +1373,6 @@ fn inbound_id_tenant(value: Option<EffectiveHeader>, step_index: usize, number: 
     }
 }
 
-/// Resolves the HTTP/1 header value the gateway observes, including defaults
-/// added by `script::send`, `reqwest` and `hyper`, with HTTP/1 OWS stripped.
 fn effective_header(
     send: &SendStep,
     step_index: usize,

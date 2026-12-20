@@ -98,7 +98,6 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
     task.await.expect("task ends cleanly");
 }
 
-/// Latched KV-relay failure at subscribe time falls back to `loads_only` once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_latched_relay_failure_falls_back_to_loads_only_and_delivers_load_records() {
     assert_falls_back_to_loads_only(
@@ -110,7 +109,6 @@ async fn a_latched_relay_failure_falls_back_to_loads_only_and_delivers_load_reco
     .await;
 }
 
-/// Mid-stream `FAILED_PRECONDITION` from a relay dial failure falls back to `loads_only`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mid_stream_relay_failure_falls_back_to_loads_only() {
     assert_falls_back_to_loads_only(
@@ -122,7 +120,6 @@ async fn a_mid_stream_relay_failure_falls_back_to_loads_only() {
     .await;
 }
 
-/// `UNIMPLEMENTED` on the events role falls back to `loads_only` when a load sink is attached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unimplemented_events_refusal_falls_back_to_loads_only() {
     assert_falls_back_to_loads_only(
@@ -132,7 +129,6 @@ async fn an_unimplemented_events_refusal_falls_back_to_loads_only() {
     .await;
 }
 
-/// Mid-stream `UNIMPLEMENTED` on the events role also falls back to `loads_only`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mid_stream_unimplemented_error_falls_back_to_loads_only() {
     assert_falls_back_to_loads_only(
@@ -144,7 +140,6 @@ async fn a_mid_stream_unimplemented_error_falls_back_to_loads_only() {
     .await;
 }
 
-/// Loads-only fallback after `FAILED_PRECONDITION` keeps the shared multi-rank roster so non-carrier ranks receive their loads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster() {
     let script = Script::Split {
@@ -207,7 +202,6 @@ async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster()
     );
 }
 
-/// Transient `INTERNAL` and `UNAVAILABLE` refusals keep retrying events without loads fallback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transient_internal_and_unavailable_refusals_keep_retrying_events_without_loads_fallback() {
     for status in [
@@ -288,7 +282,6 @@ where
     }
 }
 
-/// Without a load sink, relay-failure reopen honors the backoff instead of waking on traffic contacts.
 #[tokio::test(start_paused = true)]
 async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() {
     let (worker, _engine) = connected(Script::Refuse(Status::failed_precondition(
@@ -340,8 +333,6 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
     assert_eq!(backoff.delay_ms(), 800, "backoff grows after full wait");
 }
 
-/// A contact noted during the no-load-sink relay backoff must be drained before
-/// reopening so it cannot cancel the next subscribe call at `SUBSCRIBE_RETRY_GRACE`.
 #[tokio::test(start_paused = true)]
 async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
     let (worker, engine) = connected(Script::Sequence(vec![
@@ -408,7 +399,6 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
     assert_eq!(engine.calls().len(), 2);
 }
 
-/// A subsequent `FAILED_PRECONDITION` refusal after reopen logs its reason at debug level.
 #[traced_test]
 #[tokio::test(start_paused = true)]
 async fn repeated_relay_failure_logs_new_reason_at_debug_level() {

@@ -1,21 +1,11 @@
-//! GLM: reasoning between `<think>` and `</think>`, each call between `<tool_call>` and
-//! `</tool_call>` as its name and keyed arguments (`<arg_key>`, `<arg_value>`), typed by the
-//! request's tools, with nothing between the tags. Everything else is content; what a call block
-//! holds that the syntax cannot read (a tag out of its place, prose or Python where the name goes)
-//! is never content: refused and counted (`keyed`). The prompt opens
-//! the thought (`<|assistant|><think>`, whatever the request says: the template has no thinking
-//! switch, only `clear_thinking` for the history), so an empty thought writes `</think>` at once;
-//! a turn opens with `<|assistant|>`, so the prompt's replay starts there. The template strips the
-//! content's edges and writes the calls right after it, so a call follows the content's last byte.
-//! Recorded as `glm-5.3-flash` (zai-org/GLM-5.3-Flash). Ling writes the same syntax with newlines
-//! between the tags and under its own turn opener ([`ling()`](super::ling())).
+//! GLM: `<think>` reasoning and keyed `<tool_call>` blocks; the prompt opens the thought
+//! (`<|assistant|><think>`) whatever the request says, since the template has no thinking switch.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::keyed,
 };
 
-/// The GLM table.
 pub fn glm() -> Format {
     Format::new("glm")
         .terminal("think_open", "<think>")
@@ -68,17 +58,14 @@ mod tests {
         }])
     }
 
-    /// The generation prompt's tail: the turn opened, and its thought.
     const PROMPT: &str = "<|assistant|><think>";
 
-    /// A recorded output: an empty thought, no content, one call with a string and an object.
     const OUTPUT: &str = concat!(
         "</think><tool_call>ChaDri_change_drink<arg_key>drink_id</arg_key><arg_value>latte",
         "</arg_value><arg_key>new_preferences</arg_key><arg_value>",
         "{\"size\": \"large\", \"temperature\": \"hot\"}</arg_value></tool_call>"
     );
 
-    /// The tools of an agentic turn, as a coding agent declares them: strings, numbers, an array.
     fn coding_tools() -> Declared {
         let tool = |name: &str, parameters: serde_json::Value| Tool {
             tool_type: "function".to_string(),
@@ -114,10 +101,6 @@ mod tests {
         ])
     }
 
-    /// The assistant turns the model's chat template renders for a coding agent's requests,
-    /// after the prompt's `<think>`: a thought, content and three calls (strings and numbers), and
-    /// a thought and two calls with no content (a string and an array). What the template writes
-    /// for a request's `tool_calls` is what the table reads back.
     const AGENT_TURN: &str = concat!(
         "The user wants three things at once.</think>I'll read both files and check the status.",
         "<tool_call>Read<arg_key>file_path</arg_key><arg_value>/workspace/cli/help.go</arg_value>",
@@ -143,7 +126,6 @@ mod tests {
         drive(&mut Engine::new(glm(), declared), prompt, pieces)
     }
 
-    /// Each call's name and its arguments as a value, in order.
     fn calls_of(events: &[Event]) -> Vec<(String, serde_json::Value)> {
         events
             .iter()
@@ -208,8 +190,6 @@ mod tests {
 
     #[test]
     fn thinking_off_still_starts_inside_the_thought_the_prompt_opened() {
-        // The template has no thinking switch: the generation prompt ends with `<think>` whatever
-        // the request says, and the model closes the empty thought at once.
         let events = run(PROMPT, &["</think>Hello!"]);
         assert_eq!(
             events[..4],
@@ -261,9 +241,6 @@ mod tests {
 
     #[test]
     fn a_call_marker_inside_a_value_ends_the_call_so_the_forced_tag_keeps_it_out() {
-        // The engine's rule for every table (bellwether #16): a call's terminal inside a value is
-        // a terminal. The close quoted in a value ends the call there, the text after it is
-        // content, and a quoted call after it is a call; whole and at every cut alike.
         let tools: Vec<Tool> = ["save_note", "delete_file"]
             .iter()
             .map(|name| Tool {
@@ -303,8 +280,6 @@ mod tests {
             said.content,
             ", e.g.  is an example</arg_value></tool_call>"
         );
-        // So a forced or required call's tag never lets a value hold either marker: under the tag
-        // the model writes no value this table reads as a cut call and a call no tag allowed.
         let payload = glm()
             .grammar(&tools, true, false)
             .expect("a grammar")
@@ -328,7 +303,6 @@ mod tests {
             EngineFinish::Length,
         );
         assert_eq!(bytes(&events), output);
-        // The declared string streamed as it arrived and stays open: the client sees the cut.
         assert_eq!(arguments_of(&events, 0), r#"{"drink_id": "lat"#);
         assert!(events.iter().any(|event| matches!(
             event,
@@ -338,8 +312,6 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 1, .. })
         ));
-        // The model's own end of output there is no cut: the string and the object close, and
-        // one `Malformed { OpenAtTheStop }` event says the stop closed them.
         let stopped = run(PROMPT, &[output]);
         assert_eq!(bytes(&stopped), output);
         assert_eq!(arguments_of(&stopped, 0), r#"{"drink_id": "lat"}"#);
@@ -347,10 +319,6 @@ mod tests {
             event,
             Event::Malformed { text, why: MalformedReason::OpenAtTheStop } if text.text.is_empty()
         )));
-        // The same call cut inside its object value, which the assembler holds for its close:
-        // the member leaves as written, the cut member's key and bytes included, nothing of the
-        // call is a failed call's bytes, and the finish is `length`; whole, one character at a
-        // time and at every two-way cut.
         let output = concat!(
             "</think><tool_call>ChaDri_change_drink<arg_key>drink_id</arg_key><arg_value>latte",
             "</arg_value><arg_key>new_preferences</arg_key><arg_value>{\"size\": \"large\", \"temp"
@@ -453,7 +421,6 @@ mod tests {
                 ),
             ]
         );
-        // Every two-way split of the three-call turn says the same.
         let whole = calls_of(&run_with(coding_tools(), PROMPT, &[AGENT_TURN]));
         for cut in 1..AGENT_TURN.len() {
             let events = run_with(
@@ -468,10 +435,6 @@ mod tests {
 
     #[test]
     fn a_call_written_as_python_where_the_name_goes_names_no_call() {
-        // On agentic turns the model sometimes writes a call as Python inside the block's markers,
-        // whole, or cut short by a tag with the rest of the block after it. Neither is a name: the
-        // block names no call, its bytes are refused (never content, the failure counted by events
-        // of no bytes), and the well-formed call after it is the turn's one call.
         let output = concat!(
             "</think>I'll read both files.",
             "<tool_call>Read(filed_path</arg_key><arg_value>/workspace/reproduce_issue.java",
@@ -509,8 +472,6 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 0, .. })
         ));
-        // A whole pythonic call with a number and one with no arguments: no quote refuses
-        // these, only the parentheses rule does.
         for output in [
             "</think>Let me look:<tool_call>Read(offset=10)</tool_call>",
             "</think>Let me look:<tool_call>Ls()</tool_call>",
@@ -531,7 +492,6 @@ mod tests {
         }
     }
 
-    /// The tools of the recorded pythonic cases: a string, an array with an object.
     fn stock_tools() -> Declared {
         let tool = |name: &str, parameters: serde_json::Value| Tool {
             tool_type: "function".to_string(),
@@ -563,15 +523,6 @@ mod tests {
         ])
     }
 
-    /// A call written as Python inside the block's markers, right after the thought, as the
-    /// recorded cells show it: whole with one string, whole with nested arguments, and twice
-    /// with the second block cut by the end of the stream. None names a call: the block's bytes
-    /// are refused whole (the text where the name goes, then the marker that ended it, as the
-    /// call's own bytes; the opener that led into the block is the table's row), behind events
-    /// of no bytes, the first of them saying that text stands where the name should be; nothing
-    /// of the block is content, so the content is empty, and what an answer of nothing else
-    /// shows a client is the reader's decision. The same call in the template's own form is the
-    /// call, typed by the tool. Every chunking says the same.
     #[test]
     fn a_call_written_as_python_inside_the_tag_is_refused_whole_and_the_tagged_form_reads() {
         struct Case {
@@ -631,8 +582,6 @@ mod tests {
                 );
             }
         }
-        // The template's own form of the first case: the call, with the string the tool
-        // declares, and nothing refused.
         let output = concat!(
             "</think><tool_call>get_stock_info<arg_key>company</arg_key>",
             "<arg_value>Apple</arg_value></tool_call>"
@@ -657,12 +606,6 @@ mod tests {
         }
     }
 
-    /// A call written as Python inside the block's markers after the answer's text (the recorded
-    /// shape: a sentence, then the block): the text is content, and the block is refused whole as
-    /// when it stands alone (the text where the name goes, then the marker that ended it), behind
-    /// events of no bytes, the first saying that text stands where the name should be; the
-    /// content ends where the text does, and what a client sees of the block is the reader's
-    /// decision. Every chunking says the same.
     #[test]
     fn a_call_written_as_python_after_the_text_is_refused_whole_and_the_text_is_content() {
         let output =
@@ -699,7 +642,6 @@ mod tests {
         }
     }
 
-    /// A recorded output: one well-formed call whose last value close the model wrote twice.
     const RECORDED_STRAY_CLOSE: &str = concat!(
         "The user wants to perform a t-test between two datasets:\n- Dataset A: [12, 24, 36]\n",
         "- Dataset B: [15, 30, 45]\n\nI have the t_test function available. Let me call it with ",
@@ -708,8 +650,6 @@ mod tests {
         "[12, 24, 36]</arg_value><arg_key>dataset_B</arg_key><arg_value>[15, 30, 45]</arg_value>",
         "</arg_value></tool_call>",
     );
-    /// A recorded output: two well-formed calls, then two whose key tag never opened (the name,
-    /// then the key's close and a value).
     const RECORDED_KEY_NEVER_OPENED: &str = concat!(
         "The user wants to know:\n1. President in 1980\n2. President in 2016\n3. Vice President ",
         "in 1975\n4. Vice President in 2011\n\nI have a tool `get_president_and_vp_for_year` ",
@@ -724,8 +664,6 @@ mod tests {
         "</tool_call><tool_call>get_president_and_vp_for_year</arg_key><arg_value>2011</arg_value>",
         "</tool_call>",
     );
-    /// A recorded output: a call whose keys are written `key: value` and closed by value closes,
-    /// then a well-formed one.
     const RECORDED_KEYS_CLOSED_BY_VALUE_CLOSES: &str = concat!(
         "The user wants to:\n1. Get transaction history for account '00125648' for the past 7 ",
         "days\n2. Calculate the total balance\n\nI have two tools available:\n- bank_getTransactionHistory ",
@@ -737,7 +675,6 @@ mod tests {
         "days: 7</arg_value></tool_call><tool_call>bank_calculate_balance<arg_key>account</arg_key>",
         "<arg_value>00125648</arg_value></tool_call>",
     );
-    /// A recorded output: two blocks written as Python with key closes inside, no call.
     const RECORDED_PYTHON_WITH_TAGS: &str = concat!(
         "The user wants me to calculate:\n1. 3^5 = 243\n2. 2^3 = 8\n\nThese are independent calculations, ",
         "so I can call the power function twice. Actually, I could make both calls in the same ",
@@ -745,8 +682,6 @@ mod tests {
         "math_power_function(base</arg_key>3,exponent</arg_key>5)</tool_call><tool_call>math_power_function(base</arg_key>",
         "2,exponent</arg_key>3)</tool_call>",
     );
-    /// A recorded output: prose where a name goes, closed by the next call's opener, then a
-    /// well-formed call; no content at all.
     const RECORDED_PROSE_THEN_A_CALL: &str = concat!(
         "The user wants to predict the evolutionary rate for Homo sapiens over the next 50 years ",
         "using the Darwin model. I have a tool called \"prediction_evolution\" that predicts ",
@@ -755,7 +690,6 @@ mod tests {
         "species</arg_key><arg_value>Homo sapiens</arg_value><arg_key>years</arg_key><arg_value>",
         "50</arg_value></tool_call>",
     );
-    /// A recorded output: one block whose name holds a space, with its pairs; no content.
     const RECORDED_NAME_WITH_A_SPACE: &str = concat!(
         "The user wants to know the probability of rolling a six on a six-sided die twice in ",
         "a row. I have a tool for this: probability_dice_roll with desired_number and number_of_rolls ",
@@ -765,7 +699,6 @@ mod tests {
         "<arg_key>desired_number</arg_key><arg_value>6</arg_value></tool_call>",
     );
 
-    /// The tools the recorded outputs were generated with, as far as the calls name them.
     fn recorded_tools() -> Declared {
         let tool = |name: &str, parameters: serde_json::Value| Tool {
             tool_type: "function".to_string(),
@@ -821,7 +754,6 @@ mod tests {
         ])
     }
 
-    /// The text of the refused call blocks, in order: the `Dropped { MalformedCall }` events.
     fn refused(events: &[Event]) -> String {
         events
             .iter()
@@ -835,7 +767,6 @@ mod tests {
             .collect()
     }
 
-    /// The malformed events, as (reason, text).
     fn malformed<'a>(events: &'a [Event<'_>]) -> Vec<(MalformedReason, &'a str)> {
         events
             .iter()
@@ -846,7 +777,6 @@ mod tests {
             .collect()
     }
 
-    /// The ways to read `output`: whole, character by character, and at every two-way cut.
     fn plans(output: &str) -> Vec<Vec<&str>> {
         let starts: Vec<usize> = output.char_indices().map(|(at, _)| at).skip(1).collect();
         let mut plans = vec![vec![output]];
@@ -862,17 +792,8 @@ mod tests {
         plans
     }
 
-    /// The call blocks a model botched, from the outputs a live cell recorded, and what the table
-    /// says of each, whole, character by character and at every two-way cut: the prose before the
-    /// blocks is the content, the calls the model wrote whole are the calls, a call whose pair was
-    /// botched keeps the pairs it read and gets no close (its arguments stay the members read,
-    /// open, or nothing when it read none: no whole call, which is how a client is told), and
-    /// nothing of a block reaches the content, its tags least of all; the failure is counted by
-    /// malformed events of no bytes, and what was refused is the debris the content once carried,
-    /// byte for byte.
     #[test]
     fn a_botched_block_leaves_no_debris_in_the_content_and_is_counted() {
-        /// What a call's arguments read as: a whole value, or nothing, every pair refused.
         enum Arguments {
             Whole(serde_json::Value),
             None,
@@ -985,13 +906,6 @@ mod tests {
         }
     }
 
-    /// The draw a fleet verifier once saw on the attributed syntax, on this one: a block that
-    /// names the tool and writes both values without their tag, so the syntax read no pair. The
-    /// call used to close as `{}`, a well-formed call under `tool_calls` with nothing on the wire
-    /// saying it had failed. Now it is no whole call: the syntax writes no close for it, so its
-    /// arguments are no JSON value, which a chat client's own reader refuses and the Responses
-    /// item says (`incomplete`); the refused bytes are counted and never content; the Messages
-    /// block keeps the `{}` a cut call's has, as the adapter's notes say.
     #[test]
     fn a_call_whose_every_pair_the_syntax_refused_is_no_whole_call_to_any_client() {
         use crate::adapt;
@@ -1036,7 +950,6 @@ mod tests {
             "{refused:?}"
         );
 
-        // Chat Completions: the call, under `tool_calls`, with arguments a strict reader refuses.
         let choice = adapt::chat::message(0, &events);
         assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
         assert_eq!(choice.message.content, None);
@@ -1049,7 +962,6 @@ mod tests {
             "{arguments:?} reads as a whole value"
         );
 
-        // Responses: the item says the call is incomplete.
         let output = adapt::responses::output("resp", &events);
         let items = serde_json::to_value(&output.items).expect("wire");
         assert_eq!(items.as_array().map(Vec::len), Some(1), "{items}");
@@ -1057,7 +969,6 @@ mod tests {
         assert_eq!(items[0]["name"], "add_integers", "{items}");
         assert_eq!(items[0]["status"], "incomplete", "{items}");
 
-        // Messages: the block carries `{}`, as a cut call's does; the call is not refused.
         let message = adapt::messages::output(&events);
         assert!(message.refused.is_empty(), "{:?}", message.refused);
         let blocks = serde_json::to_value(&message.content).expect("wire");
