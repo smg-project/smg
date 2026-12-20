@@ -4,7 +4,7 @@
 //! - The host builds one bounded view per decision in a reused buffer. The view has no host
 //!   handles or callbacks except an optional borrowed hash ring. The decision and sample
 //!   clocks stay local. Only durations cross the wire for those clocks.
-//! - Validation resolves built-in and registered stage names once per [`spec`]
+//! - Validation resolves built-in and registered stage names once per [`document::PolicySpec`]
 //!   (`apiVersion: smg.policy/v1`, no `kind`). Read [`document::Needs`] at apply time.
 //!   Without `view.routing_key`, use the binding's sessions headers or no key if it has no rule.
 //! - Scorers and pickers allocate nothing per decision. A decision alone books nothing; issuing
@@ -16,13 +16,11 @@
 //!   Terms only increase. Shards check [`service::elector::Fence`] before sending each decision.
 //!
 //! `controller` enables the gRPC server and `follower` the gateway side alone. Both enable
-//! `protocol`, `worker-host` and `in-process`. `client` enables both sides. A follower can call
+//! `protocol`, `worker-host` and `in-process`. A follower can call
 //! `InProcess::place_asked` then `Asked::place`. See `Asked::unavailable` for missing answers.
 //!
 //! Public items normally have one import path. `service::controller` also exports three protocol
-//! constants. For one release the old paths still work alongside `spec` for `document`,
-//! `plugins::grpc::PluginSpec` for `GrpcPluginSpec`, `service::link_keeper` for `worker_follower`
-//! and `LinkKeeperSettings` for `WorkerFollowerSettings` in that module.
+//! constants.
 
 // Mark public enums and structs non-exhaustive. Explain closed types at their declarations
 // and pending exceptions there or at the module head. Check by hand where lints are silent.
@@ -47,8 +45,6 @@ pub mod store;
 pub mod tracking;
 #[cfg(feature = "worker-host")]
 pub mod worker_host;
-
-pub use self::document as spec;
 
 /// SplitMix64 is a stage's only randomness, so the trace seed replays the decision.
 /// Give each new draw site a distinct stream: [`Draw::new`] is the picker's,

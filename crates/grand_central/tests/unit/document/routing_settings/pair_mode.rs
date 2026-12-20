@@ -97,7 +97,7 @@ fn a_pair_mode_binds_a_single_request_behind_its_pairs_under_the_main_policy() {
         Ok(with_encode_side(document.clone()))
     );
 
-    // (no binding takes a single request, its place is the main policy's profile)
+    // Whether no binding takes a single request, and whether the main policy's profile takes it.
     let single_request = |document: &PolicySpec| {
         let applied = validated(document).expect("the controller takes the document");
         let place = applied.engine().place_for("", Phase::Single);

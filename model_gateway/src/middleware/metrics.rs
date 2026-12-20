@@ -3,9 +3,8 @@
 //! `HttpMetricsLayer` records per-request duration and the in-flight connection count via
 //! `InFlightRequestTracker`. The path label is the matched axum route template (or `"other"` when
 //! unmatched) to bound metric cardinality. It is the outermost layer with a duty that ends with
-//! the response body, and the one that wraps the body: the `EdgeBody` it builds carries this
-//! layer's in-flight guard and response count with what the inner layers hand it (the request
-//! span, the admission permit, the SSE keep-alive), so a streamed frame crosses one wrapper.
+//! the response body, and wraps the body: the `EdgeBody` it builds carries this layer's in-flight
+//! guard and response count with what the inner layers hand it, so a frame crosses one wrapper.
 //!
 //! `smg_http_responses_total` counts a request once, when its outcome is known:
 //! - the response's status once the response has gone out in full (see `BodyProgress`);
@@ -18,9 +17,9 @@
 //!   connection first, before the response was produced or while its body was still streaming.
 //!
 //! The 499 also covers a request the server itself dropped before it answered: a handler that
-//! panicked (the edge stack catches no panic) and a connection cut by a forced shutdown look the
-//! same from here, a request's future dropped without a response. (A request still waiting for
-//! its handler when the shutdown's drain gives up is answered first, a 503 counted as that: see
+//! panicked (the edge stack catches no panic) and a connection cut by a forced shutdown both
+//! look like a request's future dropped without a response. (A request still waiting for its
+//! handler when the shutdown's drain gives up is answered first, a 503 counted as that: see
 //! `shutdown_notice`.)
 
 use std::{
@@ -81,8 +80,7 @@ pub const CLIENT_CLOSED_REQUEST_CODE: &str = "client_closed_request";
 pub const BODY_FAILED_CODE: &str = STREAM_ERROR_TYPE;
 
 /// The length a response declares for its body: its `Content-Length`, else what the body
-/// itself knows exactly. An HTTP/1.1 server stops asking for frames after that many bytes, so
-/// a body that has sent them has gone out in full whether or not its trailing `None` is polled.
+/// itself knows exactly. An HTTP/1.1 server stops asking for frames after that many bytes.
 fn declared_body_length(response: &Response) -> Option<u64> {
     response
         .headers()
@@ -91,10 +89,10 @@ fn declared_body_length(response: &Response) -> Option<u64> {
         .or_else(|| response.body().size_hint().exact())
 }
 
-/// Where a response body stands: the length its response declared and the data bytes out so
-/// far. The body has gone out in full at its last frame, or once the bytes add up to the
-/// declared length: the one rule by which the edge body counts the response and closes its
-/// span, so a response cannot count as complete and read as cut short.
+/// The declared length of a response body and the data bytes out so far. The body has gone out
+/// in full at its last frame, or once the bytes add up to the declared length, whether or not
+/// its trailing `None` is polled: the one rule by which the edge body counts the response and
+/// closes its span, so a response cannot count as complete and read as cut short.
 pub(crate) struct BodyProgress {
     declared: Option<u64>,
     sent: u64,
@@ -116,8 +114,8 @@ impl BodyProgress {
         self.sent
     }
 
-    /// A frame went out; `at_end` is the body's `is_end_stream` after it. Whether the body has
-    /// now gone out in full.
+    /// A frame went out; `at_end` is the body's `is_end_stream` after it. Whether the body is
+    /// now out in full.
     pub(crate) fn frame_out(&mut self, frame: &http_body::Frame<Bytes>, at_end: bool) -> bool {
         if let Some(data) = frame.data_ref() {
             self.sent = self.sent.saturating_add(data.len() as u64);
@@ -125,9 +123,8 @@ impl BodyProgress {
         self.out_in_full(at_end)
     }
 
-    /// Whether the body has gone out in full; `at_end` is the body's own word
-    /// (`is_end_stream`). Asked at the head, before any frame, it says whether the response has
-    /// nothing to send.
+    /// Whether the body has gone out in full; `at_end` is its `is_end_stream`. Asked at the
+    /// head, before any frame, it says whether the response has nothing to send.
     pub(crate) fn out_in_full(&self, at_end: bool) -> bool {
         at_end || self.declared.is_some_and(|declared| self.sent >= declared)
     }
@@ -176,22 +173,21 @@ where
     fn call(&mut self, req: Request) -> Self::Future {
         let method = method_to_static_str(req.method().as_str());
         let path = PathLabel::of(req.extensions());
-        // The request's entry stamp: read from the clock once, here. The layers inside read it
-        // from the request's scope (the access log's latency and the in-flight age count from
-        // it; see `request_start`).
+        // The request's entry stamp, read from the clock once, here. The layers inside read it
+        // from the request's scope (see `request_start`).
         let started = RequestStarted::now();
         let start = started.instant();
 
         let tracker = Arc::clone(&self.in_flight_request_tracker);
         let guard = tracker.track_from(start);
         Metrics::set_http_connections_active(tracker.len());
-        // Dropped with the future before the handler answered (what the server does when the
-        // client closed the connection), it counts the request as closed by the client.
+        // Dropped with the future before the handler answered, it counts the request as closed
+        // by the client.
         let outcome = ResponseOutcome::pending(path);
         // Called here, not from the future, so no per-request clone of the stack inside is kept
         // (a clone of a route is a heap copy of its service) and nothing boxes the route's
-        // future. The call runs under the stamp's sync scope and the future under its scoped
-        // future: the layers inside read the stamp from either.
+        // future. The call runs under the stamp's sync scope and the future under its scope:
+        // the layers inside read the stamp from either.
         DutyFuture::new(
             started.scope(started.sync_scope(|| self.inner.call(req))),
             EdgeDuty {
@@ -205,13 +201,12 @@ where
     }
 }
 
-/// The metrics layer's future: `F`, the route's future under the request's start in its task
-/// local, with the edge's bookkeeping as its duty.
+/// `F`, the route's future under the request's start in its task local, with the edge's
+/// bookkeeping as its duty.
 pub type HttpMetricsFuture<F> = DutyFuture<F, EdgeDuty>;
 
-/// What the metrics layer holds for a request between its arrival and the route's answer.
-/// Dropped with the future before the answer, it counts the request as closed by the client and
-/// releases its in-flight guard, setting the gauge from the tracker (`unanswered`).
+/// What the metrics layer holds for a request until the route answers. Dropped with the
+/// future before the answer, it counts the request as closed by the client (`unanswered`).
 pub struct EdgeDuty {
     method: &'static str,
     start: Instant,
@@ -221,8 +216,8 @@ pub struct EdgeDuty {
 }
 
 impl Duty for EdgeDuty {
-    /// The route answered: the response head is counted and the body wrapped once; an error of
-    /// the inner service releases the guard and counts nothing.
+    /// The route answered: the head is counted and the body wrapped once; an error of the
+    /// inner service releases the guard and counts nothing.
     fn answered<E>(self, answer: Result<Response, E>) -> Result<Response, E> {
         let Self {
             method,
@@ -243,14 +238,13 @@ impl Duty for EdgeDuty {
 
         outcome.head(&mut response);
 
-        // Hold the in-flight guard for the response BODY's lifetime, not the handler's:
-        // streaming handlers return their response immediately and keep generating from a
-        // detached task, and the guard is what `wait_for_drain()` and the age histogram
-        // observe.
+        // The in-flight guard is held for the response BODY's lifetime, not the handler's:
+        // streaming handlers return at once and keep generating from a detached task, and the
+        // guard is what `wait_for_drain()` and the age histogram observe.
         let progress = BodyProgress::new(&response);
         let duties = BodyDuties::take(&mut response);
-        // The head went out: at the access-log layer's stamp when that layer is in the stack
-        // (it hands the stamp over with the duties), else read here.
+        // The head went out: at the access-log layer's stamp when that layer hands one over
+        // with the duties, else read here.
         let head_at = duties.head_at.unwrap_or_else(clock_now);
         Metrics::record_http_duration(
             method,
@@ -264,9 +258,9 @@ impl Duty for EdgeDuty {
         Ok(Response::from_parts(parts, body))
     }
 
-    /// The route never answered: the request's future was dropped (what the server does when the
-    /// client closed the connection). The guard goes and the gauge follows; the outcome, dropped
-    /// with the rest, counts the request as closed by the client.
+    /// The route never answered: the request's future was dropped (what the server does when
+    /// the client closed the connection). The outcome, dropped with the rest, counts it as closed
+    /// by the client.
     fn unanswered(self) {
         let Self { tracker, guard, .. } = self;
         // Drop before reading len() so the gauge reflects the decrement.
@@ -275,9 +269,8 @@ impl Duty for EdgeDuty {
     }
 }
 
-/// What `smg_http_responses_total` counts for one request, recorded exactly once: the head's
-/// status once the response has gone out in full, the head's status with [`BODY_FAILED_CODE`]
-/// when its body failed after the head, a client-closed request when the client left first.
+/// What `smg_http_responses_total` counts for one request, recorded exactly once (the cases
+/// are in the module doc).
 pub(super) struct ResponseOutcome {
     path: PathLabel,
     /// The response head's status and gateway error code, once there is one.
@@ -300,8 +293,8 @@ impl ResponseOutcome {
 
     /// The response head is out: the status a completed response counts as. A request the
     /// extractors refused (its body, its query or its path) gets its `X-SMG-Error-Code` header
-    /// here: their one envelope, built in the protocols crate, names the code in the body and in
-    /// an extension, which this layer reads for every response.
+    /// here: their one envelope, built in the protocols crate, names the code in the body and
+    /// in an extension.
     pub(super) fn head(&mut self, response: &mut Response) {
         let code = error_code_label(response).to_owned();
         if !code.is_empty() && extract_error_code_from_response(response).is_empty() {
@@ -324,8 +317,8 @@ impl ResponseOutcome {
         }
     }
 
-    /// The body failed after the head went out: count the head's status,
-    /// with the failure named unless the head carried a gateway error code.
+    /// The body failed after the head went out: count the head's status; the failure is
+    /// named unless the head carried a gateway error code.
     pub(super) fn body_failed(&mut self) {
         if std::mem::replace(&mut self.recorded, true) {
             return;
@@ -360,9 +353,8 @@ impl ResponseOutcome {
 
 impl Drop for ResponseOutcome {
     fn drop(&mut self) {
-        // Still pending at drop: the request's future went away before the handler answered, as
-        // the server does when the client closed the connection (and, rarely, when a handler
-        // panicked or a forced shutdown cut it: the module doc).
+        // Still pending at drop: the request's future went away before the handler answered (a
+        // client that closed the connection; rarely a panic or forced shutdown: the module doc).
         self.client_closed();
     }
 }
@@ -379,9 +371,8 @@ pub(super) fn matched_path_label(extensions: &http::Extensions) -> &str {
 /// The path label of a request that matched no route.
 const UNMATCHED_PATH_LABEL: &str = "other";
 
-/// The bounded path label ([`matched_path_label`]) a request's response is counted under: the
-/// matched route's own template, shared with the router (a clone is a reference count, not a
-/// copy of the text), or a constant.
+/// The bounded path label ([`matched_path_label`]) a response is counted under: the matched
+/// route's own template (a clone is a reference count, not a copy), or a constant.
 #[derive(Clone, Debug)]
 pub(super) enum PathLabel {
     Matched(MatchedPath),
@@ -408,7 +399,6 @@ impl PathLabel {
 #[path = "../../tests/unit/middleware/metrics/tests.rs"]
 mod tests;
 
-/// Tests that `smg_http_responses_total` counts a request once, at its outcome.
 #[cfg(test)]
 #[path = "../../tests/unit/middleware/metrics/client_closed_tests.rs"]
 mod client_closed_tests;

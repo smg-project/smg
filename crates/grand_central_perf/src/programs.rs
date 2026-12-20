@@ -268,8 +268,9 @@ fn tree_table(tree: &Path) -> Result<(Table, String)> {
     Ok((table, text))
 }
 
-/// Publish all programs, the table and commit by one rename. A failure before the rename
-/// leaves the previous build current. An unlock error leaves the new build published.
+/// Publish all programs, the table and commit by one rename. A failure up to and including the
+/// rename leaves the previous build current. An unlock error leaves the new build published and
+/// named current.
 /// Concurrent builds of the same side are refused. Without `target`, Cargo chooses its target.
 ///
 /// Hold the new folder's exclusive lock from staging through publication or failed-build

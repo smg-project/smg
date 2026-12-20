@@ -5,8 +5,11 @@ use openai_protocol::{
 };
 
 use super::*;
-use crate::routers::grpc::common::responses::utils::{
-    assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+use crate::{
+    observability::logging::test_support::traced_lines_assert,
+    routers::grpc::common::responses::utils::{
+        assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+    },
 };
 
 mod logprobs;
@@ -1297,7 +1300,7 @@ fn the_output_text_carries_the_list_of_token_entries_only_when_requested() {
         assert_eq!(part["text"], text);
         assert_eq!(part.get("logprobs"), expected, "{output}");
         withheld += usize::from(include == scores && !stream && expected.is_none());
-        logs_assert(|lines| {
+        traced_lines_assert(|lines| {
             log_count(
                 lines,
                 &[

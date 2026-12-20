@@ -126,7 +126,7 @@ fn a_pairs_decode_decided_again_states_the_estimate_its_first_call_took() {
     }
 }
 
-/// Only the plain ring uses the target here. Rotation ignores the index and keeps the estimate.
+/// Only the plain ring reads the target number here. Rotation ignores it and keeps the estimate.
 #[test]
 fn a_pair_that_names_its_worker_takes_no_estimate_at_either_call() {
     let key =

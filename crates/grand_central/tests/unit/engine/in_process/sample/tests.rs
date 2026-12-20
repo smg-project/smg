@@ -113,7 +113,7 @@ fn a_sample_changes_no_answer() {
     }
 }
 
-/// Here no lease ID is needed for either the plain or the route-filtered pick.
+/// Here the plain pick needs no lease ID.
 #[test]
 fn a_kept_place_is_the_pick_as_it_was_taken() {
     let engine = hosted(&sampling("round_robin", 2));
@@ -150,6 +150,7 @@ fn a_kept_place_is_the_pick_as_it_was_taken() {
     );
 }
 
+/// A route-filtered pick needs no lease ID either.
 #[test]
 fn a_request_held_to_its_rules_workers_is_kept_as_the_pick_it_was() {
     let engine = hosted(&sampling("round_robin", 2));

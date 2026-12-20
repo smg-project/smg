@@ -1,5 +1,4 @@
-//! The classic router marks only the pair's IDs as tried on retry. An encode placement
-//! keeps its encoder references in item order until it ends.
+//! Encode requests placed by one call over their three lists: prefills, decodes and encoders.
 
 #[path = "encode/admission/admitted.rs"]
 mod admitted;
@@ -419,8 +418,10 @@ fn an_encode_request_is_placed_on_its_pair_and_on_each_items_encoder() {
         assert_eq!(placement.routing_key, Some("request-1"));
         let labels = (placement.profile, placement.decode_profile);
         assert_eq!(labels, ("prefill", Some("decode")));
+        // On retry the classic router marks only the pair's two workers as tried.
         let tried = (placement.id(), placement.decode_id());
         assert_eq!(tried, (prefill, Some(decode)));
+        // The placement holds its encoders, in item order, until it ends.
         assert_ne!(holders(), unnamed);
         assert_eq!(three.places(&placement.kept()).2, encoders);
         assert_eq!(holders(), unnamed);
