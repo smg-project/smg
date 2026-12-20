@@ -2,7 +2,7 @@ use std::{
     hash::BuildHasher,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Barrier,
     },
     thread,
 };
@@ -26,6 +26,49 @@ fn the_pool_holds_one_key_a_name() {
     let handle: TenantId = again.into();
     assert!(Arc::ptr_eq(&handle, &first));
     assert_eq!(handle.as_ref(), "http://one-key-a-name:8000");
+}
+
+#[test]
+fn concurrent_first_sight_intern_returns_one_key() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = if cfg!(miri) { 4 } else { 64 };
+
+    let names: Vec<String> = (0..ROUNDS)
+        .map(|round| format!("http://concurrent-first-sight-{round}:8000"))
+        .collect();
+    let barrier = Barrier::new(THREADS);
+
+    let per_thread: Vec<Vec<_>> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let names = &names;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut keys = Vec::with_capacity(ROUNDS);
+                    for name in names {
+                        barrier.wait();
+                        keys.push(intern_tenant(name));
+                    }
+                    keys
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("intern racer panicked"))
+            .collect()
+    });
+
+    for (round, name) in names.iter().enumerate() {
+        let first = &per_thread[0][round];
+        assert_eq!(first.as_ref(), name);
+        for thread_keys in &per_thread[1..] {
+            let key = &thread_keys[round];
+            assert!(key == first, "{name}: one key per name");
+            assert!(Arc::ptr_eq(key, first), "{name}: one handle per name");
+        }
+    }
+    assert!(per_thread[0][0] != per_thread[0][1]);
 }
 
 #[test]
