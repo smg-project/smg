@@ -44,6 +44,19 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     req.n.get_or_insert(1);
 }
 
+pub(super) fn prepare_resolved_k3(
+    req: &mut ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
+    req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
+    req.top_p.get_or_insert(DEFAULT_TOP_P);
+    req.presence_penalty.get_or_insert(0.0);
+    req.frequency_penalty.get_or_insert(0.0);
+    req.n.get_or_insert(1);
+    validate_sampling(req)?;
+    validate_thinking(req)?;
+    endless::validate_strict_tools(req)
+}
+
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if is_k3(&req.model) {
         validate_sampling(req)?;
@@ -170,7 +183,7 @@ fn on_role(code: &'static str, role: &str, rule: &str) -> validator::ValidationE
     )
 }
 
-fn is_k3_name(model: &str) -> bool {
+pub(super) fn is_k3_name(model: &str) -> bool {
     model.split('/').any(|segment| {
         super::starts_with_ignore_ascii_case(segment, "kimi-k3")
             || super::starts_with_ignore_ascii_case(segment, "kimi_k3")

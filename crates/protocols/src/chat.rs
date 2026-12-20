@@ -984,7 +984,7 @@ const SEARCHED_ALLOWED_ENTRIES: usize = 36;
 /// `provider`, the request's profile the caller derived. Only `none` and
 /// `auto` are allowed without tools; a named function must be declared; an
 /// allowed-tools choice names a mode and function tools only, each declared.
-fn validate_tool_choice(
+pub(crate) fn validate_tool_choice(
     req: &ChatCompletionRequest,
     provider: ProviderProfile,
     tool_choice: &ToolChoice,
@@ -1211,17 +1211,6 @@ impl ChatCompletionRequest {
             Some(narrowed) => Cow::Owned(narrowed),
             None => tools,
         }
-    }
-
-    /// Validate `tool_choice` against the tools visible under `provider`.
-    pub fn validate_tool_choice_for(
-        &self,
-        provider: ProviderProfile,
-    ) -> Result<(), validator::ValidationError> {
-        let Some(tool_choice) = &self.tool_choice else {
-            return Ok(());
-        };
-        validate_tool_choice(self, provider, tool_choice)
     }
 }
 

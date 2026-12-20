@@ -544,3 +544,84 @@ async fn a_shadowed_flash_alias_chain_does_not_allow_tool_reference_on_glm52() {
         )
     );
 }
+
+#[tokio::test]
+async fn an_active_glm53_alias_over_a_shadowed_minimax_alias_maps_minimal_effort_to_low() {
+    const FAST: &str = "active-glm53-chain/fast";
+    const PROD: &str = "active-glm53-chain/prod";
+    ProviderProfile::register_model_aliases([
+        (FAST, PROD),
+        ("active-glm53-chain/glm-5.3", PROD),
+        (PROD, "active-glm53-chain/MiniMax-M3"),
+    ]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(FAST)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    assert_eq!(
+        minimal_effort_prompts(&router, &seen, FAST).await,
+        [[EFFORT_ID, LOW_ID]; 3].map(Vec::from)
+    );
+}
+
+#[tokio::test]
+async fn an_active_kimi_k3_alias_chain_rejects_endless_strict_system_tool_before_dispatch() {
+    const FAST: &str = "active-k3-chain/fast";
+    const PROD: &str = "active-k3-chain/prod";
+    ProviderProfile::register_model_aliases([
+        (FAST, PROD),
+        ("active-k3-chain/kimi-k3", PROD),
+        (PROD, "active-k3-chain/backup"),
+    ]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(FAST)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let endless_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "recurse",
+            "strict": true,
+            "parameters": {
+                "type": "object",
+                "properties": {"next": {"$ref": "#"}},
+                "required": ["next"],
+                "additionalProperties": false
+            }
+        }
+    });
+    let chat: ChatCompletionRequest = validated(json!({
+        "model": FAST,
+        "messages": [
+            {"role": "system", "content": "", "tools": [endless_tool]},
+            {"role": "user", "content": "recurse"}
+        ],
+        "tool_choice": "required",
+    }))
+    .await;
+    let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+    assert_eq!(
+        (
+            status,
+            payload["error"]["code"].as_str(),
+            payload["error"]["param"].as_str(),
+            prompt_sent(&seen).is_some(),
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("invalid_function_parameters"),
+            Some("messages[0].tools[0].function.parameters"),
+            false,
+        )
+    );
+}

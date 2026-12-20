@@ -111,6 +111,25 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     req.other.remove(TOOL_STREAM);
 }
 
+pub(super) fn prepare_resolved_glm53(
+    req: &mut ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
+    req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
+    req.top_p.get_or_insert(DEFAULT_TOP_P);
+    for effort in super::effort_fields(req) {
+        if let Some(level) = glm53_level(effort) {
+            *effort = level.into();
+        }
+    }
+    validate_thinking_type(req, true)?;
+    validate_thinking_enabled(req)?;
+    validate_efforts(
+        req,
+        |effort| glm53_level(effort).is_some(),
+        "low, high or max, or minimal, medium or xhigh",
+    )
+}
+
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if is_glm53_flash(&req.model) {
         validate_flash_sampling(req)?;

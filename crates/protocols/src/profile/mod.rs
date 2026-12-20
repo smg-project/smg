@@ -264,19 +264,47 @@ impl ProviderProfile {
         canonical: Option<&str>,
         effort: &'a str,
     ) -> &'a str {
-        if self == Self::Zai {
-            let is_glm53 = if Self::from_model_segments(requested) == Self::Zai {
-                zai::is_glm53_name(requested)
-            } else if let Some(served) = canonical {
-                served_model_under(served, zai::is_glm53_name)
-            } else {
-                zai::is_glm53(requested)
-            };
-            if is_glm53 {
-                return zai::glm53_level(effort).unwrap_or(effort);
-            }
+        if self == Self::Zai && self.is_resolved_series(requested, canonical, zai::is_glm53_name) {
+            return zai::glm53_level(effort).unwrap_or(effort);
         }
         effort
+    }
+
+    /// Revalidate `tool_choice` and apply resolved-model series rules (`GLM-5.3`, `Kimi K3`)
+    /// before Chat dispatch.
+    pub fn prepare_resolved_chat(
+        self,
+        req: &mut ChatCompletionRequest,
+        requested: &str,
+        canonical: Option<&str>,
+    ) -> Result<(), validator::ValidationError> {
+        if let Some(tool_choice) = &req.tool_choice {
+            crate::chat::validate_tool_choice(req, self, tool_choice)?;
+        }
+        match self {
+            Self::Zai if self.is_resolved_series(requested, canonical, zai::is_glm53_name) => {
+                zai::prepare_resolved_glm53(req)
+            }
+            Self::Kimi if self.is_resolved_series(requested, canonical, kimi::is_k3_name) => {
+                kimi::prepare_resolved_k3(req)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn is_resolved_series(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        matches: impl Fn(&str) -> bool,
+    ) -> bool {
+        if Self::from_model_segments(requested) == self {
+            matches(requested)
+        } else if let Some(served) = canonical {
+            served_model_under(served, matches)
+        } else {
+            served_under(requested, matches)
+        }
     }
 
     fn for_served_model(model: &str) -> Self {
@@ -421,32 +449,20 @@ impl ProviderProfile {
                         vendor_names.push(Arc::from(*alias));
                     }
                 }
-                // The name is a configured alias too: its contract is
-                // kept beside the alias, whichever was recorded first.
+                // The name is a configured alias too: keep its contract beside the alias.
                 Some(Registered::Alias {
                     contract,
                     contract_names,
                     ..
-                }) => match *contract {
-                    Some(existing) if existing != profile => {
-                        tracing::warn!(
-                            canonical,
-                            alias,
-                            kept = ?existing,
-                            ignored = ?profile,
-                            "model alias names a different vendor than an earlier alias of the same served model"
-                        );
-                    }
-                    Some(_) => {
-                        if !contract_names.iter().any(|name| name.as_ref() == *alias) {
-                            contract_names.push(Arc::from(*alias));
-                        }
-                    }
-                    None => {
-                        *contract = Some(profile);
+                }) => {
+                    let existing = *contract.get_or_insert(profile);
+                    if existing != profile {
+                        tracing::warn!(canonical, alias, kept = ?existing, ignored = ?profile,
+                            "model alias names a different vendor than an earlier alias of the same served model");
+                    } else if !contract_names.iter().any(|name| name.as_ref() == *alias) {
                         contract_names.push(Arc::from(*alias));
                     }
-                },
+                }
                 None => {
                     map.insert(
                         (*canonical).to_string(),

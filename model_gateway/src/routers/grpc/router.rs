@@ -269,7 +269,9 @@ impl GrpcRouter {
         // response metadata and parser selection to read.
         let canonical = self.worker_registry.resolve_model_alias(model_id);
         let provider = ProviderProfile::for_resolved_model(model_id, canonical.as_deref());
-        if let Err(err) = body.validate_tool_choice_for(provider) {
+        if let Err(err) =
+            provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, canonical.as_deref())
+        {
             return Err(openai_protocol::validated::validation_error_response(&err));
         }
         let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_string();
