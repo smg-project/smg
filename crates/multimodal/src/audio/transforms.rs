@@ -2019,12 +2019,62 @@ mod tests {
         }
     }
 
+    fn exact_resample_scalar_ref(samples: &[f32], src: usize, dst: usize) -> Vec<f32> {
+        use super::{
+            frexp_exponent, greatest_common_divisor, EXACT_RESAMPLE_COEFFICIENT_BITS,
+            EXACT_RESAMPLE_SAMPLE_BITS, PI,
+        };
+
+        if samples.is_empty() || src == dst {
+            return samples.to_vec();
+        }
+        let gcd = greatest_common_divisor(src, dst);
+        let (orig, new) = (src / gcd, dst / gcd);
+        let out_len = ((samples.len() as u128 * new as u128).div_ceil(orig as u128)) as usize;
+        let base = orig.min(new) as f64 * 0.99;
+        let width = (6.0 * orig as f64 / base).ceil() as usize;
+        let klen = 2 * width + orig;
+        let exp = frexp_exponent(samples.iter().fold(0.0_f32, |p, &s| p.max(s.abs())));
+        let s_scale = 2f64.powi(EXACT_RESAMPLE_SAMPLE_BITS - exp);
+        let out_scale =
+            2f64.powi(exp - EXACT_RESAMPLE_SAMPLE_BITS - EXACT_RESAMPLE_COEFFICIENT_BITS);
+        let c_scale = 2f64.powi(EXACT_RESAMPLE_COEFFICIENT_BITS);
+        let mut pad = vec![0_i64; samples.len() + klen];
+        for (slot, &s) in pad[width..width + samples.len()].iter_mut().zip(samples) {
+            *slot = (f64::from(s) * s_scale).round_ties_even() as i64;
+        }
+        let taps: Vec<Vec<i64>> = (0..new)
+            .map(|phase| {
+                (0..klen)
+                    .map(|k| {
+                        let t = (((k as f64 - width as f64) / orig as f64
+                            - phase as f64 / new as f64)
+                            * base)
+                            .clamp(-6.0, 6.0);
+                        let r = t * PI;
+                        let sinc = if r == 0.0 { 1.0 } else { r.sin() / r };
+                        let win = (t * PI / 6.0 / 2.0).cos().powi(2);
+                        (sinc * win * (base / orig as f64) * c_scale).round_ties_even() as i64
+                    })
+                    .collect()
+            })
+            .collect();
+        (0..out_len)
+            .map(|i| {
+                let (win, phase) = (&pad[(i / new) * orig..][..klen], i % new);
+                let acc: i128 = win
+                    .iter()
+                    .zip(&taps[phase])
+                    .map(|(&s, &c)| i128::from(c) * i128::from(s))
+                    .sum();
+                ((acc as f64) * out_scale) as f32
+            })
+            .collect()
+    }
+
     #[test]
     fn compacted_resample_matches_full_block_rows_bit_for_bit() {
-        use super::{
-            greatest_common_divisor, EXACT_RESAMPLE_COEFFICIENT_BITS, EXACT_RESAMPLE_SAMPLE_BITS,
-            PI, PI_F32,
-        };
+        use super::{greatest_common_divisor, PI_F32};
 
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         let pairs = [
@@ -2069,42 +2119,9 @@ mod tests {
                 bits(&ref32),
                 "{src}->{dst}"
             );
-
-            let base64 = orig.min(new) as f64 * 0.99;
-            let w64 = (6.0 * orig as f64 / base64).ceil() as usize;
-            let len64 = 2 * w64 + orig;
-            let exp = frexp_exponent(sig.iter().fold(0.0f32, |p, &s| p.max(s.abs())));
-            let s_scale = 2f64.powi(EXACT_RESAMPLE_SAMPLE_BITS - exp);
-            let out_scale =
-                2f64.powi(exp - EXACT_RESAMPLE_SAMPLE_BITS - EXACT_RESAMPLE_COEFFICIENT_BITS);
-            let c_scale = 2f64.powi(EXACT_RESAMPLE_COEFFICIENT_BITS);
-            let mut pad64 = vec![0_i64; sig.len() + len64];
-            for (slot, &s) in pad64[w64..w64 + sig.len()].iter_mut().zip(&sig) {
-                *slot = (f64::from(s) * s_scale).round_ties_even() as i64;
-            }
-            let ref64: Vec<f32> = (0..out_len)
-                .map(|i| {
-                    let (win, p) = (&pad64[(i / new) * orig..][..len64], (i % new) as f64);
-                    let acc: i128 = win
-                        .iter()
-                        .enumerate()
-                        .map(|(k, &s)| {
-                            let t = (((k as f64 - w64 as f64) / orig as f64 - p / new as f64)
-                                * base64)
-                                .clamp(-6.0, 6.0);
-                            let r = t * PI;
-                            let sinc = if r == 0.0 { 1.0 } else { r.sin() / r };
-                            let w = (t * PI / 6.0 / 2.0).cos().powi(2);
-                            let c = (sinc * w * (base64 / orig as f64) * c_scale).round_ties_even();
-                            i128::from(c as i64) * i128::from(s)
-                        })
-                        .sum();
-                    ((acc as f64) * out_scale) as f32
-                })
-                .collect();
             assert_eq!(
                 bits(&bandlimited_resample_exact(&sig, src, dst).unwrap()),
-                bits(&ref64),
+                bits(&exact_resample_scalar_ref(&sig, src, dst)),
                 "{src}->{dst}"
             );
         }
@@ -2160,13 +2177,14 @@ mod tests {
             (1_i128 << 53) - 1,
             1_i128 << 53,
             (1_i128 << 53) + 1,
+            i64::MAX as i128,
+            i64::MIN as i128,
             (1_i128 << 64) - 1,
+            -(u64::MAX as i128),
             1_i128 << 64,
             (1_i128 << 64) + 1,
         ];
-        for bits in [
-            53_u32, 54, 63, 64, 65, 105, 106, 107, 115, 116, 117, 126, 127,
-        ] {
+        for bits in 53_u32..=127 {
             let shift = bits.saturating_sub(53);
             let half = if shift > 0 { 1_u128 << (shift - 1) } else { 0 };
             for mant in [
@@ -2307,10 +2325,11 @@ mod tests {
 
         use super::super::{
             bandlimited_resample_exact, convolve_exact_strip, exact_limbs_supported,
-            i128_to_f64_exact, pack_exact_kernel_limbs, quantize_exact_strip,
-            quantize_exact_strip_limbs, KernelCache, PhaseSpan, PolyphaseKernel,
-            MAX_CACHED_KERNELS, MAX_CACHED_KERNEL_BYTES, MAX_RESAMPLE_KERNEL_LEN,
+            pack_exact_kernel_limbs, KernelCache, PhaseSpan, PolyphaseKernel, MAX_CACHED_KERNELS,
+            MAX_CACHED_KERNEL_BYTES, MAX_RESAMPLE_KERNEL_LEN,
         };
+        #[cfg(target_arch = "x86_64")]
+        use super::super::{quantize_exact_strip, quantize_exact_strip_limbs};
 
         #[cfg(target_arch = "x86_64")]
         fn limb_entries() -> usize {
@@ -2374,8 +2393,13 @@ mod tests {
                         };
                         let k_scalar = pack_exact_kernel_limbs(poly(taps.clone()), false).unwrap();
                         let k_limbs =
-                            pack_exact_kernel_limbs(poly(taps), exact_limbs_supported()).unwrap();
-                        assert_eq!(k_limbs.limbs, exact_limbs_supported());
+                            pack_exact_kernel_limbs(poly(taps.clone()), exact_limbs_supported())
+                                .unwrap();
+                        assert_eq!(
+                            k_limbs.limbs,
+                            exact_limbs_supported(),
+                            "{name} len={len} blocks={blocks}"
+                        );
 
                         let pad = if k_limbs.limbs { 3 } else { 0 };
                         let q_len = (blocks - 1) + len.max(1);
@@ -2407,6 +2431,8 @@ mod tests {
                             output_scale,
                             &mut out_scalar,
                         );
+                        #[cfg(target_arch = "x86_64")]
+                        let prev = limb_entries();
                         convolve_exact_strip(
                             &packed_q,
                             &k_limbs,
@@ -2416,12 +2442,42 @@ mod tests {
                             output_scale,
                             &mut out_limbs,
                         );
+                        #[cfg(target_arch = "x86_64")]
+                        if exact_limbs_supported() {
+                            assert!(limb_entries() > prev, "{name} len={len} blocks={blocks}");
+                        }
                         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                         assert_eq!(
                             bits(&out_limbs),
                             bits(&out_scalar),
                             "{name} len={len} blocks={blocks}"
                         );
+                        // Also exercise the portable/static-AVX2 limb walk directly in default builds.
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            let k_port = pack_exact_kernel_limbs(poly(taps), true).unwrap();
+                            assert!(k_port.limbs, "{name} len={len} blocks={blocks}");
+                            let mut port_q: Vec<i64> = raw_q[..q_len]
+                                .iter()
+                                .map(|&v| super::super::pack_sample_limbs(v))
+                                .collect();
+                            port_q.resize(q_len + 3, 0);
+                            let mut out_port = vec![0.0_f32; blocks];
+                            super::super::convolve_exact_strip_limbs_portable(
+                                &port_q,
+                                &k_port,
+                                1,
+                                1,
+                                blocks,
+                                output_scale,
+                                &mut out_port,
+                            );
+                            assert_eq!(
+                                bits(&out_port),
+                                bits(&out_scalar),
+                                "portable {name} len={len} blocks={blocks}"
+                            );
+                        }
                     }
                 }
             }
@@ -2473,77 +2529,74 @@ mod tests {
                 assert_eq!(a[0].to_bits(), b[0].to_bits(), "single tap hit={hit}");
                 assert_eq!(a[1].to_bits(), b[1].to_bits(), "single tap hit={hit}");
             }
-            // Out-of-range synthetic tap (`i64::MIN`) stays on the scalar road safely.
-            let oob = pack_exact_kernel_limbs(
-                PolyphaseKernel {
-                    key: (1, 1),
-                    kernel_len: 4,
-                    taps: vec![i64::MIN, 0, 0, 0],
-                    phases: vec![PhaseSpan {
-                        tap_start: 0,
-                        window_offset: 0,
-                        tap_len: 4,
-                    }],
-                    limbs: false,
-                },
-                true,
-            )
-            .unwrap();
-            assert!(!oob.limbs);
+            // Out-of-range taps and tap_len > 4,096 stay unpacked and match scalar.
+            let bad_taps: &[i64] = &[
+                -(1_i64 << 62) + (1_i64 << 31) - 1,
+                -(1_i64 << 62),
+                1_i64 << 62,
+                i64::MIN,
+                i64::MAX,
+            ];
+            let oob_q = vec![max_s; 8];
+            for &bad in bad_taps {
+                let mk_oob = |use_limbs| {
+                    pack_exact_kernel_limbs(
+                        PolyphaseKernel {
+                            key: (1, 1),
+                            kernel_len: 4,
+                            taps: vec![bad, 0, 0, 0],
+                            phases: vec![PhaseSpan {
+                                tap_start: 0,
+                                window_offset: 0,
+                                tap_len: 4,
+                            }],
+                            limbs: false,
+                        },
+                        use_limbs,
+                    )
+                    .unwrap()
+                };
+                let oob = mk_oob(true);
+                let ref_k = mk_oob(false);
+                assert!(!oob.limbs, "oob tap={bad}");
+                let (mut got, mut want) = (vec![0.0_f32; 2], vec![0.0_f32; 2]);
+                convolve_exact_strip(&oob_q, &oob, 1, 1, 2, output_scale, &mut got);
+                convolve_exact_strip(&oob_q, &ref_k, 1, 1, 2, output_scale, &mut want);
+                assert_eq!(got[0].to_bits(), want[0].to_bits(), "oob tap={bad}");
+                assert_eq!(got[1].to_bits(), want[1].to_bits(), "oob tap={bad}");
+            }
+            let over_len = 4_097_usize;
+            let mk_over = |use_limbs| {
+                pack_exact_kernel_limbs(
+                    PolyphaseKernel {
+                        key: (1, 1),
+                        kernel_len: over_len,
+                        taps: vec![1_i64; over_len],
+                        phases: vec![PhaseSpan {
+                            tap_start: 0,
+                            window_offset: 0,
+                            tap_len: over_len as u16,
+                        }],
+                        limbs: false,
+                    },
+                    use_limbs,
+                )
+                .unwrap()
+            };
+            let over_k = mk_over(true);
+            let over_ref = mk_over(false);
+            assert!(!over_k.limbs, "tap_len={over_len} must stay unpacked");
+            let over_q = vec![1_i64; over_len + 4];
+            let (mut got_over, mut want_over) = (vec![0.0_f32; 2], vec![0.0_f32; 2]);
+            convolve_exact_strip(&over_q, &over_k, 1, 1, 2, output_scale, &mut got_over);
+            convolve_exact_strip(&over_q, &over_ref, 1, 1, 2, output_scale, &mut want_over);
+            assert_eq!(got_over[0].to_bits(), want_over[0].to_bits());
+            assert_eq!(got_over[1].to_bits(), want_over[1].to_bits());
             #[cfg(target_arch = "x86_64")]
             if exact_limbs_supported() {
                 assert!(
                     limb_entries() > before,
                     "AVX2 limb path was not entered on an AVX2 host"
-                );
-            }
-        }
-
-        #[test]
-        fn i128_to_f64_exact_matches_rust_cast_on_all_rounding_edges() {
-            let mut cases: Vec<i128> = vec![
-                0,
-                1,
-                -1,
-                i64::MAX as i128,
-                i64::MIN as i128,
-                u64::MAX as i128,
-                -(u64::MAX as i128),
-                i128::MAX,
-                i128::MIN,
-                i128::MIN + 1,
-            ];
-            for exp in 53_u32..=125 {
-                let base = 1_i128 << exp;
-                let ulp = 1_i128 << (exp - 52);
-                let half = ulp >> 1;
-                for v in [
-                    base,
-                    base + half - 1,
-                    base + half,
-                    base + half + 1,
-                    base + ulp + half - 1,
-                    base + ulp + half,
-                    base + ulp + half + 1,
-                    (base << 1) - 1,
-                    (base << 1) - half,
-                    (base << 1) - half - 1,
-                ] {
-                    cases.push(v);
-                    cases.push(-v);
-                }
-            }
-            let b126 = 1_i128 << 126;
-            let half126 = 1_i128 << 73;
-            for v in [b126, b126 + half126 - 1, b126 + half126, b126 + half126 + 1] {
-                cases.push(v);
-                cases.push(-v);
-            }
-            for x in cases {
-                assert_eq!(
-                    i128_to_f64_exact(x).to_bits(),
-                    (x as f64).to_bits(),
-                    "x={x:#x}"
                 );
             }
         }
@@ -2591,68 +2644,26 @@ mod tests {
             }
         }
 
-        fn exact_resample_scalar_ref(samples: &[f32], src: usize, dst: usize) -> Vec<f32> {
-            use std::f64::consts::PI;
-
-            use super::super::{
-                frexp_exponent, greatest_common_divisor, EXACT_RESAMPLE_COEFFICIENT_BITS,
-                EXACT_RESAMPLE_SAMPLE_BITS,
-            };
-
-            if samples.is_empty() || src == dst {
-                return samples.to_vec();
-            }
-            let gcd = greatest_common_divisor(src, dst);
-            let (orig, new) = (src / gcd, dst / gcd);
-            let out_len = (samples.len() * new).div_ceil(orig);
-            let base = orig.min(new) as f64 * 0.99;
-            let width = (6.0 * orig as f64 / base).ceil() as usize;
-            let klen = 2 * width + orig;
-            let exp = frexp_exponent(samples.iter().fold(0.0_f32, |p, &s| p.max(s.abs())));
-            let s_scale = 2f64.powi(EXACT_RESAMPLE_SAMPLE_BITS - exp);
-            let out_scale =
-                2f64.powi(exp - EXACT_RESAMPLE_SAMPLE_BITS - EXACT_RESAMPLE_COEFFICIENT_BITS);
-            let c_scale = 2f64.powi(EXACT_RESAMPLE_COEFFICIENT_BITS);
-            let mut pad = vec![0_i64; samples.len() + klen];
-            for (slot, &s) in pad[width..width + samples.len()].iter_mut().zip(samples) {
-                *slot = (f64::from(s) * s_scale).round_ties_even() as i64;
-            }
-            let taps: Vec<Vec<i64>> = (0..new)
-                .map(|phase| {
-                    (0..klen)
-                        .map(|k| {
-                            let t = (((k as f64 - width as f64) / orig as f64
-                                - phase as f64 / new as f64)
-                                * base)
-                                .clamp(-6.0, 6.0);
-                            let r = t * PI;
-                            let sinc = if r == 0.0 { 1.0 } else { r.sin() / r };
-                            let win = (t * PI / 6.0 / 2.0).cos().powi(2);
-                            (sinc * win * (base / orig as f64) * c_scale).round_ties_even() as i64
-                        })
-                        .collect()
-                })
-                .collect();
-            (0..out_len)
-                .map(|i| {
-                    let (win, phase) = (&pad[(i / new) * orig..][..klen], i % new);
-                    let acc: i128 = win
-                        .iter()
-                        .zip(&taps[phase])
-                        .map(|(&s, &c)| i128::from(c) * i128::from(s))
-                        .sum();
-                    ((acc as f64) * out_scale) as f32
-                })
-                .collect()
-        }
-
         #[test]
         fn exact_limbs_rates_and_boundary_lengths_match_scalar_bits() {
             #[cfg(target_arch = "x86_64")]
-            let before = limb_entries();
-            #[cfg(target_arch = "x86_64")]
             let (mut pos_vec_low, mut neg_vec_low, mut pos_tail_low, mut neg_tail_low) =
                 (false, false, false, false);
+            let mk_input = |len: usize| -> Vec<f32> {
+                // Alternating non-dyadic values keep low 20-bit sample limbs nonzero across signs and tails.
+                (0..len)
+                    .map(|i| {
+                        let mag =
+                            (((i * 61 + 13) % 1021) + 1) as f32 / (1003.0 * ((i % 7) + 1) as f32);
+                        if i % 2 == 0 {
+                            mag
+                        } else {
+                            -mag
+                        }
+                    })
+                    .collect()
+            };
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             for (src, dst) in [
                 (48_000, 24_000),
                 (44_100, 24_000),
@@ -2667,36 +2678,28 @@ mod tests {
                 (37_800, 24_000),
             ] {
                 for len in [0_usize, 1, 2, 3, 5, 7, 17, 171, 384] {
-                    // Alternating non-dyadic values keep low 20-bit sample limbs nonzero across signs and tails.
-                    let input: Vec<f32> = (0..len)
-                        .map(|i| {
-                            let mag = (((i * 61 + 13) % 1021) + 1) as f32
-                                / (1003.0 * ((i % 7) + 1) as f32);
-                            if i % 2 == 0 {
-                                mag
-                            } else {
-                                -mag
-                            }
-                        })
-                        .collect();
+                    let input = mk_input(len);
+                    #[cfg(target_arch = "x86_64")]
+                    let prev = limb_entries();
                     let got = bandlimited_resample_exact(&input, src, dst).unwrap();
-                    let want = exact_resample_scalar_ref(&input, src, dst);
-                    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    let want = super::exact_resample_scalar_ref(&input, src, dst);
                     assert_eq!(bits(&got), bits(&want), "{src}->{dst} len={len}");
                     if len == 0 {
                         continue;
                     }
-                    let mut q_plain = vec![0_i64; len];
-                    quantize_exact_strip(&input, 2f64.powi(40), &mut q_plain);
-                    let mut q_packed = vec![0_i64; len];
-                    quantize_exact_strip_limbs(&input, 2f64.powi(40), &mut q_packed);
                     #[cfg(target_arch = "x86_64")]
                     if exact_limbs_supported() {
+                        assert!(limb_entries() > prev, "{src}->{dst} len={len}");
+                        let mut q_plain = vec![0_i64; len];
+                        quantize_exact_strip(&input, 2f64.powi(40), &mut q_plain);
+                        let mut q_packed = vec![0_i64; len];
+                        quantize_exact_strip_limbs(&input, 2f64.powi(40), &mut q_packed);
                         let vec_end = len & !3;
                         for (idx, (&p, &r)) in q_packed.iter().zip(&q_plain).enumerate() {
                             assert_eq!(
                                 super::super::unpack_limbs(p, super::super::EXACT_SAMPLE_BITS),
-                                i128::from(r)
+                                i128::from(r),
+                                "{src}->{dst} len={len} idx={idx}"
                             );
                             if (p & super::super::EXACT_SAMPLE_MASK) != 0 {
                                 if idx < vec_end {
@@ -2711,13 +2714,26 @@ mod tests {
                     }
                 }
             }
+            for (src, dst) in [(48_000, 24_000), (16_000, 24_000)] {
+                for len in [32_767_usize, 32_768, 32_769] {
+                    let input = mk_input(len);
+                    #[cfg(target_arch = "x86_64")]
+                    let prev = limb_entries();
+                    let got = bandlimited_resample_exact(&input, src, dst).unwrap();
+                    let want = super::exact_resample_scalar_ref(&input, src, dst);
+                    assert_eq!(bits(&got), bits(&want), "{src}->{dst} len={len}");
+                    #[cfg(target_arch = "x86_64")]
+                    if exact_limbs_supported() {
+                        assert!(limb_entries() > prev, "{src}->{dst} len={len}");
+                    }
+                }
+            }
             #[cfg(target_arch = "x86_64")]
             if exact_limbs_supported() {
                 assert!(
                     pos_vec_low && neg_vec_low && pos_tail_low && neg_tail_low,
                     "packing test must cover nonzero low limbs for both signs in vectors and tails"
                 );
-                assert!(limb_entries() > before, "AVX2 limb path was not taken");
             }
         }
 
@@ -2736,15 +2752,15 @@ mod tests {
                     limbs: false,
                 }
             }
-            fn mk_two_phase(
+            fn mk_ten_phase(
                 key: (usize, usize),
             ) -> Result<PolyphaseKernel<i64>, super::super::TransformError> {
                 let mut p = mk_poly(key, 40_000);
-                p.phases = (0..2)
+                p.phases = (0..10)
                     .map(|i| PhaseSpan {
-                        tap_start: (i * 20_000) as u32,
+                        tap_start: (i * 4_000) as u32,
                         window_offset: 0,
-                        tap_len: 20_000,
+                        tap_len: 4_000,
                     })
                     .collect();
                 pack_exact_kernel_limbs(p, exact_limbs_supported())
@@ -2759,18 +2775,19 @@ mod tests {
                 assert_eq!(limbs.byte_size(), scalar.byte_size());
             }
 
-            // Two 20,000-tap phases = 320,016 B; 13 fit (4,160,208 B <= 4 MiB), 14th evicts by bytes.
+            // Ten 4,000-tap phases = 320,080 B; 13 fit (4,161,040 B <= 4 MiB), 14th evicts by bytes.
             let seq_cache = KernelCache::<i64>::new();
             let k1 = (101, 201);
             for i in 0..13_usize {
-                seq_cache
-                    .get_or_build((101 + i, 201 + i), || mk_two_phase((101 + i, 201 + i)))
+                let built = seq_cache
+                    .get_or_build((101 + i, 201 + i), || mk_ten_phase((101 + i, 201 + i)))
                     .unwrap();
+                assert_eq!(built.limbs, exact_limbs_supported());
             }
             assert_eq!(seq_cache.entries().len(), 13);
             assert!(seq_cache.entries().iter().any(|k| k.key == k1));
             seq_cache
-                .get_or_build((114, 214), || mk_two_phase((114, 214)))
+                .get_or_build((114, 214), || mk_ten_phase((114, 214)))
                 .unwrap();
             let seq_entries = seq_cache.entries();
             let seq_held: usize = seq_entries.iter().map(|k| k.byte_size()).sum();
@@ -2794,16 +2811,16 @@ mod tests {
                             .get_or_build(key, || {
                                 if id == 24 {
                                     let mut p = mk_poly(key, 600_000);
-                                    p.phases = (0..30)
+                                    p.phases = (0..150)
                                         .map(|i| PhaseSpan {
-                                            tap_start: (i * 20_000) as u32,
+                                            tap_start: (i * 4_000) as u32,
                                             window_offset: 0,
-                                            tap_len: 20_000,
+                                            tap_len: 4_000,
                                         })
                                         .collect();
                                     pack_exact_kernel_limbs(p, exact_limbs_supported())
                                 } else {
-                                    mk_two_phase(key)
+                                    mk_ten_phase(key)
                                 }
                             })
                             .unwrap();
