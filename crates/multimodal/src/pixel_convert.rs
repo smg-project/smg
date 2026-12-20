@@ -74,7 +74,7 @@ pub(crate) fn write_f32(
     write_u32(dst, src, block, tables);
 }
 
-/// Resolves a validated [`F16Formula`] against `tables` when runtime AVX2+F16C is active.
+/// Resolves a validated [`F16Formula`] against `tables` when [`crate::encoder_inputs::f16c_kernel_runs`] holds.
 pub(crate) fn f16_formula_for_tables(
     norm: &PixelNorm,
     tables: &[[u16; 256]; 3],
@@ -5233,11 +5233,12 @@ mod tests {
             assert_eq!(got_bf16, want_bf16, "{name} bf16 bytes");
             assert_eq!(f16_formula_probe::count() - b_bf16, 0, "{name} bf16 hits");
 
-            let want_f16 = proc
-                .preprocess(&[&img])
-                .unwrap()
-                .encoder_input
-                .write_as(EncoderDtype::Float16);
+            let two_pass_f16 = proc.preprocess(&[&img]).unwrap().encoder_input;
+            let want_f16: Vec<u8> = two_pass_f16
+                .as_f32()
+                .iter()
+                .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+                .collect();
             for rep in 0..2 {
                 let b0 = f16_formula_probe::count();
                 let got = proc

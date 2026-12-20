@@ -4164,6 +4164,7 @@ fn pixtral_append_wire_keeps_thread_scratch_within_24_kib() {
         (256, 160, EncoderDtype::BFloat16),
     ];
     if pixtral_f16_one_pass_expected() {
+        cases.push((128, 64, EncoderDtype::Float16));
         cases.push((160, 128, EncoderDtype::Float16));
         cases.push((256, 160, EncoderDtype::Float16));
     }

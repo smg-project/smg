@@ -17,7 +17,7 @@ use crate::{
         f16c_kernel_runs, f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput,
         ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
-    pixel_convert::{F16Formula, F16FormulaVerdict, PatchFormula, WireWriter},
+    pixel_convert::{F16Formula, F16FormulaVerdict, PatchFormula, StripWriter, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Below one 16-pixel AVX2 step, direct scalar conversion avoids vector setup overhead.
-const DIRECT_BF16_F32_MAX_PIXELS: usize = 15;
+const DIRECT_MAX_PIXELS: usize = 15;
 
 /// Wire byte threshold matching `buffer_pool`'s smallest pooled class (256 KiB).
 const APPEND_WIRE_MAX_BYTES: usize = 256 * 1024;
@@ -329,8 +329,8 @@ impl PixtralProcessor {
         dtype: EncoderDtype,
         f16_formula: Option<F16Formula>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        debug_assert_eq!(f16_formula.is_some(), dtype == EncoderDtype::Float16);
         let batch_size = images.len();
-        let elem = dtype.element_size();
         let norm = PixelNorm {
             channel_block: plane,
             ..self.norm
@@ -342,12 +342,12 @@ impl PixtralProcessor {
         let wire = if total < APPEND_WIRE_MAX_BYTES && plane <= WIRE_STRIP_PIXELS {
             let mut wire = buffer_pool::take_empty(total)
                 .map_err(|e| TransformError::ReserveRefused(e.to_string()))?;
-            if total_pixels <= DIRECT_BF16_F32_MAX_PIXELS {
+            if total_pixels <= DIRECT_MAX_PIXELS {
                 self.append_wire_images_direct(first, &images[1..], &norm, dtype, &mut wire)?;
             } else if let Some(formula) = f16_formula {
-                self.append_wire_images_f16(first, &images[1..], formula, &mut wire)?;
+                self.append_wire_images_striped(first, &images[1..], &formula, &mut wire)?;
             } else if let Some(writer) = self.writer_for(dtype) {
-                self.append_wire_images_striped(first, &images[1..], writer, elem, &mut wire)?;
+                self.append_wire_images_striped(first, &images[1..], writer, &mut wire)?;
             } else {
                 self.append_wire_images_direct(first, &images[1..], &norm, dtype, &mut wire)?;
             }
@@ -364,9 +364,9 @@ impl PixtralProcessor {
                     &mut wire,
                 )?;
             } else if let Some(formula) = f16_formula {
-                self.write_wire_images_f16_striped(
+                self.write_wire_images_striped(
                     (first, &images[1..]),
-                    formula,
+                    &formula,
                     plane,
                     image_bytes,
                     &mut wire,
@@ -376,7 +376,6 @@ impl PixtralProcessor {
                     (first, &images[1..]),
                     writer,
                     plane,
-                    elem,
                     image_bytes,
                     &mut wire,
                 )?;
@@ -438,12 +437,11 @@ impl PixtralProcessor {
     }
 
     #[inline(never)]
-    fn append_wire_images_striped(
+    fn append_wire_images_striped<W: StripWriter>(
         &self,
         first: Cow<'_, [u8]>,
         rest: &[&DynamicImage],
-        writer: &WireWriter,
-        elem: usize,
+        writer: &W,
         wire: &mut Vec<u8>,
     ) -> Result<(), TransformError> {
         #[cfg(test)]
@@ -451,6 +449,7 @@ impl PixtralProcessor {
             v.striped += 1;
             v.append_striped += 1;
         });
+        let elem = writer.element_size();
         let splitter = RgbSplitter::detect();
         let mut out = [0u8; 1024];
         let mut append_one = |resized: &[u8]| {
@@ -467,82 +466,6 @@ impl PixtralProcessor {
             append_one(&resized);
         }
         Ok(())
-    }
-
-    #[inline(never)]
-    fn append_wire_images_f16(
-        &self,
-        first: Cow<'_, [u8]>,
-        rest: &[&DynamicImage],
-        formula: F16Formula,
-        wire: &mut Vec<u8>,
-    ) -> Result<(), TransformError> {
-        #[cfg(test)]
-        tests::record_road(|v| {
-            v.striped += 1;
-            v.append_striped += 1;
-        });
-        let splitter = RgbSplitter::detect();
-        let mut out = [0u8; 512];
-        let mut append_one = |resized: &[u8]| {
-            with_split_planes(resized, splitter, |r, g, b| {
-                for (ch, src) in [(0, r), (1, g), (2, b)] {
-                    for chunk in src.chunks(256) {
-                        let bytes = chunk.len() * 2;
-                        formula.write_run(&mut out[..bytes], chunk, ch);
-                        wire.extend_from_slice(&out[..bytes]);
-                    }
-                }
-            });
-        };
-        append_one(&first);
-        drop(first);
-        for image in rest {
-            let resized = self.resized(image)?;
-            append_one(&resized);
-        }
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn write_wire_images_f16_striped(
-        &self,
-        (first, rest): (Cow<'_, [u8]>, &[&DynamicImage]),
-        formula: F16Formula,
-        plane: usize,
-        image_bytes: usize,
-        wire: &mut [u8],
-    ) -> Result<(), TransformError> {
-        #[cfg(test)]
-        tests::record_road(|v| v.striped += 1);
-        let splitter = RgbSplitter::detect();
-        let need = plane.min(WIRE_STRIP_PIXELS);
-        let plane_bytes = plane * 2;
-        with_strip_scratch(need, |r_buf, g_buf, b_buf| {
-            let mut write_one = |resized: &[u8], slot: &mut [u8]| {
-                let (r_dst, rest_slot) = slot.split_at_mut(plane_bytes);
-                let (g_dst, b_dst) = rest_slot.split_at_mut(plane_bytes);
-                for (idx, chunk) in resized.chunks(need * 3).enumerate() {
-                    let n = chunk.len() / 3;
-                    splitter.split(chunk, &mut r_buf[..n], &mut g_buf[..n], &mut b_buf[..n]);
-                    let off = idx * need * 2;
-                    let bytes = n * 2;
-                    formula.write_run(&mut r_dst[off..off + bytes], &r_buf[..n], 0);
-                    formula.write_run(&mut g_dst[off..off + bytes], &g_buf[..n], 1);
-                    formula.write_run(&mut b_dst[off..off + bytes], &b_buf[..n], 2);
-                }
-            };
-            let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
-            if let Some(slot) = slots.next() {
-                write_one(&first, slot);
-            }
-            drop(first);
-            for (image, slot) in rest.iter().zip(slots) {
-                let resized = self.resized(image)?;
-                write_one(&resized, slot);
-            }
-            Ok(())
-        })
     }
 
     #[inline(never)]
@@ -569,17 +492,17 @@ impl PixtralProcessor {
     }
 
     #[inline(never)]
-    fn write_wire_images_striped(
+    fn write_wire_images_striped<W: StripWriter>(
         &self,
         (first, rest): (Cow<'_, [u8]>, &[&DynamicImage]),
-        writer: &WireWriter,
+        writer: &W,
         plane: usize,
-        elem: usize,
         image_bytes: usize,
         wire: &mut [u8],
     ) -> Result<(), TransformError> {
         #[cfg(test)]
         tests::record_road(|v| v.striped += 1);
+        let elem = writer.element_size();
         let splitter = RgbSplitter::detect();
         let need = plane.min(WIRE_STRIP_PIXELS);
         let plane_bytes = plane * elem;
@@ -729,10 +652,10 @@ fn append_planes_direct(
 }
 
 #[inline]
-fn append_writer_plane(
+fn append_writer_plane<W: StripWriter>(
     wire: &mut Vec<u8>,
     src: &[u8],
-    writer: &WireWriter,
+    writer: &W,
     elem: usize,
     ch: usize,
     out: &mut [u8; 1024],
@@ -1343,9 +1266,14 @@ mod tests {
                         format!("{:?}", two_pass.model_specific),
                         "{label} ({dtype}): model_specific"
                     );
+                    let expected = if dtype == EncoderDtype::Float16 {
+                        f16_oracle(&two_pass.encoder_input)
+                    } else {
+                        two_pass.encoder_input.write_as(dtype)
+                    };
                     assert_eq!(
                         one_pass.encoder_input.write_as(dtype),
-                        two_pass.encoder_input.write_as(dtype),
+                        expected,
                         "{label} ({dtype}): wire bytes"
                     );
                 }
@@ -1557,11 +1485,12 @@ mod tests {
                 (336, 336, (0, 1)),
             ] {
                 let img = lcg_rgb_image(w, h, w ^ h);
-                let expected = unit_proc
-                    .preprocess(&[&img])
-                    .unwrap()
-                    .encoder_input
-                    .write_as(dtype);
+                let two_pass_input = unit_proc.preprocess(&[&img]).unwrap().encoder_input;
+                let expected = if dtype == EncoderDtype::Float16 {
+                    f16_oracle(&two_pass_input)
+                } else {
+                    two_pass_input.write_as(dtype)
+                };
                 let before = wire_road_counts();
                 let got = unit_proc
                     .preprocess_wire(&[&img], dtype)
@@ -1669,14 +1598,19 @@ mod tests {
         let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
         let max_scratch = 3 * WIRE_STRIP_PIXELS;
 
-        for (dtype, elem) in [(EncoderDtype::BFloat16, 2usize), (EncoderDtype::Float32, 4)] {
+        let mut cutoff_dtypes = vec![(EncoderDtype::BFloat16, 2usize), (EncoderDtype::Float32, 4)];
+        if f16c_kernel_runs() {
+            cutoff_dtypes.push((EncoderDtype::Float16, 2));
+        }
+        for (dtype, elem) in cutoff_dtypes {
             for (pixels, want_append) in [(WIRE_STRIP_PIXELS, 1usize), (WIRE_STRIP_PIXELS + 1, 0)] {
                 let img = lcg_rgb_image(pixels as u32, 1, pixels as u32 ^ 0x55);
-                let expected = unit_proc
-                    .preprocess(&[&img])
-                    .unwrap()
-                    .encoder_input
-                    .write_as(dtype);
+                let two_pass_input = unit_proc.preprocess(&[&img]).unwrap().encoder_input;
+                let expected = if dtype == EncoderDtype::Float16 {
+                    f16_oracle(&two_pass_input)
+                } else {
+                    two_pass_input.write_as(dtype)
+                };
                 assert_eq!(
                     expected.len(),
                     3 * pixels * elem,
@@ -1874,11 +1808,19 @@ mod tests {
         assert_eq!(wire_road_counts(), before, "refusals enter no wire road");
     }
 
-    /// A non-reproducing `float16` norm declines one-pass `Float16` and keeps scalar table bytes.
+    fn f16_oracle(input: &EncoderInput) -> Vec<u8> {
+        input
+            .as_f32()
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect()
+    }
+
+    /// A non-reproducing `float16` norm declines one-pass `Float16` on both FMA and non-FMA hosts.
     #[test]
     fn pixtral_non_reproducing_norm_declines_float16_one_pass() {
         let cfg = PreProcessorConfig {
-            image_mean: Some(vec![0.2, 0.2, 0.2]),
+            image_mean: Some(vec![0.51, 0.51, 0.51]),
             image_std: Some(vec![0.003, 0.003, 0.003]),
             ..checkpoint_config()
         };
