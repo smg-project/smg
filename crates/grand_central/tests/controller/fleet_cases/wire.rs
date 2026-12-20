@@ -1,6 +1,6 @@
 //! What crosses the link between a gateway and its controller: bytes and HTTP/2 frames each
 //! way, counted by a TCP proxy between the two. The measurements run by name:
-//! `cargo test -p smg-grand-central --features client --test fleet wire:: -- --ignored --nocapture --test-threads=1`.
+//! `cargo test -p smg-grand-central --features follower,controller --test fleet wire:: -- --ignored --nocapture --test-threads=1`.
 
 use std::{
     future::Future,

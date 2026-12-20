@@ -90,9 +90,9 @@ Many rows come at three sizes: 8, 64 and 512 candidates, or members of a pool.
 |---|---|
 | `elector` | The election's costs: the fence read before every decision, a holder's renewal, a follower's look, and a decision beside a renewing thread. |
 | `decide_stream` (feature `controller`) | A served controller's decision over loopback. The wire rows (round-trip percentiles, latency at an offered rate, decisions a second) do not run yet. Count cells read allocator calls a decision. |
-| `asked_placing` (feature `client`) | A request its host's own engine decides under a controller, over a session the bench serves: the placing, the kept side and the end told. Read by instructions. |
-| `asked_answered` (feature `client`) | A request the bench's controller answers: the call's two halves with the wait between them, the kept side, its dispatch and its end under the lease. Read by instructions. |
-| `asked_decode` (feature `client`) | A pair's decode asked again of the bench's controller behind its prefill: the call's second half on the kept decode side. Read by instructions. |
+| `asked_placing` (features `follower`, `controller`) | A request its host's own engine decides under a controller, over a session the bench serves: the placing, the kept side and the end told. Read by instructions. |
+| `asked_answered` (features `follower`, `controller`) | A request the bench's controller answers: the call's two halves with the wait between them, the kept side, its dispatch and its end under the lease. Read by instructions. |
+| `asked_decode` (features `follower`, `controller`) | A pair's decode asked again of the bench's controller behind its prefill: the call's second half on the kept decode side. Read by instructions. |
 | `kv_adapter` (feature `worker-host`) | A turn's two batches of cache events (its blocks stored, then evicted) through the worker host's adapter, beside the same writes on a bare index. |
 | `store_journal_parked` | A status write of the store's journal that wakes the replication feed's parked thread. Linux only, and it needs two CPUs. |
 

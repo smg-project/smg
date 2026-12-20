@@ -1,26 +1,11 @@
-//! Read-scaling benchmark from 1 to `--threads` (default 64) for three gateway read calls:
-//! `find_matches` on a 1-shard, 1,024-slot event index (20 workers holding an 88-block chain)
-//! and `match_and_insert_with` hits on warmed token and string trees (workload copied from
-//! `match_insert`; no check holds the two files equal). Measures warmed-hit routing calls only,
-//! not cold misses, event-index stores, or evictions.
-//!
-//! Each thread counts in a local so the bench shares no memory a read writes. The ladder runs
-//! twice, up and then down with rows reversed, and divides both runs by the row's higher
-//! 1-thread reading so a slowed 1-thread point cannot inflate % linear. On a quiet machine a
-//! wide gap on a scaling row indicates interference; a contending row can still read two states
-//! at low thread counts.
-//!
-//! Give the process one CPU of an idle core per thread (`taskset -c`): SMT siblings or
-//! scheduler sharing read as false scaling loss. Because the workspace denies unsafe code,
-//! `pin` invokes `taskset` on `/proc/thread-self`.
-//!
-//! `RESULT metric=reads_scale` reports the lowest top-thread mean % linear across the three
-//! rows and the gap (`spread`) between its two runs. `--lock` serializes reads behind one mutex
-//! to verify lost scaling is reported. Without `--bench`, as under
-//! `cargo test -p kv-index --bench reads`, smoke mode runs 64 reads per thread per point with
-//! no warm-up and no `RESULT`: a check that the rows run, not a measure. Spawn errors,
-//! pre-gate aborts, reader panics, non-positive/non-finite intervals, and zero-read points
-//! exit non-zero without printing `RESULT`.
+//! Read-scaling benchmark (1 to `--threads`, default 64) for three warmed-hit gateway reads:
+//! `find_matches` (1-shard, 1,024-slot index; 20 workers, 88-block chain) and token/string
+//! `match_and_insert_with` hits (copied from `match_insert`). Sweeps run up, then down in
+//! reverse row order, counting locally and dividing by each row's higher 1-thread reading. Give
+//! one CPU of an idle core per thread (`taskset -c`); `pin` runs `taskset` on `/proc/thread-self`.
+//! `RESULT metric=reads_scale` reports lowest top-thread mean % linear and `spread`; `--lock`
+//! wraps reads in one mutex. Without `--bench` (`cargo test -p kv-index --bench reads`), smoke
+//! runs 64 reads/thread per point (no warm-up, no `RESULT`); errors exit non-zero without it.
 #![expect(
     clippy::expect_used,
     reason = "a bench: a set-up step or a poisoned --lock mutex ends the run; no request runs it"
@@ -187,7 +172,6 @@ fn pin(cpu: usize) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// Holds readers until all arrive; `abort` wakes waiting readers at once on failure.
 struct StartGate {
     state: Mutex<GateState>,
     changed: Condvar,
@@ -257,7 +241,6 @@ impl StartGate {
     }
 }
 
-/// Aborts the start gate if a reader unwinds before reaching it.
 struct AbortOnDrop<'a> {
     gate: &'a StartGate,
     armed: bool,
@@ -271,16 +254,14 @@ impl Drop for AbortOnDrop<'_> {
     }
 }
 
-/// Timed mode shares one counting window after warm-up; smoke mode runs a fixed read count per
-/// thread so scheduler preemption cannot produce a zero-read sample.
+/// Timed shares one window; smoke runs a fixed read count per thread to avoid zero-read samples.
 #[derive(Clone, Copy)]
 enum Mode {
     Timed(Duration),
     Smoke(usize),
 }
 
-/// Explicitly join every scoped reader so `thread::scope` never panics implicitly and masks
-/// the error returned to `main`. Returns `None` if any reader panicked.
+/// Join all scoped readers so `thread::scope` cannot mask a returned error; `None` on panic.
 fn join_readers(readers: Vec<thread::ScopedJoinHandle<'_, u64>>) -> Option<u64> {
     let mut total = 0u64;
     let mut panicked = false;
