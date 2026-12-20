@@ -66,9 +66,8 @@ impl UpdatePoliciesStep {
     ) {
         if cache_aware && *worker.connection_mode() == ConnectionMode::Zmq {
             warn!(
-                "cache_aware policy for model {model_id} includes ZMQ worker {}: the ZMQ \
-                 transport has no KV-event stream, so cache tracking for it falls back to the \
-                 approximate prefix tree",
+                "Model {model_id} needs KV events, but ZMQ worker {} has no KV-event stream; \
+                 its cache events are not indexed",
                 worker.redacted_url()
             );
         }
@@ -674,7 +673,7 @@ mod tests {
 
     #[traced_test]
     #[test]
-    fn cache_aware_over_zmq_warns_that_kv_events_are_missing() {
+    fn zmq_worker_needing_kv_events_warns_that_kv_events_are_missing() {
         UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
             "glm-5.2",
             &worker("ipc:///tmp/smg-zmq/a.ipc", ConnectionMode::Zmq),
@@ -684,6 +683,8 @@ mod tests {
         assert!(logs_contain("has no KV-event stream"));
         assert!(logs_contain("glm-5.2"));
         assert!(logs_contain("ipc:///tmp/smg-zmq/a.ipc"));
+        assert!(!logs_contain("cache_aware"));
+        assert!(!logs_contain("approximate prefix tree"));
     }
 
     #[test]

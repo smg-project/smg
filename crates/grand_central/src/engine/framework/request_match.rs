@@ -205,7 +205,7 @@ impl RequestMatch {
         needs.prompt_size = self.prompt_size.is_some() || estimated;
         needs.token_hashes = estimated;
         needs.text_hashes = estimated;
-        needs.events = estimated && matches!(phase, Phase::Single | Phase::Prefill);
+        needs.events = estimated && phase.takes_estimate();
         needs.headers = self.header.is_some();
         needs
     }
