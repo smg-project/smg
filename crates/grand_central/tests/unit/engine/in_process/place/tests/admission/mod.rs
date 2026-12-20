@@ -1,12 +1,3 @@
-//! A send requires a ready worker. Any route rule must also admit that worker.
-//! A call gets at most three decisions. Try a whole decision's targets best first.
-//! If none can take the request, give up any lease by name before deciding again.
-//! With `not-tried`, skip missed and tried workers while alternatives remain.
-//! Without a route rule, later decisions have no admission hold.
-//! Classic selection applies the rule before the policy and has no pick to undo.
-//! After finding nobody available it tries once more if an accepted worker comes free.
-//! Even if all workers are vetoed, fallback still needs a ready worker whose breaker allows it.
-
 use super::*;
 use crate::{
     engine::sticky_sessions::SessionVerdict,
@@ -87,8 +78,6 @@ impl Picker for Turns {
     }
 }
 
-/// When only the session table hears leases, a plain request needs one worker read,
-/// whether the call asks for the key first or goes straight to a decision.
 #[test]
 fn a_place_under_a_table_that_alone_takes_a_word_stands_where_its_worker_turned() {
     for ahead in [true, false] {
@@ -124,7 +113,6 @@ fn a_place_under_a_table_that_alone_takes_a_word_stands_where_its_worker_turned(
     }
 }
 
-/// Sampling alone requires neither a second worker read nor a lease ID for a plain request.
 #[test]
 fn a_place_under_a_document_that_takes_no_word_stands_where_its_worker_turned() {
     let list = pool(2);
@@ -153,8 +141,6 @@ fn a_place_under_a_document_that_takes_no_word_stands_where_its_worker_turned() 
     assert_eq!(ids, LeaseId::OWN, "no id taken");
 }
 
-/// With one rank per worker, excluding the tried ID agrees with classic selection,
-/// which checks all ranks by base address. Round robin decides this retry whole.
 #[test]
 fn a_retry_is_placed_past_the_worker_it_tried() {
     let engine = hosted(preset("round_robin"));
@@ -174,7 +160,6 @@ fn a_retry_is_placed_past_the_worker_it_tried() {
 }
 
 /// The gateway counts tried engines even if they left, but names only listed workers.
-/// Classic gives this retry a separate list so it cannot advance the original rotation.
 #[test]
 fn a_retry_whose_tried_worker_left_the_list_takes_no_turn_of_it() {
     for workers in [4, DRAW_FROM, 64] {
@@ -207,7 +192,6 @@ fn a_retry_whose_tried_worker_left_the_list_takes_no_turn_of_it() {
     }
 }
 
-/// Issue the lease on the first target and record dispatch at the index actually taken.
 #[test]
 fn the_first_target_that_can_be_sent_to_is_taken() {
     let (engine, heard) = in_order(false);
@@ -234,8 +218,6 @@ fn the_first_target_that_can_be_sent_to_is_taken() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// With no alternative the next decision can repeat the targets. If no stage hears
-/// leases, there is no lease to issue or give up.
 #[test]
 fn a_decision_no_target_of_which_can_be_sent_to_is_given_up_by_name() {
     let (engine, heard) = in_order(false);
@@ -317,8 +299,6 @@ fn a_call_makes_three_decisions_at_most() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The request's own profile determines whether to check the list before picking.
-/// Here an accepted first pick costs one rule call even beside a turn-taking profile.
 #[test]
 fn the_routes_rule_is_asked_of_the_pick_alone_while_it_admits_it() {
     let engines = [
@@ -348,8 +328,6 @@ fn the_routes_rule_is_asked_of_the_pick_alone_while_it_admits_it() {
 
 #[test]
 fn a_worker_the_routes_rule_refuses_is_passed_over() {
-    // After a refusal, passthrough continues in order to the first eligible worker
-    // the rule accepts, without a second decision.
     let engine = hosted(preset("passthrough"));
     let list = pool(6);
     let members = PublishedList::new(Arc::clone(&list));
@@ -369,7 +347,6 @@ fn a_worker_the_routes_rule_refuses_is_passed_over() {
     let calls: Vec<_> = (0..6).map(id).collect();
     assert_eq!(*asked.borrow(), calls);
 
-    // Only ready targets face the rule here. If none pass, check the list, then recheck the pick.
     let (engine, heard) = in_order(false);
     let list = pool(8);
     list[0].set_status(WorkerStatus::NotReady);
@@ -396,8 +373,6 @@ fn a_worker_the_routes_rule_refuses_is_passed_over() {
     assert_eq!(heard.lock().as_slice(), said);
 }
 
-/// A plain bucket pick has no alternate. After refusal, decide again if the rule
-/// admits any workers. A retry naming a tried worker gets a whole decision.
 #[test]
 fn a_bucket_single_whose_one_target_cannot_be_sent_to_goes_to_another_worker() {
     let engine = hosted(preset("bucket"));
@@ -457,7 +432,6 @@ fn placed_under(
 
 type Fresh = fn() -> &'static InProcess;
 
-/// The second profile has no binding, so only the first can govern a request.
 fn beside(name: &str, other: &str) -> &'static InProcess {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
@@ -468,8 +442,6 @@ fn beside(name: &str, other: &str) -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// Round robin ignores scores. A score-only stage like this least-cost scorer can
-/// therefore be skipped, while least-load requires a whole decision.
 fn turning() -> [(&'static str, Fresh); 4] {
     fn scoring() -> InProcess {
         let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -519,7 +491,6 @@ fn turning() -> [(&'static str, Fresh); 4] {
     ]
 }
 
-/// As in classic selection, accepting everyone preserves the list's identity and rotation.
 #[test]
 fn a_rule_that_takes_every_worker_takes_the_lists_turn() {
     for (road, fresh) in turning() {

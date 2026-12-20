@@ -1,5 +1,3 @@
-//! A document supplies the parameters of a picker registered by its host.
-
 use smg_grand_central::{
     document::{PolicySpec, API_VERSION},
     engine::{
@@ -9,8 +7,6 @@ use smg_grand_central::{
     stages::{Best, Lifecycle, StageBuild, StageError, StageRegistry},
 };
 
-/// Passes over the first `rows` of the workers the filters left and picks
-/// the best of the rest.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PastFirst {
@@ -50,8 +46,6 @@ fn a_yaml_parameter_moves_the_pick() {
             Ok(Box::new(rule))
         })
         .expect("a free name");
-    // Three healthy rows, each with one more request in flight than the
-    // row before it: the first is the best by the scorer.
     let rows: Vec<Candidate> = (0..3)
         .map(|position| {
             let mut row = Candidate::default();
@@ -96,11 +90,8 @@ profiles:
             .targets
             .first()
             .expect("a target");
-        // The document passes over `past` rows: the best of the rest is
-        // the row at that place.
         assert_eq!(target.id, WorkerId(u64::from(past) + 70), "{past} rows");
     }
-    // What the factory refuses is refused at the parameter's own path.
     let refused = document(3)
         .validate_in(&catalog, &[])
         .expect_err("the factory takes two rows at most");
