@@ -277,8 +277,33 @@ fn non_plain_and_hostile_tiffs_fall_back_and_match_general_decoder() {
         assert_eq!(whole.as_bytes(), expected.as_bytes(), "{name}");
     }
 
-    // Extra tags that must force fallback.
-    let cases = [
+    for (name, file) in [
+        (
+            "unlisted_tag_65000",
+            build_tiff(false, 5, 4, 4, None, &[(65000, 3, 1, 7)], 0),
+        ),
+        (
+            "repeated_unlisted_tag_65000",
+            build_tiff(
+                false,
+                5,
+                4,
+                4,
+                None,
+                &[(65000, 3, 1, 7), (65000, 3, 1, 9)],
+                0,
+            ),
+        ),
+    ] {
+        let expected = general_tiff(&file).expect(name);
+        let direct = plain_tiff_into_pool(&file, (5, 4), u64::MAX).expect(name);
+        assert_eq!(direct.as_bytes(), expected.as_bytes(), "{name}");
+        let whole = decode_image_bytes(&file, None, TransparencyPolicy::KeepAlpha).expect(name);
+        assert_eq!(whole.as_bytes(), expected.as_bytes(), "{name} whole");
+    }
+
+    // Extra tags that must force fallback while `TiffDecoder` still decodes IFD0.
+    let ok_fallback_cases = [
         (
             "fill_order_2",
             build_tiff(false, 5, 4, 4, None, &[(266, 3, 1, 2)], 0),
@@ -288,35 +313,55 @@ fn non_plain_and_hostile_tiffs_fall_back_and_match_general_decoder() {
             build_tiff(false, 5, 4, 4, None, &[(317, 3, 1, 2)], 0),
         ),
         (
-            "sample_fmt_2",
-            build_tiff(false, 5, 4, 4, None, &[(339, 3, 1, 2)], 0),
-        ),
-        (
-            "extra_samples",
-            build_tiff(false, 5, 4, 4, None, &[(338, 3, 1, 1)], 0),
-        ),
-        (
             "tile_width",
             build_tiff(false, 5, 4, 4, None, &[(322, 4, 1, 16)], 0),
         ),
-        ("multi_ifd", build_tiff(false, 5, 4, 4, None, &[], 8)),
+        ("multi_ifd", build_tiff(false, 5, 4, 4, None, &[], 16)),
         (
             "dup_comp",
             build_tiff(false, 5, 4, 4, None, &[(259, 3, 1, 1)], 0),
         ),
+        (
+            "unknown_field_type_0",
+            build_tiff(false, 5, 4, 4, None, &[(65000, 0, 1, 0)], 0),
+        ),
+        (
+            "unknown_field_type_14",
+            build_tiff(false, 5, 4, 4, None, &[(65000, 14, 1, 0)], 0),
+        ),
     ];
-    for (name, file) in cases {
+    for (name, file) in ok_fallback_cases {
         assert!(
             plain_tiff_into_pool(&file, (5, 4), u64::MAX).is_none(),
             "{name}"
         );
-        let got = decode_same_result(&file);
-        let want = general_tiff(&file);
-        match (got, want) {
-            (Ok(a), Ok(b)) => assert_eq!(a.as_bytes(), b.as_bytes(), "{name}"),
-            (Err(a), Err(b)) => assert_eq!(a, b, "{name}"),
-            (g, w) => panic!("{name}: got={g:?} want={w:?}"),
-        }
+        let want = general_tiff(&file).expect(name);
+        let got = decode_same_result(&file).expect(name);
+        assert_eq!(got.as_bytes(), want.as_bytes(), "{name}");
+    }
+
+    let err_fallback_cases = [
+        (
+            "multi_ifd_self_cycle",
+            build_tiff(false, 5, 4, 4, None, &[], 8),
+        ),
+        (
+            "sample_fmt_2",
+            build_tiff(false, 5, 4, 4, None, &[(339, 3, 1, 2)], 0),
+        ),
+        (
+            "extra_samples_3spp",
+            build_tiff(false, 5, 4, 4, None, &[(338, 3, 1, 1)], 0),
+        ),
+    ];
+    for (name, file) in err_fallback_cases {
+        assert!(
+            plain_tiff_into_pool(&file, (5, 4), u64::MAX).is_none(),
+            "{name}"
+        );
+        let want = general_tiff(&file).expect_err(name);
+        let got = decode_same_result(&file).expect_err(name);
+        assert_eq!(got, want, "{name}");
     }
 
     // BigTIFF magic (43) must fall back.
@@ -331,9 +376,9 @@ fn non_plain_and_hostile_tiffs_fall_back_and_match_general_decoder() {
     for len in 0..small.len() {
         let trunc = &small[..len];
         assert!(plain_tiff_into_pool(trunc, (4, 3), u64::MAX).is_none());
-        let got = decode_same_result(trunc);
         let want = general_tiff(trunc);
-        assert_eq!(got.is_err(), want.is_err(), "trunc len={len}");
+        let got = decode_same_result(trunc);
+        assert!(want.is_err() && got.is_err(), "trunc len={len}");
     }
 
     let mut last_strip_base = build_tiff(false, 5, 4, 2, None, &[], 0);
@@ -348,7 +393,18 @@ fn non_plain_and_hostile_tiffs_fall_back_and_match_general_decoder() {
         ),
         expected_last
     );
-    assert!(plain_tiff_into_pool(&last_strip_base, (5, 4), u64::MAX).is_some());
+    let expected_strip_img = general_tiff(&last_strip_base).expect("last_strip_base");
+    let exact_limit = plain_tiff_into_pool(&last_strip_base, (5, 4), u64::from(expected_last))
+        .expect("strip byte count equal to intermediate_limit must take fast path");
+    assert_eq!(
+        exact_limit.as_bytes(),
+        expected_strip_img.as_bytes(),
+        "intermediate_limit exact boundary"
+    );
+    assert!(
+        plain_tiff_into_pool(&last_strip_base, (5, 4), u64::from(expected_last - 1)).is_none(),
+        "strip byte count above intermediate_limit must fall back"
+    );
     for (label, count) in [
         ("short_last_strip", expected_last - 1),
         ("zero_last_strip", 0),
@@ -360,13 +416,9 @@ fn non_plain_and_hostile_tiffs_fall_back_and_match_general_decoder() {
             plain_tiff_into_pool(&mutated, (5, 4), u64::MAX).is_none(),
             "{label}: fast path must refuse mismatched last-strip byte count {count}"
         );
-        let got = decode_same_result(&mutated);
-        let want = general_tiff(&mutated);
-        match (got, want) {
-            (Ok(a), Ok(b)) => assert_eq!(a.as_bytes(), b.as_bytes(), "{label}"),
-            (Err(a), Err(b)) => assert_eq!(a, b, "{label}"),
-            (g, w) => panic!("{label}: got={g:?} want={w:?}"),
-        }
+        let want = general_tiff(&mutated).expect(label);
+        let got = decode_same_result(&mutated).expect(label);
+        assert_eq!(got.as_bytes(), want.as_bytes(), "{label}");
     }
 }
 
@@ -381,6 +433,7 @@ fn every_single_byte_header_and_ifd_mutation_matches_general_decoder() {
     ];
     for (name, base) in files {
         let dir_end = base.len() - 4 * 3 * 3;
+        let (mut ok_count, mut err_count) = (0_usize, 0_usize);
         for at in 0..dir_end {
             for val in 0..=u8::MAX {
                 let mut mutated = base.clone();
@@ -399,6 +452,7 @@ fn every_single_byte_header_and_ifd_mutation_matches_general_decoder() {
                 let want = general_tiff(&mutated);
                 match (got, want) {
                     (Ok(a), Ok(b)) => {
+                        ok_count += 1;
                         assert_eq!(
                             (a.color(), a.width(), a.height(), a.as_bytes()),
                             (b.color(), b.width(), b.height(), b.as_bytes()),
@@ -406,13 +460,20 @@ fn every_single_byte_header_and_ifd_mutation_matches_general_decoder() {
                         );
                     }
                     (Err(a), Err(b)) if at >= 4 => {
+                        err_count += 1;
                         assert_eq!(a, b, "{name} at={at} val={val}: error text");
                     }
-                    (Err(_), Err(_)) => {}
+                    (Err(_), Err(_)) => {
+                        err_count += 1;
+                    }
                     (g, w) => panic!("{name} at={at} val={val}: got={g:?} want={w:?}"),
                 }
             }
         }
+        assert!(
+            ok_count > 0 && err_count > 0,
+            "{name}: {ok_count}/{err_count}"
+        );
     }
 }
 
@@ -441,7 +502,7 @@ fn plain_tiff_overwrites_every_byte_of_poisoned_pooled_buffer() {
                 "{name}: poisoned buffer must sit in pool"
             );
 
-            let got = decode_image_bytes(&file, None, TransparencyPolicy::KeepAlpha).expect(name);
+            let got = plain_tiff_into_pool(&file, (320, 320), u64::MAX).expect(name);
             assert_eq!(
                 got.as_bytes().as_ptr(),
                 ptr,
