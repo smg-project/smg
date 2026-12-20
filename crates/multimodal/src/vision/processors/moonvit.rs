@@ -2087,37 +2087,63 @@ mod tests {
         .expect("mismatch f16");
         assert_eq!(got_mm, want_mm);
 
-        // Stale road for different normalization falls back to the table road for `other`.
-        let mut other = default_params;
-        other.mean = [0.25; 3];
-        other.std = [0.5; 3];
-        let got_stale = super::preprocess_wire(
-            other,
-            &[&img],
-            None,
-            EncoderDtype::Float16,
-            &MoonVitF32Road::default(),
-            default_road,
-        )
-        .expect("stale f16 wire")
-        .expect("stale ok")
-        .encoder_input
-        .into_bytes_as(EncoderDtype::Float16)
-        .expect("stale f16");
-        let want_other = super::preprocess_wire(
-            other,
-            &[&img],
-            None,
-            EncoderDtype::Float16,
-            &MoonVitF32Road::default(),
-            MoonVitF16Road(None),
-        )
-        .expect("other table wire")
-        .expect("other table ok")
-        .encoder_input
-        .into_bytes_as(EncoderDtype::Float16)
-        .expect("other table f16");
-        assert_eq!(got_stale, want_other, "stale f16 road must take table road");
+        // Stale road for any changed normalization channel falls back to the table road.
+        let mut stale_cases: Vec<(&str, MoonVitParams)> = Vec::with_capacity(7);
+        let mut all_mean = default_params;
+        all_mean.mean = [0.25; 3];
+        stale_cases.push(("all_mean", all_mean));
+        for (label, c, is_std) in [
+            ("mean[0]", 0, false),
+            ("mean[1]", 1, false),
+            ("mean[2]", 2, false),
+            ("std[0]", 0, true),
+            ("std[1]", 1, true),
+            ("std[2]", 2, true),
+        ] {
+            let mut other = default_params;
+            if is_std {
+                other.std[c] = 0.25;
+            } else {
+                other.mean[c] = 0.25;
+            }
+            stale_cases.push((label, other));
+        }
+        for (label, other) in stale_cases {
+            assert!(
+                default_road.formula_for(&other).is_none(),
+                "stale f16 road must decline {label}"
+            );
+            let got_stale = super::preprocess_wire(
+                other,
+                &[&img],
+                None,
+                EncoderDtype::Float16,
+                &MoonVitF32Road::default(),
+                default_road,
+            )
+            .expect("stale f16 wire")
+            .expect("stale ok")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float16)
+            .expect("stale f16");
+            let want_other = super::preprocess_wire(
+                other,
+                &[&img],
+                None,
+                EncoderDtype::Float16,
+                &MoonVitF32Road::default(),
+                MoonVitF16Road(None),
+            )
+            .expect("other table wire")
+            .expect("other table ok")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float16)
+            .expect("other table f16");
+            assert_eq!(
+                got_stale, want_other,
+                "stale f16 road must take table road for {label}"
+            );
+        }
 
         // Overflowing element count (`elements * 2`) refuses with ReserveRefused.
         let mut huge = default_params;
