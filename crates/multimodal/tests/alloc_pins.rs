@@ -4442,3 +4442,137 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
 
     std::fs::write(&completed, b"ok").expect("record child completion");
 }
+
+/// Uncompressed baseline RGB8 TIFF decodes straight into the warm byte pool with zero large
+/// allocations inside `TiffDecoder`.
+#[test]
+fn plain_tiff_decode_reuses_pooled_buffer_without_zeroed_decoder_copy() {
+    use image::{codecs::tiff::TiffEncoder, ImageEncoder as _};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+    // 320x320 RGB8 = 307,200 B (the pool's 512 KiB class).
+    let (w, h) = (320_u32, 320_u32);
+    let raw: Vec<u8> = (0..(w as usize) * (h as usize) * 3)
+        .map(|i| ((i * 23 + 5) % 251) as u8)
+        .collect();
+    let mut cur = Cursor::new(Vec::new());
+    TiffEncoder::new(&mut cur)
+        .write_image(&raw, w, h, image::ExtendedColorType::Rgb8)
+        .expect("encode RGB8 TIFF");
+    let encoded = Bytes::from(cur.into_inner());
+    let make_frame = || {
+        Arc::new(ImageFrame::encoded(
+            encoded.clone(),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            String::new(),
+            ImageSize::new(w, h),
+            None,
+        ))
+    };
+
+    // Warm the pool once so the 512 KiB class holds a recycled buffer.
+    let warm = make_frame();
+    ImageFrame::decode_all(std::slice::from_ref(&warm)).expect("warm decode");
+    let warm_ptr = warm.image().expect("warm pixels").as_bytes().as_ptr() as usize;
+    drop(warm);
+
+    let second = make_frame();
+    let (res, count) = counted(|| ImageFrame::decode_all(std::slice::from_ref(&second)));
+    res.expect("second decode");
+    let second_img = second.image().expect("second pixels");
+    assert_eq!(second_img.as_bytes(), raw.as_slice(), "pixel parity");
+    assert_eq!(
+        second_img.as_bytes().as_ptr() as usize,
+        warm_ptr,
+        "second decode must reuse the warm pooled buffer"
+    );
+    assert_eq!(
+        count.large, 0,
+        "plain TIFF must not allocate a large buffer inside TiffDecoder: {count:?}"
+    );
+    assert!(
+        count.bytes < raw.len(),
+        "warm plain TIFF allocated {} B (>= {} B pixel buffer): {count:?}",
+        count.bytes,
+        raw.len()
+    );
+}
+
+/// Hostile huge (`65535x65535`) and wrapping (`u32::MAX x 2`) TIFF headers are refused by the
+/// allocation limit before taking any pool buffer.
+#[test]
+fn huge_and_wrapping_tiff_headers_refuse_before_pool_allocation() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+    let make_bomb = |w: u32, h: u32| -> Bytes {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42_u16.to_le_bytes());
+        out.extend_from_slice(&8_u32.to_le_bytes());
+        let data_start = 8 + 2 + 10 * 12 + 4;
+        let entries: [(u16, u16, u32, u32); 10] = [
+            (256, 4, 1, w),
+            (257, 4, 1, h),
+            (258, 3, 3, data_start as u32),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, (data_start + 6) as u32),
+            (277, 3, 1, 3),
+            (278, 4, 1, h),
+            (279, 4, 1, 12),
+            (284, 3, 1, 1),
+        ];
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, cnt, val) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&cnt.to_le_bytes());
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        for _ in 0..3 {
+            out.extend_from_slice(&8_u16.to_le_bytes());
+        }
+        out.extend_from_slice(&[0_u8; 12]);
+        Bytes::from(out)
+    };
+
+    for (label, w, h) in [
+        ("bomb_65535", 65_535_u32, 65_535_u32),
+        ("wrap_u32max", u32::MAX, 2),
+    ] {
+        let frame = Arc::new(ImageFrame::encoded(
+            make_bomb(w, h),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            String::new(),
+            ImageSize::new(w, h),
+            None,
+        ));
+        let (res, count) = counted(|| ImageFrame::decode_all(std::slice::from_ref(&frame)));
+        assert!(res.is_err(), "{label}: expected refusal");
+        assert_eq!(
+            count.large, 0,
+            "{label}: refused TIFF took a large buffer: {count:?}"
+        );
+        assert!(
+            count.bytes < 4_096,
+            "{label}: refused TIFF allocated {} B before limit check: {count:?}",
+            count.bytes
+        );
+    }
+}

@@ -211,6 +211,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.warm_up_rule()
     }
 
+    fn match_threshold(&self) -> Option<f32> {
+        self.stage.match_threshold()
+    }
+
     fn states_overlap(&self) -> bool {
         self.stage.states_overlap()
     }
