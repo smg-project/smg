@@ -123,6 +123,40 @@ const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 /// The gateway's per-image anchor (`KimiK3VisionSpec::placeholder_token`).
 const MEDIA_ANCHOR: &str = "<|media_pad|>";
 
+mod static_attr {
+    /// A `'static` XTML attribute value checked at compile time to hold no `&` or `"`.
+    #[derive(Clone, Copy)]
+    pub(super) struct StaticAttr(&'static str);
+
+    impl StaticAttr {
+        pub(super) const fn new(s: &'static str) -> Self {
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                assert!(
+                    bytes[i] != b'&' && bytes[i] != b'"',
+                    "static attr must not contain '&' or '\"'"
+                );
+                i += 1;
+            }
+            Self(s)
+        }
+
+        #[inline]
+        pub(super) const fn as_str(self) -> &'static str {
+            self.0
+        }
+    }
+}
+
+use static_attr::StaticAttr;
+
+macro_rules! static_attr {
+    ($s:expr) => {
+        const { StaticAttr::new($s) }
+    };
+}
+
 /// A rendered prompt and the span of its response-channel opener.
 #[derive(Debug)]
 pub(crate) struct RenderedXtml {
@@ -371,7 +405,7 @@ fn push_effort_directive(
 }
 
 /// Opens a `message` tag with its role and optional non-empty `name` attribute.
-fn push_open_message(out: &mut Vec<PromptSegment>, role: &'static str, obj: &Map<String, Value>) {
+fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<String, Value>) {
     if let Some(name) = nonempty_name(obj) {
         push_open_tag(
             out,
@@ -387,7 +421,7 @@ fn push_open_message(out: &mut Vec<PromptSegment>, role: &'static str, obj: &Map
 }
 
 /// A whole `message` element with its role, optional non-empty `name`, and content.
-fn push_role_message(out: &mut Vec<PromptSegment>, role: &'static str, obj: &Map<String, Value>) {
+fn push_role_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<String, Value>) {
     push_open_message(out, role, obj);
     push_content(out, obj.get("content"));
     push_close_tag(out, "message");
@@ -409,7 +443,7 @@ fn push_message(
 
 /// A user message: a `message` element with its role and name.
 fn push_user_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) {
-    push_role_message(out, "user", obj);
+    push_role_message(out, static_attr!("user"), obj);
 }
 
 /// A system message: a dynamic tool declaration when it carries tools, a
@@ -422,7 +456,7 @@ fn push_system_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) -
     {
         push_tool_declare(out, tools, true)?;
     } else {
-        push_role_message(out, "system", obj);
+        push_role_message(out, static_attr!("system"), obj);
     }
     Ok(())
 }
@@ -475,8 +509,23 @@ fn format_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
 }
 
 /// Static decimal strings for small 1-based tool indices so common turns avoid heap copies.
-const STATIC_INDICES: [&str; 16] = [
-    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+const STATIC_INDICES: [StaticAttr; 16] = [
+    StaticAttr::new("1"),
+    StaticAttr::new("2"),
+    StaticAttr::new("3"),
+    StaticAttr::new("4"),
+    StaticAttr::new("5"),
+    StaticAttr::new("6"),
+    StaticAttr::new("7"),
+    StaticAttr::new("8"),
+    StaticAttr::new("9"),
+    StaticAttr::new("10"),
+    StaticAttr::new("11"),
+    StaticAttr::new("12"),
+    StaticAttr::new("13"),
+    StaticAttr::new("14"),
+    StaticAttr::new("15"),
+    StaticAttr::new("16"),
 ];
 
 fn attr_index<'a>(n: usize, buf: &'a mut [u8; 20]) -> AttrVal<'a> {
@@ -510,7 +559,7 @@ fn push_tool_message(
     push_message(
         out,
         &[
-            ("role", AttrVal::Static("tool")),
+            ("role", AttrVal::Static(static_attr!("tool"))),
             ("tool", AttrVal::Dynamic(tool_name)),
             ("index", idx),
         ],
@@ -526,7 +575,7 @@ fn push_assistant_message(
     obj: &Map<String, Value>,
     thinking: bool,
 ) -> Result<()> {
-    push_open_message(out, "assistant", obj);
+    push_open_message(out, static_attr!("assistant"), obj);
     render_assistant_segments(out, obj, thinking)?;
     push_close_tag(out, "message");
     push_end_of_msg(out);
@@ -545,13 +594,13 @@ fn push_tool_choice(
     {
         Some("required") => push_internal_system_message(
             out,
-            "tool-choice",
+            static_attr!("tool-choice"),
             "The system is invoked with `tool_choice=required`.\n\
              You MUST call tools in the next message.",
         ),
         Some("none") => push_internal_system_message(
             out,
-            "tool-choice",
+            static_attr!("tool-choice"),
             "The system is invoked with `tool_choice=none`.\n\
              You MUST NOT call any tools in the next message.",
         ),
@@ -563,7 +612,11 @@ fn push_tool_choice(
 /// the turn starts in (`think` or `response`) opened; the span of that
 /// opener is what the reference bills as pending.
 fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::ops::Range<usize> {
-    push_open_tag(out, "message", &[("role", AttrVal::Static("assistant"))]);
+    push_open_tag(
+        out,
+        "message",
+        &[("role", AttrVal::Static(static_attr!("assistant")))],
+    );
     let start = out.len();
     push_open_tag(out, if thinking { "think" } else { "response" }, &[]);
     start..out.len()
@@ -573,11 +626,11 @@ fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::
 // Rendering helpers (one segment per reference `_control` / `_text` call)
 // ---------------------------------------------------------------------------
 
-/// Attribute value passed to [`push_open_tag`]: `Static` for known literal
-/// tokens (no `&` or `"`), `Dynamic` for request-derived strings requiring escaping.
+/// Attribute value passed to [`push_open_tag`]: `Static` borrows a compile-time
+/// verified `'static` literal; `Dynamic` copies request-derived or formatted strings.
 #[derive(Clone, Copy)]
 enum AttrVal<'a> {
-    Static(&'static str),
+    Static(StaticAttr),
     Dynamic(&'a str),
 }
 
@@ -655,13 +708,7 @@ fn push_attr_val(out: &mut Vec<PromptSegment>, key: &str, value: AttrVal<'_>) {
     out.push(PromptSegment::cow_text(spaced_attr_key(key)));
     push_static_text(out, "=\"");
     match value {
-        AttrVal::Static(s) => {
-            debug_assert!(
-                !s.contains(['&', '"']),
-                "static attr must not need escaping"
-            );
-            push_static_text(out, s);
-        }
+        AttrVal::Static(s) => push_static_text(out, s.as_str()),
         AttrVal::Dynamic(s) => push_text_cow(out, escape_attr_value(s)),
     }
     push_static_text(out, "\"");
@@ -695,14 +742,14 @@ fn push_end_of_msg(out: &mut Vec<PromptSegment>) {
 /// (stripped) body, mirroring the Python `_internal_system_message` helper.
 fn push_internal_system_message(
     out: &mut Vec<PromptSegment>,
-    message_type: &'static str,
+    message_type: StaticAttr,
     body: &'static str,
 ) {
     push_open_tag(
         out,
         "message",
         &[
-            ("role", AttrVal::Static("system")),
+            ("role", AttrVal::Static(static_attr!("system"))),
             ("type", AttrVal::Static(message_type)),
         ],
     );
@@ -714,12 +761,12 @@ fn push_internal_system_message(
 /// Moves a pre-trimmed owned body into an internal system message.
 fn push_internal_system_owned(
     out: &mut Vec<PromptSegment>,
-    message_type: &'static str,
+    message_type: StaticAttr,
     body: String,
 ) {
     debug_assert_eq!(body, body.trim(), "owned system body must be pre-trimmed");
     let attrs = [
-        ("role", AttrVal::Static("system")),
+        ("role", AttrVal::Static(static_attr!("system"))),
         ("type", AttrVal::Static(message_type)),
     ];
     push_open_tag(out, "message", &attrs);
@@ -775,8 +822,8 @@ fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: boo
         out,
         "message",
         &[
-            ("role", AttrVal::Static("system")),
-            ("type", AttrVal::Static("tool-declare")),
+            ("role", AttrVal::Static(static_attr!("system"))),
+            ("type", AttrVal::Static(static_attr!("tool-declare"))),
         ],
     );
     push_text_owned(out, body);
@@ -802,7 +849,7 @@ fn push_thinking_effort(out: &mut Vec<PromptSegment>, effort: &str) {
         ),
         effort = effort,
     );
-    push_internal_system_owned(out, "thinking-effort", body);
+    push_internal_system_owned(out, static_attr!("thinking-effort"), body);
 }
 
 /// Emit the `response-format` internal system message for `json_object` /
@@ -822,7 +869,7 @@ fn push_response_format(
     match response_type {
         Some("json_object") => push_internal_system_message(
             out,
-            "response-format",
+            static_attr!("response-format"),
             "The system is invoked with `response_format=json_object`.\n\
              Your response must be raw JSON data without markdown code \
              blocks (```json) or any additional formatting.",
@@ -849,7 +896,7 @@ fn push_response_format(
                  The JSON data must match the following schema:\n\
                  ```json\n{schema}\n```"
             );
-            push_internal_system_owned(out, "response-format", body);
+            push_internal_system_owned(out, static_attr!("response-format"), body);
         }
         _ => {}
     }
@@ -904,7 +951,11 @@ fn render_assistant_segments(
             );
             let resolved = resolve_tool_arguments(fnobj.get("arguments"));
             if let NormalizedArgs::JsonBlock(block) = resolved {
-                push_open_tag(out, "json", &[("type", AttrVal::Static("object"))]);
+                push_open_tag(
+                    out,
+                    "json",
+                    &[("type", AttrVal::Static(static_attr!("object")))],
+                );
                 push_message_text(out, block);
                 push_close_tag(out, "json");
             } else if let NormalizedArgs::Args(args) = resolved {
@@ -949,17 +1000,20 @@ fn nonempty_name(obj: &Map<String, Value>) -> Option<&str> {
 // XTML value typing
 // ---------------------------------------------------------------------------
 
-fn xtml_type(value: &Value) -> &'static str {
+fn xtml_type(value: &Value) -> StaticAttr {
     match value {
-        Value::Bool(_) => "boolean",
-        Value::Null => "null",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Object(_) => "object",
-        Value::Array(_) => "array",
+        Value::Bool(_) => static_attr!("boolean"),
+        Value::Null => static_attr!("null"),
+        Value::Number(_) => static_attr!("number"),
+        Value::String(_) => static_attr!("string"),
+        Value::Object(_) => static_attr!("object"),
+        Value::Array(_) => static_attr!("array"),
     }
 }
 
+/// `_xtml_value`: strings pass through verbatim; everything else is written as
+/// the reference's `json.dumps(value, ensure_ascii=False)` writes it (spaced
+/// `", "` / `": "`, key order kept), so `true`, `false` and `null` borrow that spelling.
 fn push_xtml_value(out: &mut Vec<PromptSegment>, value: &Value) {
     match value {
         Value::String(s) => push_text(out, s),
@@ -3045,28 +3099,78 @@ mod tests {
         assert!(rendered.segments[0].allow_special && rendered.segments[0].text.is_borrowed());
         assert!(!rendered.segments[1].allow_special && rendered.segments[1].text.is_borrowed());
         assert_eq!(rendered.segments[1].text.as_str(), "message");
-        assert!(rendered
-            .segments
-            .iter()
-            .any(|s| s.text == " role" && !s.allow_special && s.text.is_borrowed()));
-        assert!(rendered
-            .segments
-            .iter()
-            .any(|s| s.text == "16" && !s.allow_special && s.text.is_borrowed()));
-        assert!(rendered
-            .segments
-            .iter()
-            .any(|s| s.text == "17" && !s.allow_special && !s.text.is_borrowed()));
-        for lit in ["true", "false", "null", "boolean", "string"] {
-            assert!(rendered
-                .segments
-                .iter()
-                .any(|s| s.text == lit && !s.allow_special && s.text.is_borrowed()));
+        for key in [" role", " name", " type", " tool", " index", " key"] {
+            assert!(
+                rendered
+                    .segments
+                    .iter()
+                    .filter(|s| s.text == key && !s.allow_special && s.text.is_borrowed())
+                    .count()
+                    >= 1,
+                "missing borrowed attr key {key:?}"
+            );
         }
-        assert!(rendered
+        let index_vals: Vec<(&str, bool)> = rendered
+            .segments
+            .windows(3)
+            .filter(|w| w[0].text == " index" && w[1].text == "=\"")
+            .map(|w| {
+                assert!(!w[2].allow_special);
+                (w[2].text.as_str(), w[2].text.is_borrowed())
+            })
+            .collect();
+        assert_eq!(index_vals.len(), 17);
+        for (offset, &(text, borrowed)) in index_vals.iter().enumerate() {
+            let idx = offset + 1;
+            assert_eq!(text, idx.to_string(), "index slot {idx}");
+            assert_eq!(borrowed, idx <= 16, "index {idx} borrow boundary");
+        }
+        let joined = join_segments(&rendered.segments);
+        assert_eq!(joined.capacity(), joined.len());
+        assert_eq!(join_segments(&[]).capacity(), 0);
+        assert!(joined.contains("<|open|>message role=\"user\" name=\"a&amp;&quot;u\"<|sep|>"));
+        for (key, ty, value) in [
+            ("b", "boolean", "true"),
+            ("n", "boolean", "false"),
+            ("z", "null", "null"),
+            ("s", "string", "v&\"x"),
+        ] {
+            let arg = format!("key=\"{key}\" type=\"{ty}\"<|sep|>{value}<|close|>");
+            assert_eq!(joined.matches(arg.as_str()).count(), 17, "{arg}");
+        }
+        for i in 1..=17 {
+            let call = format!("<|open|>call tool=\"f&amp;&quot;{i}\" index=\"{i}\"<|sep|>");
+            assert!(joined.contains(&call), "{call}");
+        }
+        for (key, expected) in [("b", "true"), ("n", "false"), ("z", "null")] {
+            let payloads: Vec<bool> = rendered
+                .segments
+                .windows(11)
+                .filter(|w| {
+                    w[0].text == " key"
+                        && w[2].text == key
+                        && w[8].allow_special
+                        && w[8].text == SEP_TOKEN
+                        && w[10].allow_special
+                        && w[10].text == CLOSE_TOKEN
+                })
+                .map(|w| {
+                    assert_eq!(w[9].text.as_str(), expected);
+                    assert!(!w[9].allow_special);
+                    w[9].text.is_borrowed()
+                })
+                .collect();
+            assert_eq!(payloads, vec![true; 17], "borrowed payloads for {key}");
+        }
+        let borrowed_nulls = rendered
             .segments
             .iter()
-            .any(|s| s.text == "a&amp;&quot;u" && !s.allow_special));
+            .filter(|s| s.text == "null" && !s.allow_special && s.text.is_borrowed())
+            .count();
+        assert_eq!(
+            borrowed_nulls, 34,
+            "17 calls x (type=\"null\" + null value)"
+        );
         let mut custom = Vec::new();
         push_attr(&mut custom, "custom", "x&\"y");
         let custom_pairs: Vec<(bool, &str, bool)> = custom
@@ -3082,9 +3186,22 @@ mod tests {
                 (false, "\"", true),
             ]
         );
-        let joined = join_segments(&rendered.segments);
-        assert_eq!(joined.capacity(), joined.len());
-        assert_eq!(join_segments(&[]).capacity(), 0);
+    }
+
+    #[test]
+    fn static_attr_rejects_quotes_and_ampersands() {
+        assert_eq!(static_attr!("user").as_str(), "user");
+        assert!(std::panic::catch_unwind(|| StaticAttr::new("a&b")).is_err());
+        assert!(std::panic::catch_unwind(|| StaticAttr::new("a\"b")).is_err());
+    }
+
+    #[test]
+    fn segment_text_display_honors_padding_and_precision() {
+        assert_eq!(
+            format!("{:>6}", PromptSegment::static_text("hi").text),
+            "    hi"
+        );
+        assert_eq!(format!("{:.2}", PromptSegment::text("hello").text), "he");
     }
 
     #[test]

@@ -1665,11 +1665,10 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     );
     assert_eq!(
         plain_calls, 8,
-        "100 KB single-turn XTML render made {plain_calls} allocs (main: 87)"
+        "100 KB single-turn XTML render made {plain_calls} allocs"
     );
-    // One copy into the segment plus exact-sized joined output; the floor rejects a
-    // zero counter, and any extra full-message copy or joined-output regrowth adds at
-    // least `BODY_LEN` and crosses the ceiling.
+    // `plain_calls` catches extra reallocations (including joined-output regrowth);
+    // the byte ceiling catches a full-message copy or excessive capacity.
     assert!(
         (2 * BODY_LEN..220_000).contains(&plain_bytes),
         "100 KB render allocated {plain_bytes} bytes (expected in {}..220000)",
@@ -1719,7 +1718,7 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     );
     assert_eq!(
         d_calls, 34,
-        "20-turn tool XTML render made {d_calls} allocs (main: 944)"
+        "20-turn tool XTML render made {d_calls} allocs"
     );
 }
 
