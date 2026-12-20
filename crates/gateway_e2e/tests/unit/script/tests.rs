@@ -1486,3 +1486,48 @@ expect:
     );
     bed.stop().await;
 }
+
+#[test]
+fn reserve_explicit_ids_trims_http_header_ows_without_trimming_body_rid() {
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let cell = crate::cell::parse(
+        "
+shows: Header OWS reservation prevents generated-ID collision without trimming body.rid.
+gateway: { args: [--request-id-headers, x-correlation-id, x-request-id] }
+workers: [{ name: a }]
+script:
+  - send: { as: first }
+  - send: { as: second, open: true, headers: { x-correlation-id: \" e2e-1-first\" } }
+  - send: { as: body, body: { rid: \" e2e-2-body\" } }
+expect:
+  - answers: { of: first, status: 200 }
+  - answers: { of: body, status: 200 }
+",
+    )
+    .unwrap();
+    let mut receipts = Receipts::default();
+    reserve_explicit_ids(&cell, &bed, &mut receipts);
+    let first_id = receipts.issue("first", 0, None, false, None, None);
+    assert_ne!(
+        first_id, "e2e-1-first",
+        "trimmed custom header `x-correlation-id: \" e2e-1-first\"` must be reserved"
+    );
+    let mut body_only = Receipts::default();
+    let body_cell = crate::cell::parse(
+        "
+shows: body.rid is not OWS-trimmed during reservation.
+workers: [{ name: a }]
+script:
+  - send: { as: body, body: { rid: \" e2e-1-body\" } }
+expect:
+  - answers: { of: body, status: 200 }
+",
+    )
+    .unwrap();
+    reserve_explicit_ids(&body_cell, &bed, &mut body_only);
+    let body_id = body_only.issue("body", 0, None, false, None, Some(" e2e-1-body"));
+    assert_eq!(
+        body_id, "e2e-1-body",
+        "body.rid must not be trimmed during explicit ID reservation"
+    );
+}

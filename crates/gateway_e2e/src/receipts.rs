@@ -344,11 +344,11 @@ impl Receipts {
     }
 
     /// Counts unmatched receipts for `worker` accepted by `keep_receipt` whose every
-    /// candidate send accepted by `include_send` satisfies `pred`.
+    /// candidate send at or after `after` satisfies `pred`.
     pub(crate) fn count_unmatched_where(
         &self,
         worker: &str,
-        include_send: impl Fn(usize, &Sent) -> bool,
+        after: usize,
         mut keep_receipt: impl FnMut(&Receipt) -> bool,
         pred: impl Fn(usize) -> bool,
     ) -> u64 {
@@ -359,7 +359,7 @@ impl Receipts {
         let (mut http_ok, mut eff_ok, mut wire_ok) =
             (HashMap::new(), HashMap::new(), HashMap::new());
         for (idx, entry) in self.sent.iter().enumerate() {
-            if !include_send(idx, entry) {
+            if idx < after {
                 continue;
             }
             let ok = pred(idx);
@@ -449,12 +449,14 @@ struct OwnerMaps<'a> {
 fn each_http_key<'a>(entry: &'a Sent, mut f: impl FnMut(&'a str)) {
     f(entry.id.as_str());
     if !is_acceptable_inbound_id(&entry.id) {
+        let trimmed = Some(entry.id.trim_matches([' ', '\t']))
+            .filter(|t| *t != entry.id && is_acceptable_inbound_id(t));
+        if let Some(t) = trimmed {
+            f(t);
+        }
         if let Some(echoed) = entry.echoed_id.as_deref() {
-            f(echoed);
-        } else {
-            let trimmed = entry.id.trim_matches([' ', '\t']);
-            if trimmed != entry.id && is_acceptable_inbound_id(trimmed) {
-                f(trimmed);
+            if Some(echoed) != trimmed {
+                f(echoed);
             }
         }
     }

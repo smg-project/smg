@@ -386,11 +386,7 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
     if seen.stopped_gateways.is_empty() {
         return since > own_since;
     }
-    let (after, replace_step) = seen
-        .replaced_at
-        .get(&worker.name)
-        .copied()
-        .unwrap_or((0, 0));
+    let after = seen.replaced_at.get(&worker.name).copied().unwrap_or(0);
     let url = worker.url.as_str();
     let default_gw = seen.gateways.first().map_or("gateway", String::as_str);
     let has_booked = |page: &[Sample]| {
@@ -440,23 +436,9 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
             }
         }
     }
-    let include_send = |idx: usize, entry: &crate::receipts::Sent| {
-        if idx >= after {
-            return true;
-        }
-        if !entry.open {
-            return false;
-        }
-        let gw = entry.via.as_deref().unwrap_or(default_gw);
-        entry.to.is_some()
-            || !seen
-                .stopped_gateways
-                .iter()
-                .any(|sg| sg.name == gw && idx < sg.sent_end && sg.step < replace_step)
-    };
     stopped = stopped.saturating_add(seen.receipts.count_unmatched_where(
         &worker.name,
-        include_send,
+        after,
         |r| !take_pre(r),
         stopped_owned,
     ));

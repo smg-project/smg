@@ -177,7 +177,7 @@ pub struct Seen {
     #[serde(skip)]
     pub gateway_started_at: BTreeMap<String, Vec<(usize, Duration)>>,
     #[serde(skip)]
-    pub replaced_at: BTreeMap<String, (usize, usize)>,
+    pub replaced_at: BTreeMap<String, usize>,
 }
 
 impl Seen {
@@ -294,14 +294,29 @@ fn reserve_explicit_ids(cell: &Cell, bed: &Bed, receipts: &mut Receipts) {
             .as_ref()
             .and_then(|body| body.get("rid"))
             .and_then(Value::as_str);
-        for template in header_ids.chain(selected_custom).chain(body_rid) {
+        let mut reserve = |template: &str, trim_ows: bool| {
+            let mut add = |val: String| {
+                if trim_ows {
+                    let trimmed = val.trim_matches([' ', '\t']);
+                    if trimmed != val && crate::receipts::is_acceptable_inbound_id(trimmed) {
+                        receipts.reserve(trimmed);
+                    }
+                }
+                receipts.reserve(val);
+            };
             if placeholders(template).contains(&REQUEST_NUMBER) {
                 for number in 0..send.count {
-                    receipts.reserve(fill(template, Some(number), bed));
+                    add(fill(template, Some(number), bed));
                 }
             } else {
-                receipts.reserve(fill(template, None, bed));
+                add(fill(template, None, bed));
             }
+        };
+        for template in header_ids.chain(selected_custom) {
+            reserve(template, true);
+        }
+        if let Some(template) = body_rid {
+            reserve(template, false);
         }
     }
 }
@@ -417,7 +432,7 @@ async fn run_steps<'a>(
                 let prior_own = own.get(worker.as_str()).copied().unwrap_or(0);
                 seen.own_before_replace.insert(worker.clone(), prior_own);
                 seen.replaced_at
-                    .insert(worker.clone(), (seen.receipts.sent.len(), index));
+                    .insert(worker.clone(), seen.receipts.sent.len());
             }
             Step::Kill(Kill::Process(worker)) => {
                 membership::kill(worker, bed, open).await.with_context(at)?;

@@ -4626,6 +4626,55 @@ fn open_untrimmed_http_request_id_blocks_cross_process_stopped_credit() {
 }
 
 #[test]
+fn trimmed_forwarded_http_header_blocks_stopped_credit_when_custom_header_rebound() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let page = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)];
+    let mk_receipt = |seq: u64, ts: u64| Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq,
+        arrived_unix_ns: ts,
+        request_id: String::new(),
+        x_request_id: Some("dup".to_string()),
+    };
+
+    // With `--request-id-headers x-correlation-id x-request-id`, s2's selected custom header
+    // rebinds echoed_id to `other`, while HTTP/1 still forwards the OWS-trimmed `x-request-id: dup`.
+    let mut receipts = Receipts::default();
+    receipts.issue("s1", 0, None, false, Some("dup"), None);
+    receipts.set_via("s1", 0, Some("g1"));
+    receipts.issue("s2", 0, None, true, Some(" dup"), None);
+    receipts.set_via("s2", 0, Some("g1"));
+    receipts.rebind("s2", 0, "other");
+    receipts.ingest([mk_receipt(1, 100), mk_receipt(2, 200)]);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: 1,
+            page,
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "trimmed forwarded `x-request-id: \" dup\"` must block stopped credit even when custom header rebound `other`"
+    );
+
+    // Guard against self-collision when echoed_id equals the trimmed x-request-id (`" dup"` -> `"dup"`).
+    let mut single = Receipts::default();
+    let id = single.issue("only", 0, None, true, Some(" dup"), None);
+    single.rebind("only", 0, "dup");
+    single.ingest([mk_receipt(1, 100)]);
+    assert_eq!(single.ambiguity(&id), None);
+    assert_eq!(single.attempts(&id), 1);
+}
+
+#[test]
 fn open_untrimmed_grpc_request_id_blocks_stopped_credit() {
     use crate::receipts::{Receipt, Receipts};
 
@@ -4747,7 +4796,7 @@ fn pre_replace_rebound_send_does_not_block_post_replace_stopped_credit() {
     let page = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)];
     let seen = Seen {
         receipts,
-        replaced_at: [("a".to_string(), (1, 1))].into(),
+        replaced_at: [("a".to_string(), 1)].into(),
         stopped_gateways: vec![script::StoppedGateway {
             name: "gateway".to_string(),
             step: 3,
@@ -4786,7 +4835,7 @@ fn pre_replace_rebound_send_does_not_block_post_replace_stopped_credit() {
     ]);
     let seen_live = Seen {
         receipts: with_survivor,
-        replaced_at: [("a".to_string(), (1, 1))].into(),
+        replaced_at: [("a".to_string(), 1)].into(),
         stopped_gateways: vec![script::StoppedGateway {
             name: "gateway".to_string(),
             step: 3,
@@ -4841,7 +4890,7 @@ fn terminated_open_send_before_worker_replace_does_not_block_credit() {
     let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
     let seen = Seen {
         receipts: receipts.clone(),
-        replaced_at: [("a".to_string(), (1, 2))].into(),
+        replaced_at: [("a".to_string(), 1)].into(),
         stopped_gateways: vec![
             script::StoppedGateway {
                 name: "g1".to_string(),
@@ -4865,11 +4914,11 @@ fn terminated_open_send_before_worker_replace_does_not_block_credit() {
         "open send terminated by gateway restart before worker replace must not block post-replace credit"
     );
 
-    // Converse: if g1 stopped AFTER worker replace (even with no sends between replace and stop),
-    // the pre-replace open send stays a candidate so its unbooked post-replace receipt is not hidden.
+    // Open pre-replace send whose gateway stopped AFTER worker replace (e.g. an open send
+    // that finished before `replace: a`) must ALSO be excluded so it cannot block credit for r1.
     let seen_after = Seen {
         receipts,
-        replaced_at: [("a".to_string(), (1, 1))].into(),
+        replaced_at: [("a".to_string(), 1)].into(),
         stopped_gateways: vec![
             script::StoppedGateway {
                 name: "g1".to_string(),
@@ -4889,7 +4938,7 @@ fn terminated_open_send_before_worker_replace_does_not_block_credit() {
         ..Seen::default()
     };
     assert!(
-        placed_since_registration(&seen_after, bed.worker("a").unwrap(), 2),
-        "open send whose gateway stopped after worker replace must remain a candidate"
+        !placed_since_registration(&seen_after, bed.worker("a").unwrap(), 2),
+        "every send before worker replace must be excluded from post-replace credit candidates"
     );
 }
