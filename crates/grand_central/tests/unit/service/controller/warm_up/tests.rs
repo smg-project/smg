@@ -376,39 +376,39 @@ async fn shutdown_ready_with_failed_task_preserves_error() {
 
 #[tokio::test]
 async fn drain_early_preserves_completed_task_failures() {
-    let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
-    let (done_tx, done_rx) = oneshot::channel::<()>();
-    tasks.spawn(async move {
-        let _ = done_tx.send(());
-        Err(Error::DecisionThreadEnded)
-    });
-    tasks.spawn(async { pending().await });
-    done_rx.await.expect("failing task started");
-    tokio::task::yield_now().await;
-    let out = drain_early(&mut tasks, Ok(())).await;
-    assert!(matches!(out, Err(Error::DecisionThreadEnded)), "{out:?}");
+    timeout(Duration::from_secs(10), async {
+        let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
+        let done = tasks.spawn(async { Err(Error::DecisionThreadEnded) });
+        tasks.spawn(async { pending().await });
+        while !done.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let out = drain_early(&mut tasks, Ok(())).await;
+        assert!(matches!(out, Err(Error::DecisionThreadEnded)), "{out:?}");
 
-    let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
-    let (done_tx, done_rx) = oneshot::channel::<()>();
-    tasks.spawn(async move {
-        let _ = done_tx.send(());
-        panic!("boom");
-    });
-    tasks.spawn(async { pending().await });
-    done_rx.await.expect("panicking task started");
-    tokio::task::yield_now().await;
-    let out = drain_early(&mut tasks, Ok(())).await;
-    assert!(matches!(out, Err(Error::Task(_))), "{out:?}");
+        let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
+        let done = tasks.spawn(async { panic!("boom") });
+        tasks.spawn(async { pending().await });
+        while !done.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let out = drain_early(&mut tasks, Ok(())).await;
+        assert!(matches!(out, Err(Error::Task(_))), "{out:?}");
 
-    let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
-    tasks.spawn(async { pending().await });
-    assert!(drain_early(&mut tasks, Ok(())).await.is_ok());
+        let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
+        tasks.spawn(async { pending().await });
+        assert!(drain_early(&mut tasks, Ok(())).await.is_ok());
 
-    let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
-    tasks.spawn(async { Err(Error::DecisionThreadEnded) });
-    tokio::task::yield_now().await;
-    let out = drain_early(&mut tasks, Err(Error::Stopped)).await;
-    assert!(matches!(out, Err(Error::Stopped)), "{out:?}");
+        let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
+        let done = tasks.spawn(async { Err(Error::DecisionThreadEnded) });
+        while !done.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let out = drain_early(&mut tasks, Err(Error::Stopped)).await;
+        assert!(matches!(out, Err(Error::Stopped)), "{out:?}");
+    })
+    .await
+    .expect("drain_early finishes within timeout");
 }
 
 #[tokio::test]
@@ -626,19 +626,11 @@ fn elf_load_ranges_reads_pt_load_segments_and_falls_back_on_non_elf() {
         );
     }
 
-    // PT_LOAD segments with p_offset beyond EOF (both non-zero and zero p_filesz) are skipped without underflow.
-    {
-        let phdrs: [(u32, u64, u64); 3] = [(1, 0, 512), (1, 100_000, 64), (1, 200_000, 0)];
-        let mut data = build_elf64(true, &[(1, 0, 512)], 0);
-        // Overwrite the program header table in place with the 3 phdrs inside a 512-byte file.
-        data.resize(512, 0);
-        data[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
-        for (idx, &(p_type, p_offset, p_filesz)) in phdrs.iter().enumerate() {
-            let base = 64 + idx * 56;
-            data[base..base + 4].copy_from_slice(&p_type.to_le_bytes());
-            data[base + 8..base + 16].copy_from_slice(&p_offset.to_le_bytes());
-            data[base + 32..base + 40].copy_from_slice(&p_filesz.to_le_bytes());
-        }
+    for le in [true, false] {
+        let phdrs = [(1, 0, 512), (1, 100_000, 64), (1, 200_000, 0)];
+        // Truncate to 512 bytes so the last two offsets lie past EOF.
+        let mut data = build_elf64(le, &phdrs, 0);
+        data.truncate(512);
         let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
         tmp.write_all(&data).expect("write");
         let mut file = tmp.reopen().expect("reopen");
