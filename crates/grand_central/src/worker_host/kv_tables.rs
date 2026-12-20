@@ -1,8 +1,12 @@
 //! Lock order is holder, table, lane; production drops the table lock before locking a lane, and no
 //! path reverses that order.
 
+#[cfg(feature = "controller")]
+use std::sync::atomic::AtomicUsize;
 use std::{
+    array,
     collections::HashMap,
+    hash::BuildHasher,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
@@ -13,7 +17,7 @@ use arc_swap::ArcSwap;
 pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, WorkerGroups};
 use kv_index::{ChainIndex, GroupViews};
 use parking_lot::{Mutex, MutexGuard};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
@@ -296,13 +300,32 @@ struct ModelIndex {
     lanes: usize,
 }
 
-pub(crate) type BlockSizesSnapshot = (u32, FxHashMap<Box<str>, u32>);
+const BLOCK_SIZE_SHARDS: usize = 256;
+
+type BlockSizeShard = FxHashMap<Arc<str>, (u32, u64)>;
+
+struct BlockSizeView(Box<[ArcSwap<BlockSizeShard>; BLOCK_SIZE_SHARDS]>);
+
+impl Default for BlockSizeView {
+    fn default() -> Self {
+        let empty = Arc::new(FxHashMap::default());
+        Self(Box::new(array::from_fn(|_| {
+            ArcSwap::new(Arc::clone(&empty))
+        })))
+    }
+}
+
+fn block_size_shard(model: &str) -> usize {
+    let bytes = FxBuildHasher.hash_one(model).to_le_bytes();
+    usize::from(bytes[0] ^ bytes[4])
+}
 
 #[derive(Default)]
 struct Table {
     lanes: FxHashMap<WorkerId, Entry>,
     indexes: FxHashMap<Box<str>, ModelIndex>,
     block_sizes: HashMap<String, u32>,
+    block_size_rev: u64,
 }
 
 const REASONS: usize = 6;
@@ -335,7 +358,11 @@ pub struct KvTables {
     /// Bumped inside `table` lock on every `block_sizes` change so [`super::kv::KvAdapter`] skips
     /// `learn()` and [`Self::block_sizes`] reads `(epoch, sizes)` atomically.
     block_sizes_epoch: AtomicU32,
-    sizes_view: ArcSwap<BlockSizesSnapshot>,
+    #[cfg(feature = "controller")]
+    block_sizes_count: AtomicUsize,
+    /// Sharded lock-free mirror of `table.block_sizes` (`model -> (size, rev)`), published eagerly
+    /// under `table` ahead of `block_sizes_epoch` so reads never lock or copy.
+    sizes_view: BlockSizeView,
 }
 
 impl KvTables {
@@ -578,13 +605,24 @@ impl KvTables {
 
     /// Block size in tokens: a registration's, only raised, until a stored block sets it to the
     /// engines' widest stored block; registrations then no longer move it. `None` where none was
-    /// named.
+    /// named. Reads lock-free from the eagerly published shard without taking `table`.
     pub fn block_size(&self, model: &str) -> Option<u32> {
-        self.block_sizes_snapshot().1.get(model).copied()
+        let shard = self.sizes_view.0[block_size_shard(model)].load();
+        shard.get(model).map(|&(size, _)| size)
     }
 
-    pub(super) fn block_size_direct(&self, model: &str) -> Option<u32> {
-        self.table.lock().block_sizes.get(model).copied()
+    #[cfg(feature = "controller")]
+    pub(crate) fn block_size_entry(&self, model: &str) -> Option<(Arc<str>, u32, u64)> {
+        let shard = self.sizes_view.0[block_size_shard(model)].load();
+        shard
+            .get_key_value(model)
+            .map(|(k, &(s, r))| (Arc::clone(k), s, r))
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn has_block_sizes(&self) -> bool {
+        self.block_sizes_count.load(Ordering::Acquire) != 0
     }
 
     /// Returns `(block_sizes_epoch, sizes)` under one `table` lock for `Welcome`, `HashingPush`
@@ -597,30 +635,24 @@ impl KvTables {
         (self.block_sizes_epoch.load(Ordering::Acquire), sizes)
     }
 
-    pub(crate) fn block_sizes_snapshot(&self) -> Arc<BlockSizesSnapshot> {
-        let (epoch, view) = (self.block_sizes_epoch(), self.sizes_view.load_full());
-        if view.0 == epoch {
-            return view;
-        }
-        self.publish_block_sizes()
-    }
-
     /// Monotonic counter bumped whenever `block_sizes` is updated or cleared.
     #[inline]
     pub(crate) fn block_sizes_epoch(&self) -> u32 {
         self.block_sizes_epoch.load(Ordering::Acquire)
     }
 
-    #[cold]
-    fn publish_block_sizes(&self) -> Arc<BlockSizesSnapshot> {
-        let table = self.table.lock();
-        let (epoch, view) = (self.block_sizes_epoch(), self.sizes_view.load_full());
-        if view.0 == epoch {
-            return view;
-        }
-        let sizes = table.block_sizes.iter().map(|(m, &s)| (Box::from(&**m), s));
-        self.sizes_view.store(Arc::new((epoch, sizes.collect())));
-        self.sizes_view.load_full()
+    fn publish_shard(&self, model: &str, entry: Option<(u32, u64)>, len: usize) {
+        let shard = &self.sizes_view.0[block_size_shard(model)];
+        let mut next = (**shard.load()).clone();
+        match entry {
+            Some(entry) => next.insert(Arc::from(model), entry),
+            None => next.remove(model),
+        };
+        shard.store(Arc::new(next));
+        #[cfg(feature = "controller")]
+        self.block_sizes_count.store(len, Ordering::Release);
+        let _ = len;
+        self.block_sizes_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn set_block_size(&self, model: &str, size: u32) {
@@ -628,7 +660,9 @@ impl KvTables {
         let of_record = table.block_sizes.get(model).copied();
         if of_record.is_none_or(|of_record| size > of_record) {
             table.block_sizes.insert(model.to_string(), size);
-            self.block_sizes_epoch.fetch_add(1, Ordering::Release);
+            table.block_size_rev = table.block_size_rev.wrapping_add(1);
+            let (rev, len) = (table.block_size_rev, table.block_sizes.len());
+            self.publish_shard(model, Some((size, rev)), len);
         }
     }
 
@@ -636,7 +670,7 @@ impl KvTables {
     pub(super) fn forget_block_size(&self, model: &str) {
         let mut table = self.table.lock();
         if table.block_sizes.remove(model).is_some() {
-            self.block_sizes_epoch.fetch_add(1, Ordering::Release);
+            self.publish_shard(model, None, table.block_sizes.len());
         }
     }
 

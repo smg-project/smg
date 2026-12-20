@@ -379,3 +379,153 @@ fn undecided_frames_and_objects_without_kv_tables_do_not_warn() {
     let text = logs.text();
     assert_eq!(text.matches(MISMATCH_LINE).count(), 0, "{text}");
 }
+
+#[test]
+fn a_frame_for_a_workers_secondary_model_checks_and_dedups_under_the_primary_model() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    serving(
+        &bed.store,
+        &bed.reads.objects,
+        "multi",
+        &["primary-model", "secondary-model"],
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, "primary-model", Some(256));
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame("secondary-model", 1, proto::HashKind::Token, 256),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 0);
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame("secondary-model", 2, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    let after_secondary = logs.text();
+    assert_eq!(
+        after_secondary.matches(MISMATCH_LINE).count(),
+        1,
+        "{after_secondary}"
+    );
+    assert!(
+        after_secondary.contains("model=primary-model")
+            && after_secondary.contains("frame_block_size=16")
+            && after_secondary.contains("recorded_block_size=256"),
+        "{after_secondary}"
+    );
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame("primary-model", 3, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame("secondary-model", 4, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    let text = logs.text();
+    assert_eq!(text.matches(MISMATCH_LINE).count(), 1, "{text}");
+}
+
+#[test]
+fn forgetting_and_restoring_the_same_size_without_an_intervening_decision_warns_anew() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, MODEL, Some(256));
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 1, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 1);
+
+    block_size_of_record(&tables, MODEL, None);
+    block_size_of_record(&tables, MODEL, Some(256));
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 2, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 2);
+
+    let cap = u32::try_from(MAX_STATED_PER_MODEL + 1).expect("small cap");
+    for size in 1..=cap {
+        let id = u8::try_from(10 + size).expect("fits in u8");
+        answer(
+            &mut decider,
+            &bed,
+            sized_frame(MODEL, id, proto::HashKind::Token, size),
+            GATEWAY,
+        );
+    }
+    let before = logs.text().matches(MISMATCH_LINE).count();
+    assert_eq!(logs.text().matches(CAP_LINE).count(), 1);
+
+    block_size_of_record(&tables, MODEL, None);
+    block_size_of_record(&tables, MODEL, Some(256));
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 99, proto::HashKind::Token, 99),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), before + 1);
+}
+
+#[test]
+fn a_repeated_mismatch_takes_no_shared_lock() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, MODEL, Some(256));
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 1, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 1);
+
+    let shared = Arc::clone(&decider.shared);
+    let taken = bed.script.taken;
+    let held = shared.block_sizes.lock_for_test();
+    let (tx, rx) = std_mpsc::channel();
+    let completed = thread::scope(|scope| {
+        scope.spawn(|| {
+            let handed = decider.answer(
+                checked(sized_frame(MODEL, 2, proto::HashKind::Token, 16)),
+                GATEWAY,
+                taken,
+            );
+            assert!(matches!(handed, wire::Decided::Decision { .. }));
+            let _ = tx.send(());
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        completed
+    });
+    assert_eq!(
+        completed,
+        Ok(()),
+        "repeated mismatch must not take SharedSaid lock"
+    );
+}

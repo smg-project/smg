@@ -53,8 +53,6 @@ pub use kv::{KvAdapter, KvHost, SkipReason};
 pub use kv_feed::KvFeed;
 #[cfg(feature = "controller")]
 pub(crate) use kv_read::EventIndexes;
-#[cfg(feature = "controller")]
-pub(crate) use kv_tables::BlockSizesSnapshot;
 pub use kv_tables::KvTables;
 pub use lead::{Lead, SoleLead};
 pub use loads::load_monitor;

@@ -1083,7 +1083,9 @@ impl Deciding {
                 order(world)
             }
         })?;
-        self.block_sizes.check(request, &self.shared.block_sizes);
+        let model = self.frames.index_model(request.model());
+        self.block_sizes
+            .check(model, request.token_block_size(), &self.shared.block_sizes);
         Ok(answered)
     }
 }

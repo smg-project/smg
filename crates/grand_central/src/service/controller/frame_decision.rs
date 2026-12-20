@@ -62,9 +62,29 @@ struct PlacementBuffers {
     encoder_places: GatewayPlaces,
     joins: Joins,
     placed: EncodePlaced,
+    index_model: String,
+}
+
+#[inline(always)]
+fn note_index_model(buf: &mut String, frame: &Checked, first: Option<&Arc<dyn Worker>>) {
+    if frame.token_block_size() != 0 {
+        if let Some(registered) = first.map(|w| w.model_id()).filter(|&m| m != frame.model()) {
+            buf.push_str(registered);
+        }
+    }
 }
 
 impl FrameBuffers {
+    #[inline(always)]
+    pub(crate) fn index_model<'a>(&'a self, requested: &'a str) -> &'a str {
+        let noted = self.placement.index_model.as_str();
+        if noted.is_empty() {
+            requested
+        } else {
+            noted
+        }
+    }
+
     #[inline(always)]
     fn deciding<'w>(
         &mut self,
@@ -74,6 +94,7 @@ impl FrameBuffers {
         phase: Phase,
         left: Duration,
     ) -> Option<(Loaded<'w, 'w>, &'w AppliedSpec)> {
+        self.placement.index_model.clear();
         let front = world.front();
         if !frame.names_profile() {
             return Some((front, world.spec()));
@@ -265,12 +286,18 @@ fn decide_at(
     }
     let role = phase.role();
     let (read, placement) = buffers.read(frame);
-    let PlacementBuffers { places, joins, .. } = placement;
+    let PlacementBuffers {
+        places,
+        joins,
+        index_model,
+        ..
+    } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let (decision, said) = match generation.as_ref() {
         Some(generation) => {
             let lent = objects.lent(generation, role);
+            note_index_model(index_model, frame, lent.workers.first());
             let members = front.members_of(lent);
             let records = members.records(spec, front.clock());
             let reach = objects.reach(generation, role);
@@ -731,6 +758,7 @@ fn decide_sides(
         encoder_places,
         joins,
         placed,
+        index_model,
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
@@ -744,6 +772,11 @@ fn decide_sides(
             };
             let (prefill, prefill_records, prefill_reach) = side(Role::Prefill);
             let (decode, decode_records, decode_reach) = side(Role::Decode);
+            note_index_model(
+                index_model,
+                frame,
+                prefill.workers.first().or_else(|| decode.workers.first()),
+            );
             if prefill_records.is_empty() || decode_records.is_empty() {
                 front.decide_without_lease(&over_none(), now)?
             } else {
@@ -1182,6 +1215,7 @@ pub(crate) fn decide_decode(
     let PlacementBuffers {
         decode_places,
         joins,
+        index_model,
         ..
     } = placement;
     let (prefill, prefill_row) = (held_pair.prefill, held_pair.prefill_row);
@@ -1206,6 +1240,11 @@ pub(crate) fn decide_decode(
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
+        let first = lent
+            .workers
+            .first()
+            .or_else(|| objects.lent(generation, Role::Prefill).workers.first());
+        note_index_model(index_model, frame, first);
         let records = front.members_of(lent).records(spec, front.clock());
         (generation, lent, records)
     });

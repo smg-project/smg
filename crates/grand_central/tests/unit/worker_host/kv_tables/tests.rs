@@ -1151,7 +1151,6 @@ fn block_size_reads_without_taking_the_table_lock() {
 
     let tables = KvTables::default();
     tables.set_block_size("m", 256);
-    assert_eq!(tables.block_size("m"), Some(256));
     let held = tables.table.lock();
     let (tx, rx) = mpsc::channel();
     let found = std::thread::scope(|scope| {
@@ -1165,40 +1164,68 @@ fn block_size_reads_without_taking_the_table_lock() {
     assert_eq!(
         found,
         Ok((Some(256), None)),
-        "block_size must read without taking the table lock"
+        "first block_size lookup after set must read without taking the table lock"
+    );
+
+    tables.forget_block_size("m");
+    let held = tables.table.lock();
+    let (tx, rx) = mpsc::channel();
+    let cleared = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = tx.send(tables.block_size("m"));
+        });
+        let cleared = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        cleared
+    });
+    assert_eq!(
+        cleared,
+        Ok(None),
+        "first block_size lookup after forget must read without taking the table lock"
     );
 }
 
 #[cfg(feature = "controller")]
 #[test]
-fn block_sizes_snapshot_and_epoch_move_together() {
+fn block_size_record_generation_advances_across_forget_and_restore() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Barrier,
     };
 
     let tables = KvTables::default();
+    assert!(!tables.has_block_sizes());
+    tables.set_block_size("m", 256);
+    assert!(tables.has_block_sizes());
+    let first = tables.block_size_entry("m").expect("recorded");
+    assert_eq!(first.1, 256);
+    tables.forget_block_size("m");
+    assert!(!tables.has_block_sizes());
+    assert_eq!(tables.block_size_entry("m"), None);
+    tables.set_block_size("m", 256);
+    let second = tables.block_size_entry("m").expect("restored");
+    assert_eq!(second.1, 256);
+    assert!(second.2 > first.2, "restore must advance generation");
+
     let start = Barrier::new(2);
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             start.wait();
             for _ in 0..5_000 {
-                tables.set_block_size("m", 64);
-                tables.forget_block_size("m");
+                tables.set_block_size("c", 64);
+                tables.forget_block_size("c");
             }
             done.store(true, Ordering::Release);
         });
         start.wait();
+        let mut last_rev = 0;
         for read in 0..50_000 {
-            let snap = tables.block_sizes_snapshot();
-            let expected = (snap.0 % 2 == 1).then_some(64);
-            assert_eq!(
-                snap.1.get("m").copied(),
-                expected,
-                "snapshot epoch {} disagreed with sizes",
-                snap.0
-            );
+            if let Some((_, size, rev)) = tables.block_size_entry("c") {
+                assert_eq!(size, 64);
+                assert!(rev >= last_rev, "generation moved backwards");
+                last_rev = rev;
+            }
             if done.load(Ordering::Acquire) && read >= 100 {
                 break;
             }
