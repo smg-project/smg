@@ -30,8 +30,6 @@ mod runtime;
 mod unit;
 pub(crate) mod view;
 
-/// Alias matching the WebAssembly host's `PluginSpec`. Both gRPC names work for one release.
-pub use config::GrpcPluginSpec as PluginSpec;
 pub use config::{GrpcPluginSpec, Tls, Transport};
 pub use plugin::{Binder, LoadError, Plugin, PluginBinding, Stats};
 pub use runtime::Runtime;

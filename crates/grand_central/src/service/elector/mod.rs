@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tracking::LeaseId;
 
+/// The timing of one election: lease duration, renew period and renew deadline.
 /// Defaults match “Leader election” in `docs/service.md` (3 s duration, 1 s renew period,
 /// 2 s renew deadline). For fewer handovers, a 15 s duration, 2 s period and 10 s deadline
 /// leave a longer gap for the fallback profile to cover.
@@ -201,6 +202,7 @@ pub enum ConditionalWriteOutcome {
     Moved,
 }
 
+/// A store holding the lease record, read and written conditionally.
 /// Reads and writes may block the election thread. Keep them off the decision path.
 /// `read` must return the last write unchanged for renewals and releases to work. The sole
 /// exception is a Kubernetes release wait, rounded up to whole seconds for writes and comparisons.
@@ -247,7 +249,8 @@ pub enum ElectError {
     Stamp(u64),
 }
 
-/// This enum is closed so a new outcome forces hosts to decide whether to lead, follow or stop.
+/// What one [`Elector::tick`] did. The enum is closed so a new outcome forces hosts to
+/// decide whether to lead, follow or stop.
 ///
 /// If a held record disappears or gives way to a lower-term release, its holder may
 /// still lead. Wait its duration from first seeing the change and follow nobody.
@@ -426,8 +429,10 @@ pub struct Elector {
     /// First sight of loss per `gone`. A held record or a release at or above the last
     /// held term resets it.
     gone_since: Option<Instant>,
+    /// When the window opens: the take's instant, a renew deadline after the confirmed write if a
+    /// previous holder may still lead, or a late renewal's instant. `None` without a lease.
     opens: Option<Instant>,
-    /// A renewal by this deadline preserves the opening.
+    /// The end of the last stamped window. A renewal by this deadline preserves the opening.
     until: Option<Instant>,
     /// A previous holder may still lead. A take in doubt keeps this wait
     /// until a confirmed write can date the opening.
@@ -846,12 +851,11 @@ impl Elector {
         self.tick_taking(now, |_, _| true)
     }
 
-    /// Like [`Elector::tick`]. After a take lands, `taken` receives the term and whether
-    /// this replica's standby was synced (true when not taking over from another replica,
-    /// unless carrying an unstarted unsynced takeover across a retry), and must report
-    /// whether the store log started the term. The fence publishes the term
-    /// only after `taken` returns. On false the lease stays held but neither acquisition nor
-    /// renewal opens a window, and the `at_take` step is skipped.
+    /// Like [`Elector::tick`]. After a take lands, `taken` receives the term and whether this
+    /// replica's standby was synced (true when not taking over from another replica, unless
+    /// carrying an unstarted unsynced takeover across a retry). It returns whether the store log
+    /// started the term. The fence publishes the term only after `taken` returns. On false the
+    /// lease stays held, no window opens on acquisition or renewal, and `at_take` is skipped.
     pub(crate) fn tick_taking(
         &mut self,
         now: Instant,
@@ -1083,7 +1087,8 @@ impl Elector {
     }
 
     /// Count rereads after a lost write race just like tick reads. An unchanged record
-    /// keeps its first sight time.
+    /// keeps its first sight time. Inlined into the tick, its main caller; rereads go
+    /// through the cold, out-of-line `Elector::observe_again`.
     #[inline(always)]
     fn observe(&mut self, current: Option<&LeaseRecord>, now: Instant) {
         // An emptied record names no writer: the one before it stays the last read.
