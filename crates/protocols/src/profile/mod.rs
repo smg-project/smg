@@ -543,7 +543,7 @@ impl ProviderProfile {
     /// `tools` and `tool_choice` alone; a direct caller migrates first.
     /// Only message-level extension structs
     /// are covered; see the module docs. Dropped extensions are logged once
-    /// per request. The profile then applies its contract defaults to fields
+    /// per request. The profile also applies its contract defaults to fields
     /// the client omitted.
     pub fn normalize_chat(self, req: &mut ChatCompletionRequest) {
         match self {
@@ -749,6 +749,7 @@ fn drop_foreign_chat_extensions(
         dropped_mask |= bit;
     }
     if dropped_count > 0 {
+        // One line per request with distinct roles so client-controlled message counts stay bounded.
         tracing::warn!(
             model = %model,
             active = ?active,
@@ -1982,7 +1983,7 @@ mod tests {
         let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::callsite::rebuild_interest_cache();
 
-        // Outer Generic request triggers `warn_dropped_extensions` during
+        // Outer Generic request triggers the dropped-extension warning during
         // `normalize_chat` and carries both token caps (allowed for Generic,
         // refused for OpenAI).
         let outer = serde_json::json!({
