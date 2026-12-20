@@ -5463,15 +5463,19 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         .expect("removal paused right after leaving workers");
 
     let base_refs = registry.mutation_lock_strong_count(&regular_id);
-    let (release_entered_tx, release_entered_rx) = mpsc::channel();
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
     let reg_release = Arc::clone(&registry);
     let release_handle = std::thread::spawn(move || {
-        release_entered_tx.send(()).expect("test listens");
         reg_release.release_reservation(url);
+        let _ = step_tx.send(false);
     });
-    release_entered_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("release_reservation started");
+    assert!(
+        step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_reservation either contended on the lock or finished"),
+        "release_reservation must contend on global_routing_update while remove_inner tears down"
+    );
 
     let prefill_polls = Arc::new(AtomicUsize::new(0));
     let prefill = make(

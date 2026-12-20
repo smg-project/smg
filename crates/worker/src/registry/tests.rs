@@ -5750,10 +5750,10 @@ fn remove_inner_after_worker_leave_keeps_successor_binding_and_metrics_across_re
             .value(),
     );
     let (reached_rx, resume_tx) = registry.arm_after_worker_leave_pause();
-    let (release_entered_tx, release_entered_rx) = mpsc::channel();
-    let (release_done_tx, release_done_rx) = mpsc::channel();
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
 
-    let (release_finished_during_pause, bound_during_pause, new_id) = std::thread::scope(|scope| {
+    let (contended, bound_during_pause, new_id) = std::thread::scope(|scope| {
         let remove_handle =
             scope.spawn(|| metrics::with_local_recorder(&recorder, || registry.remove(&old_id)));
         reached_rx
@@ -5762,17 +5762,12 @@ fn remove_inner_after_worker_leave_keeps_successor_binding_and_metrics_across_re
 
         let base_refs = Arc::strong_count(&old_lock);
         let release_handle = scope.spawn(|| {
-            release_entered_tx.send(()).expect("test listens");
             registry.release_reservation(url);
-            release_done_tx.send(()).expect("test listens");
+            let _ = step_tx.send(false);
         });
-        release_entered_rx
+        let contended = step_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("release_reservation started");
-
-        let release_finished_during_pause = release_done_rx
-            .recv_timeout(Duration::from_millis(50))
-            .is_ok();
+            .expect("release_reservation either contended on the lock or finished");
         let bound_during_pause = registry.get_id_by_url_or_reservation(url);
 
         let register_handle = scope.spawn(|| {
@@ -5799,12 +5794,12 @@ fn remove_inner_after_worker_leave_keeps_successor_binding_and_metrics_across_re
             .join()
             .expect("successor registration finishes")
             .expect("successor registers");
-        (release_finished_during_pause, bound_during_pause, new_id)
+        (contended, bound_during_pause, new_id)
     });
 
     assert!(
-        !release_finished_during_pause,
-        "release_reservation must wait until remove_inner finishes teardown"
+        contended,
+        "release_reservation must contend on global_routing_update while remove_inner tears down"
     );
     assert_eq!(
         bound_during_pause,
@@ -5861,10 +5856,10 @@ fn release_reservation_cannot_unbind_url_during_register_inner_before_workers_in
     let first = make_worker();
     let second = make_worker();
     let (reached_rx, resume_tx) = registry.arm_before_worker_insert_pause();
-    let (release_entered_tx, release_entered_rx) = mpsc::channel();
-    let (release_done_tx, release_done_rx) = mpsc::channel();
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
 
-    let (release_finished_during_pause, first_id) = std::thread::scope(|scope| {
+    let (contended, first_id) = std::thread::scope(|scope| {
         let register_handle = scope.spawn(|| {
             metrics::with_local_recorder(&recorder, || registry.register(Arc::clone(&first)))
         });
@@ -5873,17 +5868,12 @@ fn release_reservation_cannot_unbind_url_during_register_inner_before_workers_in
             .expect("register_inner pauses right before workers.insert");
 
         let release_handle = scope.spawn(|| {
-            release_entered_tx.send(()).expect("test listens");
             registry.release_reservation(url);
-            release_done_tx.send(()).expect("test listens");
+            let _ = step_tx.send(false);
         });
-        release_entered_rx
+        let contended = step_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("release_reservation started");
-
-        let release_finished_during_pause = release_done_rx
-            .recv_timeout(Duration::from_millis(50))
-            .is_ok();
+            .expect("release_reservation either contended on the lock or finished");
 
         resume_tx.send(()).expect("resume registration");
         let first_id = register_handle
@@ -5891,7 +5881,7 @@ fn release_reservation_cannot_unbind_url_during_register_inner_before_workers_in
             .expect("registration finishes")
             .expect("first worker registers");
         release_handle.join().expect("release_reservation finishes");
-        (release_finished_during_pause, first_id)
+        (contended, first_id)
     });
 
     assert_eq!(
@@ -5903,7 +5893,10 @@ fn release_reservation_cannot_unbind_url_during_register_inner_before_workers_in
         .get_by_url(url)
         .is_some_and(|w| Arc::ptr_eq(&w, &first)));
     assert!(registry.is_current_handle(&first));
-    assert!(!release_finished_during_pause);
+    assert!(
+        contended,
+        "release_reservation must contend on global_routing_update during register_inner"
+    );
     assert!(
         metrics::with_local_recorder(&recorder, || registry.register(second)).is_none(),
         "a same-URL registration must not insert a duplicate worker"
@@ -5918,6 +5911,129 @@ fn release_reservation_cannot_unbind_url_during_register_inner_before_workers_in
 }
 
 #[test]
+fn waiting_release_reservation_preserves_successor_reserved_at_before_model_deindex() {
+    use std::{sync::mpsc, time::Duration};
+
+    let registry = WorkerRegistry::new();
+    let url = "http://before-deindex-reservation-race:8080";
+    let make_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let old_id = registry
+        .register(make_worker())
+        .expect("first worker registers");
+
+    let (leave_reached_rx, leave_resume_tx) = registry.arm_after_worker_leave_pause();
+    let (deindex_reached_rx, deindex_resume_tx) = registry.arm_before_model_deindex_pause();
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+
+    let fresh_id = WorkerId::new();
+    let contended = std::thread::scope(|scope| {
+        let remove_handle = scope.spawn(|| registry.remove(&old_id));
+        leave_reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses right after leave_with_flag_lowered");
+
+        let release_handle = scope.spawn(|| {
+            registry.release_reservation(url);
+            let _ = step_tx.send(false);
+        });
+        let contended = step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_reservation contends on global_routing_update");
+
+        leave_resume_tx
+            .send(())
+            .expect("resume removal to before_model_deindex");
+        deindex_reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses at before_model_deindex after unbinding old_id");
+        assert!(registry.get_id_by_url_or_reservation(url).is_none());
+
+        registry.url_to_id.insert(url.to_string(), fresh_id.clone());
+
+        deindex_resume_tx
+            .send(())
+            .expect("resume removal past before_model_deindex");
+        assert!(remove_handle.join().expect("removal finishes").is_some());
+        release_handle.join().expect("release_reservation finishes");
+        contended
+    });
+
+    assert!(contended);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(fresh_id.clone()),
+        "a waiting release_reservation must not erase a successor's fresh reservation"
+    );
+    let successor = make_worker();
+    let registered_id = registry
+        .register(Arc::clone(&successor))
+        .expect("successor registers under its reserved id");
+    assert_eq!(registered_id, fresh_id);
+    assert!(registry.is_current_handle(&successor));
+}
+
+#[test]
+fn reserve_id_for_url_waits_for_remove_inner_and_never_returns_departing_id() {
+    use std::{sync::mpsc, time::Duration};
+
+    let registry = WorkerRegistry::new();
+    let url = "http://reserve-during-removal:8080";
+    let first: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let old_id = registry.register(first).expect("first worker registers");
+
+    let (reached_rx, resume_tx) = registry.arm_after_worker_leave_pause();
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+
+    let (contended, reserved_id) = std::thread::scope(|scope| {
+        let remove_handle = scope.spawn(|| registry.remove(&old_id));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses right after leave_with_flag_lowered");
+
+        let reserve_handle = scope.spawn(|| {
+            let id = registry.reserve_id_for_url(url);
+            let _ = step_tx.send(false);
+            id
+        });
+        let contended = step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reserve_id_for_url either contended on the lock or returned");
+
+        resume_tx.send(()).expect("resume removal");
+        assert!(remove_handle.join().expect("removal finishes").is_some());
+        let reserved_id = reserve_handle.join().expect("reserve_id_for_url finishes");
+        (contended, reserved_id)
+    });
+
+    assert!(
+        contended,
+        "reserve_id_for_url must wait on global_routing_update during remove_inner"
+    );
+    assert_ne!(
+        reserved_id, old_id,
+        "reserve_id_for_url must not return the departing worker's id"
+    );
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(reserved_id)
+    );
+}
+
+#[test]
 fn release_reservation_drops_unused_reservation_and_keeps_live_worker() {
     let registry = WorkerRegistry::new();
     let url = "http://unused-reservation:8080";
@@ -5926,7 +6042,6 @@ fn release_reservation_drops_unused_reservation_and_keeps_live_worker() {
 
     registry.release_reservation(url);
     assert!(registry.get_id_by_url_or_reservation(url).is_none());
-    assert!(registry.worker_mutation_locks.is_empty());
 
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
@@ -5977,6 +6092,26 @@ impl<G: Generation> super::WorkerRegistry<G> {
         let (resume_tx, resume_rx) = test_mpsc::channel();
         self.transition_test_hooks.lock().before_worker_insert = Some((reached_tx, resume_rx));
         (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_reservation_lock_contended(&self, tx: test_mpsc::Sender<bool>) {
+        self.transition_test_hooks
+            .lock()
+            .on_reservation_lock_contended = Some(tx);
+    }
+
+    pub(super) fn lock_global_for_reservation(&self) -> MutexGuard<'_, FleetUpdate> {
+        self.global_routing_update.try_lock().unwrap_or_else(|| {
+            if let Some(tx) = self
+                .transition_test_hooks
+                .lock()
+                .on_reservation_lock_contended
+                .take()
+            {
+                let _ = tx.send(true);
+            }
+            self.global_routing_update.lock()
+        })
     }
 
     pub(crate) fn mutation_lock_strong_count(&self, id: &WorkerId) -> usize {
