@@ -6,8 +6,10 @@ faults. The last cases hold the repository's own tree and the hook's entry.
 """
 
 import ast
+import itertools
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1796,3 +1798,517 @@ def test_the_hook_set_runs_the_script_and_the_hosted_job_does_not_skip_it():
     step = next(step for step in steps if step.get("name") == "Run pre-commit checks")
     assert "unit-test-layout" not in step["env"]["SKIP"].split(",")
     assert "--all-files" in step["run"]
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "r#test",
+        "r#all(r#test)",
+        'r#all(r#test, feature = "a")',
+        "r#any(r#test)",
+        "r#not(r#not(r#test))",
+        "any(false, r#test)",
+        "r#not(r#any(r#not(r#test), unix))",
+    ],
+)
+def test_raw_identifier_and_equivalent_test_gates_are_caught_under_src(tmp_path, gate):
+    files = dict(VIEW)
+    files["src/lib.rs"] = f"mod view;\n#[cfg({gate})]\nmod tests {{\n}}\n"
+    assert faults(tmp_path, files) == [
+        "src/lib.rs:2: a test module's body under src: it stands in a file under tests/unit"
+    ]
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "r#not(r#test)",
+        'r#any(r#test, feature = "test-util")',
+        "any(r#false, r#test)",
+        "all(unix, not(unix))",
+        "any()",
+        "false",
+    ],
+)
+def test_raw_product_and_dead_non_test_gates_are_not_test_modules_under_src(tmp_path, gate):
+    files = dict(VIEW)
+    files["src/lib.rs"] = f"mod view;\n#[cfg({gate})]\nmod support {{\n    fn helper() {{}}\n}}\n"
+    assert faults(tmp_path, files) == []
+
+
+def test_raw_identifier_cfg_predicates_and_true_false_literal_semantics(tmp_path):
+    raw_ptr = dict(VIEW)
+    raw_ptr["src/view.rs"] = (
+        '#[cfg(r#all(r#test, r#not(r#test)))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
+    )
+    assert faults(tmp_path / "raw-ptr", raw_ptr) == [
+        f"src/view.rs:1: {DISABLED_LOAD} tests/unit/view/tests.rs"
+    ]
+
+    nested_not_raw_test = {
+        "tests/suite/main.rs": (
+            "#![cfg(r#test)]\n"
+            '#[cfg_attr(r#test, cfg(r#any()), cfg_attr(r#not(r#test), path = "cases.rs"))]\n'
+            'mod other;\ninclude!("cases.rs");\n'
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "nested-raw-test", nested_not_raw_test) == []
+
+    # r#true and r#false are cfg atoms, not boolean literals.
+    raw_atoms_live = {
+        "tests/suite/main.rs": (
+            "#[cfg(r#false)]\nmod a;\n"
+            "#[cfg(r#not(r#true))]\nmod b;\n"
+            '#[cfg_attr(r#true, path = "picked.rs")]\nmod c;\n'
+            '#[cfg(all(r#true = "x", not(r#true = "y")))]\nmod d;\n'
+        ),
+        "tests/suite/a.rs": "",
+        "tests/suite/b.rs": "",
+        "tests/suite/picked.rs": "",
+        "tests/suite/c.rs": "",
+        "tests/suite/d.rs": "",
+    }
+    assert faults(tmp_path / "raw-atoms-live", raw_atoms_live) == []
+
+    raw_atoms_dead = {
+        "tests/suite/main.rs": (
+            "#[cfg(r#all(r#true, r#not(r#true)))]\nmod a;\n"
+            "#[cfg(r#all(r#false, r#not(r#false)))]\nmod b;\n"
+            "#[cfg(r#not(true))]\nmod c;\n"
+            "#[cfg(r#any())]\nmod d;\n"
+            '#[cfg(r#all(r#true = "x", r#not(r#true = "x")))]\nmod e;\n'
+        ),
+        "tests/suite/a.rs": "",
+        "tests/suite/b.rs": "",
+        "tests/suite/c.rs": "",
+        "tests/suite/d.rs": "",
+        "tests/suite/e.rs": "",
+    }
+    assert faults(tmp_path / "raw-atoms-dead", raw_atoms_dead) == [
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/a.rs",
+        f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/b.rs",
+        f"tests/suite/main.rs:5: {DISABLED_LOAD} tests/suite/c.rs",
+        f"tests/suite/main.rs:7: {DISABLED_LOAD} tests/suite/d.rs",
+        f"tests/suite/main.rs:9: {DISABLED_LOAD} tests/suite/e.rs",
+    ]
+
+    raw_all_path = {
+        "tests/suite/main.rs": '#[cfg_attr(r#all(), path = "other.rs")]\nmod cases;\n',
+        "tests/suite/other.rs": "",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "raw-all-path", raw_all_path) == [f"tests/suite/cases.rs: {UNBUILT}"]
+
+
+def test_cfg_key_value_string_spans_and_malformed_predicates(tmp_path):
+    contradictions = {
+        "tests/suite/main.rs": (
+            '#[cfg(all(feature = "a", not(feature = "a")))]\nmod same;\n'
+            '#[cfg(all(feature = "a", not(r#feature = "\\x61")))]\nmod escaped;\n'
+            '#[cfg(all(feature = r#"a, b"#, not(feature = "a, b")))]\nmod raw_comma;\n'
+            '#[cfg(all(feature = "a" /* c */, not(feature = /* c */ "a")))]\nmod commented;\n'
+        ),
+        "tests/suite/same.rs": "",
+        "tests/suite/escaped.rs": "",
+        "tests/suite/raw_comma.rs": "",
+        "tests/suite/commented.rs": "",
+    }
+    assert faults(tmp_path / "contradictions", contradictions) == [
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/same.rs",
+        f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/escaped.rs",
+        f"tests/suite/main.rs:5: {DISABLED_LOAD} tests/suite/raw_comma.rs",
+        f"tests/suite/main.rs:7: {DISABLED_LOAD} tests/suite/commented.rs",
+    ]
+
+    distinct_and_opaque = {
+        "tests/suite/main.rs": (
+            '#[cfg(all(feature = "a", not(feature = "b")))]\nmod diff_val;\n'
+            '#[cfg(all(feature = "a", not(feature = "a, b")))]\nmod comma_val;\n'
+            '#[cfg(all(feature = "a", not(feature)))]\nmod bare_vs_kv;\n'
+            '#[cfg(all(feature = "a" extra, not(feature = "a" extra)))]\nmod trailing;\n'
+            "#[cfg(all(unknown(x), not(unknown(x))))]\nmod unknown_call;\n"
+            '#[cfg(all(true = "x", not(true = "x")))]\nmod bad_true_kv;\n'
+            "#[cfg(all(not(), not(not())))]\nmod bad_not;\n"
+            "#[cfg(all(unix\n)]\nmod unclosed;\n"
+        ),
+        "tests/suite/diff_val.rs": "",
+        "tests/suite/comma_val.rs": "",
+        "tests/suite/bare_vs_kv.rs": "",
+        "tests/suite/trailing.rs": "",
+        "tests/suite/unknown_call.rs": "",
+        "tests/suite/bad_true_kv.rs": "",
+        "tests/suite/bad_not.rs": "",
+        "tests/suite/unclosed.rs": "",
+    }
+    assert faults(tmp_path / "distinct", distinct_and_opaque) == []
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "#[cfg(all(unix, not(unix)))]",
+        "#[cfg(all(not(any(unix, windows)), unix))]",
+        "#[cfg(all(not(all(a, b)), a, b))]",
+        "#[cfg(any(all(a, not(a)), false))]",
+        "#[cfg(not(any(a, not(a))))]",
+        "#[cfg(all(any(a, b), any(a, not(b)), any(not(a), b), any(not(a), not(b))))]",
+    ],
+)
+def test_non_constant_boolean_contradictions_are_faults(tmp_path, gate):
+    mod_files = {
+        "tests/suite/main.rs": f"{gate}\nmod off;\n",
+        "tests/suite/off.rs": "",
+    }
+    assert faults(tmp_path / "mod", mod_files) == [
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/off.rs"
+    ]
+    inc_files = {
+        "tests/suite/main.rs": f'{gate}\ninclude!("cases.rs");\n',
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "inc", inc_files) == [
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"
+    ]
+
+
+def test_stacked_and_scoped_non_constant_contradictions_are_faults(tmp_path):
+    stacked = {
+        "tests/suite/main.rs": "#[cfg(unix)]\n#[cfg(not(unix))]\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "stacked", stacked) == [
+        f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/cases.rs"
+    ]
+
+    file_and_item = {
+        "tests/suite/main.rs": "#![cfg(unix)]\n#[cfg(not(unix))]\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "file-item", file_and_item) == [
+        f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/cases.rs"
+    ]
+
+    file_head = {
+        "tests/solo.rs": "#![cfg(unix)]\n#![cfg(not(unix))]\n#[test]\nfn x() {}\n",
+    }
+    assert faults(tmp_path / "file-head", file_head) == [f"tests/solo.rs:2: {DISABLED_FILE}"]
+
+    inline_scope = {
+        "tests/suite/main.rs": "#[cfg(unix)]\nmod outer {\n    #[cfg(not(unix))]\n    mod inner;\n}\n",
+        "tests/suite/outer/inner.rs": "",
+    }
+    assert faults(tmp_path / "inline", inline_scope) == [
+        f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/outer/inner.rs"
+    ]
+
+    cfg_attr_pair = {
+        "tests/suite/main.rs": (
+            "#[cfg_attr(unix, cfg(any()))]\n#[cfg_attr(not(unix), cfg(any()))]\nmod cases;\n"
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "cfg-attr-pair", cfg_attr_pair) == [
+        f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/cases.rs"
+    ]
+
+    unit_ptr = dict(VIEW)
+    unit_ptr["src/view.rs"] = (
+        '#[cfg(test)]\n#[cfg(unix)]\n#[cfg(not(unix))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
+    )
+    assert faults(tmp_path / "unit-ptr", unit_ptr) == [
+        f"src/view.rs:3: {DISABLED_LOAD} tests/unit/view/tests.rs"
+    ]
+
+
+def test_complementary_cfg_attr_paths_skip_unreachable_default_files(tmp_path):
+    two_way = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(unix, path = "unix.rs")]\n'
+            '#[cfg_attr(not(unix), path = "other.rs")]\n'
+            "mod cases;\n"
+        ),
+        "tests/suite/unix.rs": "",
+        "tests/suite/other.rs": "",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "two-way", two_way) == [f"tests/suite/cases.rs: {UNBUILT}"]
+
+    three_way = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(all(a, b), path = "ab.rs")]\n'
+            '#[cfg_attr(all(a, not(b)), path = "anb.rs")]\n'
+            '#[cfg_attr(not(a), path = "na.rs")]\n'
+            "mod cases;\n"
+        ),
+        "tests/suite/ab.rs": "",
+        "tests/suite/anb.rs": "",
+        "tests/suite/na.rs": "",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "three-way", three_way) == [f"tests/suite/cases.rs: {UNBUILT}"]
+
+    gate_implied = {
+        "tests/suite/main.rs": (
+            "#[cfg(any(unix, windows))]\n"
+            '#[cfg_attr(unix, path = "unix.rs")]\n'
+            '#[cfg_attr(windows, path = "windows.rs")]\n'
+            "mod cases;\n"
+        ),
+        "tests/suite/unix.rs": "",
+        "tests/suite/windows.rs": "",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "gate-implied", gate_implied) == [f"tests/suite/cases.rs: {UNBUILT}"]
+
+    inline_comp = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(unix, path = "u")]\n'
+            '#[cfg_attr(not(unix), path = "o")]\n'
+            "mod p {\n    mod deep;\n}\n"
+        ),
+        "tests/suite/u/deep.rs": "",
+        "tests/suite/o/deep.rs": "",
+        "tests/suite/p/deep.rs": "",
+    }
+    assert faults(tmp_path / "inline-comp", inline_comp) == [f"tests/suite/p/deep.rs: {UNBUILT}"]
+
+    non_comp = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(feature = "a", path = "a.rs")]\n'
+            '#[cfg_attr(not(feature = "b"), path = "nb.rs")]\n'
+            "mod cases;\n"
+        ),
+        "tests/suite/a.rs": "",
+        "tests/suite/nb.rs": "",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "non-comp", non_comp) == []
+
+
+def test_dead_attribute_preserves_later_compatible_guards_for_path_selection(tmp_path):
+    for name, first, second in [
+        ("dead-first", "#[cfg(all(windows, not(windows)))]", "#[cfg(unix)]"),
+        ("live-first", "#[cfg(unix)]", "#[cfg(all(windows, not(windows)))]"),
+        ("any-empty-first", "#[cfg(any())]", "#[cfg(unix)]"),
+        ("any-empty-second", "#[cfg(unix)]", "#[cfg(any())]"),
+    ]:
+        files = {
+            "tests/suite/main.rs": (
+                f"{first}\n{second}\n"
+                '#[cfg_attr(unix, path = "missing.rs")]\n'
+                'mod cases;\ninclude!("cases.rs");\n'
+            ),
+            "tests/suite/cases.rs": "",
+        }
+        assert faults(tmp_path / name, files) == []
+
+
+def test_mutually_exclusive_inline_folder_and_child_path_guards_are_not_combined(tmp_path):
+    live = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(unix, path = "u")]\n'
+            "mod outer {\n"
+            '    #[cfg_attr(not(unix), path = "other.rs")]\n'
+            "    mod inner;\n"
+            "}\n"
+        ),
+        "tests/suite/u/inner.rs": "",
+        "tests/suite/outer/other.rs": "",
+        "tests/suite/u/other.rs": "",
+        "tests/suite/outer/inner.rs": "",
+    }
+    assert faults(tmp_path / "live", live) == [
+        f"tests/suite/outer/inner.rs: {UNBUILT}",
+        f"tests/suite/u/other.rs: {UNBUILT}",
+    ]
+
+    disabled_no_false_blame = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(unix, path = "u")]\n'
+            "mod outer {\n"
+            "    #[cfg(any())]\n"
+            '    #[cfg_attr(not(unix), path = "other.rs")]\n'
+            "    mod inner;\n"
+            "}\n"
+            'include!("u/other.rs");\n'
+        ),
+        "tests/suite/u/other.rs": "",
+    }
+    assert faults(tmp_path / "disabled", disabled_no_false_blame) == []
+
+    # Large multi-atom folder guard must stay exact and not fabricate a disabled target.
+    many = ", ".join(f"not(f{i})" for i in range(29))
+    large_folder_guard = {
+        "tests/suite/main.rs": (
+            f'#[cfg_attr(all(a, {many}), path = "u")]\n'
+            '#[cfg_attr(all(not(a), b), path = "u")]\n'
+            "mod outer {\n"
+            "    #[cfg(any())]\n"
+            '    #[cfg_attr(all(not(a), not(b)), path = "other.rs")]\n'
+            "    mod inner;\n"
+            "}\n"
+            'include!("u/other.rs");\n'
+        ),
+        "tests/suite/u/other.rs": "",
+    }
+    assert faults(tmp_path / "large-guard", large_folder_guard) == []
+
+    # Cross-layer contradiction across nested inline modules.
+    cross_layer = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(unix, path = "a")]\n'
+            '#[cfg_attr(not(unix), path = "b")]\n'
+            "mod outer {\n"
+            '    #[cfg_attr(unix, path = "x")]\n'
+            '    #[cfg_attr(not(unix), path = "y")]\n'
+            "    mod inner {\n"
+            "        mod leaf;\n"
+            "    }\n"
+            "}\n"
+        ),
+        "tests/suite/a/x/leaf.rs": "",
+        "tests/suite/b/y/leaf.rs": "",
+        "tests/suite/a/y/leaf.rs": "",
+        "tests/suite/b/x/leaf.rs": "",
+    }
+    assert faults(tmp_path / "cross-layer", cross_layer) == [
+        f"tests/suite/a/y/leaf.rs: {UNBUILT}",
+        f"tests/suite/b/x/leaf.rs: {UNBUILT}",
+    ]
+
+
+def test_nested_inline_cfg_attr_folders_do_not_grow_exponentially():
+    depth = 12
+    parts = []
+    for i in range(depth):
+        parts.append(
+            f'#[cfg_attr(f{i}, path = ".")]\n#[cfg_attr(not(f{i}), path = "d")]\nmod m{i} {{\n'
+        )
+    parts.append("mod cases;\n")
+    parts.append("}\n" * depth)
+    src = layout.Source("".join(parts))
+    at = src.mods[-1][0]
+    layers = src.inline_layers(at, "tests/suite", "tests/suite")
+    assert len(layers[-1]) == depth + 1
+    total_edges = sum(len(edges) for layer in layers for _, edges in layer)
+    assert total_edges <= (depth + 1) * (depth + 2)
+    targets = layout.mod_targets(
+        src,
+        at,
+        "cases",
+        [f"m{i}" for i in range(depth)],
+        "tests/suite",
+        "tests/suite",
+        False,
+        layout.CONST_TRUE,
+    )
+    assert len(targets) == 2 * (depth + 1)
+
+
+def test_solver_budget_exhaustion_falls_back_conservatively(tmp_path, monkeypatch):
+    # Unsatisfiable 2-variable 4-clause CNF requires branching; SAT_STEP_LIMIT = 0 accepts safely.
+    four_clause = {
+        "tests/suite/main.rs": (
+            "#[cfg(all(any(a, b), any(a, not(b)), any(not(a), b), any(not(a), not(b))))]\n"
+            "mod cases;\n"
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "default-cap", four_clause) == [
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"
+    ]
+    monkeypatch.setattr(layout, "SAT_STEP_LIMIT", 0)
+    assert faults(tmp_path / "zero-cap", four_clause) == []
+    # Unconditional #[path] still leaves the module name unread even at zero SAT budget.
+    unconditional = {
+        "tests/suite/main.rs": '#[cfg(any(a, b, c, d))]\n#[path = "picked.rs"]\nmod cases;\n',
+        "tests/suite/picked.rs": "",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "unconditional", unconditional) == [f"tests/suite/cases.rs: {UNBUILT}"]
+    monkeypatch.undo()
+
+    # Pigeonhole PHP(8, 7) is UNSAT and genuinely exhausts the default 256-split cap.
+    pigeons, holes = 8, 7
+    clauses = [
+        ("any", tuple(("var", (f"p{p}h{h}", None)) for h in range(holes))) for p in range(pigeons)
+    ]
+    clauses += [
+        ("any", (("not", ("var", (f"p{a}h{h}", None))), ("not", ("var", (f"p{b}h{h}", None)))))
+        for h in range(holes)
+        for a, b in itertools.combinations(range(pigeons), 2)
+    ]
+    budget = [layout.SAT_STEP_LIMIT]
+    assert layout._dpll(layout.to_nnf(layout.simplify(("all", tuple(clauses)))), budget) is True
+    assert budget[0] == 0
+
+
+def test_is_sat_matches_truth_table_on_small_formulas():
+    atoms = [(name, None) for name in ("a", "b", "c", "d", "test")]
+    rng = random.Random(13063)
+
+    def make_expr(depth):
+        if depth <= 0 or rng.random() < 0.3:
+            choice = rng.random()
+            if choice < 0.1:
+                return layout.CONST_TRUE
+            if choice < 0.2:
+                return layout.CONST_FALSE
+            return ("var", rng.choice(atoms))
+        op = rng.choice(("not", "all", "any"))
+        if op == "not":
+            return ("not", make_expr(depth - 1))
+        return (op, tuple(make_expr(depth - 1) for _ in range(rng.randint(0, 3))))
+
+    def eval_expr(expr, assignment):
+        kind, payload = expr
+        if kind == "const":
+            return payload
+        if kind == "var":
+            return assignment[payload]
+        if kind == "not":
+            return not eval_expr(payload, assignment)
+        if kind == "all":
+            return all(eval_expr(item, assignment) for item in payload)
+        return any(eval_expr(item, assignment) for item in payload)
+
+    all_assignments = [
+        dict(zip(atoms, bits)) for bits in itertools.product((False, True), repeat=len(atoms))
+    ]
+    for _ in range(400):
+        expr = make_expr(3)
+        for test_val in (None, False, True):
+            env = None if test_val is None else {layout.TEST_ATOM: test_val}
+            expected = any(
+                eval_expr(expr, assign)
+                for assign in all_assignments
+                if test_val is None or assign[layout.TEST_ATOM] is test_val
+            )
+            assert layout.is_sat(expr, env) is expected, (expr, env)
+            nnf = layout.to_nnf(layout.simplify(expr, env))
+            for assign in all_assignments:
+                if test_val is None or assign[layout.TEST_ATOM] is test_val:
+                    assert eval_expr(nnf, assign) is eval_expr(expr, assign)
+
+
+def test_parse_cfg_normalizes_raw_identifiers_and_string_literals():
+    def parse(text):
+        return layout.parse_cfg(text, layout.blanked(text))
+
+    assert parse("true") == layout.CONST_TRUE
+    assert parse("false") == layout.CONST_FALSE
+    assert parse("r#true") == ("var", ("true", None))
+    assert parse("r#false") == ("var", ("false", None))
+    assert parse("r#test") == ("var", layout.TEST_ATOM)
+    assert parse('r#feature = "\\x61"') == ("var", ("feature", "a"))
+    assert parse('feature = r#"a, b"# /* c */') == ("var", ("feature", "a, b"))
+    assert parse('r#true = "x"') == ("var", ("true", "x"))
+    assert parse("r#all(r#any(r#test), r#not(unix,))") == (
+        "all",
+        (("any", (("var", layout.TEST_ATOM),)), ("not", ("var", ("unix", None)))),
+    )
+    for bad in ('true = "x"', "all(unix", "not()", "not(a, b)", 'feature = "\\u{110000}"', ""):
+        parsed = parse(bad)
+        assert parsed[0] == "var" and parsed[1][0] == "?", (bad, parsed)
