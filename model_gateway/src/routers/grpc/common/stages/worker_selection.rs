@@ -301,44 +301,21 @@ impl WorkerSelectionStage {
         pin: Option<WireConstraint>,
         rooms_on: impl Fn(RuntimeType) -> usize,
     ) -> Option<(usize, usize)> {
+        if pd_admission::is_disabled() {
+            return None;
+        }
         let snapshot = self.canonical_snapshot(model_id);
         let mode = self.policy_registry.pd_pairing_mode();
-        if !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty()
+        if (!snapshot.pool(RoutingPool::HttpPrefill).is_empty()
+            && !snapshot.pool(RoutingPool::HttpDecode).is_empty()
+            && !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty())
             || !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty()
             || !snapshot.pool(RoutingPool::HttpRegular).is_empty()
         {
             return None;
         }
         let pairs = snapshot.pd_pairs(PdWire::Grpc, mode);
-        let mut read: Vec<&Arc<[Arc<dyn Worker>]>> = Vec::new();
-        let mut widest: Option<(usize, usize)> = None;
-        for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
-            // Prefills with equal descriptors share one list.
-            if !WireConstraint::admits(pin, prefill.as_ref())
-                || read.iter().any(|list| Arc::ptr_eq(list, partners))
-            {
-                continue;
-            }
-            read.push(partners);
-            let runtime = prefill.metadata().spec.runtime_type;
-            let rooms = rooms_on(runtime);
-            for decode in partners.iter().filter(|decode| {
-                WireConstraint::admits(pin, decode.as_ref())
-                    && decode.metadata().spec.runtime_type == runtime
-            }) {
-                let window = usize::from(pd_admission::admission_window(decode.as_ref())?);
-                if rooms <= window {
-                    return None;
-                }
-                let wider = widest.is_none_or(|(needed, widest)| {
-                    window > widest || (window == widest && rooms < needed)
-                });
-                if wider {
-                    widest = Some((rooms, window));
-                }
-            }
-        }
-        widest
+        pairs.widest_decode_short_of(pin.map(|wire| (wire.runtime, wire.connection)), rooms_on)
     }
 
     pub(crate) fn with_queue_timeout(mut self, timeout: Duration) -> Self {
@@ -19557,3 +19534,7 @@ mod classic_hard_demand_rows;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/under_controller.rs"]
 mod under_controller;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/decode_window.rs"]
+mod decode_window;
