@@ -257,13 +257,13 @@ fn a_shadow_of_another_reading_of_its_holders_is_named_rows_of_its_own() {
         let mut document = PolicySpec::preset("cache_aware").expect("a preset");
         let live = document.profiles.values_mut().next();
         let live = live.expect("the preset's profile");
-        // Disable sampling to isolate the holder requirement from the filter comparison.
         let prefix = PrefixAffinityParams {
             weight: 4.0,
             source: Some(AffinitySource::Predictor),
             ..PrefixAffinityParams::default()
         };
         live.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+        // Disable sampling to isolate the holder requirement from the filter comparison.
         live.pick = "best".into();
         both(live);
         let mut second = live.clone();

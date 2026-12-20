@@ -49,10 +49,10 @@ fn a_binding_that_sheds_keeps_the_veto_for_a_key() {
     );
 }
 
-/// A kept key's pick says the veto it stands by: with every worker over its thresholds the trace
-/// carries the mark the rule's own pick carries (a host counts both from it). Beside a worker under
-/// its thresholds, also one that the retry's list passes over, the owner over its own takes the key
-/// as a session keeps its owner, and the trace says no veto.
+/// With every worker over its thresholds a kept key's trace carries the mark the rule's own pick
+/// carries (a host counts both from it). Beside a worker under its thresholds, also one the retry's
+/// list passes over, the owner over its own takes the key as a session keeps its owner, and the
+/// trace says no veto.
 #[test]
 fn a_kept_keys_pick_says_the_veto_over_an_all_vetoed_pool_alone() {
     let engine = engine_of("consistent_hashing", false);
@@ -95,9 +95,8 @@ fn a_kept_keys_pick_says_the_veto_over_an_all_vetoed_pool_alone() {
 }
 
 /// No pass of a kept key is put to the all-vetoed rule: its lifted run stands in for it. With every
-/// worker over its thresholds the profile runs once with the veto lifted, and the pass that asks
-/// whether the veto emptied the pool stops at the veto, so a filter listed behind it is asked about
-/// each worker once.
+/// worker over its thresholds the pass that asks whether the veto emptied the pool stops at the
+/// veto, so a filter listed behind it is asked about each worker once.
 #[test]
 fn a_kept_keys_pool_is_put_to_no_rule() {
     /// Keeps every row and counts the rows it was asked about.
@@ -202,6 +201,8 @@ fn a_request_the_ring_does_not_place_gets_no_lift() {
     ] {
         let engine = engine_of(preset, false);
         let mut pool = [over(0, 3), over(1, 1), over(2, 2), over(3, 4)];
+        // A pool over on every worker is placed past the veto; a worker under its thresholds
+        // takes the request when there is one.
         let steered = decide(&engine, &request, &pool);
         assert_eq!(steered.trace().lifted, LiftedVeto::Overload, "{preset}");
         pool[3].health.overloaded = false;
@@ -227,6 +228,7 @@ fn an_encode_item_under_the_ring_keeps_the_veto() {
     }
     let mut under = pool;
     under[3].health.overloaded = false;
+    // The one encoder under its thresholds takes it, whichever encoder the ring names.
     for key in ["k1", "k2", "k3", "k4"] {
         let item = RequestFacts {
             phase: Phase::Encode,
@@ -294,7 +296,6 @@ fn a_pin_over_its_thresholds_yields_and_the_rings_worker_takes_the_key() {
     // The key's worker is not ready: the ring's next member takes the key and is pinned.
     pool[owner].health.healthy = false;
     assert_eq!(dispatched(&engine, &pool, 1_000), ring[1], "the pin");
-    // The worker is back and free: the pin stands.
     pool[owner].health.healthy = true;
     assert_eq!(dispatched(&engine, &pool, 1_500), ring[1], "the pin stands");
     // The worker and the pin are both over their thresholds beside two free workers.
@@ -332,16 +333,14 @@ fn a_pin_stays_on_a_worker_whose_report_is_over_the_thresholds() {
 }
 
 /// A pool over on every worker keeps no pin standing: the pin's test reads the veto as it stands
-/// and no rule answers that pass. The ring's own worker takes the key (the trace says the lifted
-/// veto); the pin stands ahead of that worker's claim, and once the pool is under its thresholds
-/// the key returns to it.
+/// and no rule answers that pass. The ring's own worker takes the key; the pin stays ahead of
+/// that worker's claim, and once the pool is under its thresholds the key returns to it.
 #[test]
 fn a_pin_yields_in_a_pool_over_on_every_worker() {
     let engine = ring_under_a_rule(Assignment::Delegate);
     let mut pool = [free(0, 4), free(1, 4), free(2, 4), free(3, 4)];
     let ring = ring_order(&engine_of("consistent_hashing", false), &keyed("k1"), &pool);
     let owner = ring[0] as usize;
-    // The key's worker is not ready: the ring's next member is pinned.
     pool[owner].health.healthy = false;
     assert_eq!(dispatched(&engine, &pool, 1_000), ring[1], "the pin");
     pool[owner].health.healthy = true;
@@ -415,6 +414,7 @@ fn a_rule_that_places_a_key_itself_lifts_nothing() {
     let mut pool = [free(0, 4), free(1, 4), free(2, 4), free(3, 4)];
     let ring = ring_order(&engine_of("consistent_hashing", false), &keyed("k1"), &pool);
     pool[ring[0] as usize].health.overloaded = true;
+    // The key's worker over its thresholds is passed over for the fewest in flight under theirs.
     pool[ring[3] as usize].in_flight = 1;
     assert_eq!(dispatched(&engine, &pool, 1_000), ring[3]);
 }
@@ -501,9 +501,9 @@ fn a_profile_under_the_keys_mark_opens_its_scope_once() {
     assert_eq!(scope.closed.load(Ordering::Relaxed), 3);
 }
 
-/// A profile under the key's mark that shows its rows declines what the scope's own arm declines: a
-/// mask beside the rows says they were not written for the decision, so the key's arm opens no
-/// scope over them.
+/// A profile under the key's mark that shows its rows declines what the scope's own arm declines,
+/// for a request with a key and for one with none: a mask beside the rows says they were not
+/// written for the decision, so the key's arm opens no scope over them.
 #[test]
 fn a_profile_under_the_keys_mark_declines_rows_not_written_for_it() {
     let (engine, scope) = scoped_ring(Box::new(Best));
@@ -623,6 +623,7 @@ fn the_mark_lands_on_the_rings_profile_and_no_other() {
     let owner = ring_order(&engine, &keyed("k1"), &pool)[0];
     pool[owner as usize].health.overloaded = true;
     pool[owner as usize].in_flight = 1;
+    // A keyed request of the ring's binding keeps its worker over the veto.
     assert_eq!(order(&decide(&engine, &keyed("k1"), &pool))[0], owner);
     let other = RequestFacts {
         model: "scored",
@@ -799,7 +800,6 @@ fn a_kept_key_put_back_on_its_pin_claims_nothing() {
     let owner = ring[0] as usize;
     // The key is served on its ring worker: the pin is confirmed.
     assert_eq!(dispatched(&engine, &pool, 1_000), ring[0], "the pin");
-    // The pin is over its thresholds beside free workers.
     pool[owner].health.overloaded = true;
     let request = RequestFacts {
         now_micros: 2_000,
@@ -809,7 +809,6 @@ fn a_kept_key_put_back_on_its_pin_claims_nothing() {
     let pick = *decision.pick().expect("a pick");
     assert_eq!(order(&decision)[..2], ring[..2], "the ring's order");
     assert_eq!(pick.session_verdict, SessionVerdict::Pinned, "no claim");
-    // The host dispatches the decision to its alternate.
     let alternate = *pick.targets.iter().nth(1).expect("an alternate");
     let lease = Lease {
         issued_micros: 2_000,
@@ -818,7 +817,6 @@ fn a_kept_key_put_back_on_its_pin_claims_nothing() {
         ..Lease::default()
     };
     engine.on_dispatched(&lease, &alternate, Side::Single, 0);
-    // The worker is under its thresholds again: the key is still its.
     pool[owner].health.overloaded = false;
     assert_eq!(dispatched(&engine, &pool, 3_000), ring[0], "the pin stood");
 }
@@ -850,7 +848,6 @@ fn a_kept_key_on_its_pin_names_no_alternate_at_the_rules_cap() {
         [ring[0], ring[2], ring[3]],
         "the free alternates alone"
     );
-    // Every other worker carries them: the pin alone.
     for &other in &ring[1..] {
         pool[other as usize].session_in_flight = 2;
     }
@@ -914,7 +911,6 @@ fn a_followed_pin_at_the_rules_cap_puts_the_key_to_the_ring_again() {
         ..keyed("k1")
     };
     let verdict = |decision: &Decision| decision.pick().expect("a pick").session_verdict;
-    // Under the cap a pin over its thresholds keeps the key.
     pool[owner].session_in_flight = 1;
     pool[owner].health.overloaded = true;
     let kept = decide(&engine, &request, &pool);
@@ -923,7 +919,6 @@ fn a_followed_pin_at_the_rules_cap_puts_the_key_to_the_ring_again() {
     // The pin carries two requests of the key, the rule's cap.
     pool[owner].session_in_flight = 2;
     pool[owner].health.overloaded = false;
-    // Under its thresholds the ring places the key on its pin again.
     let under = decide(&engine, &request, &pool);
     assert_eq!(order(&under)[0], ring[0], "under its thresholds");
     assert_eq!(verdict(&under), SessionVerdict::Pinned);
@@ -943,7 +938,6 @@ fn a_followed_pin_at_the_rules_cap_puts_the_key_to_the_ring_again() {
     assert_eq!(order(&all)[0], ring[0], "every worker over");
     assert_eq!(verdict(&all), SessionVerdict::Pinned);
     assert_eq!(all.trace().lifted, LiftedVeto::Overload);
-    // Every worker at the cap as well: the key stays on its pin.
     for candidate in &mut pool {
         candidate.session_in_flight = 2;
     }
@@ -970,7 +964,6 @@ fn a_key_handed_on_at_the_cap_passes_a_worker_over_its_thresholds() {
     // next worker is over its thresholds beside two free ones.
     pool[owner].session_in_flight = 2;
     pool[next].health.overloaded = true;
-    // Under its thresholds the ring places the key on its pin again.
     let under = decide(&engine, &request, &pool);
     assert_eq!(order(&under)[0], ring[0], "the pin under its thresholds");
     pool[owner].health.overloaded = true;

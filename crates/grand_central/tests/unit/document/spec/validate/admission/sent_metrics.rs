@@ -4,8 +4,9 @@ use serde_json::json;
 
 use super::*;
 
-/// A load limit takes one name more than a stage's rule: `sent.uncached_tokens`, the role's sends
-/// still to prefill. Named alone it counts the engine's own sends, its multiplier held as theirs.
+/// A load limit takes one name more than a stage's rule: `sent.uncached_tokens`, the role's sent
+/// tokens still to prefill. Named alone it counts the engine's own sends, its multiplier held as
+/// theirs.
 #[test]
 fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefill() {
     // Taken only where the host's engine sizes a held request by its estimate (the engine over
@@ -17,6 +18,7 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
     // pair's role in an admission that a `single` binding names, a host whose requests are made of
     // frames (the standalone service's are), a build without that engine. The reason says which
     // load limit takes the name.
+
     // The least admission, its one load limit under `role` naming it alone at `multiplier`.
     let named = |role: &str, multiplier: f64| {
         let metrics = json!([{ "name": "sent.uncached_tokens", "multiplier": multiplier }]);

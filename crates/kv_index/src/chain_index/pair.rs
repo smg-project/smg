@@ -8,6 +8,8 @@ impl WordArena {
         &self.free_arrays[ARRAY_CLASSES..]
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn alloc_pair(
         &self,
         contents: impl ExactSizeIterator<Item = u64>,

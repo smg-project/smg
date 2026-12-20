@@ -171,6 +171,7 @@ fn a_label_adds_no_binding_where_no_single_request_is_bound() {
         let names = own.bindings[0].profile.as_ref().expect("the sided plan");
         assert_eq!(names.sides().count(), sides);
         assert_eq!(with_labels(&settings, &[("m", "random")]), Ok(own));
+        // A label's own id and name are checked here as everywhere.
         assert_eq!(
             with_labels(&settings, &[("m", "none")]),
             Err(label_error(

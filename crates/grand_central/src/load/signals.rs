@@ -1,7 +1,7 @@
 //! Signal cells: named values of a worker's report, read beside the rows.
 //!
 //! A signal here is a named number about one row at one instant: a value a report states under
-//! a name the document declares ([`SignalSpec`](crate::document::spec::SignalSpec)). The
+//! a name the spec declares ([`SignalSpec`](crate::document::spec::SignalSpec)). The
 //! lifecycle's event [`Signal`](crate::tracking::Signal) is another thing: one report, health
 //! change or veto about one worker, as a stage hears it.
 //!
@@ -10,7 +10,7 @@
 //! [`SignalColumn`]. A decision reads by the row's position and the column's number
 //! ([`SignalColumn::read`]): an index and an age compare, with no name or hash read.
 //!
-//! The cells stand beside the rows: a decision reads them through the request's facts
+//! A decision reads the cells through the request's facts
 //! ([`RequestFacts::signal_cells`](crate::engine::RequestFacts::signal_cells)), under a profile
 //! whose stages read a signal and under no other. The engine over worker lists makes them
 //! itself, from the load reports its decision holds.
@@ -79,20 +79,19 @@ impl SignalCell {
     }
 }
 
-/// The signal cells of one decision's rows: for each row, one cell a signal the document
+/// The signal cells of one decision's rows: for each row, one cell a signal the spec
 /// declares, in the rows' order. It owns its cells: a host builds one, keeps it and refills it
 /// in place ([`SignalCells::cells_mut`]). The default is the empty one, of no signal.
 #[derive(Clone, Debug, Default)]
 pub struct SignalCells {
     cells: Vec<SignalCell>,
-    /// The cells a row: the document's count of signals, as [`counted`] takes it.
+    /// The cells a row, as [`counted`] takes the spec's count of signals.
     signals: u32,
 }
 
-/// A row's count of cells as the reads take it. A count past the document's cap
-/// ([`MAX_SIGNALS`]) is no document's: a copy of a row's cells would make room for it, and past
-/// a `u32` a place could wrap onto another row's cell. It is taken as no signal, so every read
-/// answers no value.
+/// A row's count of cells as the reads take it. A count past the spec's cap ([`MAX_SIGNALS`])
+/// is no spec's: a copy of a row's cells would make room for it, and past a `u32` a place could
+/// wrap onto another row's cell. It is taken as no signal, so every read answers no value.
 fn counted(signals: usize) -> u32 {
     match u32::try_from(signals) {
         Ok(count) if signals <= MAX_SIGNALS => count,
@@ -102,7 +101,7 @@ fn counted(signals: usize) -> u32 {
 
 impl SignalCells {
     /// For a host that builds the cells itself: `cells` holds `signals` cells a row, in the
-    /// rows' order, a row's cells in the order of the document's names. A count past
+    /// rows' order, a row's cells in the order of the spec's names. A count past
     /// [`MAX_SIGNALS`] is taken as no signal.
     pub fn new(cells: Vec<SignalCell>, signals: usize) -> Self {
         Self {
@@ -112,7 +111,7 @@ impl SignalCells {
     }
 
     /// The cells, to refill in place: no owner allocates in a decision. The count a row stays
-    /// as built: a host whose new document declares another count builds a new `SignalCells`,
+    /// as built: a host whose new spec declares another count builds a new `SignalCells`,
     /// and may hand it the old one's `Vec` to keep the room.
     pub fn cells_mut(&mut self) -> &mut Vec<SignalCell> {
         &mut self.cells
@@ -125,8 +124,8 @@ impl SignalCells {
         &mut self.cells
     }
 
-    /// The cells of `rows` rows of `signals` cells each, all with no value, for a reader of the
-    /// rows' reports to write into ([`SignalColumn::write`]). The room the cells held is kept.
+    /// The cells of `rows` rows of `signals` cells each, all with no value, for a reader of
+    /// reports to write into ([`SignalColumn::write`]). Keeps the room the cells held.
     #[cfg(feature = "in-process")]
     pub(crate) fn blank(&mut self, rows: usize, signals: usize) {
         let signals = counted(signals) as usize;
@@ -164,7 +163,7 @@ impl SignalCells {
         self.cells.get(usize::try_from(place).ok()?)
     }
 
-    /// The cells a row: the document's count of signals.
+    /// The count of cells a row.
     pub(crate) fn signals(&self) -> usize {
         self.signals as usize
     }
@@ -182,8 +181,8 @@ impl SignalCells {
 }
 
 /// The named values one load report states, as a stage is told them with the report
-/// ([`Signal::Load`](crate::tracking::Signal)): one cell a signal the document declares, in the
-/// order of the document's names; a name the report does not state holds [`SignalCell::NONE`].
+/// ([`Signal::Load`](crate::tracking::Signal)): one cell a signal the spec declares, in the
+/// order of the spec's names; a name the report does not state holds [`SignalCell::NONE`].
 /// A stage reads a value by the column it took at its build ([`SignalColumn::told`]). The cells
 /// are lent for the call that hands them: a stage copies out what it keeps.
 ///
@@ -197,12 +196,11 @@ impl<'a> ReportSignals<'a> {
     /// or where the report is not the whole of its worker object; so does a host stating none.
     pub const NONE: Self = Self(&[]);
 
-    /// The values in `cells`: one cell a signal the document declares, in the order of the
-    /// document's names
-    /// ([`AppliedSpec::signal_columns`](crate::document::AppliedSpec::signal_columns)), as one
-    /// row of [`SignalCells`] stands. For a host that builds the load signal itself and holds
-    /// its values to the cells' bound ([`SignalCell`]), and for a case that tells a stage a
-    /// report with values ([`Signal::with_signals`](crate::tracking::Signal::with_signals)).
+    /// The values in `cells`, as one row of [`SignalCells`] stands, in the order of
+    /// [`AppliedSpec::signal_columns`](crate::document::AppliedSpec::signal_columns). For a host
+    /// that builds the load signal itself and holds its values to the cells' bound
+    /// ([`SignalCell`]), and for a case that tells a stage a report with values
+    /// ([`Signal::with_signals`](crate::tracking::Signal::with_signals)).
     #[must_use]
     pub const fn new(cells: &'a [SignalCell]) -> Self {
         Self(cells)
@@ -228,7 +226,7 @@ pub struct SignalColumn {
     name: Box<str>,
     unit: Box<str>,
     column: u16,
-    /// The maximum age, [`u64::MAX`] where the document writes none: a read compares one age
+    /// The maximum age, [`u64::MAX`] where the spec writes none: a read compares one age
     /// either way.
     max_age_micros: u64,
     across_ranks: AcrossRanks,
@@ -251,12 +249,12 @@ impl SignalColumn {
         self
     }
 
-    /// The signal's name, as the document declares it.
+    /// The signal's name, as the spec declares it.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The unit the document declares for the signal's values.
+    /// The unit the spec declares for the signal's values.
     pub fn unit(&self) -> &str {
         &self.unit
     }
@@ -266,7 +264,7 @@ impl SignalColumn {
         self.across_ranks
     }
 
-    /// The signal's maximum age in microseconds, as the document declares it (`max_age_ms`):
+    /// The signal's maximum age in microseconds, as the spec declares it (`max_age_ms`):
     /// `None` where it declares none, and a value does not end by its age. A decision's read
     /// holds a value to it ([`Self::read`]); a stage that keeps a value it was told
     /// ([`Self::told`]) holds it to it at its own decisions.
@@ -354,7 +352,7 @@ fn fresh(cell: &SignalCell, oldest: u64) -> Option<&SignalCell> {
     (!cell.is_none() && cell.sampled_at_micros >= oldest).then_some(cell)
 }
 
-/// The column of the signal `name` among a document's resolved columns, which stand in name
+/// The column of the signal `name` among a spec's resolved columns, which stand in name
 /// order. The one search behind every stage that names a signal.
 pub(crate) fn column_named<'a>(
     signals: &'a [SignalColumn],
@@ -375,7 +373,7 @@ const SHORT_SUM: usize = 8;
 
 /// Each term's oldest instant still read, in the terms' order. A pass writes every place it
 /// makes, so it makes the fewer: [`SHORT_SUM`] places, or for a longer sum [`MAX_SIGNALS`] (one a
-/// signal a document may declare).
+/// signal a spec may declare).
 #[expect(
     clippy::large_enum_variant,
     reason = "a short sum leaves the long one's room unwritten, and a box would allocate in a decision"

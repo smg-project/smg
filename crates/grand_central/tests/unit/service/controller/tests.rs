@@ -207,6 +207,76 @@ async fn a_serve_whose_election_thread_is_gone_ends_with_an_error() {
     }
 }
 
+/// A lease store that answers no call: each step of an election over it
+/// fails at its look.
+struct Away;
+
+impl LeaseBackend for Away {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        Err(ElectError::Io {
+            place: self.place(),
+            source: std::io::Error::other("the store is away"),
+        })
+    }
+
+    fn write(
+        &mut self,
+        _expected: Option<&LeaseRecord>,
+        _record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        self.read().map(|_| ConditionalWriteOutcome::Moved)
+    }
+
+    fn place(&self) -> String {
+        "a store that is away".to_owned()
+    }
+}
+
+/// The election's thread counts each step its lease store fails, and a
+/// scrape of the served controller reads the count: here each look of a
+/// replica that holds no lease.
+#[tokio::test]
+async fn a_served_controller_counts_the_election_steps_its_lease_store_fails() {
+    use super::{decision_slots::DecideStats, metrics::LoadTotals};
+    use crate::store::StoreStats;
+
+    let settings = ElectionSettings {
+        duration: Duration::from_millis(300),
+        renew_period: Duration::from_millis(20),
+        renew_deadline: Duration::from_millis(200),
+    };
+    let mut controller = Controller::bind(valid()).await.expect("the listeners bind");
+    controller.elector = Elector::new(Box::new(Away), "controller-0@127.0.0.1:1", settings)
+        .expect("the settings are in order");
+    let metrics = Arc::clone(&controller.metrics);
+    let failed = |kind: &str| {
+        let scrape = metrics.render(
+            || State::Starting,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        let series = format!("smg_grand_central_election_step_failures_total{{kind=\"{kind}\"}} ");
+        let line = scrape.lines().find(|line| line.starts_with(&series))?;
+        line.rsplit(' ').next()?.parse::<u64>().ok()
+    };
+    assert_eq!(failed("take"), Some(0), "the series stands before a step");
+    let serve = controller.serve(async {
+        while failed("take") < Some(3) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    timeout(Duration::from_secs(20), serve)
+        .await
+        .expect("three looks fail within twenty seconds")
+        .expect("a clean stop");
+    assert_eq!(
+        (failed("renew"), failed("renew_late")),
+        (Some(0), Some(0)),
+        "a replica that never held the lease renewed nothing"
+    );
+}
+
 #[tokio::test]
 async fn overlapping_lone_binds_issue_distinct_first_leases_under_the_store_lock() {
     use std::{sync::atomic::AtomicU64, time::UNIX_EPOCH};

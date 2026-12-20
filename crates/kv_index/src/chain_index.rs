@@ -53,8 +53,8 @@
 //! no read into the index per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
-//! worker holding the chain, each rounded up to a size class (`array_class`), behind one
-//! two-word header if the pair fits a chunk, else two (~12% slack): 16 bytes/block full, about
+//! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
+//! one two-word header if the pair fits a chunk, else two: 16 bytes/block full, about
 //! 23 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
 //! table per branching run, against the 16-byte lane-map slot each lane keeps per held block.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once

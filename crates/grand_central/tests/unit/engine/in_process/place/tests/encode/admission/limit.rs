@@ -79,14 +79,14 @@ enum Asks {
     Item,
     /// An encode request with no item, whose decode must take images.
     Image,
-    /// An encode request with no item that states references beside an
-    /// image: the two together lay the pass.
+    /// An encode request with no item that states references beside an image: together they lay
+    /// the pass.
     Pixels,
     /// A pair's request, over the pair's two lists.
     Pair,
     /// A pair's request that states a runtime, which every worker of its two lists states too.
-    /// The demand leaves both lists whole and the pair's decision is handed no part: answered as
-    /// [`Self::Pair`] is.
+    /// The demand leaves both lists whole and no part to the pair's decision: answered as
+    /// [`Self::Pair`].
     Demand,
 }
 
@@ -102,8 +102,8 @@ enum Told {
     NotReady,
     /// A shed with no endpoint under `partnered`, for the prefill side.
     Unpaired,
-    /// A shed with no endpoint under the route's rule's name, for no
-    /// side: the rule was asked and takes no prefill.
+    /// A shed with no endpoint under the route's rule's name, for no side: the rule was asked and
+    /// takes no prefill.
     Ruled,
 }
 
@@ -143,9 +143,7 @@ const fn state(
     }
 }
 
-/// The states, numbered from one. Each has one decode, which stands except in the sixteenth and
-/// eighteenth. The health stage is listed ahead of the veto except in the seventeenth and
-/// eighteenth.
+/// The states, numbered from one.
 ///
 /// First eleven: no prefill stands but for its limit (each is over its thresholds or not ready, at
 /// its limit or not).
@@ -373,10 +371,7 @@ const STATES: [State; 21] = [
 ];
 
 /// Two states outside the table, each with the workers its call asks the rule of, in the call's
-/// order and by the names of [`heard`]. Each states a hard demand and a route's rule that takes no
-/// prefill, over a prefill that is not ready and one over its thresholds. In the first the profile
-/// lists the health stage ahead of the veto and the prefill over its thresholds is at its limit; in
-/// the second it lists the veto first and the prefill that is not ready is at its limit.
+/// order and by the names of [`heard`].
 ///
 /// The count sheds the request as saturated over its prefills, ahead of the pass that reads a
 /// shed's stage, so neither the profile's order nor the place of the limit names a shed there. The
@@ -466,8 +461,8 @@ fn heard(engines: Engines, state: &State) -> (Told, String) {
         whom.borrow_mut().push(id);
         taken.contains(&id)
     };
-    // The place at its limit is the first prefill or the second and names a prefill of the
-    // state: a state that names another stops here.
+    // The place at its limit is the first or second prefill and names one of the state: a state
+    // that names another stops here.
     let listed = || state.prefills.split_whitespace();
     let full = listed().nth(state.full).filter(|_| state.full < 2);
     let Some(full) = full else {
@@ -661,9 +656,7 @@ fn owner_at(ring: &dyn LentRing, place: u64) -> Option<WorkerId> {
 }
 
 /// The pass that reads a refused prefill side's stage is shown the request's ring and place
-/// ([`KeysOwner`]). The prefill at its limit is not the key's owner, so the host's filter refuses
-/// it too: no endpoint under that filter's name and no wait. With the limit aside and no ring or
-/// place the pass would end at no stage.
+/// ([`KeysOwner`]), so the host's filter names the shed behind the limit.
 #[test]
 fn a_hosts_filter_that_reads_the_ring_names_the_shed_behind_the_limit() {
     let three = Three::of([1, 1, 1], |list, _| list == 1);
@@ -707,6 +700,9 @@ fn a_hosts_filter_that_reads_the_ring_names_the_shed_behind_the_limit() {
         }) => emptied_by,
         other => panic!("answered {other:?}"),
     };
+    // The prefill at its limit is not the key's owner, so the host's filter refuses it too: no
+    // endpoint under that filter's name and no wait. With the limit aside and no ring or place the
+    // pass would end at no stage.
     assert_eq!(named, name, "the stage that names the shed");
     let shown = shown.lock();
     let own = !shown.is_empty() && shown.iter().all(|&at| at == place);

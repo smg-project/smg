@@ -1354,8 +1354,7 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
         block + 224,
         "the twin has the content array's words, to the end of the pair"
     );
-    // Words bumped after the store (behind the root's child table); appending to 200 leaves
-    // them untouched.
+    // Guard words bumped after the store: appending to 200 leaves them untouched.
     let guard = index
         .arena
         .alloc_array([7; 8].into_iter(), 8)
@@ -1381,19 +1380,14 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
     }
 }
 
-/// On the two-array path, a content array recycled from a larger class gets an engine-hash
-/// twin of at least that capacity, so an in-place append (which claims room from the content
-/// header and writes both arrays) never runs past the twin into words behind it.
+/// Two-array fallback: a recycled content array's twin is at least as large.
 #[test]
 fn a_two_array_pairs_engine_twin_is_as_large_as_a_recycled_content_array() {
     let mut index = ChainIndex::with_max_workers(8);
-    // 140 blocks ask for a 160-word class: one 224-word array (226 words) fits the 256-word
-    // cap while a 160-word pair (322 words) does not, so `alloc_pair` takes the two-array path.
+    // 256-word cap forces two-array fallback (160-word pair = 322 > 256, 224-word array = 226).
     index.lower_arena_cap(256);
     let w = index.intern_worker("w").expect("id");
     let mut mw = ChainBlockMap::default();
-    // One freed 224-word array, two classes above what 140 blocks ask for: the content array
-    // takes it, and the independently allocated twin must not come out smaller.
     let big = index
         .arena
         .alloc_array([0; 200].into_iter(), 200)
@@ -1428,8 +1422,7 @@ fn a_two_array_pairs_engine_twin_is_as_large_as_a_recycled_content_array() {
         index.arena.array_capacity(engine),
         index.arena.array_capacity(block)
     );
-    // Words bumped after the store (behind the root's child table): a 160-word twin appended
-    // to 200 blocks would run 40 words past its end, across the 6-word table and into these.
+    // Guard words bumped behind the twin: an overflowing append lands here.
     let guard = index
         .arena
         .alloc_array([7; 8].into_iter(), 8)
@@ -1597,10 +1590,7 @@ fn other_content_under_known_engine_hashes_is_counted_and_placed_by_content() {
     assert!(mb.is_empty());
 }
 
-/// A run's content and engine hashes lie in one allocation behind one header where the pair
-/// fits one chunk: a child of two blocks takes 18 words of the arena, two 8-word arrays and
-/// two header words, its engine array starting where the content array's eight words end. The
-/// fewest words a store takes are those of a store that grows no child table.
+/// Runs whose pair fits one chunk share one two-word header (18 words for two 8-word arrays).
 #[test]
 fn a_run_lays_its_two_hash_arrays_behind_one_header() {
     let index = ChainIndex::with_max_workers(8);
@@ -1635,10 +1625,7 @@ fn a_run_lays_its_two_hash_arrays_behind_one_header() {
     assert_eq!(fewest, 2 * 8 + 2, "one header for the two arrays");
 }
 
-/// A pair that would pass the words one allocation may take is laid as two arrays, each with
-/// its header, so the longest run stands where it stood: under a 64-word cap a run of 40
-/// blocks takes two 48-word arrays of 50 words each, where the pair would take 98. The content
-/// array's header counts the runs that share the two, and the last to go frees both.
+/// Pairs exceeding `cap_words` fall back to two single-header arrays sharing `block`'s refs.
 #[test]
 fn a_pair_past_one_allocation_is_laid_as_two_arrays() {
     let mut index = ChainIndex::with_max_workers(8);
@@ -1660,7 +1647,6 @@ fn a_pair_past_one_allocation_is_laid_as_two_arrays() {
     assert_eq!(index.arena.array_capacity(block), 48);
     assert_eq!(index.arena.array_capacity(engine), 48);
     assert_eq!(engine, block + 48 + 2, "a header of its own ahead of it");
-    // A hole cuts the run in two, which share the arrays.
     index.apply_removed(w, &[blocks[20].seq_hash], &mut map);
     assert_eq!(scores(&index, &held), vec![(w, 20)]);
     assert_eq!(index.stats().splits_by_hole, 1);
@@ -1684,11 +1670,7 @@ fn a_pair_past_one_allocation_is_laid_as_two_arrays() {
     );
 }
 
-/// The content array of a pair laid as two arrays may be the arena's last words, where its
-/// start and its capacity sum to the arena's 2^32 words, one more than a `u32` holds: the
-/// release still tells the pair from one behind one header. Under a 64-word cap a run that
-/// grows from 40 blocks to 50 moves to two 56-word arrays, here two freed ones, the content
-/// array the one that ends the arena; the run's end gives both back as single arrays.
+/// Two-array release distinguishes layouts even when `block + capacity == 2^32`.
 #[test]
 fn a_two_array_pair_whose_content_array_ends_the_arena_is_released() {
     let mut index = ChainIndex::with_max_workers(8);
@@ -1700,8 +1682,7 @@ fn a_two_array_pair_whose_content_array_ends_the_arena_is_released() {
     index
         .apply_stored(w, &blocks[..40], None, &mut map)
         .expect("store");
-    // Two freed 56-word arrays, the first freed the arena's last 58 words: a free list hands
-    // its arrays out in the order they came, so the content array takes that one.
+    // FIFO free list hands out `last` (ending the arena) for the content array first.
     let low = index
         .arena
         .alloc_array([0; 56].into_iter(), 56)
