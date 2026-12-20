@@ -1294,39 +1294,92 @@ impl TiktokenTokenizer {
             if let (Some(matcher), Some(kept)) = (&self.controls, &self.kept) {
                 segments = marks::with_kept(segments, matcher, kept);
             }
-            let exact_ids: Vec<Option<TokenIdType>> = segments
-                .iter()
-                .map(|s| {
-                    s.allow_special
-                        .then(|| self.added_token_id(&s.text))
-                        .flatten()
-                })
-                .collect();
+            let mut pieces: Vec<(Option<TokenIdType>, String)> = Vec::with_capacity(segments.len());
+            for seg in segments {
+                if !seg.allow_special {
+                    pieces.push((None, seg.text));
+                } else if let Some(id) = self.added_token_id(&seg.text) {
+                    pieces.push((Some(id), seg.text));
+                } else {
+                    let found = {
+                        let mut hits = self
+                            .controls
+                            .as_ref()
+                            .into_iter()
+                            .flat_map(|m| m.tokens(&seg.text));
+                        (hits.next(), hits.next())
+                    };
+                    match found {
+                        (Some((range, id)), None) => {
+                            if range.start > 0 {
+                                pieces.push((None, seg.text[..range.start].to_owned()));
+                            }
+                            pieces.push((Some(id), seg.text[range.clone()].to_owned()));
+                            if range.end < seg.text.len() {
+                                pieces.push((None, seg.text[range.end..].to_owned()));
+                            }
+                        }
+                        (Some(_), Some(_)) => {
+                            return Err(Error::msg(
+                                "marked control segment was transformed into multiple control tokens",
+                            ));
+                        }
+                        (None, _) => pieces.push((None, seg.text)),
+                    }
+                }
+            }
+            let cut_offsets: Vec<usize> = if self.checkpoint_pieces && may_cut(&text) {
+                let mut off = 0;
+                checkpoint_pieces(&text)
+                    .into_iter()
+                    .filter_map(|p| {
+                        off += p.len();
+                        (off < text.len()).then_some(off)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let bpe = Arc::clone(&self.tokenizer);
             let native = self.native.clone();
-            let checkpoint_pieces = self.checkpoint_pieces;
             PromptEncoding::Deferred(EncodeJob::new(move || {
-                let mut ids = Vec::with_capacity(ids_capacity(&segments));
-                let allowed = bpe.special_tokens();
+                let cap: usize = pieces.iter().map(|(_, t)| t.len()).sum::<usize>() / 3 + 8;
+                let mut ids = Vec::with_capacity(cap);
                 let empty = HashSet::new();
-                for (seg, exact_id) in segments.iter().zip(exact_ids) {
+                let (mut offset, mut cut_idx) = (0usize, 0usize);
+                for (exact_id, piece) in &pieces {
                     if let Some(id) = exact_id {
-                        ids.push(id);
-                    } else if !seg.allow_special && checkpoint_pieces && may_cut(&seg.text) {
-                        for p in self::checkpoint_pieces(&seg.text) {
-                            encode_piece(&bpe, native.as_deref(), &empty, p, false, &mut ids)?;
-                        }
-                    } else {
-                        let recognized = if seg.allow_special { &allowed } else { &empty };
+                        ids.push(*id);
+                        offset += piece.len();
+                        continue;
+                    }
+                    while cut_offsets.get(cut_idx).is_some_and(|&c| c <= offset) {
+                        cut_idx += 1;
+                    }
+                    let end = offset + piece.len();
+                    let mut local = 0;
+                    while let Some(&cut) = cut_offsets.get(cut_idx).filter(|&&c| c < end) {
+                        let rel = cut - offset;
                         encode_piece(
                             &bpe,
                             native.as_deref(),
-                            recognized,
-                            &seg.text,
-                            seg.allow_special,
+                            &empty,
+                            &piece[local..rel],
+                            false,
                             &mut ids,
                         )?;
+                        local = rel;
+                        cut_idx += 1;
                     }
+                    encode_piece(
+                        &bpe,
+                        native.as_deref(),
+                        &empty,
+                        &piece[local..],
+                        false,
+                        &mut ids,
+                    )?;
+                    offset = end;
                 }
                 Ok(Encoding::Tiktoken(ids))
             }))
@@ -5013,7 +5066,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        let _ = cached.encode(&warmup.text, false).unwrap();
+        let _ = cached.encode(&format!("{}x", warmup.text), false).unwrap();
+        assert!(cached.l1_cache_stats().unwrap().entries > 0);
 
         let pad = 24_985;
         let content = format!("{}<b>", "a".repeat(pad));
@@ -5036,5 +5090,44 @@ mod tests {
         };
         let ids = job.run().unwrap().into_token_ids();
         assert_eq!(ids.iter().filter(|&&id| id == 304).count(), 1);
+    }
+
+    #[test]
+    fn long_marked_kimi_prompt_preserves_whole_prompt_checkpoint_cuts_outside_controls() {
+        let mut model = full_byte_tiktoken_model();
+        model.push_str(&format!("{} 256\n", STANDARD.encode("ab")));
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+            },
+            "eos_token": "</s:x>",
+            "chat_template": builds_its_controls(),
+        });
+        let dir = write_tiktoken_dir(
+            &model,
+            &config.to_string(),
+            Some(r#"{"model_type": "kimi_k2"}"#),
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        assert!(tokenizer.checkpoint_pieces && tokenizer.chat_template.marked());
+        let pad = CHECKPOINT_RUN_CHARS - "[INST:x]".len();
+        let content = format!("{}b", "a".repeat(pad));
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding(
+                &[serde_json::json!({"role": "user", "content": content})],
+                ChatTemplateParams::default(),
+                None,
+            )
+            .unwrap();
+        let ids = match rendered.encoding {
+            PromptEncoding::FromText => tokenizer
+                .encode(&rendered.text, false)
+                .unwrap()
+                .into_token_ids(),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(&ids[ids.len() - 3..], &[97, 98, 302]);
     }
 }

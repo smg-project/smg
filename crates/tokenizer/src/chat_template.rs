@@ -3500,17 +3500,23 @@ fn python_random_filter(state: &State, value: &Value) -> Result<Value, Minijinja
 /// value `spelled_by_python` (a sequence, a map, a float) is written as
 /// Python spells it (see `python_formatter`), anything else keeps
 /// minijinja's spelling.
-fn python_str(value: &Value) -> Cow<'_, str> {
+fn python_str(value: &Value) -> std::result::Result<Cow<'_, str>, MinijinjaError> {
     match value.kind() {
-        ValueKind::String => Cow::Borrowed(value.as_str().unwrap_or_default()),
+        ValueKind::String => Ok(Cow::Borrowed(value.as_str().unwrap_or_default())),
         _ if spelled_by_python(value) => {
             let mut text = String::new();
-            // Writing into a String cannot fail.
-            let _ = write_python_repr(&mut text, value);
-            Cow::Owned(text)
+            write_python_repr(&mut text, value).map_err(|_| repr_control_escape_error())?;
+            Ok(Cow::Owned(text))
         }
-        _ => Cow::Owned(value.to_string()),
+        _ => Ok(Cow::Owned(value.to_string())),
     }
+}
+
+fn repr_control_escape_error() -> MinijinjaError {
+    MinijinjaError::new(
+        ErrorKind::InvalidOperation,
+        "repr cannot escape characters inside a control token",
+    )
 }
 
 /// Whether `str(value)` differs from the template engine's own spelling: a
@@ -3527,10 +3533,10 @@ fn spelled_by_python(value: &Value) -> bool {
 
 /// Jinja2's `string` filter, `str(value)`: a value `spelled_by_python` comes
 /// out as Python spells it, as it does from `{{ x }}`.
-fn python_string_filter(value: Value) -> Value {
+fn python_string_filter(value: Value) -> std::result::Result<Value, MinijinjaError> {
     match value.kind() {
-        ValueKind::String => value,
-        _ => Value::from(python_str(&value).into_owned()),
+        ValueKind::String => Ok(value),
+        _ => Ok(Value::from(python_str(&value)?.into_owned())),
     }
 }
 
@@ -3557,25 +3563,28 @@ fn trim_with_chars<'a>(text: &'a str, chars: &str) -> &'a str {
 
 /// Jinja2's `trim` filter, `str(value).strip(chars)`: the same `str` as the
 /// `string` filter, then minijinja's trim.
-fn python_trim_filter(value: Value, chars: Option<Cow<'_, str>>) -> Value {
+fn python_trim_filter(
+    value: Value,
+    chars: Option<Cow<'_, str>>,
+) -> std::result::Result<Value, MinijinjaError> {
     if is_plain_string(&value) {
         let text = value.as_str().unwrap_or_default();
         let trimmed = match chars.as_deref() {
             Some(chars) => trim_with_chars(text, chars),
             None => text.trim(),
         };
-        return if trimmed.len() == text.len() {
+        return Ok(if trimmed.len() == text.len() {
             value
         } else {
             Value::from(trimmed)
-        };
+        });
     }
-    let text = python_str(&value);
+    let text = python_str(&value)?;
     let trimmed = match chars.as_deref() {
         Some(chars) => trim_with_chars(&text, chars),
         None => text.trim(),
     };
-    Value::from(trimmed)
+    Ok(Value::from(trimmed))
 }
 
 fn resolve_join_attr(
@@ -3623,12 +3632,12 @@ fn python_join_filter(
         return if is_plain_string(&first) {
             Ok(first)
         } else {
-            Ok(Value::from(python_str(&first).into_owned()))
+            Ok(Value::from(python_str(&first)?.into_owned()))
         };
     };
     let second = resolve_join_attr(second, attr)?;
-    let first_str = python_str(&first);
-    let second_str = python_str(&second);
+    let first_str = python_str(&first)?;
+    let second_str = python_str(&second)?;
     let mut text = String::with_capacity(first_str.len() + joiner.len() + second_str.len());
     text.push_str(&first_str);
     text.push_str(joiner);
@@ -3636,7 +3645,7 @@ fn python_join_filter(
     for item in iter {
         text.push_str(joiner);
         let item = resolve_join_attr(item, attr)?;
-        text.push_str(&python_str(&item));
+        text.push_str(&python_str(&item)?);
     }
     Ok(Value::from(text))
 }
@@ -3648,53 +3657,53 @@ fn python_replace_filter(
     old: Cow<'_, str>,
     new: Cow<'_, str>,
     count: Option<i64>,
-) -> Value {
+) -> std::result::Result<Value, MinijinjaError> {
     let limit = count.and_then(|count| usize::try_from(count).ok());
     if is_plain_string(&value) {
         let text = value.as_str().unwrap_or_default();
         if limit == Some(0) || old == new || (!old.is_empty() && !text.contains(&*old)) {
-            return value;
+            return Ok(value);
         }
-        return match limit {
+        return Ok(match limit {
             Some(count) => Value::from(text.replacen(&*old, &new, count)),
             None => Value::from(text.replace(&*old, &new)),
-        };
+        });
     }
-    let text = python_str(&value);
-    match limit {
+    let text = python_str(&value)?;
+    Ok(match limit {
         Some(count) => Value::from(text.replacen(&*old, &new, count)),
         None => Value::from(text.replace(&*old, &new)),
-    }
+    })
 }
 
 /// Jinja2's `upper` filter, `str(value).upper()`.
-fn python_upper_filter(value: Value) -> Value {
+fn python_upper_filter(value: Value) -> std::result::Result<Value, MinijinjaError> {
     if is_plain_string(&value) {
         let text = value.as_str().unwrap_or_default();
         if text
             .bytes()
             .all(|b| b.is_ascii() && !b.is_ascii_lowercase())
         {
-            return value;
+            return Ok(value);
         }
-        return Value::from(text.to_uppercase());
+        return Ok(Value::from(text.to_uppercase()));
     }
-    Value::from(python_str(&value).to_uppercase())
+    Ok(Value::from(python_str(&value)?.to_uppercase()))
 }
 
 /// Jinja2's `lower` filter, `str(value).lower()`.
-fn python_lower_filter(value: Value) -> Value {
+fn python_lower_filter(value: Value) -> std::result::Result<Value, MinijinjaError> {
     if is_plain_string(&value) {
         let text = value.as_str().unwrap_or_default();
         if text
             .bytes()
             .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
         {
-            return value;
+            return Ok(value);
         }
-        return Value::from(text.to_lowercase());
+        return Ok(Value::from(text.to_lowercase()));
     }
-    Value::from(python_str(&value).to_lowercase())
+    Ok(Value::from(python_str(&value)?.to_lowercase()))
 }
 
 /// Jinja2's `capitalize` filter, `str(value).capitalize()`: the first
@@ -3704,10 +3713,10 @@ fn python_lower_filter(value: Value) -> Value {
 /// word first). Python 3.8+ title-cases the first character: the same as
 /// upper-casing it but for `ß`, the digraphs, the ligatures, Georgian and
 /// the Greek letters with an iota subscript.
-fn python_capitalize_filter(value: Value) -> String {
-    let text = python_str(&value);
+fn python_capitalize_filter(value: Value) -> std::result::Result<String, MinijinjaError> {
+    let text = python_str(&value)?;
     let Some(first) = text.chars().next() else {
-        return String::new();
+        return Ok(String::new());
     };
     // The whole string lower-cased keeps the first character in the sigma
     // rule's context, as CPython's `capitalize` reads it; the first
@@ -3717,7 +3726,7 @@ fn python_capitalize_filter(value: Value) -> String {
     let mut out = String::with_capacity(lowered.len());
     out.extend(first.to_uppercase());
     out.push_str(&lowered[first_lowered..]);
-    out
+    Ok(out)
 }
 
 /// Jinja2's `title` filter (not Python's `str.title()`): each word's first
@@ -3726,9 +3735,9 @@ fn python_capitalize_filter(value: Value) -> String {
 /// after a run of `-`, `(`, `{`, `[`, `<` or Python's `\s` (Jinja2's
 /// `_word_beginning_split_re`, `([-\s({\[<]+)`; see `python_isspace`), on
 /// the Python `str`.
-fn python_title_filter(value: Value) -> String {
+fn python_title_filter(value: Value) -> std::result::Result<String, MinijinjaError> {
     let is_separator = |c: char| python_isspace(c) || matches!(c, '-' | '(' | '{' | '[' | '<');
-    let text = python_str(&value);
+    let text = python_str(&value)?;
     let mut out = String::with_capacity(text.len());
     let mut rest: &str = &text;
     while let Some(start) = rest.find(|c: char| !is_separator(c)) {
@@ -3743,7 +3752,7 @@ fn python_title_filter(value: Value) -> String {
         rest = &word[end..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// The output formatter of `{{ }}`: a sequence, a map or a float is written
@@ -3762,7 +3771,7 @@ fn python_formatter(
     value: &Value,
 ) -> std::result::Result<(), MinijinjaError> {
     if spelled_by_python(value) {
-        write_python_repr(out, value).map_err(Into::into)
+        write_python_repr(out, value).map_err(|_| repr_control_escape_error())
     } else {
         minijinja::escape_formatter(out, state, value)
     }
@@ -3774,7 +3783,7 @@ fn python_formatter(
 /// checkpoint's template would.
 pub(crate) fn python_repr(value: &JsonValue) -> String {
     let mut text = String::new();
-    // Writing into a String cannot fail.
+    // Called only outside marked renders (`PRESERVE_MARKS == false`), so formatting into String cannot fail.
     let _ = write_python_repr(&mut text, &Value::from_serialize(value));
     text
 }

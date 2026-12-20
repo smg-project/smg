@@ -1648,4 +1648,81 @@ mod tests {
         let encoded = job.run().unwrap().into_token_ids();
         assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
     }
+
+    #[test]
+    fn repr_string_filter_propagates_error_instead_of_truncating_escaped_control() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[(0, "<unk>"), (1, "<s>"), (2, "</s>"), (11, r"[\u00e9]")]),
+            12,
+            272,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ [messages[0].content] | string }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let tok_text = r"[\u00e9]";
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": tok_text})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..tok_text.len(),
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "repr escaping inside control must fail the render instead of truncating"
+        );
+    }
+
+    #[test]
+    fn replace_injecting_untrusted_control_into_marked_segment_is_rejected() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace(']', ']' ~ messages[1]['content']) }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![
+                json!({"role": "user", "content": "[IMG]"}),
+                json!({"role": "user", "content": "[IMG]"}),
+            ],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..5,
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "marked segment containing multiple controls after replace must be rejected"
+        );
+    }
 }

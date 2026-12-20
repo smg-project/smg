@@ -715,7 +715,7 @@ struct EncoderCore {
     /// [`Self::pipeline`] where the load built none. Boxed: a tokenizer
     /// nobody asks holds a pointer for it.
     whole: OnceLock<Box<HfTokenizer>>,
-    has_flagged_added: OnceLock<bool>,
+    flagged_added_mask: OnceLock<u8>,
 }
 
 /// The vocabulary of a BPE section whose model the load did not build (one
@@ -755,7 +755,7 @@ impl EncoderCore {
             model_max_id,
             vocabulary,
             whole: OnceLock::new(),
-            has_flagged_added: OnceLock::new(),
+            flagged_added_mask: OnceLock::new(),
         }
     }
 
@@ -925,11 +925,24 @@ impl EncoderCore {
         }
     }
 
-    fn has_flagged_control(&self, text: &str, controls: &[Range<usize>]) -> bool {
-        if !*self
-            .has_flagged_added
-            .get_or_init(|| self.added_entries().any(|(_, flagged)| flagged))
-        {
+    fn has_flagged_control(
+        &self,
+        text: &str,
+        controls: &[Range<usize>],
+        check_normalized: bool,
+    ) -> bool {
+        let mask = *self.flagged_added_mask.get_or_init(|| {
+            self.tokenizer
+                .get_added_vocabulary()
+                .get_added_tokens_decoder()
+                .values()
+                .fold(0u8, |m, t| {
+                    m | u8::from(t.lstrip || t.rstrip || t.single_word)
+                        | (u8::from(t.normalized) << 1)
+                })
+        });
+        let need = 1 | (u8::from(check_normalized) << 1);
+        if mask & need == 0 {
             return false;
         }
         let decoder = self
@@ -939,7 +952,9 @@ impl EncoderCore {
         controls.iter().any(|range| {
             self.token_to_id(&text[range.clone()])
                 .and_then(|id| decoder.get(&id))
-                .is_some_and(|t| t.lstrip || t.rstrip || t.single_word || t.normalized)
+                .is_some_and(|t| {
+                    t.lstrip || t.rstrip || t.single_word || (check_normalized && t.normalized)
+                })
         })
     }
 
@@ -4187,8 +4202,11 @@ impl HuggingFaceTokenizer {
         // The matchers read the raw text: under a pipeline that matches an
         // added token after normalization the prompt is encoded by segments.
         let flat_encode_is_segment_encode = !self.core.matches_after_normalization()
-            && !(matches!(self.renderer, Renderer::Jinja)
-                && self.core.has_flagged_control(&text, &controls))
+            && !self.core.has_flagged_control(
+                &text,
+                &controls,
+                matches!(self.renderer, Renderer::Jinja),
+            )
             && match kept {
                 Some(kept) => self
                     .core
