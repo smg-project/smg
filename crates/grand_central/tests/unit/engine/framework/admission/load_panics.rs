@@ -775,3 +775,80 @@ fn a_worker_shared_by_two_admissions_warns_once_per_failed_scrape_and_resets_on_
         "second scrape episode warns once across both admissions: {second_log}"
     );
 }
+
+#[test]
+fn a_partial_healthy_scrape_across_shared_admissions_does_not_reset_the_warning() {
+    let w = ready_worker("http://user:secret@10.0.0.1:8000/v1?token=topsecret", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+    let ids = vec![worker_id(&*w)];
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "alpha",
+        (i32::MIN, -1),
+        vec![live(0, 10.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit("beta", (i32::MIN, -1), vec![live(0, 20.0)], COUNT_ONLY, [1]);
+    let limits_a = admitted.load_limits(0, MODEL).expect("alpha");
+    let limits_b = admitted.load_limits(1, MODEL).expect("beta");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.sampled_at = Some(start);
+    let loads = LoadSnapshot::from_loads_for_test(once((w.url().to_owned(), report)).collect());
+    let list = (&workers, &*ids, None);
+    admitted.staffed(&limits_a, 0, list, Some(&loads), &clock, start);
+    admitted.staffed(&limits_b, 0, list, Some(&loads), &clock, start);
+
+    // Alpha panics and beta succeeds on every scrape: beta must not reset the warning mid-pass.
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) && calls_cb.fetch_add(1, SeqCst).is_multiple_of(2) {
+            panic_any("alpha panics while beta succeeds");
+        }
+    });
+    let mut told = Vec::new();
+    let partial_log = logged(|| {
+        admitted.uses(|limit| told.push((limit.used, limit.ceiling, limit.workers)));
+        admitted.uses(|limit| told.push((limit.used, limit.ceiling, limit.workers)));
+    });
+    assert_eq!(
+        told,
+        [
+            (10.0, 10.0, 1),
+            (0.0, 20.0, 1),
+            (10.0, 10.0, 1),
+            (0.0, 20.0, 1)
+        ]
+    );
+    assert_eq!(
+        partial_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked during a usage scrape"))
+            .count(),
+        1,
+        "partial healthy scrape must not reset warning between passes: {partial_log}"
+    );
+
+    // Only a fully healthy scrape across both admissions resets the warning for a future episode.
+    armed.store(false, SeqCst);
+    admitted.uses(|_| {});
+    armed.store(true, SeqCst);
+    calls.store(0, SeqCst);
+    let after_recovery_log = logged(|| {
+        admitted.uses(|_| {});
+    });
+    assert_eq!(
+        after_recovery_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked during a usage scrape"))
+            .count(),
+        1,
+        "new episode warns once after a fully healthy scrape: {after_recovery_log}"
+    );
+}

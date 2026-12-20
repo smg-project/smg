@@ -364,8 +364,8 @@ impl LoadLimitRule {
         self.added_live(load, ReadMode::Admit)
     }
 
-    fn added_for_usage(&self, load: &WorkerLoad, warned: &AtomicBool) -> f64 {
-        self.added_live(load, ReadMode::Usage(warned))
+    fn added_for_usage(&self, load: &WorkerLoad, state: &AtomicU8) -> f64 {
+        self.added_live(load, ReadMode::Usage(state))
     }
 
     #[inline(always)]
@@ -1109,18 +1109,22 @@ fn live_count(count: i64) -> f64 {
     }
 }
 
+const USAGE_WARNED: u8 = 1;
+const USAGE_FAILED: u8 = 2;
+const USAGE_READ: u8 = 4;
+
 #[derive(Clone, Copy)]
 enum ReadMode<'a> {
     Admit,
     Restate,
-    Usage(&'a AtomicBool),
+    Usage(&'a AtomicU8),
 }
 
 #[inline(never)]
 fn read_live_load(
     worker: &dyn Worker,
     panicked: &AtomicBool,
-    usage_warned: Option<&AtomicBool>,
+    usage_state: Option<&AtomicU8>,
 ) -> Option<i64> {
     match catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
@@ -1129,8 +1133,8 @@ fn read_live_load(
     })) {
         Ok(guards) => Some(i64::try_from(guards).unwrap_or(i64::MAX)),
         Err(panic) => {
-            match usage_warned {
-                Some(warned) => worker::usage_unread(worker, warned, panic),
+            match usage_state {
+                Some(state) => worker::usage_unread(worker, state, panic),
                 None => worker::unread(worker, panicked, panic),
             }
             None
@@ -1165,8 +1169,8 @@ impl WorkerLoad {
             return self.unsent_in_flight.load(SeqCst);
         };
         let retry = matches!(mode, ReadMode::Restate);
-        let usage_warned = match mode {
-            ReadMode::Usage(warned) => Some(warned),
+        let usage_state = match mode {
+            ReadMode::Usage(state) => Some(state),
             ReadMode::Admit | ReadMode::Restate => None,
         };
         let mut spins = 0_u32;
@@ -1177,7 +1181,7 @@ impl WorkerLoad {
             }
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let Some(guards) = read_live_load(&*worker, &self.load_panicked, usage_warned)
+                let Some(guards) = read_live_load(&*worker, &self.load_panicked, usage_state)
                 else {
                     return i64::MAX;
                 };
@@ -1194,9 +1198,9 @@ impl WorkerLoad {
                     if was_panicked {
                         self.load_panicked.store(false, SeqCst);
                     }
-                    if let Some(warned) = usage_warned {
-                        if warned.load(Relaxed) {
-                            warned.store(false, Relaxed);
+                    if let Some(state) = usage_state {
+                        if state.load(Relaxed) & USAGE_WARNED != 0 {
+                            state.fetch_or(USAGE_READ, Relaxed);
                         }
                     }
                     return guards.saturating_add(unsent);
@@ -1477,8 +1481,8 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
-    /// Bounds the usage-scrape load-panic warning to once per scrape failure episode per worker.
-    usage_panic_warned: AtomicBool,
+    /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
+    usage_panic_state: AtomicU8,
     of: Vec<Member>,
 }
 
@@ -1494,7 +1498,7 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
-            usage_panic_warned: AtomicBool::new(false),
+            usage_panic_state: AtomicU8::new(0),
             of: Vec::new(),
         }
     }
@@ -1855,7 +1859,7 @@ impl Held {
                     held.2 += 1;
                 } else {
                     let total =
-                        used + rule.added_for_usage(&member.since.load, &self.usage_panic_warned);
+                        used + rule.added_for_usage(&member.since.load, &self.usage_panic_state);
                     held.0 += if total.is_finite() { total } else { *cap };
                     held.1 += cap;
                 }
@@ -3194,6 +3198,14 @@ impl Admitted {
 
     pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>, bool)) {
         let kept = self.kept.lock();
+        for worker in kept.workers.values() {
+            let state = worker.usage_panic_state.load(Relaxed);
+            if state > USAGE_WARNED {
+                worker
+                    .usage_panic_state
+                    .store(state & USAGE_WARNED, Relaxed);
+            }
+        }
         for known in &kept.known {
             let Some(admission) = self.admissions.get(known.admission) else {
                 continue;
@@ -3219,6 +3231,17 @@ impl Admitted {
                     without_window,
                 };
                 each(told, idle);
+            }
+        }
+        for worker in kept.workers.values() {
+            let state = worker.usage_panic_state.load(Relaxed);
+            if state != 0 {
+                let next = if state & USAGE_FAILED == 0 && state & USAGE_READ != 0 {
+                    0
+                } else {
+                    state & USAGE_WARNED
+                };
+                worker.usage_panic_state.store(next, Relaxed);
             }
         }
     }

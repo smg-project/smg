@@ -4,7 +4,7 @@ use std::{
     any::Any,
     sync::{
         atomic::{
-            fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64,
+            fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, SeqCst},
         },
         Arc,
@@ -19,7 +19,7 @@ use tracing::warn;
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
     Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
+    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -861,14 +861,14 @@ pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn 
     }
 }
 
-/// Contains a scrape-only [`Worker::load`] panic without latching admission, warning once per
-/// scrape failure episode with the worker's masked address.
+/// Contains a scrape-only [`Worker::load`] panic without latching admission, marking the scrape
+/// pass failed and warning once per failure episode with the worker's masked address.
 #[cold]
 #[inline(never)]
-pub(super) fn usage_unread(worker: &dyn Worker, warned: &AtomicBool, panic: Box<dyn Any + Send>) {
-    let first = !warned.swap(true, Relaxed);
+pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn Any + Send>) {
+    let prev = state.fetch_or(USAGE_WARNED | USAGE_FAILED, Relaxed);
     release(panic);
-    if first {
+    if prev & USAGE_WARNED == 0 {
         contained(|| {
             warn!(
                 worker = %worker.redacted_url(),
