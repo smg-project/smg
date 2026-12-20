@@ -1548,6 +1548,20 @@ fn issue_decode_caught(
     told.unwrap_or_else(|| decode_side(facts, decision, prefill))
 }
 
+fn issue_decode_in_line(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    decision: &Decision,
+    prefill: &Lease,
+) -> Option<Lease> {
+    let document = own.document;
+    let issued = issue_decode_caught(own, document.spec.engine(), facts, decision, prefill);
+    if issued.is_some() && document.admits {
+        own.wake_owed(document);
+    }
+    issued
+}
+
 /// Notify only the issuing generation's stages. Use this path for all decode
 /// issues if an admission keeps bookings. In the lease's own document, end the decode
 /// booking if send counts take it at issue. A side hidden from its profile by
@@ -1580,6 +1594,7 @@ fn issue_decode_apart(
         } else {
             hold::decode_kept(own, first, lease);
         }
+        own.wake_owed(document);
     }
     issued
 }
@@ -1845,7 +1860,7 @@ fn judged_first<'m>(
     if let Some(sized) = inside {
         return Road::Sizing(sized, kept);
     }
-    if own.document.holds_band(facts.priority) {
+    if own.document.pair_beside == PairBeside::Holds {
         return Road::Holding;
     }
     Road::On
@@ -1940,8 +1955,13 @@ fn decided_holding<'p, 'h>(
     late: Option<&Made<'_, '_>>,
     answer: &mut DecideOutcome,
 ) {
-    let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-    let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
+    let step = if own.document.holds_band(request.facts.priority) {
+        let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
+        hold::pair(own, &request.facts, sides, late, None, loads, now)
+    } else {
+        Step::Go
+    };
+    let booking = match step {
         Step::Go => None,
         Step::Answer(decision) => {
             answer.decision = decision;
@@ -1972,6 +1992,7 @@ fn decided_holding<'p, 'h>(
         let later = request.constraints.decode_later;
         booking.keep_pair(own, later, answer);
     }
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -2065,6 +2086,7 @@ fn decided_sizing<'p, 'h>(
             hold::keep_pair_charged(own, booking, later, answer, word);
         }
     }
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -2117,6 +2139,7 @@ fn decided_settling<'p, 'h>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     hold::keep_pair_charged(own, booking, later, answer, word);
+    own.wake_owed(own.document);
 }
 
 #[inline(always)]
@@ -2139,7 +2162,7 @@ pub(super) fn issued(
         Some(held) => {
             let document = own.document;
             let issued = if held.lease.generation == document.tells_in_line() {
-                issue_decode_caught(own, document.spec.engine(), facts, decision, held.lease)
+                issue_decode_in_line(own, facts, decision, held.lease)
             } else {
                 issue_decode_apart(own, facts, decision, held.decision, held.lease)
             };
