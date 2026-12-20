@@ -30,6 +30,12 @@ expect:
         # Eight a minute frees one request each 7.5 seconds.
         retry-after: { min: 8, max: 8, less_seconds_since: burst-g1-start }
   - answers:
+      of: burst-g1
+      only: 429
+      status: 429
+      headers:
+        retry-after: { min: 1 }
+  - answers:
       of: burst-g2
       status: { 200: 8, 429: 2 }
       worker: { a: 8 }
@@ -40,6 +46,12 @@ expect:
       code: policy_rate_limit_exceeded
       headers:
         retry-after: { min: 8, max: 8, less_seconds_since: burst-g2-start }
+  - answers:
+      of: burst-g2
+      only: 429
+      status: 429
+      headers:
+        retry-after: { min: 1 }
   # Twice the budget: neither gateway counts the other.
   - received: { a: 16 }
   # Neither states a count of hosts.
