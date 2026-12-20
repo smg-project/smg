@@ -145,10 +145,10 @@ impl TryFrom<StepFile> for Step {
                 kind(pause, Step::Pause),
                 kind(resume, Step::Resume),
                 kind(kill, Step::Kill),
+                kind(health, Step::Health),
                 kind(spec, Step::Spec),
             ],
             [
-                ("health", kind(health, Step::Health)),
                 ("reports", kind(reports, Step::Reports)),
                 ("load", kind(load, Step::Load)),
                 ("load_rate", kind(load_rate, Step::LoadRate)),
@@ -528,7 +528,8 @@ pub enum Renewal {
     Before,
 }
 
-/// A worker's health, as its health route answers it from the step on.
+/// Whether a mock worker's health check answers as serving from the step
+/// on, set through its admin API's `POST /admin/serving/{port}`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Health {

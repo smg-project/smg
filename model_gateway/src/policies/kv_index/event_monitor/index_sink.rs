@@ -174,7 +174,7 @@ impl IndexSink {
         }
     }
 
-    fn take_pending(&self, engine_key: &str) -> Vec<(String, Option<usize>)> {
+    pub(super) fn take_pending(&self, engine_key: &str) -> Vec<(String, Option<usize>)> {
         let mut engine_rows = self.engine_rows.lock();
         if matches!(engine_rows.get(engine_key), Some(EngineRow::Pending(_))) {
             if let Some(EngineRow::Pending(members)) = engine_rows.remove(engine_key) {

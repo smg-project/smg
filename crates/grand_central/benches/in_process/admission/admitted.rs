@@ -531,9 +531,27 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let kinds = if run.limit_kinds { KINDS } else { "" };
         // Use the same refusal for limits with the same amounts.
         let block = run.block.words();
-        let one = |by: &&str| {
+        let listed = (0..run.listed_tenants).map(place::listed_id);
+        document
+            .tenants
+            .extend(listed.map(|id| (id, TenantSpec::default())));
+        // Four tiers of an amount, each under the limit's own: tenants of one tier share a budget.
+        let own = |tenant: u64| {
+            let id = place::listed_id(tenant);
             format!(
-                r#"{{"by":"{by}","requests_per_minute":{requests},{tokens}{kinds}{block}"mode":"{mode}"}}"#
+                r#""{id}":{{"requests_per_minute":{}}}"#,
+                requests - 1 - tenant % 4
+            )
+        };
+        let named = (0..run.listed_tenants).filter(|_| run.limit_named);
+        let named = named.map(own).collect::<Vec<_>>().join(",");
+        let one = |by: &&str| {
+            let tenants = match *by {
+                "tenant" if run.limit_named => format!(r#""tenants":{{{named}}},"#),
+                _ => String::new(),
+            };
+            format!(
+                r#"{{"by":"{by}","requests_per_minute":{requests},{tokens}{kinds}{block}{tenants}"mode":"{mode}"}}"#
             )
         };
         let limits: Vec<_> = limit.keys().iter().map(one).collect();
@@ -936,9 +954,10 @@ pub(super) fn word(run: &Run) -> String {
         0 => String::new(),
         queues => format!(" queues={queues}"),
     };
-    let tenants = match run.tenants {
-        0 => String::new(),
-        tenants => format!(" tenants={tenants}"),
+    let tenants = match (run.tenants, run.listed_tenants) {
+        (0, 0) => String::new(),
+        (tenants, 0) => format!(" tenants={tenants}"),
+        (_, listed) => format!(" listed_tenants={listed} limit_named={}", run.limit_named),
     };
     format!(
         "{tenants}{admission}{room}{sizes}{bands}{order}{queues}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"

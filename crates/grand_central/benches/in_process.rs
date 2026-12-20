@@ -97,13 +97,13 @@ use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{
-        AppliedSpec, Bounds, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec,
-        ShadowSpec, TenantSpec, MANUAL_SESSION_HEADER,
+        AppliedSpec, Bounds, IndexKind, KeySourceSpec, PolicySpec, ProfileNames, ProfileSpec,
+        RoutingKeySpec, RulePlaced, ScoreSpec, ShadowSpec, TenantSpec, MANUAL_SESSION_HEADER,
     },
     engine::{
         Decided, FixedFacts, Header, Identity, InProcess, InTheWay, LendsLists, Phase, Place,
-        Plain, PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
-        WorkerLists,
+        PlaceRequest, Plain, PromptEntry, PublishedList, Request, RequestFacts, RequestMaker,
+        SessionExpiry, TokenKey, WorkerId, WorkerLists,
     },
     policies::{
         consistent_hashing::{Head, LentRing},
@@ -158,6 +158,8 @@ struct Cell {
     name: &'static str,
     /// Plainness must be independent of the seed. The host caches the result for seed zero.
     request: fn(u64) -> Request<'static>,
+    /// Seeding spec whose pins are placed before `document` is applied.
+    seeds: Option<fn() -> PolicySpec>,
     stores: fn(&Run, &InProcess),
     words: fn() -> String,
 }
@@ -171,6 +173,7 @@ impl Cell {
         fits: |_| (),
         name: "",
         request: plain,
+        seeds: None,
         stores: |_, _| (),
         words: String::new,
     };
@@ -1114,6 +1117,15 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "session_affinity_pinned",
+        document: session_affinity_pinned,
+        behind: sessions,
+        fits: fits_session_affinity_pinned,
+        request: session,
+        seeds: Some(session_affinity_seed),
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "sent_cost",
         document: sent_cost,
         ..Cell::PLAIN
@@ -1483,6 +1495,104 @@ fn session_affinity_sessions() -> PolicySpec {
     document
 }
 
+/// `session-affinity` alone under `best` with no sessions rule: timed requests score armed pins.
+fn session_affinity_pinned() -> PolicySpec {
+    let mut document = preset("random");
+    let mut header = KeySourceSpec::default();
+    header.header = Some(MANUAL_SESSION_HEADER.into());
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![header]));
+    let profile = document
+        .profiles
+        .values_mut()
+        .next()
+        .expect("the preset's profile");
+    *profile =
+        serde_json::from_str::<ProfileSpec>(r#"{"score":["session-affinity"],"pick":"best"}"#)
+            .expect("the session-affinity profile");
+    document
+}
+
+fn fits_session_affinity_pinned(run: &Run) {
+    assert!(
+        !run.new_keys,
+        "--new-keys: session_affinity_pinned measures returning pinned sessions"
+    );
+    assert!(
+        rebuilt::word().is_empty(),
+        "--rebuild: session_affinity_pinned does not rebuild specs"
+    );
+    assert!(
+        run.engines == 1,
+        "--engines: session_affinity_pinned seeds one engine"
+    );
+    assert!(
+        run.unready == 0,
+        "--unready: session_affinity_pinned expects every worker ready"
+    );
+    assert!(
+        run.labels == 0,
+        "--labels: session_affinity_pinned pins across the full pool"
+    );
+    assert!(
+        !run.overloaded,
+        "--overloaded: session_affinity_pinned expects healthy workers"
+    );
+    assert!(
+        run.admission.is_none(),
+        "--admission: session_affinity_pinned runs without admissions"
+    );
+    assert!(
+        run.limit.is_none(),
+        "--limit: session_affinity_pinned runs without rate limits"
+    );
+}
+
+fn session_affinity_seed() -> PolicySpec {
+    let mut document = sessions_over("round_robin", RulePlaced::Untold);
+    let rule = document.sessions.get_mut("manual").expect("the stock rule");
+    rule.ttl_s = u32::MAX;
+    document
+}
+
+fn seed_pinned_sessions(
+    mut host: Host,
+    document: &mut PolicySpec,
+    validate: &dyn Fn(&PolicySpec) -> AppliedSpec,
+    workers: &Arc<[Arc<dyn Worker>]>,
+) -> Host {
+    for seed in session_seeds() {
+        assert!(place::keyed(&host, session_key(seed)).is_some(), "seed pin");
+    }
+    let count = SESSIONS.get().map_or(0, Vec::len);
+    assert_eq!(host.engine.spec().engine().sessions().len(), count);
+    document.generation += 1;
+    host.engine
+        .apply(validate(document))
+        .expect("apply session-affinity spec");
+    assert_eq!(host.engine.spec().engine().sessions().len(), count);
+    // Publish again after apply, reusing the summary so the old list drops.
+    host.list = published_with(workers, host.list.summary().cloned());
+    for seed in 0..(workers.len() as u64).min(16) {
+        let (pins, expiry) = host
+            .engine
+            .spec()
+            .engine()
+            .sessions()
+            .held(session(seed).facts.session())
+            .expect("seeded pin");
+        assert_eq!(expiry, SessionExpiry::Never);
+        assert_ne!(pins[0], WorkerId(0));
+        let headers = [(MANUAL_SESSION_HEADER, session_key(seed))];
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&place::PROMPT);
+        request.prompt.entry = Some(&place::Whole);
+        request.headers = &headers;
+        let placement = host.engine.place(&request).expect("scored pin places");
+        assert_eq!(placement.id(), pins[0]);
+    }
+    host
+}
+
 static SESSIONS: OnceLock<Vec<(String, smg_grand_central::engine::PromptHashes)>> = OnceLock::new();
 
 fn sessions(engine: &InProcess) {
@@ -1726,6 +1836,10 @@ struct Run {
     limit_tokens: bool,
     /// Four extra budgets give six values per counter. Correct each kind at settlement.
     limit_kinds: bool,
+    /// Name each tenant of `--listed-tenants` under the tenant limit, with an amount of its own.
+    limit_named: bool,
+    /// List N tenants in the spec by id: a request states one by its fingerprint.
+    listed_tenants: u64,
     /// Move rate limits to another model. Local load limits can still apply.
     limit_elsewhere: bool,
     /// Reserve storage only for `enforced-issue`, `enforced-full` or local rate refusals
@@ -1794,6 +1908,8 @@ fn run() -> Run {
         limit_mode: admitted::Mode::Counted,
         limit_tokens: true,
         limit_kinds: false,
+        limit_named: false,
+        listed_tenants: 0,
         limit_elsewhere: false,
         block: admitted::Block::No,
         line: admitted::Term::Requests,
@@ -1874,6 +1990,14 @@ fn run() -> Run {
             "--limit-mode" => run.limit_mode = admitted::Mode::named(&value),
             "--limit-tokens" => run.limit_tokens = number() != 0,
             "--limit-kinds" => run.limit_kinds = number() != 0,
+            "--limit-named" => run.limit_named = number() != 0,
+            "--listed-tenants" => {
+                run.listed_tenants = number();
+                assert!(
+                    (1..=65_536).contains(&run.listed_tenants),
+                    "--listed-tenants: from 1 to 65,536"
+                );
+            }
             "--limit-elsewhere" => run.limit_elsewhere = number() != 0,
             "--line" => run.line = admitted::Term::named(&value),
             "--lists" => run.lists = number(),
@@ -1960,6 +2084,17 @@ fn run() -> Run {
     assert!(
         run.priority_header.is_none() || run.priority_tenants.is_some(),
         "--priority-header beside --priority-tenants"
+    );
+    if run.listed_tenants != 0 {
+        assert!(
+            run.entry == "place" && admitted::states_tenants(&run) && !admitted::refuses(&run),
+            "--listed-tenants at the entry `place`, under a tenant limit that counts or enforces"
+        );
+        assert!(run.tenants == 0, "--listed-tenants beside no --tenants");
+    }
+    assert!(
+        !run.limit_named || run.listed_tenants != 0,
+        "--limit-named beside --listed-tenants"
     );
     if run.priority_tenants.is_some() {
         assert!(
@@ -2324,7 +2459,10 @@ fn main() {
     admitted::named(&run, &mut document);
     priority::named(&run, &mut document);
     let validate = admitted::validator(&run, catalog());
-    let spec = validate(&document);
+    let spec = match run.cell.seeds {
+        Some(seed) => validate(&seed()),
+        None => validate(&document),
+    };
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     admitted::counted(&run, engine);
     behind(engine);
@@ -2352,6 +2490,11 @@ fn main() {
         plain: request(0).plain(),
     };
     let host = publish_list();
+    let host = if run.cell.seeds.is_some() {
+        seed_pinned_sessions(host, &mut document, &validate, &workers)
+    } else {
+        host
+    };
     let _pooled = admitted::pooled(&run, engine, || published(&workers));
     let (publish, converted) = (|| feed.publish(&loads), Some(|| host.conversions()));
     if rebuilt::measured(&run, &host, publish, &document, validate, &workers) {
@@ -2484,6 +2627,14 @@ fn main() {
             measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 place::limited(&host, seed, tenants)
+            });
+            return;
+        }
+        if admitted::states_tenants(&run) && run.listed_tenants != 0 {
+            let listed = place::listed(run.listed_tenants);
+            measure(&run, &host, publish, converted, |seed| {
+                ask(beside);
+                place::of_listed(&host, seed, &listed)
             });
             return;
         }

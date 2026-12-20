@@ -101,6 +101,13 @@ impl GossipController {
         dialer: Arc<Dialer>,
         peers_sought: Arc<AtomicBool>,
     ) -> Self {
+        // A join peer is compared with addresses parsed from text, which have no IPv6 flow label.
+        let mut init_peers = init_peers;
+        for peer in &mut init_peers {
+            if let SocketAddr::V6(peer) = peer {
+                peer.set_flowinfo(0);
+            }
+        }
         Self {
             state,
             self_name: self_name.to_string(),
@@ -142,6 +149,7 @@ impl GossipController {
         let mut round: u64 = 0;
         let mut retry_managers = HashMap::new();
         let mut unprobed: HashSet<usize> = (0..self.init_peers.len()).collect();
+        let mut join_cursor: usize = 0;
 
         loop {
             log::trace!("Round {} Status:{:?}", round, self.state.read());
@@ -160,8 +168,10 @@ impl GossipController {
                 () = tokio::time::sleep(ROUND_PERIOD) => {
                     // Pick the peer after the round wait so a member marked
                     // Down or Leaving during the sleep is not treated as live.
-                    let targets = self.probe_targets();
-                    let Some(target) = self.peer_to_dial(&targets, probe_round) else {
+                    let targets = self.round_targets(&mut unprobed);
+                    let Some(target) =
+                        self.peer_to_dial(&targets, probe_round, &unprobed, &mut join_cursor)
+                    else {
                         log::debug!("No peer address available to connect");
                         continue;
                     };
@@ -172,7 +182,7 @@ impl GossipController {
                         || self.has_another_member(),
                     )
                     .await;
-                    self.seek(&mut unprobed, &target.key, &outcome);
+                    self.seek(&mut unprobed, &target, &outcome);
                     let peer = &target.node;
                     match outcome {
                         DialOutcome::Connected => {
@@ -213,11 +223,13 @@ impl GossipController {
 
     // ---- The round's phases ----
 
+    /// `unprobed` holds the join entries this node has still to seek: no dial of its to their
+    /// socket has ended, and it has held no live member there.
     /// One live member can supply the whole table even before the last join peer answers.
-    fn seek(&self, unprobed: &mut HashSet<usize>, peer: &PeerKey, outcome: &DialOutcome) {
-        if let PeerKey::Join(index) = peer {
+    fn seek(&self, unprobed: &mut HashSet<usize>, peer: &DialTarget, outcome: &DialOutcome) {
+        if let Ok(socket) = peer.node.address.parse::<SocketAddr>() {
             if !matches!(outcome, DialOutcome::BackingOff { .. }) {
-                unprobed.remove(index);
+                unprobed.retain(|&index| self.init_peers.get(index) != Some(&socket));
             }
         }
         if (unprobed.is_empty() || self.has_another_member())
@@ -225,6 +237,19 @@ impl GossipController {
         {
             self.notify_membership_change();
         }
+    }
+
+    /// No join dial for an entry at a live member's probe socket, the table's or a ready pod's.
+    /// Returns the round's targets, read under the same guard.
+    fn round_targets(&self, unprobed: &mut HashSet<usize>) -> BTreeMap<String, NodeState> {
+        let table = self.state.read();
+        unprobed.retain(|&index| {
+            let peer = self.init_peers.get(index);
+            !self.probe_sockets(&table).any(|(held, address)| {
+                self.is_live_peer(&held.name, held) && address.parse().ok().as_ref() == peer
+            })
+        });
+        self.targets_in(&table)
     }
 
     /// Drop the handles of sync-stream tasks that have ended, so a peer whose
@@ -255,9 +280,9 @@ impl GossipController {
         restart_targets(state, &self.self_name).chain(live)
     }
 
-    fn probe_targets(&self) -> BTreeMap<String, NodeState> {
+    fn targets_in(&self, table: &BTreeMap<String, NodeState>) -> BTreeMap<String, NodeState> {
         let mut targets = BTreeMap::new();
-        for (held, address) in self.probe_sockets(&self.state.read()) {
+        for (held, address) in self.probe_sockets(table) {
             targets.entry(held.name.clone()).or_insert_with(|| {
                 let mut target = held.clone();
                 if address != target.address {
@@ -270,21 +295,28 @@ impl GossipController {
     }
 
     /// Alternate with join peers so a stalled restart cannot prevent joining.
+    /// A join peer in `unprobed` comes first: a live member may hold nobody of its mesh.
     fn peer_to_dial(
         &self,
         targets: &BTreeMap<String, NodeState>,
         round: u64,
+        unprobed: &HashSet<usize>,
+        join_cursor: &mut usize,
     ) -> Option<DialTarget> {
         let alternate = !targets.is_empty()
             && !self.init_peers.is_empty()
             && targets
                 .iter()
                 .all(|(name, node)| !self.is_live_peer(name, node));
-        if targets.is_empty() || (alternate && round.is_multiple_of(2)) {
-            let round = if alternate { round / 2 } else { round };
-            let count = u64::try_from(self.init_peers.len()).ok()?;
-            let index = usize::try_from(round.checked_rem(count)?).ok()?;
-            return self.init_peers.get(index).map(|init_peer| DialTarget {
+        let join_turn = targets.is_empty() || (alternate && round.is_multiple_of(2));
+        let undialed = unprobed.iter().min().filter(|_| join_turn || !alternate);
+        if undialed.is_some() || join_turn {
+            let count = self.init_peers.len();
+            if count == 0 {
+                return None;
+            }
+            let index = undialed.copied().unwrap_or(*join_cursor % count);
+            let target = self.init_peers.get(index).map(|init_peer| DialTarget {
                 key: PeerKey::Join(index),
                 node: NodeState {
                     name: join_peer_name(index),
@@ -293,7 +325,9 @@ impl GossipController {
                     version: 1,
                     metadata: HashMap::new(),
                 },
-            });
+            })?;
+            *join_cursor = (index + 1) % count;
+            return Some(target);
         }
         let random_nodes = get_random_values_refs(targets, 1);
         random_nodes
@@ -543,6 +577,11 @@ impl GossipController {
                 self.record_answer(&probe, node_update).await;
             }
             Err(e) => {
+                if matches!(target.key, PeerKey::Join(_)) {
+                    return Err(anyhow::anyhow!(
+                        "Failed to dial join peer {peer_name} at {peer_addr}: {e}"
+                    ));
+                }
                 log::warn!(
                     "Failed to connect to peer {} at {}: {}, now try ping-req",
                     peer_name,

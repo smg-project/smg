@@ -10,6 +10,7 @@ mod rate_limits;
 mod refusal;
 mod sent_metrics;
 mod share;
+mod tenant_amounts;
 
 /// The least admission as a document writes it: one load limit that counts sends, and a scheduler
 /// with the retry range and one queue at priority -1 that states its size and longest wait.
