@@ -984,7 +984,7 @@ impl Worker for DropRosterOnTimeline {
 }
 
 #[tokio::test]
-async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
+async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_records() {
     let base = "grpc://shared-exiting:9000";
     let engine = FedEngine::default();
     let collector = new_collector();
@@ -1067,43 +1067,124 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
     .await;
     engine.send(1, 77);
     assert_eq!(records(&reached, 1).await, [Bed::at(&rank1, 1, 77)]);
+    collector.stop().await;
+}
 
-    let base2 = "grpc://shared-exiting-open:9000";
-    let rank0_b = engine.rank(base2, 0);
-    let key2 = KvEventCollector::<RecordingHost>::slot_key(&rank0_b, SubscriptionKind::Loads);
-    let (shutdown_tx2, shutdown_rx2) = oneshot::channel();
-    let (_done_tx2, done2) = watch::channel(());
+#[traced_test]
+#[tokio::test]
+async fn a_mid_join_retirement_reaps_an_aborted_task_and_restarts_the_stream() {
+    let base = "grpc://shared-reap:9000";
+    let engine = FedEngine::default();
+    let collector = new_collector();
+    let reached = Arc::new(Reached::default());
+    collector.set_load_sink(&reached);
+    let rank0 = engine.rank(base, 0);
+    let key = KvEventCollector::<RecordingHost>::slot_key(&rank0, SubscriptionKind::Loads);
+    let held_roster = Arc::new(parking_lot::Mutex::new(Some(Arc::new(
+        ArcSwap::from_pointee(EngineRoster::from_workers(&[Arc::clone(&rank0)])),
+    ))));
+    let weak_roster = Arc::downgrade(held_roster.lock().as_ref().unwrap());
+    let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+    let (panic_tx, panic_rx) = oneshot::channel::<()>();
+    let (done_tx, done) = watch::channel(());
     #[expect(
         clippy::disallowed_methods,
-        reason = "stand-in task held open while cancelled adds wait on done"
+        reason = "stand-in task panics before lift_turn to test fallback reap"
     )]
-    let handle2 = tokio::spawn(async move {
-        let _ = shutdown_rx2.await;
+    let handle = tokio::spawn(async move {
+        let _hold = done_tx;
+        let _ = panic_rx.await;
+        panic!("simulated task panic before lift_turn");
     });
     {
         let mut handles = collector.worker_handles.lock().await;
-        handles.join(&key2, &rank0_b, "m".to_string(), SubscriptionKind::Loads);
+        handles.join(&key, &rank0, "m".to_string(), SubscriptionKind::Loads);
         handles.insert(
-            key2.clone(),
+            key.clone(),
             Slot::Active(WorkerSubscription {
                 id: NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed),
-                handle: handle2,
+                handle,
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Loads,
-                worker_url: rank0_b.url().to_string(),
-                roster: Weak::new(),
+                worker_url: rank0.url().to_string(),
+                roster: weak_roster,
                 runtime: None,
-                shutdown_tx: shutdown_tx2,
-                done: done2,
+                shutdown_tx,
+                done,
                 ended: false,
             }),
         );
     }
+
+    let rank1: Arc<dyn Worker> = Arc::new(DropRosterOnTimeline {
+        inner: engine.rank(base, 1),
+        roster: Arc::clone(&held_roster),
+    });
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    {
+        let add = collector.on_worker_added(&rank1, SubscriptionKind::Loads);
+        let mut add = std::pin::pin!(add);
+        assert!(
+            std::future::Future::poll(add.as_mut(), &mut cx).is_ready(),
+            "mid-join retirement finishes inline without suspending the add"
+        );
+    }
+    let _ = panic_tx.send(());
+    wait_until(
+        "the cleanup task lifts the reservation and restarts the stream",
+        || engine.open() == 1,
+    )
+    .await;
+    assert!(
+        logs_contain("KV event subscription task failed"),
+        "the cleanup task reports the retired task's JoinError"
+    );
+    engine.send(1, 88);
+    assert_eq!(records(&reached, 1).await, [Bed::at(&rank1, 1, 88)]);
+    collector.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
+    let base = "grpc://shared-exiting-open:9000";
+    let engine = FedEngine::default();
+    let collector = new_collector();
+    let rank0 = engine.rank(base, 0);
+    let key = KvEventCollector::<RecordingHost>::slot_key(&rank0, SubscriptionKind::Loads);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (_done_tx, done) = watch::channel(());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stand-in task held open while cancelled adds wait on done"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = shutdown_rx.await;
+    });
+    {
+        let mut handles = collector.worker_handles.lock().await;
+        handles.join(&key, &rank0, "m".to_string(), SubscriptionKind::Loads);
+        handles.insert(
+            key.clone(),
+            Slot::Active(WorkerSubscription {
+                id: NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed),
+                handle,
+                model_id: "m".to_string(),
+                kind: SubscriptionKind::Loads,
+                worker_url: rank0.url().to_string(),
+                roster: Weak::new(),
+                runtime: None,
+                shutdown_tx,
+                done,
+                ended: false,
+            }),
+        );
+    }
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
     for ended in [false, true] {
-        if let Some(Slot::Active(sub)) = collector.worker_handles.lock().await.get_mut(&key2) {
+        if let Some(Slot::Active(sub)) = collector.worker_handles.lock().await.get_mut(&key) {
             sub.ended = ended;
         }
-        let rank2 = engine.rank(base2, 2);
+        let rank2 = engine.rank(base, 2);
         {
             let add = collector.on_worker_added(&rank2, SubscriptionKind::Loads);
             let mut add = std::pin::pin!(add);
@@ -1131,7 +1212,6 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
     let key = KvEventCollector::<RecordingHost>::slot_key(&rank0, SubscriptionKind::Loads);
     let (shutdown_tx, _shutdown_rx) = oneshot::channel();
     let (done_tx, done) = watch::channel(());
-    drop(done_tx);
     let (panic_tx, panic_rx) = oneshot::channel::<()>();
     #[expect(
         clippy::disallowed_methods,
@@ -1162,21 +1242,28 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
     }
 
     let rank1 = engine.rank(base, 1);
-    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-    {
-        let add = collector.on_worker_added(&rank1, SubscriptionKind::Loads);
-        let mut add = std::pin::pin!(add);
-        assert!(
-            std::future::Future::poll(add.as_mut(), &mut cx).is_pending(),
-            "add retries before filing while the old handle is still pending"
-        );
-    }
+    let mut add = std::pin::pin!(collector.on_worker_added(&rank1, SubscriptionKind::Loads));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut add)
+            .await
+            .is_err(),
+        "add waits while done is still open"
+    );
+    assert_eq!(collector.slot_ids(rank1.url()).await, (None, None));
+
+    // Close `done` while the task handle is still pending: the add must retry
+    // without committing membership or discarding the handle.
+    drop(done_tx);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut add)
+            .await
+            .is_err(),
+        "add retries before filing while the old handle is still pending"
+    );
     assert_eq!(collector.slot_ids(rank1.url()).await, (None, None));
 
     let _ = panic_tx.send(());
-    collector
-        .on_worker_added(&rank1, SubscriptionKind::Loads)
-        .await;
+    add.await;
     assert!(
         logs_contain("KV event subscription task failed"),
         "the pending handle's eventual JoinError is preserved and logged"

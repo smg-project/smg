@@ -384,10 +384,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 if Arc::strong_count(&roster) > 1 {
                     return;
                 }
-                // Reader dropped its roster mid-turn; retire so lift_turn restarts.
+                // Reader dropped its roster mid-turn; retire and reap off-path.
                 drop(roster);
                 if let Some(sub) = Self::begin_removal(&mut handles, &self.start(), &key) {
-                    let _ = sub.shutdown_tx.send(());
+                    self.reap_retired(key, sub);
                 }
                 return;
             }
@@ -441,6 +441,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// nothing else of the collector is read.
     fn spawn_slot_task(handles: &mut Slots<Slot>, start: &Start<'_, H>, key: &str) {
         debug_assert!(handles.get(key).is_none(), "the slot has a task already");
+        if start.stopped.load(Ordering::Relaxed) {
+            return;
+        }
         let wanted = handles.wants(key, &|worker| Self::still_held(start, worker));
         let Some((kind, worker, model_id)) = wanted else {
             return;
@@ -692,25 +695,51 @@ impl<H: KvEventHost> KvEventCollector<H> {
         std::future::pending().await
     }
 
-    /// The task's own lift turn: its last turn of the slot lock, at the end
-    /// of its exit path. Behind a removal, once the sink has heard that the
-    /// worker left, it lifts the URL's reservation if it is this task's (a
-    /// later subscription under the URL has its own) and tells the host
-    /// when the model's last events subscription went with it. The task
-    /// does this itself, since a caller may drop `on_worker_removed` before
-    /// the task has ended. A task that ended on its own finds its slot
-    /// still `Active` and marks it ended: the removal that comes frees the
-    /// slot on its first turn, whether or not the task's channel has closed
-    /// by then. A slot `stop` took is gone, and a later subscription's is
-    /// left as it is. The task holds the worker that carried its stream
-    /// through the write made here (see the task in
-    /// [`Self::spawn_slot_task`]).
+    /// The task's own lift turn at the end of its exit path. Behind a removal
+    /// or mid-join retirement, it lifts the slot's reservation if it is this
+    /// task's, telling the host when the model's last events subscription goes
+    /// and starting any stream its members want. A self-ended task that finds
+    /// its slot still `Active` marks it ended until a join or the last leave.
     async fn lift_turn(start: &Start<'_, H>, key: &str, id: u64) {
         let mut handles = start.slots.lock().await;
         match handles.get_mut(key) {
             Some(Slot::Active(sub)) if sub.id == id => sub.ended = true,
             _ => Self::lift_reservation(&mut handles, start, key, id),
         }
+    }
+
+    fn reap_retired(&self, key: String, sub: WorkerSubscription) {
+        let _ = sub.shutdown_tx.send(());
+        let (slots, host) = (Arc::downgrade(&self.worker_handles), Arc::clone(&self.host));
+        let (sinks, registry) = (
+            Arc::clone(&self.load_sink),
+            Arc::clone(&self.worker_registry),
+        );
+        let (freed_places, stopped) = (self.freed_places.clone(), Arc::clone(&self.stopped));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reaps a mid-join retired task so JoinError and fallback lift run without suspending the add"
+        )]
+        tokio::spawn(async move {
+            let id = sub.id;
+            if let Err(e) = sub.handle.await {
+                let url = Endpoint::redacted_str(&sub.worker_url);
+                error!(worker_url = %url, error = %e, "KV event subscription task failed");
+                Metrics::record_kv_event_subscription_failure(&sub.worker_url, "join_error");
+            }
+            if let Some(slots) = slots.upgrade() {
+                let start = Start {
+                    slots: &slots,
+                    host: &host,
+                    load_sink: &sinks,
+                    registry: &registry,
+                    freed_places: &freed_places,
+                    stopped: &stopped,
+                };
+                let mut handles = slots.lock().await;
+                Self::lift_reservation(&mut handles, &start, &key, id);
+            }
+        });
     }
 
     /// Lift the reservation `id` under `key`, if it still stands
