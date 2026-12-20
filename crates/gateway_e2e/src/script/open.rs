@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use reqwest::{header::CONTENT_TYPE, Body, Client, Request, RequestBuilder, Response};
+use reqwest::{header::CONTENT_TYPE, Body, Client, Request, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};
 
@@ -10,34 +10,99 @@ use crate::cell::{Cancel, Ending};
 
 const ERROR_CODE_HEADER: &str = "x-smg-error-code";
 const PREEMPTED: &str = "x-smg-preempted";
-const PRE_DISPATCH_CODES: [&str; 21] = [
+const PRE_ADMISSION_CODES: [&str; 10] = [
     "admission_queue_full",
     "admission_queue_timeout",
-    "empty_array",
-    "grand_central_decision_failed",
     "invalid_api_key",
-    "invalid_type",
-    "invalid_value",
-    "missing_required_parameter",
-    "model_not_found",
-    "no_available_workers",
-    "no_media_ref_capable_worker",
-    "no_policy_plan_for_model",
-    "policy_hold_full",
-    "policy_hold_timeout",
-    "policy_rate_limit_exceeded",
+    "invalid_tenant_header",
+    "method_not_allowed",
     "request_body_too_large",
     "scheduler_queue_full",
     "scheduler_queue_timeout",
+    "unknown_url",
+    "websocket_tenant_changed",
+];
+const PRE_DISPATCH_5XX_CODES: [&str; 15] = [
+    "grand_central_decision_failed",
+    "model_inventory_unavailable",
+    "no_available_workers",
+    "no_compatible_pd_pair",
+    "no_healthy_worker_pair",
+    "no_media_ref_capable_worker",
+    "no_policy_plan_for_model",
+    "no_prefill_servers",
+    "no_routers",
+    "no_workers",
+    "policy_hold_full",
+    "policy_hold_timeout",
+    "policy_rate_limit_exceeded",
     "tenant_rate_limit_exceeded",
-    "unknown_policy_profile",
     "worker_overload_protection_shed",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
     Completed,
-    PreDispatch,
+    PreDispatchAdmitted,
+    PreAdmission,
+}
+
+impl Outcome {
+    pub(super) fn is_pre_dispatch(self) -> bool {
+        matches!(self, Self::PreDispatchAdmitted | Self::PreAdmission)
+    }
+}
+
+fn is_post_dispatch_4xx(code: &str) -> bool {
+    code.starts_with("call_upstream_")
+        || code.starts_with("prefill_")
+        || code.starts_with("decode_")
+        || code.starts_with("media_")
+        || matches!(
+            code,
+            "constraint_failed"
+                | "ec_encode_failed"
+                | "encode_dispatch_failed"
+                | "generation_failed"
+                | "invalid_request"
+                | "pd_rendezvous_failed"
+                | "prepared_input"
+                | "request_body_stalled"
+                | "request_body_timeout"
+                | "start_embedding_failed"
+                | "start_generation_failed"
+                | "unsupported_constraint"
+                | "worker_stream_failed"
+        )
+}
+
+fn is_pre_dispatch_5xx(code: &str) -> bool {
+    PRE_DISPATCH_5XX_CODES.contains(&code)
+        || code.ends_with("_not_implemented")
+        || code.ends_with("_not_supported")
+}
+
+fn classify_ended(status: StatusCode, no_worker: bool, gateway_code: Option<&str>) -> Outcome {
+    if !no_worker {
+        return Outcome::Completed;
+    }
+    let Some(code) = gateway_code else {
+        return Outcome::Completed;
+    };
+    if PRE_ADMISSION_CODES.contains(&code) {
+        return Outcome::PreAdmission;
+    }
+    let status = status.as_u16();
+    let pre_dispatch = match status {
+        400..500 if status != 408 && status != 499 => !is_post_dispatch_4xx(code),
+        500..600 => is_pre_dispatch_5xx(code),
+        _ => false,
+    };
+    if pre_dispatch {
+        Outcome::PreDispatchAdmitted
+    } else {
+        Outcome::Completed
+    }
 }
 
 const EVENT_KEPT: usize = 64 * 1024;
@@ -143,13 +208,7 @@ async fn read_open(
         });
         if matched {
             let gateway_code = header_code.as_deref().or(code.as_deref());
-            let pre_dispatch =
-                no_worker && gateway_code.is_some_and(|code| PRE_DISPATCH_CODES.contains(&code));
-            return Ok(if pre_dispatch {
-                Outcome::PreDispatch
-            } else {
-                Outcome::Completed
-            });
+            return Ok(classify_ended(status, no_worker, gateway_code));
         }
         let detail = match code {
             Some(code) => format!("status {status} (code `{code}`)"),

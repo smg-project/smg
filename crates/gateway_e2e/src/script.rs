@@ -147,7 +147,7 @@ pub struct Seen {
     )]
     pub open_ended: BTreeMap<String, Vec<Option<Duration>>>,
     #[serde(skip)]
-    pub open_arrived: BTreeMap<String, u64>,
+    pub open_admitted: BTreeMap<String, u64>,
     #[serde(skip)]
     pub duration: Duration,
     #[serde(skip)]

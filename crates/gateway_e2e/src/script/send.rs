@@ -79,16 +79,21 @@ pub(super) async fn run<'a>(
         let cancel = send.cancel.flatten();
         let ends = send.ends.as_ref().and_then(Option::as_deref).unwrap_or(&[]);
         let pre_dispatch = Arc::new(AtomicU64::new(0));
+        let pre_admission = Arc::new(AtomicU64::new(0));
         let to_gateway = send.to.is_none();
         for (number, (_, request)) in requests.into_iter().enumerate() {
             let name = send.name.clone();
             let ended = Arc::clone(state.open_ended);
             let pre_dispatch = Arc::clone(&pre_dispatch);
+            let pre_admission = Arc::clone(&pre_admission);
             let ends = ends.to_vec();
             state.open.spawn(async move {
                 let outcome = held_open(name.clone(), number, request, cancel, ends).await?;
-                if to_gateway && outcome == Outcome::PreDispatch {
+                if to_gateway && outcome.is_pre_dispatch() {
                     pre_dispatch.fetch_add(1, Ordering::Release);
+                    if outcome == Outcome::PreAdmission {
+                        pre_admission.fetch_add(1, Ordering::Release);
+                    }
                 }
                 let at = started.elapsed();
                 if let Some(slot) = ended
@@ -107,8 +112,8 @@ pub(super) async fn run<'a>(
         if !send.held {
             until_counted(bed, client, state.open, target, before, sent, &pre_dispatch).await?;
             if to_gateway {
-                let arrived = sent.saturating_sub(pre_dispatch.load(Ordering::Acquire));
-                state.seen.open_arrived.insert(send.name.clone(), arrived);
+                let admitted = sent.saturating_sub(pre_admission.load(Ordering::Acquire));
+                state.seen.open_admitted.insert(send.name.clone(), admitted);
             }
         }
     } else {
