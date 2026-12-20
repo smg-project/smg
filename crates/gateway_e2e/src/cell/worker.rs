@@ -181,43 +181,26 @@ fn unsupported_open_body(path: Option<&str>, body: &Value, pair: bool) -> Option
     let is_id = |x: &Value| x.as_u64().is_some_and(|n| n <= u64::from(u32::MAX));
     let is_ids =
         |v: &Value| matches!(v, Value::Array(xs) if !xs.is_empty() && xs.iter().all(is_id));
-    let single = |v: &Value| v.is_string() || is_ids(v);
-    let bad_n = |v: &Value| !v.is_null() && v.as_u64() != Some(1);
     let (ok, err) = match route {
-        "/v1/chat/completions" | "/v1/messages" => (
+        "/v1/chat/completions" => (
             body["messages"].as_array().is_some_and(|m| !m.is_empty()),
             "an open send of a `body` without `messages` to a gateway of gRPC workers",
         ),
         "/v1/completions" => (
-            single(&body["prompt"]),
+            body["prompt"].is_string() || is_ids(&body["prompt"]),
             "an open send of a batched or non-single `prompt` to a gateway of gRPC workers",
         ),
-        "/generate" => (
-            body["input_embeds"].is_null()
-                && match &body["input_ids"] {
-                    Value::Null => body["text"].is_string(),
-                    ids => is_ids(ids),
-                },
-            "an open send of a batched or non-single `/generate` `body` to a gateway of gRPC workers",
-        ),
-        "/v1/embeddings" | "/v1/classify" => (
-            single(&body["input"]),
-            "an open send of a batched or non-single `input` to a gateway of gRPC workers",
-        ),
-        _ => return Some("an open send of a `body` on this route to a gateway of gRPC workers"),
+        _ => {
+            return Some(
+                "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers",
+            );
+        }
     };
     if !ok {
         return Some(err);
     }
-    let multi_n = match (pair, route) {
-        (true, "/v1/chat/completions" | "/v1/completions") => bad_n(&body["n"]),
-        (true, "/generate") => {
-            let sp = &body["sampling_params"];
-            !sp.is_null() && (!sp.is_object() || bad_n(&sp["n"]))
-        }
-        _ => false,
-    };
-    multi_n.then_some("an open send with `n` other than 1 to disaggregated gRPC workers")
+    let bad_n = !body["n"].is_null() && body["n"].as_u64() != Some(1);
+    (pair && bad_n).then_some("an open send with `n` other than 1 to disaggregated gRPC workers")
 }
 
 pub(crate) fn is_plain_name(name: &str) -> bool {
