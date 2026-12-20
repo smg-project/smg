@@ -28,6 +28,7 @@ use crate::{
     metrics::writers::Metrics,
     registry::Generation,
     runtime::WorkerRuntime,
+    worker::ConnectionMode,
 };
 
 /// What a worker's stream is for.
@@ -439,9 +440,10 @@ impl Rounds {
                     ),
                     Role::Loads => info!(
                         worker_url = %Endpoint::redacted_str(sub.worker_url),
-                        "Backend does not implement SubscribeKvEvents, \
-                         disabling the load stream for this worker; its load \
-                         stays polled"
+                        model_id = sub.model_id,
+                        reason = e.message(),
+                        "Backend does not serve SubscribeKvEvents load records, \
+                         disabling the load stream for this worker"
                     ),
                 }
                 Some(Round::Unsupported)
@@ -549,7 +551,9 @@ impl Rounds {
         // The streams are the connection's own calls: one whose wire carries
         // none refuses them as unimplemented, and is read as an engine that
         // serves none.
-        let dp_rank = sub.roster.load().single_dp_rank();
+        let zmq = *sub.worker.connection_mode() == ConnectionMode::Zmq;
+        // ZMQ stays rank-pinned; shared gRPC streams name no rank.
+        let dp_rank = zmq.then(|| sub.worker.dp_rank()).flatten();
         let subscribed = subscribe_with_deadline(
             backend_client.as_ref(),
             start_seq,

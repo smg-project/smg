@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+#[cfg(test)]
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap;
 
@@ -48,6 +49,7 @@ impl EngineRoster {
         roster
     }
 
+    #[cfg(test)]
     pub(super) fn single_cell(worker: &Arc<dyn Worker>) -> Arc<ArcSwap<Self>> {
         Arc::new(ArcSwap::from_pointee(Self::from_workers(std::iter::once(
             worker,
@@ -56,14 +58,6 @@ impl EngineRoster {
 
     pub(super) fn all(&self) -> &[Arc<dyn Worker>] {
         &self.all
-    }
-
-    /// Pins `subscribe_load_records_for` only for a single rank-pinned worker.
-    pub(super) fn single_dp_rank(&self) -> Option<usize> {
-        match self.all.as_slice() {
-            [only] => only.dp_rank(),
-            _ => None,
-        }
     }
 
     /// Visit every worker subscribed to `dp_rank` in O(1) lookup time.
@@ -114,15 +108,12 @@ mod tests {
     }
 
     #[test]
-    fn roster_routes_dense_sparse_negative_and_single_dp_rank() {
+    fn roster_routes_dense_sparse_and_negative_ranks() {
         let dense: Vec<Arc<dyn Worker>> =
             (0..4).map(|r| rank_worker("grpc://e:9000", r, 4)).collect();
-        let single = EngineRoster::from_workers(std::iter::once(&dense[2]));
-        assert_eq!(single.single_dp_rank(), Some(2));
 
         let unpinned: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://u:9000").build());
         let unpinned_roster = EngineRoster::from_workers(std::iter::once(&unpinned));
-        assert_eq!(unpinned_roster.single_dp_rank(), None);
         let mut hits = Vec::new();
         assert!(unpinned_roster.for_rank(3, |w| hits.push(w.url().to_owned())));
         assert_eq!(hits, ["grpc://u:9000"]);
@@ -131,7 +122,6 @@ mod tests {
         let mut mixed = dense.clone();
         mixed.push(Arc::clone(&sparse_worker));
         let roster = EngineRoster::from_workers(&mixed);
-        assert_eq!(roster.single_dp_rank(), None);
 
         for (rank, expected) in dense.iter().enumerate() {
             let mut seen = Vec::new();
