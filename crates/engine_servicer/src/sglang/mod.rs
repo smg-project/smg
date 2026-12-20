@@ -247,7 +247,7 @@ pub(super) struct State {
     pub(super) prepared: std::sync::OnceLock<Arc<ManagedNativeRuntime>>,
     pub(super) managed_config: Option<ManagedConfig>,
     pub(super) model: SglangModelInfo,
-    rank_windows: std::sync::OnceLock<Vec<i32>>,
+    rank_windows: std::sync::OnceLock<std::collections::BTreeMap<i32, i32>>,
     loras: lora::PreloadedLoras,
     pub(super) shared: Shared,
     pub(super) encode: Option<Arc<dyn SglangEncodeDispatcher>>,
@@ -263,7 +263,7 @@ impl State {
     fn rank_window(&self, rank: i32) -> i32 {
         self.rank_windows
             .get()
-            .and_then(|windows| windows.get(rank as usize))
+            .and_then(|windows| windows.get(&rank))
             .copied()
             .unwrap_or(0)
     }
