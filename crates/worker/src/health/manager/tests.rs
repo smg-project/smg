@@ -4581,14 +4581,28 @@ async fn a_mixed_fleet_flush_holds_one_concurrency_cap_across_grpc_and_zmq() {
 
     let flush = WorkerManager::flush_cache_all_with_keys(&registry);
     let driver = async {
-        entered_rx.wait_for(|&n| n >= MAX_CONCURRENT).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let reached = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                entered_rx.wait_for(|&n| n >= MAX_CONCURRENT),
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        if reached {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let held = gate.in_flight.load(Ordering::SeqCst);
         let _ = release_tx.send(true);
-        held
+        (reached, held)
     };
-    let ((result, flushed), held) = tokio::join!(flush, driver);
+    let ((result, flushed), (reached, held)) = tokio::join!(flush, driver);
 
+    assert!(
+        reached,
+        "timed out waiting for {MAX_CONCURRENT} concurrent flushes; observed peak {}",
+        gate.peak.load(Ordering::SeqCst)
+    );
     assert_eq!(
         held, MAX_CONCURRENT,
         "in-flight flushes while held across mixed gRPC and ZMQ fleet"
