@@ -183,8 +183,22 @@ fn tombstone_version_of(state: &RateLimitState) -> Option<RateLimitVersion> {
     }
 }
 
+fn accept_key(key: &str) -> bool {
+    if key.len() <= ratelimit::MAX_EPOCH_MAX_WINS_KEY_BYTES {
+        return true;
+    }
+    tracing::warn!(
+        key_len = key.len(),
+        "RateLimitEngine rejecting oversized key"
+    );
+    false
+}
+
 impl NamespaceCrdtEngine for RateLimitEngine {
     fn put_local(&self, key: &str, value: Vec<u8>) -> Option<Vec<u8>> {
+        if !accept_key(key) {
+            return None;
+        }
         let mut log = self.log.write();
         let timestamp = self.clock.tick();
         let version = RateLimitVersion::new(timestamp, self.replica_id);
@@ -214,6 +228,9 @@ impl NamespaceCrdtEngine for RateLimitEngine {
     }
 
     fn delete_local(&self, key: &str) -> Option<Vec<u8>> {
+        if !accept_key(key) {
+            return None;
+        }
         let mut log = self.log.write();
         let timestamp = self.clock.tick();
         let version = RateLimitVersion::new(timestamp, self.replica_id);
@@ -279,6 +296,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
     }
 
     fn apply_remote_ops(&self, mut ops: Vec<Operation>) -> Vec<CrdtChange> {
+        ops.retain(|op| accept_key(op.key()));
         if ops.is_empty() {
             return Vec::new();
         }
@@ -312,7 +330,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             if touched.contains(key) {
                 let bump_above = match prior.get(key) {
                     Some((before_state, before_ver)) => (after_state != *before_state
-                        && wire_version <= *before_ver)
+                        && wire_version.timestamp <= before_ver.timestamp)
                         .then_some(before_ver.timestamp),
                     None => (wire_version.timestamp < gc_floor).then(|| gc_floor.saturating_sub(1)),
                 };
