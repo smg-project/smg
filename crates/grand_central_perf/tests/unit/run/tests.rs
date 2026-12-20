@@ -298,10 +298,15 @@ fn exe_matches_retains_unexpected_errors_and_ignores_exit_races() {
     let denied_link = denied_dir.join("exe");
     symlink(&target, &denied_link).unwrap();
     fs::set_permissions(&denied_dir, Permissions::from_mode(0o000)).unwrap();
+    let denied = matches!(
+        fs::read_link(&denied_link),
+        Err(ref e) if e.kind() == ErrorKind::PermissionDenied
+    );
     let mut perm_error = None;
     let matched = exe_matches(&denied_link, &target, &mut perm_error);
     fs::set_permissions(&denied_dir, Permissions::from_mode(0o700)).unwrap();
-    if !matched {
+    if denied {
+        assert!(!matched);
         assert_eq!(
             perm_error.as_ref().map(io::Error::kind),
             Some(ErrorKind::PermissionDenied)
@@ -411,12 +416,12 @@ fn a_plain_run_reads_a_program_whose_name_collides_with_the_starters() {
     let ran = run_colliding(&later, None, "exec-only-later").unwrap();
     assert!(ran.memory.samples > 0, "{:?}", ran.memory);
 
-    let broken = shell("sleep 0.2; echo boom >&2; exit 3");
+    let broken = shell("sleep 0.2; printf '%s%s\\n' bo om >&2; exit 3");
     let error = format!(
         "{:#}",
         run_colliding(&broken, None, "exec-only-broken").unwrap_err()
     );
-    assert!(error.contains("boom"), "{error}");
+    assert!(error.ends_with("exit status: 3: boom"), "{error}");
 }
 
 #[test]
