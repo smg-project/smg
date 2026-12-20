@@ -80,7 +80,7 @@ fn separated(text: &str) -> String {
 
 impl StoppedCall {
     /// The call is given as data, which closes its object at the end of its text whatever ended it,
-    /// so both stops give the same arguments.
+    /// so the model's stop and the stop sequence give the same arguments.
     fn muse_spark() -> Self {
         Self {
             name: "muse_spark",

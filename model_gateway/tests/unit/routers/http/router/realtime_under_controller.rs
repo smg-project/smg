@@ -1,3 +1,5 @@
+//! A set-up placed locally may finish without yielding, so each retry loop yields to let its
+//! `WITHIN` timeout fire.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
@@ -567,6 +569,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_session_it_left
         let handle = tokio::time::timeout(WITHIN, stands).await;
         let handle = handle.expect("the session's lease, dispatched");
 
+        // Port 0 gives the second gateway a stated name of its own.
         let settings = RouterConfig {
             port: 0,
             ..RouterConfig::default()

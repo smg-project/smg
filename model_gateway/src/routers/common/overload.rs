@@ -37,6 +37,7 @@ static SHED_RETRY_AFTER_SECS: AtomicU64 = AtomicU64::new(10);
 pub(crate) const WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE: &str =
     "worker_overload_protection_shed";
 
+/// Sets the Retry-After seconds that shed responses advertise, raised to at least 1.
 pub fn set_shed_retry_after_secs(secs: u64) {
     SHED_RETRY_AFTER_SECS.store(secs.max(1), Ordering::Relaxed);
 }
@@ -84,6 +85,8 @@ pub(crate) fn selection_shed(model_id: &str) -> Response {
     )
 }
 
+/// Whether `candidates` hold a healthy, circuit-closed worker and every such worker is vetoed, by
+/// the overload flag or by the liveness tracker (`Worker::stall_reason`).
 pub fn all_vetoed(candidates: &[Arc<dyn Worker>]) -> bool {
     let mut ready = candidates
         .iter()
@@ -92,6 +95,8 @@ pub fn all_vetoed(candidates: &[Arc<dyn Worker>]) -> bool {
     ready.peek().is_some() && ready.all(|w| w.is_overloaded() || w.stall_reason().is_some())
 }
 
+/// Whether `worker` is kept out of selection by the overload thresholds alone: over them, and
+/// otherwise routable (ready, circuit closed, not vetoed by the liveness tracker).
 pub fn vetoed_by_overload_alone(worker: &dyn Worker) -> bool {
     let state = worker.routing_state();
     state.overloaded && state.eligible_ignoring_overload()
@@ -258,7 +263,8 @@ pub(crate) fn refuse_wider_than_decode_window(
     )
 }
 
-/// Marked non-retryable: the veto clears at the poll interval, which no backoff window outlives.
+/// Marked non-retryable: no backoff window outlives the poll interval a veto needs to clear, nor
+/// the admission wait a PD admission shed has already spent.
 fn shed(branch: &'static str, stage: &'static str, worker: &str, message: String) -> Response {
     Metrics::record_worker_overload_shed(stage);
     debug!(branch, stage, worker, "Overload shed");

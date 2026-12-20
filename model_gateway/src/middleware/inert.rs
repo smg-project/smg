@@ -10,6 +10,8 @@ use axum::{extract::Request, response::Response};
 use futures_util::future::Either;
 use tower::{Layer, Service};
 
+/// An optional layer: `Some` wraps the inner service in the layer's service, `None` leaves the
+/// inner service untouched.
 #[derive(Clone)]
 pub struct InertLayer<L>(pub Option<L>);
 
@@ -27,6 +29,8 @@ where
     }
 }
 
+/// The service of an [`InertLayer`]: the inner service as it is, or the configured layer's service
+/// around it.
 #[derive(Clone)]
 pub enum InertService<S, A> {
     Through(S),

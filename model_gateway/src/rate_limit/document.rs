@@ -4,6 +4,7 @@ use serde::Serialize;
 
 use super::config::{RateLimitYaml, TenantPolicySpec};
 
+/// The tenant and model-rule counts and the default limits of a rate-limit document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicySummary {
     pub tenants: usize,
@@ -13,6 +14,7 @@ pub struct PolicySummary {
 }
 
 impl PolicySummary {
+    /// The summary of `document`.
     pub fn of(document: &RateLimitYaml) -> Self {
         Self {
             tenants: document.tenants.len(),
@@ -28,6 +30,7 @@ impl PolicySummary {
     }
 }
 
+/// What a document changes against the one in force, by tenant key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PolicyChanges {
     pub tenants_added: Vec<String>,
@@ -38,6 +41,8 @@ pub struct PolicyChanges {
 }
 
 impl PolicyChanges {
+    /// The changes `next` makes against `live`: the added and changed tenants in `next`'s order,
+    /// the removed ones in `live`'s.
     pub fn between(live: &RateLimitYaml, next: &RateLimitYaml) -> Self {
         let before: HashMap<&str, &TenantPolicySpec> = keyed(live).collect();
         let after: HashMap<&str, &TenantPolicySpec> = keyed(next).collect();
