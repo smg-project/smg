@@ -681,42 +681,48 @@ async fn a_stop_during_a_stalled_renewal_waits_and_releases_the_lease() {
         },
     )
     .expect("the settings are in order");
+    let addresses = controller.addresses();
+    let mut role = controller.shared.role.clone();
     let fence = controller.elector.fence();
     let (stop, stopped) = oneshot::channel::<()>();
-    let returned = Arc::new(AtomicBool::new(false));
-    let done = Arc::clone(&returned);
-    let serve = async move {
-        let served = controller
+    let mut serve = JoinSet::new();
+    serve.spawn(async move {
+        controller
             .serve(async {
                 let _ = stopped.await;
             })
-            .await;
-        done.store(true, Ordering::SeqCst);
-        served
-    };
-    let driver = async {
-        while fence.leader_term(Instant::now()) != Some(2) {
+            .await
+    });
+    while fence.leader_term(Instant::now()) != Some(2) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    armed.store(true, Ordering::SeqCst);
+    entered_rx.await.expect("a renewal stalls");
+    stop.send(()).expect("the serve waits for its stop");
+    while role.changed().await.is_ok() {}
+    for addr in addresses
+        .listeners
+        .iter()
+        .map(|listener| listener.addr)
+        .chain([addresses.admin])
+    {
+        while TcpStream::connect(addr).await.is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        armed.store(true, Ordering::SeqCst);
-        entered_rx.await.expect("a renewal stalls");
-        stop.send(()).expect("the serve waits for its stop");
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !returned.load(Ordering::SeqCst),
-            "the serve still waits for the stalled renewal and release"
-        );
-        drop(resume_tx);
-    };
-    let wait = timeout(Duration::from_secs(30), async {
-        tokio::join!(serve, driver)
-    });
-    let (served, ()) = Box::pin(wait)
+    }
+    assert!(
+        timeout(Duration::from_millis(100), serve.join_next())
+            .await
+            .is_err(),
+        "the serve returned before the stalled renewal and release finished"
+    );
+    drop(resume_tx);
+    timeout(Duration::from_secs(60), serve.join_next())
         .await
-        .expect("the serve ends within its grace period");
-    served.expect("a clean stop");
+        .expect("the serve ends within its grace period")
+        .expect("the serve task is present")
+        .expect("the serve task joins")
+        .expect("a clean stop");
     let record = lease.read().expect("a read").expect("a record");
     assert!(record.is_released(), "{record:?}");
     assert_eq!(record.term, 2);

@@ -206,9 +206,7 @@ async fn readiness_fails_at_the_signal_and_the_listeners_settle_before_they_clos
 
 #[tokio::test]
 async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
-    let dir = tempfile::tempdir_in("/dev/shm")
-        .or_else(|_| tempfile::tempdir())
-        .expect("a temp dir");
+    let dir = crate::replicas::lease_dir();
     // A directory where the lease file belongs: every look fails.
     let lease = dir.path().join("lease");
     std::fs::create_dir(&lease).expect("a directory in the lease's place");

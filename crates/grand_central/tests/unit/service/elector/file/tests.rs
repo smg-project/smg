@@ -111,6 +111,66 @@ fn a_take_requires_directory_sync_until_its_term_is_durable() -> Result<(), Elec
 
 #[cfg(feature = "controller")]
 #[test]
+fn a_release_after_an_unsynced_file_take_frees_the_lease_with_a_safety_wait(
+) -> Result<(), ElectError> {
+    let settings = ElectionSettings::default();
+    let expected_wait_ms = u64::try_from(settings.renew_deadline.as_millis()).expect("ms");
+    for rival_moved in [false, true] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let mut file = FileLease::new(&path);
+        let prior = LeaseRecord {
+            term: 40,
+            released_by: Some(("x".to_owned(), 40)),
+            ..LeaseRecord::default()
+        };
+        file.write(None, &prior)?;
+        FileLease::new(dir.path().join("lease.term")).write(
+            None,
+            &LeaseRecord {
+                term: 40,
+                ..LeaseRecord::default()
+            },
+        )?;
+        let mut candidate = Elector::on_file(FileLease::new(&path), "a".to_owned(), settings)?;
+        let now = Instant::now() + AHEAD;
+        let fail = || Err(io::Error::other("directory sync failed after rename"));
+        AT_SYNC.set(Some((1, Box::new(fail))));
+        let failed = candidate.tick_taking(now, |_, _| panic!("the store started before sync"));
+        assert!(matches!(failed, Err(ElectError::Io { .. })), "{failed:?}");
+        assert!(!candidate.is_holder());
+        let landed = file.read()?.expect("renamed");
+        assert_eq!((landed.holder.as_str(), landed.term), ("a", 41));
+        if rival_moved {
+            let rival = LeaseRecord {
+                holder: "b".to_owned(),
+                term: 42,
+                acquired_at_micros: landed.renewed_at_micros + 1,
+                renewed_at_micros: landed.renewed_at_micros + 1,
+                duration_ms: 3_000,
+                released_by: None,
+            };
+            assert_eq!(
+                file.write(Some(&landed), &rival)?,
+                ConditionalWriteOutcome::Done
+            );
+            assert!(!candidate.release()?);
+            assert_eq!(file.read()?, Some(rival));
+        } else {
+            assert!(candidate.release()?);
+            assert_eq!(candidate.fence().leader_term(now), None);
+            let stored = file.read()?.expect("released");
+            assert!(stored.is_released(), "{stored:?}");
+            assert_eq!(stored.term, 41);
+            assert_eq!(stored.released_by, Some(("a".to_owned(), 41)));
+            assert_eq!(stored.duration_ms, expected_wait_ms);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
 fn a_renewal_of_a_durable_term_survives_directory_sync_failures() -> Result<(), ElectError> {
     let settings = ElectionSettings::default();
     let start = Instant::now() + AHEAD;
