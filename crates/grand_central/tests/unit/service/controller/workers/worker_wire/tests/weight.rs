@@ -1,4 +1,4 @@
-//! The store's estimate must cover each row's wire size.
+//! A row's wire weight and the store's estimate of it, and the bounds on a row and a page of rows.
 
 use super::*;
 use crate::store::HttpVersion;

@@ -403,7 +403,7 @@ fn poll(stream: &mut Watching, waker: &Waker) -> Poll<Option<Result<proto::Worke
     Pin::new(stream).poll_next(&mut Context::from_waker(waker))
 }
 
-/// Let the feed task consume any wake saved from writes before the first watch.
+/// Yield 100 times so every runnable task has a turn, e.g. a new feed task spending its saved wake.
 async fn turns() {
     for _ in 0..100 {
         tokio::task::yield_now().await;

@@ -529,7 +529,8 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
         (heard, told)
     };
 
-    // The host's outcome deliberately names another side and no worker.
+    // Sent to an alternate and ended. The host's outcome deliberately names another side and no
+    // worker.
     let (placement, alternate) = taken_at(1);
     let mut placement = placement.expect("a placement");
     let alternate = alternate.expect("a target");
