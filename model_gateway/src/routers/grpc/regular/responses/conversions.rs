@@ -296,6 +296,7 @@ fn push_item(
                     why: "only plaintext \"input_text\" parts are carried in an agent_message",
                 }
             })?;
+            // User role: another agent's message must not gain system or developer authority.
             push_role_message(messages, "user", MessageContent::Text(text))?;
         }
         ResponseInputOutputItem::SimpleInputMessage { content, role, .. } => {

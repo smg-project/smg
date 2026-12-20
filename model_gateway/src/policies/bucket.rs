@@ -435,7 +435,8 @@ impl Bucket {
     }
 
     /// When the owner is not offered, the nearest offered worker below it serves, else the nearest
-    /// above; below is where removal hands the range. `None` when no listed worker is offered.
+    /// above; below is where removal hands the range. `None` when the size has no range or no
+    /// listed worker is offered.
     pub fn find_offered_boundary(
         &self,
         char_count: usize,
@@ -494,6 +495,8 @@ impl Bucket {
         }
     }
 
+    /// Re-split the request sizes among the workers from the last window's requests, once the
+    /// per-worker load has moved by a factor of two since the last split or the membership changed.
     pub fn adjust_boundary(&mut self) {
         if self.request_list.is_empty() {
             return;
@@ -537,8 +540,8 @@ impl Bucket {
                 share += load;
                 upper = Some(size);
                 classes_left -= 1;
-                // Stop once no more classes are left than workers after this one, so each takes one
-                // and the last holds the largest size.
+                // Stop at the share, or once no more classes are left than workers after
+                // this one, so each takes one and the last holds the largest size.
                 if share >= new_single_bucket_load || classes_left <= workers_after {
                     break;
                 }

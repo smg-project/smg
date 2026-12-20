@@ -554,7 +554,7 @@ async fn reloader_refreshes_followed_worker_cache_ca_without_client_identity() {
         .expect("primary reaches mTLS server2");
     assert_eq!(resp.text().await.expect("body"), "mtls-ca-2");
 
-    // Followed slot presents NO client cert, so mTLS server2 rejects it.
+    // Followed slot trusts rotated CA2 but presents no client cert, so mTLS server2 rejects it.
     let resp = followed_slot
         .client()
         .get(&tls_url2)
@@ -1224,7 +1224,6 @@ async fn followed_rl_control_client_rotates_ca_without_presenting_client_cert() 
         StatusCode::BAD_GATEWAY,
         "followed RL control client must retire old CA1"
     );
-    // MUST NOT present the rotated gateway client certificate to an mTLS endpoint.
     assert_eq!(
         call_rl(rl_app, mtls2_id.as_str()).await.status(),
         StatusCode::BAD_GATEWAY,
