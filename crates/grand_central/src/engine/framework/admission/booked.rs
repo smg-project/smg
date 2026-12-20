@@ -100,10 +100,13 @@ impl LoadLimits {
     /// Says whether a ticket of the admission waits for the model: the
     /// word a request of a held band reads first ([`Self::open`]).
     pub(crate) fn waits(&self, any: bool) {
-        if any {
-            self.latch.fetch_or(WAITS, SeqCst);
+        let was = if any {
+            self.latch.fetch_or(WAITS, SeqCst)
         } else {
-            self.latch.fetch_and(!WAITS, SeqCst);
+            self.latch.fetch_and(!WAITS, SeqCst)
+        };
+        if ((was & WAITS != 0) != any) && self.pools.iter().any(|p| p.sizing.is_some()) {
+            self.overloaded.fetch_add(if any { 1 } else { -1 }, SeqCst);
         }
     }
 
@@ -322,7 +325,7 @@ impl LoadLimits {
                 return true;
             }
             let (held, cap) = stated.read();
-            let added = rule.added_on(load);
+            let (held, added) = rule.live(load, turn, held);
             let marks = rule.marks(&self.hold.entries, level, cap);
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
@@ -351,12 +354,14 @@ impl LoadLimits {
             if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
                 continue;
             }
-            let ((used, _), cap) = member.stated.get(at)?.read();
+            let turn = member.restating.load(SeqCst);
+            let (held, cap) = member.stated.get(at)?.read();
             if cap.is_infinite() {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
-            let load = used + rule.added_on(&member);
+            let ((used, _), added) = rule.live(&member, turn, held);
+            let load = used + added;
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
             } else {

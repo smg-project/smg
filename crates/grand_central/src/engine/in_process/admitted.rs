@@ -35,7 +35,7 @@ use crate::{
         view::{Phase, RequestFacts, WireModes},
         HeldDecision,
     },
-    tracking::lease::{Said, Side},
+    tracking::lease::Said,
 };
 
 /// `None` where no binding of the model names an admission that is on.
@@ -966,8 +966,9 @@ impl InProcess {
         self.told_of(sends, sends, held, said);
         let frees = match said {
             Said::Released(..) => true,
-            Said::Completed(ended) => ended.side == Side::Prefill,
-            Said::Dispatched(..) => sends.admitted().is_some_and(|admitted| admitted.holds()),
+            Said::Completed(_) | Said::Dispatched(..) => {
+                sends.admitted().is_some_and(|admitted| admitted.holds())
+            }
         };
         if frees {
             self.wake_owed(document);

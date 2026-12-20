@@ -810,3 +810,194 @@ fn a_send_said_under_the_document_before_counts_to_its_workers_next_report() {
         "its worker's report states it"
     );
 }
+
+#[test]
+fn requests_sent_in_turn_do_not_fill_a_sends_load_limit() {
+    let engine = holding(stock("round_robin"), sends_alone(4));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let req = request(-100, 0, WorkerLists::Single(members.lent()));
+        engine.place(&req)
+    };
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    for turn in 1..=12 {
+        let mut placement =
+            place().unwrap_or_else(|why| panic!("request {turn} of 12 was not placed: {why:?}"));
+        placement.sent(Side::Single);
+        placement.ended(Side::Single, ok);
+    }
+    let flying: Vec<_> = (13..=16)
+        .map(|turn| {
+            let mut placement = place()
+                .unwrap_or_else(|why| panic!("in-flight request {turn} was not placed: {why:?}"));
+            placement.sent(Side::Single);
+            placement
+        })
+        .collect();
+    assert!(
+        matches!(place(), Err(Unplaced::Held(_))),
+        "a fifth request must be held while four remain in flight"
+    );
+    drop(flying);
+}
+
+#[test]
+fn requests_sent_in_turn_do_not_fill_a_limit_of_one_on_running_and_sends() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 1,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }]
+        }]
+    });
+    let mut document = stock("round_robin");
+    document.view.max_report_age_ms = Some(15_000);
+    let engine = holding(document, load_limits);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    let now = Instant::now();
+    let sampled = now
+        .checked_sub(Duration::from_secs(1))
+        .expect("a second before now");
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.loads[0].num_running_reqs = 0;
+    report.sampled_at = Some(sampled);
+    let loads = LoadSnapshot::from_loads_for_test([(list[0].url().to_owned(), report)].into());
+    engine.admitted_loads(&loads, now);
+    let place = || {
+        let req = request(-100, 0, WorkerLists::Single(members.lent()));
+        engine.place(&req)
+    };
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    for turn in 1..=6 {
+        let mut placement =
+            place().unwrap_or_else(|why| panic!("request {turn} of 6 was not placed: {why:?}"));
+        placement.sent(Side::Single);
+        placement.ended(Side::Single, ok);
+    }
+    let mut flying = place().expect("a request passes when the worker is idle");
+    flying.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) = place() else {
+        panic!("a second request must be held while one remains in flight");
+    };
+    engine.give_up(ticket, crate::tracking::ReleaseReason::ClientGone);
+    flying.ended(Side::Single, ok);
+    drop(flying);
+    let mut after = place().expect("ending the in-flight request reopens room at once");
+    after.sent(Side::Single);
+    after.ended(Side::Single, ok);
+}
+
+#[tokio::test]
+async fn a_waiting_ticket_gets_its_turn_at_request_end_without_a_sweep() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let engine = holding(stock("round_robin"), sends_alone(1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        let req = PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&req)
+    };
+    let mut first = place(None).expect("room for first request");
+    first.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) = place(None) else {
+        panic!("second request must be held while first is in flight");
+    };
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    let mut wait = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "ending the in-flight send must wake the waiting ticket without a sweep"
+    );
+    drop(place(Some(ticket)).expect("the ticket's turn came"));
+}
+
+#[test]
+fn concurrent_sends_and_ends_never_drop_count_below_in_flight() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    let engine = holding(stock("round_robin"), sends_alone(2));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut anchor = engine
+        .place(&request(-100, 0, WorkerLists::Single(members.lent())))
+        .expect("anchor fits under limit 2");
+    anchor.sent(Side::Single);
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let start = Barrier::new(4);
+    let active = AtomicUsize::new(1);
+    let placed_count = AtomicUsize::new(0);
+    let overflowed = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..100 {
+                    let req = request(-100, 0, WorkerLists::Single(members.lent()));
+                    match engine.place(&req) {
+                        Ok(mut placed) => {
+                            placed_count.fetch_add(1, Ordering::Relaxed);
+                            let in_flight = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            if in_flight > 6 {
+                                overflowed.store(true, Ordering::Relaxed);
+                            }
+                            placed.sent(Side::Single);
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            placed.ended(Side::Single, ok);
+                        }
+                        Err(Unplaced::Held(ticket)) => {
+                            engine.give_up(ticket, crate::tracking::ReleaseReason::ClientGone);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            });
+        }
+    });
+    assert!(
+        !overflowed.load(Ordering::Relaxed),
+        "unexpected unbounded concurrency"
+    );
+    assert!(
+        placed_count.load(Ordering::Relaxed) >= 4,
+        "ended sends must reopen capacity under limit 2 without a sweep"
+    );
+    let mut second = engine
+        .place(&request(-100, 0, WorkerLists::Single(members.lent())))
+        .expect("one slot remains beside the anchor");
+    second.sent(Side::Single);
+    assert!(
+        matches!(
+            engine.place(&request(-100, 0, WorkerLists::Single(members.lent()))),
+            Err(Unplaced::Held(_))
+        ),
+        "a third request must be held while the anchor and second remain in flight"
+    );
+    swept(engine);
+    assert_eq!(
+        load_limits_of(engine),
+        [(2.0, 2.0, 1)],
+        "anchor and second both stay counted"
+    );
+    second.ended(Side::Single, ok);
+    anchor.ended(Side::Single, ok);
+    drop((second, anchor));
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(0.0, 2.0, 1)]);
+}

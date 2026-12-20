@@ -1,5 +1,7 @@
 //! The credit of the sends to one rank since its last report.
 
+#[cfg(feature = "in-process")]
+use std::sync::atomic::fence;
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -815,6 +817,19 @@ impl RankCredit {
         (counts, (ahead.0.min(behind.0), ahead.1.min(behind.1)))
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn flying_live(&self, max_since: u64) -> Option<(u32, u64)> {
+        let e = self.ended();
+        let a_tok = e.sends[1].load(Ordering::SeqCst);
+        let a_req = e.sends[0].load(Ordering::SeqCst);
+        let c = self.counts_behind(&self.held_word());
+        fence(Ordering::SeqCst);
+        let (b_req, b_tok) = self.ended_so_far();
+        let reqs = (i128::from(c.requests) - i128::from(a_req.min(b_req))).max(0);
+        let toks = (i128::from(c.tokens) - i128::from(a_tok.min(b_tok))).max(0);
+        (e.since.load(Ordering::SeqCst) <= max_since)
+            .then_some((reqs.min(i128::from(u32::MAX)) as u32, toks as u64))
+    }
     #[cold]
     #[inline(never)]
     fn start_ended(&self, through_micros: u64) {

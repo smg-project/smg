@@ -98,8 +98,10 @@ const UNCOUNTED: u64 =
 /// The engine holds no load record of the worker: the overload veto leaves
 /// out the load limits that read one ([`LoadLimits::report_rules`]).
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
+const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
+const RETIRED: u64 = 1 << 63;
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 64);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 63);
 
 const fn has_room(word: u64, level: usize) -> bool {
     word & (UNCOUNTED | OVER << level) == 0
@@ -379,6 +381,44 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
 
+    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+        if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
+            return None;
+        }
+        let (sent, on) = (load.sent.read(), load.on.read());
+        if sends == 0.0 && sent == (0, 0, 0) {
+            return None;
+        }
+        let at = self.loads.then(|| load.report_at.load(SeqCst));
+        let read = |c: &Option<Arc<DispatchCredit>>| match c {
+            None => Some((0.0, 0.0, false)),
+            Some(c) => c.takes_ends().then(|| c.flying_live(load.worker, at))?,
+        };
+        let (s, l, u) = (read(&self.sent)?, read(&self.left)?, read(&self.untold)?);
+        if (!(s.2 || l.2 || u.2) && sent != (0, 0, 0)) || load.restating.load(SeqCst) != turn {
+            return None;
+        }
+        let rem = l.1 + if self.uncached == 0.0 { 0.0 } else { u.1 };
+        Some([
+            s.0 + u.0 + (on.0 - sent.0).max(0) as f64,
+            s.1 + u.1 + (on.1 - sent.1).max(0) as f64,
+            rem + (on.2 - sent.2).max(0) as f64,
+        ])
+    }
+
+    fn live(&self, load: &WorkerLoad, turn: u32, held: (f64, f64)) -> ((f64, f64), f64) {
+        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
+            return (held, self.added_on(load));
+        };
+        let in_f = if self.terms.in_flight == 0.0 {
+            0.0
+        } else {
+            load.in_flight() as f64
+        };
+        let added = self.weighed_units([r, t, l, in_f]);
+        (((held.0 - held.1).max(0.0), 0.0), added)
+    }
+
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
     #[inline(always)]
     pub(super) fn weighed_units(&self, [requests, tokens, left, in_flight]: [f64; 4]) -> f64 {
@@ -538,6 +578,7 @@ pub(crate) struct LoadLimits {
     report_rules: u64,
     counted: Box<[AtomicU32]>,
     owes: Arc<AtomicBool>,
+    overloaded: Arc<AtomicI32>,
     /// One plus all listed workers per pool, including uncounted ones. Zero before first use.
     members: [AtomicU32; POOLS],
     floor: u32,
@@ -567,6 +608,7 @@ impl LoadLimits {
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<AtomicBool>, &FirstPass),
+        overloaded: &Arc<AtomicI32>,
         of: (&str, &Weak<Self>),
     ) -> Self {
         let every = hold.entries.every_level();
@@ -608,6 +650,7 @@ impl LoadLimits {
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
+            overloaded: Arc::clone(overloaded),
             members: Default::default(),
             floor,
             hold,
@@ -971,6 +1014,8 @@ struct WorkerLoad {
     /// Set by a recheck that met a restate under way and left the worker
     /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
     rejudge: AtomicBool,
+    worker: (WorkerId, u16, u16),
+    report_at: AtomicU64,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -1492,6 +1537,10 @@ impl Held {
             let was = load.over.load(SeqCst);
             let sized_pool = load_limits.sized_pool(pool);
             load.restating.fetch_add(1, SeqCst);
+            let at = report
+                .filter(|(r, _)| r.source != SignalSource::None)
+                .map_or(0, |(_, a)| a);
+            load.report_at.store(at, SeqCst);
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
                 member
@@ -1666,6 +1715,8 @@ impl Held {
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
+                worker: (id, first, self.ranks),
+                report_at: AtomicU64::new(0),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
@@ -1913,6 +1964,7 @@ pub(crate) struct Admitted {
     waits: (AtomicU64, AtomicU64),
     turning: Mutex<()>,
     owes: Arc<AtomicBool>,
+    overloaded: Arc<AtomicI32>,
     in_flight_wake: OnceLock<InFlightWake>,
 }
 
@@ -1946,6 +1998,7 @@ impl Admitted {
             waits: (AtomicU64::new(u64::MAX), AtomicU64::new(0)),
             turning: Mutex::default(),
             owes: Arc::default(),
+            overloaded: Arc::default(),
             in_flight_wake: OnceLock::new(),
         }
     }
@@ -2260,6 +2313,7 @@ impl Admitted {
                     &self.owes,
                     self.first.get_or_init(FirstPass::default),
                 ),
+                &self.overloaded,
                 (model, own),
             )
         };
@@ -2860,6 +2914,29 @@ impl Admitted {
         let pool = usize::from(side == crate::tracking::Side::Decode);
         for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
             count.send_ended(0, went, lease, side, 0);
+        }
+        self.ended_on(went);
+    }
+
+    #[inline(always)]
+    pub(crate) fn ended_on(&self, rank: (WorkerId, u16)) {
+        if self.overloaded.load(SeqCst) != 0 {
+            self.rejudge_ended(rank);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rejudge_ended(&self, rank: (WorkerId, u16)) {
+        if let Some(members) = self.senders.load().get(&rank) {
+            for since in &**members {
+                let over = since.load.over.load(SeqCst);
+                if over & OVER_MASK != 0 {
+                    since.rejudged();
+                } else if over & (UNCOUNTED | RETIRED) == 0 {
+                    since.load_limits.resized(since.pool);
+                }
+            }
         }
     }
 

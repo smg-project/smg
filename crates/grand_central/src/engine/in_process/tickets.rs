@@ -2870,6 +2870,7 @@ impl Tickets {
             if file.tickets.is_empty() {
                 return;
             }
+            file.hand_owed(rooms, now);
             file.wake_all(rooms, now)
         };
         self.seek_all(deferred, now);

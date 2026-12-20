@@ -2210,17 +2210,12 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
         },
     );
     assert!(
-        turn4.as_mut().poll(&mut cx4).is_pending(),
-        "20-token ticket still waits until a restate drains the completed 40-token send"
-    );
-    woke4.0.store(false, Ordering::SeqCst);
-    let g4_2 = p4.guard(None);
-    assert_eq!(list4[0].load(), 2);
-    assert!(
         woke4.0.load(Ordering::SeqCst),
-        "combined first-fit restate must wake 20-token ticket (cost 45) when 40 tokens freed"
+        "completing request 1's 40-token send must wake 20-token ticket (cost 45)"
     );
     assert_eq!(turn4.as_mut().poll(&mut cx4), Poll::Ready(Turn::Now));
+    let g4_2 = p4.guard(None);
+    assert_eq!(list4[0].load(), 2);
     drop((
         place4(&tokens20, Some(t4)).expect("20-token ticket (cost 45) fits in 50 remaining room"),
         g4_2,

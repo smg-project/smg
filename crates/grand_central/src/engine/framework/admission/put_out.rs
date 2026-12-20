@@ -768,7 +768,7 @@ impl LoadLimits {
                 if counts_free { rest.1 } else { 0 },
                 if counts_free { rest.2 } else { 0 },
             ];
-            let (held, credit) = match &stated.before_end {
+            let (mut held, mut credit) = match &stated.before_end {
                 Some(before) if drop != [0, 0, 0] => {
                     before.without(drop, |n| rule.weighed_units(n))
                 }
@@ -776,7 +776,7 @@ impl LoadLimits {
             };
             // Under a finite `sent_ttl_ms` after dispatch, TTL-backed dispatch
             // credits stay until expiry while `sent.in_flight` drops with the guards.
-            let added = if booking_free {
+            let mut added = if booking_free {
                 rule.weighed_units([
                     stays.0 as f64,
                     stays.1 as f64,
@@ -792,6 +792,27 @@ impl LoadLimits {
             } else {
                 rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, on_if as f64])
             };
+            if let Some(live) = counts_free
+                .then(|| rule.live_units(load, turn, whole.1))
+                .flatten()
+            {
+                let rep = stated
+                    .before_end
+                    .as_deref()
+                    .map_or_else(|| (whole.0 - whole.1).max(0.0), |b| b.0.lock().0);
+                let l = [
+                    live[0] - off.0 as f64,
+                    live[1] - off.1 as f64,
+                    live[2] - off.2 as f64,
+                ];
+                let pos = |x: f64| x.max(0.0);
+                let if_f = if frees_in_flight { stays_if } else { on_if } as f64;
+                credit = rule
+                    .weighed_units([pos(-l[0]), pos(-l[1]), pos(-l[2]), 0.0])
+                    .min(rep);
+                added = rule.weighed_units([pos(l[0]), pos(l[1]), pos(l[2]), if_f]);
+                held = (rep, 0.0);
+            }
             let back_credit = credit * self.report_weight(held, added);
             let back = self.is_back(marks, held, added, back_credit);
             let takes = sized.is_none_or(|part| {

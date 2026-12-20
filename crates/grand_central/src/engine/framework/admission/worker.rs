@@ -17,7 +17,7 @@ use tracing::warn;
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
     Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
+    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
 };
 use crate::{
     engine::{
@@ -297,6 +297,13 @@ impl LoadLimits {
         self.moved_counted(pool, was, is);
     }
 
+    pub(super) fn moved_over(&self, was: u64, is: u64) {
+        let on = |w: u64| i32::from(w & RETIRED == 0 && w & OVER_MASK != 0);
+        if on(is) != on(was) {
+            self.overloaded.fetch_add(on(is) - on(was), SeqCst);
+        }
+    }
+
     fn add_free(&self, pool: usize, level: usize, by: i32) {
         self.pools[pool].free[level].fetch_add(by, SeqCst);
     }
@@ -544,11 +551,16 @@ impl Since {
     pub(super) fn judged(&self) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
-            if newly_set != 0 && self.load.live_worker.is_some() {
+            if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
                 return self.stabilize(false);
             }
         }
         false
+    }
+
+    fn has_sends(&self) -> bool {
+        self.load.sent.read() != (0, 0, 0)
+            || self.load.stated.iter().any(|s| s.sends.load(SeqCst) != 0)
     }
 
     #[cold]
@@ -569,10 +581,11 @@ impl Since {
                 continue;
             }
             // Read the stated part first. A restate drains the tally before publishing it.
+            let turn = self.load.restating.load(SeqCst);
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let added = rule.added_on(&self.load);
+            let (held, added) = rule.live(&self.load, turn, held);
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
                     marks |= over_bit(at, level);
@@ -587,6 +600,7 @@ impl Since {
         if newly_set == 0 {
             return 0;
         }
+        load_limits.moved_over(was, was | marks);
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
@@ -641,7 +655,7 @@ impl Since {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
-        let live = self.load.live_worker.is_some();
+        let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
             let step = self.rejudged_step(notify, &mut pending);
             notify = false;
@@ -695,7 +709,7 @@ impl Since {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let added = rule.added_on(&self.load);
+                let (held, added) = rule.live(&self.load, turn, held);
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
@@ -729,6 +743,7 @@ impl Since {
             }
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    load_limits.moved_over(was, next);
                     let added = next & !was;
                     let cleared = was & !next;
                     let mid = was | next;
@@ -768,9 +783,10 @@ impl Since {
         let mut was = read;
         loop {
             let moved = was ^ read;
-            let next = (is & !moved) | (was & moved);
+            let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
@@ -795,7 +811,8 @@ impl Since {
         self.memberships.store(0, SeqCst);
         let (id, first, _) = self.worker;
         self.load_limits.size_on(self.pool, (id, first), None);
-        let was = self.load.over.fetch_or(UNCOUNTED, SeqCst);
+        let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
+        self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }
